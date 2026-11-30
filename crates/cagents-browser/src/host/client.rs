@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use cagents_browser::protocol::{Event, PaneId, Request};
+use cagents_browser::protocol::{self as wire, Event, PaneId, Request};
 use cef::*;
 
 use crate::host;
@@ -143,14 +143,85 @@ wrap_render_handler! {
             dirty_rects: Option<&[Rect]>,
             info: Option<&AcceleratedPaintInfo>,
         ) {
-            // Popup widgets, such as a select's list, arrive with input.
-            if type_ != PaintElementType::VIEW {
-                return;
-            }
             if let Some(info) = info {
-                host::painted(self.pane.0, dirty_rects.unwrap_or(&[]), info);
+                host::painted(self.pane.0, type_ == PaintElementType::POPUP, dirty_rects.unwrap_or(&[]), info);
             }
         }
+
+        fn on_popup_show(&self, _browser: Option<&mut Browser>, show: ::std::os::raw::c_int) {
+            host::popup_shown(self.pane.0, show == 1);
+        }
+
+        fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            if let Some(rect) = rect {
+                host::popup_rect(self.pane.0, rect);
+            }
+        }
+
+        fn on_ime_composition_range_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            _selected_range: Option<&Range>,
+            character_bounds: Option<&[Rect]>,
+        ) {
+            host::composition_bounds(self.pane.0, character_bounds.unwrap_or(&[]));
+        }
+
+        fn on_virtual_keyboard_requested(&self, _browser: Option<&mut Browser>, input_mode: TextInputMode) {
+            host::text_field(self.pane.0, input_mode != TextInputMode::NONE);
+        }
+    }
+}
+
+/// The CSS cursor a CEF cursor type is.
+fn cursor(cursor: CursorType) -> wire::Cursor {
+    use wire::Cursor;
+    match cursor {
+        CursorType::HAND => Cursor::Pointer,
+        CursorType::IBEAM => Cursor::Text,
+        CursorType::VERTICALTEXT => Cursor::VerticalText,
+        CursorType::WAIT => Cursor::Wait,
+        CursorType::PROGRESS => Cursor::Progress,
+        CursorType::HELP => Cursor::Help,
+        CursorType::CROSS => Cursor::Crosshair,
+        CursorType::CELL => Cursor::Cell,
+        CursorType::CONTEXTMENU => Cursor::ContextMenu,
+        CursorType::ALIAS => Cursor::Alias,
+        CursorType::COPY => Cursor::Copy,
+        CursorType::MOVE => Cursor::Move,
+        CursorType::NODROP => Cursor::NoDrop,
+        CursorType::NOTALLOWED => Cursor::NotAllowed,
+        CursorType::GRAB => Cursor::Grab,
+        CursorType::GRABBING => Cursor::Grabbing,
+        CursorType::NONE => Cursor::None,
+        CursorType::ZOOMIN => Cursor::ZoomIn,
+        CursorType::ZOOMOUT => Cursor::ZoomOut,
+        CursorType::COLUMNRESIZE => Cursor::ColResize,
+        CursorType::ROWRESIZE => Cursor::RowResize,
+        CursorType::EASTRESIZE | CursorType::WESTRESIZE | CursorType::EASTWESTRESIZE => {
+            Cursor::EwResize
+        }
+        CursorType::NORTHRESIZE | CursorType::SOUTHRESIZE | CursorType::NORTHSOUTHRESIZE => {
+            Cursor::NsResize
+        }
+        CursorType::NORTHEASTRESIZE
+        | CursorType::SOUTHWESTRESIZE
+        | CursorType::NORTHEASTSOUTHWESTRESIZE => Cursor::NeswResize,
+        CursorType::NORTHWESTRESIZE
+        | CursorType::SOUTHEASTRESIZE
+        | CursorType::NORTHWESTSOUTHEASTRESIZE => Cursor::NwseResize,
+        CursorType::MIDDLEPANNING
+        | CursorType::MIDDLE_PANNING_VERTICAL
+        | CursorType::MIDDLE_PANNING_HORIZONTAL
+        | CursorType::EASTPANNING
+        | CursorType::NORTHPANNING
+        | CursorType::NORTHEASTPANNING
+        | CursorType::NORTHWESTPANNING
+        | CursorType::SOUTHPANNING
+        | CursorType::SOUTHEASTPANNING
+        | CursorType::SOUTHWESTPANNING
+        | CursorType::WESTPANNING => Cursor::AllScroll,
+        _ => Cursor::Default,
     }
 }
 
@@ -233,6 +304,18 @@ wrap_display_handler! {
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             let title = text(title).filter(|title| !title.is_empty());
             host::send(Event::Title { pane: self.pane.0, title }, Vec::new());
+        }
+
+        fn on_cursor_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cursor: ::std::os::raw::c_ulong,
+            type_: CursorType,
+            _custom_cursor_info: Option<&CursorInfo>,
+        ) -> ::std::os::raw::c_int {
+            // A page's own cursor image shows as the arrow, for now.
+            host::cursor_changed(self.pane.0, cursor(type_));
+            1
         }
     }
 }

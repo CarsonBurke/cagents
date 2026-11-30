@@ -165,12 +165,64 @@ impl From<Channel> for OwnedFd {
     }
 }
 
+/// Text too long for a message, in a memfd sealed against change, to attach
+/// to one.
+pub fn sealed_text(text: &str) -> io::Result<OwnedFd> {
+    use rustix::fs::{MemfdFlags, SealFlags};
+    let fd = rustix::fs::memfd_create(
+        "cagents-browser-text",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
+    let mut written = 0;
+    while written < text.len() {
+        written += rustix::io::pwrite(&fd, &text.as_bytes()[written..], written as u64)?;
+    }
+    rustix::fs::fcntl_add_seals(
+        &fd,
+        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+    )?;
+    Ok(fd)
+}
+
+/// The text of an attached memfd, refused when it is longer than `max`
+/// bytes or isn't UTF-8.
+pub fn attached_text(fd: &OwnedFd, max: usize) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = rustix::io::pread(fd, &mut chunk, bytes.len() as u64)?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("attached text is over {max} bytes"),
+            ));
+        }
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs::File, io::Read, io::Seek, io::Write};
 
     use super::*;
     use crate::protocol::{Event, PaneId, Request};
+
+    #[test]
+    fn long_text_travels_in_a_sealed_memfd() {
+        let text = format!("data:text/plain,{}", "é".repeat(200_000));
+        let fd = sealed_text(&text).unwrap();
+        assert!(rustix::io::pwrite(&fd, b"x", 0).is_err(), "it is sealed");
+        assert_eq!(attached_text(&fd, text.len()).unwrap(), text);
+        assert_eq!(
+            attached_text(&fd, text.len() - 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn messages_arrive_whole_with_their_descriptors() {

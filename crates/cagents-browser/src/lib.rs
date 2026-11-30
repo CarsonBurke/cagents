@@ -9,5 +9,7 @@
 //! protocol, which the UI depends on.
 
 pub mod frames;
+#[cfg(feature = "engine")]
+pub mod keys;
 pub mod protocol;
 pub mod transport;

@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     io,
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::process::CommandExt,
     },
     path::PathBuf,
@@ -26,8 +26,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) struct Host {
     channel: Channel,
     child: Child,
-    /// Requests the socket could not take yet, in order.
-    outbox: VecDeque<Request>,
+    /// Requests the socket could not take yet, in order, with what they
+    /// carry.
+    outbox: VecDeque<(Request, Vec<OwnedFd>)>,
     /// It answered the greeting. Before that, a host-wide failure is why it
     /// couldn't start.
     pub(super) ready: bool,
@@ -92,7 +93,12 @@ impl Host {
 
     /// Queues a request; it goes as soon as the socket takes it.
     pub(super) fn send(&mut self, request: Request) {
-        self.outbox.push_back(request.bounded());
+        self.outbox.push_back((request.bounded(), Vec::new()));
+    }
+
+    /// Queues a request that carries descriptors.
+    pub(super) fn send_with(&mut self, request: Request, fds: Vec<OwnedFd>) {
+        self.outbox.push_back((request.bounded(), fds));
     }
 
     /// Whether requests wait for room in the socket.
@@ -177,9 +183,10 @@ fn profile() -> Result<PathBuf, String> {
 }
 
 /// Sends `outbox`'s requests in order until the socket is full.
-fn drain(channel: &Channel, outbox: &mut VecDeque<Request>) -> io::Result<()> {
-    while let Some(request) = outbox.front() {
-        match channel.try_send(request, &[]) {
+fn drain(channel: &Channel, outbox: &mut VecDeque<(Request, Vec<OwnedFd>)>) -> io::Result<()> {
+    while let Some((request, fds)) = outbox.front() {
+        let fds: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+        match channel.try_send(request, &fds) {
             Ok(()) => {
                 outbox.pop_front();
             }
@@ -239,13 +246,16 @@ mod tests {
     fn a_request_too_large_to_send_is_dropped_and_the_rest_go() {
         let (ours, theirs) = Channel::pair().unwrap();
         let mut outbox = VecDeque::from([
-            Request::Ping { serial: 1 },
+            (Request::Ping { serial: 1 }, Vec::new()),
             // Queued past `send`, which would have clipped it.
-            Request::Navigate {
-                pane: wire::PaneId(1),
-                url: "a".repeat(wire::MAX_MESSAGE),
-            },
-            Request::Ping { serial: 2 },
+            (
+                Request::Navigate {
+                    pane: wire::PaneId(1),
+                    url: "a".repeat(wire::MAX_MESSAGE),
+                },
+                Vec::new(),
+            ),
+            (Request::Ping { serial: 2 }, Vec::new()),
         ]);
         drain(&ours, &mut outbox).unwrap();
         assert!(outbox.is_empty());

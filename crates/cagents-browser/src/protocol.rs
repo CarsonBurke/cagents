@@ -1,8 +1,10 @@
 //! Messages between the UI and the browser host.
 //!
 //! Each message is one JSON document in one `SOCK_SEQPACKET` datagram, with
-//! the file descriptors it carries attached as `SCM_RIGHTS`. Only
-//! [`Event::Buffer`] carries descriptors: one per plane, in plane order.
+//! the file descriptors it carries attached as `SCM_RIGHTS`. [`Event::Buffer`]
+//! carries one per plane, in plane order. [`Request::Open`] and
+//! [`Request::Navigate`] carry one when the address is longer than
+//! [`MAX_URL`]: a sealed memfd holding it, with `url` left empty.
 //!
 //! Panes are named by the UI and never reused within a host's life, so a
 //! message about a pane that has closed is recognizably stale. Buffers are
@@ -14,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -28,12 +30,23 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 /// cut short, so the address bar still shows how it starts.
 pub const MAX_URL: usize = 16 * 1024;
 
+/// The longest address a request carries in an attached memfd: Chromium's
+/// own limit, beyond which it opens nothing.
+pub const MAX_ATTACHED_URL: usize = 2 * 1024 * 1024;
+
 /// The longest title, reason or message a message carries.
 pub const MAX_TEXT: usize = 2 * 1024;
 
 /// The most bytes of addresses, as JSON, an [`Event::History`] carries. The
 /// entries farthest from the current one are left out first.
 pub const MAX_HISTORY: usize = 40 * 1024;
+
+/// The longest DOM key or code name a [`Request::Key`] carries.
+pub const MAX_KEY_NAME: usize = 64;
+
+/// The most text one [`Request::Ime`] carries: room for it to fit one
+/// message even when every character is escaped six bytes long.
+pub const MAX_IME_TEXT: usize = 8 * 1024;
 
 /// The most descriptors one message carries: one per DMA-BUF plane.
 pub const MAX_FDS: usize = 4;
@@ -87,6 +100,107 @@ pub struct Display {
 pub struct Plane {
     pub offset: u32,
     pub stride: u32,
+}
+
+/// Keyboard modifiers held during an input event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    /// The Super, Windows or Command key.
+    pub meta: bool,
+    pub caps_lock: bool,
+    pub num_lock: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    Back,
+    Forward,
+}
+
+/// What the pointer did, at a request's position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Pointer {
+    Move,
+    /// It left the pane.
+    Leave,
+    Press {
+        button: MouseButton,
+    },
+    Release {
+        button: MouseButton,
+    },
+}
+
+/// Which of a pair of keys, such as the left or right Shift, or the numeric
+/// keypad's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyLocation {
+    #[default]
+    Standard,
+    Left,
+    Right,
+    Numpad,
+}
+
+/// What an input method did. Offsets count UTF-16 code units, as the page's
+/// text does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Ime {
+    /// Text being composed, not yet part of the page's text, with the
+    /// selection or caret within it.
+    Preedit {
+        text: String,
+        selection: Option<(u32, u32)>,
+    },
+    /// Text the input method finished, replacing any being composed.
+    Commit { text: String },
+    /// The composition ended without text.
+    Cancel,
+}
+
+/// The pointer's shape over the page, as CSS names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cursor {
+    #[default]
+    Default,
+    None,
+    ContextMenu,
+    Help,
+    Pointer,
+    Progress,
+    Wait,
+    Cell,
+    Crosshair,
+    Text,
+    VerticalText,
+    Alias,
+    Copy,
+    Move,
+    NoDrop,
+    NotAllowed,
+    Grab,
+    Grabbing,
+    AllScroll,
+    ColResize,
+    RowResize,
+    /// East-west and its one-sided forms.
+    EwResize,
+    NsResize,
+    NeswResize,
+    NwseResize,
+    ZoomIn,
+    ZoomOut,
 }
 
 /// What the UI asks of the host.
@@ -152,6 +266,40 @@ pub enum Request {
     Ping {
         serial: u64,
     },
+    /// The pointer at `x`, `y` physical pixels from the pane's top left.
+    Pointer {
+        pane: PaneId,
+        x: f32,
+        y: f32,
+        action: Pointer,
+    },
+    /// A scroll of `dx`, `dy` physical pixels with the pointer at `x`, `y`.
+    /// Positive values scroll up and to the left, the way the wheel turned.
+    Wheel {
+        pane: PaneId,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    /// A key went down or up. `key` and `code` are the DOM's names for what
+    /// the key means in the current layout, such as `"a"` or `"Enter"`, and
+    /// where it is on the keyboard, such as `"KeyA"`.
+    Key {
+        pane: PaneId,
+        pressed: bool,
+        key: String,
+        code: String,
+        location: KeyLocation,
+        modifiers: Modifiers,
+        repeat: bool,
+        /// An input method is composing text, so the key types nothing.
+        composing: bool,
+    },
+    Ime {
+        pane: PaneId,
+        ime: Ime,
+    },
 }
 
 /// What the host tells the UI.
@@ -207,6 +355,17 @@ pub enum Event {
         pane: PaneId,
         entries: Vec<String>,
         current: usize,
+    },
+    /// The pointer's shape over the page changed.
+    Cursor {
+        pane: PaneId,
+        cursor: Cursor,
+    },
+    /// Whether a text field has the page's focus, and where its caret is in
+    /// physical pixels, for an input method to place its window beside.
+    TextInput {
+        pane: PaneId,
+        caret: Option<Rect>,
     },
     /// The page asked to open a window, which the host did not open.
     Popup {
@@ -283,6 +442,16 @@ impl Request {
     pub fn bounded(mut self) -> Self {
         match &mut self {
             Self::Open { url, .. } | Self::Navigate { url, .. } => clip(url, MAX_URL),
+            Self::Key { key, code, .. } => {
+                // DOM key and code names are short; anything longer is no
+                // key the host knows.
+                clip(key, MAX_KEY_NAME);
+                clip(code, MAX_KEY_NAME);
+            }
+            Self::Ime {
+                ime: Ime::Preedit { text, .. } | Ime::Commit { text },
+                ..
+            } => clip(text, MAX_IME_TEXT),
             _ => {}
         }
         self
@@ -319,6 +488,8 @@ impl Event {
             | Self::Loading { pane, .. }
             | Self::History { pane, .. }
             | Self::Popup { pane, .. }
+            | Self::Cursor { pane, .. }
+            | Self::TextInput { pane, .. }
             | Self::Terminated { pane, .. }
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
@@ -408,6 +579,108 @@ mod tests {
         }
         .bounded();
         assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_MESSAGE);
+    }
+
+    #[test]
+    fn input_messages_round_trip_through_json() {
+        let messages = [
+            Request::Pointer {
+                pane: PaneId(3),
+                x: 10.5,
+                y: 20.0,
+                action: Pointer::Press {
+                    button: MouseButton::Back,
+                },
+            },
+            Request::Wheel {
+                pane: PaneId(3),
+                x: 1.0,
+                y: 2.0,
+                dx: 0.0,
+                dy: -76.0,
+            },
+            Request::Key {
+                pane: PaneId(3),
+                pressed: true,
+                key: "a".into(),
+                code: "KeyA".into(),
+                location: KeyLocation::Standard,
+                modifiers: Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+                repeat: false,
+                composing: false,
+            },
+            Request::Ime {
+                pane: PaneId(3),
+                ime: Ime::Preedit {
+                    text: "にほん".into(),
+                    selection: Some((3, 3)),
+                },
+            },
+            Request::Ime {
+                pane: PaneId(3),
+                ime: Ime::Cancel,
+            },
+        ];
+        for request in messages {
+            let text = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+        }
+        let events = [
+            Event::Cursor {
+                pane: PaneId(3),
+                cursor: Cursor::Text,
+            },
+            Event::TextInput {
+                pane: PaneId(3),
+                caret: Some(Rect {
+                    x: 4,
+                    y: 5,
+                    width: 1,
+                    height: 16,
+                }),
+            },
+        ];
+        for event in events {
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+            assert_eq!(event.pane(), Some(PaneId(3)));
+        }
+    }
+
+    #[test]
+    fn every_bounded_input_request_fits_one_message() {
+        // Control characters escape six bytes long, the worst case.
+        let huge = "\u{1}".repeat(1024 * 1024);
+        let requests = [
+            Request::Key {
+                pane: PaneId(1),
+                pressed: true,
+                key: huge.clone(),
+                code: huge.clone(),
+                location: KeyLocation::Numpad,
+                modifiers: Modifiers::default(),
+                repeat: true,
+                composing: false,
+            },
+            Request::Ime {
+                pane: PaneId(1),
+                ime: Ime::Preedit {
+                    text: huge.clone(),
+                    selection: None,
+                },
+            },
+            Request::Ime {
+                pane: PaneId(1),
+                ime: Ime::Commit { text: huge },
+            },
+        ];
+        for request in requests {
+            let bytes = serde_json::to_vec(&request.bounded()).unwrap();
+            assert!(bytes.len() <= MAX_MESSAGE, "{} bytes", bytes.len());
+        }
     }
 
     #[test]

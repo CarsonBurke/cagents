@@ -8,13 +8,15 @@ browser host as well and sets the variable.
 
 CEF works on Linux only so far. CEF panes render pages, resize, follow
 navigation and history, and report their address, title and loading state.
+They take the pointer, the wheel, the keyboard and input methods, show the
+page's pointer shape, and open a page's own drop-down lists over it.
 
-**Clicking, scrolling and typing in a CEF pane don't work yet.** Navigate
-with the address bar and the back, forward and reload buttons; each CEF
-pane says so under its toolbar. Clipboard requests, file pickers
-and cookie import are refused or dropped, and a page's popup becomes a
+Copying, pasting and file pickers don't reach CEF panes yet, and touch
+input is dropped. Cookie import is refused, and a page's popup becomes a
 new-window request. A hibernated pane reopens at its last address but
-without its back and forward history.
+without its back and forward history. An input method turns on only when
+a text field is focused by a click or tap; a field focused with the Tab
+key or by the page takes plain typing only.
 
 ## How it works
 
@@ -51,10 +53,19 @@ Chromium's subprocesses.
 - A pane whose frames can't be shown, because the desktop refuses the
   buffers or the GPU can't copy them, stops with that reason rather than
   staying blank.
-- One message carries at most 64 KB. Addresses are cut to 16 KB, titles to
-  2 KB, and a history list to 40 KB around its current entry, so a page
-  with a megabyte-long address can't break the connection; an address
-  typed longer than 16 KB isn't opened. The host dies with the UI's
+- The host turns each key into what Chromium expects on Linux: the DOM key
+  and code, the Windows key code pages still read, and the text it types.
+  Key codes follow the US layout for the key's position, as Chromium's own
+  Linux port does when a layout has no Latin letter on the key.
+- A page's drop-down list paints into an image of its own. The host keeps
+  it and copies it over the page in each frame, so it shows inside the
+  pane's surface.
+- One message carries at most 64 KB. Addresses the host reports are cut to
+  16 KB, titles to 2 KB, and a history list to 40 KB around its current
+  entry, so a page with a megabyte-long address can't break the
+  connection. The UI sends an address longer than 16 KB in a sealed memfd
+  attached to the message, up to 2 MB, so a long saved address still
+  opens. The host dies with the UI's
   client thread, and the UI kills its process group if it doesn't exit
   within five seconds of being asked to stop.
 
@@ -79,6 +90,6 @@ built against. The build host and this computer use the same path, so the
 development runner prepares the distribution here too before it starts the
 host.
 
-Packaging the runtime, the macOS bundle, input, the clipboard, the keyring
-probe, the per-pane DevTools bridge for agents and removing Servo follow in
+Packaging the runtime, the macOS bundle, the clipboard, file pickers,
+touch, the keyring probe, the per-pane DevTools bridge for agents and removing Servo follow in
 later phases of #5557.

@@ -20,7 +20,7 @@ use std::{
 
 use cagents_browser::{
     protocol::{self as wire, Request},
-    transport::Channel,
+    transport::{self, Channel, Received},
 };
 use cef::{args::Args, *};
 
@@ -141,12 +141,38 @@ fn runtime_directory() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CAGENTS_CEF_DIR")))
 }
 
+/// The request with the address it carries in a memfd, if it does.
+fn with_attachment(received: Received<Request>) -> Option<Request> {
+    let Received { mut message, fds } = received;
+    if let (Request::Open { url, .. } | Request::Navigate { url, .. }, Some(fd)) =
+        (&mut message, fds.first())
+        && url.is_empty()
+    {
+        match transport::attached_text(fd, wire::MAX_ATTACHED_URL) {
+            Ok(attached) => *url = attached,
+            Err(error) => {
+                eprintln!("cagents-browser: could not read a long address: {error}");
+                match &mut message {
+                    // The pane still opens, on nothing.
+                    Request::Open { url, .. } => *url = "about:blank".into(),
+                    _ => return None,
+                }
+            }
+        }
+    }
+    Some(message)
+}
+
 /// Hands each request to the message loop, and the end of the stream as a
 /// request to close everything.
 fn read_requests(channel: &Channel) {
     loop {
         match channel.recv::<Request>() {
-            Ok(Some(received)) => host::post(Some(received.message)),
+            Ok(Some(received)) => {
+                if let Some(request) = with_attachment(received) {
+                    host::post(Some(request));
+                }
+            }
             Ok(None) => break,
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                 eprintln!("cagents-browser: ignored a malformed request: {error}");

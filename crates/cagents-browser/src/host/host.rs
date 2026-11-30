@@ -12,11 +12,13 @@ use std::{
         Arc, Mutex, OnceLock,
         mpsc::{self, Sender},
     },
+    time::{Duration, Instant},
 };
 
 use cagents_browser::{
     frames::{Frames, POOL_BUFFERS},
-    protocol::{self as wire, Event, PaneId, Request},
+    keys::{self, KeyKind},
+    protocol::{self as wire, Event, MouseButton, PaneId, Pointer, Request},
     transport::Channel,
 };
 use cef::*;
@@ -48,6 +50,56 @@ struct Pane {
     stopped: bool,
     /// Frame copies that failed in a row.
     copy_failures: u8,
+    input: Input,
+    popup: Popup,
+    cursor: wire::Cursor,
+    /// What the UI was last told of the focused text field.
+    text_input: Option<wire::Rect>,
+}
+
+/// What the host keeps of a pane's input to complete each event: CEF wants
+/// the held buttons and modifiers with every one, and a click count.
+#[derive(Default)]
+struct Input {
+    modifiers: wire::Modifiers,
+    buttons: Vec<MouseButton>,
+    click: Option<Click>,
+    /// Where the pointer last went down, in DIPs: about where a text field's
+    /// caret is, until the page says.
+    pressed_at: Option<(f32, f32)>,
+    /// A text field has the page's focus.
+    text_field: bool,
+    /// The caret's place, in DIPs, from the last composition.
+    caret: Option<Rect>,
+    composing: bool,
+}
+
+/// The last press, which the next one may continue as a double click.
+#[derive(Clone, Copy)]
+struct Click {
+    button: MouseButton,
+    at: Instant,
+    x: f32,
+    y: f32,
+    count: i32,
+}
+
+/// How soon, and how near in DIPs, a press must follow the last to count as
+/// the same click sequence, as GTK's defaults have it.
+const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_DISTANCE: f32 = 5.0;
+
+/// A popup widget, such as a select's list, which CEF paints apart from the
+/// view and the host copies over it.
+#[derive(Default)]
+struct Popup {
+    shown: bool,
+    /// Where it is in the view, in DIPs, moved to fit inside it.
+    rect: Option<Rect>,
+    /// How far it was moved to fit: input over it goes back by as much.
+    shift: (i32, i32),
+    /// Its last frame.
+    image: Option<vk::Target>,
 }
 
 #[derive(Default)]
@@ -256,6 +308,254 @@ pub fn handle(request: Option<Request>) {
         }
         Request::Close { pane } => close(pane),
         Request::Ping { serial } => send(Event::Pong { serial }, Vec::new()),
+        Request::Pointer { pane, x, y, action } => pointer(pane, x, y, action),
+        Request::Wheel { pane, x, y, dx, dy } => wheel(pane, x, y, dx, dy),
+        Request::Key {
+            pane,
+            pressed,
+            key,
+            code,
+            location,
+            modifiers,
+            repeat,
+            composing,
+        } => {
+            let Some(translated) = with_host(|host| {
+                let input = &mut host.panes.get_mut(&pane)?.input;
+                let modifiers = keys::held_after(&key, pressed, modifiers);
+                input.modifiers = modifiers;
+                Some(keys::translate(
+                    pressed,
+                    &key,
+                    &code,
+                    location,
+                    modifiers,
+                    repeat,
+                    composing || input.composing,
+                ))
+            }) else {
+                return;
+            };
+            let Some(browser) = browser_host(pane) else {
+                return;
+            };
+            for event in translated.events {
+                browser.send_keyboard_event(Some(&keyboard_event(event)));
+            }
+            if let Some(text) = translated.commit {
+                browser.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&NO_RANGE), 0);
+            }
+        }
+        Request::Ime { pane, ime } => input_method(pane, ime),
+    }
+}
+
+/// CEF's "no range", for an input method's replacement range: its default,
+/// zero to zero, would replace at the start of the field.
+const NO_RANGE: Range = Range {
+    from: u32::MAX,
+    to: u32::MAX,
+};
+
+fn keyboard_event(event: keys::KeyboardEvent) -> KeyboardInputEvent {
+    KeyboardInputEvent {
+        type_: match event.kind {
+            KeyKind::RawKeyDown => KeyEventType::RAWKEYDOWN,
+            KeyKind::KeyUp => KeyEventType::KEYUP,
+            KeyKind::Char => KeyEventType::CHAR,
+        },
+        modifiers: event.modifiers,
+        dom_code: event.dom_code,
+        dom_key: event.dom_key,
+        windows_key_code: event.windows_key_code,
+        text: event.text,
+        unmodified_text: event.unmodified_text,
+        ..Default::default()
+    }
+}
+
+fn mouse_button(button: MouseButton) -> MouseButtonType {
+    match button {
+        MouseButton::Left => MouseButtonType::LEFT,
+        MouseButton::Middle => MouseButtonType::MIDDLE,
+        MouseButton::Right => MouseButtonType::RIGHT,
+        MouseButton::Back => MouseButtonType::BACK,
+        MouseButton::Forward => MouseButtonType::FORWARD,
+    }
+}
+
+/// A position in physical pixels as DIPs in the view, moved back by as much
+/// as a popup under it was moved to fit.
+fn view_point(state: &Pane, x: f32, y: f32) -> (f32, f32) {
+    let scale = scale_of(state);
+    let (x, y) = (x / scale, y / scale);
+    match &state.popup.rect {
+        Some(rect)
+            if state.popup.shown
+                && x >= rect.x as f32
+                && y >= rect.y as f32
+                && x < (rect.x + rect.width) as f32
+                && y < (rect.y + rect.height) as f32 =>
+        {
+            (
+                x - state.popup.shift.0 as f32,
+                y - state.popup.shift.1 as f32,
+            )
+        }
+        _ => (x, y),
+    }
+}
+
+fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
+    let Some(event) = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let (x, y) = view_point(state, x, y);
+        let input = &mut state.input;
+        let (type_, button, click_count) = match action {
+            Pointer::Move => (
+                MouseInputEventType::MOVE,
+                input
+                    .buttons
+                    .first()
+                    .copied()
+                    .map_or(MouseButtonType::NONE, mouse_button),
+                0,
+            ),
+            Pointer::Leave => (MouseInputEventType::LEAVE, MouseButtonType::NONE, 0),
+            Pointer::Press { button } => {
+                let now = Instant::now();
+                let count = match input.click {
+                    Some(last)
+                        if last.button == button
+                            && now.duration_since(last.at) <= DOUBLE_CLICK_TIME
+                            && (last.x - x).abs() <= DOUBLE_CLICK_DISTANCE
+                            && (last.y - y).abs() <= DOUBLE_CLICK_DISTANCE =>
+                    {
+                        last.count + 1
+                    }
+                    _ => 1,
+                };
+                input.click = Some(Click {
+                    button,
+                    at: now,
+                    x,
+                    y,
+                    count,
+                });
+                if !input.buttons.contains(&button) {
+                    input.buttons.push(button);
+                }
+                input.pressed_at = Some((x, y));
+                (MouseInputEventType::DOWN, mouse_button(button), count)
+            }
+            Pointer::Release { button } => {
+                input.buttons.retain(|held| *held != button);
+                let count = input
+                    .click
+                    .filter(|last| last.button == button)
+                    .map_or(1, |last| last.count);
+                (MouseInputEventType::UP, mouse_button(button), count)
+            }
+        };
+        Some(MouseInputEvent {
+            type_,
+            modifiers: keys::flags(input.modifiers, &input.buttons),
+            x,
+            y,
+            screen_x: x,
+            screen_y: y,
+            button,
+            click_count,
+            pointer_type: PointerType::MOUSE,
+            // Blink's id for the ordinary mouse pointer.
+            pointer_id: i32::MAX,
+            pressure: f32::NAN,
+            device_id: -1,
+            ..Default::default()
+        })
+    }) else {
+        return;
+    };
+    if let Some(browser) = browser_host(pane) {
+        browser.send_mouse_event(Some(&event));
+    }
+}
+
+/// The scroll distance of one wheel notch, in pixels: the UI's, which
+/// matches Servo's.
+const WHEEL_NOTCH: f32 = 76.0;
+
+fn wheel(pane: PaneId, x: f32, y: f32, dx: f32, dy: f32) {
+    let Some(event) = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let scale = scale_of(state);
+        let (x, y) = view_point(state, x, y);
+        Some(WheelInputEvent {
+            modifiers: keys::flags(state.input.modifiers, &state.input.buttons),
+            x,
+            y,
+            screen_x: x,
+            screen_y: y,
+            delta_x: dx / scale,
+            delta_y: dy / scale,
+            wheel_ticks_x: dx / WHEEL_NOTCH,
+            wheel_ticks_y: dy / WHEEL_NOTCH,
+            delta_units: GestureScrollUnits::PRECISE_PIXEL,
+            ..Default::default()
+        })
+    }) else {
+        return;
+    };
+    if let Some(browser) = browser_host(pane) {
+        browser.send_wheel_event(Some(&event));
+    }
+}
+
+fn input_method(pane: PaneId, ime: wire::Ime) {
+    let Some(was_composing) = with_host(|host| {
+        let input = &mut host.panes.get_mut(&pane)?.input;
+        let was = input.composing;
+        input.composing = matches!(&ime, wire::Ime::Preedit { text, .. } if !text.is_empty());
+        Some(was)
+    }) else {
+        return;
+    };
+    let Some(browser) = browser_host(pane) else {
+        return;
+    };
+    match ime {
+        wire::Ime::Preedit { text, selection } if !text.is_empty() => {
+            let length = text.encode_utf16().count() as u32;
+            let underline = CompositionUnderline {
+                range: Range {
+                    from: 0,
+                    to: length,
+                },
+                // Transparent takes the text's color.
+                color: 0,
+                background_color: 0,
+                thick: 0,
+                style: CompositionUnderlineStyle::SOLID,
+                ..Default::default()
+            };
+            let (from, to) = selection.unwrap_or((length, length));
+            browser.ime_set_composition(
+                Some(&CefString::from(text.as_str())),
+                Some(&[underline]),
+                Some(&NO_RANGE),
+                Some(&Range {
+                    from: from.min(length),
+                    to: to.min(length),
+                }),
+            );
+        }
+        wire::Ime::Commit { text } => {
+            browser.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&NO_RANGE), 0);
+        }
+        wire::Ime::Preedit { .. } | wire::Ime::Cancel if was_composing => {
+            browser.ime_cancel_composition();
+        }
+        wire::Ime::Preedit { .. } | wire::Ime::Cancel => {}
     }
 }
 
@@ -278,6 +578,10 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
                 targets: Vec::new(),
                 stopped: false,
                 copy_failures: 0,
+                input: Input::default(),
+                popup: Popup::default(),
+                cursor: wire::Cursor::Default,
+                text_input: None,
             },
         );
         true
@@ -376,25 +680,153 @@ fn quit() {
 fn release_targets(host: &mut Host, pane: &mut Pane) -> Option<u32> {
     let retired = pane.frames.retire();
     if let Some(Ok(blitter)) = host.blitter.as_mut() {
-        for target in pane.targets.drain(..) {
+        for target in pane.targets.drain(..).chain(pane.popup.image.take()) {
             blitter.destroy_target(target);
         }
     }
     retired
 }
 
+/// Physical pixels per DIP.
+fn scale_of(state: &Pane) -> f32 {
+    if state.scale.is_finite() && state.scale > 0.0 {
+        state.scale
+    } else {
+        1.0
+    }
+}
+
 // CEF callbacks, on the message loop.
+
+pub fn cursor_changed(pane: PaneId, cursor: wire::Cursor) {
+    let changed = with_host(|host| {
+        host.panes
+            .get_mut(&pane)
+            .is_some_and(|state| std::mem::replace(&mut state.cursor, cursor) != cursor)
+    });
+    if changed {
+        send(Event::Cursor { pane, cursor }, Vec::new());
+    }
+}
+
+/// A text field took the page's focus, or none has it.
+pub fn text_field(pane: PaneId, focused: bool) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.input.text_field = focused;
+            if !focused {
+                state.input.caret = None;
+                state.input.composing = false;
+            }
+        }
+    });
+    report_text_input(pane);
+}
+
+/// The composition's characters moved: the caret follows the last.
+pub fn composition_bounds(pane: PaneId, bounds: &[Rect]) {
+    let Some(last) = bounds.last() else { return };
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.input.caret = Some(Rect {
+                x: last.x + last.width,
+                width: 1,
+                ..last.clone()
+            });
+        }
+    });
+    report_text_input(pane);
+}
+
+/// Tells the UI where the focused text field's caret is, in physical
+/// pixels, when that changed.
+fn report_text_input(pane: PaneId) {
+    let changed = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let scale = scale_of(state);
+        let input = &state.input;
+        let caret = input.text_field.then(|| {
+            // Until a composition places it, the caret is about where the
+            // field was clicked, a line high.
+            let caret = input.caret.clone().unwrap_or_else(|| {
+                let (x, y) = input.pressed_at.unwrap_or_default();
+                Rect {
+                    x: x as i32,
+                    y: y as i32 - 8,
+                    width: 1,
+                    height: 16,
+                }
+            });
+            let physical = |value: i32| (value.max(0) as f32 * scale).round() as u32;
+            wire::Rect {
+                x: physical(caret.x),
+                y: physical(caret.y),
+                width: physical(caret.width).max(1),
+                height: physical(caret.height).max(1),
+            }
+        });
+        (state.text_input != caret).then(|| {
+            state.text_input = caret;
+            caret
+        })
+    });
+    if let Some(caret) = changed {
+        send(Event::TextInput { pane, caret }, Vec::new());
+    }
+}
+
+pub fn popup_shown(pane: PaneId, shown: bool) {
+    let released = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        state.popup.shown = shown;
+        if shown {
+            return None;
+        }
+        state.popup.rect = None;
+        state.popup.shift = (0, 0);
+        let image = state.popup.image.take();
+        if let (Some(image), Some(Ok(blitter))) = (image, host.blitter.as_mut()) {
+            blitter.destroy_target(image);
+        }
+        Some(())
+    });
+    // The view repaints without it.
+    if released.is_some()
+        && let Some(browser) = browser_host(pane)
+    {
+        browser.invalidate(PaintElementType::VIEW);
+    }
+}
+
+/// Where the popup is, in DIPs, moved to fit inside the view, as CEF's own
+/// windowless sample does: a list that would open past the view's bottom
+/// would otherwise be cut off.
+pub fn popup_rect(pane: PaneId, rect: &Rect) {
+    with_host(|host| {
+        let Some(state) = host.panes.get_mut(&pane) else {
+            return;
+        };
+        let scale = scale_of(state);
+        let view = |extent: u32| (extent as f32 / scale).floor() as i32;
+        let (width, height) = (view(state.size.width), view(state.size.height));
+        let fit = |start: i32, extent: i32, room: i32| start.min(room - extent).max(0);
+        let x = fit(rect.x, rect.width, width);
+        let y = fit(rect.y, rect.height, height);
+        state.popup.shift = (x - rect.x, y - rect.y);
+        state.popup.rect = Some(Rect {
+            x,
+            y,
+            ..rect.clone()
+        });
+    });
+}
 
 /// The view's size in device-independent pixels. Rounding up makes CEF's
 /// frames at least the pane's physical size; the UI crops the excess.
 pub fn view_size(pane: PaneId) -> (i32, i32, f32) {
     with_host(|host| {
         host.panes.get(&pane).map_or((1, 1, 1.0), |state| {
-            let scale = if state.scale.is_finite() && state.scale > 0.0 {
-                state.scale
-            } else {
-                1.0
-            };
+            let scale = scale_of(state);
             let dip = |extent: u32| ((extent.max(1) as f32 / scale).ceil() as i32).max(1);
             (dip(state.size.width), dip(state.size.height), scale)
         })
@@ -450,8 +882,8 @@ pub fn closed(pane: PaneId) {
 }
 
 /// Copies a painted frame into a free buffer of the pane's pool and tells
-/// the UI to present it.
-pub fn painted(pane: PaneId, dirty: &[Rect], info: &AcceleratedPaintInfo) {
+/// the UI to present it, or keeps a popup's frame to copy over the view's.
+pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPaintInfo) {
     let coded = wire::Size::new(
         info.extra.coded_size.width.max(0) as u32,
         info.extra.coded_size.height.max(0) as u32,
@@ -486,6 +918,22 @@ pub fn painted(pane: PaneId, dirty: &[Rect], info: &AcceleratedPaintInfo) {
         height: coded.height,
     };
 
+    if popup {
+        let kept = with_host(|host| {
+            let mut state = host.panes.remove(&pane)?;
+            let kept = keep_popup(host, &mut state, coded, &source);
+            host.panes.insert(pane, state);
+            Some(kept)
+        });
+        // The view repaints with it.
+        if kept == Some(true)
+            && let Some(browser) = browser_host(pane)
+        {
+            browser.invalidate(PaintElementType::VIEW);
+        }
+        return;
+    }
+
     let mut outgoing = Vec::new();
     with_host(|host| {
         let Some(mut state) = host.panes.remove(&pane) else {
@@ -507,6 +955,77 @@ pub fn painted(pane: PaneId, dirty: &[Rect], info: &AcceleratedPaintInfo) {
     for (event, fds) in outgoing {
         send(event, fds);
     }
+}
+
+/// Copies a popup's frame into an image of the host's own, which every
+/// view frame then has copied over it. Whether it was kept.
+fn keep_popup(
+    host: &mut Host,
+    state: &mut Pane,
+    coded: wire::Size,
+    source: &vk::Source<'_>,
+) -> bool {
+    if !state.popup.shown || state.hidden || state.closing || state.stopped {
+        return false;
+    }
+    let (Some(display), Some(Ok(blitter))) = (host.display.as_ref(), host.blitter.as_mut()) else {
+        // The first view frame opens the blitter; a popup opens from a view
+        // already painted.
+        return false;
+    };
+    let fits = state
+        .popup
+        .image
+        .as_ref()
+        .is_some_and(|image| image.width == coded.width && image.height == coded.height);
+    if !fits {
+        if let Some(image) = state.popup.image.take() {
+            blitter.destroy_target(image);
+        }
+        let compositor: Vec<u64> = display
+            .formats
+            .iter()
+            .filter(|format| format.fourcc == wire::DRM_FORMAT_ARGB8888)
+            .map(|format| format.modifier)
+            .collect();
+        let modifiers = blitter.shared_modifiers(&compositor);
+        match blitter.create_target(coded.width, coded.height, &modifiers) {
+            Ok(image) => state.popup.image = Some(image),
+            Err(message) => {
+                eprintln!("cagents-browser: can't keep a popup's frame: {message}");
+                return false;
+            }
+        }
+    }
+    let Some(image) = state.popup.image.as_mut() else {
+        return false;
+    };
+    let whole = [wire::Rect {
+        x: 0,
+        y: 0,
+        width: coded.width,
+        height: coded.height,
+    }];
+    match blitter.copy(source, image, &whole, None) {
+        Ok(()) => true,
+        Err(message) => {
+            eprintln!("cagents-browser: can't copy a popup's frame: {message}");
+            false
+        }
+    }
+}
+
+/// Where the popup goes in a view frame, in physical pixels.
+fn popup_placement(state: &Pane) -> Option<wire::Rect> {
+    let rect = state.popup.rect.as_ref().filter(|_| state.popup.shown)?;
+    let image = state.popup.image.as_ref()?;
+    let scale = scale_of(state);
+    Some(wire::Rect {
+        x: (rect.x.max(0) as f32 * scale).round() as u32,
+        y: (rect.y.max(0) as f32 * scale).round() as u32,
+        width: image.width,
+        height: image.height,
+    })
 }
 
 fn paint(
@@ -610,13 +1129,30 @@ fn paint(
         state.targets = targets;
     }
 
-    let Some(copy) = state.frames.paint(coded, dirty) else {
+    // While a popup is open each frame repaints what it covers, so every
+    // buffer has it; once it closes, the whole view repaints.
+    let popup = popup_placement(state);
+    let mut dirty = dirty.to_vec();
+    dirty.extend(popup);
+    let dirty = cagents_browser::frames::clip(&dirty, coded);
+    let Some(copy) = state.frames.paint(coded, &dirty) else {
         return;
     };
     let Some(pool) = state.frames.generation() else {
         return;
     };
-    match blitter.copy(source, &mut state.targets[copy.index], &copy.regions) {
+    let overlay = popup.and_then(|at| {
+        Some(vk::Overlay {
+            image: state.popup.image.as_ref()?,
+            at,
+        })
+    });
+    match blitter.copy(
+        source,
+        &mut state.targets[copy.index],
+        &copy.regions,
+        overlay,
+    ) {
         Ok(()) => {
             state.copy_failures = 0;
             outgoing.push((

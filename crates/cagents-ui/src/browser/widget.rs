@@ -120,6 +120,7 @@ type ErrorMapper<Message> = dyn Fn(BrowserError) -> Message + Send + Sync + 'sta
 pub struct BrowserWidget<'a, Message> {
     handle: &'a BrowserHandle,
     ime: Option<InputMethodState>,
+    cursor: Option<mouse::Interaction>,
     scale_factor: f32,
     ui_scale: f32,
     model_focused: bool,
@@ -146,6 +147,7 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         Self {
             handle,
             ime: None,
+            cursor: None,
             scale_factor: 1.0,
             ui_scale: 1.0,
             virtual_offset: 0.0,
@@ -189,6 +191,12 @@ impl<'a, Message> BrowserWidget<'a, Message> {
 
     pub fn input_method(mut self, ime: Option<InputMethodState>) -> Self {
         self.ime = ime;
+        self
+    }
+
+    /// The pointer's shape over the page, if the engine reports one.
+    pub fn cursor(mut self, cursor: Option<mouse::Interaction>) -> Self {
+        self.cursor = cursor;
         self
     }
 
@@ -616,7 +624,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         if tree.state.downcast_ref::<WidgetState>().cursor_inside {
-            mouse::Interaction::Pointer
+            self.cursor.unwrap_or(mouse::Interaction::Pointer)
         } else {
             mouse::Interaction::default()
         }
