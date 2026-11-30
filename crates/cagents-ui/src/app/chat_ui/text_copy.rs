@@ -1,8 +1,8 @@
 //! Logical message Copy reads canonical source pages off the UI thread.
 use super::*;
+use cagents_ui_transcript::chat_ui::text_copy::compatible;
 #[cfg(test)]
 pub(super) use cagents_ui_transcript::chat_ui::text_copy::isolated_context;
-use cagents_ui_transcript::chat_ui::text_copy::compatible;
 pub(super) use cagents_ui_transcript::chat_ui::text_copy::{
     CopyState, Intent, invalidate, write_shared_literal,
 };
@@ -424,12 +424,11 @@ impl Cagents {
             plan: plan.clone(),
         };
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                plan.read(&handle, || intent.is_current())
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result);
+            let result =
+                tokio::task::spawn_blocking(move || plan.read(&handle, || intent.is_current()))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result);
             Message::ChatUi(Action::FailureCopied(target, key, request, result))
         })
     }
@@ -441,9 +440,7 @@ impl Cagents {
         request: FailureRequest,
         result: Result<String, String>,
     ) -> Task<Message> {
-        if !request.intent.is_current()
-            || self.workspace.focused() != Some(target.card)
-        {
+        if !request.intent.is_current() || self.workspace.focused() != Some(target.card) {
             return Task::none();
         }
         let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -549,9 +546,7 @@ impl Cagents {
         request: Request,
         result: Result<String, String>,
     ) -> Task<Message> {
-        if !request.intent.is_current()
-            || self.workspace.focused() != Some(target.card)
-        {
+        if !request.intent.is_current() || self.workspace.focused() != Some(target.card) {
             return Task::none();
         }
         let Some(runtime) = self.chat_runtime_mut(target) else {

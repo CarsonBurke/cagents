@@ -5,8 +5,8 @@
 //! copy supersedes older ones, including reads still in flight, and a copy
 //! checks it is still the newest when its clipboard effect is polled, not
 //! only when its read is handled.
-use cagents::chat;
 use crate::design;
+use cagents::chat;
 use cagents_ui_kit::interaction;
 use cagents_ui_kit::ui_controls::{FadeText, Icon};
 use cosmic::app::Task;
@@ -108,8 +108,8 @@ fn current_context() -> Context {
     PROCESS.get_or_init(Context::default).clone()
 }
 
-/// Supersedes every copy in flight. A widget that writes its own selection
-/// calls this, so an older read cannot overwrite it.
+/// Supersedes every copy in flight. Call it before any clipboard write that
+/// does not go through an [`Intent`], so an older read cannot overwrite it.
 pub fn invalidate() {
     current_context().advance();
 }
@@ -152,7 +152,7 @@ impl Intent {
 
     /// Writes `text`, checked like [`Self::write_data`]. The effect retains
     /// the shared text and makes its string only when it writes.
-    pub fn write_shared<Message: Send + 'static>(self, text: Arc<str>) -> Task<Message> {
+    fn write_shared<Message: Send + 'static>(self, text: Arc<str>) -> Task<Message> {
         iced::Task::done(()).then(move |_| {
             if self.is_current() {
                 iced::clipboard::write(text.to_string()).map(cosmic::Action::App)
@@ -189,8 +189,9 @@ impl Intent {
     }
 }
 
-/// Writes `text` as a new copy, superseding older ones. A native code
-/// button retains immutable shared text, never a view-time `String`.
+/// Writes `text` as a new copy, superseding older ones. The caller retains
+/// immutable shared text, never a view-time `String`, and the string is made
+/// only when the write happens.
 pub fn write_shared_literal<Message: Send + 'static>(text: Arc<str>) -> Task<Message> {
     Intent::begin().write_shared(text)
 }
@@ -200,15 +201,17 @@ thread_local! {
     static TEST_CONTEXT: std::cell::RefCell<Option<Context>> = const { std::cell::RefCell::new(None) };
 }
 
-/// A test's own copy order, until it is dropped. Scope only UI event entry
-/// points; asynchronous work keeps the context its intent captured. The guard
-/// cannot move to another thread, and restores the order it replaced.
+/// Restores, when dropped, the copy order [`isolated_context`] replaced. It
+/// cannot move to another thread.
 #[cfg(any(test, feature = "test-support"))]
 pub struct TestContext {
     previous: Option<Context>,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// Gives this thread its own copy order until the guard is dropped. Scope only
+/// UI event entry points; asynchronous work keeps the context its intent
+/// captured.
 #[cfg(any(test, feature = "test-support"))]
 pub fn isolated_context() -> TestContext {
     TestContext {
