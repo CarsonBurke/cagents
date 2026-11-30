@@ -1,0 +1,2 @@
+#!/bin/bash
+exec strace -f -tt -e trace=connect,execve -e signal=none -o "$SPIKE_OUT/$SPIKE_LABEL.strace" "$(dirname "$0")/procmodel" "$@"

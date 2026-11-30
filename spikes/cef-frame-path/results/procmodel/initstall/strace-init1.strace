@@ -1,0 +1,334 @@
+3122869 21:27:46.835587 execve("/var/tmp/cagents-5557-spike/proto/target/release/procmodel", ["/var/tmp/cagents-5557-spike/prot"...], 0x7ffccdf33f60 /* 59 vars */) = 0
+3122912 21:27:47.234414 +++ exited with 0 +++
+3122913 21:27:47.235061 +++ exited with 0 +++
+3122914 21:27:47.235584 +++ exited with 0 +++
+3122910 21:27:47.235949 +++ exited with 0 +++
+3122911 21:27:47.236112 +++ exited with 0 +++
+3122909 21:27:47.236689 +++ exited with 0 +++
+3122908 21:27:47.236928 +++ exited with 0 +++
+3123109 21:27:49.346219 +++ exited with 0 +++
+3123110 21:27:49.346919 +++ exited with 0 +++
+3123111 21:27:49.347501 +++ exited with 0 +++
+3123107 21:27:49.347870 +++ exited with 0 +++
+3123108 21:27:49.348123 +++ exited with 0 +++
+3123106 21:27:49.348888 +++ exited with 0 +++
+3123104 21:27:49.349056 +++ exited with 0 +++
+3123115 21:27:49.376269 execve("/var/tmp/cagents-5557-spike/proto/target/release/cef-helper", ["/var/tmp/cagents-5557-spike/prot"..., "--type=zygote", "--no-zygote-sandbox", "--no-sandbox", "--v=1", "--enable-crash-reporter=,", "--change-stack-guard-on-fork=ena"..., "--user-data-dir=/var/tmp/cagents"..., "--locales-dir-path=/var/tmp/cage"..., "--log-severity=verbose", "--resources-dir-path=/var/tmp/ca"...], 0x55c529570a90 /* 61 vars */ <unfinished ...>
+3123116 21:27:49.380716 execve("/var/tmp/cagents-5557-spike/proto/target/release/cef-helper", ["/var/tmp/cagents-5557-spike/prot"..., "--type=zygote", "--no-sandbox", "--v=1", "--enable-crash-reporter=,", "--change-stack-guard-on-fork=ena"..., "--user-data-dir=/var/tmp/cagents"..., "--locales-dir-path=/var/tmp/cage"..., "--log-severity=verbose", "--resources-dir-path=/var/tmp/ca"...], 0x55c529570a90 /* 61 vars */) = 0
+3123115 21:27:49.390869 <... execve resumed>) = 0
+3123132 21:27:49.432241 connect(28, {sa_family=AF_UNIX, sun_path="/run/dbus/system_bus_socket"}, 29) = 0
+3123132 21:27:49.435583 connect(31, {sa_family=AF_UNIX, sun_path="/tmp/dbus-yDNfVbB5lQ"}, 22) = 0
+3123117 21:27:49.443479 connect(34, {sa_family=AF_UNIX, sun_path="/var/tmp/cagents-5557-spike/proto/out/initstall/session/runtime/spike-cef"}, 76) = 0
+3123144 21:27:49.527813 +++ exited with 0 +++
+3123145 21:27:49.528457 +++ exited with 0 +++
+3123146 21:27:49.529060 +++ exited with 0 +++
+3123142 21:27:49.529436 +++ exited with 0 +++
+3123143 21:27:49.529620 +++ exited with 0 +++
+3123141 21:27:49.530178 +++ exited with 0 +++
+3123138 21:27:49.531415 +++ exited with 0 +++
+3123147 21:27:49.547817 connect(37, {sa_family=AF_UNIX, sun_path="/tmp/dbus-yDNfVbB5lQ"}, 22) = 0
+3123298 21:27:50.414417 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f4402f25590 /* 0 vars */) = 0
+3123298 21:27:50.418897 +++ exited with 1 +++
+3123303 21:27:50.484124 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f4402f25590 /* 0 vars */) = 0
+3123303 21:27:50.487515 +++ exited with 1 +++
+3123333 21:27:50.786846 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f4402f25590 /* 0 vars */) = 0
+3123333 21:27:50.788725 +++ exited with 1 +++
+3123342 21:27:50.852721 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f4402f25590 /* 0 vars */) = 0
+3123342 21:27:50.854260 +++ exited with 1 +++
+3123366 21:27:51.090233 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f4402f25590 /* 0 vars */) = 0
+3123366 21:27:51.091549 +++ exited with 1 +++
+3123370 21:27:51.151600 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f4402f25590 /* 0 vars */) = 0
+3123370 21:27:51.153144 +++ exited with 1 +++
+3123382 21:27:51.264948 execve("/var/tmp/cagents-5557-spike/proto/target/release/cef-helper", ["/var/tmp/cagents-5557-spike/prot"..., "--type=utility", "--utility-sub-type=network.mojom"..., "--lang=en-GB", "--service-sandbox-type=none", "--no-sandbox", "--render-node-override=/dev/dri/"..., "--enable-crash-reporter=,", "--change-stack-guard-on-fork=ena"..., "--user-data-dir=/var/tmp/cagents"..., "--locales-dir-path=/var/tmp/cage"..., "--log-severity=verbose", "--resources-dir-path=/var/tmp/ca"..., "--shared-files=v8_context_snapsh"..., "--metrics-shmem-handle=4,i,14892"..., "--field-trial-handle=3,i,1659567"..., "--enable-features=DefaultANGLEVu"..., "--disable-features=WaylandFracti"..., "--variations-seed-version", "--pseudonymization-salt-handle=7"..., "--trace-process-track-uuid=31907"..., "--log-file=/var/tmp/cagents-5557"..., "--v=1"], 0x55c529570a90 /* 61 vars */) = 0
+3123406 21:27:51.461911 connect(18, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4860::8888", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.462611 connect(18, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.464449 connect(19, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.465450 connect(20, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123431 21:27:51.483035 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f4402f25590 /* 0 vars */) = 0
+3123431 21:27:51.486993 +++ exited with 1 +++
+3123406 21:27:51.487940 connect(18, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400a:80d::200e", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.488883 connect(19, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("142.250.73.142")}, 16) = 0
+3123406 21:27:51.490966 connect(26, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400a:80d::200e", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:51.500065 connect(24, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.504074 connect(20, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.506107 connect(27, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.523916 connect(19, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400e:c06::66", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.524403 connect(20, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400e:c06::8a", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.524838 connect(24, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400e:c06::8b", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.525253 connect(28, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400e:c06::71", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.525618 connect(29, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("108.177.98.113")}, 16) = 0
+3123406 21:27:51.526026 connect(30, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("108.177.98.102")}, 16) = 0
+3123406 21:27:51.526357 connect(31, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("108.177.98.139")}, 16) = 0
+3123406 21:27:51.526594 connect(32, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("108.177.98.101")}, 16) = 0
+3123406 21:27:51.527008 connect(33, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("108.177.98.100")}, 16) = 0
+3123406 21:27:51.527406 connect(34, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("108.177.98.138")}, 16) = 0
+3123406 21:27:51.528831 connect(19, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400e:c06::66", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123437 21:27:51.571490 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f4402f25590 /* 0 vars */) = 0
+3123437 21:27:51.573227 +++ exited with 1 +++
+3123406 21:27:51.611867 connect(20, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.612521 connect(24, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.613170 connect(27, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.660597 connect(19, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400e:c06::66", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:51.697271 connect(29, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.698971 connect(30, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.700003 connect(31, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.704985 connect(20, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("140.82.113.3")}, 16) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:51.711773 connect(19, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("140.82.113.3")}, 16) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:51.712467 connect(20, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400e:c06::66", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:51.715470 connect(26, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("140.82.113.3")}, 16) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:51.718426 connect(27, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.719230 connect(29, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.719927 connect(30, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:51.721477 connect(33, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4827:7700::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.721981 connect(34, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4826:7700::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.722509 connect(35, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4828:7700::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.722977 connect(36, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:482c:7700::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.723858 connect(37, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:482d:7700::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.724939 connect(38, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4829:7700::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.725980 connect(39, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:482b:7700::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.726545 connect(40, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:482a:7700::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.727305 connect(41, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("142.251.153.119")}, 16) = 0
+3123406 21:27:51.727880 connect(42, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("142.251.152.119")}, 16) = 0
+3123406 21:27:51.728511 connect(43, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("142.251.154.119")}, 16) = 0
+3123406 21:27:51.729374 connect(44, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("142.251.156.119")}, 16) = 0
+3123406 21:27:51.729831 connect(45, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("142.251.155.119")}, 16) = 0
+3123406 21:27:51.730446 connect(46, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("142.251.157.119")}, 16) = 0
+3123406 21:27:51.730917 connect(47, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("142.251.151.119")}, 16) = 0
+3123406 21:27:51.732193 connect(48, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("142.251.150.119")}, 16) = 0
+3123406 21:27:51.735911 connect(33, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4827:7700::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.752624 connect(31, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4827:7700::", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:51.758280 connect(27, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400a:80c::200e", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:51.759128 connect(29, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("142.250.73.110")}, 16) = 0
+3123406 21:27:51.762309 connect(27, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400a:80c::200e", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123133 21:27:51.808318 connect(153, {sa_family=AF_UNIX, sun_path="/run/pcscd/pcscd.comm"}, 24) = 0
+3123524 21:27:51.885074 +++ exited with 0 +++
+3123521 21:27:51.888989 +++ exited with 0 +++
+3123522 21:27:51.890979 +++ exited with 0 +++
+3123523 21:27:51.891767 +++ exited with 0 +++
+3123519 21:27:51.892218 +++ exited with 0 +++
+3123520 21:27:51.892467 +++ exited with 0 +++
+3123518 21:27:51.893154 +++ exited with 0 +++
+3123563 21:27:52.218064 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f43f87d6590 /* 0 vars */) = 0
+3123563 21:27:52.220469 +++ exited with 1 +++
+3123406 21:27:52.258931 connect(26, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.259580 connect(29, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.260380 connect(30, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.269138 connect(28, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.269901 connect(35, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.270520 connect(36, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.280175 connect(26, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4e8:0:b05b::f", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.280467 connect(30, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("24.244.21.15")}, 16) = 0
+3123406 21:27:52.280871 connect(26, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4e8:0:b05b::f", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.292409 connect(28, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2600:1900:4110:86f::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.292688 connect(29, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("34.104.35.123")}, 16) = 0
+3123406 21:27:52.293088 connect(28, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2600:1900:4110:86f::", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123566 21:27:52.309397 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f43f87d6590 /* 0 vars */) = 0
+3123566 21:27:52.311161 +++ exited with 1 +++
+3123591 21:27:52.631259 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f43f87d6590 /* 0 vars */) = 0
+3123591 21:27:52.632936 +++ exited with 1 +++
+3123406 21:27:52.658220 connect(25, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4860::8888", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.695334 connect(35, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.695833 connect(36, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.696326 connect(37, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.697177 connect(37, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.697570 connect(38, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.698054 connect(39, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.704243 connect(35, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8002::215", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.704516 connect(36, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8001::215", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.704736 connect(37, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8003::215", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.704957 connect(39, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8000::215", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.705175 connect(40, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.109.215")}, 16) = 0
+3123406 21:27:52.705421 connect(41, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.110.215")}, 16) = 0
+3123406 21:27:52.705624 connect(42, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.108.215")}, 16) = 0
+3123406 21:27:52.705953 connect(43, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.111.215")}, 16) = 0
+3123603 21:27:52.711849 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f43f87d6590 /* 0 vars */) = 0
+3123603 21:27:52.713760 +++ exited with 1 +++
+3123406 21:27:52.721962 connect(35, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8001::154", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.722236 connect(36, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8003::154", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.722438 connect(37, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8002::154", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.722659 connect(39, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8000::154", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.722908 connect(40, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.109.133")}, 16) = 0
+3123406 21:27:52.723131 connect(41, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.108.133")}, 16) = 0
+3123406 21:27:52.723363 connect(42, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.111.133")}, 16) = 0
+3123406 21:27:52.723580 connect(43, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.110.133")}, 16) = 0
+3123406 21:27:52.726508 connect(35, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8002::215", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:52.731553 connect(38, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8002::215", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:52.733517 connect(40, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8002::215", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:52.738462 connect(41, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8001::154", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:52.740499 connect(43, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8002::215", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:52.742719 connect(45, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8002::215", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:52.743571 connect(47, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8002::215", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:52.746525 connect(50, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.747362 connect(51, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.748527 connect(52, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.773303 connect(62, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.774113 connect(64, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:52.774857 connect(65, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123190 21:27:52.782821 +++ exited with 0 +++
+3123163 21:27:52.786611 +++ exited with 0 +++
+3123406 21:27:52.797814 connect(62, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8000::154", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.798087 connect(64, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8003::154", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.798330 connect(71, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8002::154", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.798592 connect(72, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8001::154", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.798816 connect(73, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.111.133")}, 16) = 0
+3123406 21:27:52.799039 connect(74, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.109.133")}, 16) = 0
+3123406 21:27:52.799224 connect(75, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.108.133")}, 16) = 0
+3123406 21:27:52.799594 connect(76, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("185.199.110.133")}, 16) = 0
+3123406 21:27:52.882707 connect(100, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8002::215", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:52.902270 connect(120, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2606:50c0:8002::215", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123658 21:27:53.182730 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f43f87d6590 /* 0 vars */) = 0
+3123658 21:27:53.186433 +++ exited with 1 +++
+3123670 21:27:53.311882 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f43f87d6590 /* 0 vars */) = 0
+3123670 21:27:53.315494 +++ exited with 1 +++
+3123701 21:27:53.670317 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f43f87d6590 /* 0 vars */) = 0
+3123701 21:27:53.672060 +++ exited with 1 +++
+3123713 21:27:53.739036 execve("/usr/bin/nvidia-modprobe", ["/usr/bin/nvidia-modprobe"], 0x7f43f87d6590 /* 0 vars */) = 0
+3123713 21:27:53.741367 +++ exited with 1 +++
+3123406 21:27:53.851782 connect(32, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4860::8888", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:53.852392 connect(32, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:53.853918 connect(37, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:53.855075 connect(38, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:53.860586 connect(39, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:53.862086 connect(40, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:53.863705 connect(42, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:27:53.878102 connect(32, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4841:400::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:53.878511 connect(43, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4847:400::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:53.878759 connect(44, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4846:400::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:53.879003 connect(45, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4843:400::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:53.879215 connect(46, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4844:400::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:53.879444 connect(47, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4840:400::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:53.879637 connect(48, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4845:400::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:53.879862 connect(49, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4842:400::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:53.880086 connect(50, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("172.217.112.4")}, 16) = 0
+3123406 21:27:53.880305 connect(51, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("172.217.119.4")}, 16) = 0
+3123406 21:27:53.880501 connect(52, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("172.217.117.4")}, 16) = 0
+3123406 21:27:53.880728 connect(53, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("172.217.114.4")}, 16) = 0
+3123406 21:27:53.880914 connect(54, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("172.217.116.4")}, 16) = 0
+3123406 21:27:53.881081 connect(55, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("172.217.113.4")}, 16) = 0
+3123406 21:27:53.881277 connect(56, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("172.217.118.4")}, 16) = 0
+3123406 21:27:53.881527 connect(57, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("172.217.115.4")}, 16) = 0
+3123406 21:27:53.883881 connect(32, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4841:400::", &sin6_addr), sin6_scope_id=0}, 28) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:53.889165 connect(29, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("140.82.113.22")}, 16) = -1 EINPROGRESS (Operation now in progress)
+3123406 21:27:54.425619 connect(42, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4841:400::", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:54.859753 connect(38, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4860::8888", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3124199 21:27:57.164812 +++ exited with 0 +++
+3124195 21:27:57.175332 +++ exited with 0 +++
+3124198 21:27:57.202808 +++ exited with 0 +++
+3124202 21:27:57.202843 +++ exited with 0 +++
+3124196 21:27:57.202856 +++ exited with 0 +++
+3124197 21:27:57.202942 +++ exited with 0 +++
+3124193 21:27:57.203083 +++ exited with 0 +++
+3124194 21:27:57.206845 +++ exited with 0 +++
+3124191 21:27:57.206888 +++ exited with 0 +++
+3124233 21:27:57.341963 +++ exited with 0 +++
+3124228 21:27:57.342516 +++ exited with 0 +++
+3124229 21:27:57.346933 +++ exited with 0 +++
+3124237 21:27:57.347017 +++ exited with 0 +++
+3124231 21:27:57.347029 +++ exited with 0 +++
+3124227 21:27:57.347042 +++ exited with 0 +++
+3124226 21:27:57.347049 +++ exited with 0 +++
+3124230 21:27:57.350506 +++ exited with 0 +++
+3124220 21:27:57.350537 +++ exited with 0 +++
+3123406 21:27:57.365205 connect(36, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4860::8888", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:27:57.365566 connect(36, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2607:f8b0:400a:80c::200e", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:28:02.718703 connect(37, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4860::8888", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:28:10.492966 connect(37, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4860::8888", &sin6_addr), sin6_scope_id=0}, 28) = 0
+3123406 21:28:10.495004 connect(37, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:28:10.496118 connect(38, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:28:10.497275 connect(39, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("127.0.0.53")}, 16) = 0
+3123406 21:28:10.518668 connect(37, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("140.82.114.5")}, 16) = -1 EINPROGRESS (Operation now in progress)
+3123673 21:28:12.631171 +++ exited with 0 +++
+3123653 21:28:12.631374 +++ exited with 0 +++
+3123651 21:28:12.631384 +++ exited with 0 +++
+3123486 21:28:12.631392 +++ exited with 0 +++
+3123485 21:28:12.631399 +++ exited with 0 +++
+3123484 21:28:12.631407 +++ exited with 0 +++
+3123483 21:28:12.631414 +++ exited with 0 +++
+3123482 21:28:12.631422 +++ exited with 0 +++
+3123480 21:28:12.631430 +++ exited with 0 +++
+3123654 21:28:12.631577 +++ exited with 0 +++
+3123645 21:28:12.631590 +++ exited with 0 +++
+3123489 21:28:12.631598 +++ exited with 0 +++
+3123475 21:28:12.631606 +++ exited with 0 +++
+3123644 21:28:12.631780 +++ exited with 0 +++
+3123490 21:28:12.631795 +++ exited with 0 +++
+3123641 21:28:12.635887 +++ exited with 0 +++
+3123458 21:28:12.652155 +++ exited with 0 +++
+3123451 21:28:12.652186 +++ exited with 0 +++
+3123531 21:28:12.658950 +++ exited with 0 +++
+3123529 21:28:12.658985 +++ exited with 0 +++
+3123505 21:28:12.658994 +++ exited with 0 +++
+3123503 21:28:12.659004 +++ exited with 0 +++
+3123502 21:28:12.659012 +++ exited with 0 +++
+3123501 21:28:12.659020 +++ exited with 0 +++
+3123498 21:28:12.659027 +++ exited with 0 +++
+3123496 21:28:12.659034 +++ exited with 0 +++
+3123530 21:28:12.659046 +++ exited with 0 +++
+3123494 21:28:12.659104 +++ exited with 0 +++
+3123492 21:28:12.659113 +++ exited with 0 +++
+3123468 21:28:12.660993 +++ exited with 0 +++
+3123471 21:28:12.661126 +++ exited with 0 +++
+3123464 21:28:12.661143 +++ exited with 0 +++
+3123460 21:28:12.661151 +++ exited with 0 +++
+3123497 21:28:12.661159 +++ exited with 0 +++
+3123499 21:28:12.661166 +++ exited with 0 +++
+3123462 21:28:12.661173 +++ exited with 0 +++
+3123465 21:28:12.661378 +++ exited with 0 +++
+3123488 21:28:12.664910 +++ exited with 0 +++
+3123454 21:28:12.665371 +++ exited with 0 +++
+3123467 21:28:12.665390 +++ exited with 0 +++
+3123450 21:28:12.665398 +++ exited with 0 +++
+3123406 21:28:12.692254 +++ exited with 0 +++
+3123402 21:28:12.692710 +++ exited with 0 +++
+3123403 21:28:12.712089 +++ exited with 0 +++
+3123432 21:28:12.732915 +++ exited with 0 +++
+3123413 21:28:12.733199 +++ exited with 0 +++
+3123430 21:28:12.733215 +++ exited with 0 +++
+3123411 21:28:12.733223 +++ exited with 0 +++
+3123410 21:28:12.733231 +++ exited with 0 +++
+3123409 21:28:12.733238 +++ exited with 0 +++
+3123405 21:28:12.733245 +++ exited with 0 +++
+3123404 21:28:12.733266 +++ exited with 0 +++
+3123395 21:28:12.733283 +++ exited with 0 +++
+3123393 21:28:12.733291 +++ exited with 0 +++
+3123429 21:28:12.743455 +++ exited with 0 +++
+3123382 21:28:12.743528 +++ exited with 0 +++
+3123159 21:28:12.789634 +++ exited with 0 +++
+3123134 21:28:12.798922 +++ exited with 0 +++
+3123128 21:28:12.799394 +++ exited with 0 +++
+3123160 21:28:12.800294 +++ exited with 0 +++
+3127214 21:28:12.804446 +++ exited with 0 +++
+3123117 21:28:12.828530 +++ exited with 0 +++
+3123389 21:28:18.153940 +++ exited with 0 +++
+3123387 21:28:18.153984 +++ exited with 0 +++
+3123154 21:28:18.153992 +++ exited with 0 +++
+3123132 21:28:18.154003 +++ exited with 0 +++
+3123156 21:28:18.154009 +++ exited with 0 +++
+3123153 21:28:18.154015 +++ exited with 0 +++
+3123148 21:28:18.154026 +++ exited with 0 +++
+3123418 21:28:18.154062 +++ exited with 0 +++
+3123392 21:28:18.154069 +++ exited with 0 +++
+3123391 21:28:18.154075 +++ exited with 0 +++
+3123152 21:28:18.154081 +++ exited with 0 +++
+3123131 21:28:18.154091 +++ exited with 0 +++
+3123129 21:28:18.154238 +++ exited with 0 +++
+3123125 21:28:18.154250 +++ exited with 0 +++
+3123114 21:28:18.154256 +++ exited with 0 +++
+3123724 21:28:18.154295 +++ exited with 0 +++
+3123446 21:28:18.154304 +++ exited with 0 +++
+3123147 21:28:18.154314 +++ exited with 0 +++
+3123130 21:28:18.154322 +++ exited with 0 +++
+3123124 21:28:18.154329 +++ exited with 0 +++
+3123725 21:28:18.154336 +++ exited with 0 +++
+3123420 21:28:18.154350 +++ exited with 0 +++
+3123421 21:28:18.154585 +++ exited with 0 +++
+3123385 21:28:18.154603 +++ exited with 0 +++
+3123390 21:28:18.154613 +++ exited with 0 +++
+3123151 21:28:18.158768 +++ exited with 0 +++
+3123150 21:28:18.158813 +++ exited with 0 +++
+3123135 21:28:18.158820 +++ exited with 0 +++
+3123133 21:28:18.158826 +++ exited with 0 +++
+3123149 21:28:18.185362 +++ exited with 0 +++
+3122869 21:28:18.185406 +++ exited with 0 +++
+3123116 21:28:18.195636 +++ exited with 0 +++
+3123115 21:28:18.195878 +++ exited with 0 +++

@@ -1,0 +1,12 @@
+#!/bin/bash
+# Untraced control for the initialize stall. PM_DGPU=suspended waits until the
+# discrete GPU has runtime-suspended; PM_DGPU=active holds its render node open
+# for the whole run so it can't suspend. Records the state at launch.
+d=$(readlink -f /sys/class/drm/renderD128/device)
+if [ "$PM_DGPU" = active ]; then
+    exec 3<>/dev/dri/renderD128
+else
+    for i in $(seq 60); do [ "$(cat $d/power/runtime_status)" = suspended ] && break; sleep 1; done
+fi
+echo "$PM_DGPU: $(cat $d/power/runtime_status)" >"$SPIKE_OUT/$SPIKE_LABEL.dgpu"
+"$(dirname "$0")/procmodel" "$@"

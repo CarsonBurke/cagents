@@ -1,0 +1,28 @@
+# Throwaway prototype for issue #5557: the CEF OSR frame path on macOS
+# (IOSurface -> one Metal blit). Its own workspace, outside the product graph.
+[package]
+name = "cef-osr-mac"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "pm"
+path = "src/main.rs"
+
+[[bin]]
+name = "pm-helper"
+path = "src/bin/helper.rs"
+
+[dependencies]
+cef = { version = "=158.0.0", default-features = false }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSEvent"] }
+objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+objc2-io-surface = "0.3"
+
+[profile.release]
+debug = 1

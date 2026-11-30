@@ -1,0 +1,8 @@
+renderD128 PCI_ID=1002:7480  Advanced Micro Devices, Inc. [AMD/ATI] Navi 33 [Radeon RX 7600/7600 XT/7600M XT/7600S/7700S / PRO W7600] (rev c1) runtime_status=active autosuspend_delay_ms=5000 control=auto
+renderD129 PCI_ID=1002:15BF  Advanced Micro Devices, Inc. [AMD/ATI] Phoenix1 (rev c2) runtime_status=active autosuspend_delay_ms= control=on
+open renderD128 from suspended: 2.096119691 s
+open renderD128 while active: .067574299 s
+open renderD128 from suspended: 2.114191797 s
+open renderD128 while active: .061665960 s
+open renderD128 from suspended: 2.137984653 s
+open renderD128 while active: .048229948 s

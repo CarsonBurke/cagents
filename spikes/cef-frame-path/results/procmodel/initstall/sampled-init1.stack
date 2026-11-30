@@ -1,0 +1,21 @@
+
+This GDB supports auto-downloading debuginfo from the following URLs:
+  <https://debuginfod.fedoraproject.org/>
+Enable debuginfod for this session? (y or [n]) [answered N; input not from terminal]
+Debuginfod has been disabled.
+To make this setting permanent, add 'set debuginfod enabled off' to .gdbinit.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib64/libthread_db.so.1".
+0x00007f1cf6288462 in __syscall_cancel_arch () from /lib64/libc.so.6
+warning: Missing auto-load script at offset 0 in section .debug_gdb_scripts
+of file /var/tmp/cagents-5557-spike/proto/target/release/procmodel.
+Use `info auto-load python-scripts [REGEXP]' to list them.
+
+Thread 1 (Thread 0x7f1cf3f07480 (LWP 3156050) "procmodel"):
+#0  0x00007f1cf6288462 in __syscall_cancel_arch () at /lib64/libc.so.6
+#1  0x00007f1cf627c75c in __internal_syscall_cancel () at /lib64/libc.so.6
+#2  0x00007f1cf627c7a4 in __syscall_cancel () at /lib64/libc.so.6
+#3  0x00007f1cf62f6077 in open64 () at /lib64/libc.so.6
+#4  0x00007f1cfa770090 in ??? () at /var/tmp/cagents-5557-spike/proto/target/release/libcef.so
+#5  0x0000000000000000 in ??? ()
+[Inferior 1 (process 3156050) detached]

@@ -1,0 +1,14 @@
+binary: cagents-ui 0.2.4+local.cf5aa63a2 release install, 233833912 bytes
+runs of '/var/tmp/cagents-install-local/0.2.4+local.cf5aa63a2/cagents-0.2.4+local.cf5aa63a2/bin/cagents-ui --version' (wall s, max RSS KiB); the first may be cold:
+0.15 27892
+0.06 28452
+0.01 28696
+0.01 28668
+0.01 28788
+0.01 28812
+0.01 28900
+0.01 28700
+for comparison, the spike's cef-helper (8313904 bytes) with no arguments:
+0.12 62108
+0.05 62752
+0.08 62616

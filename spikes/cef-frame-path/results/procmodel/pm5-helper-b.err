@@ -1,0 +1,5 @@
+[2365583:2365612:1129/205041.665617:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.GlobalShortcuts”
+[2365583:2365612:1129/205041.665672:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.Settings”
+[2365645:2365645:1129/205042.018126:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+[pm] one_card: 9 processes, PSS 493 MiB, USS 308 MiB, GPU vram 44 MiB gtt 23 MiB
+[pm] all_visible: 13 processes, PSS 663 MiB, USS 440 MiB, GPU vram 93 MiB gtt 71 MiB

@@ -1,0 +1,22 @@
+# Cards for the process-model runs, in opening order. The first five are the
+# 5-card set. Mostly developer sites, with some same-site pairs.
+https://github.com/servo/servo
+https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API
+https://docs.rs/tokio/latest/tokio/
+https://en.wikipedia.org/wiki/Chromium_(web_browser)
+https://news.ycombinator.com/
+https://react.dev/learn
+https://crates.io/crates/serde
+https://stackoverflow.com/questions/11227809
+https://www.rust-lang.org/
+https://tailwindcss.com/docs/installation
+https://vercel.com/
+https://github.com/chromiumembedded/cef/issues
+https://en.wikipedia.org/wiki/Wayland_(protocol)
+https://developer.mozilla.org/en-US/docs/Web/CSS/grid
+https://docs.python.org/3/library/asyncio.html
+https://nextjs.org/docs
+https://www.npmjs.com/package/react
+https://svelte.dev/
+https://linear.app/
+https://www.figma.com/

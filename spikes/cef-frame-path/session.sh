@@ -103,9 +103,10 @@ fi
 while read -r label rest; do
     case $label in ''|'#'*) continue ;; esac
     echo "[session] scenario $label: $rest"
+    limit=$(grep -o 'SPIKE_TIMEOUT=[0-9]*' <<<"$rest" | cut -d= -f2 || true)
     # shellcheck disable=SC2086
     env SPIKE_LABEL="$label" SPIKE_OUT="$out" SPIKE_W="$width" SPIKE_H="$height" $rest \
-        timeout -k 5 90 "$exe" >"$out/$label.out" 2>"$out/$label.err" || echo "[session] $label exited $?"
+        timeout -k 5 "${limit:-90}" "$exe" >"$out/$label.out" 2>"$out/$label.err" || echo "[session] $label exited $?"
     grep '^SPIKE_RESULT' "$out/$label.out" >>"$out/results.jsonl" || echo "[session] $label: no result"
     sleep 1
 done <"$scenarios"

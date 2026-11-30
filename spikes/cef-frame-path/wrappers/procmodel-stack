@@ -1,0 +1,11 @@
+#!/bin/bash
+# Samples the browser's threads while CEF initialize is still running (no
+# child processes yet), to find what the occasional multi-second stall waits on.
+"$(dirname "$0")/procmodel" "$@" &
+pid=$!
+for i in 1 2 3 4 5; do
+    sleep 0.45
+    pgrep -P "$pid" >/dev/null && break
+    gdb -p "$pid" -batch -ex "set pagination off" -ex "thread apply all bt 25" >"$SPIKE_OUT/$SPIKE_LABEL.stack$i" 2>&1
+done
+wait "$pid"
