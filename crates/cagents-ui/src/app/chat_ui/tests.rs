@@ -28821,6 +28821,12 @@ fn prompts_held_by_a_confirmed_update_go_once_it_stops_holding_them() {
         ..session("held", Disposition::Interrupted)
     }]);
     let mut job = awaiting(&confirmation);
+    let poll = review_ready(&mut app, job.clone());
+    drop(app.update(poll));
+    assert!(
+        !app.update_holds_turns(id),
+        "a review nobody has confirmed holds nothing"
+    );
     job.phase = UpdatePhase::WaitingForIdle;
     let poll = review_ready(&mut app, job.clone());
     drop(app.update(poll));
@@ -28874,7 +28880,25 @@ fn prompts_held_by_a_confirmed_update_go_once_it_stops_holding_them() {
         "still saved to go after the reopen"
     );
 
+    // Asked again after it began holding them, the same update still holds
+    // them until it is installed or given up.
+    job.phase = UpdatePhase::AwaitingConfirmation;
+    job.confirmation = Some(confirmation.clone());
+    drop(
+        app.update(Message::UpdateUi(crate::app::update_ui::Action::Polled(
+            Some(job.id.clone()),
+            Ok(Some(job.clone())),
+        ))),
+    );
+    let asked_again = chat_runtime(&app, card);
+    assert!(
+        asked_again.commands.in_flight().is_none(),
+        "a renewed review sends nothing"
+    );
+    assert!(asked_again.update_holds);
+
     job.phase = UpdatePhase::Failed;
+    job.confirmation = None;
     drop(
         app.update(Message::UpdateUi(crate::app::update_ui::Action::Polled(
             Some(job.id.clone()),

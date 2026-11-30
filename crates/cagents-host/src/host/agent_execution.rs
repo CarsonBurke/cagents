@@ -602,11 +602,6 @@ fn start_with_interrupt(
         });
         return Ok((Start::Queued { behind }, target));
     }
-    // A confirmed update holds it, unsent and durable, for the daemon that
-    // serves after the update; that daemon's courier starts it in order.
-    if mailbox::defers_for_update(host) {
-        return Ok((Start::Queued { behind: None }, None));
-    }
     if agent.closed {
         return Err("The agent is closed".into());
     }
@@ -618,6 +613,13 @@ fn start_with_interrupt(
             announce(host, &registry);
         }
         return Err(refusal);
+    }
+    // A confirmed update holds it, unsent and durable, for whichever daemon
+    // serves after the update; that daemon's courier starts it in order. An
+    // automation's run is not the courier's to start, and the update waits
+    // for an accepted one, so it goes now rather than hold the update.
+    if mailbox::defers_for_update(host) && !matches!(agent.origin, Origin::Automation { .. }) {
+        return Ok((Start::Queued { behind: None }, None));
     }
     let current = |agent| Accepted {
         agent,
@@ -671,7 +673,18 @@ pub(super) fn start_queued(
         if defers(&accepted) {
             continue;
         }
-        let Some(started) = mailbox::with_control(host, || start(host, &accepted)) else {
+        // A confirmed update's drain holds the courier's prompts, which the
+        // next daemon starts, but not an automation's accepted run: the
+        // update waits for that one, so holding it would hold the update.
+        let started = if matches!(accepted.agent.origin, Origin::Automation { .. }) {
+            mailbox::with_open_control(host, || {
+                (!mailbox::refuses_for_update(host)).then(|| start(host, &accepted))
+            })
+            .flatten()
+        } else {
+            mailbox::with_control(host, || start(host, &accepted))
+        };
+        let Some(started) = started else {
             break;
         };
         if let Err(error) = started {

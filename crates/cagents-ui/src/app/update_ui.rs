@@ -1123,9 +1123,14 @@ impl Cagents {
     /// confirmation until it is installed or given up.
     fn update_held_turns(&self) -> Option<&HashSet<crate::model::TerminalId>> {
         let job = self.update_ui.job.as_ref()?;
+        // A confirmed update can ask again, after it has started holding
+        // turns: they stay held until it is installed or given up.
         matches!(
             job.phase,
-            UpdatePhase::WaitingForIdle | UpdatePhase::ClosingWindows | UpdatePhase::Installing
+            UpdatePhase::AwaitingConfirmation
+                | UpdatePhase::WaitingForIdle
+                | UpdatePhase::ClosingWindows
+                | UpdatePhase::Installing
         )
         .then_some(())?;
         self.update_ui
@@ -1149,6 +1154,14 @@ impl Cagents {
                     self.update_ui.held_turns = Some((job.id.clone(), held_turns(confirmation)));
                 }
             }
+            // Asked again after confirming, the same update keeps what it
+            // holds; a review never confirmed holds nothing.
+            UpdatePhase::AwaitingConfirmation
+                if self
+                    .update_ui
+                    .held_turns
+                    .as_ref()
+                    .is_some_and(|(held_by, _)| *held_by == job.id) => {}
             _ => self.update_ui.held_turns = None,
         }
     }

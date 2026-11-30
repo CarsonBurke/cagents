@@ -183,7 +183,7 @@ pub fn update(
         && !remote_waits_for_idle(&remote)
     {
         return Err(io::Error::other(format!(
-            "{name}'s installed cagents cannot be asked to wait for its conversations from here. Update it without --wait-for-idle to interrupt and resume their turns, or update on {name} itself.",
+            "{name}'s installed cagents cannot be asked to wait for its conversations from here. Update it without --wait-for-idle to interrupt and resume their turns, or update from the cagents app on {name}.",
             name = device.name
         )));
     }

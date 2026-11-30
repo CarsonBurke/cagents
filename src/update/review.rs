@@ -766,7 +766,7 @@ mod tests {
             "{output}"
         );
         assert!(
-            output.contains("queued prompts are sent after the update, in order"),
+            output.contains("withdraws the prompts queued behind it, unsent"),
             "{output}"
         );
     }

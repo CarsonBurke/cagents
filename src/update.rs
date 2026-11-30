@@ -1310,7 +1310,9 @@ fn drive_terminal_review_with(
     // The review the person confirmed. A renewal it still covers, by the same
     // rule the worker uses to keep an approval, needs no second answer.
     let mut confirmed: Option<impact::Preview> = None;
-    let deadline = Instant::now() + Duration::from_secs(45 * 60);
+    // The worker gives a confirmed wait for turns up to its own limit, and
+    // then needs time to install; follow it that long.
+    let deadline = Instant::now() + Duration::from_secs(45 * 60) + confirmation::DRAIN_LIMIT;
     let mut finishing_message_shown = false;
     #[cfg(target_os = "macos")]
     let mut tried_interrupted_installation = false;

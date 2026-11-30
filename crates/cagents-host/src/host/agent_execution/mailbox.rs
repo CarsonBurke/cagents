@@ -251,7 +251,8 @@ pub(in crate::host) fn refuses_for_update(host: &SharedHost) -> bool {
 
 /// Why an agent did not take a message as a run yet: a confirmed update
 /// holds it. The courier hands it over once the update is installed.
-const UPDATE_HOLDS: &str = "a cagents update holds new turns until it installs, and the agent then takes it as its next run";
+const UPDATE_HOLDS: &str =
+    "a cagents update holds new turns until it ends, and the agent then takes it as its next run";
 
 /// Leaves a message as `post` does, and has an agent cagents hosts take it as
 /// its next run: now, reopening its conversation if its process ended, or

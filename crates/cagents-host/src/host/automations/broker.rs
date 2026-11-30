@@ -275,7 +275,7 @@ impl Handle {
             return Ok(previous);
         }
         let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
-        if agent_execution::mailbox::defers_for_update(&host) {
+        if agent_execution::mailbox::refuses_for_update(&host) {
             return Err(service::Error::UpdateInProgress);
         }
         let (automation, identity) = self
@@ -599,8 +599,11 @@ impl Handle {
         let Some(_control) = control.try_shared() else {
             return Ok(Some(Duration::from_millis(250)));
         };
+        // A confirmed update's drain leaves automations running: their
+        // accepted runs are what the update waits for. Only its launch fence
+        // holds them.
         if crate::host::client::ensure_control_open(host).is_err()
-            || agent_execution::mailbox::defers_for_update(host)
+            || agent_execution::mailbox::refuses_for_update(host)
         {
             // The updater takes the launch fence before draining control
             // admission. Leave scheduled claims, slot retries and precheck

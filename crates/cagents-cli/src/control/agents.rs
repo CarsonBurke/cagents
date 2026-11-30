@@ -1772,7 +1772,7 @@ fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> St
         Start::Queued { behind: None }
             if cagents::device::selected().is_none() && cagents::instance::update_drains() =>
         {
-            "; a cagents update holds it, unsent, until it installs, then it starts".into()
+            "; a cagents update holds it, unsent, until the update ends, then it starts".into()
         }
         Start::Queued { behind } => {
             let ahead = match behind {

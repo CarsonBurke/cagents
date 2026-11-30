@@ -4,7 +4,7 @@ const CONFIRMATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 /// How long an update confirmed to wait for turns to finish holds new turns
 /// at most. Turns still finishing then leave the update uninstalled, which
 /// its record says with their names, and the held work goes on.
-const DRAIN_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+pub(super) const DRAIN_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// How long a waiting update pauses before it reads its decision and the
 /// conversations it would stop again. Half a second is too short for a
@@ -633,7 +633,7 @@ fn finishing_message(preview: &impact::Preview) -> String {
 fn drain_expired(preview: &impact::Preview, limit: Duration) -> UpdateError {
     let finishing = preview
         .finishing_summary()
-        .unwrap_or_else(|| "Conversations were still finishing their work".into());
+        .unwrap_or_else(|| "conversations were still finishing their work".into());
     let minutes = limit.as_secs() / 60;
     let waited = if minutes.is_multiple_of(60) {
         let hours = minutes / 60;
@@ -642,7 +642,7 @@ fn drain_expired(preview: &impact::Preview, limit: Duration) -> UpdateError {
         format!("{minutes} minutes")
     };
     invalid(format!(
-        "Update not installed: {finishing} after {waited}. Nothing was interrupted, and the work held for the update goes on. Update again to interrupt them, or once they finish."
+        "Update not installed: after {waited}, {finishing}. Nothing was interrupted, and work held for the update is sent now. Update again to interrupt them, or once they finish."
     ))
 }
 

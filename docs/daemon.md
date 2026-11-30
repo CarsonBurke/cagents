@@ -340,10 +340,13 @@ Codex servers keep their process, active turn, and approvals. By default the
 update interrupts other native providers' active turns and resumes their saved
 conversations on the new daemon; an agent's interrupted run ends as stopped,
 and the agent then takes its queued prompts in order. Choosing to wait instead
-lets each turn finish first. From confirmation until the new daemon serves,
-new turns are held rather than started: prompts sent to a conversation the
-update replaces wait in its queue, and agent follow-ups wait in their mailbox;
-new agent launches are refused until the update ends.
+lets each turn finish first. From confirmation, new turns are held rather
+than started: prompts sent to a conversation the update replaces wait in its
+queue, and agent follow-ups wait in their agent's queue; new agent launches are
+refused until the update ends. Once the update starts saving windows and
+installing, the daemon accepts no new agent prompts, and `agent send` says to
+try again when the update finishes. Automations keep running until then, since
+the update waits for the runs they have already accepted.
 Held work starts once, in order, on whichever daemon serves next, including the
 current one when the update fails or is cancelled. Accepted agent launches and
 automation prechecks must settle first. While anything blocks the
