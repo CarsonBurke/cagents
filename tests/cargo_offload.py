@@ -2697,6 +2697,24 @@ class RemoteRun(unittest.TestCase):
                 self.assertTrue(lock.is_file())
                 self.assertTrue(Path(f"{lock}.queue").is_file())
 
+    def test_cargo_starts_only_once_the_leases_trim_has_ended(self):
+        with FixtureDirectory() as scope:
+            base = Path(scope.name, "slot-0")
+            (base / "src").mkdir(parents=True)
+            trimming = open(base / "trimming", "a")
+            self.addCleanup(trimming.close)
+            fcntl.flock(trimming, fcntl.LOCK_EX)
+            child = self.agent(scope, "run", str(base), ".", "cargo", "check",
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            child.stdin.write(json.dumps({"environment": {}, "tools": {
+                "build-host": "print('started', flush=True)", "memory-capped": ""}}).encode() + b"\n")
+            child.stdin.flush()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                child.wait(timeout=1.5)
+            fcntl.flock(trimming, fcntl.LOCK_UN)
+            self.assertEqual(child.stdout.read().decode().strip(), "started")
+            self.assertEqual(child.wait(timeout=HANG_GUARD), 0)
+
     def test_the_remote_launch_runs_the_build_host_it_was_sent(self):
         with FixtureDirectory() as scope:
             base = Path(scope.name, "slot-0")
@@ -2829,10 +2847,30 @@ class RemoteRun(unittest.TestCase):
                 fcntl.flock(rustc, fcntl.LOCK_EX)
                 lease, lines = self.lease(base, budget=0)
                 self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+                # It trims while the sources are sent; a command waits for it
+                # to end before Cargo starts, as here.
+                with open(slot / "trimming", "a") as trimming:
+                    fcntl.flock(trimming, fcntl.LOCK_SH)
             self.assertFalse(stale.exists())
             self.assertTrue(compiling.exists())
             # What it moved out goes in the background.
             wait_until(lambda: not any((slot / "evicted").iterdir()))
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
+    def test_near_the_floor_a_lease_trims_before_it_hands_out_the_slot(self):
+        free = shutil.disk_usage(tempfile.gettempdir()).free // 2**30
+        if free < 4:
+            self.skipTest("too little free space to place a floor below it")
+        with self.slots() as base:
+            slot = Path(base, "slot-0")
+            (slot / "owner").parent.mkdir(parents=True)
+            (slot / "owner").write_text("key\n")
+            stale = incremental_session(slot, "stale-1", age=3600)
+            # Within TRIM_ALONGSIDE of the floor.
+            lease, lines = self.lease(base, slots=1, floor=free - 2, budget=0)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            self.assertFalse(stale.exists())
             lease.stdin.close()
             self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
 
@@ -2856,7 +2894,14 @@ class RemoteRun(unittest.TestCase):
                 leased = incremental_session(Path(base, "slot-2"), "leased-1", age=60)
                 lease, lines = self.lease(base, slots=3, floor=floor, budget=0)
                 self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
+                # Far enough above the floor, the trims go on alongside the
+                # sources' copy, and Cargo waits for them.
+                with open(Path(base, "slot-1", "trimming"), "a") as trimming:
+                    fcntl.flock(trimming, fcntl.LOCK_SH)
                 self.assertFalse(mine.exists())
+                # The other slots' trim, which Cargo does not wait for, goes on.
+                if pressed:
+                    wait_until(lambda: not idle.exists())
                 self.assertEqual(idle.exists(), not pressed)
                 self.assertTrue(leased.exists())
                 lease.stdin.close()
