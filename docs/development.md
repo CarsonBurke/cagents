@@ -1514,10 +1514,11 @@ for the Unix sockets tests bind under it and emptied before the next command
 there. A HOST test lane leaves about 12 MB. The runtime directory meets the
 ancestry, home and socket constraints in the HOST recipe below. It exists
 while the host has a login session for the user, which the connection itself
-provides. Without one, temporary files fall back to the slot. If a Git marker
-encloses the selected temporary directory, `test` stops with status 78 and
-names the marker. Other commands still run there. Cargo shares its locked
-registry and Git caches and the toolchain with other builds on the host.
+provides. Without a safe runtime root, the gate refuses to run tests with
+status 78. It names a Git marker when one encloses the selected path.
+Compile-only commands can use scratch storage in the slot itself. Cargo
+shares its locked registry and Git caches and the toolchain with other builds
+on the host.
 
 ### Compilation jobs and shared build directories
 
@@ -2054,15 +2055,14 @@ build stops the command before the tests run. CLI and UI lanes do not build it.
 This also works for narrow HOST library tests. An explicitly supplied helper
 variable is preserved, for qualifications that prepare their own matched binary.
 
-Through the gate, which is how a hosted agent runs it, there is no base to
-choose. The build host gives each slot a short, private `TMPDIR` such as
-`/run/user/1000/cof/cagents-0`, which is within the socket budget and outside
-the home and any `.git`, and which the slot's next command clears. It is in
-the runtime directory, which is memory on fw16, unlike the disk-backed base a
-local run uses: the slot holds one command's files at a time. If that
-directory isn't private to you, the slot falls back to its own `tmp` under
-`~/.cache`, which is too long for the socket budget and inside the home, where
-the bundled-skill tests below refuse to install.
+The build host gives each offload slot a short, private `TMPDIR` such as
+`/run/user/1000/cof/cagents-0`, which the slot's next command clears.
+The runtime directory is memory-backed on fw16 and holds one command's
+temporary files per slot. If the runtime path is unavailable, private
+ownership cannot be verified, or the path is too long or under a home or Git
+checkout, the gate refuses to run tests. Give the build host a short, private
+`XDG_RUNTIME_DIR` outside those locations. Compile-only commands may use
+the slot's own `tmp` under `~/.cache` when the runtime directory is unavailable.
 
 The ordinary HOST command needs no environment setup:
 

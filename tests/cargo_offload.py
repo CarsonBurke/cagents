@@ -87,7 +87,7 @@ def setUpModule():
         for the first time while the suite runs adds one."""
         temporary_directory = agent_function("temporary_directory")
         with patch.dict(os.environ, {"CAGENTS_OFFLOAD_TEMPORARY_ROOT": str(root)}):
-            return {os.path.basename(temporary_directory(str(slot))) for slot in
+            return {os.path.basename(temporary_directory(str(slot), create=False)) for slot in
                     Path("~/.cache/cagents-offload").expanduser().glob("*/slot-*")}
 
     before = {root: names(root) for root in roots}
@@ -698,6 +698,20 @@ class TemporaryDirectory(unittest.TestCase):
             self.assertRegex(long, r"/[0-9a-f]{6}-2$")
             self.assertEqual(os.stat(short).st_mode & 0o777, 0o700)
 
+    def test_tests_refuse_a_runtime_inside_the_passwd_home_before_creation(self):
+        temporary_directory = offload_agent()["temporary_directory"]
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root, "account")
+            runtime = home / "run"
+            runtime.mkdir(parents=True, mode=0o700)
+            settings = {"HOME": str(Path(root, "changed-home")), "XDG_RUNTIME_DIR": str(runtime)}
+            with patch.dict(os.environ, settings, clear=True), patch.object(
+                pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))
+            ):
+                with self.assertRaisesRegex(ValueError, "inside a protected home"):
+                    temporary_directory("/cache/repo/slot-0", tests=True)
+            self.assertFalse((runtime / "cof").exists())
+
     def test_another_users_directory_is_not_used(self):
         temporary_directory = self.scope()
         with tempfile.TemporaryDirectory() as root:
@@ -940,7 +954,8 @@ ulimit -Sn 256
 exec env -i HOME="$HOME" PATH="$STAND_IN_HOST_PATH" CARGO_HOME="$HOME/.cargo" \
     RUSTUP_HOME="$RUSTUP_HOME" CARGO_BUILD_BUILD_DIR="$HOME/build{workspace-root}/target" \
     CAGENTS_BUILD_SCOPE=0 CAGENTS_BUILD_LOCK="$HOME/shares.lock" CAGENTS_BUILD_SLOTS="${STAND_IN_SHARES:-4}" \
-    CAGENTS_OFFLOAD_TEMPORARY_ROOT="$HOME/cof" sh -c "$*"
+    XDG_RUNTIME_DIR="${STAND_IN_RUNTIME-}" \
+    CAGENTS_OFFLOAD_TEMPORARY_ROOT="${STAND_IN_TEMPORARY_ROOT-}" sh -c "$*"
 """
 
 
@@ -949,6 +964,11 @@ class StandInHost(unittest.TestCase):
     """A tiny crate built through the gate on a stand-in build host."""
 
     def setUp(self):
+        # The stand-in build host selects its own short scratch root,
+        # independently of the caller's TMPDIR, as a remote host does.
+        scratch = FixtureDirectory(prefix="", dir="/var/tmp")
+        self.addCleanup(scratch.close)
+        self.host_temporary_root = Path(scratch.name).resolve()
         self.scope = FixtureDirectory(prefix="cagents-offload-")
         self.addCleanup(self.scope.close)
         self.root = Path(self.scope.name)
@@ -1007,6 +1027,7 @@ class StandInHost(unittest.TestCase):
             # Builds here run in place, never in a scope of this host's.
             "CAGENTS_BUILD_SCOPE": "0",
             "CAGENTS_BUILD_REMOTE": "stand-in",
+            "STAND_IN_TEMPORARY_ROOT": str(self.host_temporary_root),
             "CAGENTS_BUILD_REMOTE_SLOTS": "2",
             "CAGENTS_BUILD_SEED": "0",
             "CAGENTS_BUILD_FREE_FLOOR_GIB": "0",
@@ -1166,7 +1187,7 @@ fn bounded_allocation() {
             "CARGO_HOME": self.host_home / ".cargo", "RUSTUP_HOME": self.env["RUSTUP_HOME"],
             "CARGO_BUILD_BUILD_DIR": f"{self.host_home}/build{{workspace-root}}/target",
             "CAGENTS_BUILD_SCOPE": "0", "CAGENTS_BUILD_LOCK": self.host_home / "shares.lock",
-            "CAGENTS_BUILD_SLOTS": "4", "CAGENTS_OFFLOAD_TEMPORARY_ROOT": self.host_home / "cof",
+            "CAGENTS_BUILD_SLOTS": "4", "CAGENTS_OFFLOAD_TEMPORARY_ROOT": self.host_temporary_root,
         }
         shell.write_text("#!/bin/sh\n"
                          f"cd {shlex.quote(str(self.host_home))}\n"
@@ -1989,10 +2010,30 @@ fn bounded_allocation() {
         self.assertFalse((slot / "src/extra.rs").exists())
         self.assertTrue((slot / "target").is_dir())
 
+    def test_unavailable_runtime_refuses_tests_before_using_the_in_home_slot(self):
+        runtime = self.host_temporary_root / "absent"
+        env = self.remote_env() | {
+            "STAND_IN_RUNTIME": str(runtime),
+            "STAND_IN_TEMPORARY_ROOT": "",
+        }
+        slot = self.host_home / ".cache/cagents-offload/crate/slot-0"
+        result = self.gate_run("test", env=env)
+        self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+        self.assertIn("no safe temporary directory for offloaded tests", result.stderr)
+        self.assertIn("XDG_RUNTIME_DIR on the build host", result.stderr)
+        self.assertIn(str(runtime / "cof"), result.stderr)
+        self.assertIn("No such file or directory", result.stderr)
+        self.assertTrue(slot.is_dir())
+        self.assertFalse((slot / "tmp").exists())
+
+        for arguments in [("check",), ("test", "--no-run")]:
+            with self.subTest(arguments=arguments):
+                result = self.gate_run(*arguments, env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((slot / "tmp").is_dir())
+
     def test_temporary_files_go_in_the_slot_and_do_not_outlive_the_next_command(self):
-        # The stand-in host's private temporary root; on a real host it is
-        # /var/tmp/cof-<uid>.
-        tmp = self.host_home / "cof"
+        tmp = self.host_temporary_root
         (self.crate / "build.rs").write_text(textwrap.dedent(f"""
             fn main() {{
                 let dir = std::env::temp_dir();

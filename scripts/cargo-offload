@@ -911,7 +911,7 @@ sys.modules[layout.__name__] = layout
 exec(compile({_layout_source!r}, "cargo_build_layout.py", "exec"), layout.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
 ''' + r'''
-import base64, fcntl, glob, hashlib, json, marshal, os, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
+import base64, fcntl, glob, hashlib, json, marshal, os, pwd, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
 DIRECTORIES_MARKER = "cargo-offload-directories "
 
@@ -928,34 +928,63 @@ def until_closed(then):
 def say(*words):
     print(*words, flush=True)
 
-def temporary_directory(slot):
-    """A short private directory for the slot's temporary files, or one in
-    the slot when the short one is unsafe. Tests bind Unix sockets several
-    levels under it, within 108 bytes, so the HOST fixtures want a base of at
-    most 28 bytes (docs/development.md). As in that document's recipe, it is
-    in the user's runtime directory, outside Git checkouts and the home
-    directory as recovery fixtures require. A host test lane leaves about
-    12 MB there, which the next command in the slot removes."""
-    # The variable is for tests standing in for the build host; ssh does not
-    # pass it on.
+def temporary_directory(slot, *, tests=False, create=True):
+    """Choose a slot's scratch directory. Test fixtures require a short,
+    physical path outside account/provider homes and Git checkouts."""
+    # The override is for tests standing in for the build host. SSH does not
+    # forward it.
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    private = os.environ.get("CAGENTS_OFFLOAD_TEMPORARY_ROOT") or os.path.join(runtime, "cof")
-    try:
-        os.mkdir(private, 0o700)
-    except FileExistsError:
-        pass
-    except OSError:
-        return os.path.join(slot, "tmp")
-    status = os.lstat(private)
-    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
-        return os.path.join(slot, "tmp")
+    override = os.environ.get("CAGENTS_OFFLOAD_TEMPORARY_ROOT")
+    private = override or os.path.join(runtime, "cof")
     index = os.path.basename(slot).removeprefix("slot-")
     path = os.path.join(private, os.path.basename(os.path.dirname(slot)) + "-" + index)
-    if len(path) > 28:
-        # A long repository name: a short digest of the slot keeps the base
-        # within the fixtures' budget.
+    if len(os.fsencode(path)) > 28:
+        # Use a short digest of a long repository name.
         digest = hashlib.sha256(os.fsencode(slot)).hexdigest()[:6]
         path = os.path.join(private, f"{digest}-{index}")
+
+    try:
+        if tests:
+            if path != os.path.realpath(path):
+                raise ValueError("the path must be absolute and have no symlink components")
+            homes = [pwd.getpwuid(uid).pw_dir for uid in {os.getuid(), os.geteuid()}]
+            homes += [os.environ[name] for name in ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")
+                      if os.environ.get(name)]
+            for home in homes:
+                resolved = os.path.realpath(home)
+                if os.path.commonpath([path, resolved]) == resolved:
+                    raise ValueError(f"the path is inside a protected home ({home})")
+            if not override:
+                status = os.stat(runtime)
+                if (not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid()
+                        or stat.S_IMODE(status.st_mode) != 0o700):
+                    raise ValueError(f"{runtime} must be a private directory owned by this user")
+            if marker := enclosing_checkout(path):
+                raise ValueError(f"enclosing Git marker {marker}")
+            if len(os.fsencode(path)) > 28:
+                raise ValueError("the path exceeds the 28-byte fixture socket budget")
+        if create:
+            try:
+                os.mkdir(private, 0o700)
+            except FileExistsError:
+                pass
+        try:
+            status = os.lstat(private)
+        except FileNotFoundError:
+            if not create and os.path.isdir(os.path.dirname(private)):
+                return path
+            raise
+        if (not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid()
+                or stat.S_IMODE(status.st_mode) != 0o700):
+            raise ValueError(f"{private} must be a private directory owned by this user")
+    except (KeyError, OSError, ValueError) as error:
+        if tests:
+            raise ValueError(
+                f"no safe temporary directory for offloaded tests at {path}: {error}; "
+                "provide a short, private XDG_RUNTIME_DIR on the build host "
+                "outside account/provider homes and Git checkouts"
+            ) from error
+        return os.path.join(slot, "tmp")
     return path
 
 
@@ -2086,7 +2115,7 @@ if command == "lease":
     # first slot that frees.
     # Tests cannot run faithfully under a stray Git marker; the caller learns
     # of one before waiting for a slot.
-    marker = enclosing_checkout(temporary_directory(os.path.join(base, "slot-0")))
+    marker = enclosing_checkout(temporary_directory(os.path.join(base, "slot-0"), create=False))
     if marker:
         say("marker", json.dumps(marker))
     announced = False
@@ -2642,14 +2671,15 @@ elif command in ("run", "run-client"):
         fcntl.flock(trimming, fcntl.LOCK_SH)
     os.chdir(os.path.join(base, "src", directory))
     environment = dict(os.environ, **environment)
-    # Temporary files go in a directory of this slot's own, rather than in
-    # the host's /tmp, which others use: temporary_directory puts it in the
-    # runtime directory, which is memory on a systemd host such as fw16, or
-    # in the slot when that is unsafe or unavailable. The path stays short:
-    # tests bind Unix sockets under it, whose paths are limited to 108 bytes.
-    # The slot runs one command at a time, so whatever the last one left
-    # there is stale.
-    environment["TMPDIR"] = temporary = temporary_directory(base)
+    # The slot runs one command at a time. Tests require scratch storage
+    # outside the account home with enough room for nested Unix sockets.
+    try:
+        environment["TMPDIR"] = temporary = temporary_directory(
+            base, tests=request.get("runs_tests", False))
+    except ValueError as error:
+        print(f"cargo-offload: {error}", file=sys.stderr, flush=True)
+        # The cancellation watcher can be blocked reading buffered stdin.
+        os._exit(78)
     # What the command starts is this build's, whichever session it moves to.
     environment[SLOT_MARK] = os.path.realpath(base)
     clear(temporary)
@@ -3273,7 +3303,7 @@ class Offload:
 
     def tests_there(self):
         """Whether the command runs tests on the build host."""
-        return self.plan.subcommand in ("test", "bench")
+        return self.plan.subcommand in ("test", "bench") and not self.plan.no_run
 
     def refuse_marker(self, marker):
         # Tests that check Git ancestry would fail there for a reason
@@ -3378,7 +3408,7 @@ class Offload:
         """What kind of command leases the slot, by which the build host
         judges how long one like it holds a slot: Cargo's subcommand, its
         lane's memory shares, and whether it runs tests there."""
-        runs = self.tests_there() and not self.plan.no_run
+        runs = self.tests_there()
         return f"{self.plan.subcommand}:{self.shares}{':run' if runs else ''}"
 
     def try_lease(self, base, top, deadline):
@@ -3621,6 +3651,7 @@ class Offload:
         mappings = mapped()
         request = {"environment": environment, "generation": self.slot_generation,
                    "operation": self.held_operation,
+                   "runs_tests": self.tests_there(),
                    "core_dumps": self.environment.get("CAGENTS_BUILD_REMOTE_CORE_DUMPS") == "1",
                    "metadata": [[plan.toolchain] if plan.toolchain else [], metadata_options],
                    # The files, as sent, that what Cargo says of the workspace
