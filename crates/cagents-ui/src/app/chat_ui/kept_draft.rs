@@ -1089,12 +1089,12 @@ mod tests {
         snapshot.queued_messages = vec![queued("q-1", "queued with the provider")];
         handle.publish_snapshot_for_test(snapshot);
         if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
-            runtime.followups.push(Followup {
-                id: 0,
-                text: "held for the next turn".into(),
-                preview: "held for the next turn".into(),
-                attachments: Vec::new(),
-            });
+            runtime.followups.push(Followup::new(
+                0,
+                "held for the next turn".into(),
+                Vec::new(),
+                None,
+            ));
         }
         write(&mut app, card, "still writing");
 

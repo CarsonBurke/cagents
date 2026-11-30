@@ -1304,12 +1304,12 @@ fn image_loading_only_subscribes_recent_visible_images_and_explicit_older_reques
     assert!(images::subscriptions(runtime).is_empty());
 }
 fn followup(id: u64, text: &str, paths: &[&str]) -> Followup {
-    Followup {
+    Followup::new(
         id,
-        text: text.into(),
-        preview: prompt::queue_preview(text),
-        attachments: paths.iter().map(Attachment::file).collect(),
-    }
+        text.into(),
+        paths.iter().map(Attachment::file).collect(),
+        None,
+    )
 }
 
 /// An image whose receipt names nothing, which no draft can save.
@@ -1635,12 +1635,7 @@ fn combined_followup_attachment_limit_keeps_both_messages_editable() {
     let attachments = (0..8)
         .map(|index| Attachment::file(format!("{index}.png")))
         .collect::<Vec<_>>();
-    runtime.followups = vec![Followup {
-        id: 0,
-        text: "first".into(),
-        preview: "first".into(),
-        attachments: attachments.clone(),
-    }];
+    runtime.followups = vec![Followup::new(0, "first".into(), attachments.clone(), None)];
     runtime.replace_draft(text_editor::Content::with_text("second"));
     runtime.attach([PathBuf::from("extra.png")]);
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
@@ -8558,12 +8553,12 @@ fn native_composer_up_keeps_whitespace_drafts_out_of_queue_take_back() {
         write(&mut app, card, &text);
         let target = chat_runtime(&app, card).target;
         let runtime = app.chat_runtime_mut(target).unwrap();
-        runtime.followups.push(Followup {
-            id: 1,
-            text: "waiting follow-up".into(),
-            preview: "waiting follow-up".into(),
-            attachments: Vec::new(),
-        });
+        runtime.followups.push(Followup::new(
+            1,
+            "waiting follow-up".into(),
+            Vec::new(),
+            None,
+        ));
         runtime
             .composer
             .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
@@ -28930,7 +28925,7 @@ fn prompts_saved_by_an_update_go_once_their_conversation_reopens() {
         card,
         vec![crate::model::UpdateHeldPrompt {
             text: "held over the update".into(),
-            attachments: Vec::new(),
+            ..Default::default()
         }],
     );
     drop(app.dispatch_queued(target));
@@ -28940,10 +28935,400 @@ fn prompts_saved_by_an_update_go_once_their_conversation_reopens() {
         .in_flight()
         .expect("the saved prompt goes once nothing holds it");
     assert_eq!(pending.sent.as_deref(), Some("held over the update"));
+    assert_eq!(
+        app.persistent_workspace().chat_update_held[&card].len(),
+        1,
+        "on its way, it is still saved, as it may not arrive"
+    );
+    settle(&mut app, card, Ok(()));
+    assert!(chat_runtime(&app, card).followups.is_empty());
     assert!(
         !app.persistent_workspace()
             .chat_update_held
             .contains_key(&card),
-        "sent, it is no longer saved to send again"
+        "taken, it is no longer saved to send again"
+    );
+}
+
+/// `card`'s conversation as the reader's messages `said` and a reply to
+/// each, idle with its latest messages in view, `changed` as a test needs.
+fn show_said(
+    app: &mut Cagents,
+    card: CardId,
+    said: &[(&str, &str)],
+    changed: impl FnOnce(&mut chat::Snapshot),
+) {
+    let handle = chat_runtime(app, card).handle().unwrap().clone();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.busy = false;
+    snapshot.history_loading = false;
+    snapshot.has_earlier = false;
+    snapshot.has_later = false;
+    snapshot.items = said
+        .iter()
+        .flat_map(|(id, text)| {
+            [
+                test_support::said(id, chat::Role::User, *text),
+                test_support::said(&format!("{id}-reply"), chat::Role::Assistant, "Done."),
+            ]
+        })
+        .map(Arc::new)
+        .collect();
+    changed(&mut snapshot);
+    show_chat_snapshot_for_test(app, card, snapshot);
+}
+
+/// Prompts an update held in `card`'s conversation after its message
+/// `last`, as the window that held them saved them.
+fn held_after(
+    app: &Cagents,
+    card: CardId,
+    last: &str,
+    texts: &[&str],
+) -> Vec<crate::model::UpdateHeldPrompt> {
+    let anchor =
+        crate::model::HeldPromptAnchor::new(&chat_runtime(app, card).session, Some(last.into()))
+            .expect("a started conversation has its provider's identity");
+    texts
+        .iter()
+        .map(|text| crate::model::UpdateHeldPrompt {
+            text: (*text).into(),
+            attachments: Vec::new(),
+            anchor: Some(anchor.clone()),
+        })
+        .collect()
+}
+
+/// A window sends prompts an update held, and closes before it saves that
+/// it has. The window after finds them already sent, together with what
+/// was written there, after the message they were held behind, and does
+/// not send them again.
+#[test]
+fn held_prompts_a_closed_window_sent_are_not_sent_again() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    let held = held_after(&app, card, "u-1", &["first", "second"]);
+    show_said(
+        &mut app,
+        card,
+        &[("u-1", "Start"), ("u-2", "first\nsecond\nwritten after")],
+        |_| {},
+    );
+    app.chat_ui.held_for_update.insert(card, held);
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert!(
+        runtime.commands.in_flight().is_none(),
+        "nothing is sent again"
+    );
+    assert!(runtime.followups.is_empty());
+    assert!(
+        !app.persistent_workspace()
+            .chat_update_held
+            .contains_key(&card),
+        "nor saved to send"
+    );
+}
+
+/// Held prompts the conversation shows only before the message they were
+/// held behind were not sent: those are earlier messages reading the same.
+/// They go, once.
+#[test]
+fn held_prompts_the_conversation_lacks_are_sent_once() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    let said = [("u-0", "first\nsecond"), ("u-1", "Again?")];
+    show_said(&mut app, card, &said, |_| {});
+    app.chat_ui
+        .held_for_update
+        .insert(card, held_after(&app, card, "u-1", &["first", "second"]));
+    drop(app.dispatch_queued(target));
+    let pending = chat_runtime(&app, card)
+        .commands
+        .in_flight()
+        .expect("the conversation does not have them after where they were held");
+    assert_eq!(pending.sent.as_deref(), Some("first\nsecond"));
+    let saved = app.persistent_workspace();
+    assert!(
+        saved.chat_update_held[&card]
+            .iter()
+            .all(|prompt| prompt.anchor.is_some()),
+        "on their way, they are saved with where they were held"
+    );
+    settle(&mut app, card, Ok(()));
+    drop(app.dispatch_queued(target));
+    assert!(
+        chat_runtime(&app, card).commands.in_flight().is_none(),
+        "sent once"
+    );
+    assert!(
+        !app.persistent_workspace()
+            .chat_update_held
+            .contains_key(&card)
+    );
+}
+
+/// Held prompts the provider already holds in its own queue were sent.
+#[test]
+fn held_prompts_the_provider_queued_are_not_sent_again() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    let held = held_after(&app, card, "u-1", &["first", "second"]);
+    show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
+        snapshot.queued_messages = vec![chat::QueuedMessage {
+            id: "q-1".into(),
+            text: "first\nsecond".into(),
+            editable: true,
+            delivery: Default::default(),
+            attachments: Vec::new(),
+        }];
+    });
+    app.chat_ui.held_for_update.insert(card, held);
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none());
+    assert!(runtime.followups.is_empty());
+}
+
+/// Held prompts wait for the conversation's latest messages to tell
+/// whether they were sent, though not past their patience.
+#[test]
+fn held_prompts_wait_for_the_conversation_to_show_whether_it_has_them() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    let held = held_after(&app, card, "u-1", &["first"]);
+    show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
+        snapshot.history_loading = true;
+    });
+    app.chat_ui.held_for_update.insert(card, held.clone());
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none(), "nothing goes yet");
+    assert_eq!(runtime.followups.len(), 1, "held, in the queue");
+    assert!(runtime.restored_wait.is_some());
+    assert_eq!(
+        app.persistent_workspace().chat_update_held[&card],
+        held,
+        "still saved as it was"
+    );
+
+    // The history loads, showing it sent.
+    show_said(
+        &mut app,
+        card,
+        &[("u-1", "Start"), ("u-2", "first")],
+        |_| {},
+    );
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none());
+    assert!(runtime.followups.is_empty(), "sent before, so let go");
+    assert!(runtime.restored_wait.is_none());
+
+    // One whose history never loads goes once its patience runs out.
+    show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
+        snapshot.history_loading = true;
+    });
+    app.chat_ui.held_for_update.insert(card, held);
+    drop(app.dispatch_queued(target));
+    assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .restored_wait
+        .as_mut()
+        .unwrap()
+        .since -= update_held::RESTORED_PATIENCE;
+    drop(app.handle_chat_ui(Action::DispatchQueued(target)));
+    let pending = chat_runtime(&app, card)
+        .commands
+        .in_flight()
+        .expect("sent as before once it cannot tell");
+    assert_eq!(pending.sent.as_deref(), Some("first"));
+}
+
+/// Prompts written in a window before it restores those an update held
+/// there earlier go after them: they were written first.
+#[test]
+fn held_prompts_go_ahead_of_those_written_before_they_were_restored() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
+        snapshot.busy = true;
+        snapshot.capabilities.queue = false;
+    });
+    write(&mut app, card, "written here");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+    assert_eq!(chat_runtime(&app, card).followups.len(), 1);
+    app.chat_ui.held_for_update.insert(
+        card,
+        vec![crate::model::UpdateHeldPrompt {
+            text: "held over the update".into(),
+            ..Default::default()
+        }],
+    );
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime
+            .followups
+            .iter()
+            .map(|followup| followup.text.as_str())
+            .collect::<Vec<_>>(),
+        ["held over the update", "written here"]
+    );
+    assert!(
+        runtime.followups[0].id < runtime.followups[1].id,
+        "in the order written"
+    );
+    assert!(
+        runtime.commands.in_flight().is_none(),
+        "the turn still runs"
+    );
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.chat_update_held[&card].len(), 1);
+    assert_eq!(
+        saved.chat_drafts.get(&card).map(String::as_str),
+        Some("written here"),
+        "what was written here is kept as a draft is"
+    );
+
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    drop(app.dispatch_queued(target));
+    let pending = chat_runtime(&app, card)
+        .commands
+        .in_flight()
+        .expect("both go once the turn ends");
+    assert_eq!(
+        pending.sent.as_deref(),
+        Some("held over the update\nwritten here")
+    );
+}
+
+/// Held prompts restored once a message written here is on its way can
+/// no longer go ahead of it: they follow it, numbered after it.
+#[test]
+fn held_prompts_restored_behind_a_message_on_its_way_follow_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    write(&mut app, card, "sent from here");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let written = chat_runtime(&app, card)
+        .commands
+        .in_flight()
+        .and_then(|pending| pending.outgoing.as_ref())
+        .expect("the message is on its way")
+        .written;
+    app.chat_ui.held_for_update.insert(
+        card,
+        vec![crate::model::UpdateHeldPrompt {
+            text: "held over the update".into(),
+            ..Default::default()
+        }],
+    );
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.followups.len(), 1, "held behind it");
+    assert!(runtime.followups[0].id > written);
+    assert_eq!(
+        runtime
+            .commands
+            .in_flight()
+            .and_then(|pending| pending.outgoing.as_ref())
+            .map(|outgoing| outgoing.written),
+        Some(written),
+        "what is on its way keeps its place"
+    );
+}
+
+/// An update's message to resume stopped work goes ahead of the prompts
+/// held after it, whichever this window restores first.
+#[test]
+fn an_updates_resume_message_goes_ahead_of_prompts_held_after_it() {
+    for resume_first in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("reopened"));
+        let target = chat_runtime(&app, card).target;
+        show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
+            snapshot.busy = true;
+        });
+        let resume = || HeldUpdateResume {
+            text: "Continue where you stopped.".into(),
+            point: None,
+        };
+        let held = vec![crate::model::UpdateHeldPrompt {
+            text: "held over the update".into(),
+            ..Default::default()
+        }];
+        if resume_first {
+            app.chat_ui.held_for_start.insert(card, resume());
+            app.chat_ui.held_for_update.insert(card, held);
+            drop(app.dispatch_queued(target));
+        } else {
+            app.chat_ui.held_for_update.insert(card, held);
+            drop(app.dispatch_queued(target));
+            app.chat_ui.held_for_start.insert(card, resume());
+            drop(app.dispatch_queued(target));
+        }
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime
+                .followups
+                .iter()
+                .map(|followup| (followup.text.as_str(), followup.id))
+                .collect::<Vec<_>>(),
+            [
+                ("Continue where you stopped.", 0),
+                ("held over the update", 1)
+            ],
+            "resume first: {resume_first}"
+        );
+    }
+}
+
+/// A prompt this window has yet to look for keeps where it was held; one
+/// that is this window's to send is saved with where the conversation
+/// stands now, past a message reading the same that came since.
+#[test]
+fn held_prompts_are_saved_with_the_latest_place_only_this_window_can_vouch_for() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    let mut held = held_after(&app, card, "u-1", &["looked for"]);
+    held.push(crate::model::UpdateHeldPrompt {
+        text: "saved before anchors".into(),
+        ..Default::default()
+    });
+    show_said(
+        &mut app,
+        card,
+        &[("u-1", "Start"), ("u-2", "saved before anchors")],
+        |snapshot| snapshot.busy = true,
+    );
+    app.chat_ui.held_for_update.insert(card, held);
+    drop(app.dispatch_queued(target));
+    let saved = app.persistent_workspace().chat_update_held[&card].clone();
+    let last = |index: usize| {
+        saved[index]
+            .anchor
+            .as_ref()
+            .and_then(|anchor| anchor.last_user.as_deref())
+    };
+    assert_eq!(last(0), Some("u-1"), "an earlier window may have sent it");
+    assert_eq!(
+        last(1),
+        Some("u-2"),
+        "not sent from here, so not before now"
     );
 }
