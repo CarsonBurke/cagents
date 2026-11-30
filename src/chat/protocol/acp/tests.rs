@@ -5027,9 +5027,9 @@ fn a_form_cagents_cannot_show_can_only_be_skipped_and_links_are_refused() {
     let step = acp
         .receive(
             json!({"jsonrpc": "2.0", "id": 4, "method": "elicitation/create", "params": {
-            "sessionId": session, "mode": "form", "message": "Your email?",
+            "sessionId": session, "message": "Your postcode?",
             "requestedSchema": {"type": "object", "properties": {
-                "email": {"type": "string", "format": "email"}}}}}),
+                "postcode": {"type": "string", "pattern": "^[0-9]{5}$"}}}}}),
         )
         .unwrap();
     let request = request(&step);
@@ -5037,7 +5037,7 @@ fn a_form_cagents_cannot_show_can_only_be_skipped_and_links_are_refused() {
     assert!(
         request
             .description
-            .starts_with("Your email?\n\ncagents can't show this form")
+            .starts_with("Your postcode?\n\ncagents can't show this form")
     );
     assert_eq!(request.actions.len(), 1);
     assert!(

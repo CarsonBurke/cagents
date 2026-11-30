@@ -48,6 +48,7 @@ enum Kind {
     Text {
         min: Option<u64>,
         max: Option<u64>,
+        format: Option<Format>,
     },
     Number {
         integer: bool,
@@ -61,6 +62,54 @@ enum Kind {
         min: Option<u64>,
         max: Option<u64>,
     },
+}
+
+/// The text formats MCP's restricted schema names, each checked as the
+/// agent would before taking the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Email,
+    Uri,
+    Date,
+    DateTime,
+}
+
+impl Format {
+    fn read(name: &str) -> Option<Self> {
+        Some(match name {
+            "email" => Self::Email,
+            "uri" => Self::Uri,
+            "date" => Self::Date,
+            "date-time" => Self::DateTime,
+            _ => return None,
+        })
+    }
+
+    fn accepts(self, text: &str) -> bool {
+        match self {
+            Self::Email => text.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty()
+                    && domain.contains('.')
+                    && !domain.starts_with('.')
+                    && !domain.ends_with('.')
+                    && !domain.contains('@')
+                    && !text.contains(char::is_whitespace)
+            }),
+            Self::Uri => url::Url::parse(text).is_ok(),
+            Self::Date => text.parse::<jiff::civil::Date>().is_ok(),
+            Self::DateTime => text.parse::<jiff::Timestamp>().is_ok(),
+        }
+    }
+
+    /// What the answer must be, for the reader.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Email => "an email address",
+            Self::Uri => "a web address, such as https://example.com",
+            Self::Date => "a date, such as 2026-03-31",
+            Self::DateTime => "a date and time with its zone, such as 2026-03-31T09:30:00Z",
+        }
+    }
 }
 
 /// One of a choice field's answers: the identifier the reader's choice is
@@ -91,7 +140,10 @@ pub(super) fn form(schema: &Value) -> Result<(Form, Vec<Field>), String> {
     let properties = schema["properties"]
         .as_object()
         .ok_or("the form has no fields")?;
-    if properties.is_empty() || properties.len() > MAX_FIELDS {
+    if properties.is_empty() {
+        return Err("the form has no fields".into());
+    }
+    if properties.len() > MAX_FIELDS {
         return Err(format!(
             "the form has {} fields, more than cagents shows",
             properties.len()
@@ -128,7 +180,8 @@ pub(super) fn form(schema: &Value) -> Result<(Form, Vec<Field>), String> {
                     kind,
                     Kind::Text {
                         min: None,
-                        max: None
+                        max: None,
+                        format: None,
                     }
                 )
                 && property.get("default").is_none()
@@ -167,6 +220,7 @@ fn field(id: &str, property: &Value) -> Result<(Field, Kind), String> {
             "oneOf",
             "minLength",
             "maxLength",
+            "format",
             "default",
         ],
         "number" | "integer" => &["minimum", "maximum", "default"],
@@ -214,6 +268,12 @@ fn field(id: &str, property: &Value) -> Result<(Field, Kind), String> {
             Kind::Text {
                 min: count("minLength")?,
                 max: count("maxLength")?,
+                format: match &property["format"] {
+                    Value::Null => None,
+                    format => Some(format.as_str().and_then(Format::read).ok_or_else(|| {
+                        format!("the form's field {id} asks for a format cagents cannot check")
+                    })?),
+                },
             },
             false,
         ),
@@ -255,10 +315,18 @@ fn field(id: &str, property: &Value) -> Result<(Field, Kind), String> {
             )
         }
     };
-    let initial = match &property["default"] {
-        Value::Null | Value::Array(_) => String::new(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+    // The reader's choice is known by what it shows, so a choice field's
+    // default is the choice the agent named; a list's defaults cannot be
+    // shown as one initial answer.
+    let initial = match (&kind, &property["default"]) {
+        (_, Value::Null | Value::Array(_)) => String::new(),
+        (Kind::One(offers), default) => offers
+            .iter()
+            .find(|offer| default.as_str() == Some(offer.value.as_str()))
+            .map(|offer| offer.shown.clone())
+            .unwrap_or_default(),
+        (_, Value::String(text)) => text.clone(),
+        (_, other) => other.to_string(),
     };
     let title = property["title"].as_str().unwrap_or_default();
     let explanation = property["description"].as_str().unwrap_or_default();
@@ -461,6 +529,20 @@ impl Form {
     }
 }
 
+/// The values of the choices among `values`, each once, in the order the
+/// reader gave them: a choice also typed out is still one answer.
+fn chosen<'a>(values: &[&str], choices: &'a [Offer]) -> Vec<&'a str> {
+    let mut chosen = Vec::new();
+    for value in values {
+        if let Some(offer) = choices.iter().find(|offer| offer.shown == *value)
+            && !chosen.contains(&offer.value.as_str())
+        {
+            chosen.push(offer.value.as_str());
+        }
+    }
+    chosen
+}
+
 impl FormField {
     fn label_or_id(&self) -> &str {
         if self.label.is_empty() {
@@ -488,7 +570,7 @@ impl FormField {
             }
         };
         match &self.kind {
-            Kind::Text { min, max } => match values {
+            Kind::Text { min, max, format } => match values {
                 [] => {}
                 [text] => {
                     let length = text.chars().count() as u64;
@@ -502,6 +584,9 @@ impl FormField {
                                 (None, None) => unreachable!(),
                             }
                         ));
+                    }
+                    if let Some(format) = format.filter(|format| !format.accepts(text)) {
+                        return Err(format!("The answer to “{name}” must be {}.", format.noun()));
                     }
                     content.insert(self.id.clone(), json!(text));
                 }
@@ -554,15 +639,7 @@ impl FormField {
                 _ => return Err(format!("Answer “{name}” with Yes or No.")),
             },
             Kind::One(choices) => {
-                let chosen: Vec<&str> = values
-                    .iter()
-                    .filter_map(|value| {
-                        choices
-                            .iter()
-                            .find(|offer| offer.shown == *value)
-                            .map(|offer| offer.value.as_str())
-                    })
-                    .collect();
+                let chosen = chosen(values, choices);
                 let typed = typed(values, choices)?;
                 match chosen.as_slice() {
                     [] => {}
@@ -576,15 +653,7 @@ impl FormField {
                 }
             }
             Kind::Many { choices, min, max } => {
-                let chosen: Vec<&str> = values
-                    .iter()
-                    .filter_map(|value| {
-                        choices
-                            .iter()
-                            .find(|offer| offer.shown == *value)
-                            .map(|offer| offer.value.as_str())
-                    })
-                    .collect();
+                let chosen = chosen(values, choices);
                 let typed = typed(values, choices)?;
                 let count = chosen.len() as u64;
                 if count > 0 || typed.is_none() {
@@ -734,7 +803,8 @@ mod tests {
             "count": {"type": "integer", "title": "How many?", "minimum": 1, "maximum": 3},
             "ratio": {"type": "number"},
             "loud": {"type": "boolean", "title": "Shout?", "default": false},
-            "tone": {"type": "string", "enum": ["warm", "dry"], "enumNames": ["Warm", "Dry"]},
+            "tone": {"type": "string", "enum": ["warm", "dry"], "enumNames": ["Warm", "Dry"],
+                     "default": "dry"},
             "tone_other": {"type": "string", "minLength": 1}}});
         let (form, fields) = form(&schema).unwrap();
         let by_id = |id: &str| fields.iter().find(|field| field.id == id).unwrap();
@@ -749,6 +819,8 @@ mod tests {
         assert_eq!(by_id("ratio").label, "ratio");
         assert_eq!(by_id("loud").initial, "false");
         assert_eq!(by_id("tone").choices[1].label, "Dry");
+        // A default choice starts chosen, known as the reader sees it.
+        assert_eq!(by_id("tone").initial, "Dry");
         // A companion with rules of its own stays a field of its own.
         assert!(fields.iter().any(|field| field.id == "tone_other"));
         let content = form
@@ -787,7 +859,7 @@ mod tests {
     #[test]
     fn a_form_with_rules_cagents_cannot_check_is_refused_whole() {
         for schema in [
-            json!({"type": "object", "properties": {"email": {"type": "string", "format": "email"}}}),
+            json!({"type": "object", "properties": {"host": {"type": "string", "format": "hostname"}}}),
             json!({"type": "object", "properties": {"x": {"type": "object"}}}),
             json!({"type": "object", "properties": {"x": {"type": "string", "pattern": "a+"}}}),
             json!({"type": "object", "properties": {"x": {"type": "array", "items": {"type": "number"}}}}),
@@ -818,5 +890,68 @@ mod tests {
         );
         assert!(form.content(&[answer("pick", &["a", "b", "c"])]).is_err());
         assert_eq!(form.content(&[]).unwrap(), json!({}));
+        // A choice also typed out is still one answer.
+        assert_eq!(
+            form.content(&[answer("pick", &["b", "b"])]).unwrap(),
+            json!({"pick": ["b"]})
+        );
+    }
+
+    #[test]
+    fn formatted_text_is_checked_as_the_agent_would() {
+        let schema = json!({"type": "object", "properties": {
+            "email": {"type": "string", "format": "email"},
+            "site": {"type": "string", "format": "uri"},
+            "day": {"type": "string", "format": "date"},
+            "at": {"type": "string", "format": "date-time"}}});
+        let (form, _) = form(&schema).unwrap();
+        let answers = |email: &str, site: &str, day: &str, at: &str| {
+            [
+                answer("email", &[email]),
+                answer("site", &[site]),
+                answer("day", &[day]),
+                answer("at", &[at]),
+            ]
+        };
+        assert_eq!(
+            form.content(&answers(
+                "ada@example.com",
+                "https://example.com/a",
+                "2026-03-31",
+                "2026-03-31T09:30:00Z"
+            ))
+            .unwrap(),
+            json!({"email": "ada@example.com", "site": "https://example.com/a",
+                   "day": "2026-03-31", "at": "2026-03-31T09:30:00Z"})
+        );
+        for wrong in [
+            answers(
+                "ada",
+                "https://example.com",
+                "2026-03-31",
+                "2026-03-31T09:30:00Z",
+            ),
+            answers(
+                "ada@example.com",
+                "example dot com",
+                "2026-03-31",
+                "2026-03-31T09:30:00Z",
+            ),
+            answers(
+                "ada@example.com",
+                "https://example.com",
+                "2026-02-30",
+                "2026-03-31T09:30:00Z",
+            ),
+            answers(
+                "ada@example.com",
+                "https://example.com",
+                "2026-03-31",
+                "2026-03-31 09:30",
+            ),
+        ] {
+            let error = form.content(&wrong).unwrap_err();
+            assert!(error.contains("must be"), "{error}");
+        }
     }
 }

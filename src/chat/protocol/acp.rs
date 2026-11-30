@@ -1630,7 +1630,9 @@ impl Acp {
     fn elicitation(&mut self, rpc: &Value, params: &Value, step: &mut Step) {
         let call = params["toolCallId"].as_str().unwrap_or_default().to_owned();
         let stopping = self.turn.as_ref().is_some_and(|turn| turn.cancelling);
-        if params["mode"].as_str() != Some("form") {
+        // MCP takes a request that names no mode for a form, as an agent
+        // that predates URL elicitation sends it.
+        if !matches!(params["mode"].as_str(), Some("form") | None) {
             // Only forms were offered; a link to open is not.
             step.writes.push(rpc::error(
                 rpc,
