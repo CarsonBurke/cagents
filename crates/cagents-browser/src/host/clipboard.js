@@ -213,8 +213,13 @@
   // navigator.clipboard writes text the same way, from a focused document
   // the permissions policy lets write, as Chromium requires. Other kinds of
   // content can't reach the system, and the clipboard isn't read.
-  const Clipboard = view.Clipboard;
-  if (Clipboard) {
+  // Blink fills in the clipboard's prototype after this runs, so the methods
+  // go on the instance too. Chromium's own write only reaches Chromium's
+  // clipboard, never the system's.
+  const clipboard = view.navigator && view.navigator.clipboard;
+  if (clipboard) {
+    const Clipboard = view.Clipboard;
+    const targets = Clipboard ? [clipboard, Clipboard.prototype] : [clipboard];
     const refuse = (message) => reject(new Exception(message, 'NotAllowedError'));
     const focused = () => {
       try {
@@ -236,8 +241,11 @@
       if (!focused()) return 'Document is not focused.';
       return null;
     };
-    const define = (name, value) =>
-      defineProperty(Clipboard.prototype, name, { configurable: true, writable: true, value });
+    const define = (name, value) => {
+      for (const target of targets) {
+        defineProperty(target, name, { configurable: true, writable: true, value });
+      }
+    };
     define('writeText', function writeText(text) {
       if (arguments.length < 1) {
         return reject(new ArgumentError('writeText needs the text to write.'));
