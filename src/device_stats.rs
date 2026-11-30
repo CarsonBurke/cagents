@@ -117,6 +117,10 @@ pub struct Sampler {
     /// Exponentially smoothed busy share, from 0 to 1.
     smoothed: Option<f64>,
     home: Option<std::ffi::CString>,
+    /// The reading a development build reports in place of the device's,
+    /// from [`development_reading`].
+    #[cfg(any(debug_assertions, feature = "development"))]
+    fixed: Option<DeviceStats>,
 }
 
 #[cfg(feature = "host")]
@@ -133,10 +137,20 @@ impl Sampler {
             home: std::env::var_os("HOME")
                 .filter(|home| !home.is_empty())
                 .and_then(|home| std::ffi::CString::new(home.into_vec()).ok()),
+            // The daemon refuses to start on a malformed value, and the
+            // value is read once per process, so only a caller that skipped
+            // that check can reach this panic; it must not report the
+            // device's own load in the fixture's place.
+            #[cfg(any(debug_assertions, feature = "development"))]
+            fixed: development_reading().unwrap_or_else(|error| panic!("{error}")),
         }
     }
 
     pub fn sample(&mut self) -> DeviceStats {
+        #[cfg(any(debug_assertions, feature = "development"))]
+        if let Some(fixed) = self.fixed {
+            return fixed;
+        }
         let current = platform::cpu_times();
         let busy = match (self.previous, current) {
             (Some(previous), Some(current)) => current.busy_since(&previous),
@@ -161,6 +175,95 @@ impl Sampler {
             disk: disk(self.home.as_deref().unwrap_or(c"/")),
         }
     }
+}
+
+/// Names, in a development build, the fixed figures a device reports in
+/// place of its own, so a fixture's status bar is the same on every machine
+/// and shows nothing of the one it runs on: `cpu=18,memory=42,disk=57`, each
+/// a whole percent, every part given once. Production builds ignore it.
+#[cfg(all(feature = "host", any(debug_assertions, feature = "development")))]
+pub const FIXED_ENV: &str = "CAGENTS_DEVELOPMENT_DEVICE_STATS";
+
+/// The fixed reading `CAGENTS_DEVELOPMENT_DEVICE_STATS` names, read once per process, or an error
+/// naming what is wrong with its value. The daemon checks this before it
+/// starts and refuses to start on an error, so a fixture with a mistyped
+/// value fails at once rather than showing the device's real load. Always
+/// `Ok(None)` in a production build.
+#[cfg(feature = "host")]
+pub fn development_reading() -> Result<Option<DeviceStats>, &'static str> {
+    #[cfg(any(debug_assertions, feature = "development"))]
+    {
+        static READING: std::sync::OnceLock<Result<Option<DeviceStats>, String>> =
+            std::sync::OnceLock::new();
+        READING
+            .get_or_init(|| {
+                std::env::var_os(FIXED_ENV)
+                    .map(|value| {
+                        value
+                            .to_str()
+                            .ok_or_else(|| "it is not UTF-8".to_owned())
+                            .and_then(fixed)
+                            .map_err(|error| format!("{FIXED_ENV} is refused: {error}"))
+                    })
+                    .transpose()
+            })
+            .as_ref()
+            .copied()
+            .map_err(String::as_str)
+    }
+    #[cfg(not(any(debug_assertions, feature = "development")))]
+    Ok(None)
+}
+
+/// The reading [`FIXED_ENV`]'s `value` names: eight processors with a load to
+/// match, 32 GiB of memory without swap, and a 1 TB disk.
+#[cfg(all(feature = "host", any(debug_assertions, feature = "development")))]
+fn fixed(value: &str) -> Result<DeviceStats, String> {
+    const CORES: u16 = 8;
+    const MEMORY: u64 = 32 << 30;
+    const DISK: u64 = 1_000_000_000_000;
+    let (mut cpu, mut memory, mut disk) = (None, None, None);
+    for part in value.split(',') {
+        let (name, figure) = part
+            .split_once('=')
+            .ok_or_else(|| format!("expected NAME=PERCENT, not {part:?}"))?;
+        let slot = match name.trim() {
+            "cpu" => &mut cpu,
+            "memory" => &mut memory,
+            "disk" => &mut disk,
+            other => return Err(format!("{other:?} is not cpu, memory or disk")),
+        };
+        let percent = figure
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|percent| *percent <= 100)
+            .ok_or_else(|| format!("{name} needs a whole percent from 0 to 100, not {figure:?}"))?;
+        if slot.replace(percent).is_some() {
+            return Err(format!("{name} is given twice"));
+        }
+    }
+    let (Some(cpu), Some(memory), Some(disk)) = (cpu, memory, disk) else {
+        return Err("cpu, memory and disk are each needed".into());
+    };
+    let share = |total: u64, percent: u8| total / 100 * u64::from(percent);
+    Ok(DeviceStats {
+        cpu: Some(Cpu {
+            percent: cpu,
+            cores: CORES,
+            load_centi: u32::from(cpu) * u32::from(CORES),
+        }),
+        memory: Some(Memory {
+            used: share(MEMORY, memory),
+            total: MEMORY,
+            swap_used: 0,
+            swap_total: 0,
+        }),
+        disk: Some(Disk {
+            used: share(DISK, disk),
+            total: DISK,
+        }),
+    })
 }
 
 #[cfg(feature = "host")]
@@ -558,6 +661,47 @@ mod tests {
         assert_eq!(memory.swap_used, 1_000_000 * 1024);
         assert_eq!(memory.percent(), Some(63));
         assert_eq!(platform::parse_memory("MemTotal: 1 kB\n"), None);
+    }
+
+    #[cfg(all(feature = "host", any(debug_assertions, feature = "development")))]
+    #[test]
+    fn a_fixture_names_its_readings() {
+        let reading = fixed("cpu=18, memory=42,disk=57").unwrap();
+        let cpu = reading.cpu.unwrap();
+        assert_eq!((cpu.percent, cpu.cores, cpu.load_centi), (18, 8, 144));
+        assert_eq!(reading.memory.unwrap().percent(), Some(42));
+        assert_eq!(reading.disk.unwrap().percent(), Some(57));
+        assert_eq!(
+            fixed("disk=100,cpu=0,memory=0")
+                .unwrap()
+                .disk
+                .unwrap()
+                .percent(),
+            Some(100)
+        );
+        for refused in [
+            "",
+            "cpu=18,memory=42",
+            "cpu=18,memory=42,disk=57,cpu=20",
+            "cpu=18,memory=42,disk=101",
+            "cpu=18,memory=42,disk=-1",
+            "cpu=18,memory=42,disk=57%",
+            "cpu=18,memory=42,swap=3",
+            "cpu=18;memory=42;disk=57",
+        ] {
+            assert!(fixed(refused).is_err(), "{refused:?} should be refused");
+        }
+
+        let mut sampler = Sampler {
+            fixed: Some(reading),
+            ..Sampler::default()
+        };
+        assert_eq!(
+            sampler.sample(),
+            reading,
+            "a fixed reading needs no second sample"
+        );
+        assert_eq!(sampler.sample(), reading);
     }
 
     #[cfg(feature = "host")]

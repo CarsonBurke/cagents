@@ -149,6 +149,12 @@ fn main() -> std::process::ExitCode {
     // whose answers and refusals belong on the caller's stderr, and before
     // admission, so a refused start is in the development log too.
     unsafe { cagents::instance::redirect_development_daemon_log() };
+    // A fixture's fixed device load must be well formed, or the daemon would
+    // have to show nothing, or this computer's own load, in its place.
+    if let Err(error) = cagents::device_stats::development_reading() {
+        eprintln!("cagentsd: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
     // SAFETY: entry is still single-threaded; helper-only mode returned above.
     let admission = match unsafe {
         cagents_host::host::prepare_daemon_admission(

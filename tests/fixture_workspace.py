@@ -460,6 +460,14 @@ class Profiles(unittest.TestCase):
             unread[json.dumps(entry["owner"])] += 1
         self.assertEqual(sorted(unread.values()), [1, 3, 9, 12, 120])
 
+    def test_website_profile_is_the_sidebar_with_projects_in_home(self):
+        sidebar, website = self.plan("sidebar"), self.plan("website")
+        for project in website.projects:
+            self.assertTrue(project["checkout"].startswith("/nonexistent/fixture/home/projects/"))
+        moved = [(p["name"], p["checkout"].replace("/home/projects/", "/projects/"))
+                 for p in website.projects]
+        self.assertEqual(moved, [(p["name"], p["checkout"]) for p in sidebar.projects])
+
     def test_scale_multiplies_counts_but_not_structure(self):
         base = profiles.resolve("small")
         doubled = profiles.resolve("small", scale=2)

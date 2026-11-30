@@ -5,7 +5,7 @@
 
 writes, under the native-evidence fixture ROOT, three signed-in Claude Code
 homes and one Codex home with invented example.test logins, their scripted
-replies, and usage allowances. Each reset time counts from now, so captures
+replies and terminal turns, and usage allowances. Each reset time counts from now, so captures
 taken within a minute or two of each other, such as the dark and light frames
 of one scene, show the same remaining time. Run it at the start of each
 session, just before capturing.
@@ -14,13 +14,34 @@ session, just before capturing.
 
 points the Codex turn's commands at WORKTREE, the checkout its chat runs in.
 
+    website-scene.py code ROOT
+
+commits a realistic src/api.rs to acme-api's feat-webhook-retries worktree,
+once, and rewrites it with uncommitted work in a few hunks: an empty-cart
+total and webhook retries with backoff. The editor and the review show it.
+
     website-scene.py board ROOT
 
-spreads the sidebar seed's worktrees across the Work board. Each gets a commit
+spreads the website seed's worktrees across the Work board. Each gets a commit
 of its own, dated so the board derives its column, and its uncommitted files
 are dated the same; some get an open, draft or approved pull request on the
 offline forge. Run it after the session starts, since restoring the seed
 dates every file then. The board shows the pull requests within seconds.
+
+    website-scene.py labels ROOT
+
+names the linked Claude Code accounts, after `cagents account link` has
+registered them, as a reader would in the Accounts page: LABELS gives each
+home's name. It edits the fixture's accounts.toml under its lock, as every
+window does, so `cagents ls` lists them by name rather than by key alone.
+
+    website-scene.py automation ROOT PROJECT NAME
+
+prints one of the scene's saved automations in PROJECT as the JSON definition
+`cagents automation create` reads: `triage`, a weekday-morning triage of new
+issues, or `dependencies`, a weekly dependency check. Their times come from
+AUTOMATIONS; it refuses one due within an hour of now, so neither runs
+during a capture.
 
 Nothing here reaches the network or a real provider home.
 """
@@ -33,10 +54,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from fixture_home import require_fixture_home
 
 import datetime
+import fcntl
 import json
+import re
 import os
 import subprocess
 import time
+import zoneinfo
 
 DATA = Path(__file__).resolve().parent / "website-scene"
 MINUTE = 60
@@ -55,6 +79,8 @@ REPLIES = {
     ".claude": ("token-fix-reply.md", "token-fix-tools.jsonl"),
     "claude-work": ("empty-cart-reply.md", None),
 }
+# The names the reader gave the linked homes.
+LABELS = {"claude-work": "Work", "claude-side": "Side project"}
 CODEX = ("personal@example.test", 22, 35, 44 * 60, 3 * DAY + 22 * HOUR)
 # Long enough to see the turn arrive, short enough that it has finished, with
 # no interrupt in its history, before the scene hands it to a terminal.
@@ -96,6 +122,19 @@ BOARD = {
     },
     "docs-site": {"feat-dark-mode": (3 * DAY + 4 * HOUR, None)},
     "infra": {"feat-dark-mode": (21 * DAY, None)},
+}
+# The Automations dialog's saved automations: name, prompt, schedule pattern
+# and timezone. An enabled schedule runs whenever its time comes, so
+# automation() refuses to print one due within the hour.
+AUTOMATIONS = {
+    "triage": ("Weekday issue triage",
+               "Triage the issues opened since yesterday: label each one, link duplicates, "
+               "and list anything that needs a person today.",
+               {"weekdays": {"hour": 8, "minute": 30}}, "America/New_York"),
+    "dependencies": ("Weekly dependency check",
+                     "Check for outdated and vulnerable dependencies, update the safe ones on a branch, "
+                     "and run the tests.",
+                     {"weekly": {"weekday": 5, "hour": 16, "minute": 0}}, "America/New_York"),
 }
 GIT_ENVIRONMENT = {
     "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -164,6 +203,8 @@ def homes(root):
                    claude_usage(plan, session, weekly, session_left, weekly_left, now))
         write(home / "fixture-first-turn-seconds", f"{FIRST_TURN_SECONDS}\n")
         write(home / "fixture-models.json", (DATA / "claude-models.json").read_text())
+        # The turns the terminals scene's Claude Code panes are busy with.
+        write(home / "fixture-terminal-turns.json", (DATA / "claude-terminal-turns.json").read_text())
         reply, tools = REPLIES.get(name, (None, None))
         for source, target in ((reply, "fixture-reply.md"), (tools, "fixture-tools.jsonl")):
             if source:
@@ -177,9 +218,47 @@ def homes(root):
     write(codex / "fixture-account-email", f"{email}\n")
     write_json(codex / "fixture-rate-limits.json", codex_rate_limits(*rates, now))
     write(codex / "fixture-models.json", (DATA / "codex-models.json").read_text())
+    write(codex / "fixture-terminal-turns.json", (DATA / "codex-terminal-turns.json").read_text())
     # The offline GitHub, so projects show their owners' avatars and the Work
     # board its pull requests. The app reads avatars once, as it starts.
     write(base / ".config" / "fixture-forge", "")
+
+
+def labels(root):
+    root = Path(root)
+    config = require_fixture_home("fixture config", root / "config" / "cagents-development")
+    path = config / "accounts.toml"
+    homes = {str(require_fixture_home("HOME", root / "home") / home): label
+             for home, label in LABELS.items()}
+    with open(config / "accounts.toml.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        text = path.read_text()
+        tables = re.split(r"(?m)^(?=\[\[account\]\]\n)", text)
+        named = set()
+        for index, table in enumerate(tables):
+            home = re.search(r'(?m)^linked_home = "(.*)"\n', table)
+            if not home or home[1] not in homes:
+                continue
+            table = re.sub(r"(?m)^label = .*\n", "", table)
+            end = re.search(r'(?m)^linked_home = ".*"\n', table).end()
+            tables[index] = table[:end] + f"label = {json.dumps(homes[home[1]])}\n" + table[end:]
+            named.add(home[1])
+        if missing := sorted(homes.keys() - named):
+            raise SystemExit(f"website-scene.py: link {', '.join(missing)} before naming it")
+        text = "".join(tables)
+        revision = re.search(r"(?m)^revision = (\d+)$", text)
+        text = (text[:revision.start(1)] + str(int(revision[1]) + 1) + text[revision.end(1):]
+                if revision else f"revision = 1\n{text}")
+        temporary = path.with_name(f".accounts.toml.{os.getpid()}")
+        try:
+            descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, "w") as file:
+                file.write(text)
+                file.flush()
+                os.fsync(file.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def regression_turn(root, worktree):
@@ -203,12 +282,28 @@ def stamp(epoch):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
 
+def code(root):
+    """Gives feat-webhook-retries a realistic src/api.rs: a committed version,
+    and uncommitted work on it in a few hunks, for the editor and the review."""
+    project = BOARD["acme-api"]
+    worktree = require_fixture_home(
+        "fixture project", Path(root) / "home/projects/acme-api/.worktrees/feat-webhook-retries")
+    source = worktree / "src/api.rs"
+    message = "Announce placed orders to webhook endpoints"
+    if git(worktree, "log", "-1", "--format=%s") != message:
+        write(source, (DATA / "api-committed.rs").read_text())
+        git(worktree, "add", "--", "src/api.rs")
+        git(worktree, "commit", "--quiet", "--message", message,
+            at=int(time.time()) - project["feat-webhook-retries"][0])
+    write(source, (DATA / "api-working.rs").read_text())
+
+
 def board(root):
     now = int(time.time())
     root = Path(root)
     seeds = []
     for project, worktrees in BOARD.items():
-        checkout = require_fixture_home("fixture project", root / "projects" / project)
+        checkout = require_fixture_home("fixture project", root / "home" / "projects" / project)
         remote = git(checkout, "remote").split()
         repository = None
         if remote:
@@ -252,6 +347,25 @@ def board(root):
     write_json(root / "home" / ".config" / "fixture-forge-prs.json", seeds)
 
 
+def automation(root, project, name):
+    require_fixture_home("fixture project", Path(project))
+    title, prompt, pattern, timezone = AUTOMATIONS[name]
+    (when,) = pattern.values()
+    local = datetime.datetime.now(zoneinfo.ZoneInfo(timezone))
+    scheduled = local.replace(hour=when["hour"], minute=when["minute"], second=0, microsecond=0)
+    # Monday is 1, as the schedule numbers it.
+    days = range(1, 6) if "weekdays" in pattern else [when.get("weekday", local.isoweekday())]
+    if local.isoweekday() in days and abs((scheduled - local).total_seconds()) < HOUR:
+        raise SystemExit(f"website-scene.py: {title} is due within the hour; capture later")
+    print(json.dumps({
+        "name": title, "prompt": prompt,
+        "agent": {"provider": "Claude", "account": None,
+                  "target": {"repository": project, "directory": project, "channel": None},
+                  "surface": "Chat", "model": None, "permission_mode": None},
+        "schedule": {"pattern": pattern, "timezone": timezone},
+        "session_mode": "fresh", "precheck": None}))
+
+
 def main():
     match sys.argv[1:]:
         case ["homes", root]:
@@ -260,6 +374,12 @@ def main():
             regression_turn(root, worktree)
         case ["board", root]:
             board(root)
+        case ["code", root]:
+            code(root)
+        case ["labels", root]:
+            labels(root)
+        case ["automation", root, project, name] if name in AUTOMATIONS:
+            automation(root, project, name)
         case _:
             print(__doc__.strip(), file=sys.stderr)
             raise SystemExit(2)

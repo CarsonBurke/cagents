@@ -19,6 +19,15 @@
 //
 // Any other line is a prompt: it and an invented reply join the current
 // conversation's transcript.
+//
+//   claude agents --json  lists the live records in CONFIG/sessions with each
+//                         one's status, as Claude Code's census does; cagents
+//                         reads a terminal's working or waiting state from it
+//   claude PROMPT         starts on PROMPT. When CONFIG/fixture-terminal-turns.json
+//                         holds a turn for it, the pane shows that turn's tool
+//                         calls and stays working, or stops at its permission
+//                         prompt waiting, until the process ends; see
+//                         docs/chat-composer-fixture.md
 'use strict';
 
 const crypto = require('crypto');
@@ -45,6 +54,38 @@ if (realpath(config) === realpath(path.join(os.userInfo().homedir, '.claude'))) 
     process.stderr.write("claude-terminal fixture: refusing the account's real Claude home\n");
     process.exit(1);
 }
+// Claude Code's census of its running sessions: one row per live record,
+// with the status cagents shows for the terminal holding it.
+if (process.argv[2] === 'agents' && process.argv.includes('--json')) {
+    const directory = path.join(config, 'sessions');
+    let names = [];
+    try {
+        names = fs.readdirSync(directory).filter((name) => /^\d+\.json$/.test(name));
+    } catch {
+        // No sessions yet.
+    }
+    const rows = [];
+    for (const name of names) {
+        let record;
+        try {
+            record = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'));
+            process.kill(record.pid, 0);
+        } catch {
+            continue;
+        }
+        rows.push({
+            pid: record.pid,
+            sessionId: record.sessionId,
+            cwd: record.cwd,
+            kind: 'interactive',
+            status: record.status || 'idle',
+            startedAt: record.startedAt,
+        });
+    }
+    process.stdout.write(`${JSON.stringify(rows)}\n`);
+    process.exit(0);
+}
+
 const cwd = fs.realpathSync(process.cwd());
 const projectDirectory = requireFixtureHome('CLAUDE_CONFIG_DIR',
     path.join(config, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-')));
@@ -53,6 +94,10 @@ const recordPath = requireFixtureHome('CLAUDE_CONFIG_DIR', path.join(config, 'se
 let resumed = null;
 let picker = false;
 let session = null;
+// The prompt Claude Code starts on: its last argument, unless that is a flag's value.
+let initial = null;
+const VALUED = new Set(['--resume', '-r', '--session-id', '--model', '--permission-mode', '--settings',
+    '--add-dir', '--append-system-prompt', '--mcp-config', '--allowedTools', '--disallowedTools']);
 const argv = process.argv.slice(2);
 for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
@@ -72,6 +117,11 @@ for (let index = 0; index < argv.length; index += 1) {
         index += 1;
     } else if (argument.startsWith('--session-id=')) {
         session = argument.slice('--session-id='.length);
+    } else if (argument === '--') {
+        initial = argv.slice(index + 1).join(' ') || null;
+        break;
+    } else if (index === argv.length - 1 && !argument.startsWith('-') && !VALUED.has(argv[index - 1])) {
+        initial = argument;
     }
 }
 
@@ -106,25 +156,30 @@ function wrap(text, width, limit) {
     return kept;
 }
 
-// The working directory as the banner shows it. Inside a fixture, its root
-// stands in for ~ (a made-up home, not the fixture's HOME), so a capture reads
-// like ~/projects/acme-api. Elsewhere a path under HOME is shown from ~, and
-// any other path by its last component, so the host's home never appears.
+// The working directory as the banner shows it. Inside a fixture, a path
+// under the fixture's own HOME is shown from ~, and any other from the
+// fixture's root standing in for ~, so a capture reads like
+// ~/projects/acme-api wherever the profile puts its projects. Outside one, a
+// path under HOME is shown from ~, and any other path by its last component,
+// so the host's home never appears.
 function shownDirectory(directory) {
+    const within = (root) => directory === root || directory.startsWith(`${root}${path.sep}`);
     const relative = (root) => {
         const inside = path.relative(root, directory);
         return inside ? `~/${inside}` : '~';
     };
+    const home = process.env.HOME;
     for (let current = directory; ; current = path.dirname(current)) {
         try {
-            if (fs.lstatSync(path.join(current, '.cagents-fixture-root')).isFile()) return relative(current);
+            if (fs.lstatSync(path.join(current, '.cagents-fixture-root')).isFile()) {
+                return relative(home && within(home) && home.startsWith(`${current}${path.sep}`) ? home : current);
+            }
         } catch {
             // No marker at this level.
         }
         if (path.dirname(current) === current) break;
     }
-    const home = process.env.HOME;
-    if (home && (directory === home || directory.startsWith(`${home}${path.sep}`))) return relative(home);
+    if (home && within(home)) return relative(home);
     return path.basename(directory) || directory;
 }
 
@@ -180,6 +235,9 @@ function processStart() {
     return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
 }
 
+// What the census reports: idle at the prompt, busy during a scripted turn,
+// waiting at its permission prompt.
+let status = 'idle';
 function publish() {
     fs.mkdirSync(path.dirname(recordPath), { recursive: true, mode: 0o700 });
     const temporary = `${recordPath}.${crypto.randomUUID()}.tmp`;
@@ -191,6 +249,7 @@ function publish() {
         procStart: processStart(),
         kind: 'interactive',
         entrypoint: 'cli',
+        status,
     })}\n`, { mode: 0o600 });
     fs.renameSync(temporary, recordPath);
 }
@@ -270,6 +329,12 @@ function submit(text) {
         prompt();
         return;
     }
+    if (text && scriptedTurn(text)) {
+        out('\x1b[2J\x1b[H');
+        banner();
+        startTurn(text);
+        return;
+    }
     if (text) {
         const reply = `Fixture reply: ${text}`;
         append({ type: 'user', message: { role: 'user', content: text } });
@@ -282,6 +347,95 @@ function submit(text) {
         out('\n');
     }
     prompt();
+}
+
+// A scripted turn from CONFIG/fixture-terminal-turns.json, keyed by its
+// prompt, or null. Each turn has the terminal `title` it sets and lists
+// `steps`, then either `permission` (the command it stops to ask about) or
+// `spinner` and `elapsed` (what it is busy with); see
+// docs/chat-composer-fixture.md.
+function scriptedTurn(text) {
+    try {
+        const turns = JSON.parse(fs.readFileSync(path.join(config, 'fixture-terminal-turns.json'), 'utf8'));
+        return Object.prototype.hasOwnProperty.call(turns, text) ? turns[text] : null;
+    } catch {
+        return null;
+    }
+}
+
+const green = (text) => `\x1b[32m${text}\x1b[39m`;
+const red = (text) => `\x1b[31m${text}\x1b[39m`;
+
+// Draws a turn as Claude Code does: the prompt, each tool call with its
+// result beneath, the assistant's prose, and then either the busy spinner and
+// input box or the permission prompt. Static, so successive frames match.
+function drawTurn(text, turn) {
+    const width = columns() - 2;
+    const [first, ...rest] = wrap(text, width, 4);
+    out(`> ${first}\n${rest.map((line) => `  ${line}\n`).join('')}\n`);
+    for (const step of turn.steps || []) {
+        if (step.text) {
+            const [head, ...tail] = wrap(step.text, width, 8);
+            out(`● ${head}\n${tail.map((line) => `  ${line}\n`).join('')}\n`);
+            continue;
+        }
+        out(`${green('●')} ${bold(step.tool)}(${clip(step.args, width - step.tool.length - 4)})\n`);
+        const result = Array.isArray(step.result) ? step.result : [step.result];
+        result.forEach((line, index) => {
+            const lead = index === 0 ? '  ⎿  ' : '     ';
+            const shown = clip(line, width - 5);
+            out(`${lead}${shown.startsWith('+') ? green(shown) : shown.startsWith('-') ? red(shown) : dim(shown)}\n`);
+        });
+        out('\n');
+    }
+    if (turn.permission) {
+        const inner = Math.min(width - 2, 76);
+        const row = (content, plain = content) => `${accent('│')} ${content}${' '.repeat(Math.max(0, inner - 1 - plain.length))}${accent('│')}\n`;
+        out(`${accent(`╭${'─'.repeat(inner)}╮`)}\n`);
+        out(row(bold(turn.permission.title), turn.permission.title));
+        out(row(''));
+        for (const line of [turn.permission.command, turn.permission.description]) {
+            const shown = clip(line, inner - 5);
+            out(row(`  ${shown}`, `  ${shown}`));
+        }
+        out(row(''));
+        out(row('Do you want to proceed?'));
+        const options = ['1. Yes', `2. Yes, and don't ask again for ${turn.permission.always}`, '3. No, and tell Claude what to do differently (esc)'];
+        options.forEach((option, index) => {
+            const shown = clip(option, inner - 5);
+            out(row(`${index === 0 ? accent('❯') : ' '} ${index === 0 ? accent(shown) : shown}`, `  ${shown}`));
+        });
+        out(`${accent(`╰${'─'.repeat(inner)}╯`)}\n`);
+        return;
+    }
+    // The status drops its hint before it would wrap, as Claude Code's does.
+    const status = [`${turn.elapsed} · esc to interrupt`, turn.elapsed]
+        .find((detail) => turn.spinner.length + detail.length + 5 <= width) || turn.elapsed;
+    out(`${accent('✻')} ${accent(turn.spinner)} ${dim(`(${status})`)}\n\n`);
+    prompt();
+}
+
+let activeTurn = null;
+// Starts the scripted turn for TEXT, if there is one: busy at once, or idle
+// and then waiting, so cagents sees the wait arrive as it would a real one.
+function startTurn(text) {
+    const turn = scriptedTurn(text);
+    if (!turn) return false;
+    append({ type: 'user', message: { role: 'user', content: text } });
+    activeTurn = { text, turn };
+    // Claude Code names the terminal after the task it is working on.
+    if (turn.title) out(`\x1b]0;✳ ${turn.title}\x07`);
+    drawTurn(text, turn);
+    if (turn.permission) {
+        setTimeout(() => {
+            status = 'waiting';
+            publish();
+        }, 3000);
+    } else {
+        status = 'busy';
+        publish();
+    }
+    return true;
 }
 
 function conversations() {
@@ -360,6 +514,9 @@ process.stdin.on('keypress', (sequence, key = {}) => {
     if (key.ctrl && (key.name === 'c' || key.name === 'd')) {
         exit(0);
     }
+    if (activeTurn) {
+        return;
+    }
     if (picker) {
         if (key.name === 'up') {
             selected = Math.max(0, selected - 1);
@@ -393,6 +550,10 @@ process.stdin.on('keypress', (sequence, key = {}) => {
 process.stdout.on('resize', () => {
     if (picker) {
         drawPicker();
+    } else if (activeTurn) {
+        out('\x1b[2J\x1b[H');
+        banner();
+        drawTurn(activeTurn.text, activeTurn.turn);
     } else if (!line) {
         out('\x1b[2J\x1b[H');
         banner();
@@ -409,6 +570,12 @@ if (picker) {
 } else {
     publish();
     banner();
-    describe();
-    prompt();
+    if (!(initial && startTurn(initial))) {
+        describe();
+        prompt();
+        if (initial) {
+            out(initial);
+            submit(initial);
+        }
+    }
 }

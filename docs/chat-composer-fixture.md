@@ -28,6 +28,17 @@ Code, it publishes the conversation it holds in `sessions/PID.json`, so
 cagents' recovery hint follows `/clear`. Any other line is a prompt that
 gets an invented reply in the transcript.
 
+`claude PROMPT` starts on that prompt. When `fixture-terminal-turns.json` in
+the config directory holds a turn for it, the terminal takes the turn's
+`title`, as Claude Code names it after its task, and the pane draws its tool
+calls, diffs and prose, then either a working spinner or, for a turn with a
+`permission` entry, a permission prompt. The turn holds until the process
+ends, and `sessions/PID.json` reports it busy, then waiting at the prompt, as
+Claude Code's `claude agents --json` census does; the fixture answers that
+census too, which is how cagents reads a Claude terminal's working and
+waiting state. The [website scene](fixtures.md#the-website-scene) uses this
+for its `terminals` capture.
+
 From a shell without a desktop session, such as plain SSH,
 [`scripts/native-evidence`](development.md#native-evidence) sets up this environment;
 you still open the project and start the conversation. From a session cagents
