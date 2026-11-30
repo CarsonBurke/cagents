@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import test from "node:test";
 import { renderDownloads, SITE, VISITOR_PLATFORMS } from "../lib/downloads.js";
 import { features } from "../lib/features.js";
+import { renderArrowLinks } from "../lib/links.js";
 import { renderSitePage } from "../lib/page.js";
 import { decodeQr } from "./qr-decode.js";
 import { PLATFORMS } from "../lib/release.js";
@@ -267,17 +268,28 @@ test("every platform the page shows content for is one the visitor can have", ()
 
 test("every text link is an arrow link, with the arrow drawn rather than typed", () => {
   // Links that aren't arrow links each have a role of their own.
-  const roles = /\b(?:arrow-link|button|shot-expand|brand|nav-github|platform-link)\b/;
-  for (const html of [page, ...featurePages]) {
+  const roles = new Set(["arrow-link", "button", "shot-expand", "brand", "nav-github", "platform-link"]);
+  for (const html of [page, released, ...featurePages]) {
     const main = html.slice(html.indexOf("<main"), html.indexOf("</main>"));
-    for (const [anchor] of main.matchAll(/<a\b[^>]*>/g)) assert.match(anchor, roles, `${anchor} has no link style`);
-    for (const [, label] of main.matchAll(/class="[^"]*\barrow-link\b[^"]*"[^>]*>([\s\S]*?)<\/a>/g)) {
-      assert.match(label, /<svg class="arrow"/, label);
-      assert.doesNotMatch(label.replace(/<svg[\s\S]*?<\/svg>/, ""), /[→↓↗›]/, label);
+    for (const [anchor] of main.matchAll(/<a\b[^>]*>/g)) {
+      const classes = anchor.match(/\bclass="([^"]*)"/)?.[1].split(/\s+/) ?? [];
+      assert.ok(classes.some((name) => roles.has(name)), `${anchor} has no link style`);
+    }
+    for (const [anchor, label] of main.matchAll(/<a\b[^>]*\bclass="(?:[^"]*\s)?arrow-link\b[^>]*>([\s\S]*?)<\/a>/g)) {
+      assert.match(label, /<span class="arrow-tail">[^<\s]+<svg class="arrow"/, anchor);
     }
     const prose = main.replace(/<svg[\s\S]*?<\/svg>|<kbd[^>]*>[^<]*<\/kbd>/g, "");
-    assert.doesNotMatch(prose, /[→↓]/, "a text arrow is left in the page");
+    assert.doesNotMatch(prose, /[→↓↗›]/, "a text arrow is left in the page");
   }
+  assert.match(released, /Privacy &amp; Security\. <a class="arrow-link" href="[^"]+">Install <span class="arrow-tail">steps<svg/,
+    "the macOS note's guide link is an arrow link");
+});
+
+test("an arrow link the build can't draw fails the build", () => {
+  assert.throws(() => renderArrowLinks(`<a class='arrow-link' href="x">Go</a>`), /can't draw the arrow/);
+  assert.throws(() => renderArrowLinks(`<a class="arrow-link" href="x"><em>Go</em></a>`), /must be text/);
+  assert.equal(renderArrowLinks(renderArrowLinks(`<a class="arrow-link" href="x">Go on</a>`)),
+    renderArrowLinks(`<a class="arrow-link" href="x">Go on</a>`), "rendering twice changes nothing");
 });
 
 test("the footer doesn't advertise the font licences, which stay beside the fonts", () => {

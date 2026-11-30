@@ -60,6 +60,9 @@
   --page: min(1240px, 100% - 2 * var(--gutter));
   --gutter: clamp(1rem, 4vw, 2.5rem);
   --section-space: clamp(5rem, 10vw, 8rem);
+  /* Copy beside a capture or list, on wide screens. */
+  --copy-columns: minmax(0, 5fr) minmax(0, 7fr);
+  --copy-gap: clamp(3rem, 6vw, 5.5rem);
   --sans: "Open Sans", system-ui, sans-serif;
   --mono: "Noto Sans Mono", ui-monospace, monospace;
 }
@@ -407,18 +410,23 @@ kbd + kbd {
  * `.down` points into the page; `.muted` sits under a primary action.
  */
 .arrow-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3em;
+  justify-self: start;
   color: var(--link);
   font-weight: 700;
   text-decoration: none;
 }
 
+.arrow-tail {
+  white-space: nowrap;
+}
+
 .arrow-link .arrow {
+  display: inline-block;
   width: 0.8em;
   height: 0.8em;
+  margin-left: 0.3em;
   overflow: visible;
+  vertical-align: -0.04em;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.75;
@@ -452,6 +460,7 @@ kbd + kbd {
 }
 
 .arrow-link.muted {
+  padding-block: 0.25rem;
   color: var(--muted);
   font-size: 0.875rem;
   font-weight: 600;
@@ -467,9 +476,10 @@ kbd + kbd {
   font-size: 0.9375rem;
 }
 
+/* Beside a button, the link's target is as tall as the button. */
 .actions .arrow-link {
-  min-height: 2.75rem;
-  padding-inline: 0.25rem;
+  display: inline-block;
+  padding-block: 0.55rem;
 }
 
 /* Screenshots: the app's window, framed by a hairline and its shadow. */
@@ -803,8 +813,8 @@ main > .section:has(+ .closing) {
 @media (min-width: 960px) {
   .split {
     display: grid;
-    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-    gap: clamp(3rem, 6vw, 5.5rem);
+    grid-template-columns: var(--copy-columns);
+    gap: var(--copy-gap);
     align-items: start;
   }
 
@@ -963,8 +973,8 @@ main > .section:has(+ .closing) {
 
 @media (min-width: 960px) {
   .feature {
-    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-    gap: clamp(3rem, 6vw, 5.5rem);
+    grid-template-columns: var(--copy-columns);
+    gap: var(--copy-gap);
   }
 
   /* A wide capture takes the larger share of its row. */
@@ -1171,18 +1181,25 @@ pre {
 
 .checklist li::before {
   content: "";
+  grid-area: 1 / 1;
   height: 1.25rem;
   margin-top: 0.15rem;
   border-radius: 50%;
   background: color-mix(in srgb, var(--coral) 16%, transparent);
-  /* A check drawn in the accent on its tinted disc. */
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='m6 10.5 2.75 2.5L14 7.5' fill='none' stroke='%23ff7a48' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
-@media (prefers-color-scheme: light) {
-  .checklist li::before {
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='m6 10.5 2.75 2.5L14 7.5' fill='none' stroke='%23a83c12' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  }
+/* The check, drawn in the link colour over its tinted disc. */
+.checklist li::after {
+  content: "";
+  grid-area: 1 / 1;
+  height: 1.25rem;
+  margin-top: 0.15rem;
+  background: var(--link);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='m6 10.5 2.75 2.5L14 7.5' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.checklist li > span {
+  grid-area: 1 / 2;
 }
 
 .checklist strong {
