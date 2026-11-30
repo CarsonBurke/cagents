@@ -12885,61 +12885,15 @@ impl Cagents {
                 }
                 DelegateRequest::FilePicker {
                     id: request,
-                    multiple,
+                    mode,
                     current_paths,
                     filters,
                 } => {
                     tasks.push(cosmic::task::future(async move {
-                        let mut dialog = file_chooser::open::Dialog::new().title("Choose file");
-                        if let Some(current) = current_paths.first() {
-                            let directory = if current.is_dir() {
-                                current.clone()
-                            } else {
-                                current
-                                    .parent()
-                                    .map(Path::to_path_buf)
-                                    .unwrap_or_else(|| current.clone())
-                            };
-                            dialog = dialog.directory(directory);
-                        }
-                        if !filters.is_empty() {
-                            let mut filter = file_chooser::FileFilter::new("Accepted files");
-                            for pattern in filters {
-                                filter = if pattern.contains('/') {
-                                    filter.mimetype(&pattern)
-                                } else {
-                                    filter.glob(&pattern)
-                                };
-                            }
-                            dialog = dialog.filter(filter);
-                        }
-                        let result = if multiple {
-                            dialog.open_files().await.map(|response| {
-                                response
-                                    .urls()
-                                    .iter()
-                                    .filter_map(|url| url.to_file_path().ok())
-                                    .collect::<Vec<_>>()
-                            })
-                        } else {
-                            dialog.open_file().await.map(|response| {
-                                response
-                                    .url()
-                                    .to_file_path()
-                                    .ok()
-                                    .into_iter()
-                                    .collect::<Vec<_>>()
-                            })
-                        };
-                        let result = match result {
-                            Ok(paths) => Ok(Some(paths)),
-                            Err(file_chooser::Error::Cancelled) => Ok(None),
-                            Err(error) => Err(error.to_string()),
-                        };
                         Message::FilePickerResult {
                             card: id,
                             request,
-                            result,
+                            result: choose_files(mode, current_paths, filters).await,
                         }
                     }));
                 }
@@ -22292,3 +22246,89 @@ fn same_file(candidate: &Path, target: &Path) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Shows the file dialog a page asked for: the chosen paths, or `None` when
+/// it was cancelled.
+#[cfg(feature = "integrated-browser")]
+async fn choose_files(
+    mode: crate::browser::FilePickerMode,
+    current_paths: Vec<PathBuf>,
+    filters: Vec<String>,
+) -> Result<Option<Vec<PathBuf>>, String> {
+    use crate::browser::FilePickerMode;
+    let filter = (!filters.is_empty()).then(|| {
+        filters.into_iter().fold(
+            file_chooser::FileFilter::new("Accepted files"),
+            |filter, pattern| {
+                if pattern.contains('/') {
+                    filter.mimetype(&pattern)
+                } else {
+                    filter.glob(&pattern)
+                }
+            },
+        )
+    });
+    let current = current_paths.into_iter().next();
+    let paths = |urls: &[Url]| -> Vec<PathBuf> {
+        urls.iter()
+            .filter_map(|url| url.to_file_path().ok())
+            .collect()
+    };
+    let result = if mode == FilePickerMode::Save {
+        let mut dialog = file_chooser::save::Dialog::new().title("Save as".to_owned());
+        if let Some(current) = &current {
+            if let Some(name) = current.file_name() {
+                dialog = dialog.file_name(name.to_string_lossy().into_owned());
+            }
+            if let Some(directory) = current.parent().filter(|parent| parent.is_absolute()) {
+                dialog = dialog.directory(directory.to_path_buf());
+            }
+        }
+        if let Some(filter) = filter {
+            dialog = dialog.filter(filter);
+        }
+        dialog
+            .save_file()
+            .await
+            .map(|response| response.url().map(|url| paths(std::slice::from_ref(url))))
+    } else {
+        let title = match mode {
+            FilePickerMode::OpenMultiple => "Choose files",
+            FilePickerMode::Folder => "Choose folder",
+            _ => "Choose file",
+        };
+        let mut dialog = file_chooser::open::Dialog::new().title(title);
+        if let Some(current) = &current {
+            let directory = if current.is_dir() {
+                Some(current.as_path())
+            } else {
+                current.parent()
+            };
+            if let Some(directory) = directory.filter(|directory| directory.is_absolute()) {
+                dialog = dialog.directory(directory.to_path_buf());
+            }
+        }
+        if let Some(filter) = filter {
+            dialog = dialog.filter(filter);
+        }
+        match mode {
+            FilePickerMode::OpenMultiple => dialog
+                .open_files()
+                .await
+                .map(|response| Some(paths(response.urls()))),
+            FilePickerMode::Folder => dialog
+                .open_folder()
+                .await
+                .map(|response| Some(paths(std::slice::from_ref(response.url())))),
+            _ => dialog
+                .open_file()
+                .await
+                .map(|response| Some(paths(std::slice::from_ref(response.url())))),
+        }
+    };
+    match result {
+        Ok(paths) => Ok(paths),
+        Err(file_chooser::Error::Cancelled) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}

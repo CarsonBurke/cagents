@@ -19,7 +19,7 @@ use cagents_browser::{
     frames::{Frames, POOL_BUFFERS},
     keys::{self, KeyKind},
     protocol::{self as wire, Event, MouseButton, PaneId, Pointer, Request},
-    transport::Channel,
+    transport::{self, Channel},
 };
 use cef::*;
 
@@ -55,8 +55,29 @@ struct Pane {
     /// The pointer shape last reported; none before the first, which is
     /// always sent.
     cursor: Option<wire::Cursor>,
-    /// What the UI was last told of the focused text field.
-    text_input: Option<wire::Rect>,
+    /// What the UI was last told of the focused text field: its caret and
+    /// whether it takes a password.
+    text_input: Option<(wire::Rect, bool)>,
+    /// Pastes waiting for the system clipboard, by request.
+    pastes: HashMap<u64, PendingPaste>,
+    /// File dialogs waiting for the person's choice, by request.
+    dialogs: HashMap<u64, FileDialogCallback>,
+}
+
+/// A paste a frame started, which its renderer finishes with the text.
+struct PendingPaste {
+    frame: String,
+    token: i32,
+}
+
+/// The text field that has a page's focus.
+#[derive(Clone, Debug)]
+pub struct Field {
+    /// It takes a password.
+    pub secure: bool,
+    /// Where it is in the view, in physical pixels, when the page's own
+    /// frame holds it: a subframe's are its own.
+    pub bounds: Option<Rect>,
 }
 
 /// What the host keeps of a pane's input to complete each event: CEF wants
@@ -69,8 +90,8 @@ struct Input {
     /// Where the pointer last went down, in DIPs: about where a text field's
     /// caret is, until the page says.
     pressed_at: Option<(f32, f32)>,
-    /// A text field has the page's focus.
-    text_field: bool,
+    /// The text field that has the page's focus, with its bounds in DIPs.
+    field: Option<Field>,
     /// The caret's place, in DIPs, from the last composition.
     caret: Option<Rect>,
     composing: bool,
@@ -125,6 +146,8 @@ struct Host {
     /// Opened at the first frame; an error is reported once.
     blitter: Option<Result<vk::Blitter, String>>,
     panes: HashMap<PaneId, Pane>,
+    /// The last id given a request to the UI: pastes and file dialogs.
+    last_request: u64,
     /// The UI closed its end: close every browser, then quit the loop.
     quitting: bool,
 }
@@ -384,6 +407,8 @@ pub fn handle(request: Option<Request>) {
             }
         }
         Request::Ime { pane, ime } => input_method(pane, ime),
+        Request::Paste { pane, id, text } => paste(pane, id, text),
+        Request::FilesChosen { pane, id, paths } => files_chosen(pane, id, paths),
     }
 }
 
@@ -631,6 +656,8 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
                 popup: Popup::default(),
                 cursor: None,
                 text_input: None,
+                pastes: HashMap::new(),
+                dialogs: HashMap::new(),
             },
         );
         true
@@ -769,11 +796,21 @@ pub fn cursor_changed(pane: PaneId, cursor: wire::Cursor) {
 }
 
 /// A text field took the page's focus, or none has it.
-pub fn text_field(pane: PaneId, focused: bool) {
+pub fn focused_field(pane: PaneId, field: Option<Field>) {
     with_host(|host| {
         if let Some(state) = host.panes.get_mut(&pane) {
-            state.input.text_field = focused;
-            if !focused {
+            let scale = scale_of(state);
+            let dip = |value: i32| (value as f32 / scale).round() as i32;
+            state.input.field = field.map(|field| Field {
+                bounds: field.bounds.map(|bounds| Rect {
+                    x: dip(bounds.x),
+                    y: dip(bounds.y),
+                    width: dip(bounds.width),
+                    height: dip(bounds.height),
+                }),
+                ..field
+            });
+            if state.input.field.is_none() {
                 state.input.caret = None;
                 state.input.composing = false;
                 state.input.emptied = false;
@@ -805,33 +842,187 @@ fn report_text_input(pane: PaneId) {
         let state = host.panes.get_mut(&pane)?;
         let scale = scale_of(state);
         let input = &state.input;
-        let caret = input.text_field.then(|| {
-            // Until a composition places it, the caret is about where the
-            // field was clicked, a line high.
-            let caret = input.caret.clone().unwrap_or_else(|| {
-                let (x, y) = input.pressed_at.unwrap_or_default();
-                Rect {
-                    x: x as i32,
-                    y: y as i32 - 8,
-                    width: 1,
-                    height: 16,
-                }
-            });
+        let reported = input.field.as_ref().map(|field| {
+            let caret = input
+                .caret
+                .clone()
+                .unwrap_or_else(|| field_caret(field.bounds.as_ref(), input.pressed_at));
             let physical = |value: i32| (value.max(0) as f32 * scale).round() as u32;
-            wire::Rect {
+            let caret = wire::Rect {
                 x: physical(caret.x),
                 y: physical(caret.y),
                 width: physical(caret.width).max(1),
                 height: physical(caret.height).max(1),
-            }
+            };
+            (caret, field.secure)
         });
-        (state.text_input != caret).then(|| {
-            state.text_input = caret;
-            caret
+        (state.text_input != reported).then(|| {
+            state.text_input = reported;
+            reported
         })
     });
-    if let Some(caret) = changed {
-        send(Event::TextInput { pane, caret }, Vec::new());
+    if let Some(reported) = changed {
+        let (caret, secure) =
+            reported.map_or((None, false), |(caret, secure)| (Some(caret), secure));
+        send(
+            Event::TextInput {
+                pane,
+                caret,
+                secure,
+            },
+            Vec::new(),
+        );
+    }
+}
+
+/// About where a field's caret is, in DIPs, until a composition places it:
+/// where the field was clicked, a line high, or else its start.
+fn field_caret(bounds: Option<&Rect>, pressed_at: Option<(f32, f32)>) -> Rect {
+    let line = |x: f32, y: f32| Rect {
+        x: x as i32,
+        y: y as i32 - 8,
+        width: 1,
+        height: 16,
+    };
+    match (bounds, pressed_at) {
+        (Some(bounds), Some((x, y)))
+            if (bounds.x..=bounds.x + bounds.width).contains(&(x as i32))
+                && (bounds.y..=bounds.y + bounds.height).contains(&(y as i32)) =>
+        {
+            line(x, y)
+        }
+        (Some(bounds), _) => Rect {
+            x: bounds.x,
+            y: bounds.y,
+            width: 1,
+            height: bounds.height.clamp(1, 24),
+        },
+        (None, Some((x, y))) => line(x, y),
+        (None, None) => line(0.0, 8.0),
+    }
+}
+
+// The clipboard and file dialogs.
+
+fn next_request(host: &mut Host) -> u64 {
+    host.last_request += 1;
+    host.last_request
+}
+
+/// The page copied or cut text.
+pub fn copied(pane: PaneId, text: String) {
+    if text.len() > wire::MAX_CLIPBOARD_TEXT {
+        eprintln!(
+            "cagents-browser: did not copy {} bytes, over the {} MB the clipboard takes",
+            text.len(),
+            wire::MAX_CLIPBOARD_TEXT / (1024 * 1024)
+        );
+        return;
+    }
+    if !with_host(|host| host.panes.contains_key(&pane)) {
+        return;
+    }
+    if text.len() <= wire::MAX_INLINE_TEXT {
+        send(Event::ClipboardWrite { pane, text }, Vec::new());
+        return;
+    }
+    match transport::sealed_text(&text) {
+        Ok(fd) => send(
+            Event::ClipboardWrite {
+                pane,
+                text: String::new(),
+            },
+            vec![fd],
+        ),
+        Err(error) => eprintln!("cagents-browser: could not pass on copied text: {error}"),
+    }
+}
+
+/// A frame is pasting: the UI is asked for the system clipboard's text,
+/// which goes back to the frame's renderer as `token`.
+pub fn paste_requested(pane: PaneId, frame: String, token: i32) {
+    let id = with_host(|host| {
+        let id = next_request(host);
+        let state = host.panes.get_mut(&pane)?;
+        state.pastes.insert(id, PendingPaste { frame, token });
+        Some(id)
+    });
+    if let Some(id) = id {
+        send(Event::ClipboardRead { pane, id }, Vec::new());
+    }
+}
+
+/// The name of the process message that carries a paste's text to the
+/// renderer: its token, then the text or null.
+pub const PASTE_MESSAGE: &str = "cagents.paste";
+
+fn paste(pane: PaneId, id: u64, text: Option<String>) {
+    let Some(pending) = with_host(|host| host.panes.get_mut(&pane)?.pastes.remove(&id)) else {
+        return;
+    };
+    let frame = browser(pane).and_then(|browser| {
+        browser.frame_by_identifier(Some(&CefString::from(pending.frame.as_str())))
+    });
+    let (Some(frame), Some(mut message)) = (
+        frame,
+        process_message_create(Some(&CefString::from(PASTE_MESSAGE))),
+    ) else {
+        return;
+    };
+    if let Some(arguments) = message.argument_list() {
+        arguments.set_int(0, pending.token);
+        match text {
+            Some(text) => arguments.set_string(1, Some(&CefString::from(text.as_str()))),
+            None => arguments.set_null(1),
+        };
+    }
+    frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
+}
+
+/// The page asked to choose files; the UI shows the dialog. False when the
+/// pane is gone, so CEF cancels it.
+pub fn file_dialog(
+    pane: PaneId,
+    mode: wire::FileDialogMode,
+    default_path: Option<String>,
+    accept: Vec<String>,
+    callback: FileDialogCallback,
+) -> bool {
+    let id = with_host(|host| {
+        let id = next_request(host);
+        let state = host.panes.get_mut(&pane)?;
+        state.dialogs.insert(id, callback);
+        Some(id)
+    });
+    let Some(id) = id else {
+        return false;
+    };
+    send(
+        Event::FileDialog {
+            pane,
+            id,
+            mode,
+            default_path,
+            accept,
+        },
+        Vec::new(),
+    );
+    true
+}
+
+fn files_chosen(pane: PaneId, id: u64, paths: Option<Vec<String>>) {
+    let Some(callback) = with_host(|host| host.panes.get_mut(&pane)?.dialogs.remove(&id)) else {
+        return;
+    };
+    match paths.filter(|paths| !paths.is_empty()) {
+        Some(paths) => {
+            let mut list = CefStringList::new();
+            for path in &paths {
+                list.append(path);
+            }
+            callback.cont(Some(&mut list));
+        }
+        None => callback.cancel(),
     }
 }
 
@@ -939,13 +1130,17 @@ pub fn created(pane: PaneId, created: Browser) {
 }
 
 pub fn closed(pane: PaneId) {
-    let (last, retired) = with_host(|host| {
-        let retired = host
-            .panes
-            .remove(&pane)
-            .and_then(|mut state| release_targets(host, &mut state));
-        (host.quitting && host.panes.is_empty(), retired)
+    let (last, retired, dialogs) = with_host(|host| {
+        let mut state = host.panes.remove(&pane);
+        let retired = state
+            .as_mut()
+            .and_then(|state| release_targets(host, state));
+        let dialogs = state.map(|state| state.dialogs).unwrap_or_default();
+        (host.quitting && host.panes.is_empty(), retired, dialogs)
     });
+    for callback in dialogs.into_values() {
+        callback.cancel();
+    }
     if let Some(pool) = retired {
         send(Event::PoolRetired { pane, pool }, Vec::new());
     }

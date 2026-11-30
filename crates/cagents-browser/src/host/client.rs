@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use cagents_browser::protocol::{self as wire, Event, PaneId, Request};
 use cef::*;
 
-use crate::host;
+use crate::{host, render};
 
 /// Switches for every Chromium process.
 const SWITCHES: &[(&str, Option<&str>)] = &[
@@ -47,6 +47,10 @@ wrap_app! {
                     None => command_line.append_switch(Some(&name)),
                 }
             }
+        }
+
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(render::handler())
         }
     }
 }
@@ -165,10 +169,6 @@ wrap_render_handler! {
             character_bounds: Option<&[Rect]>,
         ) {
             host::composition_bounds(self.pane.0, character_bounds.unwrap_or(&[]));
-        }
-
-        fn on_virtual_keyboard_requested(&self, _browser: Option<&mut Browser>, input_mode: TextInputMode) {
-            host::text_field(self.pane.0, input_mode != TextInputMode::NONE);
         }
     }
 }
@@ -291,10 +291,10 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-            // A new document has no focused text field yet. CEF reports a
-            // field losing focus only when another took it with a click.
+            // A new document has no focused text field yet, and a renderer
+            // that held the last one may be gone without saying so.
             if frame.is_some_and(|frame| frame.is_main() == 1) {
-                host::text_field(self.pane.0, false);
+                host::focused_field(self.pane.0, None);
             }
         }
     }
@@ -406,13 +406,61 @@ fn send_history(pane: PaneId, browser: &BrowserHost) {
     }
 }
 
+wrap_dialog_handler! {
+    struct DialogBuilder {
+        pane: Pane,
+    }
+
+    impl DialogHandler {
+        fn on_file_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            mode: FileDialogMode,
+            _title: Option<&CefString>,
+            default_file_path: Option<&CefString>,
+            accept_filters: Option<&mut CefStringList>,
+            _accept_extensions: Option<&mut CefStringList>,
+            _accept_descriptions: Option<&mut CefStringList>,
+            callback: Option<&mut FileDialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else { return 0 };
+            let mode = match mode {
+                FileDialogMode::OPEN_MULTIPLE => wire::FileDialogMode::OpenMultiple,
+                FileDialogMode::OPEN_FOLDER => wire::FileDialogMode::Folder,
+                FileDialogMode::SAVE => wire::FileDialogMode::Save,
+                _ => wire::FileDialogMode::Open,
+            };
+            // The page's title isn't shown: the dialog is the app's.
+            let default_path = text(default_file_path).filter(|path| !path.is_empty());
+            let accept = accept_filters
+                .map(|filters| filters.clone().into_iter().filter(|filter| !filter.is_empty()).collect())
+                .unwrap_or_default();
+            host::file_dialog(self.pane.0, mode, default_path, accept, callback.clone()).into()
+        }
+    }
+}
+
+/// A field's bounds from a focus message: four integers after its two flags.
+fn field_bounds(arguments: &ListValue) -> Option<Rect> {
+    (arguments.size() >= 6 && (2..6).all(|index| arguments.get_type(index) == ValueType::INT)).then(
+        || Rect {
+            x: arguments.int(2),
+            y: arguments.int(3),
+            width: arguments.int(4).max(0),
+            height: arguments.int(5).max(0),
+        },
+    )
+}
+
 wrap_client! {
     struct ClientBuilder {
+        pane: Pane,
         render: RenderHandler,
         life_span: LifeSpanHandler,
         load: LoadHandler,
         display: DisplayHandler,
         request: RequestHandler,
+        dialog: DialogHandler,
     }
 
     impl Client {
@@ -421,16 +469,52 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> { Some(self.load.clone()) }
         fn display_handler(&self) -> Option<DisplayHandler> { Some(self.display.clone()) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(self.request.clone()) }
+        fn dialog_handler(&self) -> Option<DialogHandler> { Some(self.dialog.clone()) }
+
+        fn on_process_message_received(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(frame), Some(message)) = (frame, message) else { return 0 };
+            if source_process != ProcessId::RENDERER {
+                return 0;
+            }
+            let Some(arguments) = message.argument_list() else { return 0 };
+            let pane = self.pane.0;
+            match CefString::from(&message.name()).to_string().as_str() {
+                render::FOCUS_MESSAGE => {
+                    let field = (arguments.bool(0) == 1).then(|| host::Field {
+                        secure: arguments.bool(1) == 1,
+                        bounds: field_bounds(&arguments),
+                    });
+                    host::focused_field(pane, field);
+                }
+                render::COPY_MESSAGE if arguments.get_type(0) == ValueType::STRING => {
+                    host::copied(pane, CefString::from(&arguments.string(0)).to_string());
+                }
+                render::PASTE_MESSAGE if arguments.get_type(0) == ValueType::INT => {
+                    let frame_id = CefString::from(&frame.identifier()).to_string();
+                    host::paste_requested(pane, frame_id, arguments.int(0));
+                }
+                _ => return 0,
+            }
+            1
+        }
     }
 }
 
 pub fn client(pane: PaneId) -> Client {
     let pane = Pane(pane);
     ClientBuilder::new(
+        pane,
         RenderBuilder::new(pane),
         LifeSpanBuilder::new(pane),
         LoadBuilder::new(pane),
         DisplayBuilder::new(pane),
         RequestBuilder::new(pane),
+        DialogBuilder::new(pane),
     )
 }

@@ -292,10 +292,21 @@ pub enum DelegateRequest {
     },
     FilePicker {
         id: DelegateRequestId,
-        multiple: bool,
+        mode: FilePickerMode,
         current_paths: Vec<PathBuf>,
+        /// MIME types, which contain a `/`, and glob patterns.
         filters: Vec<String>,
     },
+}
+
+/// What a page's file picker chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilePickerMode {
+    Open,
+    OpenMultiple,
+    Folder,
+    /// Where to save a file, named by the first current path.
+    Save,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

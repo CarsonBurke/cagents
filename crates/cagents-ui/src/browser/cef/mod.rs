@@ -9,10 +9,10 @@
 //! panes' mailboxes signal, so a busy or hung host cannot stall the UI or
 //! its compositor traffic.
 //!
-//! Panes render pages, follow navigation and take the pointer, the wheel,
-//! the keyboard and input methods. The clipboard, file pickers, touch,
-//! popups as panes and hibernation's restored history come in later phases
-//! of #5557; until then those commands are dropped.
+//! Panes render pages, follow navigation, take the pointer, the wheel, the
+//! keyboard and input methods, share text with the system clipboard and
+//! open the system's file dialogs. Touch, popups as panes and hibernation's
+//! restored history come in later phases of #5557.
 
 mod host;
 mod input;
@@ -20,6 +20,7 @@ mod surface;
 
 use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -30,8 +31,8 @@ use url::Url;
 
 use super::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
-    BrowserRestoreState, DelegateRequest, DelegateRequestId, InputMethodState, PhysicalViewport,
-    SurfacePlacement,
+    BrowserRestoreState, DelegateRequest, DelegateRequestId, FilePickerMode, InputMethodState,
+    PhysicalViewport, SurfacePlacement,
     fallback::WaylandSubsurfaceFactory,
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
@@ -444,10 +445,70 @@ impl Client {
                     self.input(index, key);
                 }
             }
-            // The clipboard and file pickers reach CEF panes in a later
-            // phase of #5557.
-            Command::ClipboardText { .. } | Command::FilePickerResult { .. } => {}
+            Command::ClipboardText { id, result } => {
+                let text = result
+                    .inspect_err(|error| tracing::debug!(error, "a page's paste found no text"))
+                    .ok();
+                self.paste(index, id.0, text);
+            }
+            Command::FilePickerResult { id, paths } => self.files_chosen(index, id.0, paths),
         }
+    }
+
+    /// Answers a page's paste, with the text in a memfd when it is long.
+    fn paste(&mut self, index: usize, id: u64, text: Option<String>) {
+        let (Some(pane), Some(host)) = (self.cards[index].pane, &mut self.host) else {
+            return;
+        };
+        let (text, fds) = match text {
+            Some(text) if text.len() > wire::MAX_CLIPBOARD_TEXT => {
+                tracing::warn!(
+                    bytes = text.len(),
+                    "did not paste text over the clipboard limit"
+                );
+                (None, Vec::new())
+            }
+            Some(text) => match attach(text) {
+                Ok((text, fds)) => (Some(text), fds),
+                Err(error) => {
+                    tracing::warn!(%error, "could not pass on pasted text");
+                    (None, Vec::new())
+                }
+            },
+            None => (None, Vec::new()),
+        };
+        host.send_with(Request::Paste { pane, id, text }, fds);
+    }
+
+    /// Answers a page's file dialog, with the paths in a memfd when they
+    /// are many. Paths that aren't UTF-8 can't reach CEF and are left out.
+    fn files_chosen(&mut self, index: usize, id: u64, paths: Option<Vec<PathBuf>>) {
+        let (Some(pane), Some(host)) = (self.cards[index].pane, &mut self.host) else {
+            return;
+        };
+        let paths: Option<Vec<String>> = paths.map(|paths| {
+            paths
+                .into_iter()
+                .filter_map(|path| path.into_os_string().into_string().ok())
+                .collect()
+        });
+        let mut fds = Vec::new();
+        let paths = match paths {
+            Some(paths) if paths.iter().map(String::len).sum::<usize>() > wire::MAX_INLINE_TEXT => {
+                match attach(paths.join("\0")) {
+                    Ok((_, attached)) => {
+                        fds = attached;
+                        Some(Vec::new())
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not pass on the chosen files");
+                        None
+                    }
+                }
+            }
+            paths => paths,
+        };
+        host.send_with(Request::FilesChosen { pane, id, paths }, fds);
     }
 
     /// Sends one input event to the pane's browser. A hidden pane takes
@@ -652,6 +713,9 @@ impl Client {
         let card = &mut self.cards[index];
         let mut released = Vec::new();
         let mut close = None;
+        // Requests the UI couldn't take, answered at once.
+        let mut paste = None;
+        let mut chosen = None;
         match event {
             Event::Buffer {
                 pane,
@@ -751,7 +815,7 @@ impl Client {
                 card.events
                     .semantic(BrowserEvent::CursorChanged(input::interaction(cursor)));
             }
-            Event::TextInput { caret, .. } => {
+            Event::TextInput { caret, secure, .. } => {
                 card.events
                     .semantic(BrowserEvent::InputMethod(caret.map(|caret| {
                         InputMethodState {
@@ -766,10 +830,65 @@ impl Client {
                             ),
                             multiline: true,
                             allow_virtual_keyboard: true,
-                            // CEF doesn't say which fields are for passwords.
-                            secure: false,
+                            secure,
                         }
                     })));
+            }
+            Event::ClipboardWrite { text, .. } => {
+                let text = match fds.first() {
+                    Some(fd) if text.is_empty() => {
+                        match cagents_browser::transport::attached_text(
+                            fd,
+                            wire::MAX_CLIPBOARD_TEXT,
+                        ) {
+                            Ok(text) => text,
+                            Err(error) => {
+                                tracing::warn!(%error, "could not read a page's copied text");
+                                return;
+                            }
+                        }
+                    }
+                    _ => text,
+                };
+                card.events
+                    .semantic(BrowserEvent::Delegate(DelegateRequest::ClipboardWrite {
+                        text,
+                    }));
+            }
+            Event::ClipboardRead { id, .. } => {
+                if !card
+                    .events
+                    .semantic(BrowserEvent::Delegate(DelegateRequest::ClipboardRead {
+                        id: DelegateRequestId(id),
+                    }))
+                {
+                    paste = Some(id);
+                }
+            }
+            Event::FileDialog {
+                id,
+                mode,
+                default_path,
+                accept,
+                ..
+            } => {
+                let mode = match mode {
+                    wire::FileDialogMode::Open => FilePickerMode::Open,
+                    wire::FileDialogMode::OpenMultiple => FilePickerMode::OpenMultiple,
+                    wire::FileDialogMode::Folder => FilePickerMode::Folder,
+                    wire::FileDialogMode::Save => FilePickerMode::Save,
+                };
+                if !card
+                    .events
+                    .semantic(BrowserEvent::Delegate(DelegateRequest::FilePicker {
+                        id: DelegateRequestId(id),
+                        mode,
+                        current_paths: default_path.map(PathBuf::from).into_iter().collect(),
+                        filters: file_filters(&accept),
+                    }))
+                {
+                    chosen = Some(id);
+                }
             }
             Event::Popup { url, .. } => {
                 let url = url.and_then(|url| Url::parse(&url).ok());
@@ -807,6 +926,12 @@ impl Client {
         }
         if let (Some(pane), Some(host)) = (close, &mut self.host) {
             host.send(Request::Close { pane });
+        }
+        if let Some(id) = paste {
+            self.paste(index, id, None);
+        }
+        if let Some(id) = chosen {
+            self.files_chosen(index, id, None);
         }
     }
 
@@ -983,6 +1108,85 @@ fn address(url: &Url) -> Result<(String, Vec<OwnedFd>), String> {
     Ok((String::new(), vec![fd]))
 }
 
+/// Text to send in a request, or empty with a memfd holding it when it is
+/// longer than a message carries.
+fn attach(text: String) -> std::io::Result<(String, Vec<OwnedFd>)> {
+    if text.len() <= wire::MAX_INLINE_TEXT {
+        return Ok((text, Vec::new()));
+    }
+    let fd = cagents_browser::transport::sealed_text(&text)?;
+    Ok((String::new(), vec![fd]))
+}
+
+/// The file dialog's filters for what a page accepts: MIME types as they
+/// are, and extensions as globs matching either case, as a page's
+/// extensions do. None when any can't be expressed, since a filter missing
+/// some would hide files the page takes.
+fn file_filters(accept: &[String]) -> Vec<String> {
+    accept
+        .iter()
+        .map(|accepted| {
+            if accepted.contains('/') {
+                return Some(accepted.clone());
+            }
+            let extension = accepted.strip_prefix('.')?;
+            if extension.is_empty() || extension.contains(['*', '?', '[', ']', '/']) {
+                return None;
+            }
+            let mut glob = String::from("*.");
+            for character in extension.chars() {
+                let (lower, upper) = (
+                    character.to_ascii_lowercase(),
+                    character.to_ascii_uppercase(),
+                );
+                if lower == upper {
+                    glob.push(character);
+                } else {
+                    glob.extend(['[', lower, upper, ']']);
+                }
+            }
+            Some(glob)
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
 fn size(viewport: PhysicalViewport) -> wire::Size {
     wire::Size::new(viewport.width, viewport.height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_filters_match_extensions_in_either_case_and_keep_mime_types() {
+        let accept = ["image/*", ".png", ".tar.gz", ".7z"].map(String::from);
+        assert_eq!(
+            file_filters(&accept),
+            [
+                "image/*",
+                "*.[pP][nN][gG]",
+                "*.[tT][aA][rR].[gG][zZ]",
+                "*.7[zZ]"
+            ]
+        );
+        // A type the dialog can't express means no filter, not a partial one.
+        assert!(file_filters(&["image/png", "png", ".txt"].map(String::from)).is_empty());
+        assert!(file_filters(&[".*"].map(String::from)).is_empty());
+        assert!(file_filters(&[]).is_empty());
+    }
+
+    #[test]
+    fn long_text_is_attached_and_short_text_is_not() {
+        let (text, fds) = attach("short".into()).unwrap();
+        assert_eq!((text.as_str(), fds.len()), ("short", 0));
+        let long = "x".repeat(wire::MAX_INLINE_TEXT + 1);
+        let (text, fds) = attach(long.clone()).unwrap();
+        assert!(text.is_empty());
+        assert_eq!(
+            cagents_browser::transport::attached_text(&fds[0], wire::MAX_CLIPBOARD_TEXT).unwrap(),
+            long
+        );
+    }
 }

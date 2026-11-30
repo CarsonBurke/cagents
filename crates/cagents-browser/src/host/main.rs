@@ -9,6 +9,7 @@
 
 mod client;
 mod host;
+mod render;
 mod vk;
 
 use std::{
@@ -141,24 +142,50 @@ fn runtime_directory() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CAGENTS_CEF_DIR")))
 }
 
-/// The request with the address it carries in a memfd, if it does.
+/// The request with the text it carries in a memfd, if it does.
 fn with_attachment(received: Received<Request>) -> Option<Request> {
     let Received { mut message, fds } = received;
-    if let (Request::Open { url, .. } | Request::Navigate { url, .. }, Some(fd)) =
-        (&mut message, fds.first())
-        && url.is_empty()
-    {
-        match transport::attached_text(fd, wire::MAX_ATTACHED_URL) {
-            Ok(attached) => *url = attached,
-            Err(error) => {
-                eprintln!("cagents-browser: could not read a long address: {error}");
-                match &mut message {
+    let Some(fd) = fds.first() else {
+        return Some(message);
+    };
+    let open = matches!(message, Request::Open { .. });
+    match &mut message {
+        Request::Open { url, .. } | Request::Navigate { url, .. } if url.is_empty() => {
+            match transport::attached_text(fd, wire::MAX_ATTACHED_URL) {
+                Ok(attached) => *url = attached,
+                Err(error) => {
+                    eprintln!("cagents-browser: could not read a long address: {error}");
                     // The pane still opens, on nothing.
-                    Request::Open { url, .. } => *url = "about:blank".into(),
-                    _ => return None,
+                    if !open {
+                        return None;
+                    }
+                    *url = "about:blank".into();
                 }
             }
         }
+        Request::Paste { text, .. } if text.as_deref() == Some("") => {
+            // Unread, the paste still ends, with nothing.
+            *text = transport::attached_text(fd, wire::MAX_CLIPBOARD_TEXT)
+                .inspect_err(|error| {
+                    eprintln!("cagents-browser: could not read the pasted text: {error}");
+                })
+                .ok();
+        }
+        Request::FilesChosen { paths, .. } if paths.as_ref().is_some_and(Vec::is_empty) => {
+            *paths = transport::attached_text(fd, wire::MAX_ATTACHED_PATHS)
+                .inspect_err(|error| {
+                    eprintln!("cagents-browser: could not read the chosen paths: {error}");
+                })
+                .ok()
+                .map(|attached| {
+                    attached
+                        .split('\0')
+                        .filter(|path| !path.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                });
+        }
+        _ => {}
     }
     Some(message)
 }
