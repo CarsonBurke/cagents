@@ -2549,7 +2549,7 @@ fn a_usage_limit_frame_reaches_the_status_line_as_a_sentence() {
 #[test]
 fn a_rate_limit_event_forwards_the_account_windows() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fixtures/accounts/claude-rate-limit-event.json");
+        .join("../../fixtures/accounts/claude-rate-limit-event.json");
     let frame: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let expected = account::claude::parse_rate_limit_event(&frame["rate_limit_info"]).unwrap();
     let step = Claude::default().receive(frame).unwrap();
@@ -6739,7 +6739,7 @@ fn stream_message(
 fn recorded_current_agent_scene_counts_only_direct_current_work() {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(include_bytes!(
-        "../../../../tests/fixtures/live-agent-status-history.jsonl"
+        "../../../../../../tests/fixtures/live-agent-status-history.jsonl"
     ))
     .unwrap();
     file.rewind().unwrap();
@@ -6776,7 +6776,9 @@ fn recorded_current_agent_scene_counts_only_direct_current_work() {
             .iter()
             .all(|agent| !agent.status.is_live())
     );
-    for line in include_str!("../../../../tests/fixtures/live-agent-status-live.jsonl").lines() {
+    for line in
+        include_str!("../../../../../../tests/fixtures/live-agent-status-live.jsonl").lines()
+    {
         let mut frame: Value = serde_json::from_str(line).unwrap();
         if frame["_end"] == true {
             continue;
@@ -9276,7 +9278,7 @@ fn history_keeps_a_stop_over_a_later_waiting_notice_and_reads_one_through_a_resu
 #[test]
 fn history_reads_a_recorded_waiting_notice_as_waiting() {
     let transcript =
-        include_str!("../../../../tests/fixtures/claude-waiting-agent-transcript.jsonl");
+        include_str!("../../../../../../tests/fixtures/claude-waiting-agent-transcript.jsonl");
     let agent = "toolu_01VrQveZbGZEUCiSU4FZuvpD";
     let session = "fa624331-5627-46b4-a036-8bb33d191149";
     let dir = tempfile::tempdir().unwrap();
@@ -9639,17 +9641,17 @@ fn a_recorded_agent_waiting_on_its_own_work_ends_as_claude_code_ends_it() {
     }
     for (recording, then, ending) in [
         (
-            include_str!("../../../../tests/fixtures/claude-stop-waiting-agent.jsonl"),
+            include_str!("../../../../../../tests/fixtures/claude-stop-waiting-agent.jsonl"),
             Then::Stop,
             &[ToolStatus::Waiting, ToolStatus::Stopped][..],
         ),
         (
-            include_str!("../../../../tests/fixtures/claude-interrupt-waiting-agent.jsonl"),
+            include_str!("../../../../../../tests/fixtures/claude-interrupt-waiting-agent.jsonl"),
             Then::Interrupt,
             &[ToolStatus::Waiting, ToolStatus::Stopped],
         ),
         (
-            include_str!("../../../../tests/fixtures/claude-waiting-agent-finishes.jsonl"),
+            include_str!("../../../../../../tests/fixtures/claude-waiting-agent-finishes.jsonl"),
             Then::Nothing,
             &[
                 ToolStatus::Waiting,
@@ -10966,7 +10968,7 @@ fn a_turns_full_model_id_is_shown_as_its_listed_model() {
     let catalog: Value = serde_json::from_slice(
         &std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("fixtures/accounts/claude-initialize-models.json"),
+                .join("../../fixtures/accounts/claude-initialize-models.json"),
         )
         .unwrap(),
     )
@@ -11131,7 +11133,7 @@ fn a_conversation_launched_on_an_alias_shows_that_alias_and_its_context() {
     let catalog: Value = serde_json::from_slice(
         &std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("fixtures/accounts/claude-initialize-models.json"),
+                .join("../../fixtures/accounts/claude-initialize-models.json"),
         )
         .unwrap(),
     )
@@ -12510,7 +12512,7 @@ fn composer_fixture_persists_the_provider_history_used_after_restart() {
     std::fs::create_dir(&cwd).unwrap();
     let id = "00000000-0000-4000-8000-000000000002";
     let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chat-composer-claude.sh");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/chat-composer-claude.sh");
     for index in 0..2 {
         let mut child = std::process::Command::new(&fixture)
             .arg(format!("--resume={id}"))
@@ -14240,7 +14242,7 @@ fn subagent_ids(snapshot: &chat::Snapshot) -> Vec<&str> {
 /// every level's conversation under the call that started it, and reports
 /// each level's tasks and its `background_tasks_changed` level to the lead.
 const NESTED_AGENTS: &str =
-    include_str!("../../../../tests/fixtures/claude-nested-agents-live.jsonl");
+    include_str!("../../../../../../tests/fixtures/claude-nested-agents-live.jsonl");
 const LEVEL_ONE: &str = "toolu_01B1JrnP33WivhUSSSsVMkBk";
 const LEVEL_THREE: &str = "toolu_01GQB8xT2snQ9EugnzUATXuB";
 const LEAD_COMMAND: &str = "toolu_01HUi7AHnEFak4VugVSfa4E7";
@@ -14598,7 +14600,7 @@ fn the_first_background_level_of_a_process_settles_nothing() {
 fn the_nested_agents_scene_counts_only_the_leads_running_agents() {
     let mut lead = Lead::default();
     lead.replay(include_str!(
-        "../../../../tests/fixtures/nested-agents-scene/launch.jsonl"
+        "../../../../../../tests/fixtures/nested-agents-scene/launch.jsonl"
     ));
     let direct = [
         "toolu_review",
@@ -14613,7 +14615,7 @@ fn the_nested_agents_scene_counts_only_the_leads_running_agents() {
     assert_eq!(subagent_ids(&lead.snapshot), direct);
     assert_eq!(agent_counts(&lead.snapshot), (8, 0, 0, 0));
     lead.replay(include_str!(
-        "../../../../tests/fixtures/nested-agents-scene/settle.jsonl"
+        "../../../../../../tests/fixtures/nested-agents-scene/settle.jsonl"
     ));
     assert_eq!(subagent_ids(&lead.snapshot), direct);
     // Audit still works. Review waits on the check it started and Deploy on
@@ -15956,7 +15958,9 @@ fn a_retry_can_confirm_a_stop_after_its_result() {
 fn read_images_are_named_for_their_files_and_their_scaling_notes_are_not_shown() {
     let mut adapter = Claude::default();
     let mut shown = Vec::new();
-    for line in include_str!("../../../../tests/fixtures/claude-read-images-live.jsonl").lines() {
+    for line in
+        include_str!("../../../../../../tests/fixtures/claude-read-images-live.jsonl").lines()
+    {
         let step = adapter
             .receive(serde_json::from_str(line).unwrap())
             .unwrap();
@@ -16242,7 +16246,7 @@ fn a_main_request_reports_its_start_and_what_the_cache_served() {
 /// message's call, but Claude Code forwards Inner's conversation under the
 /// `Agent` call that first started it, with Inner's task as its `agent_id`.
 const RESUMED_HELPER: &str =
-    include_str!("../../../../tests/fixtures/claude-nested-agent-resumed-live.jsonl");
+    include_str!("../../../../../../tests/fixtures/claude-nested-agent-resumed-live.jsonl");
 const RESUMED_OUTER: &str = "toolu_01L7yVqgWPaXHA9MUXPysRiz";
 const RESUMED_INNER_CALL: &str = "toolu_01D4f3tdnUHvNUWeYACuqUdQ";
 

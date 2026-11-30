@@ -5434,7 +5434,7 @@ fn prepare_python_provider_fixture(root: &std::path::Path) {
     std::fs::create_dir(root.join("scripts")).unwrap();
     std::fs::write(
         root.join("scripts/fixture_home.py"),
-        include_str!("../../../scripts/fixture_home.py"),
+        include_str!("../../../../../scripts/fixture_home.py"),
     )
     .unwrap();
 }
@@ -5447,7 +5447,7 @@ fn json_line_noise_and_unknown_claude_frames_finish_through_the_real_pipe() {
     let provider = directory.path().join("claude");
     std::fs::write(
         &provider,
-        include_str!("../../../tests/fixtures/claude-unknown-frames.py"),
+        include_str!("../../../../../tests/fixtures/claude-unknown-frames.py"),
     )
     .unwrap();
     std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -5525,7 +5525,7 @@ fn an_antigravity_resumed_from_an_old_recipe_signs_in_without_the_locked_keyring
     let agent = directory.path().join("agy");
     std::fs::write(
         &agent,
-        include_str!("../../../tests/fixtures/fake-acp-agent.py"),
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
     )
     .unwrap();
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -5617,7 +5617,7 @@ fn an_acp_first_model_switch_requires_the_native_peers_confirmation() {
     let agent = root.join("muse-upstream");
     std::fs::write(
         &agent,
-        include_str!("../../../tests/fixtures/fake-acp-agent.py"),
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
     )
     .unwrap();
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -5824,7 +5824,7 @@ fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
     let agent = directory.path().join("fake-acp-agent");
     std::fs::write(
         &agent,
-        include_str!("../../../tests/fixtures/fake-acp-agent.py"),
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
     )
     .unwrap();
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -6142,7 +6142,7 @@ fn provider_with_noisy_stdout(
     });
     std::fs::write(
         &program,
-        include_str!("../../../tests/fixtures/provider-stdout-noise.py"),
+        include_str!("../../../../../tests/fixtures/provider-stdout-noise.py"),
     )
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -6381,7 +6381,7 @@ fn claude_fixture_noise_limit_fails_a_turn_visibly_through_the_real_pipe() {
     let provider = directory.path().join("claude");
     std::fs::write(
         &provider,
-        include_str!("../../../tests/fixtures/claude-unknown-frames.py"),
+        include_str!("../../../../../tests/fixtures/claude-unknown-frames.py"),
     )
     .unwrap();
     std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();

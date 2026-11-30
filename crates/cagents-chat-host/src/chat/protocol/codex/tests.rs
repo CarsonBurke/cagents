@@ -277,7 +277,7 @@ fn referenced_image_is_real_provider_input_and_survives_history_and_queue() {
             .unwrap();
         assert!(queued.editable);
         assert_eq!(queued.text, text);
-        assert_eq!(queued.attachments, [attachment.clone()]);
+        assert_eq!(queued.attachments, std::slice::from_ref(&attachment));
         let resent = adapter
             .input(queued.text.clone(), queued.attachments.clone())
             .unwrap();
@@ -822,7 +822,7 @@ print(json.dumps({'frames': frames, 'replies': {
         ])
         .arg(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/codex-tool-rows.py"),
+                .join("../../tests/fixtures/codex-tool-rows.py"),
         )
         .output()
         .unwrap();
@@ -3833,13 +3833,13 @@ fn child_list() -> Pending {
 /// frames and leaving out usage, rate limit and startup notices.
 const MULTI_AGENT_V2_LIVE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/fixtures/codex/multi-agent-v2-live.jsonl"
+    "/../../fixtures/codex/multi-agent-v2-live.jsonl"
 ));
 /// The same conversation's subagent listing and latest turns page, read
 /// once the turn had finished.
 const MULTI_AGENT_V2_HISTORY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/fixtures/codex/multi-agent-v2-history.json"
+    "/../../fixtures/codex/multi-agent-v2-history.json"
 ));
 const V2_PARENT: &str = "01a2142a-9e64-7492-a3fc-7c4b358aabaf";
 const V2_CHILD: &str = "01a2142a-ab4f-7361-8a6d-5f43bc4850c0";
@@ -4681,7 +4681,7 @@ for line in sys.stdin:
         ])
         .arg(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/codex-tool-rows.py"),
+                .join("../../tests/fixtures/codex-tool-rows.py"),
         )
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -5418,7 +5418,7 @@ fn child_buffered_new_turn_supersedes_its_initial_active_history_binding() {
 
 fn account_fixture(name: &str) -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fixtures/accounts")
+        .join("../../fixtures/accounts")
         .join(name);
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }

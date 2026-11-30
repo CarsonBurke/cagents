@@ -2183,7 +2183,7 @@ impl Adapter for Acp {
                 "clientInfo": {
                     "name": "cagents",
                     "title": "cagents",
-                    "version": env!("CARGO_PKG_VERSION"),
+                    "version": crate::build_version::PRODUCT,
                 },
             }),
             Pending::Initialize,

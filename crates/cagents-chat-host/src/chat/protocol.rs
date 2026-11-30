@@ -461,7 +461,6 @@ pub enum MetadataWake<'a> {
 /// An adapter is confined to one daemon worker. No UI state, subprocesses,
 /// unbounded transcript storage, credentials, or global mutable state live here.
 pub trait Adapter: Send {
-    #[cfg(feature = "host")]
     fn needs_private_temp(&self) -> bool {
         false
     }
