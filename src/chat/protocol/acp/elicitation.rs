@@ -191,16 +191,19 @@ pub(super) fn form(schema: &Value) -> Result<(Form, Vec<Field>), String> {
         .collect();
     let mut fields = Vec::new();
     let mut shown = Vec::new();
-    for (id, _, (view, kind)) in parsed {
+    for (id, _, (mut view, kind)) in parsed {
         if write_ins.contains(id) {
             continue;
         }
         let write_in = format!("{id}{WRITE_IN}");
+        let write_in = write_ins.contains(write_in.as_str()).then_some(write_in);
+        // Only a choice field's companion takes typed text beside its choices.
+        view.choices_only = !view.choices.is_empty() && write_in.is_none();
         fields.push(FormField {
             id: id.to_owned(),
             label: view.description.clone(),
             kind,
-            write_in: write_ins.contains(write_in.as_str()).then_some(write_in),
+            write_in,
         });
         shown.push(view);
     }
@@ -347,6 +350,7 @@ fn field(id: &str, property: &Value) -> Result<(Field, Kind), String> {
             multiple,
             secret: false,
             initial,
+            choices_only: false,
         },
         kind,
     ))
@@ -737,6 +741,10 @@ mod tests {
         assert_eq!(fields[1].description, "Which platforms to target?");
         assert!(fields[1].multiple);
         assert_eq!(fields[1].choices.len(), 3);
+        assert!(
+            fields.iter().all(|field| !field.choices_only),
+            "each question takes a typed answer as well"
+        );
     }
 
     #[test]
@@ -821,6 +829,9 @@ mod tests {
         assert_eq!(by_id("tone").choices[1].label, "Dry");
         // A default choice starts chosen, known as the reader sees it.
         assert_eq!(by_id("tone").initial, "Dry");
+        // Choices with no companion to type into take only themselves.
+        assert!(by_id("tone").choices_only && by_id("loud").choices_only);
+        assert!(!by_id("name").choices_only && !by_id("tone_other").choices_only);
         // A companion with rules of its own stays a field of its own.
         assert!(fields.iter().any(|field| field.id == "tone_other"));
         let content = form

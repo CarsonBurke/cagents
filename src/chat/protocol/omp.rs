@@ -778,6 +778,8 @@ impl Omp {
                         multiple: false,
                         secret: false,
                         initial: text(frame, "prefill").into(),
+                        // A select is answered with one of its options.
+                        choices_only: method == "select",
                     }]
                 };
                 step.events.push(Event::Request(Request {

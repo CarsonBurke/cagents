@@ -614,6 +614,7 @@ mod tests {
             multiple: false,
             secret: false,
             initial: String::new(),
+            choices_only: false,
         });
         assert_eq!(notice(&snapshot).as_deref(), Some("Approval needed"));
         assert!(super::super::permissions_available(&snapshot));

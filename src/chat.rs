@@ -3954,6 +3954,11 @@ pub struct Field {
     pub multiple: bool,
     pub secret: bool,
     pub initial: String,
+    /// The answer is one of `choices` (or, when `multiple`, some of them)
+    /// and nothing else, so the reader is offered no box to type one in.
+    /// A field without choices takes typed text whatever this says.
+    #[serde(default)]
+    pub choices_only: bool,
 }
 /// What the provider is asking the reader to do, independent of its RPC envelope.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

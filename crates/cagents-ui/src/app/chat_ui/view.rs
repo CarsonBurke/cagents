@@ -9218,60 +9218,64 @@ fn field_view<'a>(
             .into(),
         );
     }
-    let typed = values
-        .and_then(|values| {
-            values
-                .iter()
-                .find(|value| !field.choices.iter().any(|choice| &choice.id == *value))
-        })
-        .map(String::as_str)
-        .unwrap_or("");
-    let request_id = request.id.clone();
-    let field_id = field.id.clone();
-    // A field with only its question, as Antigravity's are, is named by it.
-    let name = if field.label.is_empty() {
-        field.description.as_str()
-    } else {
-        field.label.as_str()
-    };
-    rows.push(
-        crate::ui_controls::field::text(
-            if !field.choices.is_empty() {
-                "Or type an answer"
-            } else if field.label.is_empty() {
-                "Your answer"
-            } else {
-                field.label.as_str()
-            },
-            typed,
-        )
-        .id(widget::Id::new(format!(
-            "chat.{}.{}.{}",
-            target.card, request.id, field.id
-        )))
-        .name(name)
-        .secure(field.secret)
-        .size(design::TEXT_BODY)
-        .on_input_maybe(available.then_some(move |value| {
-            action(Action::Field(
-                target,
-                request_id.clone(),
-                field_id.clone(),
-                value,
-            ))
-        }))
-        // Enter submits an available question form; permissions and consent
-        // require an explicit choice.
-        .on_submit_maybe(submit_answer(request).filter(|_| available).map(|choice| {
-            let answer = action(Action::Answer(
-                target,
-                request.id.clone(),
-                choice.id.clone(),
-            ));
-            move |_: String| answer.clone()
-        }))
-        .into(),
-    );
+    // A field that takes one of its answers and nothing else gets no box to
+    // type in: it would only collect an answer the agent refuses.
+    if !field.choices_only || field.choices.is_empty() {
+        let typed = values
+            .and_then(|values| {
+                values
+                    .iter()
+                    .find(|value| !field.choices.iter().any(|choice| &choice.id == *value))
+            })
+            .map(String::as_str)
+            .unwrap_or("");
+        let request_id = request.id.clone();
+        let field_id = field.id.clone();
+        // A field with only its question, as Antigravity's are, is named by it.
+        let name = if field.label.is_empty() {
+            field.description.as_str()
+        } else {
+            field.label.as_str()
+        };
+        rows.push(
+            crate::ui_controls::field::text(
+                if !field.choices.is_empty() {
+                    "Or type an answer"
+                } else if field.label.is_empty() {
+                    "Your answer"
+                } else {
+                    field.label.as_str()
+                },
+                typed,
+            )
+            .id(widget::Id::new(format!(
+                "chat.{}.{}.{}",
+                target.card, request.id, field.id
+            )))
+            .name(name)
+            .secure(field.secret)
+            .size(design::TEXT_BODY)
+            .on_input_maybe(available.then_some(move |value| {
+                action(Action::Field(
+                    target,
+                    request_id.clone(),
+                    field_id.clone(),
+                    value,
+                ))
+            }))
+            // Enter submits an available question form; permissions and consent
+            // require an explicit choice.
+            .on_submit_maybe(submit_answer(request).filter(|_| available).map(|choice| {
+                let answer = action(Action::Answer(
+                    target,
+                    request.id.clone(),
+                    choice.id.clone(),
+                ));
+                move |_: String| answer.clone()
+            }))
+            .into(),
+        );
+    }
     widget::column::with_children(rows)
         .spacing(step::GAP_S)
         .width(Length::Fill)

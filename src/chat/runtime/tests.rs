@@ -3797,6 +3797,7 @@ fn notification_preview_uses_live_store_events_without_paging_or_tool_output() {
                         multiple: false,
                         secret: true,
                         initial: "fixture-secret".into(),
+                        choices_only: false,
                     }],
                     actions: vec![],
                 })],
@@ -5929,6 +5930,10 @@ fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
             .collect::<Vec<_>>(),
         [(false, 4), (true, 3)]
     );
+    assert!(
+        request.fields.iter().all(|field| !field.choices_only),
+        "Antigravity's questions take a typed answer too"
+    );
     handle
         .command(Command::Answer {
             request_id: request.id,
@@ -5952,6 +5957,48 @@ fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
                 snapshot,
                 "You chose: Copy them from the build host over SSH; SPY, IWM, DIA.",
             )
+    });
+
+    prompt(&handle, "Fill in the deploy form");
+    let snapshot = until(&handle, |snapshot| !snapshot.requests.is_empty());
+    let request = snapshot.requests[0].clone();
+    let mut fields: Vec<_> = request
+        .fields
+        .iter()
+        .map(|field| {
+            (
+                field.id.as_str(),
+                field.choices_only,
+                field.initial.as_str(),
+            )
+        })
+        .collect();
+    fields.sort();
+    assert_eq!(
+        fields,
+        [("migrate", true, "true"), ("target", true, "")],
+        "a plain form's choices take nothing else"
+    );
+    handle
+        .command(Command::Answer {
+            request_id: request.id,
+            action: "accept".into(),
+            answers: vec![
+                super::super::Answer {
+                    field: "target".into(),
+                    values: vec!["Staging".into()],
+                },
+                super::super::Answer {
+                    field: "migrate".into(),
+                    values: vec!["true".into()],
+                },
+            ],
+        })
+        .unwrap();
+    until(&handle, |snapshot| {
+        !snapshot.busy
+            && snapshot.requests.is_empty()
+            && says(snapshot, "Deploying to staging, after the migrations.")
     });
 
     prompt(&handle, "Ask permission again");

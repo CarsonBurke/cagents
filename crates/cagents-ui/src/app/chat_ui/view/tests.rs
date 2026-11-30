@@ -530,6 +530,7 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
                 multiple: false,
                 secret: false,
                 initial: String::new(),
+                choices_only: false,
             }],
             actions: vec![],
         };
@@ -631,6 +632,84 @@ fn recorded_message_timestamp_format_uses_message_metadata() {
         recorded_message_stamp(at, None),
         Some((at, full.clone(), full))
     );
+}
+
+#[test]
+fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
+    use iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree, operation::TextInput},
+    };
+    #[derive(Default)]
+    struct Inputs(Vec<String>);
+    impl Operation for Inputs {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text_input(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: iced::Rectangle,
+            _: &mut dyn TextInput,
+        ) {
+            self.0.push(format!("{id:?}"));
+        }
+    }
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let field = |id: &str, choices: Vec<chat::Choice>, choices_only: bool| chat::Field {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+        choices,
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only,
+    };
+    let request = chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "ask".into(),
+        title: "Questions".into(),
+        description: String::new(),
+        fields: vec![
+            field("closed", vec![choice("warm"), choice("dry")], true),
+            field("open", vec![choice("green"), choice("red")], false),
+            // A field with nothing to choose takes text whatever it says.
+            field("plain", vec![], true),
+        ],
+        actions: vec![choice("accept")],
+    };
+    let answers = Answers::new();
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let mut element = request_view(target, &request, &answers, true, RequestSurface::Transcript);
+    let renderer = crate::app::tests::headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(520.0, 1000.0)),
+    );
+    let mut inputs = Inputs::default();
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut inputs);
+    let typed_into: Vec<&str> = ["closed", "open", "plain"]
+        .into_iter()
+        .filter(|field| {
+            inputs
+                .0
+                .iter()
+                .any(|id| id.contains(&format!(".ask.{field}")))
+        })
+        .collect();
+    assert_eq!(typed_into, ["open", "plain"], "{:?}", inputs.0);
 }
 
 #[test]
@@ -11764,6 +11843,7 @@ fn the_safe_answer_comes_first_and_enter_never_grants() {
             multiple: false,
             secret: false,
             initial: String::new(),
+            choices_only: false,
         }],
         actions: vec![choice("submit"), choice("cancel")],
         ..permission
