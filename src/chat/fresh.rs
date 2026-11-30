@@ -36,6 +36,7 @@ pub fn claude_arity(flag: &str) -> Option<ArgumentArity> {
         | "--settings"
         | "--setting-sources"
         | "--effort"
+        | "--thinking-display"
         | "--system-prompt"
         | "--append-system-prompt"
         | "--max-turns"

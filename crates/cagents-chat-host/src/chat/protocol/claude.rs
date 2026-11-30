@@ -407,6 +407,7 @@ fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
     }
     let mut result = Vec::new();
     let mut chooses_permissions = false;
+    let mut chooses_thinking_display = false;
     let mut args = launch.recipe.arguments.iter().peekable();
     while let Some(arg) = args.next() {
         let (flag, inline) = arg
@@ -466,6 +467,7 @@ fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
                 flag,
                 "--permission-mode" | "--settings" | "--setting-sources"
             );
+            chooses_thinking_display |= flag == "--thinking-display";
             result.extend([flag.into(), value.into()]);
         } else if crate::chat::fresh::claude_arity(flag)
             == Some(crate::chat::fresh::ArgumentArity::Values)
@@ -512,6 +514,13 @@ fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
         && let Some(mode) = crate::chat::claude_configured_default_mode(&launch.recipe)
     {
         result.extend(["--permission-mode".into(), mode]);
+    }
+    // Headless Claude Code omits its reasoning text unless the session asks
+    // for it on the command line; its showThinkingSummaries setting is not
+    // honored in print mode. Without it, the transcript can show only how
+    // long each thought took.
+    if !chooses_thinking_display {
+        result.extend(["--thinking-display".into(), "summarized".into()]);
     }
     result.extend(
         [
