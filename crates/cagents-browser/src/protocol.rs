@@ -2,9 +2,11 @@
 //!
 //! Each message is one JSON document in one `SOCK_SEQPACKET` datagram, with
 //! the file descriptors it carries attached as `SCM_RIGHTS`. [`Event::Buffer`]
-//! carries one per plane, in plane order. [`Request::Open`] and
-//! [`Request::Navigate`] carry one when the address is longer than
-//! [`MAX_URL`]: a sealed memfd holding it, with `url` left empty.
+//! carries one per plane, in plane order. Text too long for a message travels
+//! in a sealed memfd, with the field that would hold it left empty: an
+//! address longer than [`MAX_URL`] in [`Request::Open`] and
+//! [`Request::Navigate`], and clipboard text longer than [`MAX_INLINE_TEXT`]
+//! in [`Event::ClipboardWrite`] and [`Request::Paste`].
 //!
 //! Panes are named by the UI and never reused within a host's life, so a
 //! message about a pane that has closed is recognizably stale. Buffers are
@@ -16,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -47,6 +49,13 @@ pub const MAX_KEY_NAME: usize = 64;
 /// The most text one [`Request::Ime`] carries: room for it to fit one
 /// message even when every character is escaped six bytes long.
 pub const MAX_IME_TEXT: usize = 8 * 1024;
+
+/// The most clipboard text a message carries itself; more goes in an
+/// attached memfd.
+pub const MAX_INLINE_TEXT: usize = 8 * 1024;
+
+/// The most clipboard text either side passes on, in an attached memfd.
+pub const MAX_CLIPBOARD_TEXT: usize = 32 * 1024 * 1024;
 
 /// The most descriptors one message carries: one per DMA-BUF plane.
 pub const MAX_FDS: usize = 4;
@@ -298,6 +307,14 @@ pub enum Request {
         pane: PaneId,
         ime: Ime,
     },
+    /// The system clipboard's text, answering [`Event::ClipboardRead`];
+    /// `None` when it holds none. Empty with a memfd attached when longer
+    /// than [`MAX_INLINE_TEXT`].
+    Paste {
+        pane: PaneId,
+        id: u64,
+        text: Option<String>,
+    },
 }
 
 /// What the host tells the UI.
@@ -361,9 +378,23 @@ pub enum Event {
     },
     /// Whether a text field has the page's focus, and where its caret is in
     /// physical pixels, for an input method to place its window beside.
+    /// A `secure` field takes a password, which no input method should
+    /// compose or remember.
     TextInput {
         pane: PaneId,
         caret: Option<Rect>,
+        secure: bool,
+    },
+    /// The page copied or cut text, for the system clipboard. Empty with a
+    /// memfd attached when longer than [`MAX_INLINE_TEXT`].
+    ClipboardWrite {
+        pane: PaneId,
+        text: String,
+    },
+    /// The page is pasting: the UI answers with [`Request::Paste`].
+    ClipboardRead {
+        pane: PaneId,
+        id: u64,
     },
     /// The page asked to open a window, which the host did not open.
     Popup {
@@ -450,6 +481,10 @@ impl Request {
                 ime: Ime::Preedit { text, .. } | Ime::Commit { text },
                 ..
             } => clip(text, MAX_IME_TEXT),
+            // Longer text travels attached; cutting it would change it.
+            Self::Paste {
+                text: Some(text), ..
+            } if text.len() > MAX_INLINE_TEXT => text.clear(),
             _ => {}
         }
         self
@@ -470,6 +505,7 @@ impl Event {
             Self::History {
                 entries, current, ..
             } => bound_history(entries, current),
+            Self::ClipboardWrite { text, .. } if text.len() > MAX_INLINE_TEXT => text.clear(),
             _ => {}
         }
         self
@@ -488,6 +524,8 @@ impl Event {
             | Self::Popup { pane, .. }
             | Self::Cursor { pane, .. }
             | Self::TextInput { pane, .. }
+            | Self::ClipboardWrite { pane, .. }
+            | Self::ClipboardRead { pane, .. }
             | Self::Terminated { pane, .. }
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
@@ -638,6 +676,15 @@ mod tests {
                     width: 1,
                     height: 16,
                 }),
+                secure: true,
+            },
+            Event::ClipboardWrite {
+                pane: PaneId(3),
+                text: "copied".into(),
+            },
+            Event::ClipboardRead {
+                pane: PaneId(3),
+                id: 9,
             },
         ];
         for event in events {
@@ -677,6 +724,49 @@ mod tests {
             let bytes = serde_json::to_vec(&request.bounded()).unwrap();
             assert!(bytes.len() <= MAX_MESSAGE, "{} bytes", bytes.len());
         }
+    }
+
+    #[test]
+    fn clipboard_messages_fit_one_message_or_say_they_are_attached() {
+        let huge = "\u{1}".repeat(1024 * 1024);
+        let fits = |bytes: Vec<u8>| assert!(bytes.len() <= MAX_MESSAGE, "{} bytes", bytes.len());
+        // Text over the inline limit is emptied, never cut, so a sender that
+        // forgot to attach it passes on nothing rather than something else.
+        let Request::Paste { text, .. } = (Request::Paste {
+            pane: PaneId(1),
+            id: 1,
+            text: Some(huge.clone()),
+        })
+        .bounded() else {
+            unreachable!()
+        };
+        assert_eq!(text.as_deref(), Some(""));
+        let short = "\u{1}".repeat(MAX_INLINE_TEXT);
+        let request = Request::Paste {
+            pane: PaneId(1),
+            id: 1,
+            text: Some(short.clone()),
+        };
+        assert_eq!(request.clone().bounded(), request);
+        fits(serde_json::to_vec(&request).unwrap());
+        let Event::ClipboardWrite { text, .. } = (Event::ClipboardWrite {
+            pane: PaneId(1),
+            text: huge,
+        })
+        .bounded() else {
+            unreachable!()
+        };
+        assert!(text.is_empty());
+        fits(
+            serde_json::to_vec(
+                &Event::ClipboardWrite {
+                    pane: PaneId(1),
+                    text: short,
+                }
+                .bounded(),
+            )
+            .unwrap(),
+        );
     }
 
     #[test]

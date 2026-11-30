@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use cagents_browser::protocol::{self as wire, Event, PaneId, Request};
 use cef::*;
 
-use crate::host;
+use crate::{host, render};
 
 /// Switches for every Chromium process.
 const SWITCHES: &[(&str, Option<&str>)] = &[
@@ -48,6 +48,10 @@ wrap_app! {
                 }
             }
         }
+
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(render::handler())
+        }
     }
 }
 
@@ -59,6 +63,8 @@ pub fn app() -> App {
 struct HostTask {
     request: Option<Request>,
     quit: bool,
+    /// Releases a pane's keys held for a paste, at the hold's generation.
+    release: Option<(PaneId, u64)>,
 }
 
 wrap_task! {
@@ -70,6 +76,8 @@ wrap_task! {
         fn execute(&self) {
             if self.task.quit {
                 quit_message_loop();
+            } else if let Some((pane, generation)) = self.task.release {
+                host::release_held(pane, Some(generation));
             } else {
                 host::handle(self.task.request.clone());
             }
@@ -82,6 +90,16 @@ pub fn task(request: Option<Request>) -> Task {
     TaskBuilder::new(HostTask {
         request,
         quit: false,
+        release: None,
+    })
+}
+
+/// Releases a pane's keys held for a paste, unless the hold was extended.
+pub fn release_task(pane: PaneId, generation: u64) -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: Some((pane, generation)),
     })
 }
 
@@ -90,6 +108,7 @@ pub fn quit_task() -> Task {
     TaskBuilder::new(HostTask {
         request: None,
         quit: true,
+        release: None,
     })
 }
 
@@ -165,10 +184,6 @@ wrap_render_handler! {
             character_bounds: Option<&[Rect]>,
         ) {
             host::composition_bounds(self.pane.0, character_bounds.unwrap_or(&[]));
-        }
-
-        fn on_virtual_keyboard_requested(&self, _browser: Option<&mut Browser>, input_mode: TextInputMode) {
-            host::text_field(self.pane.0, input_mode != TextInputMode::NONE);
         }
     }
 }
@@ -284,19 +299,6 @@ wrap_load_handler! {
                 send_history(pane, &browser);
             }
         }
-
-        fn on_load_start(
-            &self,
-            _browser: Option<&mut Browser>,
-            frame: Option<&mut Frame>,
-            _transition_type: TransitionType,
-        ) {
-            // A new document has no focused text field yet. CEF reports a
-            // field losing focus only when another took it with a click.
-            if frame.is_some_and(|frame| frame.is_main() == 1) {
-                host::text_field(self.pane.0, false);
-            }
-        }
     }
 }
 
@@ -406,13 +408,41 @@ fn send_history(pane: PaneId, browser: &BrowserHost) {
     }
 }
 
+wrap_frame_handler! {
+    struct FrameBuilder {
+        pane: Pane,
+    }
+
+    impl FrameHandler {
+        fn on_frame_detached(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>) {
+            if let Some(frame) = frame {
+                host::frame_detached(self.pane.0, frame);
+            }
+        }
+    }
+}
+
+/// A field's bounds from a focus message: four integers after its two flags.
+fn field_bounds(arguments: &ListValue) -> Option<Rect> {
+    (arguments.size() >= 6 && (2..6).all(|index| arguments.get_type(index) == ValueType::INT)).then(
+        || Rect {
+            x: arguments.int(2),
+            y: arguments.int(3),
+            width: arguments.int(4).max(0),
+            height: arguments.int(5).max(0),
+        },
+    )
+}
+
 wrap_client! {
     struct ClientBuilder {
+        pane: Pane,
         render: RenderHandler,
         life_span: LifeSpanHandler,
         load: LoadHandler,
         display: DisplayHandler,
         request: RequestHandler,
+        frame: FrameHandler,
     }
 
     impl Client {
@@ -421,16 +451,53 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> { Some(self.load.clone()) }
         fn display_handler(&self) -> Option<DisplayHandler> { Some(self.display.clone()) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(self.request.clone()) }
+        fn frame_handler(&self) -> Option<FrameHandler> { Some(self.frame.clone()) }
+
+        fn on_process_message_received(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(frame), Some(message)) = (frame, message) else { return 0 };
+            if source_process != ProcessId::RENDERER {
+                return 0;
+            }
+            let Some(arguments) = message.argument_list() else { return 0 };
+            let pane = self.pane.0;
+            match CefString::from(&message.name()).to_string().as_str() {
+                render::FOCUS_MESSAGE => {
+                    let field = (arguments.bool(0) == 1).then(|| host::Field {
+                        secure: arguments.bool(1) == 1,
+                        bounds: field_bounds(&arguments),
+                    });
+                    host::focused_field(pane, CefString::from(&frame.identifier()).to_string(), field);
+                }
+                render::PASTED_MESSAGE => host::pasted(pane),
+                render::COPY_MESSAGE if arguments.get_type(0) == ValueType::STRING => {
+                    host::copied(pane, frame, CefString::from(&arguments.string(0)).to_string());
+                }
+                render::PASTE_MESSAGE if arguments.get_type(0) == ValueType::INT => {
+                    let frame_id = CefString::from(&frame.identifier()).to_string();
+                    host::paste_requested(pane, frame_id, arguments.int(0));
+                }
+                _ => return 0,
+            }
+            1
+        }
     }
 }
 
 pub fn client(pane: PaneId) -> Client {
     let pane = Pane(pane);
     ClientBuilder::new(
+        pane,
         RenderBuilder::new(pane),
         LifeSpanBuilder::new(pane),
         LoadBuilder::new(pane),
         DisplayBuilder::new(pane),
         RequestBuilder::new(pane),
+        FrameBuilder::new(pane),
     )
 }

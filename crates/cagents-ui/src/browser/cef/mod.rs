@@ -9,16 +9,17 @@
 //! panes' mailboxes signal, so a busy or hung host cannot stall the UI or
 //! its compositor traffic.
 //!
-//! Panes render pages, follow navigation and take the pointer, the wheel,
-//! the keyboard and input methods. The clipboard, file pickers, touch,
-//! popups as panes and hibernation's restored history come in later phases
-//! of #5557; until then those commands are dropped.
+//! Panes render pages, follow navigation, take the pointer, the wheel, the
+//! keyboard and input methods, and share text with the system clipboard.
+//! Chromium opens a page's file dialogs itself. Touch, popups as panes and
+//! hibernation's restored history come in later phases of #5557.
 
 mod host;
 mod input;
 mod surface;
 
 use std::{
+    collections::HashMap,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -169,6 +170,9 @@ struct Card {
     /// The pane the host has a browser for, if any. Each browser the card
     /// opens gets a new one, so events for one it closed are ignored.
     pane: Option<PaneId>,
+    /// The pane each paste the UI hasn't answered came from. An answer
+    /// reaches only that pane, while the card still has it.
+    requests: HashMap<u64, PaneId>,
     surface: Option<surface::PaneSurface>,
     /// Dropped with the card, after its surface: see `BrowserHandle::shutdown`.
     _teardown: Sender<()>,
@@ -281,6 +285,7 @@ impl Client {
             placement: SurfacePlacement::unclipped(restore.viewport, restore.scale_factor),
             restore,
             pane: None,
+            requests: HashMap::new(),
             surface: None,
             _teardown: teardown,
             closed: false,
@@ -332,6 +337,8 @@ impl Client {
             fds,
         );
         card.pane = Some(pane);
+        // Requests from a browser the card had before can't be answered.
+        card.requests.clear();
         card.surface = Some(surface);
         let _ = card.lifecycle.resources_created(card.visible);
         card.events.semantic(BrowserEvent::Ready {
@@ -444,10 +451,49 @@ impl Client {
                     self.input(index, key);
                 }
             }
-            // The clipboard and file pickers reach CEF panes in a later
-            // phase of #5557.
-            Command::ClipboardText { .. } | Command::FilePickerResult { .. } => {}
+            Command::ClipboardText { id, result } => {
+                let text = result
+                    .inspect_err(|error| tracing::debug!(error, "a page's paste found no text"))
+                    .ok();
+                self.paste(index, id.0, text);
+            }
+            // Chromium shows a page's file dialogs itself.
+            Command::FilePickerResult { .. } => {}
         }
+    }
+
+    /// The pane awaiting the answer to request `id`, if the card still
+    /// shows it.
+    fn answering(&mut self, index: usize, id: u64) -> Option<PaneId> {
+        let card = &mut self.cards[index];
+        let pane = card.requests.remove(&id)?;
+        (card.pane == Some(pane)).then_some(pane)
+    }
+
+    /// Answers a page's paste, with the text in a memfd when it is long.
+    fn paste(&mut self, index: usize, id: u64, text: Option<String>) {
+        let Some(pane) = self.answering(index, id) else {
+            return;
+        };
+        let Some(host) = &mut self.host else { return };
+        let (text, fds) = match text {
+            Some(text) if text.len() > wire::MAX_CLIPBOARD_TEXT => {
+                tracing::warn!(
+                    bytes = text.len(),
+                    "did not paste text over the clipboard limit"
+                );
+                (None, Vec::new())
+            }
+            Some(text) => match attach(text) {
+                Ok((text, fds)) => (Some(text), fds),
+                Err(error) => {
+                    tracing::warn!(%error, "could not pass on pasted text");
+                    (None, Vec::new())
+                }
+            },
+            None => (None, Vec::new()),
+        };
+        host.send_with(Request::Paste { pane, id, text }, fds);
     }
 
     /// Sends one input event to the pane's browser. A hidden pane takes
@@ -652,6 +698,8 @@ impl Client {
         let card = &mut self.cards[index];
         let mut released = Vec::new();
         let mut close = None;
+        // A paste the UI couldn't take, answered at once.
+        let mut paste = None;
         match event {
             Event::Buffer {
                 pane,
@@ -751,7 +799,7 @@ impl Client {
                 card.events
                     .semantic(BrowserEvent::CursorChanged(input::interaction(cursor)));
             }
-            Event::TextInput { caret, .. } => {
+            Event::TextInput { caret, secure, .. } => {
                 card.events
                     .semantic(BrowserEvent::InputMethod(caret.map(|caret| {
                         InputMethodState {
@@ -766,10 +814,41 @@ impl Client {
                             ),
                             multiline: true,
                             allow_virtual_keyboard: true,
-                            // CEF doesn't say which fields are for passwords.
-                            secure: false,
+                            secure,
                         }
                     })));
+            }
+            Event::ClipboardWrite { text, .. } => {
+                let text = match fds.first() {
+                    Some(fd) if text.is_empty() => {
+                        match cagents_browser::transport::attached_text(
+                            fd,
+                            wire::MAX_CLIPBOARD_TEXT,
+                        ) {
+                            Ok(text) => text,
+                            Err(error) => {
+                                tracing::warn!(%error, "could not read a page's copied text");
+                                return;
+                            }
+                        }
+                    }
+                    _ => text,
+                };
+                card.events
+                    .semantic(BrowserEvent::Delegate(DelegateRequest::ClipboardWrite {
+                        text,
+                    }));
+            }
+            Event::ClipboardRead { pane, id } => {
+                card.requests.insert(id, pane);
+                if !card
+                    .events
+                    .semantic(BrowserEvent::Delegate(DelegateRequest::ClipboardRead {
+                        id: DelegateRequestId(id),
+                    }))
+                {
+                    paste = Some(id);
+                }
             }
             Event::Popup { url, .. } => {
                 let url = url.and_then(|url| Url::parse(&url).ok());
@@ -807,6 +886,9 @@ impl Client {
         }
         if let (Some(pane), Some(host)) = (close, &mut self.host) {
             host.send(Request::Close { pane });
+        }
+        if let Some(id) = paste {
+            self.paste(index, id, None);
         }
     }
 
@@ -983,6 +1065,34 @@ fn address(url: &Url) -> Result<(String, Vec<OwnedFd>), String> {
     Ok((String::new(), vec![fd]))
 }
 
+/// Text to send in a request, or empty with a memfd holding it when it is
+/// longer than a message carries.
+fn attach(text: String) -> std::io::Result<(String, Vec<OwnedFd>)> {
+    if text.len() <= wire::MAX_INLINE_TEXT {
+        return Ok((text, Vec::new()));
+    }
+    let fd = cagents_browser::transport::sealed_text(&text)?;
+    Ok((String::new(), vec![fd]))
+}
+
 fn size(viewport: PhysicalViewport) -> wire::Size {
     wire::Size::new(viewport.width, viewport.height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_text_is_attached_and_short_text_is_not() {
+        let (text, fds) = attach("short".into()).unwrap();
+        assert_eq!((text.as_str(), fds.len()), ("short", 0));
+        let long = "x".repeat(wire::MAX_INLINE_TEXT + 1);
+        let (text, fds) = attach(long.clone()).unwrap();
+        assert!(text.is_empty());
+        assert_eq!(
+            cagents_browser::transport::attached_text(&fds[0], wire::MAX_CLIPBOARD_TEXT).unwrap(),
+            long
+        );
+    }
 }
