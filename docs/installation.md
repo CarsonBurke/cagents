@@ -236,7 +236,7 @@ archive include the `ceditor` command. To use the editor without cagents,
 download its own archive. It has the same requirements as cagents: x86_64 Linux with Wayland.
 
 ```sh
-VERSION='0.2.4'
+VERSION='0.2.6'
 base="https://github.com/CarsonBurke/cagents/releases/download/v${VERSION}"
 curl -fsSL --proto '=https' --fail-early --remote-name-all \
   "$base/ceditor-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" "$base/SHA256SUMS-ceditor"
