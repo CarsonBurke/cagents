@@ -2631,10 +2631,7 @@ mod tests {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
-        let directory = tempfile::Builder::new()
-            .prefix("codex-writer-")
-            .tempdir()
-            .unwrap();
+        let directory = inspection_tempdir();
         let script = directory.path().join("codex");
         std::fs::write(&script, "printf 'ready\\n'\nIFS= read -r line || true\n").unwrap();
         let pane = crate::model::TerminalId::new();
@@ -3164,13 +3161,55 @@ mod tests {
         }
     }
 
+    fn inspection_tempdir() -> tempfile::TempDir {
+        // A Codex listener adds a pane UUID and control.sock beneath this root.
+        crate::test_fixture::try_tempdir_in(&std::env::temp_dir(), "").unwrap()
+    }
+
+    #[test]
+    fn inspection_fixtures_use_selected_tmpdir_and_fit_real_sockets() {
+        const WORKER: &str = "CAGENTS_UPGRADE_INSPECTION_TMPDIR_TEST";
+        if std::env::var_os(WORKER).is_none() {
+            let base = inspection_tempdir();
+            let test = concat!(
+                module_path!(),
+                "::inspection_fixtures_use_selected_tmpdir_and_fit_real_sockets"
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+                .env("TMPDIR", base.path())
+                .env(WORKER, base.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
+            return;
+        }
+
+        let selected = std::env::var_os(WORKER).unwrap();
+        let root = inspection_tempdir();
+        let processes = LiveProcesses::new();
+        for directory in [root.path(), processes.0.path()] {
+            assert_eq!(directory.parent().unwrap(), Path::new(&selected));
+        }
+        let card = codex_card(root.path(), NativeContinuity::ReconnectOnly);
+        let socket = card.owned_codex_listener.unwrap().socket;
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _listener = crate::descriptor::bind(&socket).unwrap();
+    }
+
     /// The proc parser's fixture, scoped to this test's explicitly owned
     /// Linux processes and sockets, or an empty synthetic table on Darwin.
     struct LiveProcesses(tempfile::TempDir);
 
     impl LiveProcesses {
         fn new() -> Self {
-            let processes = Self(tempfile::tempdir_in("/var/tmp").unwrap());
+            let processes = Self(inspection_tempdir());
             std::fs::create_dir(processes.0.path().join("net")).unwrap();
             let sockets = processes.0.path().join("net/unix");
             #[cfg(target_os = "linux")]
@@ -3236,7 +3275,7 @@ mod tests {
 
     #[test]
     fn earlier_boot_retirements_with_conflicting_conversations_stop_update_resume() {
-        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let directory = inspection_tempdir();
         let path = directory.path().join("registry.sqlite3");
         let mut registry = crate::host::model::Registry::at(&path).unwrap();
         let boot = BootId::new("earlier-boot");
@@ -3261,7 +3300,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut evidence = evidence(holders.path(), read_census(&path).unwrap());
         evidence.retired = read_retired_owners(&path);
 
@@ -3280,7 +3319,7 @@ mod tests {
     fn verified_retired_pane_read_from_the_real_census_has_nothing_to_preserve() {
         use crate::account::scope::LaunchAccountScope;
         use std::os::unix::fs::MetadataExt;
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
         let mut issued = retained_card(current_boot());
         issued.launch.session_id = None;
         issued.launch.recipe.working_directory = root.path().into();
@@ -3315,7 +3354,7 @@ mod tests {
         let census = read_census(&path).unwrap();
         assert_eq!(census, vec![(card.id, retired.clone())]);
         // Verified retirement removed the discovery record.
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut evidence = evidence(holders.path(), census);
         assert_eq!(evidence.classify(&card), ABSENT_WITHOUT_RECEIPT);
         assert_eq!(
@@ -3381,7 +3420,7 @@ mod tests {
 
     #[test]
     fn previous_boot_pane_has_nothing_to_preserve_without_any_census() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut evidence = evidence(holders.path(), Vec::new());
         evidence.census = Err("unreadable".into());
         let mut card = retained_card(BootId::new("previous-boot"));
@@ -3397,7 +3436,7 @@ mod tests {
 
     #[test]
     fn abandoned_actor_is_ended_only_when_no_owner_process_survives() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let card = retained_card(current_boot());
         let abandoned = owner(&card, ended_process(), ended_process());
         // A stale discovery record of the same ended helper.
@@ -3426,7 +3465,7 @@ mod tests {
 
     #[test]
     fn a_helper_not_yet_in_the_census_is_live_work() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let card = retained_card(current_boot());
         // An earlier actor ended; a restart published its record but has not
         // answered the census registration yet.
@@ -3442,7 +3481,7 @@ mod tests {
 
     #[test]
     fn same_boot_claude_execution_without_complete_evidence_is_unproved() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let card = retained_card(current_boot());
         let ended = vec![(card.id, owner(&card, ended_process(), ended_process()))];
         assert_eq!(
@@ -3495,8 +3534,8 @@ mod tests {
 
     #[test]
     fn codex_pane_whose_server_is_gone_has_nothing_to_preserve() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
+        let root = inspection_tempdir();
         let live_processes = LiveProcesses::new();
         for card in codex_cards(root.path()) {
             assert_eq!(
@@ -3517,7 +3556,7 @@ mod tests {
             // its PID and start time happen to match a process of this boot.
             let mut older = owner(&card, running_process(), running_process());
             older.boot = BootId::new("previous-boot");
-            let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+            let holders = inspection_tempdir();
             older.create(holders.path()).unwrap();
             assert_eq!(
                 live_processes.evidence(holders.path()).classify(&card),
@@ -3581,8 +3620,8 @@ mod tests {
         // lifetimes overlapping them.
         const SCANS: usize = 2_000;
         const TRANSITIONS: u64 = 200;
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let listener = &card.owned_codex_listener.as_ref().unwrap().socket;
         let control = crate::daemon::holder_registry::socket(holders.path(), card.id);
@@ -3756,9 +3795,9 @@ mod tests {
 
     #[test]
     fn process_publication_and_exit_preserve_exact_codex_execution_evidence() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
+        let processes = inspection_tempdir();
         std::fs::create_dir(processes.path().join("net")).unwrap();
         std::fs::write(
             processes.path().join("net/unix"),
@@ -3888,10 +3927,10 @@ mod tests {
         if crate::retained_fixture::run_isolated() {
             return;
         }
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
         for card in codex_cards(root.path()) {
             let socket = card.owned_codex_listener.clone().unwrap().socket;
-            let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+            let holders = inspection_tempdir();
             let live_processes = LiveProcesses::new();
             // A server still naming the pane's listener, as `codex app-server
             // --listen unix://<socket>` does.
@@ -3945,7 +3984,7 @@ mod tests {
             std::fs::remove_file(&socket).unwrap();
             // Recent Codex binds in its own runtime directory and publishes
             // the listener path as a symlink to that socket.
-            let runtime = tempfile::tempdir_in("/var/tmp").unwrap();
+            let runtime = inspection_tempdir();
             let target = runtime.path().join("served");
             std::os::unix::fs::symlink(&target, &socket).unwrap();
             let bound = crate::descriptor::bind(&target).unwrap();
@@ -3964,7 +4003,7 @@ mod tests {
                 (running_process(), ended_process()),
                 (ended_process(), running_process()),
             ] {
-                let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+                let holders = inspection_tempdir();
                 owner(&card, holder, provider)
                     .create(holders.path())
                     .unwrap();
@@ -4023,10 +4062,10 @@ mod tests {
 
     #[test]
     fn codex_supported_script_launcher_is_a_writer_before_a_server_exists() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let processes = inspection_tempdir();
         std::fs::create_dir(processes.path().join("net")).unwrap();
         std::fs::write(processes.path().join("net/unix"), "header\n").unwrap();
         let process = processes.path().join("4242");
@@ -4068,8 +4107,8 @@ mod tests {
 
     #[test]
     fn codex_live_holder_without_a_bound_control_retains_processes() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let record = owner(&card, running_process(), running_process());
         record.create(holders.path()).unwrap();
@@ -4094,7 +4133,7 @@ mod tests {
         if crate::retained_fixture::run_isolated() {
             return;
         }
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
         let directory = root.path().join("holders".repeat(20));
         crate::secure_file::prepare_private_directory(&directory).unwrap();
         let pane = TerminalId::new();
@@ -4142,10 +4181,10 @@ mod tests {
         assert!(!inaccessible_process(&io::Error::from_raw_os_error(
             libc::EIO
         )));
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let processes = inspection_tempdir();
         let process = processes.path().join("4242");
         let thread = process.join("task/4242");
         std::fs::create_dir_all(&thread).unwrap();
@@ -4235,7 +4274,7 @@ mod tests {
     }
 
     fn fake_table() -> tempfile::TempDir {
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let processes = inspection_tempdir();
         std::fs::create_dir(processes.path().join("net")).unwrap();
         std::fs::write(processes.path().join("net/unix"), "header\n").unwrap();
         processes
@@ -4243,8 +4282,8 @@ mod tests {
 
     #[test]
     fn codex_proof_waits_for_a_process_that_publishes_its_arguments() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let processes = fake_table();
         starting_process(processes.path(), 4242);
@@ -4280,8 +4319,8 @@ mod tests {
     /// read the table cannot keep it from settling.
     #[test]
     fn codex_proof_settles_while_other_processes_keep_starting() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let processes = fake_table();
         starting_process(processes.path(), 4242);
@@ -4409,8 +4448,8 @@ mod tests {
     /// read; once it settles, that reason is the answer.
     #[test]
     fn codex_proof_reports_a_process_starting_before_other_unreadable_state() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let processes = fake_table();
         starting_process(processes.path(), 4242);
@@ -4441,8 +4480,8 @@ mod tests {
 
     #[test]
     fn codex_earlier_boot_descriptors_still_scan_for_current_writers() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [mut card, _] = codex_cards(root.path());
         let prior_boot = BootId::new("prior-boot");
         card.proof.as_mut().unwrap().boot_id = prior_boot.clone();
@@ -4455,7 +4494,7 @@ mod tests {
         old_holder.boot = prior_boot.clone();
         old_holder.create(holders.path()).unwrap();
         // Stale descriptors cannot hide an orphaned writer of this boot.
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let processes = inspection_tempdir();
         let process = processes.path().join("4242");
         std::fs::create_dir(&process).unwrap();
         let uid = crate::daemon::current_uid();
@@ -4568,8 +4607,8 @@ mod tests {
 
     #[test]
     fn codex_pane_missing_capabilities_uses_execution_evidence() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let live_processes = LiveProcesses::new();
         let mut paired = card.clone();
@@ -4624,7 +4663,7 @@ mod tests {
         // exiting (PF_EXITING, like a PID-namespace init waiting in do_exit)
         // or has SIGKILL pending. A group exit leaves killed or exiting
         // threads behind a zombie leader. A live thread can still exec.
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let processes = inspection_tempdir();
         std::fs::create_dir_all(processes.path().join("net")).unwrap();
         std::fs::write(
             processes.path().join("net/unix"),
@@ -4796,7 +4835,7 @@ mod tests {
 
     #[test]
     fn ended_panes_stay_unchanged_and_live_unlisted_panes_report_recovery() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         #[cfg(target_os = "linux")]
         let retired = retained_card(current_boot());
         #[cfg(target_os = "macos")]
@@ -4867,7 +4906,7 @@ mod tests {
 
     #[test]
     fn an_unnamed_pane_whose_actor_ended_unrecorded_reopens_stopped() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut unrecorded = retained_card(current_boot());
         unrecorded.launch.session_id = None;
         let mut running = retained_card(current_boot());
@@ -4950,7 +4989,7 @@ mod tests {
 
     #[test]
     fn an_unnamed_pane_from_an_earlier_boot_needs_its_actors_retirement() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let previous = BootId::new("previous-boot");
         let mut pane = retained_card(previous.clone());
         pane.launch.session_id = None;
@@ -5001,7 +5040,7 @@ mod tests {
 
     #[test]
     fn an_earlier_boot_pane_still_checks_current_discovery() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut pane = retained_card(BootId::new("previous-boot"));
         pane.launch.session_id = None;
         let current = owner(&pane, running_process(), running_process());
@@ -5029,7 +5068,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn an_unnamed_pane_with_mixed_boot_owners_needs_their_retirements() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut pane = retained_card(current_boot());
         pane.launch.session_id = None;
         let current = owner(&pane, ended_process(), ended_process());
@@ -5067,7 +5106,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn an_unnamed_pane_checks_an_actor_visible_before_census_registration() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut pane = retained_card(current_boot());
         pane.launch.session_id = None;
         let registered = owner(&pane, ended_process(), ended_process());
@@ -5107,7 +5146,7 @@ mod tests {
 
     #[test]
     fn census_and_process_scan_failures_reopen_only_the_unchecked_pane_stopped() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let card = retained_card(current_boot());
         for reason in [
             "Cannot enumerate processes",
@@ -5381,7 +5420,7 @@ mod tests {
 
     #[test]
     fn a_proofless_pane_ends_only_when_every_owner_it_had_is_retired() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut card = session();
         card.proof = None;
         let ended = owner(&card, ended_process(), ended_process());
@@ -5450,7 +5489,7 @@ mod tests {
 
     #[test]
     fn a_codex_pane_relisted_under_a_newer_proof_names_that_live_conversation() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
         let saved = codex_card(root.path(), NativeContinuity::ReconnectOnly);
         let current = HostSessionProof {
             host_session_id: HostSessionId::new("current"),
