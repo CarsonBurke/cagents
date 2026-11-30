@@ -914,4 +914,101 @@ mod tests {
         assert!(!queue.has_held_input());
         assert!(!queue.can_flush_kernel());
     }
+
+    /// A hold with its cleanup claim, as the handle admits a view's press.
+    fn claimed_press(
+        queue: &mut PendingInput,
+        pool: &admission::CleanupPool,
+        bytes: &[u8],
+        paired: bool,
+    ) -> Arc<admission::Cleanup> {
+        let input = key(KeyAction::Press);
+        let (claim, ticket) = pool.press(Identity::key(&input)).unwrap();
+        assert!(queue.admit_key(&input, bytes, paired, None, Some(claim.clone())));
+        drop(ticket);
+        claim
+    }
+    #[test]
+    fn settling_forgets_a_hold_the_child_never_saw_and_cancels_its_claim() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let claim = claimed_press(&mut queue, &pool, b"", false);
+        queue.settle_holds(|_| panic!("nothing is owed"));
+        assert!(!queue.has_held_input());
+        assert!(queue.is_empty());
+        assert_eq!(claim.phase(), 2);
+        assert!(
+            !claim.awaits_cleanup(),
+            "a late view release must find no claim"
+        );
+    }
+    #[test]
+    fn settling_forgets_a_press_without_a_release_and_marks_it_released() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let claim = claimed_press(&mut queue, &pool, b"a", false);
+        assert_eq!(drain(&mut queue), b"a");
+        queue.settle_holds(|_| panic!("a legacy press owes no release"));
+        assert!(!queue.has_held_input());
+        assert!(queue.is_empty());
+        assert_eq!(claim.phase(), 3);
+        assert!(!claim.awaits_cleanup());
+    }
+    #[test]
+    fn settling_queues_an_owed_release_once_and_releases_its_claim_when_written() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let claim = claimed_press(&mut queue, &pool, b"D", true);
+        assert_eq!(drain(&mut queue), b"D");
+        let mut asked = Vec::new();
+        queue.settle_holds(|release| {
+            asked.push(release.clone());
+            Some(b"U".to_vec())
+        });
+        assert!(matches!(
+            asked.as_slice(),
+            [Release::Key(KeyInput {
+                action: KeyAction::Release,
+                text: None,
+                ..
+            })]
+        ));
+        // A second settlement finds the release already queued.
+        queue.settle_holds(|_| panic!("the release is already queued"));
+        assert_eq!(claim.phase(), 1);
+        assert_eq!(drain(&mut queue), b"U");
+        assert!(!queue.has_held_input());
+        assert_eq!(claim.phase(), 3);
+        // The view's own release, arriving late, has nothing left to release.
+        assert!(queue.admit_key(&key(KeyAction::Release), b"U", true, None, None));
+        assert!(queue.is_empty());
+    }
+    #[test]
+    fn settling_forgets_a_release_the_protocol_lost_and_keeps_one_it_cannot_encode() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        for (encoded, kept) in [(Some(Vec::new()), false), (None, true)] {
+            let mut queue = PendingInput::default();
+            let claim = claimed_press(&mut queue, &pool, b"D", true);
+            assert_eq!(drain(&mut queue), b"D");
+            queue.settle_holds(|_| encoded.clone());
+            assert!(queue.is_empty());
+            assert_eq!(queue.has_held_input(), kept);
+            assert_eq!(claim.phase(), if kept { 1 } else { 3 });
+        }
+    }
+    #[test]
+    fn settling_keeps_a_hold_whose_press_is_still_queued() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let claim = claimed_press(&mut queue, &pool, b"D", true);
+        queue.settle_holds(|_| panic!("the press has not been written"));
+        assert!(queue.has_held_input());
+        assert_eq!(queue.front(), b"D");
+        assert_eq!(claim.phase(), 1);
+    }
 }

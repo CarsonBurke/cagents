@@ -4177,31 +4177,162 @@ fn carry_refusal(worker: &mut Worker) -> Option<String> {
     carried.recv_timeout(Duration::from_secs(5)).unwrap().err()
 }
 
-#[test]
-fn a_modifier_whose_release_went_to_another_view_does_not_hold_back_a_handoff() {
-    // A modifier is pressed in this terminal, a shortcut held with it moves
-    // focus to another tab, and the release goes to that tab. The press was
-    // never written, but nothing else would ever forget it.
-    for handoff in [prepare_upgrade_refusal, carry_refusal] {
-        let (mut worker, _) = capture_worker();
-        worker.handle_command(Command::Key(key_input(
-            KeyAction::Press,
-            TerminalKey::Unidentified,
-            None,
-            None,
-        )));
-        assert!(worker.pending_input.is_empty());
-        assert!(worker.pending_input.has_held_input());
+/// What a modifier leaves behind when a shortcut held with it moves focus to
+/// another tab, and the release goes to that tab: a hold whose press was
+/// never written, which nothing else would ever forget.
+fn press_a_modifier_and_move_focus(worker: &mut Worker) {
+    worker.handle_command(Command::Key(key_input(
+        KeyAction::Press,
+        TerminalKey::Unidentified,
+        None,
+        None,
+    )));
+    assert!(worker.pending_input.is_empty());
+    assert!(worker.pending_input.has_held_input());
+}
 
-        if let Some(error) = handoff(&mut worker) {
-            assert!(
-                !error.contains("pending"),
-                "a press the child never saw held back the handoff: {error}"
-            );
-        }
-        assert!(!worker.pending_input.has_held_input());
-        worker.run();
+#[test]
+fn a_modifier_whose_release_went_to_another_view_does_not_hold_back_a_carry() {
+    let (mut worker, _) = capture_worker();
+    press_a_modifier_and_move_focus(&mut worker);
+
+    // This worker has no holder to detach into: the carry fails there, and
+    // only there.
+    let error = carry_refusal(&mut worker).expect("there is no holder to detach into");
+    assert!(
+        !error.contains("cannot be checkpointed"),
+        "a press the child never saw held back the carry: {error}"
+    );
+    assert!(!worker.pending_input.has_held_input());
+    assert!(worker.input_drained_for_handoff().is_ok());
+    worker.run();
+}
+
+#[test]
+fn upgrade_preparation_counts_a_hold_as_neither_pending_nor_active_and_leaves_it_held() {
+    let (mut worker, _) = capture_worker();
+    press_a_modifier_and_move_focus(&mut worker);
+    if let Some(error) = prepare_upgrade_refusal(&mut worker) {
+        assert!(
+            !error.contains("cannot be checkpointed"),
+            "a press the child never saw held back the preparation: {error}"
+        );
     }
+    // The update can still be declined: the hold is released only when
+    // ownership moves.
+    assert!(worker.pending_input.has_held_input());
+    worker.run();
+}
+
+#[test]
+fn a_hold_is_not_released_ahead_of_earlier_input_a_refused_handoff_keeps() {
+    let (mut worker, _) = capture_worker();
+    worker.test_write_budget = Some(0);
+    worker.terminal.vt_write(b"\x1b[>2u");
+    let arrow = |action| Command::Key(key_input(action, TerminalKey::ArrowDown, None, None));
+    worker.handle_command(arrow(KeyAction::Press));
+    worker.pending_input.consume(b"\x1b[1;1:1B".len());
+    // A repeat the worker accepted but has not encoded yet.
+    worker.retained_commands.push_back(arrow(KeyAction::Repeat));
+
+    let error = worker.release_holds_for_handoff().unwrap_err();
+    assert!(error.contains("still pending"), "{error}");
+    assert!(
+        worker.pending_input.is_empty(),
+        "a release overtook the repeat"
+    );
+    assert!(worker.pending_input.has_held_input());
+
+    // The repeat still belongs to the held press, and the release follows it.
+    let repeat = worker.retained_commands.pop_front().unwrap();
+    worker.handle_command(repeat);
+    assert_eq!(worker.pending_input.front(), b"\x1b[1;1:2B");
+    worker.pending_input.consume(b"\x1b[1;1:2B".len());
+    worker.handle_command(arrow(KeyAction::Release));
+    assert_eq!(worker.pending_input.front(), b"\x1b[1;1:3B");
+    worker.pending_input.consume(b"\x1b[1;1:3B".len());
+    assert!(!worker.pending_input.has_held_input());
+    worker.run();
+}
+
+#[test]
+fn each_release_once_around_a_failed_carry() {
+    if isolated_input_case("each_release_once_around_a_failed_carry") {
+        return;
+    }
+    let (mut worker, handle, mut root) = input_handoff_worker(
+        r#"
+import os, pathlib, tty
+tty.setraw(0)
+os.write(1, b'\x1b[>2uHOLD_READY')
+received = bytearray()
+while not received.endswith(b'END'): received.extend(os.read(0, 4096))
+pathlib.Path('received.tmp').write_bytes(received)
+os.replace('received.tmp', 'received')
+while True: os.read(0, 4096)
+"#,
+    );
+    observe_worker_marker(&mut worker, b"HOLD_READY");
+    let arrow = |action| key_input(action, TerminalKey::ArrowDown, None, None);
+    let page = |action| key_input(action, TerminalKey::PageDown, None, None);
+
+    // One release is already waiting in the cleanup mailbox: the handoff
+    // refuses before settling anything, and the view's release goes out.
+    handle.key(page(KeyAction::Press)).unwrap();
+    worker.handle_command(worker.commands.try_recv().unwrap());
+    handle.key(page(KeyAction::Release)).unwrap();
+    assert_eq!(worker.published.cleanup_commands.lock().unwrap().len(), 1);
+    let refused = carry_refusal(&mut worker).unwrap();
+    assert!(refused.contains("still pending"), "{refused}");
+    worker.handle_command(worker.published.take_cleanup_command(true).unwrap());
+
+    // The other's view went away. The carry releases it, then fails to detach.
+    handle.key(arrow(KeyAction::Press)).unwrap();
+    worker.handle_command(worker.commands.try_recv().unwrap());
+    let failed = carry_refusal(&mut worker).unwrap();
+    assert!(!failed.contains("cannot be checkpointed"), "{failed}");
+    assert!(!worker.pending_input.has_held_input());
+
+    // The view's own release, arriving late, adds nothing; later input works.
+    handle.key(arrow(KeyAction::Release)).unwrap();
+    assert!(worker.published.cleanup_commands.lock().unwrap().is_empty());
+    worker.handle_command(worker.commands.try_recv().unwrap());
+    handle.input(b"END".to_vec()).unwrap();
+    worker.handle_command(worker.commands.try_recv().unwrap());
+
+    let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+    let received = loop {
+        worker.flush_pty_input();
+        if let Ok(bytes) = fs::read("received") {
+            break bytes;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the child did not read its input"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&received),
+        "\x1b[6~\x1b[6;1:3~\x1b[1;1:1B\x1b[1;1:3BEND"
+    );
+    worker.published.request_shutdown();
+    finish_captured_input_worker(worker, &handle, &mut root);
+}
+
+#[test]
+fn a_refusal_quotes_only_a_short_printable_title() {
+    let (mut worker, _) = capture_worker();
+    worker.display_title = format!("evil\x1b]0;x\x07{}", "y".repeat(200));
+    worker
+        .retained_commands
+        .push_back(Command::Input(b"x".to_vec()));
+    let error = worker.input_drained_for_handoff().unwrap_err();
+    assert!(!error.chars().any(char::is_control), "{error:?}");
+    assert!(error.contains("\u{2026}\u{201d}"), "{error}");
+    assert!(error.len() < 200, "{error}");
+    worker.retained_commands.clear();
+    worker.run();
 }
 
 #[test]

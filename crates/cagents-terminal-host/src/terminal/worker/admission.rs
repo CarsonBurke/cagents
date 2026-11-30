@@ -320,6 +320,15 @@ impl Cleanup {
     pub(super) fn released(&self) {
         self.phase.store(3, std::sync::atomic::Ordering::Release);
     }
+    /// 0 accepted, 1 encoded, 2 canceled, 3 released.
+    #[cfg(test)]
+    pub(super) fn phase(&self) -> u8 {
+        self.phase.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(test)]
+    pub(super) fn awaits_cleanup(&self) -> bool {
+        self.needs_cleanup()
+    }
 }
 impl Drop for QueuedPress {
     fn drop(&mut self) {

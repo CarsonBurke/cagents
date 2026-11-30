@@ -4861,10 +4861,10 @@ impl Worker {
                 let result = if !token.load(Ordering::Acquire) {
                     Err("Terminal input preparation was cancelled".into())
                 } else {
-                    self.settle_for_handoff();
-                    self.input_drained_for_handoff()
+                    self.settle_viewport_reads_for_handoff();
+                    self.input_drained_but_holds()
                         .and_then(|()| self.stop_reading())
-                        .and_then(|()| self.input_drained_for_handoff())
+                        .and_then(|()| self.release_holds_for_handoff())
                         .and_then(|()| {
                             token
                                 .load(Ordering::Acquire)
@@ -4879,9 +4879,11 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Command::PrepareUpgrade(reply) => {
-                self.settle_for_handoff();
-                let result = self.input_drained_for_handoff().and_then(|()| self
-                    .inspect_close(std::time::Instant::now() + std::time::Duration::from_secs(3)))
+                self.settle_viewport_reads_for_handoff();
+                // Holds are released when ownership actually moves, not here:
+                // the update can still be declined.
+                let result = self.input_drained_but_holds().and_then(|()| self
+                    .inspect_close(std::time::Instant::now() + std::time::Duration::from_secs(3), true))
                     .and_then(|(active, family)| {
                         self.refresh_resume_hint(true);
                         if active && self.resume_hint.as_deref()
@@ -4916,11 +4918,11 @@ impl Worker {
                     ));
                     return false;
                 }
-                self.settle_for_handoff();
+                self.settle_viewport_reads_for_handoff();
                 let result = self
-                    .input_drained_for_handoff()
+                    .input_drained_but_holds()
                     .and_then(|()| self.stop_reading())
-                    .and_then(|()| self.input_drained_for_handoff());
+                    .and_then(|()| self.release_holds_for_handoff());
                 if let Err(error) = result {
                     if self.input_handoff.is_none() {
                         self.restart_reader_after_refusal();
@@ -5648,12 +5650,12 @@ impl Worker {
     /// cannot be detached is read again; one whose reader would not stop is
     /// left to that reader.
     fn carry(&mut self, socket: &std::path::Path) -> Result<Carried, String> {
-        self.settle_for_handoff();
+        self.settle_viewport_reads_for_handoff();
         let result = (|| {
-            self.input_drained_for_handoff()?;
+            self.input_drained_but_holds()?;
             self.refresh_resume_hint(true);
             self.stop_reading()?;
-            self.input_drained_for_handoff()?;
+            self.release_holds_for_handoff()?;
             carry::screen(&mut self.terminal, holder::MAX_SCREEN)
                 .and_then(|screen| self.holder.detach(socket, &screen))?;
             self.carried = true;
@@ -5857,19 +5859,23 @@ impl Worker {
         Ok(())
     }
 
-    /// What a handoff can settle itself, before checking that nothing else
-    /// is left to carry.
-    fn settle_for_handoff(&mut self) {
-        self.settle_viewport_reads_for_handoff();
+    /// The last step before ownership moves, once the reader has stopped and
+    /// nothing but held input is left. A key or button its view pressed and
+    /// never released, typically because a shortcut, a workspace switch or a
+    /// closed window moved focus first, would otherwise hold the terminal back
+    /// from every handoff for the rest of its life: only that view's release
+    /// clears it, and no later owner can deliver that. So the child is sent
+    /// the release it is owed now, and a press it never saw is forgotten.
+    /// Settling only after everything else has drained keeps a release from
+    /// overtaking earlier input. A handoff can still fail after this, as a
+    /// detach can; the child then has its key up early, and the view's own
+    /// release finds nothing left to release.
+    fn release_holds_for_handoff(&mut self) -> Result<(), String> {
+        self.input_drained_but_holds()?;
         self.settle_holds_for_handoff();
+        self.input_drained_for_handoff()
     }
 
-    /// A key or button its view pressed and never released, typically because
-    /// a shortcut, a workspace switch or a closed window moved focus first,
-    /// would otherwise hold the terminal back from every handoff for the rest
-    /// of its life: nothing but that view's release clears it. No later owner
-    /// can deliver that release, so the child is sent it now, and a press it
-    /// never saw is forgotten.
     fn settle_holds_for_handoff(&mut self) {
         let terminal = &self.terminal;
         let key_encoder = &mut self.key_encoder;
@@ -5906,11 +5912,20 @@ impl Worker {
     }
 
     fn input_drained_for_handoff(&self) -> Result<(), String> {
+        self.input_drained(true)
+    }
+
+    /// Everything but held input, which `release_holds_for_handoff` settles.
+    fn input_drained_but_holds(&self) -> Result<(), String> {
+        self.input_drained(false)
+    }
+
+    fn input_drained(&self, holds: bool) -> Result<(), String> {
         let pending = if !self.pending_input.is_empty() {
             "input it was sent is still pending, unread by the program in it"
         } else if self.reply_pending() {
             "a reply to the program in it is still pending"
-        } else if self.pending_input.has_held_input() {
+        } else if holds && self.pending_input.has_held_input() {
             "a key or button it was sent is still pending release"
         } else if !self.viewport_reads.is_empty() {
             "a read of its screen is still pending"
@@ -5933,12 +5948,29 @@ impl Worker {
         ))
     }
 
-    /// The terminal as its tab names it, for a refusal the reader must act on.
+    /// The terminal as its tab names it, for a refusal the reader must act
+    /// on. The program in it chose that title, so only a short, printable
+    /// part of it is quoted.
     fn handoff_name(&self) -> String {
-        match self.display_title.trim() {
-            "" => "A terminal".into(),
-            title => format!("Terminal \u{201c}{title}\u{201d}"),
+        const LIMIT: usize = 48;
+        let title = self.display_title.trim();
+        let mut name: String = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(LIMIT)
+            .collect();
+        if name.is_empty() {
+            return "A terminal".into();
         }
+        if title
+            .chars()
+            .filter(|c| !c.is_control())
+            .nth(LIMIT)
+            .is_some()
+        {
+            name.push('\u{2026}');
+        }
+        format!("Terminal \u{201c}{name}\u{201d}")
     }
 
     fn checked_close(
@@ -6002,7 +6034,7 @@ impl Worker {
         if natural_exit && self.child.exited_within(Duration::ZERO).unwrap_or(false) {
             return CheckedClose::AwaitNaturalExit;
         }
-        let inspection = self.inspect_close(deadline);
+        let inspection = self.inspect_close(deadline, false);
         #[cfg(any(test, feature = "test-support"))]
         if let Some((inspected, resume)) =
             self.published.close_inspection_gate.lock().unwrap().take()
@@ -6048,7 +6080,14 @@ impl Worker {
         CheckedClose::Finished(outcome)
     }
 
-    fn inspect_close(&self, deadline: std::time::Instant) -> Result<(bool, FrozenFamily), String> {
+    /// Whether the terminal is doing anything, and its process family. A
+    /// handoff passes `holds_settle`: it releases every hold before ownership
+    /// moves, so none of them is activity.
+    fn inspect_close(
+        &self,
+        deadline: std::time::Instant,
+        holds_settle: bool,
+    ) -> Result<(bool, FrozenFamily), String> {
         let root = self
             .child_identity
             .as_ref()
@@ -6066,7 +6105,7 @@ impl Worker {
                 || foreground != root.process.group
                 || !idle_shell
                 || !self.pending_input.is_empty()
-                || self.pending_input.owes_release()
+                || !holds_settle && self.pending_input.owes_release()
                 || !self.commands.is_empty()
                 || !self.retained_commands.is_empty()
                 || self.published.interrupt_requested.load(Ordering::Acquire)
