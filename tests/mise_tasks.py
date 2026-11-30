@@ -296,8 +296,7 @@ class Behavior(unittest.TestCase):
     def test_the_host_check_also_lints_the_opt_in_codex_qualification(self):
         # Only the default selection adds its feature, so a narrowed check
         # stays narrow.
-        host = ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package",
-                "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host"]
+        host = ["cargo-lane", "clippy", *load()["vars"]["host"].split()]
         result = self.mise_run("check:host")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [[*host, "--all-targets", "--features", "cagents-host/qualification"]])
@@ -307,8 +306,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.calls(), [[*host, "--bin", "cagentsd"]])
 
     def test_the_ui_check_also_lints_the_opt_in_measurements(self):
-        ui = ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package",
-              "cagents-ui", "--package", "cagents-ui-kit", "--features", "cagents/ui"]
+        ui = ["cargo-lane", "clippy", *load()["vars"]["ui"].split()]
         result = self.mise_run("check:ui")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [[*ui, "--all-targets", "--features", "cagents-ui/measurements"]])
