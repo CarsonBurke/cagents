@@ -49,7 +49,7 @@ class Planner:
         profile = self.profile
         names = content.PROJECT_NAMES[: profile.projects]
         for index, name in enumerate(names):
-            parent = os.path.join(self.root, "projects")
+            parent = os.path.join(self.home if profile.projects_in_home else self.root, "projects")
             if "long-project-path" in self.edge and index == len(names) - 1:
                 parent = os.path.join(parent, *([LONG_PATH_PARENT] * 3))
                 self.edge_cases["long-project-path"] = {"project": name}

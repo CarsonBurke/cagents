@@ -1,10 +1,10 @@
 #!/bin/bash
-# The scene behind the website's screenshots: the sidebar seed's ten projects,
+# The scene behind the website's screenshots: the website seed's ten projects,
 # three Claude Code accounts and one Codex account with usage to compare, a
 # channel where Claude Code fixes a token refresh race while Codex adds its
 # regression test, and a Work board with cards in Active, In progress, In
 # review and Stale. Every login is an invented example.test address and every
-# path lies under the fixture.
+# path lies under the fixture's HOME, so the app shows it from ~.
 #
 # Run from a checkout on the build host, with CAGENTS_EVIDENCE_TASK naming a
 # scripts/native-evidence task (see "Native evidence" in docs/development.md):
@@ -18,7 +18,7 @@
 #   tests/fixtures/website-scene.sh board       # or this, for the Work board
 #   tests/fixtures/website-scene.sh automations # after live, for the dialog
 #
-# `prepare` seeds the sidebar profile, writes the provider homes and switches
+# `prepare` seeds the website profile, writes the provider homes and switches
 # the offline forge on, so the app finds avatars as it starts, then saves the
 # seed. `live` writes the homes again, so reset times count from now, dates
 # the worktrees for the Work board (website-scene.py board), links the two
@@ -42,11 +42,11 @@ here=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/scripts/native-evidence}" "$@"; }
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 scene=$here/tests/fixtures/website-scene.py
-project=$fixture/projects/acme-api
+project=$fixture/home/projects/acme-api
 
 case "${1:-}" in
 prepare)
-    evidence seed --profile sidebar --seed 4
+    evidence seed --profile website --seed 4
     python3 -I "$scene" homes "$fixture"
     evidence save-seed
     ;;
@@ -55,6 +55,7 @@ board)
     ;;
 live)
     python3 -I "$scene" homes "$fixture"
+    python3 -I "$scene" code "$fixture"
     python3 -I "$scene" board "$fixture"
     python3 -I "$scene" regression-turn "$fixture" "$project"
     work=$(evidence cli --json account link claude '~/claude-work' |

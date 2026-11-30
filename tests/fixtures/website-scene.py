@@ -14,9 +14,15 @@ session, just before capturing.
 
 points the Codex turn's commands at WORKTREE, the checkout its chat runs in.
 
+    website-scene.py code ROOT
+
+commits a realistic src/api.rs to acme-api's feat-webhook-retries worktree,
+once, and rewrites it with uncommitted work in a few hunks: an empty-cart
+total and webhook retries with backoff. The editor and the review show it.
+
     website-scene.py board ROOT
 
-spreads the sidebar seed's worktrees across the Work board. Each gets a commit
+spreads the website seed's worktrees across the Work board. Each gets a commit
 of its own, dated so the board derives its column, and its uncommitted files
 are dated the same; some get an open, draft or approved pull request on the
 offline forge. Run it after the session starts, since restoring the seed
@@ -27,8 +33,8 @@ dates every file then. The board shows the pull requests within seconds.
 prints one of the scene's saved automations in PROJECT as the JSON definition
 `cagents automation create` reads: `triage`, a weekday-morning triage of new
 issues, or `dependencies`, a weekly dependency check. Their times come from
-AUTOMATIONS; none falls within an hour of now, so neither runs during a
-capture.
+AUTOMATIONS; it refuses one due within an hour of now, so neither runs
+during a capture.
 
 Nothing here reaches the network or a real provider home.
 """
@@ -225,12 +231,28 @@ def stamp(epoch):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
 
+def code(root):
+    """Gives feat-webhook-retries a realistic src/api.rs: a committed version,
+    and uncommitted work on it in a few hunks, for the editor and the review."""
+    project = BOARD["acme-api"]
+    worktree = require_fixture_home(
+        "fixture project", Path(root) / "home/projects/acme-api/.worktrees/feat-webhook-retries")
+    source = worktree / "src/api.rs"
+    message = "Announce placed orders to webhook endpoints"
+    if git(worktree, "log", "-1", "--format=%s") != message:
+        write(source, (DATA / "api-committed.rs").read_text())
+        git(worktree, "add", "--", "src/api.rs")
+        git(worktree, "commit", "--quiet", "--message", message,
+            at=int(time.time()) - project["feat-webhook-retries"][0])
+    write(source, (DATA / "api-working.rs").read_text())
+
+
 def board(root):
     now = int(time.time())
     root = Path(root)
     seeds = []
     for project, worktrees in BOARD.items():
-        checkout = require_fixture_home("fixture project", root / "projects" / project)
+        checkout = require_fixture_home("fixture project", root / "home" / "projects" / project)
         remote = git(checkout, "remote").split()
         repository = None
         if remote:
@@ -280,7 +302,9 @@ def automation(root, project, name):
     (when,) = pattern.values()
     local = datetime.datetime.now(zoneinfo.ZoneInfo(timezone))
     scheduled = local.replace(hour=when["hour"], minute=when["minute"], second=0, microsecond=0)
-    if abs((scheduled - local).total_seconds()) < HOUR:
+    # Monday is 1, as the schedule numbers it.
+    days = range(1, 6) if "weekdays" in pattern else [when.get("weekday", local.isoweekday())]
+    if local.isoweekday() in days and abs((scheduled - local).total_seconds()) < HOUR:
         raise SystemExit(f"website-scene.py: {title} is due within the hour; capture later")
     print(json.dumps({
         "name": title, "prompt": prompt,
@@ -299,6 +323,8 @@ def main():
             regression_turn(root, worktree)
         case ["board", root]:
             board(root)
+        case ["code", root]:
+            code(root)
         case ["automation", root, project, name] if name in AUTOMATIONS:
             automation(root, project, name)
         case _:
