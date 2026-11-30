@@ -12617,6 +12617,36 @@ fn launch_preserves_explicit_policy_without_replaying_or_implicitly_resuming() {
 }
 
 #[test]
+fn native_chat_asks_for_thinking_summaries_unless_the_launch_chooses() {
+    let mut launch = Launch {
+        provider: Provider::Claude,
+        session_id: None,
+        recipe: crate::model::LaunchRecipe {
+            unset_environment: Default::default(),
+            program: "claude".into(),
+            arguments: vec!["--setting-sources".into(), "".into()],
+            working_directory: PathBuf::from("/tmp"),
+            environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    let display = |args: Vec<String>| -> Vec<String> {
+        args.windows(2)
+            .filter(|pair| pair[0] == "--thinking-display")
+            .map(|pair| pair[1].clone())
+            .collect()
+    };
+    assert_eq!(display(arguments(&launch).unwrap()), ["summarized"]);
+    for chosen in [
+        vec!["--thinking-display".to_owned(), "omitted".to_owned()],
+        vec!["--thinking-display=omitted".to_owned()],
+    ] {
+        launch.recipe.arguments = chosen;
+        assert_eq!(display(arguments(&launch).unwrap()), ["omitted"]);
+    }
+}
+
+#[test]
 fn converted_chat_applies_configured_auto_before_its_first_prompt() {
     let config = tempfile::tempdir().unwrap();
     std::fs::write(

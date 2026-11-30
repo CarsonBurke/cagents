@@ -70,6 +70,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         "--settings",
         "--setting-sources",
         "--effort",
+        "--thinking-display",
     ],
     switches: &[
         "--dangerously-skip-permissions",
