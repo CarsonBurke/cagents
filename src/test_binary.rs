@@ -26,9 +26,16 @@ macro_rules! test_binary_setup {
 
         // Give self-spawned helpers the same entry point as product binaries.
         // Ordinary runs mark this binary as a test harness.
+        //
+        // The mark precedes every unprioritized constructor, such as the
+        // terminal holder's, which serves and exits in place of `main`. Link
+        // order among unprioritized ones follows codegen units, so a holder
+        // could otherwise run unmarked and treat its fixture as the product.
+        // It runs after the standard library's arguments (priority 99) and
+        // the version stamp (100).
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         #[used]
-        #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+        #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array.00101"))]
         #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
         static SETUP_TEST_BINARY: extern "C" fn() = {
             extern "C" fn setup() {
