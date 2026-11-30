@@ -743,6 +743,15 @@ as `bin/codex`. That passes the fixture as the peer's private root and
 checks that both are private to you. Each start installs the peer afresh, so a
 seed doesn't carry one into a session that didn't ask for it.
 
+In a terminal pane the same `codex`, run without a subcommand, hands over to
+[`tests/fixtures/codex-terminal.js`](../tests/fixtures/codex-terminal.js)
+under `node`, as an npm installation of Codex runs, so cagents recognizes the
+terminal as Codex. `codex PROMPT` starts on that prompt: a turn for it in
+`home/.codex/fixture-terminal-turns.json` draws its steps and stays working,
+with its rollout held open and the turn unfinished, which is what cagents
+reads a Codex terminal's activity from; any other prompt gets an invented
+reply and finishes.
+
 ```sh
 scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-rows \
     pair --before origin/main --after . --steps rows.sh --codex tool-rows

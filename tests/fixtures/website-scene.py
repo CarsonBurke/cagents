@@ -5,7 +5,7 @@
 
 writes, under the native-evidence fixture ROOT, three signed-in Claude Code
 homes and one Codex home with invented example.test logins, their scripted
-replies, and usage allowances. Each reset time counts from now, so captures
+replies and terminal turns, and usage allowances. Each reset time counts from now, so captures
 taken within a minute or two of each other, such as the dark and light frames
 of one scene, show the same remaining time. Run it at the start of each
 session, just before capturing.
@@ -192,6 +192,8 @@ def homes(root):
                    claude_usage(plan, session, weekly, session_left, weekly_left, now))
         write(home / "fixture-first-turn-seconds", f"{FIRST_TURN_SECONDS}\n")
         write(home / "fixture-models.json", (DATA / "claude-models.json").read_text())
+        # The turns the terminals scene's Claude Code panes are busy with.
+        write(home / "fixture-terminal-turns.json", (DATA / "claude-terminal-turns.json").read_text())
         reply, tools = REPLIES.get(name, (None, None))
         for source, target in ((reply, "fixture-reply.md"), (tools, "fixture-tools.jsonl")):
             if source:
@@ -205,6 +207,7 @@ def homes(root):
     write(codex / "fixture-account-email", f"{email}\n")
     write_json(codex / "fixture-rate-limits.json", codex_rate_limits(*rates, now))
     write(codex / "fixture-models.json", (DATA / "codex-models.json").read_text())
+    write(codex / "fixture-terminal-turns.json", (DATA / "codex-terminal-turns.json").read_text())
     # The offline GitHub, so projects show their owners' avatars and the Work
     # board its pull requests. The app reads avatars once, as it starts.
     write(base / ".config" / "fixture-forge", "")
