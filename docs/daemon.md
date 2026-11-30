@@ -136,8 +136,10 @@ retryable `Internal` error so it can decode the reply. One from before protocol 
 receives a refusal that came before anything changed (`not_admitted`) as
 `invalid_request`, with the same message. It keeps the response
 timeouts of its original executable.
-Each protocol's postcard wire format is recorded under
-`tests/fixtures/wire-formats/`. A test checks that every listed older protocol
+The postcard recordings in `tests/fixtures/wire-formats/` cover the current
+protocol, qualified live-update sources, and older-client proofs. When bumping
+the protocol, record the new format and remove the previous recording if no
+proof still reads it. A test checks that every listed older protocol
 encodes the same way, except for what is refused, withheld or restated. It checks
 encoding, not meaning, and not JSON carried as text inside a message.
 

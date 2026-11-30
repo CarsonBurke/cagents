@@ -9,7 +9,8 @@ protocol main served since live-update qualification began must be pinned or
 retired in RETIRED_SOURCES with a reason. The immutable IPC snapshots preserve
 that history if a wire-format fixture is deleted. A bump cannot merge without
 deciding about the protocol it replaces. CI checks the decisions, and Rust
-tests prove each pinned source.
+tests prove each pinned source. Keep recordings only for the current protocol,
+pinned sources, and protocols used by the older-client or regression proofs.
 """
 
 import argparse
@@ -23,6 +24,9 @@ RECORDINGS = Path("tests/fixtures/wire-formats")
 CONTRACTS = Path("tests/fixtures/protocol-contract")
 # Older snapshots predate the first explicitly qualified update source.
 FIRST_DECISION_PROTOCOL = 156
+# The admitted candidate-line CLI and lifecycle regression test use protocol
+# 128 independently of the live-update source list.
+PROOF_RECORDINGS = {128}
 
 
 def block(text: str, name: str) -> str | None:
@@ -79,6 +83,9 @@ def problems(root: Path) -> list[str]:
                 f"source nor retired. Pin it in RELEASED_SOURCES once an update from its "
                 f"install is rehearsed, or retire it in RETIRED_SOURCES with a reason."
             )
+    required_recordings = {protocol} | set(released) | PROOF_RECORDINGS
+    for value in sorted(recordings - required_recordings):
+        found.append(f"{RECORDINGS}/{value}.json is unused: remove the recording")
     return found
 
 

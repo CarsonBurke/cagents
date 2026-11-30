@@ -1051,16 +1051,15 @@ fn active_models_are_beyond_every_older_recording() {
         model: None,
     };
     const ACTIVE_MODELS_SINCE: u16 = 182;
+    // The protocol 182 recording had 22 ServerMessage variants.
+    const SERVER_MESSAGES_AT_INTRODUCTION: u32 = 22;
     assert!(crate::update::source::UNSOLICITED_SINCE.contains(&(
         "ServerMessage",
         "chat_active_model",
         ACTIVE_MODELS_SINCE
     )));
     let index = super::variant_index(&model).unwrap();
-    assert_eq!(
-        index + 1,
-        variant_count(&recorded(ACTIVE_MODELS_SINCE), "ServerMessage")
-    );
+    assert_eq!(index + 1, SERVER_MESSAGES_AT_INTRODUCTION);
     let older = OLDER_CLIENTS
         .iter()
         .map(|client| client.protocol)
@@ -1081,7 +1080,9 @@ fn attachment_worker_metadata_is_beyond_older_clients_and_sources() {
         instance: uuid::Uuid::new_v4(),
     };
     let index = super::variant_index(&marker).unwrap();
-    assert_eq!(index + 1, variant_count(&recorded(183), "ServerMessage"));
+    // The protocol 183 recording had 23 ServerMessage variants.
+    const SERVER_MESSAGES_AT_INTRODUCTION: u32 = 23;
+    assert_eq!(index + 1, SERVER_MESSAGES_AT_INTRODUCTION);
     assert!(crate::update::source::UNSOLICITED_SINCE.contains(&(
         "ServerMessage",
         "terminal_worker",
