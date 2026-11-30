@@ -1406,7 +1406,13 @@ incremental state of the crates the slot compiled most recently until they
 fill `CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB` (default 20), the one that crosses
 it included, and moves the rest out of the target; with `0` it keeps none. Every
 6 hours it also moves out compiled units no build has looked at for 3 days,
-such as old versions after a dependency update. Cargo reads the fingerprint
+such as old versions after a dependency update, and a workspace member's unit
+(its dependency list names a relative source outside `vendor/`) after 36 hours:
+its sources change all the time, so a build needing it again mostly compiles it
+again anyway, from the incremental session that stays. Under `relatime`, which
+updates an access time at most daily, that unit has gone unread for at least
+12 hours. A `deps/rmetaXXXXXX` scratch directory a killed rustc left goes once
+as idle; it used to hide its whole profile from the sweep. Cargo reads the fingerprint
 of every unit in a build's graph, even one it doesn't compile, so a unit is
 dated by its fingerprint and its outputs: a build dependency's rlib or a
 compiled build script is read only when it is rebuilt, so judged alone it
