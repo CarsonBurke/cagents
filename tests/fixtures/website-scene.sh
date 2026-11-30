@@ -20,9 +20,9 @@
 #   tests/fixtures/website-scene.sh terminals   # or this, for agent terminals,
 #   tests/fixtures/website-scene.sh terminal-agents # then this
 #
-# `prepare` seeds the website profile, writes the provider homes and switches
-# the offline forge on, so the app finds avatars as it starts, then saves the
-# seed. `live` writes the homes again, so reset times count from now, dates
+# `prepare` seeds the website profile, writes the provider homes, saves the
+# device build-server and switches the offline forge on, so the app finds
+# avatars as it starts, then saves the seed. `live` writes the homes again, so reset times count from now, dates
 # the worktrees for the Work board (website-scene.py board), links the two
 # extra Claude Code accounts and starts the channel's two chats, and a chat on
 # the work account in acme-api's feat-webhook-retries worktree. It prints the
@@ -54,6 +54,11 @@ case "${1:-}" in
 prepare)
     evidence seed --profile website --seed 4
     python3 -I "$scene" homes "$fixture"
+    # A second computer for the device menu, named as a real one would be:
+    # the fixture's ssh resolves every host under devices/ to its own daemon.
+    mkdir -p "$fixture/devices/build-server/home" "$fixture/config/cagents-development"
+    printf '%s\n' '{"devices":[{"name":"build-server","host":"build-server"}]}' \
+        >"$fixture/config/cagents-development/devices.json"
     evidence save-seed
     ;;
 board)
