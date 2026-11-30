@@ -456,6 +456,18 @@ impl Subagents {
         Some(&self.children.get(child_of(id)?)?.calls)
     }
 
+    /// Keeps `record`, what became of the questions the subagent's call
+    /// `id` asked, as that call's output; nothing when the call is not a
+    /// subagent's, or already has an output.
+    pub fn answered(&mut self, id: &str, record: String) -> Option<Event> {
+        let child = self.children.get_mut(child_of(id)?)?;
+        let (item, content) = child.calls.answered(id, record)?;
+        Some(Event::SubagentItem {
+            id: child.subagent.clone(),
+            item: tool_item(item, content),
+        })
+    }
+
     /// Notes that the reader refused the subagent's call `id`; `false` when
     /// it is not a subagent's.
     pub fn declined(&mut self, id: &str) -> bool {

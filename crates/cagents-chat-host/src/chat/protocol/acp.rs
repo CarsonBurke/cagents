@@ -1782,7 +1782,10 @@ impl Acp {
     /// the call that asked them, so the transcript still says so once the
     /// card is gone.
     fn record(&mut self, permission: &Permission, record: String, events: &mut Vec<Event>) {
-        if let Some((id, content)) = self.calls.answered(&permission.call, record) {
+        // A subagent's call is kept with the subagent's own steps.
+        if permission.subagent.is_some() {
+            events.extend(self.subagents.answered(&permission.call, record));
+        } else if let Some((id, content)) = self.calls.answered(&permission.call, record) {
             events.push(Event::Item(tool_item(id, content)));
         }
     }
