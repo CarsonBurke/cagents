@@ -1228,6 +1228,32 @@ fn bounded_allocation() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("Compiling", result.stderr)
 
+    def test_only_the_sources_that_changed_are_sent_again(self):
+        env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1", "CAGENTS_BUILD_TRACE": "1"}
+
+        def sent():
+            result = self.gate_run("build", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return [line.rpartition(": ")[2] for line in result.stderr.splitlines()
+                    if "compared the sources" in line]
+
+        # What was sent is compared again, which finds the copy whole.
+        self.assertEqual(sent(), ["4 to send", "0 to send"])
+        self.assertEqual(sent(), ["0 to send"])
+        (self.crate / "src/main.rs").write_text('fn main() { println!("edited"); }\n')
+        self.assertEqual(sent(), ["1 to send", "0 to send"])
+        # A copy changed on the host, as a test writing in the checkout
+        # there would, is sent again.
+        (self.host_home / ".cache/cagents-offload/crate/slot-0/src/Cargo.toml").write_text("")
+        self.assertEqual(sent(), ["1 to send", "0 to send"])
+        # A directory there that is a file here is replaced.
+        (self.host_home / ".cache/cagents-offload/crate/slot-0/src/notes").mkdir()
+        (self.host_home / ".cache/cagents-offload/crate/slot-0/src/notes/old").write_text("")
+        (self.crate / "notes").write_text("now a file\n")
+        self.assertEqual(sent(), ["1 to send", "0 to send"])
+        result = self.gate_run("run", "--quiet", env=env)
+        self.assertEqual((result.returncode, result.stdout), (0, "edited\n"), result.stderr)
+
     def test_a_slot_synced_by_modification_time_rebuilds_its_sources_once(self):
         env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1"}
         main = self.crate / "src/main.rs"
@@ -3563,6 +3589,184 @@ class Prune(unittest.TestCase):
                                input=b"keep", timeout=HANG_GUARD)
             self.assertEqual(result.returncode, 255)
             self.assertTrue((source / "keep.rs").is_file())
+
+
+def offer(digests):
+    """The `sources` command's input for these names and digests."""
+    import zlib
+    return zlib.compress(b"".join(name + b"\0" + digest.encode() + b"\0"
+                                  for name, digest in digests.items()))
+
+
+class Sources(unittest.TestCase):
+    """How the build host's copy of the checkout is compared with this one's:
+    by digests of content and permissions that each side keeps by a file's
+    status, so that only what differs is sent and nothing unchanged is read
+    again."""
+
+    def sources(self, base, digests, *generation):
+        data = offer(digests)
+        return subprocess.run([sys.executable, "-c", offload.REMOTE_AGENT, "sources", str(base),
+                               str(len(data)), *generation], input=data, capture_output=True,
+                              timeout=HANG_GUARD)
+
+    @staticmethod
+    def write(path, text, mode=0o644, age=3600):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(mode)
+        then = time.time() - age
+        os.utime(path, (then, then))
+
+    def local_digests(self, root, names):
+        root = os.fsencode(root)
+        return offload.source_digests(root, names, {})[0]
+
+    def test_only_what_differs_is_named_and_an_equal_copy_is_pruned_at_once(self):
+        with FixtureDirectory() as scope:
+            here, slot = Path(scope.name, "here"), Path(scope.name, "slot")
+            for name, text in (("same.rs", "same"), ("edited.rs", "new"), ("added.rs", "new"),
+                               ("script", "run")):
+                self.write(here / name, text, 0o755 if name == "script" else 0o644)
+            (here / "link").symlink_to("same.rs")
+            for name, text in (("same.rs", "same"), ("edited.rs", "old"), ("script", "run"),
+                               ("stale.rs", "gone"), ("target/debug/x", "built")):
+                self.write(slot / "src" / name, text)
+            (slot / "src/link").symlink_to("same.rs")
+            names = [b"same.rs", b"edited.rs", b"added.rs", b"script", b"link"]
+            digests = self.local_digests(here, names)
+            result = self.sources(slot, digests)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # The script differs only in its permissions.
+            self.assertEqual(result.stdout, b"needed\nedited.rs\0added.rs\0script\0")
+            # Nothing is pruned or sealed while files are still to come.
+            self.assertTrue((slot / "src/stale.rs").exists())
+            for name in ("edited.rs", "added.rs", "script"):
+                shutil.copy2(here / name, slot / "src" / name)
+            result = self.sources(slot, digests)
+            self.assertEqual((result.returncode, result.stdout), (0, b"sealed\n"), result.stderr)
+            left = sorted(str(path.relative_to(slot / "src")) for path in (slot / "src").rglob("*"))
+            self.assertEqual(left, ["added.rs", "edited.rs", "link", "same.rs", "script", "target",
+                                    "target/debug", "target/debug/x"])
+
+    def test_a_kept_digest_is_not_trusted_once_the_file_is_written_again(self):
+        with FixtureDirectory() as scope:
+            here, slot = Path(scope.name, "here"), Path(scope.name, "slot")
+            self.write(here / "lib.rs", "one")
+            self.write(slot / "src/lib.rs", "one")
+            digests = self.local_digests(here, [b"lib.rs"])
+            self.assertEqual(self.sources(slot, digests).stdout, b"sealed\n")
+            self.assertTrue((slot / "source-digests").is_file())
+            # The same size and modification time, as a test restoring a
+            # fixture's time might leave it; the change time still moves.
+            before = (slot / "src/lib.rs").stat()
+            (slot / "src/lib.rs").write_text("two")
+            os.utime(slot / "src/lib.rs", ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(self.sources(slot, digests).stdout, b"needed\nlib.rs\0")
+
+    def test_a_file_reached_through_a_link_on_the_host_is_sent(self):
+        with FixtureDirectory() as scope:
+            here, slot = Path(scope.name, "here"), Path(scope.name, "slot")
+            self.write(here / "module/lib.rs", "same")
+            self.write(slot / "elsewhere/lib.rs", "same")
+            (slot / "src").mkdir()
+            (slot / "src/module").symlink_to(slot / "elsewhere")
+            digests = self.local_digests(here, [b"module/lib.rs"])
+            self.assertEqual(self.sources(slot, digests).stdout, b"needed\nmodule/lib.rs\0")
+
+    def test_a_retry_finishes_this_builds_pruning_and_a_late_one_leaves_its_writes(self):
+        with FixtureDirectory() as scope:
+            here, slot = Path(scope.name, "here"), Path(scope.name, "slot")
+            self.write(here / "lib.rs", "same")
+            self.write(slot / "src/lib.rs", "same")
+            self.write(slot / "src/stale.rs", "gone")
+            # The first attempt sealed and was cut off while it pruned.
+            (slot / "sources-sealed").write_text("held 1")
+            with (slot / "lease-live").open("w") as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX)
+                lease.write("held")
+                lease.flush()
+                (slot / "operation").write_text("held 1")
+                digests = self.local_digests(here, [b"lib.rs"])
+                result = self.sources(slot, digests, "held", "1")
+                self.assertEqual((result.returncode, result.stdout), (0, b"sealed\n"), result.stderr)
+                self.assertFalse((slot / "src/stale.rs").exists())
+                # The command then runs and writes in the checkout; neither a
+                # late comparison nor a late prune of this build removes it.
+                self.write(slot / "src/recorded.snap", "written")
+                result = self.sources(slot, digests, "held", "1")
+                self.assertEqual((result.returncode, result.stdout), (0, b"sealed\n"), result.stderr)
+                listing = b"lib.rs\0"
+                late = subprocess.run([sys.executable, "-c", offload.REMOTE_AGENT, "prune", str(slot),
+                                       str(len(listing)), "held", "1"], input=listing,
+                                      capture_output=True, timeout=HANG_GUARD)
+                self.assertEqual(late.returncode, 255)
+                self.assertTrue((slot / "src/recorded.snap").exists())
+
+    def test_a_file_still_differing_after_it_was_sent_is_pruned_around_and_a_vanished_one_not_offered(self):
+        with FixtureDirectory() as scope:
+            top = Path(scope.name, "checkout")
+            self.write(top / "lib.rs", "edited while sent")
+            self.write(top / "gone.rs", "removed after listing")
+            scope.run(["git", "init", "-q"], cwd=top, check=True)
+            build = offload.Offload("host", offload.parse(["check"]), {})
+            calls = []
+            real_digests = offload.source_digests
+
+            def listed_then_removed(root, names, known):
+                (top / "gone.rs").unlink()
+                return real_digests(root, names, known)
+
+            def transfer(command, *, data=None, **_options):
+                kind = "rsync" if command[0] == "rsync" else json.loads(
+                    base64.b64decode(command[-1]))[1][0]
+                calls.append((kind, data))
+                stdout = b"needed\nlib.rs\0" if kind == "sources" else b""
+                return subprocess.CompletedProcess(command, 0, stdout, b"")
+
+            with patch.object(build, "transfer", side_effect=transfer), \
+                    patch.object(offload, "source_digests", side_effect=listed_then_removed):
+                _sent, _inputs, status = build.send_sources("/slot", str(top), str(top / "target"),
+                                                            "/slot/src/target", "ssh")
+            self.assertEqual(status, 0)
+            self.assertEqual([kind for kind, _ in calls], ["sources", "rsync", "sources", "prune"])
+            self.assertEqual(calls[1][1], b"lib.rs\0")
+            self.assertEqual(calls[3][1], b"lib.rs\0")
+
+    def test_a_damaged_offer_changes_nothing(self):
+        with FixtureDirectory() as scope:
+            slot = Path(scope.name, "slot")
+            self.write(slot / "src/stale.rs", "kept")
+            for data in (b"not compressed", offer({b"lib.rs": "x"})[:-2]):
+                result = subprocess.run([sys.executable, "-c", offload.REMOTE_AGENT, "sources",
+                                         str(slot), str(len(data))], input=data,
+                                        capture_output=True, timeout=HANG_GUARD)
+                self.assertEqual(result.returncode, 255)
+                self.assertTrue((slot / "src/stale.rs").exists())
+
+    def test_a_digest_is_kept_only_for_a_file_written_well_before_it_was_read(self):
+        with FixtureDirectory() as scope:
+            root = Path(scope.name)
+            # A change time cannot be set, so "well before" is shortened here.
+            self.write(root / "old.rs", "old")
+            time.sleep(0.5)
+            (root / "new.rs").write_text("new")
+            names = [b"old.rs", b"new.rs", b"missing.rs"]
+            with patch.object(offload, "SETTLED_NS", 250_000_000):
+                digests, keep = offload.source_digests(os.fsencode(root), names, {})
+            self.assertIsNone(digests[b"missing.rs"])
+            self.assertEqual(set(keep), {b"old.rs"})
+            # A kept digest stands for the file while its status does; the
+            # file is not read again.
+            with patch.object(offload, "source_digest", side_effect=AssertionError("read")):
+                again, _ = offload.source_digests(os.fsencode(root), [b"old.rs"], keep)
+            self.assertEqual(again[b"old.rs"], digests[b"old.rs"])
+            # Its record survives a round trip, and a damaged one is no record.
+            record = str(root / "digests")
+            offload.save_digests(record, keep)
+            self.assertEqual(offload.load_digests(record), keep)
+            Path(record).write_bytes(b"\xff damaged")
+            self.assertEqual(offload.load_digests(record), {})
 
 
 if __name__ == "__main__":
