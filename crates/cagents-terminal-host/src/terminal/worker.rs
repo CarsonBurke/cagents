@@ -3152,6 +3152,12 @@ impl TerminalHandle {
             // A stable upgrade cut has no cleanup/retry escape hatch: it was
             // admitted only after all held input settled. The exact-token
             // rollback must restore the reader before any new command enters.
+            // Settling sent the program every release it was owed, so an
+            // update declined after this point resumes with those keys and
+            // buttons already up. The view's own release then finds nothing
+            // to release and is dropped. That is the safer side: a key the
+            // program saw go up early costs at most a repeat, while one held
+            // across a handoff no view can release stays down for good.
             return Err(TerminalSendError::Closed);
         }
         if let Some((identity, KeyAction::Release)) = command_pair(&command) {
@@ -4862,9 +4868,9 @@ impl Worker {
                     Err("Terminal input preparation was cancelled".into())
                 } else {
                     self.settle_viewport_reads_for_handoff();
-                    self.input_drained_for_handoff()
+                    self.input_drained_but_holds()
                         .and_then(|()| self.stop_reading())
-                        .and_then(|()| self.input_drained_for_handoff())
+                        .and_then(|()| self.release_holds_for_handoff())
                         .and_then(|()| {
                             token
                                 .load(Ordering::Acquire)
@@ -4880,8 +4886,10 @@ impl Worker {
             }
             Command::PrepareUpgrade(reply) => {
                 self.settle_viewport_reads_for_handoff();
-                let result = self.input_drained_for_handoff().and_then(|()| self
-                    .inspect_close(std::time::Instant::now() + std::time::Duration::from_secs(3)))
+                // Holds are released when ownership actually moves, not here:
+                // the update can still be declined.
+                let result = self.input_drained_but_holds().and_then(|()| self
+                    .inspect_close(std::time::Instant::now() + std::time::Duration::from_secs(3), true))
                     .and_then(|(active, family)| {
                         self.refresh_resume_hint(true);
                         if active && self.resume_hint.as_deref()
@@ -4918,9 +4926,9 @@ impl Worker {
                 }
                 self.settle_viewport_reads_for_handoff();
                 let result = self
-                    .input_drained_for_handoff()
+                    .input_drained_but_holds()
                     .and_then(|()| self.stop_reading())
-                    .and_then(|()| self.input_drained_for_handoff());
+                    .and_then(|()| self.release_holds_for_handoff());
                 if let Err(error) = result {
                     if self.input_handoff.is_none() {
                         self.restart_reader_after_refusal();
@@ -5169,37 +5177,8 @@ impl Worker {
     }
 
     fn encode_mouse(&mut self, input: MouseInput) {
-        let mut event = match mouse::Event::new() {
-            Ok(event) => event,
-            Err(error) => {
-                self.error("create mouse event", error.to_string());
-                return;
-            }
-        };
-        event
-            .set_action(map_mouse_action(input.action))
-            .set_button(input.button.map(map_mouse_button))
-            .set_mods(map_modifiers(input.modifiers))
-            .set_position(mouse::Position {
-                x: input.x,
-                y: input.y,
-            });
-        self.mouse_encoder
-            .set_options_from_terminal(&self.terminal)
-            .set_any_button_pressed(input.any_button_pressed)
-            .set_size(mouse::EncoderSize {
-                screen_width: input.screen_width.max(1),
-                screen_height: input.screen_height.max(1),
-                cell_width: input.cell_width.max(1),
-                cell_height: input.cell_height.max(1),
-                padding_top: 0,
-                padding_bottom: 0,
-                padding_right: 0,
-                padding_left: 0,
-            });
-        let mut encoded = Vec::with_capacity(32);
-        match self.mouse_encoder.encode_to_vec(&event, &mut encoded) {
-            Ok(()) => {
+        match encode_mouse_input(&self.terminal, &mut self.mouse_encoder, &input) {
+            Ok(encoded) => {
                 if self.pending_input.mouse_release_protocol_unknown(
                     &input,
                     &encoded,
@@ -5679,10 +5658,10 @@ impl Worker {
     fn carry(&mut self, socket: &std::path::Path) -> Result<Carried, String> {
         self.settle_viewport_reads_for_handoff();
         let result = (|| {
-            self.input_drained_for_handoff()?;
+            self.input_drained_but_holds()?;
             self.refresh_resume_hint(true);
             self.stop_reading()?;
-            self.input_drained_for_handoff()?;
+            self.release_holds_for_handoff()?;
             carry::screen(&mut self.terminal, holder::MAX_SCREEN)
                 .and_then(|screen| self.holder.detach(socket, &screen))?;
             self.carried = true;
@@ -5886,6 +5865,44 @@ impl Worker {
         Ok(())
     }
 
+    /// The last step before ownership moves, once the reader has stopped and
+    /// nothing but held input is left. A key or button its view pressed and
+    /// never released, typically because a shortcut, a workspace switch or a
+    /// closed window moved focus first, would otherwise hold the terminal back
+    /// from every handoff for the rest of its life: only that view's release
+    /// clears it, and no later owner can deliver that. So the child is sent
+    /// the release it is owed now, and a press it never saw is forgotten.
+    /// Settling only after everything else has drained keeps a release from
+    /// overtaking earlier input. A handoff can still fail after this, as a
+    /// detach can; the child then has its key up early, and the view's own
+    /// release finds nothing left to release.
+    fn release_holds_for_handoff(&mut self) -> Result<(), String> {
+        self.input_drained_but_holds()?;
+        self.settle_holds_for_handoff();
+        self.input_drained_for_handoff()
+    }
+
+    fn settle_holds_for_handoff(&mut self) {
+        let terminal = &self.terminal;
+        let key_encoder = &mut self.key_encoder;
+        let mouse_encoder = &mut self.mouse_encoder;
+        self.pending_input.settle_holds(|release| {
+            match release {
+                input_queue::Release::Key(input) => {
+                    encode_key_input(terminal, key_encoder, input.clone())
+                }
+                input_queue::Release::Mouse(input) => {
+                    encode_mouse_input(terminal, mouse_encoder, input)
+                }
+            }
+            .inspect_err(|error| {
+                tracing::warn!(%error, "Could not encode a held input's release for a handoff");
+            })
+            .ok()
+        });
+        self.flush_pty_input();
+    }
+
     /// A viewport read waits for the next complete frame, which a handoff may
     /// never draw here. The daemon admits a snapshot only while its read is
     /// queued, so a read queued just before a handoff can still be waiting
@@ -5907,24 +5924,64 @@ impl Worker {
     }
 
     fn input_drained_for_handoff(&self) -> Result<(), String> {
-        if !self.pending_input.is_empty()
-            || self.reply_pending()
-            || self.pending_input.has_held_input()
-            || !self.viewport_reads.is_empty()
-            || !self
-                .published
-                .cleanup_commands
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_empty()
+        self.input_drained(true)
+    }
+
+    /// Everything but held input, which `release_holds_for_handoff` settles.
+    fn input_drained_but_holds(&self) -> Result<(), String> {
+        self.input_drained(false)
+    }
+
+    fn input_drained(&self, holds: bool) -> Result<(), String> {
+        let pending = if !self.pending_input.is_empty() {
+            "input it was sent is still pending, unread by the program in it"
+        } else if self.reply_pending() {
+            "a reply to the program in it is still pending"
+        } else if holds && self.pending_input.has_held_input() {
+            "a key or button it was sent is still pending release"
+        } else if !self.viewport_reads.is_empty() {
+            "a read of its screen is still pending"
+        } else if !self
+            .published
+            .cleanup_commands
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
             || !self.commands.is_empty()
             || !self.retained_commands.is_empty()
         {
-            return Err(
-                "Terminal input or control is still pending and cannot be checkpointed".into(),
-            );
+            "input or control sent to it is still pending"
+        } else {
+            return Ok(());
+        };
+        Err(format!(
+            "{} cannot be checkpointed: {pending}",
+            self.handoff_name()
+        ))
+    }
+
+    /// The terminal as its tab names it, for a refusal the reader must act
+    /// on. The program in it chose that title, so only a short, visible part
+    /// of it is quoted: spacing becomes a space, and controls, invisible
+    /// format characters and the bidirectional controls that could reorder
+    /// the refusal around it are dropped.
+    fn handoff_name(&self) -> String {
+        const LIMIT: usize = 48;
+        let visible: String = self
+            .display_title
+            .chars()
+            .map(|c| if c.is_whitespace() { ' ' } else { c })
+            .filter(|&c| !c.is_control() && !is_invisible_format(c))
+            .collect();
+        let visible = visible.trim();
+        if visible.is_empty() {
+            return "A terminal".into();
         }
-        Ok(())
+        let mut name: String = visible.chars().take(LIMIT).collect();
+        if visible.chars().nth(LIMIT).is_some() {
+            name.push('\u{2026}');
+        }
+        format!("Terminal \u{201c}{name}\u{201d}")
     }
 
     fn checked_close(
@@ -5988,7 +6045,7 @@ impl Worker {
         if natural_exit && self.child.exited_within(Duration::ZERO).unwrap_or(false) {
             return CheckedClose::AwaitNaturalExit;
         }
-        let inspection = self.inspect_close(deadline);
+        let inspection = self.inspect_close(deadline, false);
         #[cfg(any(test, feature = "test-support"))]
         if let Some((inspected, resume)) =
             self.published.close_inspection_gate.lock().unwrap().take()
@@ -6034,7 +6091,16 @@ impl Worker {
         CheckedClose::Finished(outcome)
     }
 
-    fn inspect_close(&self, deadline: std::time::Instant) -> Result<(bool, FrozenFamily), String> {
+    /// Whether the terminal is doing anything, and its process family. A
+    /// handoff passes `holds_settle`: a hold it carries is released as
+    /// ownership moves, and one it does not carry ends with its process, so
+    /// none of them is activity. A close delivers no release, so a hold the
+    /// program saw still counts.
+    fn inspect_close(
+        &self,
+        deadline: std::time::Instant,
+        holds_settle: bool,
+    ) -> Result<(bool, FrozenFamily), String> {
         let root = self
             .child_identity
             .as_ref()
@@ -6052,7 +6118,7 @@ impl Worker {
                 || foreground != root.process.group
                 || !idle_shell
                 || !self.pending_input.is_empty()
-                || self.pending_input.has_held_input()
+                || !holds_settle && self.pending_input.owes_release()
                 || !self.commands.is_empty()
                 || !self.retained_commands.is_empty()
                 || self.published.interrupt_requested.load(Ordering::Acquire)
@@ -7536,6 +7602,38 @@ fn transcript_attributes_unsupported(error: &std::io::Error) -> bool {
         .is_some_and(|errno| errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP)
 }
 
+fn encode_mouse_input(
+    terminal: &Terminal<'_>,
+    encoder: &mut MouseEncoder,
+    input: &MouseInput,
+) -> Result<Vec<u8>, ghostty_vt::Error> {
+    let mut event = mouse::Event::new()?;
+    event
+        .set_action(map_mouse_action(input.action))
+        .set_button(input.button.map(map_mouse_button))
+        .set_mods(map_modifiers(input.modifiers))
+        .set_position(mouse::Position {
+            x: input.x,
+            y: input.y,
+        });
+    encoder
+        .set_options_from_terminal(terminal)
+        .set_any_button_pressed(input.any_button_pressed)
+        .set_size(mouse::EncoderSize {
+            screen_width: input.screen_width.max(1),
+            screen_height: input.screen_height.max(1),
+            cell_width: input.cell_width.max(1),
+            cell_height: input.cell_height.max(1),
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        });
+    let mut encoded = Vec::with_capacity(32);
+    encoder.encode_to_vec(&event, &mut encoded)?;
+    Ok(encoded)
+}
+
 fn encode_key_input(
     terminal: &Terminal<'_>,
     encoder: &mut KeyEncoder,
@@ -7798,6 +7896,25 @@ fn working_directory_path<S: AsRef<str>>(
         let path = PathBuf::from(raw);
         path.is_absolute().then_some(path)
     }
+}
+
+/// Format characters (Unicode category Cf) that a title could use to hide or
+/// reorder text: soft hyphen, zero-width characters, directional marks,
+/// embeddings, overrides and isolates, invisible operators and the byte order
+/// mark. The standard library does not expose general categories.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
 }
 
 #[cfg(test)]

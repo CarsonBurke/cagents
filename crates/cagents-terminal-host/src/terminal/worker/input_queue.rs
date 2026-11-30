@@ -31,6 +31,30 @@ struct Frame {
     // The command's aggregate credit survives transfer into its encoded bytes.
     _permit: Option<Arc<admission::Permit>>,
 }
+/// The release a held press is owed, as its view would have sent it.
+#[derive(Clone, Debug)]
+pub(super) enum Release {
+    Key(KeyInput),
+    Mouse(MouseInput),
+}
+impl Release {
+    fn key(press: &KeyInput) -> Self {
+        Self::Key(KeyInput {
+            action: KeyAction::Release,
+            key: press.key,
+            modifiers: press.modifiers,
+            text: None,
+            unshifted_codepoint: press.unshifted_codepoint,
+        })
+    }
+    fn mouse(press: &MouseInput) -> Self {
+        Self::Mouse(MouseInput {
+            action: MouseAction::Release,
+            any_button_pressed: false,
+            ..*press
+        })
+    }
+}
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 struct Owner {
@@ -40,6 +64,7 @@ struct Owner {
     paired: bool,
     releasing: bool,
     claim: Option<Arc<admission::Cleanup>>,
+    release: Release,
 }
 
 #[derive(Debug, Default)]
@@ -63,6 +88,14 @@ impl PendingInput {
     }
     pub(super) fn has_held_input(&self) -> bool {
         !self.owners.is_empty()
+    }
+    /// Whether the child holds a press it is owed a release for. A hold its
+    /// view never released, but which the child never saw or could not be
+    /// told the end of, leaves it as idle as no hold at all.
+    pub(super) fn owes_release(&self) -> bool {
+        self.owners
+            .iter()
+            .any(|owner| owner.releasing || owner.escaped && owner.paired)
     }
     pub(super) fn has_key_owner(&self, key: &KeyInput) -> bool {
         self.owners
@@ -234,6 +267,7 @@ impl PendingInput {
             paired,
             permit,
             claim,
+            || Release::key(input),
         )
     }
     pub(super) fn admit_mouse(
@@ -267,6 +301,7 @@ impl PendingInput {
             true,
             permit,
             claim,
+            || Release::mouse(input),
         )
     }
     fn admit_pair(
@@ -277,6 +312,7 @@ impl PendingInput {
         paired: bool,
         permit: Option<Arc<admission::Permit>>,
         claim: Option<Arc<admission::Cleanup>>,
+        release: impl FnOnce() -> Release,
     ) -> bool {
         let found = self.owners.iter().position(|owner| {
             owner.identity == identity
@@ -386,6 +422,7 @@ impl PendingInput {
             paired,
             releasing: false,
             claim,
+            release: release(),
         });
         self.append(bytes, Kind::Press(token), paired, permit);
         true
@@ -441,6 +478,53 @@ impl PendingInput {
             if !keep && let Some(claim) = &owner.claim { claim.released(); }
             keep
         });
+    }
+    /// Settles every hold before another owner takes the terminal. A view
+    /// releases what it pressed only while it keeps focus: a shortcut that
+    /// moves focus, a workspace switch or a closed window leaves its press
+    /// held for good, and no later owner could release it. A press the child
+    /// never saw, or one sent in a protocol without releases, owes nothing
+    /// and is forgotten. A release the child is owed is queued, as `encode`
+    /// writes it in the child's current protocol, or forgotten when that
+    /// protocol has none. A hold whose press is still queued, or whose
+    /// release cannot be encoded or queued, stays.
+    pub(super) fn settle_holds(&mut self, mut encode: impl FnMut(&Release) -> Option<Vec<u8>>) {
+        let mut index = 0;
+        while index < self.owners.len() {
+            let owner = &self.owners[index];
+            let token = owner.token;
+            let queued = self.frames.iter().any(
+                |frame| matches!(frame.kind, Kind::Press(id) | Kind::Repeat(id) if id == token),
+            );
+            if owner.releasing || queued {
+                index += 1;
+                continue;
+            }
+            if owner.escaped && owner.paired {
+                let Some(bytes) = encode(&owner.release) else {
+                    index += 1;
+                    continue;
+                };
+                if !bytes.is_empty() {
+                    // Its own reservation is what makes room for it.
+                    let reservations = self.reservations().saturating_sub(1);
+                    if bytes.len() <= RELEASE_BYTES && self.fits(bytes.len(), 1, reservations) {
+                        self.owners[index].releasing = true;
+                        self.append(&bytes, Kind::Release(token), true, None);
+                    }
+                    index += 1;
+                    continue;
+                }
+            }
+            let owner = self.owners.remove(index);
+            if let Some(claim) = owner.claim {
+                if owner.escaped {
+                    claim.released();
+                } else {
+                    claim.canceled();
+                }
+            }
+        }
     }
     pub(super) fn cancel(&mut self) {
         // Keep only owners whose press may have reached the original child.
@@ -829,5 +913,172 @@ mod tests {
         assert_eq!(drain(&mut queue), b"X");
         assert!(!queue.has_held_input());
         assert!(!queue.can_flush_kernel());
+    }
+
+    /// A hold with its cleanup claim, as the handle admits a view's press.
+    fn claimed_press(
+        queue: &mut PendingInput,
+        pool: &admission::CleanupPool,
+        bytes: &[u8],
+        paired: bool,
+    ) -> Arc<admission::Cleanup> {
+        claimed_press_of(queue, pool, key(KeyAction::Press), bytes, paired)
+    }
+    fn claimed_press_of(
+        queue: &mut PendingInput,
+        pool: &admission::CleanupPool,
+        input: KeyInput,
+        bytes: &[u8],
+        paired: bool,
+    ) -> Arc<admission::Cleanup> {
+        let (claim, ticket) = pool.press(Identity::key(&input)).unwrap();
+        assert!(queue.admit_key(&input, bytes, paired, None, Some(claim.clone())));
+        drop(ticket);
+        claim
+    }
+    #[test]
+    fn settling_forgets_a_hold_the_child_never_saw_and_cancels_its_claim() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let claim = claimed_press(&mut queue, &pool, b"", false);
+        queue.settle_holds(|_| panic!("nothing is owed"));
+        assert!(!queue.has_held_input());
+        assert!(queue.is_empty());
+        assert_eq!(claim.phase(), 2);
+        assert!(
+            !claim.awaits_cleanup(),
+            "a late view release must find no claim"
+        );
+    }
+    #[test]
+    fn settling_forgets_a_press_without_a_release_and_marks_it_released() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let claim = claimed_press(&mut queue, &pool, b"a", false);
+        assert_eq!(drain(&mut queue), b"a");
+        queue.settle_holds(|_| panic!("a legacy press owes no release"));
+        assert!(!queue.has_held_input());
+        assert!(queue.is_empty());
+        assert_eq!(claim.phase(), 3);
+        assert!(!claim.awaits_cleanup());
+    }
+    #[test]
+    fn settling_queues_an_owed_release_once_and_releases_its_claim_when_written() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let claim = claimed_press(&mut queue, &pool, b"D", true);
+        assert_eq!(drain(&mut queue), b"D");
+        let mut asked = Vec::new();
+        queue.settle_holds(|release| {
+            asked.push(release.clone());
+            Some(b"U".to_vec())
+        });
+        assert!(matches!(
+            asked.as_slice(),
+            [Release::Key(KeyInput {
+                action: KeyAction::Release,
+                text: None,
+                ..
+            })]
+        ));
+        // A second settlement finds the release already queued.
+        queue.settle_holds(|_| panic!("the release is already queued"));
+        assert_eq!(claim.phase(), 1);
+        assert_eq!(drain(&mut queue), b"U");
+        assert!(!queue.has_held_input());
+        assert_eq!(claim.phase(), 3);
+        // The view's own release, arriving late, has nothing left to release.
+        assert!(queue.admit_key(&key(KeyAction::Release), b"U", true, None, None));
+        assert!(queue.is_empty());
+    }
+    #[test]
+    fn settling_forgets_a_release_the_protocol_lost_and_keeps_one_it_cannot_encode() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        for (encoded, kept) in [(Some(Vec::new()), false), (None, true)] {
+            let mut queue = PendingInput::default();
+            let claim = claimed_press(&mut queue, &pool, b"D", true);
+            assert_eq!(drain(&mut queue), b"D");
+            queue.settle_holds(|_| encoded.clone());
+            assert!(queue.is_empty());
+            assert_eq!(queue.has_held_input(), kept);
+            assert_eq!(claim.phase(), if kept { 1 } else { 3 });
+        }
+    }
+    #[test]
+    fn settling_keeps_a_hold_whose_press_is_still_queued() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let claim = claimed_press(&mut queue, &pool, b"D", true);
+        queue.settle_holds(|_| panic!("the press has not been written"));
+        assert!(queue.has_held_input());
+        assert_eq!(queue.front(), b"D");
+        assert_eq!(claim.phase(), 1);
+    }
+    #[test]
+    fn settling_keeps_a_hold_whose_release_is_too_long_to_queue() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let claim = claimed_press(&mut queue, &pool, b"D", true);
+        assert_eq!(drain(&mut queue), b"D");
+        queue.settle_holds(|_| Some(vec![b'U'; RELEASE_BYTES + 1]));
+        assert!(queue.is_empty());
+        assert!(queue.has_held_input());
+        assert_eq!(claim.phase(), 1);
+        // A release that fits is still sent later.
+        queue.settle_holds(|_| Some(b"U".to_vec()));
+        assert_eq!(drain(&mut queue), b"U");
+        assert!(!queue.has_held_input());
+        assert_eq!(claim.phase(), 3);
+    }
+    #[test]
+    fn settling_treats_each_of_several_holds_by_what_its_child_saw() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let press = |c| KeyInput {
+            key: TerminalKey::Character(c),
+            unshifted_codepoint: Some(c),
+            ..key(KeyAction::Press)
+        };
+        let owed = claimed_press_of(&mut queue, &pool, press('a'), b"A", true);
+        let legacy = claimed_press_of(&mut queue, &pool, press('b'), b"B", false);
+        assert_eq!(drain(&mut queue), b"AB");
+        let unseen = claimed_press_of(&mut queue, &pool, press('c'), b"", false);
+        let lost = claimed_press_of(&mut queue, &pool, press('d'), b"D", true);
+        assert_eq!(drain(&mut queue), b"D");
+        let queued = claimed_press_of(&mut queue, &pool, press('e'), b"E", true);
+
+        let mut asked = Vec::new();
+        queue.settle_holds(|release| {
+            let Release::Key(input) = release else {
+                panic!("only keys are held");
+            };
+            asked.push(input.key);
+            match input.key {
+                TerminalKey::Character('a') => Some(b"a".to_vec()),
+                TerminalKey::Character('d') => Some(Vec::new()),
+                other => panic!("{other:?} owes no release yet"),
+            }
+        });
+        assert_eq!(
+            asked,
+            [TerminalKey::Character('a'), TerminalKey::Character('d')]
+        );
+        assert_eq!(legacy.phase(), 3);
+        assert_eq!(unseen.phase(), 2);
+        assert_eq!(lost.phase(), 3);
+        assert_eq!(owed.phase(), 1);
+        assert_eq!(queued.phase(), 1);
+        // The queued press goes first, its hold untouched; then the release.
+        assert_eq!(drain(&mut queue), b"Ea");
+        assert_eq!(owed.phase(), 3);
+        assert!(queue.has_held_input(), "the queued press is still held");
+        assert_eq!(queued.phase(), 1);
     }
 }
