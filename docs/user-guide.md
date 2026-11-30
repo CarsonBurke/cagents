@@ -1383,8 +1383,8 @@ including the Claude Code and Oh My Pi copies you installed separately.
 
 ### Switching between terminal and chat
 
-Supported OMP, Claude, Codex and Antigravity terminal sessions offer **Switch
-to chat**,
+Supported OMP, Claude, Codex, Antigravity and Muse terminal sessions offer
+**Switch to chat**,
 and the New tab menu starts a native conversation without a terminal.
 The focused tab has a switch button next to its close control; the same action
 is in its context menu. **Return to terminal** resumes an existing conversation
@@ -1416,6 +1416,8 @@ automatically.
   sign of which conversation it is in. Antigravity has no accounts of its own
   in cagents: chats use the Google sign-in `agy` keeps in `~/.gemini`, and
   **Sign in** in the Accounts pane runs `agy acp --login`.
+- **Muse** uses the same stop-and-resume handoff. Before returning to the
+  terminal, choose a permission mode in chat that Muse's terminal also has.
 - **Codex** threads use a cagents-owned local server, so native and CLI views
   attach to the same thread, even mid-response, and switching keeps drafts,
   attachments, and pending native commands. Existing sessions on a shared Unix
