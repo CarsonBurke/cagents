@@ -664,9 +664,10 @@ fn with_placed_in(mut output: CommandOutput, placed: Option<PlacedIn>) -> Comman
     output
 }
 
-/// Names the permission mode a new agent started in on the line after the
-/// receipt, so that a caller sees a mode that will stop it for approval
-/// before it does.
+/// Names the permission mode cagents asked a new agent's provider for, on
+/// the line after the receipt, so that a caller sees a mode that will stop it
+/// for approval before it does. The provider may start it stricter, as Claude
+/// Code does in `default` when `auto` isn't available to it.
 fn with_permission_mode(mut output: CommandOutput) -> CommandOutput {
     let spec = &output.data["agent"]["spec"];
     let Ok(provider) = serde_json::from_value::<cagents::agent::Provider>(spec["provider"].clone())
@@ -675,10 +676,13 @@ fn with_permission_mode(mut output: CommandOutput) -> CommandOutput {
     };
     let line = match spec["permission_mode"].as_str() {
         Some(mode) if cagents::agent_execution::permission::asks(provider, mode) == Some(true) => {
-            format!("Permission mode: {mode}, which asks for approval beyond it")
+            format!("Permission mode requested: {mode}, which asks for approval beyond it")
         }
-        Some(mode) => format!("Permission mode: {mode}"),
-        None => format!("Permission mode: {}'s configured default", provider.label()),
+        Some(mode) => format!("Permission mode requested: {mode}"),
+        None => format!(
+            "Permission mode requested: none, so {}'s configured default",
+            provider.label()
+        ),
     };
     output.human = match output.human.split_once('\n') {
         Some((head, tail)) => format!("{head}\n{line}\n{tail}"),
@@ -5018,15 +5022,15 @@ mod tests {
         let codex = provider(cagents::agent::Provider::Codex);
         assert_eq!(
             human(&codex, Some("never/danger-full-access")),
-            "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode: never/danger-full-access\nNext: wait"
+            "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode requested: never/danger-full-access\nNext: wait"
         );
         assert_eq!(
             human(&codex, Some("on-request/workspace-write")),
-            "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode: on-request/workspace-write, which asks for approval beyond it\nNext: wait"
+            "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode requested: on-request/workspace-write, which asks for approval beyond it\nNext: wait"
         );
         assert_eq!(
             human(&codex, None),
-            "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode: Codex's configured default\nNext: wait"
+            "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode requested: none, so Codex's configured default\nNext: wait"
         );
         let run = read_run(&human(&codex, Some("never/danger-full-access"))).unwrap();
         assert_eq!(run.agent, "1a2b3c4d");

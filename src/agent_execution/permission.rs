@@ -274,6 +274,9 @@ impl Mode {
     /// strictest: the strictest of each tier that still asks a person rather
     /// than denying, so not `dontAsk`, and for [`Tier::Full`] the mode where
     /// nothing asks, as Codex's `yolo` is `never/danger-full-access`.
+    /// Claude's `auto` is left out: whether the account, model and settings
+    /// of a child cagents starts allow it is not known here, and Claude Code
+    /// starts one that can't in `default` instead.
     fn strictest(provider: Provider) -> Vec<Mode> {
         use Approval::*;
         use Sandbox::*;
@@ -282,7 +285,6 @@ impl Mode {
                 Self::Claude(Claude::Plan),
                 Self::Claude(Claude::Default),
                 Self::Claude(Claude::AcceptEdits),
-                Self::Claude(Claude::Auto),
                 Self::Claude(Claude::BypassPermissions),
             ],
             Provider::Codex => vec![
@@ -460,8 +462,9 @@ impl Ceiling {
     /// provider's mode for this session's tier, or the nearest stricter one
     /// it has, so that a session where nothing asks starts children where
     /// nothing asks. A Codex request without a sandbox takes this session's
-    /// sandbox when it is a Codex session too, and that pinned mode's
-    /// otherwise.
+    /// sandbox when it is a Codex session too, and otherwise the strictest
+    /// pinned mode's no looser than accepting edits: a policy named alone asks
+    /// for that policy, not for leaving the sandbox.
     pub fn child(&self, provider: Provider, requested: Option<&str>) -> Result<String, String> {
         let own = self.mode.filter(|_| self.provider == Some(provider));
         let Some(requested) = requested else {
@@ -479,7 +482,7 @@ impl Ceiling {
                 let sandbox = match (sandbox, own) {
                     (Some(sandbox), _) => sandbox,
                     (None, Some(Mode::Codex(_, own))) => own,
-                    (None, _) => match self.pin(provider)? {
+                    (None, _) => match self.pin(provider, Tier::AutoEdit)? {
                         Mode::Codex(_, sandbox) => sandbox,
                         _ => unreachable!("a Codex pin is a Codex mode"),
                     },
@@ -538,7 +541,7 @@ impl Ceiling {
             self.provider == Some(provider) && provider.check_permission_mode(&own.name()).is_ok()
         }) {
             Some(own) => Ok(own),
-            None => self.pin(provider),
+            None => self.pin(provider, Tier::Full),
         }
     }
 
@@ -553,13 +556,13 @@ impl Ceiling {
     }
 
     /// `provider`'s mode, as [`Mode::strictest`] names one for each tier, for
-    /// the highest tier this session admits, so that the pin is always within
-    /// the ceiling.
-    fn pin(&self, provider: Provider) -> Result<Mode, String> {
+    /// the highest tier up to `cap` that this session admits, so that the pin
+    /// is always within the ceiling.
+    fn pin(&self, provider: Provider, cap: Tier) -> Result<Mode, String> {
         Mode::strictest(provider)
             .into_iter()
             .rev()
-            .find(|mode| self.admits(provider, *mode))
+            .find(|mode| mode.tier() <= cap && self.admits(provider, *mode))
             .ok_or_else(|| {
                 format!(
                     "{}, and {} has no mode that strict, so it can't start one.",
@@ -1267,7 +1270,7 @@ mod tests {
             (
                 (Provider::Antigravity, "auto"),
                 [
-                    "auto",
+                    "acceptEdits",
                     "on-request/workspace-write",
                     "auto",
                     "auto",
@@ -1335,12 +1338,27 @@ mod tests {
             switch.child(Provider::Codex, None).as_deref(),
             Ok("never/danger-full-access")
         );
-        // A Codex request without a sandbox takes the carried mode's.
+        // A Codex policy named alone, from a lead of another provider,
+        // keeps the workspace sandbox however loose the lead is: a stricter
+        // policy asked for is not a request to leave the sandbox.
+        let bypass = Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"));
+        for (requested, resolved) in [
+            ("untrusted", "untrusted/workspace-write"),
+            ("on-request", "on-request/workspace-write"),
+            ("never", "never/workspace-write"),
+            ("never/danger-full-access", "never/danger-full-access"),
+        ] {
+            assert_eq!(
+                bypass.child(Provider::Codex, Some(requested)).as_deref(),
+                Ok(resolved),
+                "{requested}"
+            );
+        }
         assert_eq!(
-            Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"))
-                .child(Provider::Codex, Some("on-request"))
+            Ceiling::confirmed(Provider::Claude, Some("plan"))
+                .child(Provider::Codex, Some("untrusted"))
                 .as_deref(),
-            Ok("on-request/danger-full-access")
+            Ok("untrusted/read-only")
         );
     }
 
@@ -1491,7 +1509,11 @@ mod tests {
             lead.child(Provider::Codex, None).as_deref(),
             Ok("on-request/workspace-write")
         );
-        assert_eq!(lead.child(Provider::Claude, None).as_deref(), Ok("auto"));
+        // Claude's `auto` may not be available to the child, so not `auto`.
+        assert_eq!(
+            lead.child(Provider::Claude, None).as_deref(),
+            Ok("acceptEdits")
+        );
         assert_eq!(lead.child(Provider::Muse, None).as_deref(), Ok("auto"));
         // Nothing where nothing asks, and accept-edits can't start auto.
         assert_eq!(
