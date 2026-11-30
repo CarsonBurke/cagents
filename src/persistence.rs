@@ -16800,9 +16800,9 @@ mod tests {
             let mut lane = SaveLane::default();
             lane.save(&store, &workspace).unwrap();
 
-            let recipe = source.agent_resume_recipe().unwrap_or_else(|| {
-                panic!("`agy {selector} <id>` resumes its conversation")
-            });
+            let recipe = source
+                .agent_resume_recipe()
+                .unwrap_or_else(|| panic!("`agy {selector} <id>` resumes its conversation"));
             assert_eq!(recipe.arguments, ["--conversation", id], "{selector}");
             let chat = crate::chat::Session {
                 native_continuity: Default::default(),
