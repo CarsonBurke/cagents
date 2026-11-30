@@ -1237,14 +1237,20 @@ fn bounded_allocation() {
             return [line.rpartition(": ")[2] for line in result.stderr.splitlines()
                     if "compared the sources" in line]
 
-        self.assertEqual(sent(), ["4 to send"])
+        # What was sent is compared again, which finds the copy whole.
+        self.assertEqual(sent(), ["4 to send", "0 to send"])
         self.assertEqual(sent(), ["0 to send"])
         (self.crate / "src/main.rs").write_text('fn main() { println!("edited"); }\n')
-        self.assertEqual(sent(), ["1 to send"])
+        self.assertEqual(sent(), ["1 to send", "0 to send"])
         # A copy changed on the host, as a test writing in the checkout
         # there would, is sent again.
         (self.host_home / ".cache/cagents-offload/crate/slot-0/src/Cargo.toml").write_text("")
-        self.assertEqual(sent(), ["1 to send"])
+        self.assertEqual(sent(), ["1 to send", "0 to send"])
+        # A directory there that is a file here is replaced.
+        (self.host_home / ".cache/cagents-offload/crate/slot-0/src/notes").mkdir()
+        (self.host_home / ".cache/cagents-offload/crate/slot-0/src/notes/old").write_text("")
+        (self.crate / "notes").write_text("now a file\n")
+        self.assertEqual(sent(), ["1 to send", "0 to send"])
         result = self.gate_run("run", "--quiet", env=env)
         self.assertEqual((result.returncode, result.stdout), (0, "edited\n"), result.stderr)
 
@@ -3668,12 +3674,13 @@ class Sources(unittest.TestCase):
             digests = self.local_digests(here, [b"module/lib.rs"])
             self.assertEqual(self.sources(slot, digests).stdout, b"needed\nmodule/lib.rs\0")
 
-    def test_a_retry_after_this_builds_seal_prunes_and_a_late_prune_still_cannot(self):
+    def test_a_retry_finishes_this_builds_pruning_and_a_late_one_leaves_its_writes(self):
         with FixtureDirectory() as scope:
             here, slot = Path(scope.name, "here"), Path(scope.name, "slot")
             self.write(here / "lib.rs", "same")
             self.write(slot / "src/lib.rs", "same")
             self.write(slot / "src/stale.rs", "gone")
+            # The first attempt sealed and was cut off while it pruned.
             (slot / "sources-sealed").write_text("held 1")
             with (slot / "lease-live").open("w") as lease:
                 fcntl.flock(lease, fcntl.LOCK_EX)
@@ -3684,11 +3691,17 @@ class Sources(unittest.TestCase):
                 result = self.sources(slot, digests, "held", "1")
                 self.assertEqual((result.returncode, result.stdout), (0, b"sealed\n"), result.stderr)
                 self.assertFalse((slot / "src/stale.rs").exists())
+                # The command then runs and writes in the checkout; neither a
+                # late comparison nor a late prune of this build removes it.
+                self.write(slot / "src/recorded.snap", "written")
+                result = self.sources(slot, digests, "held", "1")
+                self.assertEqual((result.returncode, result.stdout), (0, b"sealed\n"), result.stderr)
                 listing = b"lib.rs\0"
                 late = subprocess.run([sys.executable, "-c", offload.REMOTE_AGENT, "prune", str(slot),
                                        str(len(listing)), "held", "1"], input=listing,
                                       capture_output=True, timeout=HANG_GUARD)
                 self.assertEqual(late.returncode, 255)
+                self.assertTrue((slot / "src/recorded.snap").exists())
 
     def test_a_damaged_offer_changes_nothing(self):
         with FixtureDirectory() as scope:

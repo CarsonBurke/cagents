@@ -1764,11 +1764,21 @@ elif command in ("prune", "sources"):
     fcntl.flock(running, fcntl.LOCK_EX)
     generation, operation = (sys.argv[4:] + [None, None])[:2]
     require_generation(base, generation, operation)
-    # Sealed for this very build, the sources are a retry's after the
-    # connection dropped: nothing was sent since, as the seal refuses every
-    # upload, so pruning again finishes what the first may not have.
-    if command == "sources" and not (generation is not None
-                                     and sources_sealed(base, generation, operation)):
+    pruned = os.path.join(base, "sources-pruned")
+    if command == "sources" and generation is not None and sources_sealed(base, generation, operation):
+        # Sealed for this very build: a retry's, after the connection
+        # dropped, or one SSH delivered late. Nothing was sent since, as the
+        # seal refuses every upload; once the pruning finished, the command
+        # may have run and written in the checkout, which stays.
+        try:
+            with open(pruned) as file:
+                finished = file.read() == f"{generation} {operation or ''}"
+        except FileNotFoundError:
+            finished = False
+        if finished:
+            sys.stdout.buffer.write(b"sealed\n")
+            sys.exit(0)
+    elif command == "sources":
         record = os.path.join(base, "source-digests")
         have, known = source_digests(os.fsencode(source), wanted, load_digests(record))
         save_digests(record, known)
@@ -1806,6 +1816,10 @@ elif command in ("prune", "sources"):
     for directory, relative in reversed(directories):
         if relative not in keep_dirs and not os.listdir(directory):
             os.rmdir(directory)
+    if generation is not None:
+        with open(pruned + ".new", "w") as file:
+            file.write(f"{generation} {operation or ''}")
+        os.replace(pruned + ".new", pruned)
     if command == "sources":
         sys.stdout.buffer.write(b"sealed\n")
 
@@ -2931,7 +2945,7 @@ class Offload:
             sent, inputs, status = self.send_sources(slot, top, local_target, remote_target, shell)
         finally:
             stamper.join()
-        if "error" in stamping:
+        if "error" in stamping and not status and not self.cancelled:
             raise stamping["error"]
         trace("stamped the version")
         stamp = stamping["stamp"] if not status and not self.cancelled else None
@@ -2948,59 +2962,75 @@ class Offload:
         here = os.fsencode(top)
         files = [name for name in dict.fromkeys(listing.split(b"\0")) if name and (
             os.path.islink(os.path.join(here, name)) or os.path.isfile(os.path.join(here, name)))]
-        listing = b"\0".join(files) + b"\0"
-        inputs = self.inputs(slot, top, local_target, remote_target, shell,
-                             {os.fsdecode(name) for name in files})
-        # What each file was as sent, so that one edited here meanwhile keeps
-        # that edit over what the command writes there.
-        sent = {name: file_state(os.path.join(here, name)) for name in files}
         # Files are compared by content and a changed one is written with
         # the time it arrives, so Cargo notices changes to path crates even
         # when this worktree's copy is older than the one previously built.
         # Both hosts compare by digests they keep by each file's status, so
         # an unchanged file is not read again on either, and only the files
         # whose content or permissions differ there are sent.
-        source = f"{slot}/src"
         record = os.path.join(self.git_directory, LOCAL_DIGESTS) if self.git_directory else None
         digests, known = source_digests(here, files, load_digests(record) if record else {})
         if record:
             save_digests(record, known)
         trace("digested the sources")
-        # A file that cannot be read here gets no digest, and rsync says why.
+        # One removed since it was listed, such as an editor's swap file, is
+        # not sent; one that cannot be read here gets no digest, and rsync
+        # says why.
+        files = [name for name in files
+                 if digests[name] is not None or os.path.lexists(os.path.join(here, name))]
+        listing = b"\0".join(files) + b"\0"
+        inputs = self.inputs(slot, top, local_target, remote_target, shell,
+                             {os.fsdecode(name) for name in files})
+        # What each file was as sent, so that one edited here meanwhile keeps
+        # that edit over what the command writes there.
+        sent = {name: file_state(os.path.join(here, name)) for name in files}
+        source = f"{slot}/src"
         offer = zlib.compress(b"".join(
             name + b"\0" + (digests[name] or "unreadable").encode() + b"\0" for name in files), 1)
-        found = self.transfer(
-            self.remote("sources", slot, len(offer), *self.generation_arguments()),
-            data=offer, stdout=subprocess.PIPE,
-        )
-        status = found.returncode
-        reply, _, needed = (found.stdout or b"").partition(b"\n")
-        trace(f"compared the sources: {len(needed.split(bytes(1))) - 1} to send")
-        if not status and reply not in (b"sealed", b"needed"):
-            status = 255
-        if status and not self.cancelled:
-            say(f"could not compare the sources with {self.host}'s (status {status})")
-        if not status and not self.cancelled and reply == b"needed":
-            sync = self.transfer(
-                ["rsync", self.rsync_path(slot, upload=True), "-rlpgoD", "--ignore-times", "-z",
-                 "--from0", "--files-from=-", "-e", shell,
-                 "./", f"{self.host}:{source}/"],
-                cwd=top, data=needed, stdout=subprocess.DEVNULL, rsync=True,
+
+        def compare():
+            """Names what the slot lacks, or prunes and seals its checkout."""
+            found = self.transfer(
+                self.remote("sources", slot, len(offer), *self.generation_arguments()),
+                data=offer, stdout=subprocess.PIPE,
             )
-            # 24: a file was removed while being copied; the next build copies
-            # the checkout as it is then.
-            status = 0 if sync.returncode in (0, 24) else sync.returncode
-            trace("sent the sources")
+            reply, _, needed = (found.stdout or b"").partition(b"\n")
+            status = found.returncode or (0 if reply in (b"sealed", b"needed") else 255)
             if status and not self.cancelled:
-                say(f"could not copy the sources to {self.host} (rsync exited {status})")
-            if not status and not self.cancelled:
-                status = self.transfer(
-                    self.remote("prune", slot, len(listing), *self.generation_arguments()),
-                    data=listing, retry=False,
-                ).returncode
-                trace("pruned the sources")
-                if status and not self.cancelled:
-                    say(f"could not remove stale sources on {self.host} (status {status})")
+                say(f"could not compare the sources with {self.host}'s (status {status})")
+            trace(f"compared the sources: {len(needed.split(bytes(1))) - 1} to send")
+            return status, reply == b"needed", needed
+
+        status, unsent, needed = compare()
+        if status or self.cancelled or not unsent:
+            return sent, inputs, status
+        sync = self.transfer(
+            # --force: a directory there that is a file here is replaced.
+            ["rsync", self.rsync_path(slot, upload=True), "-rlpgoD", "--ignore-times", "--force",
+             "-z", "--from0", "--files-from=-", "-e", shell,
+             "./", f"{self.host}:{source}/"],
+            cwd=top, data=needed, stdout=subprocess.DEVNULL, rsync=True,
+        )
+        # 24: a file was removed while being copied; the next build copies
+        # the checkout as it is then.
+        status = 0 if sync.returncode in (0, 24) else sync.returncode
+        trace("sent the sources")
+        if status and not self.cancelled:
+            say(f"could not copy the sources to {self.host} (rsync exited {status})")
+        if status or self.cancelled:
+            return sent, inputs, status
+        # Comparing again finds the copy whole and prunes the slot's other
+        # files. A file that still differs changed here while it was sent;
+        # the build takes what arrived, as the next one takes it as it is.
+        status, unsent, _ = compare()
+        if not status and not self.cancelled and unsent:
+            status = self.transfer(
+                self.remote("prune", slot, len(listing), *self.generation_arguments()),
+                data=listing, retry=False,
+            ).returncode
+            trace("pruned the sources")
+            if status and not self.cancelled:
+                say(f"could not remove stale sources on {self.host} (status {status})")
         return sent, inputs, status
 
     def take_results(self, slot, source, top, sent, shell, status, remote_target, local_target,
