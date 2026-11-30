@@ -4,13 +4,13 @@ use std::{collections::VecDeque, sync::Arc};
 
 /// Exact body-free evidence retained with a reader bookmark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Proof {
-    pub(super) bytes: usize,
-    pub(super) digest: blake3::Hash,
+pub struct Proof {
+    pub bytes: usize,
+    pub digest: blake3::Hash,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Source {
+pub struct Source {
     digest: blake3::Hash,
     bytes: usize,
     // Allocate incremental state only once this source actually grows.
@@ -95,7 +95,7 @@ impl Source {
 /// Verify an exact bookmark prefix against a new immutable reader body on a
 /// worker. The final partial chunk is included; a matching 4 KiB checkpoint
 /// alone cannot authenticate the old body. No old source text is retained.
-pub(super) fn verify_prefix(text: &str, previous: Proof) -> Option<(Proof, Proof)> {
+pub fn verify_prefix(text: &str, previous: Proof) -> Option<(Proof, Proof)> {
     let prefix = text.as_bytes().get(..previous.bytes)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(prefix);

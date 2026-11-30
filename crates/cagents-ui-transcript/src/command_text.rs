@@ -6,11 +6,14 @@
 //! Only a closing command is set apart. Backticks elsewhere also quote paths,
 //! flags and values inside a sentence, which read best where they are.
 
-use super::*;
+use crate::design::{self, space};
+use cosmic::Element;
+use cosmic::iced::{self, Alignment, Length};
+use cosmic::widget;
 
 /// The command a message ends with, and the sentence that leads up to it.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Trailing<'a> {
+pub struct Trailing<'a> {
     /// What comes before the command, ending in a colon when it ended in
     /// nothing, or `None` when the command is all there is.
     pub prose: Option<String>,
@@ -20,7 +23,7 @@ pub(super) struct Trailing<'a> {
 /// The command `text` closes with, if it does: a backticked span, followed
 /// by nothing but punctuation, that reads as a command and its arguments
 /// rather than a lone path, flag or value.
-pub(super) fn trailing_command(text: &str) -> Option<Trailing<'_>> {
+pub fn trailing_command(text: &str) -> Option<Trailing<'_>> {
     let end = text
         .trim_end_matches(|character: char| character.is_whitespace() || ".;!".contains(character));
     let quoted = end.strip_suffix('`')?;
@@ -45,7 +48,7 @@ pub(super) fn trailing_command(text: &str) -> Option<Trailing<'_>> {
 /// `command` on one unwrapped monospace line with the `copy` control after
 /// it. One too long for the line scrolls, its cut end faded into `surface`,
 /// the colour it sits on; the copy control takes it whole.
-pub(super) fn command_row<'a, M: Clone + 'static>(
+pub fn command_row<'a, M: Clone + 'static>(
     command: &'a str,
     copy: Element<'a, M>,
     surface: impl Fn(&cosmic::Theme) -> iced::Color + 'a,

@@ -20,10 +20,10 @@ use crate::chat::ToolStatus;
 /// input: a file being written is well within it and keeps its path.
 const TITLE_INPUT_LIMIT: usize = 8 * 1024 * 1024;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// How many times this thread has read a call's input for its title.
-    pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The longest value a row shows as what a call acted on.
@@ -32,20 +32,20 @@ const TARGET_LIMIT: usize = 120;
 /// A row's verb and what follows it, formed once each time the call changes
 /// and kept with the row, so drawing and regrouping never read the input.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct Title {
-    pub(super) verb: &'static str,
-    pub(super) label: String,
+pub struct Title {
+    pub verb: &'static str,
+    pub label: String,
     /// The short target an unfamiliar tool's input names, shown under its
     /// name. Empty when the label already says what the call acted on.
-    pub(super) target: String,
+    pub target: String,
     /// Whether the label is the path of the file the call acted on.
-    pub(super) path: bool,
+    pub path: bool,
 }
 
 impl Title {
     /// A call's row as its name alone, for a call whose input has not been
     /// read: nothing here parses it.
-    pub(super) fn unread(name: &str) -> Self {
+    pub fn unread(name: &str) -> Self {
         Self {
             label: readable(name),
             ..Self::default()
@@ -53,7 +53,7 @@ impl Title {
     }
 
     /// The verb and label as one line, as a group's summary says it.
-    pub(super) fn line(&self) -> String {
+    pub fn line(&self) -> String {
         match (self.verb.is_empty(), self.label.is_empty()) {
             (true, _) => self.label.clone(),
             (false, true) => self.verb.to_owned(),
@@ -197,7 +197,7 @@ fn fields(input: &str) -> Option<Fields<'_>> {
 
 /// A field's value when it is short enough to stand on a row: one line,
 /// at most `TARGET_LIMIT` characters.
-pub(super) fn short(value: &str) -> Option<&str> {
+pub(crate) fn short(value: &str) -> Option<&str> {
     let value = value.trim();
     (!value.is_empty() && value.chars().count() <= TARGET_LIMIT && !value.contains(['\n', '\r']))
         .then_some(value)
@@ -341,14 +341,14 @@ fn plan_progress(todos: &[Todo]) -> String {
 /// What a call does, said as it stands: under way, done, or tried and not
 /// done. A call that failed, was refused or was stopped says what it tried,
 /// and its status says what became of it.
-pub(super) struct Verb {
+pub struct Verb {
     doing: &'static str,
     done: &'static str,
     tried: &'static str,
 }
 
 impl Verb {
-    pub(super) fn said(&self, status: ToolStatus) -> &'static str {
+    pub fn said(&self, status: ToolStatus) -> &'static str {
         match status {
             // An agent waiting on its own background work has not finished.
             ToolStatus::Running | ToolStatus::Waiting => self.doing,
@@ -360,7 +360,7 @@ impl Verb {
     }
 }
 
-pub(super) const fn verb(doing: &'static str, done: &'static str, tried: &'static str) -> Verb {
+pub const fn verb(doing: &'static str, done: &'static str, tried: &'static str) -> Verb {
     Verb { doing, done, tried }
 }
 
@@ -393,8 +393,8 @@ fn search_words(query: &str) -> String {
 impl Title {
     /// The row a plain tool call is shown as, read from its input. This
     /// parses the input, so it is formed once when the call changes.
-    pub(super) fn of(name: &str, input: &str, status: ToolStatus) -> Self {
-        #[cfg(test)]
+    pub fn of(name: &str, input: &str, status: ToolStatus) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
         READS.with(|reads| reads.set(reads.get() + 1));
         let parsed = fields(input);
         let structured = parsed.is_some();

@@ -2166,7 +2166,7 @@ fn delivery_has_body(
 ) -> bool {
     notice.map_or_else(
         || !body.is_empty() || !remainder.is_empty(),
-        |notice| notice.body.full.len() != 0,
+        |notice| !notice.body.full.is_empty(),
     )
 }
 

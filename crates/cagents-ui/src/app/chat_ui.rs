@@ -75,9 +75,17 @@ macro_rules! application_atomic {
     };
 }
 
+// The chat pane's rendering leaves live in cagents-ui-transcript, so that
+// editing the application does not recompile them and their tests build
+// without it. They keep their paths here, as `super::markdown` or
+// `chat_ui::fold`, from when they were this module's.
+pub(super) use cagents_ui_transcript::chat_ui::patch_view;
+use cagents_ui_transcript::chat_ui::{
+    attachment_draft, attachment_tile, draft_choice, draft_images, find, fold, hover, markdown,
+    markdown_source, monospace, pull_request_links, reader_source, reasoning, revised, row_owners,
+    tool_title, unloaded,
+};
 mod artifacts;
-mod attachment_draft;
-mod attachment_tile;
 mod auth_recovery;
 mod background_close;
 pub(in crate::app) use background_close::shares_conversation;
@@ -87,8 +95,6 @@ mod changes;
 mod child_navigation;
 mod clipboard_image;
 mod close_refusal;
-mod draft_choice;
-mod draft_images;
 #[cfg(test)]
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
 mod closed_draft;
@@ -102,13 +108,10 @@ mod dictation;
 pub(in crate::app) use dictation::{chosen_model, megabytes};
 mod disclosure;
 mod failure;
-mod find;
 mod find_navigation;
 mod flow_layout;
-mod fold;
 #[cfg(test)]
 mod frozen_source_tests;
-mod hover;
 pub(super) mod images;
 mod kept_draft;
 use kept_draft::ConfirmedLoss;
@@ -117,11 +120,7 @@ mod held_first_send;
 mod layout;
 mod literal_content;
 mod logical_prose;
-mod markdown;
-mod markdown_source;
-mod monospace;
 mod opening_name;
-pub(super) mod patch_view;
 mod pending_admission;
 #[cfg(test)]
 pub(in crate::app) use pending_admission::RETAINED_COPY_TITLE;
@@ -131,14 +130,9 @@ mod preparation;
 mod prompt;
 mod prose;
 mod prose_document;
-mod pull_request_links;
-mod reasoning;
 pub(super) use pull_request_links::Board as PullRequestBoard;
-mod reader_source;
 mod reattach;
 mod retained;
-mod revised;
-mod row_owners;
 pub(super) use closed_draft::closed_draft_source_matches;
 pub(super) mod blocked_recovery;
 pub(in crate::app) use update_recovery::UpdateWait;
@@ -153,9 +147,7 @@ mod subagent_transcript;
 mod text_copy;
 mod thumbnails;
 mod tool_text;
-mod tool_title;
 mod turn;
-mod unloaded;
 mod update_recovery;
 mod view;
 mod virtualized;

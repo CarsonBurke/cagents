@@ -11,7 +11,7 @@ mod channel_ui;
 mod chat_close;
 mod chat_ui;
 mod chrome_ui;
-mod command_text;
+use cagents_ui_transcript::command_text;
 mod context_sections;
 mod daemon_health_ui;
 mod daemon_recovery;

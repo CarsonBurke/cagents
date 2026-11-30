@@ -4180,4 +4180,21 @@ mod tests {
         assert!(ranges.blocks.is_empty());
         assert_eq!(sparse.copy(&ranges), expected);
     }
+
+    #[test]
+    fn a_selection_across_paragraphs_copies_the_addresses() {
+        const OPEN: &str = "https://github.com/acme/widgets/pull/20";
+        let content = super::super::markdown::Content::parse_labelled(
+            &format!("First {OPEN}\n\nThen [that one]({OPEN})"),
+            Arc::new(super::super::pull_request_links::fixture::fixture()),
+        );
+        let mut builder = Catalog::builder();
+        builder.markdown("message", &[0], content.items());
+        let catalog = builder.finish();
+        let (start, end) = catalog.endpoints().unwrap();
+        assert_eq!(
+            catalog.copy(start, end).unwrap(),
+            format!("First {OPEN}\n\nThen that one")
+        );
+    }
 }

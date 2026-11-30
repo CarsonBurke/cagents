@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 #[derive(Default)]
-pub(super) struct Owners {
+pub struct Owners {
     // Keeping both allocations weak makes their addresses safe to compare
     // without holding the text of any retired item in memory.
     aliases: HashMap<usize, Alias>,
@@ -16,7 +16,7 @@ struct Alias {
     anchor: Weak<Item>,
 }
 
-pub(super) fn is_tail_extension(previous: &[Arc<Item>], current: &[Arc<Item>]) -> bool {
+pub fn is_tail_extension(previous: &[Arc<Item>], current: &[Arc<Item>]) -> bool {
     if previous.is_empty()
         || previous.len() >= current.len()
         || !previous
@@ -31,11 +31,11 @@ pub(super) fn is_tail_extension(previous: &[Arc<Item>], current: &[Arc<Item>]) -
 }
 
 impl Owners {
-    pub(super) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.aliases.clear();
     }
 
-    pub(super) fn anchor(&self, item: &Item) -> Option<&Weak<Item>> {
+    pub fn anchor(&self, item: &Item) -> Option<&Weak<Item>> {
         let address = std::ptr::from_ref(item);
         self.aliases
             .get(&(address as usize))
@@ -43,12 +43,12 @@ impl Owners {
             .map(|alias| &alias.anchor)
     }
 
-    pub(super) fn identity(&self, item: &Item) -> *const Item {
+    pub fn identity(&self, item: &Item) -> *const Item {
         self.anchor(item)
             .map_or_else(|| std::ptr::from_ref(item), Weak::as_ptr)
     }
 
-    pub(super) fn is_live(&self, owner: &Weak<Item>) -> bool {
+    pub fn is_live(&self, owner: &Weak<Item>) -> bool {
         owner.strong_count() != 0
             || self
                 .aliases
@@ -58,7 +58,7 @@ impl Owners {
 
     /// The caller supplies two windows whose existing ordered rows line up.
     /// Rows appended at the live edge have no earlier action owners to carry.
-    pub(super) fn observe(
+    pub fn observe(
         &mut self,
         previous: &[Arc<Item>],
         current: &[Arc<Item>],

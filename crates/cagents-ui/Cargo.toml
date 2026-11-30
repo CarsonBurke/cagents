@@ -63,6 +63,8 @@ cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }
 # The widgets and views the application composes; see crates/cagents-ui-kit.
 cagents-ui-kit = { path = "../cagents-ui-kit" }
+# The chat pane's rendering leaves; see crates/cagents-ui-transcript.
+cagents-ui-transcript = { path = "../cagents-ui-transcript" }
 cagents-browser-import = { path = "../browser-import", features = ["desktop-keyring"], optional = true }
 cookie = { version = "0.18", optional = true }
 # A page Servo cannot render is fetched again as a file, with an HTTP client
@@ -77,8 +79,6 @@ mime = { version = "0.3.13", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"], optional = true }
 rustls-platform-verifier = { version = "0.6.2", optional = true }
 net_traits = { package = "servo-net-traits", git = "https://github.com/servo/servo.git", rev = "5c14ac9428d8d95c2f6c2f0300fe248d3929f282", optional = true }
-unicode-casefold = "0.2"
-unicode-linebreak = "0.1"
 unicode-segmentation = "1.13.3"
 async-channel = "2.5"
 base64 = "0.22"
@@ -107,7 +107,6 @@ notify.workspace = true
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 pulldown-cmark = { version = "0.12.2", default-features = false }
 regex = "1.13"
-unicase = "2.9"
 rusqlite = { version = "0.37", features = ["bundled"] }
 jiff = "0.2.35"
 raw-window-handle = { version = "=0.6.2", optional = true }
@@ -151,4 +150,5 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 # The shared library's test fixtures, which the UI's tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
+cagents-ui-transcript = { path = "../cagents-ui-transcript", features = ["test-support"] }
 tokio = { version = "1.47", features = ["test-util"] }

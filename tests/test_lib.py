@@ -125,7 +125,7 @@ if phase == "cargo-run":
     key = "target.'cfg(all())'.runner="
     runners = [json.loads(value[len(key):]) for value in settings if value.startswith(key)]
     package = options[options.index("--package") + 1]
-    manifest = root / "crates" / package if package in ("cagents-cli", "cagents-host", "cagents-ui", "cagents-ui-kit") else root
+    manifest = root / "crates" / package if package in ("cagents-cli", "cagents-host", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript") else root
     variant = config.get("artifact", "valid")
     environment = dict(os.environ, CARGO_PKG_NAME=package, CARGO_MANIFEST_DIR=str(manifest))
     environment.update(config.get("cargo_environment", {}))
@@ -203,6 +203,7 @@ class TestLib(unittest.TestCase):
             (self.root / name).mkdir(mode=0o700)
         (self.root / "crates/cagents-ui").mkdir(parents=True)
         (self.root / "crates/cagents-ui-kit").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-transcript").mkdir(parents=True)
         (self.root / "crates/cagents-host").mkdir(parents=True)
         (self.root / "crates/cagents-cli").mkdir(parents=True)
         self.lock = self.root / "slot.lock"
@@ -333,7 +334,8 @@ class TestLib(unittest.TestCase):
 
     def test_isolated_lane_arguments_cwd_profile_and_admission_release(self):
         for lane, profile in (("cli", None), ("shared-cli", None), ("host", "dev-runtime"), ("shared-host", None),
-                              ("shared-ui", "test"), ("ui", None), ("ui-kit", None), ("browser", None)):
+                              ("shared-ui", "test"), ("ui", None), ("ui-kit", None), ("ui-transcript", None),
+                              ("browser", None)):
             with self.subTest(lane=lane):
                 self.clear()
                 extra = [] if profile is None else ["--profile", profile]
@@ -341,7 +343,7 @@ class TestLib(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 events = self.events()
                 package = {"cli": "cagents-cli", "host": "cagents-host", "ui": "cagents-ui", "ui-kit": "cagents-ui-kit",
-                           "browser": "cagents-ui"}.get(lane, "cagents")
+                           "ui-transcript": "cagents-ui-transcript", "browser": "cagents-ui"}.get(lane, "cagents")
                 options = ["--locked", "--no-default-features", "--manifest-path",
                            str(self.root / "Cargo.toml"), "--package", package, "--lib"]
                 options += {"shared-host": ["--features", "host"],
@@ -364,6 +366,7 @@ class TestLib(unittest.TestCase):
                             "host": self.root / "crates/cagents-host",
                             "ui": self.root / "crates/cagents-ui",
                             "ui-kit": self.root / "crates/cagents-ui-kit",
+                            "ui-transcript": self.root / "crates/cagents-ui-transcript",
                             "browser": self.root / "crates/cagents-ui"}.get(lane, self.root)
                 for event in events:
                     # Cargo runs from the checkout; the tests from their package.
@@ -593,12 +596,12 @@ class TestLib(unittest.TestCase):
                           "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host"],
                  "shared-ui": ["--locked", "--no-default-features", "--package", "cagents",
                                "--package", "cagents-ui", "--package", "cagents-ui-kit",
-                               "--features", "cagents/ui"]}
+                               "--package", "cagents-ui-transcript", "--features", "cagents/ui"]}
         lanes["shared-cli"] = lanes["cli"]
         lanes["shared-host"] = lanes["host"]
-        lanes["ui"] = lanes["ui-kit"] = lanes["shared-ui"]
+        lanes["ui"] = lanes["ui-kit"] = lanes["ui-transcript"] = lanes["shared-ui"]
         lanes["browser"] = ["--locked", "--no-default-features", "--package", "cagents-ui",
-                            "--package", "cagents-ui-kit", "--features",
+                            "--package", "cagents-ui-kit", "--package", "cagents-ui-transcript", "--features",
                             "cagents-ui/browser-protocol-fixture"]
         for lane, selection in lanes.items():
             with self.subTest(lane=lane):

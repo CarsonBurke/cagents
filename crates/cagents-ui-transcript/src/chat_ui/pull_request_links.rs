@@ -39,7 +39,7 @@ use crate::model::ProjectId;
 use crate::sidebar::SidebarProject;
 use crate::ui_controls::WorktreePullRequestState;
 use crate::work::ConversationPullRequests;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::work::PullRequestState;
 use cosmic::iced;
 use std::{collections::HashMap, ops::Range, sync::Arc};
@@ -53,7 +53,7 @@ const TITLE_CHARACTERS: usize = 40;
 /// Where a link's state glyph is drawn. Two figure spaces are a little over
 /// an em in common faces, the glyph's size and a gap, and unlike an em space
 /// they never let a line break between the glyph and the number after it.
-pub(super) const GLYPH_SPACE: &str = "\u{2007}\u{2007}";
+pub(crate) const GLYPH_SPACE: &str = "\u{2007}\u{2007}";
 
 /// Joins a reference to its title's first word, so a label never leaves its
 /// glyph and number alone at the end of a line. The title's other words wrap
@@ -63,18 +63,18 @@ const NO_BREAK: char = '\u{a0}';
 
 /// Closes a break a label's own characters would allow, as after the slash in
 /// `acme/tools` or a hyphen in a title, without taking any room.
-pub(super) const WORD_JOINER: char = '\u{2060}';
+pub(crate) const WORD_JOINER: char = '\u{2060}';
 
 /// What a link's leading glyph says about its pull request: its state, as
 /// every list shows one, or `None` while GitHub has not said or could not be
 /// asked.
-pub(super) type Glyph = Option<WorktreePullRequestState>;
+pub(crate) type Glyph = Option<WorktreePullRequestState>;
 
 /// A link's label: its glyph, and the text after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Label {
-    pub(super) glyph: Glyph,
-    pub(super) text: String,
+pub struct Label {
+    pub glyph: Glyph,
+    pub text: String,
     /// The reference and the whole title, which the label may shorten.
     summary: String,
 }
@@ -82,7 +82,7 @@ pub(super) struct Label {
 impl Label {
     /// What hovering the link says: what it is, in full, then its state in
     /// words, which a small glyph only suggests, and where it goes.
-    pub(super) fn tip(&self, destination: &str) -> String {
+    pub fn tip(&self, destination: &str) -> String {
         let state = self
             .glyph
             .map_or("State unknown", WorktreePullRequestState::label);
@@ -96,7 +96,7 @@ impl Label {
 /// for anything; a link to a pull request neither holds reads as its
 /// reference alone, without a state glyph.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Labels {
+pub struct Labels {
     /// The chat's own repository, whose pull requests are named by number
     /// alone.
     repository: Option<Repository>,
@@ -123,11 +123,11 @@ struct Known<'a> {
 
 /// What is known of pull requests, by repository and number.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Facts(HashMap<Id, Fact>);
+pub(crate) struct Facts(HashMap<Id, Fact>);
 
 impl Facts {
     /// What a conversation's list from the daemon says of its pull requests.
-    pub(super) fn of_conversation(list: &ConversationPullRequests) -> Self {
+    pub(crate) fn of_conversation(list: &ConversationPullRequests) -> Self {
         Self(
             list.pull_requests
                 .iter()
@@ -180,7 +180,7 @@ impl Facts {
 /// or repository changes, which comparing a revision per project detects, so
 /// one project's poll reads none of the others' pull requests.
 #[derive(Debug, Default)]
-pub(in crate::app) struct Board {
+pub struct Board {
     projects: Vec<Listed>,
     /// Each project's facts in sidebar order, shared by every chat's labels.
     facts: Arc<[Arc<Facts>]>,
@@ -203,7 +203,7 @@ impl Board {
     /// Rebuilds the part of the index for each project whose pull requests or
     /// repository changed since it was built, and reports whether anything
     /// the index says did.
-    pub(super) fn refresh<'a>(
+    pub fn refresh<'a>(
         &mut self,
         projects: &[SidebarProject],
         repository: impl Fn(ProjectId) -> Option<&'a GitHubRepoKey>,
@@ -276,13 +276,13 @@ impl Board {
     }
 
     /// Counts the rebuilds that changed what the index says.
-    pub(super) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
 
     /// The labels for a chat in `project`, with what the inspector listed for
     /// its conversation, whose states hold only while `watched`.
-    pub(super) fn labels(
+    pub fn labels(
         &self,
         project: Option<ProjectId>,
         inspected: &Inspected,
@@ -308,7 +308,7 @@ impl Board {
 /// revision order. It stays when the inspector moves to another conversation:
 /// it is what was last true, as the inspector keeps a list it lost.
 #[derive(Debug, Default)]
-pub(super) struct Inspected {
+pub struct Inspected {
     /// The conversation the list is of.
     conversation: Option<crate::model::TerminalId>,
     revision: u64,
@@ -320,7 +320,7 @@ pub(super) struct Inspected {
 
 impl Inspected {
     /// The conversation the list taken is of, if any.
-    pub(super) fn conversation(&self) -> Option<crate::model::TerminalId> {
+    pub fn conversation(&self) -> Option<crate::model::TerminalId> {
         self.conversation
     }
 
@@ -328,7 +328,7 @@ impl Inspected {
     /// reports whether what it says of the links changed. A first list after
     /// a reconnect starts the daemon's count afresh, and one of another
     /// conversation replaces whatever was taken.
-    pub(super) fn accept(
+    pub fn accept(
         &mut self,
         conversation: crate::model::TerminalId,
         revision: u64,
@@ -425,7 +425,7 @@ impl Labels {
 
     /// Whether what a message names reads the same under `other` as under
     /// these labels, without building either label.
-    pub(super) fn reads_alike(&self, other: &Self, named: &Named) -> bool {
+    pub fn reads_alike(&self, other: &Self, named: &Named) -> bool {
         match named {
             Named::Link(key) => self.id_reads_alike(other, &Id::of(key)),
             Named::Reference(reference) => {
@@ -482,7 +482,7 @@ impl Labels {
 
     /// Whether no source lists any pull request, so no reference by number
     /// can read as one.
-    pub(super) fn knows_none(&self) -> bool {
+    pub(crate) fn knows_none(&self) -> bool {
         self.conversation.0.is_empty() && self.board.iter().all(|facts| facts.0.is_empty())
     }
 
@@ -515,7 +515,7 @@ impl Labels {
 
     /// The pull request `reference` names and its address, when the window
     /// knows it; otherwise the reference stays as written.
-    pub(super) fn resolve(&self, reference: &Reference) -> Option<(PullRequestKey, Arc<str>)> {
+    pub(crate) fn resolve(&self, reference: &Reference) -> Option<(PullRequestKey, Arc<str>)> {
         let id = self.id(reference)?;
         let address = self.fact(&id)?.address;
         let key = pull_request(address).filter(|key| Id::of(key) == id)?;
@@ -525,7 +525,7 @@ impl Labels {
     /// How a link to `key` reads: `#20 Retry stalled daemon handshakes`, or
     /// `acme/tools#20 …` from another repository, or the reference alone
     /// while its title is unknown.
-    pub(super) fn label(&self, key: &PullRequestKey) -> Label {
+    pub fn label(&self, key: &PullRequestKey) -> Label {
         self.label_titled(key, true)
     }
 
@@ -533,7 +533,7 @@ impl Labels {
     /// the sentence says after it: the reference alone, without the title,
     /// when the author already wrote the title there, as in `#20: Retry
     /// stalled daemon handshakes`, so it does not read twice.
-    pub(super) fn reference_label(&self, key: &PullRequestKey, following: &str) -> Label {
+    pub(crate) fn reference_label(&self, key: &PullRequestKey, following: &str) -> Label {
         let titled = self
             .fact(&Id::of(key))
             .is_none_or(|fact| !continues_with(following, fact.title));
@@ -646,7 +646,7 @@ fn displayable(title: &str) -> String {
 /// The pull request a link names, when its destination is exactly a pull
 /// request's address. A link into one, such as its files or a comment, keeps
 /// its address: shortening it to the pull request would hide where it goes.
-pub(super) fn pull_request(destination: &str) -> Option<PullRequestKey> {
+pub(crate) fn pull_request(destination: &str) -> Option<PullRequestKey> {
     // The cheap test keeps every other link off the URL parser.
     if !destination.contains("/pull/") {
         return None;
@@ -658,7 +658,7 @@ pub(super) fn pull_request(destination: &str) -> Option<PullRequestKey> {
 /// reference to one the window knows, as the label it shows, so a search for
 /// a title or `#20` reaches a message whose source only holds the address or
 /// the number. `None` when nothing in `text` is relabelled.
-pub(super) fn rendition(text: &str, labels: &Labels) -> Option<String> {
+pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
     if !text.contains("/pull/") && (labels.knows_none() || !text.contains('#')) {
         return None;
     }
@@ -739,7 +739,7 @@ pub(super) fn rendition(text: &str, labels: &Labels) -> Option<String> {
 /// A pull request named by number, as `#20` or `acme/tools#20`: the
 /// repository it names, in lower case as GitHub compares them, if any.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct Reference {
+pub struct Reference {
     repository: Option<(Box<str>, Box<str>)>,
     number: u64,
 }
@@ -747,7 +747,7 @@ pub(super) struct Reference {
 /// What a message names that its labels can change: a pull request by its
 /// address, or by number.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Named {
+pub enum Named {
     Link(PullRequestKey),
     Reference(Reference),
 }
@@ -888,7 +888,7 @@ fn qualifier(before: &str) -> Option<(usize, &str, &str)> {
 
 /// The references that `text`, a paragraph as shown, makes in its
 /// `range`, as [`references_within`] reads them.
-pub(super) fn references(
+pub(crate) fn references(
     text: &str,
     range: Range<usize>,
 ) -> impl Iterator<Item = (Range<usize>, Reference)> + '_ {
@@ -973,7 +973,7 @@ fn mentions(text: &str) -> impl Iterator<Item = Reference> + '_ {
 /// What a message's text names that its labels can change: the pull
 /// requests it links to, by address, then the numbers it mentions, in order
 /// and without repeats.
-pub(super) fn named(text: &str) -> Vec<Named> {
+pub fn named(text: &str) -> Vec<Named> {
     let mut named = Vec::new();
     if text.contains("/pull/") {
         named.extend(
@@ -990,7 +990,7 @@ pub(super) fn named(text: &str) -> Vec<Named> {
 }
 
 /// `named` without repeats, in order.
-pub(super) fn deduplicate(named: &mut Vec<Named>) {
+pub fn deduplicate(named: &mut Vec<Named>) {
     if named.len() < 2 {
         return;
     }
@@ -1039,7 +1039,7 @@ fn shortened(title: &str, limit: usize) -> String {
 
 /// Draws a link's state glyph into the room its [`GLYPH_SPACE`] takes, as
 /// [`crate::ui_controls::pull_request_state_glyph`] draws one in a list.
-pub(super) fn draw_glyph(
+pub fn draw_glyph(
     renderer: &mut cosmic::Renderer,
     state: WorktreePullRequestState,
     room: iced::Rectangle,
@@ -1071,16 +1071,16 @@ pub(super) fn draw_glyph(
     );
 }
 
-#[cfg(test)]
-pub(super) mod fixture {
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture {
     use super::*;
     use crate::work::{ConversationPullRequest, PullRequest, Relation, TranscriptCoverage};
 
-    pub(in crate::app::chat_ui) fn repository(owner: &str, name: &str) -> GitHubRepoKey {
+    pub fn repository(owner: &str, name: &str) -> GitHubRepoKey {
         GitHubRepoKey::new("github.com", None, owner, name).unwrap()
     }
 
-    pub(in crate::app::chat_ui) fn row(
+    pub fn row(
         owner: &str,
         name: &str,
         number: u64,
@@ -1111,7 +1111,7 @@ pub(super) mod fixture {
     }
 
     /// The labels a chat would read with only `list`, the inspector's.
-    pub(in crate::app::chat_ui) fn of(list: &ConversationPullRequests) -> Labels {
+    pub fn of(list: &ConversationPullRequests) -> Labels {
         Labels {
             repository: list.repository.as_ref().map(Repository::of),
             board: Arc::default(),
@@ -1120,12 +1120,12 @@ pub(super) mod fixture {
         }
     }
 
-    pub(in crate::app::chat_ui) fn fixture() -> Labels {
+    pub fn fixture() -> Labels {
         of(&fixture_list())
     }
 
     /// An inspector's list naming pull requests in several states.
-    pub(in crate::app::chat_ui) fn fixture_list() -> ConversationPullRequests {
+    pub fn fixture_list() -> ConversationPullRequests {
         ConversationPullRequests {
             generated_at_unix_ms: 0,
             repository: Some(repository("acme", "widgets")),
@@ -2140,22 +2140,6 @@ mod tests {
         assert_eq!(
             rendition("See hashi/hub#3.", &fixture::of(&list)).as_deref(),
             Some("See hashi/\u{2060}hub#3\u{a0}Hub sync.")
-        );
-    }
-
-    #[test]
-    fn a_selection_across_paragraphs_copies_the_addresses() {
-        let content = super::super::markdown::Content::parse_labelled(
-            &format!("First {OPEN}\n\nThen [that one]({OPEN})"),
-            Arc::new(fixture()),
-        );
-        let mut builder = super::super::selection::Catalog::builder();
-        builder.markdown("message", &[0], content.items());
-        let catalog = builder.finish();
-        let (start, end) = catalog.endpoints().unwrap();
-        assert_eq!(
-            catalog.copy(start, end).unwrap(),
-            format!("First {OPEN}\n\nThen that one")
         );
     }
 }

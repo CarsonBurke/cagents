@@ -29,7 +29,7 @@ use crate::ui_controls::WorktreePullRequestState;
 use cosmic::iced::widget::{span, text};
 use cosmic::iced::{Font, font};
 pub use cosmic::widget::markdown::{HeadingLevel, Settings, Style};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::cell::Cell;
 use std::{
     borrow::BorrowMut,
@@ -56,15 +56,15 @@ pub struct Content {
     // A partially typed table row can temporarily parse as a following
     // paragraph. Keep both items in the unfinished source until separated.
     reparse_items: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     parsed_bytes: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     disposal: Option<Arc<Disposal>>,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 struct Disposal(std::sync::mpsc::Sender<std::thread::ThreadId>);
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for Disposal {
     fn drop(&mut self) {
         let _ = self.0.send(std::thread::current().id());
@@ -81,13 +81,13 @@ struct Section {
 }
 
 impl Content {
-    #[cfg(test)]
-    pub(super) fn has_open_fence_for_test(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_open_fence_for_test(&self) -> bool {
         self.open_fence.is_some()
     }
 
-    #[cfg(test)]
-    pub(super) fn parsed_work_bytes(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn parsed_work_bytes(&self) -> usize {
         self.parsed_bytes
     }
 
@@ -97,13 +97,13 @@ impl Content {
     }
 
     /// Creates some new [`Content`] by parsing the given Markdown.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn parse(markdown: &str) -> Self {
         Self::parse_labelled(markdown, Arc::default())
     }
 
     /// Parses `markdown` with its pull request links read as `labels` say.
-    pub(super) fn parse_labelled(markdown: &str, labels: Arc<pull_request_links::Labels>) -> Self {
+    pub fn parse_labelled(markdown: &str, labels: Arc<pull_request_links::Labels>) -> Self {
         let mut content = Self::new();
         content.state.labels = labels;
         content.push_str(markdown);
@@ -113,11 +113,11 @@ impl Content {
     /// How text parsed from now on reads its pull request links. What was
     /// parsed already keeps its labels; a caller whose labels changed for
     /// what it holds parses it again.
-    pub(super) fn set_labels(&mut self, labels: Arc<pull_request_links::Labels>) {
+    pub fn set_labels(&mut self, labels: Arc<pull_request_links::Labels>) {
         self.state.labels = labels;
     }
 
-    pub(super) fn labels(&self) -> &Arc<pull_request_links::Labels> {
+    pub fn labels(&self) -> &Arc<pull_request_links::Labels> {
         &self.state.labels
     }
 
@@ -182,7 +182,7 @@ impl Content {
             leftover.as_str()
         };
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.parsed_bytes += input.len();
             PARSER_WORK_BYTES.with(|bytes| bytes.set(bytes.get() + input.len()));
@@ -301,7 +301,7 @@ impl Content {
                     for _ in 1..section.items {
                         old_items.next().expect("complete raw unit items");
                     }
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     {
                         self.parsed_bytes += section.content.len();
                         PARSER_WORK_BYTES
@@ -374,7 +374,7 @@ impl Content {
 
     /// Release parser-only source after its publication has finished. The
     /// owning normalizer forces a complete restart before another append.
-    pub(super) fn discard_continuation(&mut self) {
+    pub fn discard_continuation(&mut self) {
         self.state.leftover = String::new();
         self.state.references = Arc::default();
         self.incomplete = HashMap::new();
@@ -387,7 +387,7 @@ impl Content {
     /// A document can own substantial references or unfinished input without
     /// producing a single rendered item. Cache disposal must account for all
     /// these owners, using constant-time container checks.
-    pub(super) fn has_retained_allocations(&self) -> bool {
+    pub fn has_retained_allocations(&self) -> bool {
         self.items.capacity() != 0
             || self.incomplete.capacity() != 0
             || self.state.leftover.capacity() != 0
@@ -395,16 +395,13 @@ impl Content {
             || self.state.images.capacity() != 0
             || self.open_fence.is_some()
     }
-    #[cfg(test)]
-    pub(super) fn watch_disposal(
-        &mut self,
-        sender: std::sync::mpsc::Sender<std::thread::ThreadId>,
-    ) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn watch_disposal(&mut self, sender: std::sync::mpsc::Sender<std::thread::ThreadId>) {
         self.disposal = Some(Arc::new(Disposal(sender)));
     }
 
-    #[cfg(test)]
-    pub(super) fn watch_first_raw_spans(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn watch_first_raw_spans(
         &mut self,
         disposed: std::sync::mpsc::Sender<(std::thread::ThreadId, usize)>,
     ) -> usize {
@@ -414,8 +411,8 @@ impl Content {
         text.watch_raw_spans(disposed);
         text.len()
     }
-    #[cfg(test)]
-    pub(super) fn reference_count(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reference_count(&self) -> usize {
         self.state.references.len()
     }
 
@@ -519,16 +516,16 @@ impl OpenFence {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! { static ITEM_CLONES: Cell<usize> = const { Cell::new(0) }; }
-#[cfg(test)]
-pub(super) fn cloned_items() -> usize {
+#[cfg(any(test, feature = "test-support"))]
+pub fn cloned_items() -> usize {
     ITEM_CLONES.with(Cell::get)
 }
 
 /// A Markdown item.
 #[derive(Debug)]
-#[cfg_attr(not(test), derive(Clone))]
+#[cfg_attr(not(any(test, feature = "test-support")), derive(Clone))]
 pub enum Item {
     /// A heading.
     Heading(pulldown_cmark::HeadingLevel, Text),
@@ -576,7 +573,7 @@ pub enum Item {
     },
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Clone for Item {
     fn clone(&self) -> Self {
         ITEM_CLONES.with(|count| count.set(count.get() + 1));
@@ -635,17 +632,17 @@ pub struct Row {
     pub cells: Vec<Vec<Item>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! { static PARSER_WORK_BYTES: Cell<usize> = const { Cell::new(0) }; }
-#[cfg(test)]
-pub(super) fn parser_work_bytes_on_thread() -> usize {
+#[cfg(any(test, feature = "test-support"))]
+pub fn parser_work_bytes_on_thread() -> usize {
     PARSER_WORK_BYTES.with(Cell::get)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! { static MATERIALIZED_BYTES: Cell<usize> = const { Cell::new(0) }; }
-#[cfg(test)]
-pub(super) fn materialized_bytes() -> usize {
+#[cfg(any(test, feature = "test-support"))]
+pub fn materialized_bytes() -> usize {
     MATERIALIZED_BYTES.with(Cell::get)
 }
 
@@ -700,20 +697,20 @@ enum Inline {
 /// Where a paragraph's pull request links put their glyphs, and what Copy
 /// gives for the text that stands in for their addresses.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Inlines {
+pub struct Inlines {
     /// The span each glyph is drawn over, in span order.
-    pub(super) glyphs: Box<[(usize, WorktreePullRequestState)]>,
+    pub glyphs: Box<[(usize, WorktreePullRequestState)]>,
     /// Shown text that copies as something else, in text order: a label
     /// copies as what the source wrote, its address or its reference, and a
     /// glyph's room as nothing.
-    pub(super) copies: Box<[(Range<usize>, Uri)]>,
+    pub(crate) copies: Box<[(Range<usize>, Uri)]>,
     /// The spans of each link and what hovering it says, in span order.
-    pub(super) tips: Box<[(Range<usize>, Arc<str>)]>,
+    pub tips: Box<[(Range<usize>, Arc<str>)]>,
 }
 
 impl Inlines {
     /// What hovering the link drawn by span `index` says.
-    pub(super) fn tip(&self, index: usize) -> Option<&Arc<str>> {
+    pub fn tip(&self, index: usize) -> Option<&Arc<str>> {
         let at = self.tips.partition_point(|(spans, _)| spans.end <= index);
         self.tips
             .get(at)
@@ -723,7 +720,7 @@ impl Inlines {
     /// `plain[range]` as Copy gives it. A label any part of which is
     /// selected copies whole, as its address, since a part of it names no
     /// pull request.
-    pub(super) fn copy(&self, plain: &str, range: Range<usize>) -> String {
+    pub fn copy(&self, plain: &str, range: Range<usize>) -> String {
         let first = self.copies.partition_point(|(at, _)| at.end <= range.start);
         let mut copied = String::with_capacity(range.len());
         let mut from = range.start;
@@ -751,7 +748,7 @@ struct Spans {
     runs: Box<[Run]>,
     /// Present when a pull request link is shown by its label.
     inlines: Option<Arc<Inlines>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     disposed: Option<std::sync::mpsc::Sender<(std::thread::ThreadId, usize)>>,
 }
 impl Clone for Spans {
@@ -760,7 +757,7 @@ impl Clone for Spans {
             text: self.text.clone(),
             runs: self.runs.clone(),
             inlines: self.inlines.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             disposed: None,
         }
     }
@@ -820,7 +817,7 @@ impl Spans {
             text,
             runs: runs.into_boxed_slice(),
             inlines: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             disposed: None,
         }
     }
@@ -843,7 +840,7 @@ impl Spans {
         (0..self.runs.len()).map(|index| self.span(index))
     }
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for Spans {
     fn drop(&mut self) {
         let bytes = self.text.len();
@@ -874,7 +871,7 @@ impl std::fmt::Debug for SpanRef<'_> {
 
 /// Immutable input for a shared Flow owner. UI-local Text cells never cross
 /// this boundary. Capture only existing backing, without plain/style work.
-pub(super) struct FlowText {
+pub struct FlowText {
     spans: Arc<Spans>,
     plain: std::sync::OnceLock<Arc<str>>,
     // Retain every source/cache owner until raw Flow retirement, including
@@ -888,13 +885,16 @@ struct FlowCaches {
 }
 
 impl FlowText {
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.spans.text.len()
     }
-    pub(super) fn inlines(&self) -> Option<Arc<Inlines>> {
+    pub fn is_empty(&self) -> bool {
+        self.spans.text.is_empty()
+    }
+    pub fn inlines(&self) -> Option<Arc<Inlines>> {
         self.spans.inlines.clone()
     }
-    pub(super) fn append_proven(&self, previous: &Self) -> bool {
+    pub fn append_proven(&self, previous: &Self) -> bool {
         append_proven(
             &self.spans,
             &previous.spans,
@@ -902,16 +902,16 @@ impl FlowText {
             &previous.lineage,
         )
     }
-    pub(super) fn plain(&self) -> Arc<str> {
+    pub fn plain(&self) -> Arc<str> {
         self.plain
             .get_or_init(|| {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 MATERIALIZED_BYTES.with(|bytes| bytes.set(bytes.get() + self.len()));
                 Arc::from(self.spans.text.as_str())
             })
             .clone()
     }
-    pub(super) fn spans(&self, style: Style) -> Arc<[text::Span<'static, Uri>]> {
+    pub fn spans(&self, style: Style) -> Arc<[text::Span<'static, Uri>]> {
         if let Some(cached) = self
             .captured
             .as_ref()
@@ -920,7 +920,7 @@ impl FlowText {
         {
             cached.spans.clone()
         } else {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             MATERIALIZED_BYTES.with(|bytes| bytes.set(bytes.get() + self.len()));
             self.spans.iter().map(|span| span.view(&style)).collect()
         }
@@ -956,10 +956,10 @@ fn append_proven(
 
 impl Text {
     /// Plain literal source; this never interprets Markdown or creates links.
-    pub(super) fn literal(text: String) -> Self {
+    pub fn literal(text: String) -> Self {
         Self::literal_linked(text, None)
     }
-    pub(super) fn literal_linked(text: String, link: Option<Uri>) -> Self {
+    pub fn literal_linked(text: String, link: Option<Uri>) -> Self {
         Self::new(vec![Span::Standard {
             text,
             strikethrough: false,
@@ -969,13 +969,13 @@ impl Text {
             code: false,
         }])
     }
-    pub(super) fn prepared_plain_proof(&self) -> Option<std::sync::Weak<str>> {
+    pub fn prepared_plain_proof(&self) -> Option<std::sync::Weak<str>> {
         self.plain.get().map(Arc::downgrade)
     }
     /// Semantic parser output, excluding materialization caches and weak
     /// append-proof lineage. Tests retain every raw span attribute and link.
-    #[cfg(test)]
-    pub(super) fn semantic_spans(&self) -> impl std::fmt::Debug + '_ {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn semantic_spans(&self) -> impl std::fmt::Debug + '_ {
         self.spans.iter().collect::<Vec<_>>()
     }
     fn new(spans: Vec<Span>) -> Self {
@@ -1045,7 +1045,7 @@ impl Text {
     /// This never scans text or materializes plain/styled spans. Reparsing
     /// records exact conservative proofs before publication; rewrites and
     /// Markdown reinterpretation establish a new lineage instead.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_proven(&self, previous: &Text) -> bool {
         append_proven(
             &self.spans,
@@ -1055,7 +1055,7 @@ impl Text {
         )
     }
 
-    pub(super) fn flow_source(&self) -> FlowText {
+    pub fn flow_source(&self) -> FlowText {
         let plain = std::sync::OnceLock::new();
         if let Some(ready) = self.plain.get() {
             let _ = plain.set(ready.clone());
@@ -1079,8 +1079,8 @@ impl Text {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn watch_raw_spans(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn watch_raw_spans(
         &mut self,
         disposed: std::sync::mpsc::Sender<(std::thread::ThreadId, usize)>,
     ) {
@@ -1089,14 +1089,14 @@ impl Text {
 
     /// Logical text without constructing styled presentation spans. Shared by
     /// the active transcript's selection/find index and bounded visible rows.
-    #[cfg(test)]
-    pub(super) fn plain_ready(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plain_ready(&self) -> bool {
         self.plain.get().is_some()
     }
     pub fn plain(&self) -> Arc<str> {
         self.plain
             .get_or_init(|| {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 MATERIALIZED_BYTES.with(|bytes| bytes.set(bytes.get() + self.len()));
                 Arc::from(self.spans.text.as_str())
             })
@@ -1110,16 +1110,19 @@ impl Text {
     pub fn len(&self) -> usize {
         self.spans.text.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.spans.text.is_empty()
+    }
 
     /// Where this text's pull request links draw their glyphs, and what
     /// their labels copy as; `None` when it shows none.
-    pub(super) fn inlines(&self) -> Option<Arc<Inlines>> {
+    pub fn inlines(&self) -> Option<Arc<Inlines>> {
         self.spans.inlines.clone()
     }
 
     /// Style just a bounded rendered byte range; hidden chunks never populate
     /// the AST's whole-paragraph styled-spans cache.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn spans_range(
         &self,
         style: Style,
@@ -1152,7 +1155,7 @@ impl Text {
     pub fn spans(&self, style: Style) -> Arc<[text::Span<'static, Uri>]> {
         let mut cached = self.styled_cache.borrow_mut();
         if cached.as_ref().is_none_or(|cached| cached.style != style) {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             MATERIALIZED_BYTES.with(|bytes| bytes.set(bytes.get() + self.len()));
             *cached = Some(Box::new(StyledCache {
                 style,
@@ -1289,7 +1292,7 @@ struct State {
 
 /// Whether `item` shows an image, itself or within its quotes, lists or
 /// table cells.
-pub(super) fn shows_image(item: &Item) -> bool {
+pub fn shows_image(item: &Item) -> bool {
     match item {
         Item::Image { .. } => true,
         Item::Quote(items) => items.iter().any(shows_image),
@@ -1453,7 +1456,7 @@ impl SpanBuffer {
             text,
             runs: runs.into_boxed_slice(),
             inlines,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             disposed: None,
         })
     }
@@ -2422,7 +2425,7 @@ fn destination(reference: &str) -> Option<Uri> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::chat_ui::markdown as native;
+    use crate::chat_ui::markdown as native;
     use cosmic::widget::markdown as original;
 
     macro_rules! outline {
@@ -2593,7 +2596,8 @@ mod tests {
         };
         let materialized = materialized_bytes();
         let cloned = content.clone();
-        let document = super::super::prose_document::Document::snapshot(&content);
+        // As the application's prose documents take their items.
+        let document = content.items().to_vec();
         assert_eq!(
             materialized_bytes(),
             materialized,
@@ -2603,11 +2607,8 @@ mod tests {
             native_outline(content.items()),
             native_outline(cloned.items())
         );
-        assert_eq!(
-            native_outline(content.items()),
-            native_outline(document.items())
-        );
-        for items in [content.items(), cloned.items(), document.items()] {
+        assert_eq!(native_outline(content.items()), native_outline(&document));
+        for items in [content.items(), cloned.items(), &document] {
             let Item::Paragraph(copy) = &items[0] else {
                 panic!("same parsed shape")
             };
@@ -3237,8 +3238,26 @@ fn completed_source_discards_parser_scratch_without_discarding_rendered_content(
     assert_eq!(content.images(), &images);
 }
 
-#[cfg(all(test, not(feature = "integrated-browser")))]
-mod heap_cost;
+/// What the application's heap census of parsed prose counts, which the
+/// private representation here would otherwise hide from it.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod census {
+    use super::{Content, Run, Text};
+
+    /// How many items `content`'s storage has room for.
+    pub fn item_capacity(content: &Content) -> usize {
+        content.items.capacity()
+    }
+
+    /// How many spans `text` holds, and how many runs store them.
+    pub fn spans(text: &Text) -> (usize, usize) {
+        (text.spans.len(), text.spans.runs.len())
+    }
+
+    /// The size of one stored run.
+    pub const RUN_SIZE: usize = std::mem::size_of::<Run>();
+}
 
 #[cfg(test)]
 mod storage_cost;

@@ -28,7 +28,7 @@ const FADE: f32 = 32.0;
 /// below it. `toggle` is laid out and drawn only when the content is tall
 /// enough to fold, whether or not it is folded now, so the reader can fold
 /// it again. `fill` is the colour behind the fold, which the cut fades into.
-pub(super) fn fold<'a, Message: 'a>(
+pub fn fold<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     toggle: impl Into<Element<'a, Message>>,
     folded: bool,

@@ -11,21 +11,27 @@
 //! which folds are open and whether the whole patch is shown belong to the
 //! caller, in a [`ViewState`].
 
-use super::*;
+use crate::chat;
+use crate::design::{self, space};
 use crate::diff_view::{self, DiffPalette, DiffRowKind, DiffSyntax};
+use cosmic::Element;
+use cosmic::iced::{self, Alignment, Length};
+use cosmic::widget;
 use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
 
 /// The rows a patch shows before the reader asks for more. A folded run is
 /// one row.
-pub(super) const SHOWN_ROWS: usize = 14;
+pub(crate) const SHOWN_ROWS: usize = 14;
 /// The lines a patch shows for each time the reader asks for more. Every
 /// drawn line is a widget the window lays out and routes each event
 /// through, so a patch of thousands of lines grows by this much at a time
 /// rather than all at once.
-pub(super) const MORE_LINES: usize = 200;
+pub(crate) const MORE_LINES: usize = 200;
 /// Below this width a patch keeps one line-number gutter and wraps its lines
 /// under their own text instead of scrolling sideways.
-pub(super) const NARROW_WIDTH: f32 = 480.0;
+pub(crate) const NARROW_WIDTH: f32 = 480.0;
 const CODE_SIZE: f32 = design::TEXT_BODY;
 /// The editor's 1.5 line spacing at [`CODE_SIZE`], on whole pixels.
 const LINE_HEIGHT: f32 = 20.0;
@@ -36,14 +42,14 @@ const SEPARATOR_HEIGHT: f32 = 24.0;
 
 /// One line the patch carries.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Line {
-    pub(super) kind: DiffRowKind,
-    pub(super) old_line: Option<u32>,
-    pub(super) new_line: Option<u32>,
+pub(crate) struct Line {
+    pub(crate) kind: DiffRowKind,
+    pub(crate) old_line: Option<u32>,
+    pub(crate) new_line: Option<u32>,
     /// The line's text in the patch: after its marker, without its ending.
-    pub(super) text: Range<usize>,
+    pub(crate) text: Range<usize>,
     /// The words that changed, as byte ranges of the line's text.
-    pub(super) changed: Vec<Range<usize>>,
+    pub(crate) changed: Vec<Range<usize>>,
     /// The line's position in the side it is highlighted on, from 1: the
     /// old side for a deletion, the new side for the rest.
     side_line: u32,
@@ -53,7 +59,7 @@ pub(super) struct Line {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Row {
+pub(crate) enum Row {
     Line(Line),
     /// Unchanged lines between two hunks that the patch does not carry, so
     /// they can be counted but not shown. The count is absent where the
@@ -66,11 +72,11 @@ pub(super) enum Row {
 /// Where a patch changes its file, for a heading such as "3 changes, lines
 /// 3–17".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Location {
+pub(crate) struct Location {
     /// Runs of changed lines.
-    pub(super) changes: usize,
-    pub(super) first: u32,
-    pub(super) last: u32,
+    pub(crate) changes: usize,
+    pub(crate) first: u32,
+    pub(crate) last: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -429,7 +435,7 @@ impl PatchModel {
     /// `theme` colours its syntax, read from `path`'s name as the repository
     /// diff reads it; without one the lines are drawn in the text colour, as
     /// a caller chooses for a patch too long to highlight.
-    pub(in crate::app) fn new(
+    pub fn new(
         text: Arc<str>,
         path: &Path,
         origin: chat::LineOrigin,
@@ -489,17 +495,17 @@ impl PatchModel {
     }
 
     #[cfg(test)]
-    pub(super) fn text(&self) -> &Arc<str> {
+    pub(crate) fn text(&self) -> &Arc<str> {
         &self.text
     }
 
     /// Whether the text is shown as it is, not as rows.
-    pub(in crate::app) fn is_raw(&self) -> bool {
+    pub fn is_raw(&self) -> bool {
         self.rows.is_none()
     }
 
     /// The lines the patch adds and removes, if it has all of them.
-    pub(in crate::app) fn counts(&self) -> Option<(u32, u32)> {
+    pub fn counts(&self) -> Option<(u32, u32)> {
         self.rows
             .as_ref()
             .filter(|rows| rows.complete)
@@ -512,12 +518,12 @@ impl PatchModel {
         not(test),
         expect(dead_code, reason = "the transcript's edit step (#3452) shows them")
     )]
-    pub(super) fn location(&self) -> Option<Location> {
+    pub(crate) fn location(&self) -> Option<Location> {
         self.rows.as_ref().and_then(|rows| rows.location)
     }
 
     #[cfg(test)]
-    pub(super) fn rows(&self) -> &[Row] {
+    pub(crate) fn rows(&self) -> &[Row] {
         self.rows.as_ref().map_or(&[], |rows| &rows.rows)
     }
 }
@@ -526,7 +532,7 @@ impl PatchModel {
 /// shown. A view keeps one per patch it shows, and starts it again for a
 /// different patch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(in crate::app) struct ViewState {
+pub struct ViewState {
     unfolded: Vec<usize>,
     /// How many times the reader asked for more: each shows up to
     /// [`MORE_LINES`] lines in all, and the first opens every fold.
@@ -544,7 +550,7 @@ pub enum Event {
 }
 
 impl ViewState {
-    pub(in crate::app) fn apply(&mut self, event: Event) {
+    pub fn apply(&mut self, event: Event) {
         match event {
             Event::Unfold(fold) => {
                 if !self.unfolded.contains(&fold) {
@@ -562,45 +568,45 @@ impl ViewState {
 
 /// What the drawn patch fits into.
 #[derive(Debug, Clone, Copy)]
-pub(in crate::app) struct Options {
+pub struct Options {
     /// The width the patch is drawn in, which decides whether it keeps two
     /// gutters and scrolls sideways or keeps one and wraps.
-    pub(in crate::app) width: f32,
+    pub width: f32,
     /// The syntax theme the view is drawn in. A model coloured in another
     /// is drawn in the text colour until it is built again.
-    pub(in crate::app) theme: crate::settings::EditorSyntaxTheme,
+    pub theme: crate::settings::EditorSyntaxTheme,
 }
 
 /// One line of code to draw, for the caller's code-text builder.
-pub(in crate::app) struct Code<'a, Link> {
+pub struct Code<'a, Link> {
     /// Its row's index in the model's rows.
     #[expect(
         dead_code,
         reason = "the transcript's selectable code text (#3452) maps selection by row"
     )]
-    pub(super) row: usize,
+    pub(crate) row: usize,
     #[expect(
         dead_code,
         reason = "the transcript's selectable code text (#3452) maps selection by row"
     )]
-    pub(super) line: &'a Line,
+    pub(crate) line: &'a Line,
     /// The line, coloured and emphasised as it is drawn, in the monospace
     /// family.
-    pub(in crate::app) spans: Vec<Span<'a, Link>>,
+    pub(crate) spans: Vec<Span<'a, Link>>,
     /// Whether the line wraps under its own text: the view is too narrow to
     /// scroll it sideways.
-    pub(in crate::app) wrap: bool,
+    pub(crate) wrap: bool,
 }
 
-pub(in crate::app) type Span<'a, Link> = iced::widget::text::Span<'a, Link>;
+pub(crate) type Span<'a, Link> = iced::widget::text::Span<'a, Link>;
 
 /// The code text for a view that only shows the patch.
-pub(in crate::app) fn plain<'a, M: 'a>(code: Code<'a, ()>) -> Element<'a, M> {
+pub fn plain<'a, M: 'a>(code: Code<'a, ()>) -> Element<'a, M> {
     code_text(code.spans, code.wrap)
 }
 
 /// `spans` drawn at the patch's size and spacing.
-pub(in crate::app) fn code_text<'a, Link: Clone + 'static, M: 'a>(
+pub(crate) fn code_text<'a, Link: Clone + 'static, M: 'a>(
     spans: Vec<Span<'a, Link>>,
     wrap: bool,
 ) -> Element<'a, M> {
@@ -716,7 +722,7 @@ impl PatchModel {
     ///
     /// `code` builds each line's text from its spans, so a caller can make
     /// it selectable or searchable; [`plain`] only draws it.
-    pub(in crate::app) fn view<'a, M: Clone + 'static, Link: Clone + 'static>(
+    pub fn view<'a, M: Clone + 'static, Link: Clone + 'static>(
         &'a self,
         state: &ViewState,
         options: Options,

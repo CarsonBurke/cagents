@@ -11,12 +11,12 @@ use crate::chat;
 use crate::model::ChatDraftModel;
 
 /// A model and effort chosen for a draft, `None` meaning the default.
-pub(super) type Choice = (Option<String>, Option<String>);
+pub(crate) type Choice = (Option<String>, Option<String>);
 
 /// The model and effort chosen for unstarted draft `session`, if one was. A
 /// launch copied into another conversation, as a clone's is, keeps its
 /// choice, which does not apply there.
-pub(super) fn get(session: &chat::Session) -> Option<Choice> {
+pub fn get(session: &chat::Session) -> Option<Choice> {
     session
         .launch
         .draft_model
@@ -26,7 +26,7 @@ pub(super) fn get(session: &chat::Session) -> Option<Choice> {
 }
 
 /// Records `choice` as draft `session`'s.
-pub(super) fn set(session: &mut chat::Session, (model, reasoning): &Choice) {
+pub fn set(session: &mut chat::Session, (model, reasoning): &Choice) {
     session.launch.draft_model = Some(Box::new(ChatDraftModel {
         session: session.id,
         provider: session.launch.provider,
@@ -37,7 +37,7 @@ pub(super) fn set(session: &mut chat::Session, (model, reasoning): &Choice) {
 
 /// Gives `to`, the same draft launched another way, the choice `from` records,
 /// or none if it records none.
-pub(super) fn carry(from: &chat::Session, to: &mut chat::Session) {
+pub fn carry(from: &chat::Session, to: &mut chat::Session) {
     match get(from) {
         Some(choice) => set(to, &choice),
         None => to.launch.draft_model = None,
@@ -47,7 +47,7 @@ pub(super) fn carry(from: &chat::Session, to: &mut chat::Session) {
 /// Whether `a` and `b` launch the same conversation apart from the model and
 /// effort chosen for it, which change neither its home, its directory nor
 /// the skills it offers.
-pub(super) fn same_launch(a: &chat::Launch, b: &chat::Launch) -> bool {
+pub fn same_launch(a: &chat::Launch, b: &chat::Launch) -> bool {
     a.provider == b.provider && a.session_id == b.session_id && a.recipe == b.recipe
 }
 

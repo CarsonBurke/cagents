@@ -46,7 +46,7 @@ fn named() -> &'static Named {
 /// and naming it shapes ASCII text into the same glyphs; `font` otherwise.
 ///
 /// Only text that [`covers`] may be set in the result.
-pub(super) fn concrete(font: Font) -> Font {
+pub fn concrete(font: Font) -> Font {
     match variant(font).and_then(|variant| named().families[variant]) {
         Some(name) => Font {
             family: font::Family::Name(name),
@@ -58,7 +58,7 @@ pub(super) fn concrete(font: Font) -> Font {
 
 /// Whether [`concrete`] draws `text` as the generic family would: all of it
 /// is in the range the two were compared over.
-pub(super) fn covers(text: &str) -> bool {
+pub fn covers(text: &str) -> bool {
     text.bytes()
         .all(|byte| matches!(byte, b' '..=b'~') || (byte == b'\t' && named().tabs))
 }
@@ -163,7 +163,7 @@ mod tests {
     /// family is the text the generic family draws.
     #[test]
     fn a_named_family_shapes_the_glyphs_the_generic_one_does() {
-        let _renderer = crate::app::tests::headless_renderer();
+        let _renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let code = "fn fold(input: &[u8]) -> u32 {\n    let mut total = 0u32; // carry\n    \
                     total = (total >> 16) + (total & 0xffff);\n    total != 0 && a <= b\n}\n";
         let tabbed = "func main() {\n\tx := 1\t// one\n\t\treturn x\n}\n";
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn only_the_generic_monospace_faces_and_plain_ascii_are_renamed() {
-        let _renderer = crate::app::tests::headless_renderer();
+        let _renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         for font in [
             Font::default(),
             Font::with_name("Noto Sans Mono"),

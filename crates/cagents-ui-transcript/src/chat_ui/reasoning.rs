@@ -4,13 +4,13 @@ use crate::chat::ItemContent;
 use pulldown_cmark::{Event, Options, Parser};
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Preview {
-    pub(super) first: String,
-    pub(super) latest: String,
+pub struct Preview {
+    pub first: String,
+    pub latest: String,
 }
 
 impl Preview {
-    pub(super) fn of(content: &ItemContent) -> Option<Self> {
+    pub fn of(content: &ItemContent) -> Option<Self> {
         match content {
             ItemContent::Text {
                 text,
@@ -21,7 +21,7 @@ impl Preview {
         }
     }
 
-    pub(super) fn new(text: &str) -> Self {
+    pub fn new(text: &str) -> Self {
         if redacted(text) {
             return Self::default();
         }
@@ -30,7 +30,7 @@ impl Preview {
         Self { first, latest }
     }
 
-    pub(super) fn retained_bytes(&self) -> usize {
+    pub fn retained_bytes(&self) -> usize {
         self.first.capacity() + self.latest.capacity()
     }
 }
@@ -45,7 +45,7 @@ fn redacted(text: &str) -> bool {
 /// Codex can send an empty summary. Such a thought is time spent working,
 /// which the working indicator and its group's duration already tell, and
 /// not a row of its own.
-pub(super) fn contentless(content: &ItemContent) -> bool {
+pub fn contentless(content: &ItemContent) -> bool {
     match content {
         ItemContent::Text {
             text,

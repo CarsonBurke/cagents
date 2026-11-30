@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// stamp: a value that replaces another, or that is reset to its default, can
 /// never be mistaken for the one it replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Stamp(u64);
+pub struct Stamp(u64);
 
 impl Stamp {
-    pub(super) fn fresh() -> Self {
+    pub fn fresh() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
@@ -35,24 +35,24 @@ impl Default for Stamp {
 /// that might change nothing should check first: a stamp that moves without a
 /// change only costs whoever derives from it a needless rebuild.
 #[derive(Clone, Default)]
-pub(super) struct Revised<T> {
+pub struct Revised<T> {
     value: T,
     stamp: Stamp,
 }
 
 impl<T> Revised<T> {
-    pub(super) fn new(value: T) -> Self {
+    pub fn new(value: T) -> Self {
         Self {
             value,
             stamp: Stamp::fresh(),
         }
     }
 
-    pub(super) fn stamp(&self) -> Stamp {
+    pub fn stamp(&self) -> Stamp {
         self.stamp
     }
 
-    pub(super) fn edit(&mut self) -> &mut T {
+    pub fn edit(&mut self) -> &mut T {
         self.stamp = Stamp::fresh();
         &mut self.value
     }

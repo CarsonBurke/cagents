@@ -40,7 +40,7 @@ const FENCE: &str = "~~~~~~~~";
 
 /// What the parser is to be given after an answer grew.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Step {
+pub enum Step {
     /// More of the same document.
     Append(String),
     /// The whole document again, because what was handed over for the end of
@@ -50,7 +50,7 @@ pub(super) enum Step {
 
 /// The rewrite of one answer, resumable from the last line it was sure of.
 #[derive(Debug, Default, Clone)]
-pub(super) struct Source {
+pub struct Source {
     blocks: Blocks,
     /// The bytes of the answer that were whole lines read for good, which is
     /// all `blocks` has been told about.
@@ -65,7 +65,7 @@ pub(super) struct Source {
     suspended: bool,
     seen: usize,
     literal_tail: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     rewritten_bytes: usize,
 }
 
@@ -73,7 +73,7 @@ impl Source {
     /// The caller has verified that the previously seen source is an exact
     /// prefix. Ordinary single-line appends cannot change the source rewrite;
     /// retain the unfinished tail without rescanning or cloning its old bytes.
-    pub(super) fn advance_append(&mut self, body: &str, open: bool) -> Step {
+    pub fn advance_append(&mut self, body: &str, open: bool) -> Step {
         if open
             && self.literal_tail
             && let Some(suffix) = body.get(self.seen..)
@@ -92,13 +92,13 @@ impl Source {
         self.advance(body, open)
     }
 
-    pub(super) fn retained_capacity(&self) -> usize {
+    pub fn retained_capacity(&self) -> usize {
         self.tail.capacity() + self.blocks.items.capacity() * std::mem::size_of::<usize>()
     }
 
     /// Takes `body`, the answer so far, of which everything up to the bytes
     /// seen last time is unchanged. `open` is whether more may follow.
-    pub(super) fn advance(&mut self, body: &str, open: bool) -> Step {
+    pub fn advance(&mut self, body: &str, open: bool) -> Step {
         if self.suspended {
             return self.restart(body, open);
         }
@@ -113,7 +113,7 @@ impl Source {
         let (mut at, mut settled, mut sure) = (0, 0, true);
         self.provisional = false;
         for line in rest.split_inclusive('\n') {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             {
                 self.rewritten_bytes += line.len();
             }
@@ -152,13 +152,13 @@ impl Source {
 
     /// Whether the answer's end was read on the assumption that more follows,
     /// and has to be taken again once the answer is known to have ended.
-    pub(super) fn provisional(&self) -> bool {
+    pub fn provisional(&self) -> bool {
         self.provisional
     }
 
     /// Release potentially large unfinished lines without discarding rendered
     /// Markdown. Preserve whether finalization still owes the parser bytes.
-    pub(super) fn suspend(&mut self) {
+    pub fn suspend(&mut self) {
         *self = Self {
             provisional: self.provisional,
             suspended: true,
@@ -166,8 +166,8 @@ impl Source {
         };
     }
 
-    #[cfg(test)]
-    pub(super) fn retained_tail_capacity(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retained_tail_capacity(&self) -> usize {
         self.tail.capacity()
     }
 
@@ -182,7 +182,7 @@ impl Source {
 /// The whole of `body`, an answer that has ended, as the parser is to be
 /// given it.
 #[cfg(test)]
-pub(super) fn rewrite(body: &str) -> String {
+pub(crate) fn rewrite(body: &str) -> String {
     match Source::default().advance(body, false) {
         Step::Append(text) | Step::Restart(text) => text,
     }

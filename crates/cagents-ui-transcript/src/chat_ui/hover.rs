@@ -35,7 +35,7 @@ use iced::{Element, Length, window};
 ///
 /// Children are kept, laid out and visited in reading order: `base`, then the
 /// `top` actions it reveals over it.
-pub(super) fn over<'a, Message, Theme, Renderer>(
+pub fn over<'a, Message, Theme, Renderer>(
     base: impl Into<Element<'a, Message, Theme, Renderer>>,
     top: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer>
@@ -49,7 +49,7 @@ where
 
 /// [`over`], whose `top` also shows while `pinned`, hovered or not: when it
 /// says something the reader must see, such as why a copy didn't go through.
-pub(super) fn over_pinned<'a, Message, Theme, Renderer>(
+pub fn over_pinned<'a, Message, Theme, Renderer>(
     base: impl Into<Element<'a, Message, Theme, Renderer>>,
     top: impl Into<Element<'a, Message, Theme, Renderer>>,
     pinned: bool,

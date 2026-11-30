@@ -4,7 +4,7 @@ use crate::editor_history::{self, Excerpt, TextChange};
 use cosmic::widget::text_editor::{self, Content, Cursor, Position};
 
 /// Native lines preserve boundaries which a whole-string line parser can merge.
-pub(super) fn excerpt(content: &Content<cosmic::Renderer>, first: usize, last: usize) -> Excerpt {
+pub fn excerpt(content: &Content<cosmic::Renderer>, first: usize, last: usize) -> Excerpt {
     let count = content.line_count();
     let mut result = Excerpt::new(first);
     for index in first..=last.min(count.saturating_sub(1)) {
@@ -28,7 +28,7 @@ pub(super) fn excerpt(content: &Content<cosmic::Renderer>, first: usize, last: u
 /// Replace the native selection as well as its caret. `Content::move_to` only
 /// installs a supplied anchor; `None` leaves an existing word/line selection
 /// intact. An async insertion must not inherit that unrelated selection.
-pub(super) fn move_to(content: &mut Content, cursor: Cursor) {
+pub fn move_to(content: &mut Content, cursor: Cursor) {
     content.perform(text_editor::Action::ClearSelection);
     content.move_to(cursor);
 }
@@ -50,7 +50,7 @@ fn edited_lines(content: &Content<cosmic::Renderer>, span: Cursor) -> (usize, us
 /// Record the native replacement without reading unchanged text. Indenting
 /// a selection can make separate edits on several lines, which the existing
 /// excerpt path records together as one replacement.
-pub(super) fn edit(
+pub fn edit(
     content: &mut Content<cosmic::Renderer>,
     edit: text_editor::Edit,
 ) -> Option<TextChange> {
@@ -109,7 +109,7 @@ fn edit_indentation(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Bookmark {
+pub struct Bookmark {
     pub cursor: Cursor,
     pub valid: bool,
 }
@@ -161,7 +161,7 @@ fn mapped_point(p: Position, change: &TextChange) -> Option<Position> {
         }
     })
 }
-pub(super) fn mapped(cursor: Cursor, change: &TextChange) -> Option<Cursor> {
+pub fn mapped(cursor: Cursor, change: &TextChange) -> Option<Cursor> {
     if let Some(anchor) = cursor.selection {
         let (a, b) = if key(anchor) <= key(cursor.position) {
             (anchor, cursor.position)
@@ -198,9 +198,9 @@ struct Job {
     cancelled: std::sync::atomic::AtomicBool,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
-pub(super) struct Lease(std::sync::Arc<Job>);
+pub struct Lease(std::sync::Arc<Job>);
 impl Lease {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn ticket(&self, id: uuid::Uuid) -> Ticket {
         Ticket {
             id,
@@ -243,35 +243,54 @@ impl Ticket {
         ))
     }
 }
-pub(super) fn admit() -> Option<(Ticket, Lease)> {
-    use std::sync::Arc;
-
-    let pool = application_capacity!(2);
-    #[cfg(test)]
+pub fn admit() -> Option<(Ticket, Lease)> {
+    let pool = capacity();
+    #[cfg(any(test, feature = "test-support"))]
     let pool = TEST_POOL.with(|slot| slot.borrow().clone()).unwrap_or(pool);
     Ticket::acquire(pool)
 }
 
-#[cfg(test)]
+/// The application's two image-loading permits. A test thread, here or in the
+/// application's tests, has two of its own, so concurrent tests do not
+/// contend for them.
+fn capacity() -> std::sync::Arc<tokio::sync::Semaphore> {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        static SHARED: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| Arc::new(Semaphore::new(2))).clone()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        thread_local! {
+            static SHARED: Arc<Semaphore> = Arc::new(Semaphore::new(2));
+        }
+        SHARED.with(Arc::clone)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static TEST_POOL: std::cell::RefCell<Option<std::sync::Arc<tokio::sync::Semaphore>>> = const { std::cell::RefCell::new(None) };
 }
 /// An explicit isolated application fixture uses the same two-slot contract.
 /// All Runtime/cards inside that fixture share it. Ordinary test code gets a
-/// per-test-thread pool from `application_capacity!`; this guard also asserts
+/// per-test-thread pool from `capacity`; this guard also asserts
 /// that every permit is settled before fixture retirement.
-#[cfg(test)]
-pub(super) struct TestAdmission {
+#[cfg(any(test, feature = "test-support"))]
+pub struct TestAdmission {
     previous: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     pool: std::sync::Arc<tokio::sync::Semaphore>,
 }
-#[cfg(test)]
-pub(super) fn test_admission() -> TestAdmission {
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_admission() -> TestAdmission {
     let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
     let previous = TEST_POOL.with(|slot| slot.replace(Some(pool.clone())));
     TestAdmission { previous, pool }
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for TestAdmission {
     fn drop(&mut self) {
         TEST_POOL.with(|slot| *slot.borrow_mut() = self.previous.take());
@@ -289,7 +308,7 @@ impl Drop for TestAdmission {
 /// or model prose. Strip only the final canonical block suffix, retaining any
 /// delimiters inside the provider's opaque message identity. This groups
 /// adjacent image-only user messages without borrowing another turn's text.
-pub(super) fn message_key(provider: crate::agent::Provider, item_id: &str) -> Option<&str> {
+pub fn message_key(provider: crate::agent::Provider, item_id: &str) -> Option<&str> {
     let (message, index) = match provider {
         crate::agent::Provider::Codex => item_id.rsplit_once("/input/")?,
         crate::agent::Provider::Claude | crate::agent::Provider::Omp => item_id.rsplit_once(':')?,
