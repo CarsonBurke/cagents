@@ -215,6 +215,8 @@ pub enum Action {
     FilterLeft,
     /// Escape in the filter: clears it and folds it back into its button.
     CloseFilter,
+    /// The filter's clear control: empties it and keeps it open, focused.
+    ClearFilter,
     Layout(Layout),
     /// Rescans every project and polls GitHub now.
     Refresh,
@@ -365,6 +367,15 @@ impl State {
         self.menu = None;
         self.scope_menu = false;
         self.problems_open = false;
+        self.fold_filter_off_board();
+    }
+
+    /// An empty filter left open loses its field when the checkouts replace
+    /// the board, and with it the blur that would fold it, so fold it here.
+    fn fold_filter_off_board(&mut self) {
+        if !self.layout.is_board() {
+            self.filter_open = false;
+        }
     }
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
@@ -494,6 +505,9 @@ impl State {
                 None
             }
             Action::OpenFilter => {
+                // As the button is, the shortcut is inert until there are
+                // cards to filter.
+                self.board.as_ref()?;
                 self.filter_open = true;
                 self.menu = None;
                 self.scope_menu = false;
@@ -507,6 +521,13 @@ impl State {
                     self.query.clear();
                 }
                 None
+            }
+            Action::ClearFilter => {
+                // The field stays open and takes focus, ready for new text,
+                // rather than folding away under the pointer.
+                self.query.clear();
+                self.filter_open = true;
+                Some(Effect::Focus(widget::Id::new(FILTER_ID)))
             }
             Action::CloseFilter => {
                 let open = self.filter_shown();
@@ -522,6 +543,7 @@ impl State {
                 self.menu = None;
                 self.scope_menu = false;
                 self.problems_open = false;
+                self.fold_filter_off_board();
                 None
             }
             Action::Refresh => {
@@ -864,8 +886,8 @@ impl State {
             .into()
     }
 
-    /// The card filter, as the sidebar's project search is: a search button
-    /// naming its chord, which opens into a field. The field takes the room
+    /// The card filter: a search button naming its chord, which opens in
+    /// place into the app's search field. The field takes the room
     /// between the picker and the layout switch, up to [`FILTER_WIDTH`], so
     /// opening it moves nothing else. Escape clears and closes it; leaving
     /// it closes it only while it is empty. With the space before it, it
@@ -891,9 +913,7 @@ impl State {
             .on_unfocus(Action::FilterLeft)
             .width(Length::Fill);
         if !self.query.is_empty() {
-            field = field.trailing_icon(crate::ui_controls::field::clear(Action::Query(
-                String::new(),
-            )));
+            field = field.trailing_icon(crate::ui_controls::field::clear(Action::ClearFilter));
         }
         let field = crate::interaction::focused_escape(field, || Action::CloseFilter);
         vec![
@@ -3028,6 +3048,9 @@ mod tests {
     fn the_card_filter_opens_from_its_button_and_folds_away_only_when_empty() {
         let focuses = |effect: Option<Effect>, name: &'static str| matches!(effect, Some(Effect::Focus(id)) if id == widget::Id::new(name));
         let mut state = State::default();
+        // Before there are cards, the shortcut is as inert as the button.
+        assert!(state.update(Action::OpenFilter).is_none());
+        assert!(!state.filter_shown());
         watched(
             &mut state,
             1,
@@ -3059,9 +3082,25 @@ mod tests {
             state.visible().map(Item::label).collect::<Vec<_>>(),
             ["fix/login"]
         );
-        // Emptied by its clear control while unfocused, it folds away.
-        state.update(Action::Query(String::new()));
+        // Emptied by its clear control, it stays open and takes the
+        // keyboard, so the control does not vanish from under the pointer
+        // with the focus.
+        assert!(focuses(state.update(Action::ClearFilter), FILTER_ID));
+        assert!(state.query.is_empty());
+        assert!(header_controls(&state, 1200.0).contains_key(FILTER_ID));
+        state.update(Action::FilterLeft);
         assert!(header_controls(&state, 1200.0).contains_key(FILTER_TOGGLE_ID));
+
+        // An empty field the checkouts replaced, with no blur to fold it, is
+        // folded on the way back to the board.
+        state.update(Action::OpenFilter);
+        state.update(Action::Layout(Layout::Worktrees));
+        state.update(Action::Layout(Layout::Board));
+        assert!(!state.filter_shown());
+        state.update(Action::OpenFilter);
+        state.show(true);
+        state.show(false);
+        assert!(!state.filter_shown());
 
         // Escape clears and folds it, and the keyboard returns to its button.
         state.update(Action::OpenFilter);
@@ -3079,7 +3118,8 @@ mod tests {
         let mut state = State::default();
         watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
         state.update(Action::OpenFilter);
-        for width in [1600.0, 720.0, 540.0] {
+        // Down to the narrowest pane a card is given.
+        for width in [1600.0, 720.0, 540.0, 360.0] {
             let controls = header_controls(&state, width);
             let field = controls[FILTER_ID];
             let picker = controls[SCOPE_CONTROL_ID];
@@ -3088,7 +3128,7 @@ mod tests {
                 "{width}: the field stays a filter's width: {field:?}"
             );
             assert!(
-                field.width >= 96.0,
+                width < 540.0 || field.width >= 96.0,
                 "{width}: the field keeps room to type in: {field:?}"
             );
             assert!(
