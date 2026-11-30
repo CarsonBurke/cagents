@@ -2538,7 +2538,9 @@ class RemoteRun(unittest.TestCase):
                 # The request channel stays open while it runs, as a build's does.
                 self.assertEqual(agent.wait(timeout=HANG_GUARD), 0, agent.stderr.read().decode())
                 agent.stdin.close()
-                stdout, _ = agent.communicate(timeout=HANG_GUARD)
+                stdout = agent.stdout.read()
+                agent.stdout.close()
+                agent.stderr.close()
                 self.assertEqual(json.loads(stdout.decode().removeprefix(offload.DIRECTORIES_MARKER)),
                                  {"target": str(target), "build": str(target)})
                 return len(described.read_text().splitlines())
