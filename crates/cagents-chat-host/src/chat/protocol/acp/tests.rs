@@ -3102,6 +3102,47 @@ fn a_stopped_correlated_run_gives_steering_back() {
     assert_eq!(acp.queued.len(), 1);
 }
 
+/// The courier steers another session's message into a turn only while the
+/// agent is at work on it as a conversation: not before the agent takes the
+/// turn up, while it is stopped, answers a run, or runs a slash command.
+#[test]
+fn the_courier_steers_only_a_turn_the_agent_has_taken_up() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    assert!(!acp.courier_steers());
+    let first = prompt(&mut acp, "Work on the release.");
+    assert!(!acp.courier_steers(), "the agent has not taken the turn up");
+    let working = json!({"sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "Working"}});
+    acp.receive(update(&session, working.clone())).unwrap();
+    assert!(acp.courier_steers());
+    acp.command(Command::Interrupt).unwrap();
+    assert!(!acp.courier_steers(), "a stopping turn takes no message");
+    acp.receive(reply(&first, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    assert!(!acp.courier_steers());
+
+    acp.command(Command::Slash {
+        command: "/compact".into(),
+    })
+    .unwrap();
+    acp.receive(update(&session, working.clone())).unwrap();
+    assert!(!acp.courier_steers(), "a slash command takes no message");
+    acp.command(Command::Interrupt).unwrap();
+    let compact = acp.turn.as_ref().unwrap().requests[0];
+    acp.receive(json!({"jsonrpc": "2.0", "id": compact,
+        "result": {"stopReason": "cancelled"}}))
+        .unwrap();
+
+    acp.command_for_run(
+        crate::model::RunId::new(),
+        send("the run's", PromptMode::Send),
+    )
+    .unwrap();
+    acp.receive(update(&session, working)).unwrap();
+    assert!(!acp.courier_steers(), "a run's turn takes no message");
+}
+
 #[test]
 fn an_image_is_sent_inline_only_to_an_agent_that_reads_them() {
     crate::chat::attachment_assets::with_test_image(|attachment| {

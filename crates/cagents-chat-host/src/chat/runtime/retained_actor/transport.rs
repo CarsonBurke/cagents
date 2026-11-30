@@ -1848,7 +1848,7 @@ impl RemoteActor {
             if resident.ready && !state.ready {
                 updates.push(Update::Ready);
             }
-            if resident.idle
+            if (resident.idle || resident.steers_courier)
                 && self
                     .0
                     .notified_prompt_revision
@@ -3543,8 +3543,7 @@ impl Server {
         let work_hold = state.work_hold();
         let background_tasks = state.background_tasks;
         let queued_input = !state.queued_messages.is_empty();
-        let steers_courier =
-            super::super::accepts_courier_steer(&state) && self.actor.can_admit_work();
+        let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
         let compact = state.capabilities.compact;
         let prompt_eligible = super::super::accepts_prompt(&state) && self.actor.can_admit_work();
         use crate::notifications::Kind;

@@ -29,6 +29,8 @@ struct GatedAdapter {
     fail_after_input: bool,
     compact_supported: bool,
     compaction_pending: bool,
+    /// Whether the running turn takes a courier's steer as it is sent.
+    steerable: bool,
 }
 
 impl Adapter for GatedAdapter {
@@ -118,12 +120,16 @@ impl Adapter for GatedAdapter {
                 )])],
                 "dequeued" => vec![Event::QueueChanged(Vec::new())],
                 // An agent that takes messages mid-turn, as ACP's
-                // Antigravity, Claude and Codex can.
-                "steerable" => vec![Event::Capabilities(chat::Capabilities {
-                    compact: self.compact_supported,
-                    steer: true,
-                    ..Default::default()
-                })],
+                // Antigravity does, and one that holds a steer in the
+                // person's queue until it admits it, as Claude does.
+                "steerable" | "steer-held" => {
+                    self.steerable = model == "steerable";
+                    vec![Event::Capabilities(chat::Capabilities {
+                        compact: self.compact_supported,
+                        steer: true,
+                        ..Default::default()
+                    })]
+                }
                 _ => return Err("unknown fixture state".into()),
             },
             Command::Prompt {
@@ -178,6 +184,10 @@ impl Adapter for GatedAdapter {
 
     fn compaction_pending(&self) -> bool {
         self.compaction_pending
+    }
+
+    fn courier_steers(&self) -> bool {
+        self.steerable
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
@@ -259,6 +269,7 @@ impl RequestRaceFixture {
             fail_after_input,
             compact_supported,
             compaction_pending: false,
+            steerable: false,
         };
         let mut initial = adapter.initialize().unwrap();
         // Follow real preflight. Its cfg(test) Store owns a unique private
@@ -667,14 +678,21 @@ fn removing_the_persons_last_queued_message_announces_the_idle_conversation() {
 fn courier_steers_only_a_running_turn_its_agent_takes_messages_into() {
     let mut fixture = RequestRaceFixture::new();
     fixture.set_state("busy");
-    // An agent that cannot be steered keeps the message for its next turn.
-    assert_eq!(fixture.handle.courier_entry(), None);
-    refused(
-        fixture
-            .handle
-            .try_courier_prompt("into the turn".into(), CourierEntry::Steer),
-    );
+    // An agent that cannot be steered keeps the message for its next turn,
+    // and so does one that would hold it in the person's queue.
+    for state in ["busy", "steer-held"] {
+        fixture.set_state(state);
+        assert_eq!(fixture.handle.courier_entry(), None, "{state}");
+        refused(
+            fixture
+                .handle
+                .try_courier_prompt("into the turn".into(), CourierEntry::Steer),
+        );
+    }
+    // The turn coming to take messages wakes the courier.
+    let announced = fixture.prompt_available_count();
     fixture.set_state("steerable");
+    assert_eq!(fixture.prompt_available_count(), announced + 1);
     assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
     // The courier is told how it arrives: a busy turn starts no prompt.
     refused(
@@ -698,7 +716,11 @@ fn courier_steers_only_a_running_turn_its_agent_takes_messages_into() {
             .handle
             .try_courier_prompt("ahead of the person".into(), CourierEntry::Steer),
     );
+    // The provider taking what the person queued, mid-turn, wakes it again.
+    let announced = fixture.prompt_available_count();
     fixture.set_persons_queue(false);
+    assert_eq!(fixture.prompt_available_count(), announced + 1);
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
     fixture.set_state("waiting");
     assert_eq!(fixture.handle.courier_entry(), None);
     refused(

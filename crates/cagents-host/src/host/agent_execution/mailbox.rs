@@ -5,11 +5,12 @@
 //! recipient decides what to do with it, as with any prompt.
 //!
 //! The courier gives a message to an idle conversation as a prompt. A busy
-//! one whose agent takes messages mid-turn has it steered into the running
-//! turn, as the person's own steered message would be, so an agent that
-//! works one turn for hours still hears from other sessions while it works.
-//! A busy one whose agent cannot be steered, or whose turn answers a
-//! correlated run, receives it after its turn. Either way the courier never
+//! one whose agent takes a steered message into its turn as it is sent, as
+//! Antigravity's does, has it steered into the running turn, as the person's
+//! own steered message would be, so an agent that works one turn for hours
+//! still hears from other sessions while it works. A busy one whose agent
+//! takes no such steer, or whose turn answers a correlated run, receives it
+//! after its turn. Either way the courier never
 //! answers a question meant for the user, and it acts as an execution
 //! client, not as a person, so delivering never takes over a delegated
 //! agent. Sending hands the message over at once where it can, so the

@@ -517,6 +517,9 @@ struct Inner {
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
     compaction_pending: Arc<AtomicBool>,
+    /// Whether the courier may steer messages into the running turn, as the
+    /// actor last published it; see [`Actor::publish_activity`].
+    courier_steerable: Arc<AtomicBool>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     visible: Arc<AtomicBool>,
     observe_next: Arc<AtomicBool>,
@@ -912,6 +915,7 @@ impl LocalHandle {
         let agent_addresses = AgentAddresses::default();
         let prompt_cache = PromptCache::default();
         let compaction_pending = Arc::new(AtomicBool::new(false));
+        let courier_steerable = Arc::new(AtomicBool::new(false));
         let compaction_receipts = Arc::new(Mutex::new(CompactionReceipts::default()));
         let preserve_native = Arc::new(AtomicBool::new(false));
         let release_native = Arc::new(AtomicBool::new(false));
@@ -930,6 +934,7 @@ impl LocalHandle {
             agent_addresses: agent_addresses.clone(),
             prompt_cache: prompt_cache.clone(),
             compaction_pending: compaction_pending.clone(),
+            courier_steerable: courier_steerable.clone(),
             compaction_receipts: compaction_receipts.clone(),
             visible: visible.clone(),
             observe_next: observe_next.clone(),
@@ -992,6 +997,7 @@ impl LocalHandle {
                     agent_addresses,
                     prompt_cache,
                     compaction_pending,
+                    courier_steerable,
                     compaction_receipts,
                     tracked_compaction: None,
                     store,
@@ -1023,6 +1029,7 @@ impl LocalHandle {
                     ready: false,
                     prompt_available: false,
                     courier_available: false,
+                    courier_steers: false,
                     attention: TurnAttention::default(),
                     execution: execution::Tracker::default(),
                     attention_baselined: false,
@@ -2192,8 +2199,13 @@ impl LocalHandle {
         } else if accepts_courier(&state) {
             Some(CourierEntry::Prompt)
         } else {
-            accepts_courier_steer(&state).then_some(CourierEntry::Steer)
+            self.courier_steerable().then_some(CourierEntry::Steer)
         }
+    }
+
+    /// Whether the actor last published that the courier may steer.
+    pub(crate) fn courier_steerable(&self) -> bool {
+        self.0.courier_steerable.load(Ordering::Acquire)
     }
     /// Pending questions and approvals, read without loading the transcript.
     pub(crate) fn requests(&self) -> Vec<super::Request> {
@@ -3114,6 +3126,7 @@ struct Actor {
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
     compaction_pending: Arc<AtomicBool>,
+    courier_steerable: Arc<AtomicBool>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     tracked_compaction: Option<uuid::Uuid>,
     store: Arc<Mutex<Store>>,
@@ -3152,6 +3165,9 @@ struct Actor {
     prompt_available: bool,
     /// Whether the courier could start a turn when activity was last published.
     courier_available: bool,
+    /// Whether the courier could steer the running turn when activity was
+    /// last published.
+    courier_steers: bool,
     attention: TurnAttention,
     execution: execution::Tracker,
     attention_baselined: bool,
@@ -4145,9 +4161,9 @@ impl Actor {
                         // Steered into a turn that answers a correlated run,
                         // a message would change the reply its caller waits
                         // for.
-                        CourierEntry::Steer => (!accepts_courier_steer(&state)
-                            || self.execution.active().is_some())
-                        .then_some(COURIER_NOT_STEERABLE),
+                        CourierEntry::Steer => {
+                            (!self.courier_may_steer(&state)).then_some(COURIER_NOT_STEERABLE)
+                        }
                     };
                     drop(state);
                     if let Some(refusal) = refusal {
@@ -5100,6 +5116,16 @@ impl Actor {
             (self.notify)(Update::FailureChanged);
         }
     }
+    /// Whether the courier may steer messages into the running turn: the
+    /// snapshot allows it, the provider takes them into this turn as it is
+    /// given them, and the turn answers no correlated run, whose reply they
+    /// would change.
+    fn courier_may_steer(&self, state: &Snapshot) -> bool {
+        accepts_courier_steer(state)
+            && self.adapter.courier_steers()
+            && self.execution.active().is_none()
+    }
+
     fn publish_activity(&mut self) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         // Evaluate after the whole provider frame, including any children or
@@ -5133,6 +5159,15 @@ impl Actor {
         let courier_available = prompt_available && state.queued_messages.is_empty();
         let courier_released = courier_available && !self.courier_available;
         self.courier_available = courier_available;
+        // A running turn can come to take messages with no change of
+        // activity: what the person queued is taken, a question is
+        // answered, or a correlated run's reply is sent.
+        let courier_steers =
+            !compacting && !self.stop.load(Ordering::Acquire) && self.courier_may_steer(&state);
+        self.courier_steerable
+            .store(courier_steers, Ordering::Release);
+        let steer_released = courier_steers && !self.courier_steers;
+        self.courier_steers = courier_steers;
         drop(state);
         let baselined = std::mem::replace(&mut self.attention_baselined, true);
         let activity_changed = activity != self.activity;
@@ -5165,7 +5200,7 @@ impl Actor {
             // retained actor, one process per Claude conversation.
             self.reclaim_idle_frame_buffer();
         }
-        if became_available || courier_released {
+        if became_available || courier_released || steer_released {
             (self.notify)(Update::PromptAvailable);
         }
         if let Some(previous) = &mut self.followed_generation
