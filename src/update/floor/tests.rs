@@ -61,6 +61,8 @@ struct FakeSource {
     final_queue_empty: bool,
     interrupt_polls: usize,
     never_confirm_interrupts: bool,
+    /// What remains pending waits for background agents nothing stops.
+    background_wait: bool,
     interrupt_pending: Vec<TerminalId>,
     change_after_interrupt: bool,
     cancel_on_interrupt: Option<PathBuf>,
@@ -219,6 +221,13 @@ impl FloorSource for FakeSource {
             assert!(confirmation::cancel_at(state, &job.id)?);
         }
         Ok(())
+    }
+    fn waiting_for_background(&self, pending: &[TerminalId]) -> Vec<TerminalId> {
+        if self.background_wait {
+            pending.to_vec()
+        } else {
+            Vec::new()
+        }
     }
     fn pending_interrupts(&mut self) -> Result<Vec<TerminalId>, UpdateError> {
         if self.never_confirm_interrupts || self.interrupt_polls > 0 {
@@ -536,6 +545,7 @@ fn fixture() -> FakeSource {
         queue_census: None,
         final_queue_empty: false,
         interrupt_polls: 0,
+        background_wait: false,
         never_confirm_interrupts: false,
         interrupt_pending: Vec::new(),
         change_after_interrupt: false,
@@ -1033,6 +1043,52 @@ fn unconfirmed_interrupt_times_out_before_prepare_and_keeps_panes_running() {
         confirmation::cancel_at(path, &current_job.id).unwrap(),
         "preparation did not revoke cancellation"
     );
+}
+
+/// Once the windows are saved, the update does not wait out background agents
+/// it cannot stop: it gives up after the interrupt bound, names the
+/// conversation and says how to go on, rather than calling them stuck.
+#[test]
+fn unstoppable_background_agents_are_named_when_the_interrupt_bound_passes() {
+    for background_wait in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let (mut source, _) = interrupt_fixture();
+        source.never_confirm_interrupts = true;
+        source.background_wait = background_wait;
+        let preview = source.preview.clone();
+        let mut current_job = job(path);
+        let started = Instant::now();
+        let error = settle_interrupts(
+            path,
+            &mut current_job,
+            preview,
+            &mut source,
+            Duration::from_millis(50),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            error.contains("nothing was changed in the installation"),
+            "{error}"
+        );
+        assert_eq!(
+            error.contains("still has background tasks the update cannot stop"),
+            background_wait,
+            "{error}"
+        );
+        assert_eq!(
+            error.contains("Stop those tasks from the conversation's tab"),
+            background_wait,
+            "{error}"
+        );
+        assert_eq!(
+            error.contains("did not stop in time"),
+            !background_wait,
+            "{error}"
+        );
+    }
 }
 
 #[test]

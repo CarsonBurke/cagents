@@ -3784,8 +3784,11 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
                         title: None,
                     },
                     Event::Ready(true),
+                    // As Claude's: its interrupt takes background tasks,
+                    // and it stops each one on its own.
                     Event::Capabilities(chat::Capabilities {
                         interrupt_stops_background: true,
+                        stop_subagent: true,
                         ..Default::default()
                     }),
                     Self::task("first", ToolStatus::Running),

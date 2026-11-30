@@ -47,6 +47,15 @@ pub struct ReviewInventory {
     pub names: BTreeMap<TerminalId, PaneLabel>,
     #[serde(default, rename = "review_details")]
     pub details: ReviewDetails,
+    /// Each conversation's live background subagents as a person knows
+    /// them, by the IDs its impact lists, so the review can name what an
+    /// interruption stops. Display only: consent binds the IDs.
+    #[serde(
+        default,
+        rename = "subagent_names",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub subagents: BTreeMap<TerminalId, BTreeMap<String, crate::chat::HeldSubagent>>,
 }
 
 /// Saved panes absent from the live service still belong in the review.

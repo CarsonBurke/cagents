@@ -1932,7 +1932,9 @@ confirmation with a daemon preview, waiting for idle after confirmation
 update with its popover), or ended (`Failed` or `Cancelled`) with no
 confirmation, to show how a review ended. Replace the waiting job with one
 whose sessions resume instead of waiting to show the list shrinking at the
-next status poll. Decisions fail before looking up an
+next status poll. `tests/fixtures/update-review-background.json` is a review that
+interrupts a conversation with named background tasks and waits for one whose
+provider cannot stop its own. Decisions fail before looking up an
 installation. While the session runs, replace the blocked review with one whose
 blockers are empty and whose sessions continue to show the update becoming
 available at the next status poll, or with an ended one to show the window that

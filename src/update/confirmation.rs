@@ -518,7 +518,7 @@ pub(super) fn check_window_checkpoint(
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Approval {
     Required,
     Granted,
@@ -564,8 +564,16 @@ impl Review {
         }
     }
 
+    /// Once the person confirmed, the update holds new turns and goes on
+    /// while what it reports stays [covered](impact::Preview::covers) by
+    /// that answer, as every later step checks; until then, any change it
+    /// does not [preserve](impact::Preview::preserves_consent) is asked again.
     fn observe(&mut self, current: impact::Preview) {
-        if self.preview.preserves_consent(&current) {
+        let kept = match self.approval {
+            Approval::Granted => self.preview.covers(&current),
+            Approval::Required => self.preview.preserves_consent(&current),
+        };
+        if kept {
             if self.policy == impact::Policy::WhenIdle
                 && self
                     .preview
@@ -641,12 +649,25 @@ fn drain_expired(preview: &impact::Preview, limit: Duration, held: bool) -> Upda
     } else {
         format!("{minutes} minutes")
     };
+    // Updating again interrupts a turn, but not background tasks its
+    // provider cannot stop: those end from their own tabs.
+    let unstoppable = preview.daemon.as_ref().is_some_and(|daemon| {
+        daemon.sessions.iter().any(|session| {
+            session.disposition == impact::Disposition::WaitsForIdle
+                && session.reason == impact::SessionCause::BackgroundUnstoppable
+        })
+    });
     invalid(format!(
-        "Update not installed after waiting {waited}; {finishing}. Nothing was interrupted{}. Update again to interrupt them, or once they finish.",
+        "Update not installed after waiting {waited}; {finishing}. Nothing was interrupted{}. {}",
         if held {
             ", and work held for the update is sent now"
         } else {
             ""
+        },
+        if unstoppable {
+            "Stop the background tasks it waited for from their tabs, then update again."
+        } else {
+            "Update again to interrupt them, or once they finish."
         }
     ))
 }
@@ -1155,6 +1176,37 @@ mod tests {
         );
     }
 
+    /// While a confirmed interruption waits for other conversations, the turn
+    /// it stops may start background tasks or end and leave some behind.
+    /// Both are what the person agreed to stop or wait for, so the update
+    /// goes on rather than asking again or letting the review expire; an
+    /// unanswered review of the same change is asked again.
+    #[test]
+    fn a_confirmed_interruption_keeps_its_approval_through_background_changes() {
+        let mut reviewed = working_preview();
+        let daemon = reviewed.daemon.as_mut().unwrap();
+        daemon.policy = impact::Policy::Interrupt;
+        daemon.sessions[0].disposition = impact::Disposition::Interrupted;
+        let mut spawned = reviewed.clone();
+        spawned.daemon.as_mut().unwrap().sessions[0]
+            .interrupted_subagents
+            .push("Started after the review".into());
+        let mut left = reviewed.clone();
+        let session = &mut left.daemon.as_mut().unwrap().sessions[0];
+        session.disposition = impact::Disposition::WaitsForIdle;
+        session.reason = impact::SessionCause::BackgroundUnstoppable;
+        for current in [spawned, left] {
+            for approval in [Approval::Granted, Approval::Required] {
+                let mut review = Review::new(impact::Policy::Interrupt, reviewed.clone(), approval);
+                let nonce = review.nonce.clone();
+                review.observe(current.clone());
+                assert_eq!(review.approval, approval);
+                assert_eq!(review.nonce == nonce, approval == Approval::Granted);
+                assert_eq!(review.preview, current);
+            }
+        }
+    }
+
     #[test]
     fn a_new_interruption_warning_renews_the_nonce_and_keeps_the_idle_approval() {
         let mut current = working_preview();
@@ -1247,6 +1299,15 @@ mod tests {
         assert!(
             unheld.contains("Nothing was interrupted. Update again to interrupt them"),
             "a wait that held nothing does not claim to send held work: {unheld}"
+        );
+        let mut waits = working_preview();
+        waits.daemon.as_mut().unwrap().sessions[0].reason =
+            impact::SessionCause::BackgroundUnstoppable;
+        let unstoppable = drain_expired(&waits, DRAIN_LIMIT, false).to_string();
+        assert!(
+            unstoppable.contains("Stop the background tasks it waited for from their tabs")
+                && !unstoppable.contains("to interrupt them"),
+            "{unstoppable}"
         );
     }
 

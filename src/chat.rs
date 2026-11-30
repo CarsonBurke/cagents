@@ -30,10 +30,8 @@ pub const NATIVE_HOLDER_START_IO_TIMEOUT: std::time::Duration = std::time::Durat
 pub mod client;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod skills;
-#[cfg(any(feature = "ui", feature = "host"))]
 mod work_hold;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub use work_hold::{Held, HeldSubagent, WorkHold};
+pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 
 /// Whether answering a request with `action` turns its work down rather than
 /// authorizing it.

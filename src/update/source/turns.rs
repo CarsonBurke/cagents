@@ -59,6 +59,9 @@ struct TurnActivity {
     parent_finished: bool,
     background: Vec<String>,
     interrupted: Vec<String>,
+    stops: crate::chat::BackgroundStops,
+    /// Its live background subagents as a person knows them, by ID.
+    named: BTreeMap<String, crate::chat::HeldSubagent>,
 }
 
 impl From<Snapshot> for TurnActivity {
@@ -68,6 +71,13 @@ impl From<Snapshot> for TurnActivity {
             .iter()
             .filter(|child| child.stopped_by_interrupt(&snapshot.capabilities))
             .map(|child| child.id.clone())
+            .collect();
+        let stops = crate::chat::BackgroundStops::of(&snapshot);
+        let named = snapshot
+            .subagents
+            .iter()
+            .filter(|child| child.background && child.is_live())
+            .map(|child| (child.id.clone(), crate::chat::HeldSubagent::of(child)))
             .collect();
         Self {
             generation: snapshot.generation,
@@ -79,21 +89,32 @@ impl From<Snapshot> for TurnActivity {
                 .map(|child| child.id)
                 .collect(),
             interrupted,
+            stops,
+            named,
         }
     }
 }
 
 impl TurnActivity {
-    fn review(&self, item: &mut impact::SessionImpact) {
+    /// `suspends` says whether the source stops this conversation's agent
+    /// run with its own suspension, which never takes a background subagent.
+    fn review(&self, item: &mut impact::SessionImpact, suspends: bool) {
         if item.disposition == impact::Disposition::Interrupted {
-            // Codex parent interruption spares background children. Disclose
-            // their exact IDs in this review before the updater can stop them
-            // individually to settle the conversation for a legacy prepare.
-            item.interrupted_subagents = self.background.clone();
-            if !self.background.is_empty() {
+            // The update stops these on its own, with the turn, or, as a
+            // Codex parent interruption spares them, one by one. Disclose
+            // their exact IDs here, and wait instead where it can't stop
+            // them, so a confirmed update never refuses for them.
+            if !self.stops.stoppable(suspends) {
+                item.disposition = impact::Disposition::WaitsForIdle;
+                item.reason = impact::SessionCause::BackgroundUnstoppable;
+                item.interrupted_subagents = Vec::new();
+                return;
+            }
+            item.interrupted_subagents = self.stops.subagents.clone();
+            if !self.stops.subagents.is_empty() && !item.reason.unconfirmed_agent_run() {
                 item.reason = impact::SessionCause::Detail(format!(
-                    "The active turn and {} running background subagent(s) will stop; background work will not resume automatically.",
-                    self.background.len()
+                    "Its current turn and {} stop; background work will not resume automatically.",
+                    impact::its_background_tasks(self.stops.subagents.len())
                 ));
             }
         } else if self.parent_finished && !self.background.is_empty() {
@@ -183,13 +204,24 @@ impl TurnReview {
             }
         }
         peer.verify(client.proof())?;
+        let suspension = client.protocol() >= crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL;
+        let mut named = BTreeMap::new();
         for item in &mut daemon.sessions {
             if let Some(observed) = self.observations.get(&item.id)
                 && item.kind == impact::SessionKind::NativeChat
             {
-                observed.activity.review(item);
+                let suspends = suspension && item.reason.unconfirmed_agent_run();
+                observed.activity.review(item, suspends);
+                // A wait for tasks nothing stops names them all, so the
+                // person knows what to stop from their tabs.
+                if !item.interrupted_subagents.is_empty()
+                    || item.reason == impact::SessionCause::BackgroundUnstoppable
+                {
+                    named.insert(item.id, observed.activity.named.clone());
+                }
             }
         }
+        preview.labels.subagents = named;
         Ok(preview)
     }
 
@@ -326,7 +358,7 @@ mod tests {
             "old sources use the whole card's activity"
         );
         let mut impact = item();
-        TurnActivity::from(snapshot).review(&mut impact);
+        TurnActivity::from(snapshot).review(&mut impact, false);
         assert_eq!(impact.disposition, impact::Disposition::Blocked);
         assert_eq!(impact.identity, "exact-source-owner");
         assert_eq!(impact.interrupted_subagents, ["background-child"]);
@@ -350,7 +382,7 @@ mod tests {
         };
         snapshot.capabilities.interrupt_stops_background = true;
         let mut impact = item();
-        TurnActivity::from(snapshot).review(&mut impact);
+        TurnActivity::from(snapshot).review(&mut impact, false);
         assert_eq!(impact.disposition, impact::Disposition::WaitsForIdle);
         assert_eq!(impact.interrupted_subagents, ["background-child"]);
     }
@@ -372,7 +404,7 @@ mod tests {
                 ..Default::default()
             };
             let mut impact = item();
-            TurnActivity::from(snapshot).review(&mut impact);
+            TurnActivity::from(snapshot).review(&mut impact, false);
             assert_eq!(impact.disposition, impact::Disposition::WaitsForIdle);
             assert!(impact.interrupted_subagents.is_empty());
         }
@@ -390,7 +422,7 @@ mod tests {
             subagents: vec![child(ToolStatus::Running)],
             ..Default::default()
         })
-        .review(&mut impact);
+        .review(&mut impact, false);
         assert_eq!(impact.disposition, impact::Disposition::WaitsForIdle);
     }
 
@@ -402,7 +434,7 @@ mod tests {
             subagents: vec![child(ToolStatus::Succeeded)],
             ..Default::default()
         })
-        .review(&mut impact);
+        .review(&mut impact, false);
         assert_eq!(impact.disposition, impact::Disposition::WaitsForIdle);
         assert!(impact.interrupted_subagents.is_empty());
     }
@@ -411,13 +443,14 @@ mod tests {
     fn interruption_review_discloses_codex_children_that_parent_interrupt_spares() {
         let mut impact = item();
         impact.disposition = impact::Disposition::Interrupted;
-        TurnActivity::from(Snapshot {
+        let mut snapshot = Snapshot {
             ready: true,
             busy: true,
             subagents: vec![child(ToolStatus::Running)],
             ..Default::default()
-        })
-        .review(&mut impact);
+        };
+        snapshot.capabilities.stop_subagent = true;
+        TurnActivity::from(snapshot).review(&mut impact, false);
         assert_eq!(impact.disposition, impact::Disposition::Interrupted);
         assert_eq!(impact.interrupted_subagents, ["background-child"]);
         assert!(
@@ -427,6 +460,48 @@ mod tests {
                 .contains("background work will not resume")
         );
         assert_eq!(impact.identity, "exact-source-owner");
+    }
+
+    /// Where nothing the update sends stops a background subagent, the
+    /// review says the update waits for it, so the confirmed update never
+    /// refuses for it; an agent run the source suspends keeps its children.
+    #[test]
+    fn interruption_review_waits_for_background_work_nothing_can_stop() {
+        for (busy, with_turn, suspends) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let mut impact = item();
+            impact.disposition = impact::Disposition::Interrupted;
+            let mut snapshot = Snapshot {
+                ready: true,
+                busy,
+                subagents: vec![child(ToolStatus::Running)],
+                ..Default::default()
+            };
+            snapshot.capabilities.interrupt_stops_background = with_turn;
+            TurnActivity::from(snapshot).review(&mut impact, suspends);
+            assert_eq!(
+                impact.disposition,
+                impact::Disposition::WaitsForIdle,
+                "busy {busy}, with turn {with_turn}, suspends {suspends}"
+            );
+            assert_eq!(impact.reason, impact::SessionCause::BackgroundUnstoppable);
+            assert!(impact.interrupted_subagents.is_empty());
+        }
+        let mut impact = item();
+        impact.disposition = impact::Disposition::Interrupted;
+        let mut snapshot = Snapshot {
+            ready: true,
+            busy: true,
+            subagents: vec![child(ToolStatus::Running)],
+            ..Default::default()
+        };
+        snapshot.capabilities.interrupt_stops_background = true;
+        TurnActivity::from(snapshot).review(&mut impact, false);
+        assert_eq!(impact.disposition, impact::Disposition::Interrupted);
+        assert_eq!(impact.interrupted_subagents, ["background-child"]);
     }
 
     #[test]
@@ -624,7 +699,7 @@ mod tests {
         let mut observed =
             Observation::attach(&mut client, session.clone(), "issued-owner".into()).unwrap();
         let mut busy = item();
-        observed.activity.review(&mut busy);
+        observed.activity.review(&mut busy, false);
         assert_eq!(busy.disposition, impact::Disposition::WaitsForIdle);
         observed.refresh(&mut client, session.id).unwrap();
         assert_eq!(observed.activity.generation, 7);
@@ -632,7 +707,7 @@ mod tests {
         observed.refresh(&mut client, session.id).unwrap();
         assert_eq!(observed.activity.generation, 8);
         let mut ended = item();
-        observed.activity.review(&mut ended);
+        observed.activity.review(&mut ended, false);
         assert_eq!(ended.disposition, impact::Disposition::Blocked);
         assert_eq!(ended.interrupted_subagents, ["background-child"]);
         observed.refresh(&mut client, session.id).unwrap();

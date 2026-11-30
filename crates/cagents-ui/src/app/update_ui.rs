@@ -482,7 +482,11 @@ fn preview_details(preview: &crate::update::impact::Preview) -> String {
         preview_summary(preview)
     );
     if let Some(daemon) = &preview.daemon {
-        for session in daemon.sessions.iter().map(|session| session.review()) {
+        for session in daemon
+            .sessions
+            .iter()
+            .map(|session| preview.session_review(session))
+        {
             details.push_str(&format!(
                 "\n{} — {}\n{}\n",
                 session.title,
@@ -533,7 +537,7 @@ impl IdleWait<'_> {
         let mut rows: Vec<_> = self
             .sessions()
             .map(|session| {
-                let mut review = session.review();
+                let mut review = preview.session_review(session);
                 let stopped = preview.stopped.iter().find(|pane| pane.pane == session.id);
                 if let Some(stopped) = stopped {
                     review.reason.push(' ');
@@ -790,7 +794,7 @@ impl Cagents {
             rows.extend(
                 sessions
                     .into_iter()
-                    .map(|session| self.update_session_row(session, choosing_when)),
+                    .map(|session| self.update_session_row(preview, session, choosing_when)),
             );
             rows.extend(daemon.review_notices().into_iter().map(notice_body));
         }
@@ -876,6 +880,7 @@ impl Cagents {
     /// window is the one holding its tab.
     fn update_session_row<'a>(
         &self,
+        preview: &crate::update::impact::Preview,
         session: &crate::update::impact::SessionImpact,
         choosing_when: bool,
     ) -> Element<'a, Message> {
@@ -883,7 +888,7 @@ impl Cagents {
         let working = choosing_when
             && session.kind == SessionKind::NativeChat
             && session.disposition == Disposition::WaitsForIdle;
-        let review = session.review();
+        let review = preview.session_review(session);
         let mut header = vec![
             widget::selectable_text(review.title)
                 .size(design::TEXT_HEADING)
