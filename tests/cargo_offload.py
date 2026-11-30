@@ -3764,9 +3764,14 @@ class Trim(unittest.TestCase):
         unit_hash = "0123456789abcdef"
         fingerprint = written(profile / f".fingerprint/some-crate-{unit_hash}/example-demo", 4).parent
         executable = written(profile / f"examples/demo-{unit_hash}", 4)
-        uplifted = written(profile / "examples/demo", 4)
+        uplifted = profile / "examples/demo"
+        os.link(executable, uplifted)
+        # Of a unit an earlier sweep moved out, or that a build reads now.
+        unclaimed = written(profile / "examples/gone-fedcba9876543210", 4)
+        running = written(profile / "examples/kept-0011223344556677", 0)
         self.assertGreater(self.agent["sweep_dependencies"](str(self.slot), time.time() - 3 * 86400), 0)
-        self.assertEqual([path.exists() for path in (fingerprint, executable, uplifted)], [False, False, True])
+        self.assertEqual([path.exists() for path in (fingerprint, executable, uplifted, unclaimed, running)],
+                         [False, False, True, False, True])
 
     def test_from_cargo_1_100_a_stale_unit_directory_goes_whole(self):
         """Cargo 1.100 keeps each unit in <profile>/build/<package>/<hash>,

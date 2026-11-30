@@ -208,6 +208,10 @@ class BuildProfile:
     # rustc's scratch directories in deps/, recognized only for a caller
     # handling old build debris; see RUSTC_SCRATCH.
     scratch: tuple[Path, ...] = ()
+    # For such a caller too, outputs in examples/ named after a unit no
+    # fingerprint is left of: Cargo builds a unit again without one, so
+    # nothing reads them.
+    unclaimed: tuple[Path, ...] = ()
 
     @property
     def known_layout(self):
@@ -276,14 +280,20 @@ class BuildProfile:
                 elif output.suffix == ".d":
                     dependencies.append(output)
                 probe = probe or output
-            # An example's executable and dependency list, named after its
-            # unit; the uplifted copy beside them, and anything else there,
-            # belongs to no unit.
+            # An example's outputs, named after its unit; the uplifted copy
+            # beside them, and anything else there, belongs to no unit.
+            # Cargo makes no symbolic links there: one makes the layout
+            # unknown, as in deps/.
+            unclaimed = []
             for output in _entries(build / "examples", parents_checked=True):
                 match = EXAMPLE_OUTPUT.fullmatch(output.name.split(".", 1)[0])
-                matching = legacy_hashes.get(match[2], ()) if match else ()
-                if len(matching) == 1 and stat.S_ISREG(output.lstat().st_mode):
+                if not match or not stat.S_ISREG(output.lstat().st_mode):
+                    continue
+                matching = legacy_hashes.get(match[2], ())
+                if len(matching) == 1:
                     outputs[matching[0]].append(output)
+                elif not matching and allow_unfingerprinted and legacy:
+                    unclaimed.append(output)
 
             modern = False
             legacy_script_outputs = {}
@@ -365,7 +375,7 @@ class BuildProfile:
                 *orphaned_script_outputs, *(path for unit in units for path in unit.build_script_outputs))))
             layout = "mixed" if legacy and modern else "legacy" if legacy else "unit"
             return cls(target, build, layout, tuple(units), tuple(sorted(set(dependencies))),
-                       script_outputs, seed_parts, probe, tuple(scratch))
+                       script_outputs, seed_parts, probe, tuple(scratch), tuple(unclaimed))
         except (OSError, ValueError):
             return unknown
 

@@ -2,6 +2,7 @@
 """Private Cargo layout contracts using synthetic trees, never a compiler."""
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -230,14 +231,18 @@ class CargoBuildLayout(unittest.TestCase):
         fingerprint = self.write(self.build / f"debug/.fingerprint/some-crate-{unit_hash}/example-demo").parent
         executable = self.write(self.build / f"debug/examples/demo-{unit_hash}")
         listed = self.write(self.build / f"debug/examples/demo-{unit_hash}.d")
-        self.write(self.build / "debug/examples/demo")
-        self.write(self.build / "debug/examples/other-fedcba9876543210")
+        # What `cargo check` leaves of an example.
+        metadata = self.write(self.build / f"debug/examples/libdemo-{unit_hash}.rmeta")
+        os.link(executable, self.build / "debug/examples/demo")
+        unclaimed = self.write(self.build / "debug/examples/other-fedcba9876543210")
         (self.build / "debug/examples/rmetaAb12Cd").mkdir()
         for allow in (False, True):
             with self.subTest(allow_unfingerprinted=allow):
                 profile = self.directories.profile("debug", allow_unfingerprinted=allow)
-                self.assertEqual([unit.parts for unit in profile.units], [(fingerprint, executable, listed)])
+                self.assertEqual([unit.parts for unit in profile.units],
+                                 [(fingerprint, executable, listed, metadata)])
                 self.assertEqual(profile.units[0].dependency_lists, (listed,))
+                self.assertEqual(profile.unclaimed, (unclaimed,) if allow else ())
 
     def test_evicted_and_unfinished_units_do_not_hide_active_fingerprints(self):
         fingerprint, _, _, _ = self.modern()
