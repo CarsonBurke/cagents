@@ -512,8 +512,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 );
                 shell.capture_event();
             }
+            // The page's `key` is what the key means with the modifiers
+            // held, such as "A" with Shift; iced's `key` leaves them out.
             Event::Keyboard(keyboard::Event::KeyPressed {
-                key,
+                modified_key: key,
                 physical_key,
                 location,
                 modifiers,
@@ -548,7 +550,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 shell.capture_event();
             }
             Event::Keyboard(keyboard::Event::KeyReleased {
-                key,
+                modified_key: key,
                 physical_key,
                 location,
                 modifiers,
