@@ -664,6 +664,33 @@ fn with_placed_in(mut output: CommandOutput, placed: Option<PlacedIn>) -> Comman
     output
 }
 
+/// Names the permission mode cagents asked a new agent's provider for, on
+/// the line after the receipt, so that a caller sees a mode that will stop it
+/// for approval before it does. The provider may start it stricter, as Claude
+/// Code does in `default` when `auto` isn't available to it.
+fn with_permission_mode(mut output: CommandOutput) -> CommandOutput {
+    let spec = &output.data["agent"]["spec"];
+    let Ok(provider) = serde_json::from_value::<cagents::agent::Provider>(spec["provider"].clone())
+    else {
+        return output;
+    };
+    let line = match spec["permission_mode"].as_str() {
+        Some(mode) if cagents::agent_execution::permission::asks(provider, mode) == Some(true) => {
+            format!("Permission mode requested: {mode}, which asks for approval beyond it")
+        }
+        Some(mode) => format!("Permission mode requested: {mode}"),
+        None => format!(
+            "Permission mode requested: none, so {}'s configured default",
+            provider.label()
+        ),
+    };
+    output.human = match output.human.split_once('\n') {
+        Some((head, tail)) => format!("{head}\n{line}\n{tail}"),
+        None => format!("{}\n{line}", output.human),
+    };
+    output
+}
+
 fn with_placement_warning(mut output: CommandOutput, warning: Option<&str>) -> CommandOutput {
     if let Some(warning) = warning {
         // Keep the receipt first and the warning outside the agent's result.
@@ -1135,10 +1162,10 @@ pub(super) fn execute_with_context(
             };
             let output = submitted(&mut session, "agent.spawn", request, None, None, wait, show)?;
             let placed = placed_in(&mut session, &output, caller_view.as_ref());
-            Ok(with_placed_in(
+            Ok(with_permission_mode(with_placed_in(
                 with_placement_warning(output, placement_warning),
                 placed,
-            ))
+            )))
         }
         AgentCommand::Send {
             agent,
@@ -4982,6 +5009,38 @@ mod tests {
         );
         assert_eq!(output.human.split_once("\n\n").unwrap().1, "Actual result");
         assert_eq!(read_run(&output.human).unwrap().result, "Actual result");
+    }
+
+    #[test]
+    fn a_new_agent_s_permission_mode_follows_the_receipt() {
+        let accepted = |provider: &str, mode: Option<&str>| CommandOutput {
+            command: "agent.spawn",
+            data: json!({"agent": {"spec": {"provider": provider, "permission_mode": mode}}}),
+            human: "Accepted agent 1a2b3c4d run 5e6f7a8b\nNext: wait".into(),
+        };
+        let human = |provider, mode| with_permission_mode(accepted(provider, mode)).human;
+        let provider = |provider: cagents::agent::Provider| {
+            serde_json::to_value(provider)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let codex = provider(cagents::agent::Provider::Codex);
+        assert_eq!(
+            human(&codex, Some("never/danger-full-access")),
+            "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode requested: never/danger-full-access\nNext: wait"
+        );
+        assert_eq!(
+            human(&codex, Some("on-request/workspace-write")),
+            "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode requested: on-request/workspace-write, which asks for approval beyond it\nNext: wait"
+        );
+        assert_eq!(
+            human(&codex, None),
+            "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode requested: none, so Codex's configured default\nNext: wait"
+        );
+        let run = read_run(&human(&codex, Some("never/danger-full-access"))).unwrap();
+        assert_eq!(run.agent, "1a2b3c4d");
     }
 
     #[test]
