@@ -303,6 +303,16 @@ impl Relay {
         events
     }
 
+    /// What to poll for this stream. `poll` reports a hang-up whatever is
+    /// asked, so a socket wanting nothing is left out until it does, except
+    /// once its read side has ended, when a hang-up is how the far end
+    /// closing it entirely is seen.
+    fn pollfd(&self, outbound: &Outbound) -> libc::pollfd {
+        let events = self.events(outbound);
+        let watched = events != 0 || self.read_done;
+        pollfd(if watched { self.socket.as_raw_fd() } else { -1 }, events)
+    }
+
     fn receive(&mut self, payload: &[u8]) -> io::Result<()> {
         if self.inbound.len() + payload.len() > WINDOW {
             return Err(protocol("a stream sent beyond its credit"));
@@ -353,6 +363,12 @@ impl Relay {
             }
         }
         self.write_ready(stream, outbound)?;
+        if self.read_done && !self.write_done && revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            // Closed entirely at this end: nothing more can be written to it,
+            // so the other side's half ends too.
+            outbound.push(Kind::Close, stream, &[0]);
+            return Ok(true);
+        }
         Ok(self.read_done && self.write_done)
     }
 
@@ -489,7 +505,10 @@ fn check_hello(frame: &Frame) -> io::Result<()> {
     }
     let version = u16::from_be_bytes(frame.payload[HELLO.len()..].try_into().unwrap());
     if version != VERSION {
-        return Err(protocol(&format!("version {version}, not {VERSION}")));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("device multiplexing: version {version}, not {VERSION}"),
+        ));
     }
     Ok(())
 }
@@ -542,10 +561,7 @@ pub(super) fn serve(
             ),
             pollfd(wake_reader.as_raw_fd(), libc::POLLIN),
         ];
-        descriptors.extend(
-            ids.iter()
-                .map(|id| pollfd(relays[id].socket.as_raw_fd(), relays[id].events(&outbound))),
-        );
+        descriptors.extend(ids.iter().map(|id| relays[id].pollfd(&outbound)));
         poll(&mut descriptors, None)?;
         if descriptors[1].revents & (libc::POLLERR | libc::POLLHUP) != 0
             && outbound.bytes.is_empty()
@@ -557,7 +573,14 @@ pub(super) fn serve(
             input_done = fill(&mut input, &mut decoder)?;
             while let Some(frame) = decoder.next()? {
                 if !greeted {
-                    check_hello(&frame)?;
+                    match check_hello(&frame) {
+                        // The window read this side's hello too, and keeps a
+                        // stream per connection; nothing more is said.
+                        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                            return Ok(());
+                        }
+                        result => result?,
+                    }
                     greeted = true;
                     continue;
                 }
@@ -584,12 +607,20 @@ pub(super) fn serve(
                         );
                         // Each open on its own, since one may wait for the
                         // daemon to start.
-                        thread::Builder::new()
+                        let spawned = thread::Builder::new()
                             .name("cagents-bridge-open".into())
                             .spawn(move || {
                                 let _ = sender.send((stream, open()));
                                 let _ = (&wake).write(&[1]);
-                            })?;
+                            });
+                        if let Err(error) = spawned {
+                            opening.remove(&frame.stream);
+                            outbound.push(
+                                Kind::Refused,
+                                frame.stream,
+                                &Refusal::Failed(error.to_string()).encode(),
+                            );
+                        }
                     }
                     Kind::Ping => outbound.push(Kind::Pong, 0, &frame.payload),
                     Kind::Data | Kind::Credit | Kind::Eof | Kind::Close => {
@@ -646,7 +677,10 @@ pub(super) fn serve(
 /// The device side's session, from `cagents daemon bridge --multiplex`.
 pub fn serve_stdio() -> io::Result<()> {
     bridge_preflight()?;
-    let executable = std::env::current_exe()?;
+    // The command the window runs, as it would find it now: an upgrade that
+    // repoints a link to a new version is seen as well as one that replaces
+    // the file.
+    let executable = invoked_executable().map_or_else(std::env::current_exe, Ok)?;
     let identity = |path: &Path| {
         use std::os::unix::fs::MetadataExt;
         fs::metadata(path).map(|metadata| (metadata.dev(), metadata.ino()))
@@ -676,6 +710,18 @@ pub fn serve_stdio() -> io::Result<()> {
         }),
         move || identity(&executable).map_or(true, |current| current != installed),
     )
+}
+
+/// Where the name this process was started by leads: the path given, or the
+/// first match on `PATH` as the login shell found it.
+fn invoked_executable() -> Option<PathBuf> {
+    let invoked = PathBuf::from(std::env::args_os().next()?);
+    if invoked.components().count() > 1 {
+        return Some(invoked);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|directory| directory.join(&invoked))
+        .find(|candidate| candidate.is_file())
 }
 
 // ---------------------------------------------------------------------------
@@ -745,6 +791,11 @@ struct Session {
     connected: HashMap<u32, Connected>,
     /// The device asked for no new streams, or stopped answering pings.
     retiring: bool,
+    /// Streams this session was asked to open and that went to another
+    /// when it stopped answering; what it says of them later is moot.
+    moved: HashSet<u32>,
+    /// The device speaks another version of this protocol.
+    incompatible: bool,
     ping: Option<(u64, Instant)>,
     next_ping: Instant,
     output_done: bool,
@@ -785,6 +836,8 @@ impl Session {
             waiting: HashMap::new(),
             connected: HashMap::new(),
             retiring: false,
+            moved: HashSet::new(),
+            incompatible: false,
             ping: None,
             next_ping: Instant::now() + PING_INTERVAL,
             output_done: false,
@@ -793,7 +846,11 @@ impl Session {
 
     fn open(&mut self, id: u32, waiting: Waiting) {
         // The stream got as far as its session has.
-        let _ = waiting.status.session.set(self.status.clone());
+        *waiting
+            .status
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(self.status.clone());
         self.outbound.push(Kind::Open, id, &[]);
         self.waiting.insert(id, waiting);
     }
@@ -809,13 +866,19 @@ impl Session {
         let mut again = Vec::new();
         while let Some(frame) = self.decoder.next()? {
             if !self.greeted {
-                check_hello(&frame)?;
+                if let Err(error) = check_hello(&frame) {
+                    self.incompatible = error.kind() == io::ErrorKind::Unsupported;
+                    return Err(error);
+                }
                 self.greeted = true;
                 self.status.reach(Reached::BridgeStarted);
                 continue;
             }
             let id = frame.stream;
             match frame.kind {
+                Kind::Opened | Kind::Refused if self.moved.remove(&id) => {
+                    // Already closed here; the device ends its side.
+                }
                 Kind::Opened => {
                     let waiting = self
                         .waiting
@@ -915,7 +978,18 @@ impl Session {
             tracing::warn!(
                 "the device did not answer within {PING_DEADLINE:?}; new connections use another session"
             );
-            return self.waiting.drain().map(|(_, waiting)| waiting).collect();
+            let moved = self
+                .waiting
+                .drain()
+                .map(|(id, waiting)| {
+                    // Should the device answer after all, it closes the
+                    // daemon connection it opened for nobody.
+                    self.outbound.push(Kind::Close, id, &[0]);
+                    self.moved.insert(id);
+                    waiting
+                })
+                .collect();
+            return moved;
         }
         if self.greeted && self.ping.is_none() && now >= self.next_ping && !self.idle() {
             self.outbound.push(Kind::Ping, 0, &token.to_be_bytes());
@@ -925,56 +999,104 @@ impl Session {
         Vec::new()
     }
 
-    /// Ends the session: waits briefly for SSH to exit, and records what it
-    /// said on every connection still waiting for the device. Returns those
-    /// to send elsewhere when the device has no multiplexing.
-    fn finish(mut self, transport: &Transport) -> (Ended, Vec<Waiting>) {
-        let _ = self.link.input.flush();
-        drop(self.link.input);
-        let status = self.link.child.as_mut().and_then(|child| {
-            let deadline = Instant::now() + MASTER_EXIT_TIMEOUT;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Some(status),
-                    Ok(None)
-                        if Instant::now() < deadline && !transport.cancelled.is_cancelled() =>
-                    {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        break child.wait().ok();
-                    }
-                }
+    /// Ends the session: its input closes, so SSH and the device's bridge
+    /// exit, and what they said is read once they have, without holding up
+    /// the other sessions meanwhile.
+    fn end(self) -> Ending {
+        let Session {
+            link,
+            status,
+            stop_diagnostics,
+            diagnostics,
+            greeted,
+            waiting,
+            connected,
+            retiring,
+            incompatible,
+            ..
+        } = self;
+        let Link { input, child, .. } = link;
+        drop(input);
+        Ending {
+            child,
+            deadline: Instant::now() + MASTER_EXIT_TIMEOUT,
+            status,
+            stop_diagnostics,
+            diagnostics,
+            greeted,
+            retiring,
+            incompatible,
+            waiting: waiting.into_values().collect(),
+            connected: connected.into_values().collect(),
+        }
+    }
+}
+
+/// A session whose SSH is exiting. Its connections stay open until what it
+/// said is recorded on them, so a caller never sees the end first.
+struct Ending {
+    child: Option<std::process::Child>,
+    deadline: Instant,
+    status: Arc<StreamStatus>,
+    stop_diagnostics: Arc<Cancellation>,
+    diagnostics: Option<thread::JoinHandle<ForwardingDiagnostics>>,
+    greeted: bool,
+    retiring: bool,
+    incompatible: bool,
+    waiting: Vec<Waiting>,
+    connected: Vec<Connected>,
+}
+
+impl Ending {
+    /// SSH's exit, once it has exited or been stopped for taking too long;
+    /// `None` while it is still exiting.
+    fn exited(
+        &mut self,
+        now: Instant,
+        cancelled: bool,
+    ) -> Option<Option<std::process::ExitStatus>> {
+        let Some(child) = self.child.as_mut() else {
+            return Some(None);
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => Some(Some(status)),
+            Ok(None) if now < self.deadline && !cancelled => None,
+            _ => {
+                let _ = child.kill();
+                Some(child.wait().ok())
             }
-        });
+        }
+    }
+
+    /// Records what the session said on each connection it carried, and
+    /// ends them. Returns those to send elsewhere when the device has no
+    /// multiplexing for this computer.
+    fn finish(
+        mut self,
+        transport: &Transport,
+        exit: Option<std::process::ExitStatus>,
+    ) -> (Ended, Vec<Waiting>) {
         self.stop_diagnostics.cancel();
         let detail = self
             .diagnostics
             .take()
             .and_then(|worker| worker.join().ok())
             .unwrap_or_default();
-        for (_, connected) in self.connected.drain() {
-            let _ = connected.relay.socket.shutdown(std::net::Shutdown::Both);
-            connected
-                .status
-                .awaiting
-                .store(false, std::sync::atomic::Ordering::Release);
+        if !transport.cancelled.is_cancelled()
+            && (self.incompatible || unsupported(exit, &detail, self.greeted))
+        {
+            for connected in self.connected {
+                end_connected(connected, None);
+            }
+            return (Ended::Unsupported, self.waiting);
         }
-        let waiting = self
-            .waiting
-            .drain()
-            .map(|(_, waiting)| waiting)
-            .collect::<Vec<_>>();
-        if transport.cancelled.is_cancelled() {
-            return (Ended::Failed, Vec::new());
+        let failure = session_failure(transport, &self.status, exit, &detail, self.greeted);
+        // Connections already open lost their daemon with the session, and
+        // say why as a stream of their own would have.
+        for connected in self.connected {
+            end_connected(connected, Some(&failure));
         }
-        let unsupported = unsupported(status, &detail, self.greeted);
-        if unsupported {
-            return (Ended::Unsupported, waiting);
-        }
-        let failure = session_failure(transport, &self.status, status, &detail, self.greeted);
-        for waiting in waiting {
+        for waiting in self.waiting {
             *waiting
                 .status
                 .failure
@@ -988,6 +1110,24 @@ impl Session {
         }
         (Ended::Failed, Vec::new())
     }
+}
+
+fn end_connected(connected: Connected, failure: Option<&StreamFailure>) {
+    if let Some(failure) = failure {
+        let mut recorded = connected
+            .status
+            .failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if recorded.diagnostic.is_none() {
+            recorded.diagnostic = failure.diagnostic.clone();
+        }
+    }
+    connected
+        .status
+        .awaiting
+        .store(false, std::sync::atomic::Ordering::Release);
+    let _ = connected.relay.socket.shutdown(std::net::Shutdown::Both);
 }
 
 /// Whether a session ended because the device's cagents knows no
@@ -1044,6 +1184,7 @@ pub(super) fn run(
     mut accept: impl FnMut(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>,
 ) {
     let mut sessions: Vec<Session> = Vec::new();
+    let mut ending: Vec<Ending> = Vec::new();
     let mut legacy: Vec<thread::JoinHandle<()>> = Vec::new();
     // Per-connection streams until then, after a device without
     // multiplexing; it is tried again in case the device was updated.
@@ -1079,6 +1220,38 @@ pub(super) fn run(
         if unsupported_until.is_some_and(|until| now >= until) {
             unsupported_until = None;
         }
+        // Waits that have passed no longer hold anything back.
+        if accept_after.is_some_and(|after| now >= after) {
+            accept_after = None;
+        }
+        if start_after.is_some_and(|after| now >= after) {
+            start_after = None;
+        }
+        // Sessions whose SSH has exited say why, and their connections end.
+        let mut index = 0;
+        while index < ending.len() {
+            let Some(exit) = ending[index].exited(now, false) else {
+                index += 1;
+                continue;
+            };
+            let session = ending.swap_remove(index);
+            let counts = !session.greeted && !session.retiring;
+            match session.finish(&transport, exit) {
+                (Ended::Unsupported, waiting) => {
+                    tracing::info!(
+                        device = transport.device.name,
+                        "the device's cagents has no multiplexing; using a stream per connection"
+                    );
+                    unsupported_until = Some(now + MULTIPLEX_RETRY);
+                    queued.extend(waiting);
+                }
+                (Ended::Failed, _) if counts => {
+                    failures = failures.saturating_add(1);
+                    start_after = Some(now + session_backoff(failures));
+                }
+                (Ended::Failed, _) => {}
+            }
+        }
         for session in &mut sessions {
             queued.extend(session.keepalive(now, next_token));
             next_token += 1;
@@ -1099,19 +1272,19 @@ pub(super) fn run(
                     Ok(session) => sessions.push(session),
                     Err(error) => {
                         tracing::warn!(device = transport.device.name, %error, "could not start SSH to the device");
-                        let status = transport.begin_stream(None, false);
-                        status
-                            .failure
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .diagnostic = Some(format!(
-                            "Could not start SSH to {}: {error}",
-                            transport.device.host
-                        ));
-                        status
-                            .awaiting
-                            .store(false, std::sync::atomic::Ordering::Release);
+                        let diagnostic =
+                            format!("Could not start SSH to {}: {error}", transport.device.host);
                         for waiting in queued.drain(..) {
+                            waiting
+                                .status
+                                .failure
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .diagnostic = Some(diagnostic.clone());
+                            waiting
+                                .status
+                                .awaiting
+                                .store(false, std::sync::atomic::Ordering::Release);
                             let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
                         }
                         failures = failures.saturating_add(1);
@@ -1163,25 +1336,30 @@ pub(super) fn run(
             ));
             layout.push((index, Slot::Input));
             for (&id, connected) in &session.connected {
-                descriptors.push(pollfd(
-                    connected.relay.socket.as_raw_fd(),
-                    connected.relay.events(&session.outbound),
-                ));
+                descriptors.push(connected.relay.pollfd(&session.outbound));
                 layout.push((index, Slot::Stream(id)));
             }
         }
-        let mut wake = [accept_after, start_after]
+        // Only what is still ahead: a deadline that has passed would wake
+        // this at once, over and over.
+        let mut wake = accept_after
             .into_iter()
-            .flatten()
+            .chain(start_after.filter(|_| !queued.is_empty()))
             .chain(
                 sessions
                     .iter()
-                    .filter(|session| !session.idle())
+                    .filter(|session| session.greeted && !session.retiring && !session.idle())
                     .map(|session| {
                         session
                             .ping
                             .map_or(session.next_ping, |(_, sent)| sent + PING_DEADLINE)
                     }),
+            )
+            // SSH exiting can't be polled for; it is looked at shortly.
+            .chain(
+                ending
+                    .iter()
+                    .map(|session| session.deadline.min(now + Duration::from_millis(20))),
             )
             .min();
         if !queued.is_empty() && wake.is_none() {
@@ -1291,39 +1469,14 @@ pub(super) fn run(
             if !ended.contains(&index) {
                 continue;
             }
-            let session = sessions.remove(index);
-            let greeted = session.greeted;
-            let retired = session.retiring;
-            match session.finish(&transport) {
-                (Ended::Unsupported, waiting) => {
-                    tracing::info!(
-                        device = transport.device.name,
-                        "the device's cagents has no multiplexing; using a stream per connection"
-                    );
-                    unsupported_until = Some(Instant::now() + MULTIPLEX_RETRY);
-                    for waiting in waiting {
-                        forward_legacy(&mut legacy, waiting.socket);
-                    }
-                }
-                (Ended::Failed, _) if !greeted && !retired => {
-                    failures = failures.saturating_add(1);
-                    start_after = Some(Instant::now() + session_backoff(failures));
-                }
-                (Ended::Failed, _) => {}
-            }
+            ending.push(sessions.remove(index).end());
         }
     }
     transport.cancelled.cancel();
     drop(listener);
-    for session in sessions {
-        if let Some(mut child) = session.link.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        session.stop_diagnostics.cancel();
-        if let Some(worker) = session.diagnostics {
-            join_bounded(worker, MASTER_EXIT_TIMEOUT);
-        }
+    for mut session in sessions.into_iter().map(Session::end).chain(ending) {
+        let exit = session.exited(Instant::now(), true);
+        session.finish(&transport, exit.flatten());
     }
     let deadline = Instant::now() + MASTER_EXIT_TIMEOUT;
     for worker in legacy {
@@ -1344,7 +1497,7 @@ enum Slot {
 fn session_backoff(failures: u32) -> Duration {
     Duration::from_millis(250)
         .saturating_mul(1 << failures.saturating_sub(1).min(5))
-        .min(Duration::from_secs(5))
+        .min(Duration::from_secs(1))
 }
 
 #[cfg(test)]

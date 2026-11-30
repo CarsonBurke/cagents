@@ -401,7 +401,7 @@ struct StreamStatus {
     /// The private master socket used by this stream, when multiplexing.
     control: Option<String>,
     /// The session this stream is carried on, whose progress is its own.
-    session: OnceLock<Arc<StreamStatus>>,
+    session: Mutex<Option<Arc<StreamStatus>>>,
     failure: Mutex<StreamFailure>,
 }
 #[derive(Clone, Default)]
@@ -451,9 +451,14 @@ impl StreamStatus {
     }
     fn reached(&self) -> Option<Reached> {
         let own = self.reached.load(std::sync::atomic::Ordering::Acquire);
-        let session = self.session.get().map_or(0, |session| {
-            session.reached.load(std::sync::atomic::Ordering::Acquire)
-        });
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(0, |session| {
+                session.reached.load(std::sync::atomic::Ordering::Acquire)
+            });
         match own.max(session) {
             1 => Some(Reached::LoggedIn),
             2 => Some(Reached::BridgeStarted),

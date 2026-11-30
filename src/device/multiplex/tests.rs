@@ -368,3 +368,104 @@ fn a_device_that_stops_answering_gives_its_waiting_connections_to_another_sessio
         started.elapsed()
     );
 }
+
+/// Between the device and this computer, a link whose answers can be held
+/// back, as over a connection that stalls and then recovers.
+fn stalling(link: Link, held: Arc<std::sync::atomic::AtomicBool>) -> Link {
+    let (relayed, window_output) = UnixStream::pair().unwrap();
+    let mut output = link.output;
+    thread::spawn(move || {
+        let mut relayed = relayed;
+        let mut buffer = [0u8; 4096];
+        loop {
+            let count = match output.read(&mut buffer) {
+                Ok(0) | Err(_) => return,
+                Ok(count) => count,
+            };
+            while held.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if relayed.write_all(&buffer[..count]).is_err() {
+                return;
+            }
+        }
+    });
+    Link {
+        output: file(window_output),
+        ..link
+    }
+}
+
+/// A session that stalled long enough for its waiting connection to open
+/// elsewhere keeps the connections it carried once it answers again.
+#[test]
+fn a_session_that_recovers_keeps_its_connections() {
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stalled = held.clone();
+    let bridge = Bridge::start(move |session| {
+        let link = device(Arc::new(echo_daemon), false);
+        if session == 0 {
+            stalling(link, stalled.clone())
+        } else {
+            link
+        }
+    });
+    let mut first = bridge.connect();
+    round_trip(&mut first, b"before the stall");
+    held.store(true, Ordering::SeqCst);
+    let mut second = bridge.connect();
+    round_trip(&mut second, b"opened on another session");
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+    held.store(false, Ordering::SeqCst);
+    // The device's late answer for the moved connection is set aside.
+    thread::sleep(Duration::from_millis(200));
+    round_trip(&mut first, b"after the stall");
+}
+
+/// A device speaking another version of the protocol is not spoken to in
+/// it; the window keeps a stream per connection for that device.
+#[test]
+fn a_device_speaking_another_version_is_left_to_a_stream_per_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let transport = transport(directory.path());
+    let connect: Arc<Connect> = Arc::new(|_: &Transport| {
+        let (window_input, _device_input) = UnixStream::pair().unwrap();
+        let (mut device_output, window_output) = UnixStream::pair().unwrap();
+        let (_device_stderr, window_stderr) = UnixStream::pair().unwrap();
+        let mut greeting = Outbound::default();
+        let mut payload = HELLO.to_vec();
+        payload.extend((VERSION + 1).to_be_bytes());
+        greeting.push(Kind::Hello, 0, &payload);
+        device_output
+            .write_all(&greeting.bytes.iter().copied().collect::<Vec<_>>())
+            .unwrap();
+        Ok(Link {
+            input: file(window_input),
+            output: file(window_output),
+            stderr: file(window_stderr),
+            child: None,
+        })
+    });
+    let mut session = Session::start(&transport, &*connect).unwrap();
+    let (_client, socket) = UnixStream::pair().unwrap();
+    session.open(
+        1,
+        Waiting {
+            socket,
+            status: transport.begin_stream(None, false),
+            retried: false,
+        },
+    );
+    let mut read = Err(io::ErrorKind::WouldBlock.into());
+    for _ in 0..100 {
+        read = session.read(&transport.device);
+        if read.is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(read.is_err());
+    let (ended, waiting) = session.end().finish(&transport, None);
+    assert!(matches!(ended, Ended::Unsupported));
+    assert_eq!(waiting.len(), 1);
+}
