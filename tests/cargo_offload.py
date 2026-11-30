@@ -2956,16 +2956,23 @@ class RemoteRun(unittest.TestCase):
     def test_a_hold_records_its_build_from_when_its_sources_were_last_sealed(self):
         with self.slots() as base:
             # Only a hold whose last build, of the sources last sealed, succeeded.
-            for kind, ended, recorded in (("hold:test-lib", "3 0", True), ("test:1", "3 0", False),
-                                          ("hold:test-lib", "3 101", False),
-                                          ("hold:test-lib", "2 0", False)):
-                with self.subTest(kind=kind, ended=ended):
+            # Nor without the slot's sources known, whose manifests it built.
+            for kind, ended, known, recorded in (
+                    ("hold:test-lib", "3 0", True, True), ("test:1", "3 0", True, False),
+                    ("hold:test-lib", "3 101", True, False), ("hold:test-lib", "2 0", True, False),
+                    ("hold:test-lib", "3 0", False, False)):
+                with self.subTest(kind=kind, ended=ended, known=known):
                     lease, lines = self.lease(base, slots=1, compiles="held", kind=kind)
                     leased = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
                     slot = Path(base, "slot-0")
                     (slot / "src/target").mkdir(exist_ok=True)
                     (slot / "sources-sealed").write_text(f"{leased['generation']} 3")
                     (slot / "last-build").write_text(f"{leased['generation']} {ended}")
+                    (slot / "src/Cargo.toml").write_text("[package]\n")
+                    if known:
+                        (slot / "synced-files").write_bytes(marshal.dumps({b"Cargo.toml": "m"}))
+                    else:
+                        (slot / "synced-files").unlink(missing_ok=True)
                     sealed = time.time() - 30
                     os.utime(slot / "sources-sealed", (sealed, sealed))
                     lease.stdin.close()
@@ -2974,6 +2981,7 @@ class RemoteRun(unittest.TestCase):
                     self.assertEqual("held" in built, recorded)
                     if recorded:
                         self.assertAlmostEqual(built["held"][0], sealed, delta=1)
+                        self.assertEqual(set(built["held"][1]), {"manifest:"})
                     # Its lease ended now, which counts as recent use.
                     self.assertAlmostEqual((slot / "released").stat().st_mtime, time.time(), delta=30)
                     (slot / "built-at").unlink(missing_ok=True)

@@ -1663,8 +1663,11 @@ def built_record(slot):
 def built_content(slot):
     """The digests of the slot's groups Cargo judges by content, as a build
     that ended now left them: each a single file, which Cargo may have
-    rewritten, as it does a lockfile."""
-    files = read_record(os.path.join(slot, SYNCED_FILES)) or {}
+    rewritten, as it does a lockfile. None when the slot's sources are not
+    known."""
+    files = read_record(os.path.join(slot, SYNCED_FILES))
+    if files is None:
+        return None
     root = os.fsencode(os.path.join(slot, "src"))
     digests = {}
     for group, names in group_members(files).items():
@@ -1680,9 +1683,13 @@ def built_content(slot):
 
 def record_built(slot, command, started, content):
     """Records that a build of `command` that started at `started`, with
-    the groups Cargo judges by content as `content`, finished."""
+    the groups Cargo judges by content as `content`, finished; with those
+    unknown, that what the slot built of it is."""
     built = built_record(slot)
-    built[command] = (started, content)
+    if content is None:
+        built.pop(command, None)
+    else:
+        built[command] = (started, content)
     write_record(os.path.join(slot, BUILT_AT), {
         "target": target_identity(slot, make=True),
         "built": dict(sorted(built.items(), key=lambda entry: entry[1][0])[-BUILT_KEPT:])})
