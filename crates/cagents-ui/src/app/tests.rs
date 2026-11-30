@@ -1050,6 +1050,64 @@ fn system_opener_failure_redaction_contract() {
 
 #[cfg(feature = "integrated-browser")]
 #[test]
+fn the_browser_answers_the_chords_its_toolbar_shows() {
+    use keyboard::key::{Named, NativeCode, Physical};
+    for (chord, _) in browser_chords() {
+        assert!(
+            settings::parse_shortcut(&chord).is_ok(),
+            "{chord} would show in a tooltip and never fire"
+        );
+    }
+    let card = CardId::new();
+    let press = |key: keyboard::Key, modifiers: keyboard::Modifiers| keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: Physical::Unidentified(NativeCode::Unidentified),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    };
+    let primary = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::LOGO
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let alt = keyboard::Modifiers::ALT;
+    let left = keyboard::Key::Named(Named::ArrowLeft);
+    let right = keyboard::Key::Named(Named::ArrowRight);
+    assert!(matches!(
+        browser_shortcut(card, &press(left.clone(), alt)),
+        Some(Message::BrowserBack(answered)) if answered == card
+    ));
+    assert!(matches!(
+        browser_shortcut(card, &press(right, alt)),
+        Some(Message::BrowserForward(_))
+    ));
+    assert!(matches!(
+        browser_shortcut(card, &press(keyboard::Key::Character("r".into()), primary)),
+        Some(Message::BrowserReload(_))
+    ));
+    assert!(matches!(
+        browser_shortcut(
+            card,
+            &press(
+                keyboard::Key::Named(Named::F5),
+                keyboard::Modifiers::empty()
+            )
+        ),
+        Some(Message::BrowserReload(_))
+    ));
+    assert!(matches!(
+        browser_shortcut(card, &press(keyboard::Key::Character("l".into()), primary)),
+        Some(Message::FocusBrowserAddress(_))
+    ));
+    // Shift selects by word in the address field and is not a browser chord.
+    assert!(browser_shortcut(card, &press(left, alt | keyboard::Modifiers::SHIFT)).is_none());
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
 fn reported_navigation_preserves_draft_until_submission() {
     let current = Url::parse("https://example.test/redirect").unwrap();
     let destination = Url::parse("https://destination.test/next").unwrap();
