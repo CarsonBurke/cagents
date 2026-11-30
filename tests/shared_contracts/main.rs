@@ -18,4 +18,3 @@ mod iced_tree_reconciliation;
 mod mobile_api_contract;
 mod repository_git_contract;
 mod repository_scale_contract;
-mod terminal_load_contract;

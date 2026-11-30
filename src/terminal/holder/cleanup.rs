@@ -101,10 +101,7 @@ pub fn authorize(proof: &HostSessionProof) -> Result<(), String> {
 /// The resident worker proved the exact holder and its terminal family gone.
 /// Remove its discovery under the current lease, leaving any replacement's
 /// socket and record alone. This produces no durable close receipt.
-pub(in crate::terminal) fn retire_lost_discovery(
-    expected: &Record,
-    proof: &HostSessionProof,
-) -> Result<(), String> {
+pub fn retire_lost_discovery(expected: &Record, proof: &HostSessionProof) -> Result<(), String> {
     use crate::daemon::holder_registry as registry;
     authorize(proof)?;
     let directory = super::directory()?;

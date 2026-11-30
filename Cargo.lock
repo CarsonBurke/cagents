@@ -1267,7 +1267,6 @@ dependencies = [
  "errno",
  "flate2",
  "getrandom 0.4.3",
- "ghostty-vt",
  "glob",
  "hmac 0.12.1",
  "iced_accessibility",
@@ -1282,7 +1281,6 @@ dependencies = [
  "p256",
  "percent-encoding",
  "png 0.18.1",
- "portable-pty",
  "postcard",
  "pulldown-cmark",
  "rusqlite",
@@ -1303,7 +1301,6 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "tungstenite",
- "unicode-casefold",
  "unicode-segmentation",
  "unicode-width",
  "url",
@@ -1418,6 +1415,7 @@ dependencies = [
  "ashpd 0.12.3",
  "cagents",
  "cagents-chat-host",
+ "cagents-terminal-host",
  "clap",
  "crossbeam-channel",
  "diesel",
@@ -1467,6 +1465,31 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "cagents-terminal-host"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "base64 0.22.1",
+ "cagents",
+ "crossbeam-channel",
+ "directories",
+ "ghostty-vt",
+ "libc",
+ "portable-pty",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-casefold",
+ "url",
+ "uuid",
 ]
 
 [[package]]

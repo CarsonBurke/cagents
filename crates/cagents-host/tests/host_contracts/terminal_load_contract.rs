@@ -1,5 +1,3 @@
-#![cfg(feature = "host")]
-
 use std::{
     collections::BTreeMap,
     ops::Deref,
@@ -11,10 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cagents::{
-    model::{LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession},
-    terminal::{TerminalConfig, TerminalEvent, TerminalHandle, TerminalWake},
-};
+use cagents::model::{LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession};
+use cagents_host::terminal::{TerminalConfig, TerminalEvent, TerminalHandle, TerminalWake};
 use crossbeam_channel::Receiver as EventReceiver;
 
 const FAILURE_GUARD: Duration = Duration::from_secs(5);

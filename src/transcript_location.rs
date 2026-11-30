@@ -123,11 +123,7 @@ fn open_in(
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn capture(
-    terminal: TerminalId,
-    path: &Path,
-    writer: &File,
-) -> Option<ValidatedTranscript> {
+pub fn capture(terminal: TerminalId, path: &Path, writer: &File) -> Option<ValidatedTranscript> {
     capture_in(&root().ok()?, terminal, path, writer)
 }
 

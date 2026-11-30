@@ -389,9 +389,7 @@ pub fn open_instance_epoch(boot: &BootId, first: bool) {
 /// launch can't go ahead: it could be recorded neither as a launch nor by
 /// closing the epoch, so the records would vouch for a lineage they miss.
 #[cfg(feature = "host")]
-pub(crate) fn record_instance_launch(
-    session: &crate::model::TerminalSession,
-) -> Result<(), String> {
+pub fn record_instance_launch(session: &crate::model::TerminalSession) -> Result<(), String> {
     if crate::test_binary::is_test_binary() {
         // Unit tests launch terminals without an instance of their own.
         return Ok(());

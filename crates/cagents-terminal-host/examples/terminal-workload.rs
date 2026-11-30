@@ -1,16 +1,9 @@
 //! Real PTY/backend workload with synthetic consumer demand, not a presentation benchmark.
-//! Run: cargo run --release --locked --no-default-features -p cagents --features host --example terminal-workload -- all
+//! Run: cargo run --release --locked --no-default-features -p cagents-terminal-host --example terminal-workload -- all
 //! `--emit MODE` is also a standalone output generator usable inside the native UI.
-
-#[cfg(not(feature = "host"))]
-fn main() {
-    eprintln!("terminal-workload requires --no-default-features --features host");
-    std::process::exit(2);
-}
 
 cagents::stamp_version!();
 
-#[cfg(feature = "host")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use cagents::{
         control::ControlClient,
@@ -288,7 +281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         callback,
                     )?)
                 } else {
-                    BenchTerminal::Local(cagents::terminal::TerminalHandle::spawn(
+                    BenchTerminal::Local(cagents_terminal_host::terminal::TerminalHandle::spawn(
                         session, config, callback,
                     )?)
                 },
@@ -470,7 +463,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(feature = "host")]
 fn cpu_ns() -> u64 {
     let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: clock_gettime initializes the writable timespec on success.
@@ -483,13 +475,11 @@ fn cpu_ns() -> u64 {
         .saturating_add(time.tv_nsec as u64)
 }
 
-#[cfg(feature = "host")]
 enum BenchTerminal {
-    Local(cagents::terminal::TerminalHandle),
+    Local(cagents_terminal_host::terminal::TerminalHandle),
     Hosted(cagents::terminal::HostedTerminalHandle),
 }
 
-#[cfg(feature = "host")]
 impl BenchTerminal {
     fn id(&self) -> Option<cagents::model::TerminalId> {
         match self {
@@ -544,10 +534,8 @@ impl BenchTerminal {
     }
 }
 
-#[cfg(feature = "host")]
 struct RawInput(libc::termios);
 
-#[cfg(feature = "host")]
 impl RawInput {
     fn start() -> std::io::Result<Self> {
         let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
@@ -566,7 +554,6 @@ impl RawInput {
     }
 }
 
-#[cfg(feature = "host")]
 impl Drop for RawInput {
     fn drop(&mut self) {
         // SAFETY: the saved settings remain initialized for the lifetime of self.
