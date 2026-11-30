@@ -55,9 +55,11 @@ mod tests {
 
     #[test]
     fn workspace_chords_follow_the_users_bindings() {
-        let mut shortcuts = KeyboardShortcuts::default();
-        shortcuts.review_next_change = vec!["Alt+N".to_owned(), "Alt+J".to_owned()];
-        shortcuts.review_next_unviewed.clear();
+        let shortcuts = KeyboardShortcuts {
+            review_next_change: vec!["Alt+N".to_owned(), "Alt+J".to_owned()],
+            review_next_unviewed: Vec::new(),
+            ..KeyboardShortcuts::default()
+        };
         let chords = EditorChords::workspace(&shortcuts);
         assert_eq!(chords.next_change.as_deref(), Some("Alt+N"));
         assert_eq!(

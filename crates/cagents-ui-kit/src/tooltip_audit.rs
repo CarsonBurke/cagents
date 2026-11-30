@@ -114,9 +114,9 @@ fn code_only(source: &str) -> String {
             index += 1;
             while index < bytes.len() && bytes[index] != b'"' {
                 let skip = if bytes[index] == b'\\' { 2 } else { 1 };
-                for blank in index..(index + skip).min(bytes.len()) {
-                    if code[blank] != b'\n' {
-                        code[blank] = b' ';
+                for byte in &mut code[index..(index + skip).min(bytes.len())] {
+                    if *byte != b'\n' {
+                        *byte = b' ';
                     }
                 }
                 index += skip;
