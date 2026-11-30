@@ -250,7 +250,7 @@ impl Content {
             }
             Self::Notice(notice) => {
                 let text = notice.data().body.shown(expanded);
-                if text.len() != 0 {
+                if !text.is_empty() {
                     builder.indexed(&item.id, &[2], text.plain(), text.plain_prefixes());
                 }
             }

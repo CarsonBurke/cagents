@@ -480,8 +480,40 @@ pub(super) fn recursive_quote_fixture(depth: usize) -> String {
 }
 
 #[cfg(test)]
+mod markdown_cost;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_of_cold_parsed_prose_styles_none_of_its_text() {
+        let source = "paragraph **λ linked [text](https://example.test)**\n\n![alt](image.png \"title\")\n\n".repeat(1024);
+        let content = markdown::Content::parse(&source);
+        let materialized = markdown::materialized_bytes();
+        let document = Document::snapshot(&content);
+        assert_eq!(
+            markdown::materialized_bytes(),
+            materialized,
+            "publishing cold prose must not style text"
+        );
+        assert_eq!(document.items().len(), content.items().len());
+        for (parsed, published) in content.items().iter().zip(document.items()) {
+            assert_eq!(
+                std::mem::discriminant(parsed),
+                std::mem::discriminant(published),
+                "publishing keeps the parsed shape"
+            );
+            if let (markdown::Item::Paragraph(parsed), markdown::Item::Paragraph(published)) =
+                (parsed, published)
+            {
+                assert!(
+                    markdown::census::shares_cold_spans(parsed, published),
+                    "a published paragraph shares its parsed spans, unstyled"
+                );
+            }
+        }
+    }
     #[test]
     fn real_recursive_quotes_prepare_aggregate_topology_and_flat_outline_on_worker() {
         let source = recursive_quote_fixture(8);

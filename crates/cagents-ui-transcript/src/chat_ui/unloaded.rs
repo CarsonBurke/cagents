@@ -30,14 +30,14 @@ const INSET: f32 = 24.0;
 
 /// The height of the space standing for `items` unloaded items, at an
 /// estimated `per_item` each.
-pub(super) fn height(items: u64, per_item: f32) -> f32 {
+pub fn height(items: u64, per_item: f32) -> f32 {
     if items == 0 {
         return 0.0;
     }
     (items as f32 * per_item / PERIOD).round().max(1.0) * PERIOD
 }
 
-pub(super) fn space<'a, Message: 'a>(height: f32) -> Element<'a, Message> {
+pub fn space<'a, Message: 'a>(height: f32) -> Element<'a, Message> {
     Element::new(Unloaded { height })
 }
 

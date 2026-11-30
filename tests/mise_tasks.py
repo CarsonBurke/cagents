@@ -24,11 +24,12 @@ CONFIG = ROOT / "mise.toml"
 SCRIPT = re.compile(r"\bscripts/[A-Za-z0-9_.-]+")
 LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "browser": {"browser-protocol-fixture"}, "editor": set(),
          "dictate": {"engine"}}
-# The application and its widget kit are packages of their own; the UI lanes
-# select both, and `ui` the shared library with them. The CLI and host also
+# The application, its widget kit and the chat pane's rendering leaves are
+# packages of their own; the UI lanes select all three, and `ui` the shared
+# library with them. The CLI and host also
 # select the shared library tests in their own lanes.
-PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit"},
-            "browser": {"cagents-ui", "cagents-ui-kit"},
+PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"},
+            "browser": {"cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
 
@@ -38,7 +39,7 @@ ALL_TARGETS = ('arg "[cargo_args]..." var=#true double_dash="required" default="
                'help="Cargo arguments, after --; they replace the default --all-targets"')
 NO_ARGUMENTS = 'arg "[unexpected]..." var=#true hide=#true'
 SENTINEL_LANES = {"cli": "cli", "host": "host", "daemon": "host", "ui": "ui", "app": "ui",
-                  "browser": "browser", "dictate": "dictate", "editor": "editor"}
+                  "browser": "browser", "dictate": "dictate", "editor": "editor", "transcript": "ui"}
 
 
 def load_sentinel():
@@ -296,7 +297,7 @@ class Behavior(unittest.TestCase):
         result = self.mise_run("test:ui", "--", "--lib", "app::chat ui", "--", "--exact")
         self.assertEqual(result.returncode, 0, result.stderr)
         lane = ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-ui",
-                "--package", "cagents-ui-kit", "--features", "cagents/ui"]
+                "--package", "cagents-ui-kit", "--package", "cagents-ui-transcript", "--features", "cagents/ui"]
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", *lane, "--lib", "app::chat ui", "--", "--exact"],
             # Narrowed, it then lints what its tests' build may have hidden.
@@ -337,7 +338,8 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("check:editor").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents-ui",
-             "--package", "cagents-ui-kit", "--features", "cagents-ui/browser-protocol-fixture",
+             "--package", "cagents-ui-kit", "--package", "cagents-ui-transcript",
+             "--features", "cagents-ui/browser-protocol-fixture",
              "--all-targets"],
             ["cargo-lane", "clippy", "--locked", "--package", "ceditor", "--bin=ceditor"],
         ])

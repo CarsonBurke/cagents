@@ -21,7 +21,7 @@ const CLOSE_INSET: f32 = 3.0;
 /// The focus ring's width and its gap outside the tile.
 const RING: f32 = 2.0;
 
-pub(super) struct Tile<'a, Message> {
+pub struct Tile<'a, Message> {
     id: widget::Id,
     /// The face, then the × button drawn over it.
     children: [Element<'a, Message>; 2],
@@ -35,7 +35,7 @@ pub(super) struct Tile<'a, Message> {
     on_redo: Option<Message>,
 }
 
-pub(super) fn tile<'a, Message: Clone + 'a>(
+pub fn tile<'a, Message: Clone + 'a>(
     id: widget::Id,
     face: impl Into<Element<'a, Message>>,
     close: impl Into<Element<'a, Message>>,
@@ -56,14 +56,14 @@ pub(super) fn tile<'a, Message: Clone + 'a>(
 
 impl<'a, Message> Tile<'a, Message> {
     /// What Click, Enter and Space do; a tile without it only removes.
-    pub(super) fn on_open(mut self, message: Option<Message>) -> Self {
+    pub fn on_open(mut self, message: Option<Message>) -> Self {
         self.on_open = message;
         self
     }
 
     /// What Ctrl+Z, and Ctrl+Shift+Z or Ctrl+Y, do while the tile has the
     /// keyboard; a chord without one is left to the workspace.
-    pub(super) fn on_history(mut self, undo: Option<Message>, redo: Option<Message>) -> Self {
+    pub fn on_history(mut self, undo: Option<Message>, redo: Option<Message>) -> Self {
         self.on_undo = undo;
         self.on_redo = redo;
         self
@@ -71,7 +71,7 @@ impl<'a, Message> Tile<'a, Message> {
 
     /// Shows the × as hover does: the composer's caret is on this
     /// attachment's reference.
-    pub(super) fn marked(mut self, marked: bool) -> Self {
+    pub fn marked(mut self, marked: bool) -> Self {
         self.marked = marked;
         self
     }

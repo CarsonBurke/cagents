@@ -163,6 +163,9 @@ if Path('broken-' + lane).exists():
         editor = self.origin / "crates/ceditor/Cargo.toml"
         editor.parent.mkdir(parents=True)
         editor.write_text('[package]\nname = "ceditor"\n')
+        transcript = self.origin / "crates/cagents-ui-transcript/Cargo.toml"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text('[package]\nname = "cagents-ui-transcript"\n')
         self.first = self.commit("baseline")
         self.command("git", "clone", "-q", str(self.origin), str(self.repo))
         gh = self.bin / "gh"
@@ -336,7 +339,7 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == earlier],
-                         ["cli", "host", "daemon", "ui", "dictate", "editor"])
+                         ["cli", "host", "daemon", "ui", "dictate", "editor", "transcript"])
 
     def test_commit_before_the_dictation_helper_skips_only_its_lane(self):
         self.tick()
@@ -345,7 +348,7 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == earlier],
-                         ["cli", "host", "daemon", "ui", "app", "browser", "editor"])
+                         ["cli", "host", "daemon", "ui", "app", "browser", "editor", "transcript"])
 
     def test_failure_is_reported_and_closed_issue_reopened_then_recovery_reported(self):
         self.tick()
@@ -1232,7 +1235,11 @@ class LaneSelectionTests(unittest.TestCase):
         lane = sentinel.LANES["browser"]
         self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui"}),
                          ["-p", "cagents-ui", "--features", "cagents-ui/browser-protocol-fixture"])
-        self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui", "cagents-ui-kit"}), lane)
+        self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui", "cagents-ui-kit"}),
+                         ["-p", "cagents-ui", "-p", "cagents-ui-kit",
+                          "--features", "cagents-ui/browser-protocol-fixture"])
+        self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"}),
+                         lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)
 

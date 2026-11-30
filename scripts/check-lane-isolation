@@ -35,6 +35,8 @@ FORBIDDEN = {
     "browser": {**GHOSTTY, **DAEMON, **CLI},
     # ceditor builds on the UI kit, never on the application above it.
     "editor": {**GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI},
+    # The transcript's leaves build and test beneath the application.
+    "transcript": {**GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI},
     "dictate": {**UI, **GHOSTTY, **SERVO, **DAEMON, **CLI},
 }
 

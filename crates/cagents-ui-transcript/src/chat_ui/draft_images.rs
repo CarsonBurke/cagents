@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 /// An image whose reference the draft no longer holds.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Detached {
+pub struct Detached {
     /// Where it stood among the attachments the moment it left, after any
     /// image that left before it.
     index: usize,
@@ -77,7 +77,7 @@ fn nearby(line: &str, column: usize) -> impl Iterator<Item = (Range<usize>, u64)
 /// detach an image still named elsewhere. The draft seeds these counts once;
 /// subsequent edits need only their changed bytes and the two edges.
 #[derive(Default)]
-pub(super) struct ReferenceCounts(HashMap<u64, usize>);
+pub struct ReferenceCounts(HashMap<u64, usize>);
 
 impl ReferenceCounts {
     pub fn read(content: &Content) -> Self {
@@ -176,7 +176,7 @@ impl ReferenceCounts {
 }
 
 /// The references the draft currently treats as indivisible.
-pub(super) fn live_numbers(attachments: &[Attachment]) -> HashSet<u64> {
+pub fn live_numbers(attachments: &[Attachment]) -> HashSet<u64> {
     attachments
         .iter()
         .filter_map(|attachment| {
@@ -188,7 +188,7 @@ pub(super) fn live_numbers(attachments: &[Attachment]) -> HashSet<u64> {
         .collect()
 }
 
-pub(super) fn at_caret(content: &Content, attachments: &[Attachment]) -> Option<uuid::Uuid> {
+pub fn at_caret(content: &Content, attachments: &[Attachment]) -> Option<uuid::Uuid> {
     if !attachments
         .iter()
         .any(|attachment| attachment.reference.is_some())
@@ -211,7 +211,7 @@ pub(super) fn at_caret(content: &Content, attachments: &[Attachment]) -> Option<
 
 /// Which side of a reference a caret that landed inside it goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Toward {
+pub enum Toward {
     Start,
     End,
     /// Whichever side is closer, as for a click or a move between lines.
@@ -223,7 +223,7 @@ pub(super) enum Toward {
 
 impl Toward {
     /// The side a motion was heading for: across a reference, never back.
-    pub(super) fn of(motion: Motion) -> Self {
+    pub fn of(motion: Motion) -> Self {
         match motion {
             Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown => Self::Nearer,
             _ => match motion.direction() {
@@ -272,7 +272,7 @@ fn moved_out(
 /// selection shrinking back over a reference lets go of all of it, one
 /// growing over it takes all of it. The anchor, which the reader isn't
 /// moving, only ever grows the selection.
-pub(super) fn whole(
+pub fn whole(
     content: &Content<cosmic::Renderer>,
     live: &HashSet<u64>,
     toward: Toward,
@@ -313,7 +313,7 @@ pub(super) fn whole(
 /// The selection `edit` must delete instead, when it is Backspace just after
 /// a reference or Delete just before one: the whole reference, not its
 /// bracket.
-pub(super) fn deleted_whole(
+pub fn deleted_whole(
     content: &Content<cosmic::Renderer>,
     live: &HashSet<u64>,
     edit: &text_editor::Edit,
@@ -351,7 +351,7 @@ pub(super) fn deleted_whole(
 /// references it holds. Pasted into another draft, it brings those images
 /// along, so the references there name the same pictures rather than none.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Copied {
+pub struct Copied {
     text: String,
     images: Vec<Attachment>,
 }
@@ -359,7 +359,7 @@ pub(super) struct Copied {
 impl Copied {
     /// What copying `text` out of a draft holding `attachments` takes along;
     /// `None` when it names none of them.
-    pub(super) fn of(text: String, attachments: &[Attachment]) -> Option<Self> {
+    pub fn of(text: String, attachments: &[Attachment]) -> Option<Self> {
         let present = tokens(&text);
         let images: Vec<_> = attachments
             .iter()
@@ -377,7 +377,7 @@ impl Copied {
     /// The images a paste of `pasted` brings: this copy's, when the paste is
     /// this copy. The clipboard may since hold text from anywhere else,
     /// whose `[Image N]` names nothing this draft can vouch for.
-    pub(super) fn carried(&self, pasted: &str) -> &[Attachment] {
+    pub fn carried(&self, pasted: &str) -> &[Attachment] {
         if pasted == self.text {
             &self.images
         } else {
@@ -402,7 +402,7 @@ fn inline<'a>(
 }
 
 /// The held and detached references this draft can move.
-pub(super) fn references<'a>(
+pub fn references<'a>(
     attachments: &'a [Attachment],
     detached: &'a [Detached],
 ) -> impl Iterator<Item = &'a crate::chat::ImageReference> {
@@ -413,7 +413,7 @@ pub(super) fn references<'a>(
 }
 
 /// Whether anything can move between `attachments` and `detached`.
-pub(super) fn tracked(attachments: &[Attachment], detached: &[Detached]) -> bool {
+pub fn tracked(attachments: &[Attachment], detached: &[Detached]) -> bool {
     !detached.is_empty()
         || attachments
             .iter()
@@ -432,7 +432,7 @@ pub(super) fn tracked(attachments: &[Attachment], detached: &[Detached]) -> bool
 /// not slip in later through an unrelated edit, such as removing another
 /// tile, which an undo of that edit would then fail to reverse.
 #[cfg(test)]
-pub(super) fn reconcile(
+pub(crate) fn reconcile(
     text: &str,
     before: &HashSet<uuid::Uuid>,
     attachments: &mut Vec<Attachment>,
@@ -445,7 +445,7 @@ pub(super) fn reconcile(
     })
 }
 
-pub(super) fn reconcile_by(
+pub fn reconcile_by(
     before: &HashSet<uuid::Uuid>,
     attachments: &mut Vec<Attachment>,
     detached: &mut Vec<Detached>,
@@ -523,7 +523,7 @@ pub(super) fn reconcile_by(
 /// Keeps `refused` images, whose references the draft holds as text, as
 /// detached at the end of `attachments`: like an image whose reference was
 /// taken out, one returns when an edit brings its reference back with room.
-pub(super) fn wait(
+pub fn wait(
     detached: &mut Vec<Detached>,
     attachments: &[Attachment],
     refused: impl IntoIterator<Item = Attachment>,
@@ -547,7 +547,7 @@ pub(super) fn wait(
 
 /// What [`reconcile`] did.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Reconciled {
+pub struct Reconciled {
     /// Whether the attachments changed.
     pub changed: bool,
     /// The labels of images whose references this edit brought back while
@@ -556,7 +556,7 @@ pub(super) struct Reconciled {
 }
 
 /// Forgets detached copies of images the draft holds again by other means.
-pub(super) fn forget(detached: &mut Vec<Detached>, attachments: &[Attachment]) {
+pub fn forget(detached: &mut Vec<Detached>, attachments: &[Attachment]) {
     detached.retain(|entry| {
         entry.attachment.reference.as_ref().is_none_or(|detached| {
             !attachments.iter().any(|attachment| {
@@ -570,7 +570,7 @@ pub(super) fn forget(detached: &mut Vec<Detached>, attachments: &[Attachment]) {
 }
 
 /// How an edit coalesces in the composer's undo history.
-pub(super) fn kind(edit: &text_editor::Edit, selected: bool) -> EditKind {
+pub fn kind(edit: &text_editor::Edit, selected: bool) -> EditKind {
     match edit {
         _ if selected => EditKind::Other,
         text_editor::Edit::Insert(_) | text_editor::Edit::Enter => EditKind::Insert,
@@ -585,13 +585,13 @@ pub(super) fn kind(edit: &text_editor::Edit, selected: bool) -> EditKind {
 /// with an image-only message, or a file. Its removal is an undo step of its
 /// own.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Removed(Detached);
+pub struct Removed(Detached);
 
 /// The composer's undo history: its text, and the tiles taken off beside it.
-pub(super) type History = crate::editor_history::History<Removed>;
+pub type History = crate::editor_history::History<Removed>;
 
 /// Takes the `index`th attachment off the draft, as an undo step's effect.
-pub(super) fn remove(attachments: &mut Vec<Attachment>, index: usize) -> Option<Removed> {
+pub fn remove(attachments: &mut Vec<Attachment>, index: usize) -> Option<Removed> {
     (index < attachments.len()).then(|| {
         Removed(Detached {
             index,
@@ -613,7 +613,7 @@ fn same(left: &Attachment, right: &Attachment) -> bool {
 /// The draft as the composer's undo history replays it: its text, the
 /// insertions still loading, which follow the text as they follow any edit,
 /// and its attachments, for the tiles a step took off.
-pub(super) struct Draft<'a> {
+pub struct Draft<'a> {
     pub text: Buffer<'a>,
     pub bookmarks: &'a mut HashMap<uuid::Uuid, Bookmark>,
     /// Other places that follow the text, such as where dictation writes
@@ -686,7 +686,7 @@ impl EditBuffer<Removed> for Draft<'_> {
 
 /// The composer as the undo history rewinds it: each replacement is a native
 /// paste over the exact span, verified before it is made.
-pub(super) struct Buffer<'a>(pub &'a mut Content<cosmic::Renderer>);
+pub struct Buffer<'a>(pub &'a mut Content<cosmic::Renderer>);
 
 /// Checks the native range byte for byte, without copying any text around it.
 fn matching_end(content: &Content, mut at: Position, mut expected: &str) -> Option<Position> {

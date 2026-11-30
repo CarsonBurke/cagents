@@ -210,13 +210,24 @@ library's modules, so the daemon's paths read as they did in the root package.
 Editing the daemon recompiles only that package. The UI's widgets and views (sessions, sidebar, editor,
 settings, diff and document rendering, and the rest outside `app`) are the
 `cagents-ui-kit` package in `crates/cagents-ui-kit`, which depends on the shared
-library's `ui` feature. The application (`crates/cagents-ui/src/app`, the
-integrated browser) and the `cagents-ui` binary are the `cagents-ui` package in
-`crates/cagents-ui`, on top of the kit; its `crate::settings_widgets` and the
-like are re-exports of the kit's modules. ceditor depends on the kit alone.
-Editing the application recompiles only that package; editing the kit
-recompiles the kit, the application and ceditor; editing the shared library
-recompiles all of them. Start with the boundary that owns your change:
+library's `ui` feature. The chat pane's rendering leaves, the modules of
+`app::chat_ui` that name neither the application's state (`Cagents`) nor its
+`Message` (Markdown, tool titles, patches, folds and hovers, the composer's
+attachments), are the `cagents-ui-transcript` package in
+`crates/cagents-ui-transcript`, beside the kit and on top of it. The
+application (`crates/cagents-ui/src/app`, the integrated browser) and the
+`cagents-ui` binary are the `cagents-ui` package in `crates/cagents-ui`, on top
+of both; its `crate::settings_widgets` and the like are re-exports of the
+kit's modules, and its `chat_ui::markdown` and the like of the transcript
+crate's. ceditor depends on the kit alone. Editing the application recompiles
+only that package; editing the transcript crate recompiles it and the
+application, and its tests (`scripts/test-lib ui-transcript`) build without
+the application's; editing the kit recompiles the kit, the transcript crate,
+the application and ceditor; editing the shared library recompiles all of
+them. A module moves into the transcript crate once nothing it names is the
+application's: its widgets take the message type as a parameter rather than
+naming `Message`, and an `impl Cagents` block that glues it to the application
+stays behind in `chat_ui`. Start with the boundary that owns your change:
 
 ```sh
 # Control CLI: no UI, Ghostty, SQLite, or Servo graph.
@@ -242,7 +253,9 @@ mise run check:dictate
 compiling anything: it resolves each lane's selection from `mise.toml` with
 `cargo tree` and fails, naming the dependency path, when a lane resolves
 another's graph, such as Ghostty in a UI lane or libcosmic or Servo in the
-daemon's, or the application in ceditor. It first fetches,
+daemon's, or the application in ceditor or in the transcript crate's lane
+(a dev-dependency back on `cagents-ui` would compile the application for the
+transcript's tests). It first fetches,
 without rewriting `Cargo.lock`, whatever this host's dependencies lack, since
 builds run on the build host and this one may never have downloaded a new
 crate; then it resolves offline in seconds, though Cargo first waits for its
@@ -283,8 +296,8 @@ features. `mise.toml` defines the lanes once. The CLI lane selects
 `--package cagents --package cagents-cli`. The `host` lane selects the
 shared library, the daemon and the libghostty-vt wrapper,
 `--package cagents --package cagents-host --package ghostty-vt --features cagents/host`. The `ui` lane selects both packages,
-`--package cagents --package cagents-ui --package cagents-ui-kit --features cagents/ui`,
-and `browser` selects `--package cagents-ui --package cagents-ui-kit --features cagents-ui/browser-protocol-fixture`: the
+`--package cagents --package cagents-ui --package cagents-ui-kit --package cagents-ui-transcript --features cagents/ui`,
+and `browser` selects `--package cagents-ui --package cagents-ui-kit --package cagents-ui-transcript --features cagents-ui/browser-protocol-fixture`: the
 integrated browser with the Wayland registry test server its tests use, as main's
 build check selects it. Clippy type-checks exactly as `cargo check` does and
 adds its lints; `[workspace.lints]` in the root `Cargo.toml` configures them for
@@ -704,7 +717,8 @@ The opt-in lane uses the same application modules and startup entry in a separat
 binary only: the normal UI's application lives in the `cagents_ui` library. Its
 source watcher covers `crates/cagents-ui/src/` without maintaining another
 module list: both roots include `crates/cagents-ui/src/modules.rs`. The widgets
-and views in `cagents-ui-kit` and the shared `cagents` library are ordinary
+and views in `cagents-ui-kit`, the rendering leaves in `cagents-ui-transcript`
+and the shared `cagents` library are ordinary
 dependencies that are never patched; an edit to them needs a restart. Normal and release defaults do not enable
 `hot-reload`.
 
@@ -948,8 +962,8 @@ gets separate
 `scripts/cargo-gate clippy --locked --no-default-features --all-targets` commands:
 CLI, `-p cagents -p cagents-host --features cagents/host` (on a commit from
 before the daemon's package, the shared library alone with that feature),
-`--features ui`, `-p cagents-ui -p cagents-ui-kit`,
-the same two packages with `--features cagents-ui/browser-protocol-fixture`, the integrated-browser
+`--features ui`, `-p cagents-ui -p cagents-ui-kit -p cagents-ui-transcript`,
+the same three packages with `--features cagents-ui/browser-protocol-fixture`, the integrated-browser
 graph with its Wayland registry test server, the dictation helper with its
 engine, and `-p ceditor`, which also lints the kit as it ships: the
 application's tests enable the kit's `test-support` feature, so the two
@@ -957,7 +971,13 @@ application lanes lint the kit with it. A `daemon` lane does the same for the
 daemon, the host lane's packages with `--lib --bins` instead of `--all-targets`:
 the daemon's tests enable the shared library's `test-support`, so the host lane
 lints the library's production paths only with it; `mise run check:host -- --lib --bins`
-runs the same lane before review. The sentinel also runs the
+runs the same lane before review. A `transcript` lane checks
+`-p cagents-ui-transcript --lib`, the chat pane's rendering leaves without the
+`test-support` feature the application's tests enable, as the application
+links them; `scripts/test-lib ui-transcript` ends with the same check, of
+mise.toml's `transcript` lane, rather than of the whole `ui` lane, so an edit
+there is not followed by a check of the application.
+The sentinel also runs the
 `check:macos:cli`, `check:macos:host` and `check:macos:ui` mise tasks with
 `--lib --bins`. These cross-check the Apple Silicon libraries and executables
 using the same persistent worktree cache. A compile failure or workspace
@@ -1639,8 +1659,9 @@ start with the narrow feature lane and `--lib` or `--test NAME` rather than
 `--all-features`.
 
 Product tests live in the libraries, so select them with `--lib`, not `--bin`:
-the application's are in `-p cagents-ui --lib` and its widgets' and views' in
-`-p cagents-ui-kit --lib`.
+the application's are in `-p cagents-ui --lib`, its widgets' and views' in
+`-p cagents-ui-kit --lib` and the chat pane's rendering leaves' in
+`-p cagents-ui-transcript --lib`.
 `--bin cagents` and `--bin cagents-ui` have no tests and refuse a filter rather
 than pass by running none, except that `--bin cagents-ui` does not refuse with the
 `hot-reload` feature. `--bin cagentsd` has only a few of its own and does
@@ -1956,8 +1977,8 @@ mise run test         # all three, in order
 `test:ui` tests the shared library compiled for the UI and the application
 together with the widgets and views. The lane already names the packages, so
 arguments narrow targets, not packages; for the application's tests alone, run
-`scripts/cargo-gate test --locked -p cagents-ui --all-targets`, and for the kit's,
-`-p cagents-ui-kit`. `test:host` likewise tests the shared library with `host`
+`scripts/cargo-gate test --locked -p cagents-ui --all-targets`, for the kit's,
+`-p cagents-ui-kit`, and for the transcript crate's, `-p cagents-ui-transcript`. `test:host` likewise tests the shared library with `host`
 and the daemon's package; for the daemon's tests alone, run
 `scripts/cargo-gate test --locked --no-default-features -p cagents-host --all-targets`.
 
@@ -2075,7 +2096,9 @@ command. The `cli` lane runs the execution tests (`-p cagents-cli`) and
 The `host` lane runs the daemon's tests (`-p cagents-host`), and
 `shared-host` the shared library's tests under `--features host`. The `ui` lane
 runs the application's tests (`-p cagents-ui`), `ui-kit`
-the widgets' and views' tests (`-p cagents-ui-kit`);
+the widgets' and views' tests (`-p cagents-ui-kit`), `ui-transcript` the chat
+pane's rendering leaves' tests (`-p cagents-ui-transcript`), which build
+without the application's library and its test harness;
 `shared-ui` runs the shared library's tests under `--features ui`, and `browser`
 runs the application's tests with the integrated browser, which is the only
 lane that compiles its `browser::` modules:
@@ -2087,6 +2110,7 @@ scripts/test-lib host --prefix host::agent_execution:: --test-threads 1
 scripts/test-lib shared-host --prefix terminal::
 scripts/test-lib ui --profile dev-runtime --prefix app::chat_ui::
 scripts/test-lib ui-kit --prefix editor::
+scripts/test-lib ui-transcript --prefix chat_ui::markdown::
 scripts/test-lib shared-ui --prefix settings::
 scripts/test-lib browser --prefix browser::
 ```

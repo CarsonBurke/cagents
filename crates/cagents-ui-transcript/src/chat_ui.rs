@@ -1,0 +1,21 @@
+//! The chat pane's modules that render without the application, under the
+//! paths they have in its `chat_ui`.
+
+pub mod attachment_draft;
+pub mod attachment_tile;
+pub mod draft_choice;
+pub mod draft_images;
+pub mod find;
+pub mod fold;
+pub mod hover;
+pub mod markdown;
+pub mod markdown_source;
+pub mod monospace;
+pub mod patch_view;
+pub mod pull_request_links;
+pub mod reader_source;
+pub mod reasoning;
+pub mod revised;
+pub mod row_owners;
+pub mod tool_title;
+pub mod unloaded;

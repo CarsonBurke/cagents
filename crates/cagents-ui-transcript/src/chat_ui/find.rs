@@ -6,13 +6,13 @@ use std::{
 };
 use unicode_casefold::UnicodeCaseFold;
 
-pub(super) const HIGHLIGHT_LIMIT: usize = 4096;
-pub(super) struct Highlights {
-    pub(super) ranges: Vec<Range<usize>>,
-    pub(super) truncated: bool,
-    #[cfg(test)]
+pub const HIGHLIGHT_LIMIT: usize = 4096;
+pub struct Highlights {
+    pub ranges: Vec<Range<usize>>,
+    pub truncated: bool,
+    #[cfg(any(test, feature = "test-support"))]
     peak_window: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     folded_characters: usize,
 }
 impl Highlights {
@@ -20,20 +20,20 @@ impl Highlights {
         Self {
             ranges: Vec::new(),
             truncated: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             peak_window: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             folded_characters: 0,
         }
     }
 }
 /// Full Unicode case folding, with byte ranges in the original text. A match
 /// must span whole source characters, never half of a case-fold expansion.
-pub(super) fn highlights(text: &str, query: &str) -> Highlights {
+pub fn highlights(text: &str, query: &str) -> Highlights {
     matched_ranges(text, query, HIGHLIGHT_LIMIT)
 }
-#[cfg(test)]
-pub(super) fn ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn ranges(text: &str, query: &str) -> Vec<Range<usize>> {
     highlights(text, query).ranges
 }
 
@@ -43,12 +43,12 @@ struct Boundary {
 }
 /// KMP scans folded characters once. Only query-length source boundaries are
 /// retained: large Unicode output never needs a second copy or per-byte map.
-pub(super) struct Pattern {
+pub struct Pattern {
     needle: Vec<char>,
     prefix: Vec<usize>,
 }
 impl Pattern {
-    pub(super) fn prepare(query: &str, current: &impl Fn() -> bool) -> Option<Self> {
+    pub fn prepare(query: &str, current: &impl Fn() -> bool) -> Option<Self> {
         let mut needle = Vec::new();
         for (index, character) in query.chars().map(spaced).case_fold().enumerate() {
             if index % 1024 == 0 && !current() {
@@ -72,7 +72,7 @@ impl Pattern {
         }
         Some(Self { needle, prefix })
     }
-    pub(super) fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         self.needle.capacity() * std::mem::size_of::<char>()
             + self.prefix.capacity() * std::mem::size_of::<usize>()
     }
@@ -102,7 +102,7 @@ impl<'a> Matcher<'a> {
             self.window.pop_front();
         }
         self.window.push_back(boundary);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.result.peak_window = self.result.peak_window.max(self.window.len());
             self.result.folded_characters += 1;
@@ -147,7 +147,7 @@ fn matched_ranges(text: &str, query: &str, limit: usize) -> Highlights {
     matched_ranges_checked(text, query, limit, &|| true).unwrap_or_else(Highlights::empty)
 }
 /// Check cancellation while folding both the query and a huge source block.
-pub(super) fn matched_ranges_checked(
+pub(crate) fn matched_ranges_checked(
     text: &str,
     query: &str,
     limit: usize,
@@ -156,7 +156,7 @@ pub(super) fn matched_ranges_checked(
     let pattern = Pattern::prepare(query, current)?;
     matched_pattern_checked(text, &pattern, limit, current)
 }
-pub(super) fn matched_pattern_checked(
+pub fn matched_pattern_checked(
     text: &str,
     pattern: &Pattern,
     limit: usize,
@@ -207,12 +207,12 @@ pub(super) fn matched_pattern_checked(
     current().then_some(matcher.result)
 }
 #[cfg(test)]
-pub(super) fn first(text: &str, query: &str) -> Option<Range<usize>> {
+pub(crate) fn first(text: &str, query: &str) -> Option<Range<usize>> {
     matched_ranges(text, query, 1).ranges.into_iter().next()
 }
 
-#[cfg(test)]
-pub(super) fn contains(text: &str, query: &str) -> bool {
+#[cfg(any(test, feature = "test-support"))]
+pub fn contains(text: &str, query: &str) -> bool {
     matched_ranges(text, query, 0).truncated
 }
 
@@ -223,14 +223,14 @@ pub(super) fn contains(text: &str, query: &str) -> bool {
 /// content actually changes, so a search that reveals or restores nothing
 /// leaves their stamps, and whatever is derived from them, as they were.
 #[derive(Default)]
-pub(super) struct Disclosure {
+pub struct Disclosure {
     items: HashSet<String>,
     /// Coordination card parts unfolded, by their `unfolded` keys.
     parts: HashSet<String>,
     turns: HashMap<String, Option<bool>>,
 }
 impl Disclosure {
-    pub(super) fn item(&mut self, id: &str, expanded: &mut Revised<HashSet<String>>) -> bool {
+    pub fn item(&mut self, id: &str, expanded: &mut Revised<HashSet<String>>) -> bool {
         if expanded.contains(id) {
             return false;
         }
@@ -238,12 +238,12 @@ impl Disclosure {
         self.items.insert(id.to_owned());
         true
     }
-    pub(super) fn part(&mut self, key: &str, unfolded: &mut HashSet<String>) {
+    pub fn part(&mut self, key: &str, unfolded: &mut HashSet<String>) {
         if unfolded.insert(key.to_owned()) {
             self.parts.insert(key.to_owned());
         }
     }
-    pub(super) fn turn(&mut self, key: &str, opened: &mut Revised<HashMap<String, bool>>) {
+    pub fn turn(&mut self, key: &str, opened: &mut Revised<HashMap<String, bool>>) {
         if opened.get(key) != Some(&true) {
             self.turns
                 .entry(key.to_owned())
@@ -252,7 +252,7 @@ impl Disclosure {
         }
     }
     /// Read the reader's choice beneath any temporary search disclosure.
-    pub(super) fn reader_turn(&self, key: &str, opened: &HashMap<String, bool>) -> Option<bool> {
+    pub fn reader_turn(&self, key: &str, opened: &HashMap<String, bool>) -> Option<bool> {
         self.turns
             .get(key)
             .copied()
@@ -260,7 +260,7 @@ impl Disclosure {
     }
     /// Regrouping inherits the reader's choice without taking ownership away
     /// from an active search that temporarily opened the destination group.
-    pub(super) fn inherit_turn(
+    pub fn inherit_turn(
         &mut self,
         key: &str,
         choice: bool,
@@ -273,22 +273,22 @@ impl Disclosure {
         }
     }
     /// Whether this search, not the reader, opened item `id`.
-    pub(super) fn opened_item(&self, id: &str) -> bool {
+    pub fn opened_item(&self, id: &str) -> bool {
         self.items.contains(id)
     }
-    pub(super) fn manual_item(&mut self, id: &str) {
+    pub fn manual_item(&mut self, id: &str) {
         self.items.remove(id);
     }
-    pub(super) fn manual_part(&mut self, key: &str) {
+    pub fn manual_part(&mut self, key: &str) {
         self.parts.remove(key);
     }
-    pub(super) fn manual_turn(&mut self, key: &str) {
+    pub fn manual_turn(&mut self, key: &str) {
         self.turns.remove(key);
     }
     /// Choice pruning retires the corresponding temporary search ownership.
     /// Keeping an evicted ID here would retain it for the whole query and could
     /// later undo a new choice made under the same opaque identity.
-    pub(super) fn retain(
+    pub fn retain(
         &mut self,
         expanded: &HashSet<String>,
         unfolded: &HashSet<String>,
@@ -298,13 +298,13 @@ impl Disclosure {
         self.parts.retain(|key| unfolded.contains(key));
         self.turns.retain(|key, _| opened.contains_key(key));
     }
-    #[cfg(test)]
-    pub(super) fn owned_count(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn owned_count(&self) -> usize {
         self.items.len() + self.parts.len() + self.turns.len()
     }
     /// Gives back every disclosure this search opened, and returns the items
     /// it collapsed, whose temporarily prepared bodies the caller may drop.
-    pub(super) fn restore(
+    pub fn restore(
         &mut self,
         expanded: &mut Revised<HashSet<String>>,
         unfolded: &mut HashSet<String>,

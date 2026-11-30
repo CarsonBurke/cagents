@@ -1444,6 +1444,7 @@ dependencies = [
  "cagents-browser-import",
  "cagents-dictate",
  "cagents-ui-kit",
+ "cagents-ui-transcript",
  "cookie 0.18.2",
  "crossbeam-channel",
  "directories",
@@ -1488,9 +1489,6 @@ dependencies = [
  "toml 1.1.4+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
- "unicase",
- "unicode-casefold",
- "unicode-linebreak",
  "unicode-segmentation",
  "url",
  "uuid",
@@ -1544,6 +1542,27 @@ dependencies = [
  "url",
  "uuid",
  "yaml-rust",
+]
+
+[[package]]
+name = "cagents-ui-transcript"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "cagents",
+ "cagents-ui-kit",
+ "iced_accessibility",
+ "libcosmic",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "tokio",
+ "unicase",
+ "unicode-casefold",
+ "unicode-linebreak",
+ "unicode-segmentation",
+ "url",
+ "uuid",
 ]
 
 [[package]]
