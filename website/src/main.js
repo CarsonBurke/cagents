@@ -4,13 +4,14 @@ import { currentPlatform } from "./platform.js";
 setUpFeaturesMenu();
 setUpSiteMenu();
 
-const viewer = document.querySelector(".screenshot-viewer");
-const imageRegion = viewer.querySelector(".viewer-image");
-const expandedImage = imageRegion.querySelector("img");
-const fullSizeLink = viewer.querySelector(".viewer-full-size");
-let trigger;
+// Screenshots open full size in a viewer, on the pages that have them.
+function setUpViewer(viewer) {
+  if (!viewer || typeof viewer.showModal !== "function") return;
+  const imageRegion = viewer.querySelector(".viewer-image");
+  const expandedImage = imageRegion.querySelector("img");
+  const fullSizeLink = viewer.querySelector(".viewer-full-size");
+  let trigger;
 
-if (typeof viewer.showModal === "function") {
   for (const link of document.querySelectorAll(".shot-expand")) {
     link.setAttribute("aria-haspopup", "dialog");
     link.addEventListener("click", (event) => {
@@ -34,6 +35,8 @@ if (typeof viewer.showModal === "function") {
 
   viewer.addEventListener("close", () => trigger.focus({ preventScroll: true }));
 }
+
+setUpViewer(document.querySelector(".screenshot-viewer"));
 
 // The sticky navigation gains its bottom border once the page scrolls under it.
 const nav = document.querySelector(".nav");

@@ -17,7 +17,7 @@ import { loadScreens } from "../lib/screens.js";
 const root = new URL("../", import.meta.url);
 const curated = loadCurated(root);
 const source = readFileSync(new URL("releases/index.html", root), "utf8");
-const render = (releases) => renderSitePage(source, { root, screens: loadScreens(root), release: null, releases });
+const render = (releases) => renderSitePage(source, { root, screens: loadScreens(root), release: null, releases, page: "releases" });
 const quiet = () => {};
 
 const published = (tag, published_at, extra = {}) => ({ tag_name: tag, published_at, draft: false, prerelease: false, ...extra });

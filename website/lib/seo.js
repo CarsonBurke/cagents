@@ -8,46 +8,116 @@ const home = {
   description: "Run Claude Code, Codex and other coding agents alongside terminals, Git worktrees and an editor. Manage multiple Claude Code and Codex accounts in one app.",
 };
 
+// Link previews are 1200 by 630 pixels. Feature pages have their own, made
+// by scripts/og-images.mjs into public/og/.
+export const SOCIAL_IMAGE_SIZE = { width: 1200, height: 630 };
 const socialImage = {
   url: new URL("og-image.png", SITE).href,
   alt: "The cagents project sidebar beside a Claude Code chat that fixed a token refresh race.",
-  width: 1200,
-  height: 630,
 };
 
-export function pageMetadata({ path, title, description }) {
+// Every page names the same site and app, so search engines can join them.
+const WEBSITE_ID = `${SITE}#website`;
+const APP_ID = `${SITE}#app`;
+
+export function pageMetadata({ path, title, description, image = socialImage }) {
   const url = new URL(path, SITE).href;
   return `<title>${escapeHtml(title)}</title>
     <meta name="description" content="${escapeHtml(description)}" />
     <link rel="canonical" href="${escapeHtml(url)}" />
+    ${socialMetadata({ url, title, description, image })}`;
+}
+
+function socialMetadata({ url, title, description, image }) {
+  const { width, height } = SOCIAL_IMAGE_SIZE;
+  return `<meta property="og:site_name" content="cagents" />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="${escapeHtml(title)}" />
     <meta property="og:description" content="${escapeHtml(description)}" />
     <meta property="og:url" content="${escapeHtml(url)}" />
-    <meta property="og:image" content="${socialImage.url}" />
-    <meta property="og:image:width" content="${socialImage.width}" />
-    <meta property="og:image:height" content="${socialImage.height}" />
-    <meta property="og:image:alt" content="${escapeHtml(socialImage.alt)}" />
+    <meta property="og:image" content="${escapeHtml(image.url)}" />
+    <meta property="og:image:width" content="${width}" />
+    <meta property="og:image:height" content="${height}" />
+    <meta property="og:image:alt" content="${escapeHtml(image.alt)}" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="${escapeHtml(title)}" />
     <meta name="twitter:description" content="${escapeHtml(description)}" />
-    <meta name="twitter:image" content="${socialImage.url}" />
-    <meta name="twitter:image:alt" content="${escapeHtml(socialImage.alt)}" />`;
+    <meta name="twitter:image" content="${escapeHtml(image.url)}" />
+    <meta name="twitter:image:alt" content="${escapeHtml(image.alt)}" />`;
 }
 
-function softwareApplication(release, links) {
+// A feature page's preview image, from its name in lib/features.js.
+export function featureImage(name, alt) {
+  return { url: new URL(`og/${name}.png`, SITE).href, alt };
+}
+
+function jsonLd(graph) {
+  const json = JSON.stringify({ "@context": "https://schema.org", "@graph": graph }).replace(/</g, "\\u003c");
+  return `<script type="application/ld+json">${json}</script>`;
+}
+
+const website = {
+  "@type": "WebSite",
+  "@id": WEBSITE_ID,
+  url: SITE,
+  name: "cagents",
+  inLanguage: "en",
+};
+
+function webPage({ path, title, description, image }, extra) {
+  const url = new URL(path, SITE).href;
+  return {
+    "@type": "WebPage",
+    "@id": `${url}#webpage`,
+    url,
+    name: title,
+    description,
+    inLanguage: "en",
+    isPartOf: { "@id": WEBSITE_ID },
+    about: { "@id": APP_ID },
+    primaryImageOfPage: { "@type": "ImageObject", url: image.url },
+    ...extra,
+  };
+}
+
+// A feature page: its metadata, and structured data naming it a page of the
+// site about cagents, one step below the home page.
+export function featureMetadata(page) {
+  const url = new URL(page.path, SITE).href;
+  const breadcrumb = {
+    "@type": "BreadcrumbList",
+    "@id": `${url}#breadcrumb`,
+    itemListElement: [
+      { "@type": "ListItem", position: 1, name: "cagents", item: SITE },
+      { "@type": "ListItem", position: 2, name: page.name, item: url },
+    ],
+  };
+  return `${pageMetadata(page)}
+    ${jsonLd([website, webPage(page, { breadcrumb: { "@id": breadcrumb["@id"] } }), breadcrumb])}`;
+}
+
+export function renderNotFoundSeo(html) {
+  return html.replace("<!--page-metadata-->", () => `<title>Page not found · cagents</title>
+    <meta name="robots" content="noindex" />`);
+}
+
+function softwareApplication(release, links, featureList) {
   const version = releaseVersion(release);
   // Releases before the AppImage offer the full portable archive.
   const download = links.linux.direct ? links.linux.href
     : version && releaseAssetUrl(release, `cagents-${version}-x86_64-unknown-linux-gnu.tar.gz`);
   return {
     "@type": "SoftwareApplication",
+    "@id": APP_ID,
     name: "cagents",
+    description: home.description,
     url: SITE,
     operatingSystem: ["Linux", "macOS"],
     applicationCategory: "DeveloperApplication",
     offers: { "@type": "Offer", price: 0, priceCurrency: "USD" },
     installUrl: INSTALL_GUIDE,
+    screenshot: { "@type": "ImageObject", url: socialImage.url, caption: socialImage.alt },
+    featureList,
     // JSON leaves out the undefined fields of an unread release.
     downloadUrl: download || undefined,
     softwareVersion: version ?? undefined,
@@ -76,26 +146,27 @@ function questions(links) {
   ];
 }
 
-export function renderHomeSeo(html, release) {
+// `featureList` names what cagents does: the feature pages, in menu order.
+export function renderHomeSeo(html, release, featureList = []) {
   const links = downloadLinks(release);
   const faq = questions(links);
-  const schema = {
-    "@context": "https://schema.org",
-    "@graph": [
-      softwareApplication(release, links),
-      {
-        "@type": "FAQPage",
-        mainEntity: faq.map(([question, answer]) => ({
-          "@type": "Question",
-          name: question,
-          acceptedAnswer: { "@type": "Answer", text: answer },
-        })),
-      },
-    ],
-  };
-  const json = JSON.stringify(schema).replace(/</g, "\\u003c");
+  const graph = [
+    website,
+    webPage({ ...home, image: socialImage }, { mainEntity: { "@id": APP_ID } }),
+    softwareApplication(release, links, featureList),
+    {
+      "@type": "FAQPage",
+      "@id": `${SITE}#faq`,
+      isPartOf: { "@id": WEBSITE_ID },
+      mainEntity: faq.map(([question, answer]) => ({
+        "@type": "Question",
+        name: question,
+        acceptedAnswer: { "@type": "Answer", text: answer },
+      })),
+    },
+  ];
   return html
-    .replace("<!--page-metadata-->", () => `${pageMetadata(home)}\n    <script type="application/ld+json">${json}</script>`)
+    .replace("<!--page-metadata-->", () => `${pageMetadata(home)}\n    ${jsonLd(graph)}`)
     .replace("<!--faq-answers-->", () => faq.map(([question, answer]) =>
       `<details><summary>${escapeHtml(question)}</summary><p>${escapeHtml(answer)}</p></details>`,
     ).join("\n          "));

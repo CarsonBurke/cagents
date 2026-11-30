@@ -1,16 +1,15 @@
 import { relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
-import { features } from "./lib/features.js";
 import { renderSitePage } from "./lib/page.js";
+import { pages, renderSitemap } from "./lib/pages.js";
 import { fetchLatestRelease } from "./lib/release.js";
-import { FEED_FILE, fetchReleases, loadCurated, releaseNotes, releasesFeed, RELEASES_PATH } from "./lib/releases.js";
+import { FEED_FILE, fetchReleases, loadCurated, releaseNotes, releasesFeed } from "./lib/releases.js";
 import { loadScreens } from "./lib/screens.js";
 
 const root = new URL("./", import.meta.url);
-const featureEntries = Object.fromEntries(Object.entries(features).map(([name, { path }]) => [`${path}index.html`, name]));
-const releasesEntry = `${RELEASES_PATH}index.html`;
-const inputs = ["index.html", releasesEntry, ...Object.keys(featureEntries)].map((page) => fileURLToPath(new URL(page, root)));
+const pageNames = Object.fromEntries(Object.entries(pages).map(([name, { source }]) => [source, name]));
+const inputs = Object.keys(pageNames).map((source) => fileURLToPath(new URL(source, root)));
 
 // One request per build or dev server; CAGENTS_SITE_OFFLINE=1 skips it and
 // links every download to its guide.
@@ -25,7 +24,7 @@ const releaseNotesList = async () => releaseNotes(loadCurated(root),
   await (published ??= process.env.CAGENTS_SITE_OFFLINE ? Promise.resolve(null) : fetchReleases()));
 
 export default defineConfig({
-  base: "./",
+  base: "/",
   build: { assetsInlineLimit: 0, rolldownOptions: { input: inputs } },
   html: {
     additionalAssetSources: {
@@ -41,10 +40,13 @@ export default defineConfig({
       transformIndexHtml: {
         order: "pre",
         handler: async (html, { filename }) => {
-          const page = relative(fileURLToPath(root), filename);
-          const releases = page === releasesEntry ? await releaseNotesList() : undefined;
-          return renderSitePage(html, { root, screens: loadScreens(root), release: await latestRelease(), feature: featureEntries[page], releases });
+          const page = pageNames[relative(fileURLToPath(root), filename)];
+          const releases = page === "releases" ? await releaseNotesList() : undefined;
+          return renderSitePage(html, { root, screens: loadScreens(root), release: await latestRelease(), releases, page });
         },
+      },
+      generateBundle() {
+        this.emitFile({ type: "asset", fileName: "sitemap.xml", source: renderSitemap() });
       },
     },
     {
