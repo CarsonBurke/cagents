@@ -1218,3 +1218,5 @@ Both fit the 50/100 ms input budgets. This is an upper bound to
 compositor-visible pixels, not presentation timestamps or physical scanout. The
 settled idle native terminal produced no additional terminal draws and no
 measurable UI CPU ticks in a three-second observation.
+
+<!-- Probe for #5574; closed unmerged. -->
