@@ -70,8 +70,9 @@ Chromium's subprocesses.
   - `navigator.clipboard.writeText` and `write` work from a focused
     document that the permissions policy lets write; `read` and
     `readText` are refused. The host itself takes text only from the
-    focused frame of the focused pane, so a page in the background can't
-    write the clipboard however it tampers with its own scripts. The
+    focused frame of a pane that has focus, or that was clicked or typed
+    in during the last second, so a page in the background can't write
+    the clipboard however it tampers with its own scripts. The
     permissions policy check runs in the page's renderer, so it holds
     against the page's scripts but not a compromised renderer.
   - A paste reads the system clipboard only after a paste key. The script

@@ -65,6 +65,9 @@ struct Pane {
     /// When each paste key not yet followed by a paste was pressed. A
     /// renderer pastes only after one.
     paste_keys: VecDeque<Instant>,
+    /// When the person last pressed a button or key in the pane. A click
+    /// reaches the page before the UI says the pane has focus.
+    last_press: Option<Instant>,
     /// The text field each frame reports focused, by frame identifier.
     fields: HashMap<String, Field>,
     /// The frame whose field has the page's focus.
@@ -90,6 +93,10 @@ const PASTE_FINISH_WAIT_MS: i64 = 1000;
 
 /// How long after a paste key a renderer may start a paste.
 const PASTE_KEY_VALID: Duration = Duration::from_secs(2);
+
+/// How long after a press in a pane it may write the clipboard while the
+/// UI's focus is on its way.
+const PRESS_FOCUSES: Duration = Duration::from_secs(1);
 
 /// A paste a frame started, which its renderer finishes with the text.
 struct PendingPaste {
@@ -411,7 +418,11 @@ pub fn handle(request: Option<Request>) {
             repeat,
         } => {
             let Some(translated) = with_host(|host| {
-                let input = &mut host.panes.get_mut(&pane)?.input;
+                let state = host.panes.get_mut(&pane)?;
+                if pressed {
+                    state.last_press = Some(Instant::now());
+                }
+                let input = &mut state.input;
                 let modifiers = keys::held_after(&key, pressed, modifiers);
                 input.modifiers = modifiers;
                 Some(keys::translate(
@@ -588,6 +599,9 @@ fn view_point(state: &Pane, x: f32, y: f32) -> (f32, f32) {
 fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
     let Some(event) = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
+        if matches!(action, Pointer::Press { .. }) {
+            state.last_press = Some(Instant::now());
+        }
         let (x, y) = view_point(state, x, y);
         let input = &mut state.input;
         let (type_, button, click_count) = match action {
@@ -776,6 +790,7 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
                 pastes: HashMap::new(),
                 held: None,
                 paste_keys: VecDeque::new(),
+                last_press: None,
                 fields: HashMap::new(),
                 field_frame: None,
             },
@@ -1095,7 +1110,14 @@ pub fn copied(pane: PaneId, frame: &Frame, text: String) {
         );
         return;
     }
-    let focused = with_host(|host| host.panes.get(&pane).is_some_and(|state| state.focused));
+    let focused = with_host(|host| {
+        host.panes.get(&pane).is_some_and(|state| {
+            state.focused
+                || state
+                    .last_press
+                    .is_some_and(|pressed| pressed.elapsed() < PRESS_FOCUSES)
+        })
+    });
     if !focused || !frame_focused(pane, frame) {
         eprintln!("cagents-browser: ignored a copy from a frame without focus");
         return;
