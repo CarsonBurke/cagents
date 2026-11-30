@@ -364,14 +364,15 @@ class Verification(Tree):
 
     def test_unreadable_or_malformed_durations_are_refused(self):
         path = self.root / "durations.json"
-        for text in (None, "{", "[]", '{"a": 0}', '{"a": -1}', '{"a": "3"}', '{"a": true}', '{"a": null}'):
+        for text in (None, "{", "[]", '{"a": 0}', '{"a": -1}', '{"a": "3"}', '{"a": true}', '{"a": null}',
+                     '{"a": []}', '{"a": [3, 0]}', '{"a": [[3]]}'):
             with self.subTest(text=text):
                 if text is not None:
                     path.write_text(text)
                 with self.assertRaisesRegex(contracts.ContractError, "durations"):
                     contracts.recorded_durations(path)
-        path.write_text('{"a": 3, "b": 0.5}')
-        self.assertEqual(contracts.recorded_durations(path), {"a": 3, "b": 0.5})
+        path.write_text('{"a": 3, "b": 0.5, "c": [80, 70.5]}')
+        self.assertEqual(contracts.recorded_durations(path), {"a": 3, "b": 0.5, "c": [80, 70.5]})
 
 
 class Running(Tree):
@@ -700,6 +701,19 @@ class Packing(unittest.TestCase):
             {"label": "evidence 2/4 and 1 more", "seconds": 149, "units": [["evidence", "2/4"], ["evidence", "4/4"]]},
         ])
 
+    def test_recorded_shards_pack_by_their_own_durations_while_they_are_the_same_shards(self):
+        # One slow test makes the first shard the longest; it gets a job to itself.
+        entries = self.plan({"evidence": [140, 40, 40, 40], "doctor": 40})
+        self.assertEqual([(entry["seconds"], entry["units"]) for entry in entries], [
+            (160, [["evidence", "2/4"], ["evidence", "3/4"], ["evidence", "4/4"], ["doctor", "1/1"]]),
+            (140, [["evidence", "1/4"]]),
+        ])
+        # Once the total calls for other shards, they split it evenly.
+        entries = self.plan({"evidence": [100, 100]})
+        self.assertEqual(sorted(unit for entry in entries for unit in entry["units"]),
+                         [["evidence", "1/3"], ["evidence", "2/3"], ["evidence", "3/3"]])
+        self.assertEqual(sorted(entry["seconds"] for entry in entries), [67, 133])
+
     def test_an_unrecorded_suite_counts_as_a_short_one(self):
         entries = self.plan({"known": 20}, unrecorded=("new",))
         self.assertEqual(entries, [{"label": "known and 1 more", "seconds": 20 + contracts.UNRECORDED_SECONDS,
@@ -725,7 +739,9 @@ class Durations(Tree):
         # As `gh run view --log` prints it, each line behind its job, step and time.
         logged = contracts.logged_durations(f"Suites\tRun\t2026-11-29T01:04:24Z {line}" for line in output.splitlines())
         self.assertEqual(sorted(logged), ["many", "one"])
-        self.assertTrue(all(isinstance(seconds, int) and seconds >= 1 for seconds in logged.values()))
+        self.assertIsInstance(logged["one"], int)
+        self.assertEqual(len(logged["many"]), 2)
+        self.assertTrue(all(isinstance(seconds, int) and seconds >= 1 for seconds in [logged["one"], *logged["many"]]))
         # A compact run logs no durations.
         with quiet() as read:
             contracts.run(self.root, "job", jobs=jobs, verbose=False)
@@ -743,7 +759,7 @@ class Durations(Tree):
             # A rerun's shard replaces the earlier one.
             line("rerun", "1/1", 50.0), line("rerun", "1/1", 10.0), line("quick", "1/1", 0.1),
             mark + "{broken", mark + '{"suite": "x"}', "unrelated line",
-        ]), {"whole": 5, "split": 71, "rerun": 10, "quick": 1})
+        ]), {"whole": 5, "split": [30, 41], "rerun": 10, "quick": 1})
 
     def test_recording_updates_the_logged_suites_and_keeps_the_rest_in_manifest_order(self):
         path = self.root / "durations.json"

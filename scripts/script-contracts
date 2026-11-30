@@ -404,7 +404,8 @@ def manifest_problems(jobs):
 
 
 # The seconds each suite took on a hosted runner, which `durations` records
-# from a full run's logs.
+# from a full run's logs: a number, or for a sharded suite each shard's, since
+# one slow test can make its shard the longest.
 DURATIONS = Path(__file__).resolve().with_name("script-contracts-durations.json")
 # CI packs suites into jobs of about this many seconds each, splitting a suite
 # longer than SHARD_SECONDS into shards so that it packs too. A suite with no
@@ -422,10 +423,14 @@ def recorded_durations(path=DURATIONS):
         durations = json.loads(path.read_text())
     except (OSError, ValueError) as error:
         raise ContractError(f"{path.name}: cannot read recorded durations: {error}") from None
+    def positive(seconds):
+        return type(seconds) in (int, float) and seconds > 0
+
     if not isinstance(durations, dict) or not all(
-            isinstance(name, str) and type(seconds) in (int, float) and seconds > 0
+            isinstance(name, str) and (positive(seconds) or isinstance(seconds, list) and seconds
+                                       and all(map(positive, seconds)))
             for name, seconds in durations.items()):
-        raise ContractError(f"{path.name}: must map each suite's name to its positive seconds")
+        raise ContractError(f"{path.name}: must map each suite's name to its positive seconds, or its shards'")
     return durations
 
 
@@ -434,8 +439,22 @@ def duration_problems(jobs, durations):
     return [f"{DURATIONS.name}: records {name!r}, which is no suite" for name in sorted(set(durations) - names)]
 
 
+def total_seconds(suite, durations):
+    seconds = durations.get(suite.name, UNRECORDED_SECONDS)
+    return sum(seconds) if isinstance(seconds, list) else seconds
+
+
 def shard_count(suite, durations):
-    return max(1, math.ceil(durations.get(suite.name, UNRECORDED_SECONDS) / SHARD_SECONDS))
+    return max(1, math.ceil(total_seconds(suite, durations) / SHARD_SECONDS))
+
+
+def shard_seconds(suite, durations):
+    """How long each of the suite's shards should take: as recorded, while the
+    shards are the ones recorded, or else an equal part of the whole."""
+    count, recorded = shard_count(suite, durations), durations.get(suite.name)
+    if isinstance(recorded, list) and len(recorded) == count:
+        return recorded
+    return [total_seconds(suite, durations) / count] * count
 
 
 def listed_fixtures(jobs):
@@ -512,9 +531,8 @@ def plan(jobs=JOBS, durations=None):
     durations = recorded_durations() if durations is None else durations
     units = []
     for suite in (suite for job in jobs for suite in job.suites):
-        count = shard_count(suite, durations)
-        seconds = durations.get(suite.name, UNRECORDED_SECONDS) / count
-        units += [(seconds, [suite.name, f"{index}/{count}"]) for index in range(1, count + 1)]
+        shards = shard_seconds(suite, durations)
+        units += [(seconds, [suite.name, f"{index}/{len(shards)}"]) for index, seconds in enumerate(shards, 1)]
     if not units:
         return []
     # Longest first, each into the least loaded job: within 4/3 of the best
@@ -811,8 +829,8 @@ def unit_list(text):
 
 
 def logged_durations(lines):
-    """Each suite's seconds in verbose logs: the sum of its shards' seconds, the
-    last run of each shard counting, from runs that recorded every shard."""
+    """Each suite's seconds in verbose logs, or a sharded one's shards', from
+    runs that logged every shard; the last run of a shard counts."""
     shards = {}
     for line in lines:
         _, mark, record = line.partition(DURATION_MARK)
@@ -828,7 +846,8 @@ def logged_durations(lines):
     durations = {}
     for (suite, count), seconds in shards.items():
         if len(seconds) == count:
-            durations[suite] = max(1, math.ceil(sum(seconds.values())))
+            recorded = [max(1, math.ceil(seconds[index])) for index in range(1, count + 1)]
+            durations[suite] = recorded if count > 1 else recorded[0]
     return durations
 
 

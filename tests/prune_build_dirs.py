@@ -826,6 +826,10 @@ sys.exit(pruner.main())
 
     def race(self, moment, recreate=""):
         path = self.target(self.roots / "lane/target")
+        # A write in the race must read as later than the scan; a change time
+        # from the kernel's coarse clock can trail it by a tick, so not by a
+        # cutoff of now.
+        self.real_idle()
         self.settle()
         command = [sys.executable, "-I", "-B", "-c", self.DRIVER, str(PRUNER), recreate, moment,
                    "--lock", str(self.root / "lock"), "--mirror", str(self.roots / "cargo-build"),

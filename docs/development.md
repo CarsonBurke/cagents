@@ -62,7 +62,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `test:contracts` | Test the focused vendored-crate contract packages |
 | `test` | The three lane test suites, one after another |
 | `test:lib` | Build one lane's library tests once and run the named ones ([`scripts/test-lib`](#testing)) |
-| `test:scripts` | Verify and run every script contract suite CI runs, or one `JOB [SHARD]` |
+| `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
 | `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
 | `ci` | What GitHub CI runs: `fmt:check`, `check:protocol` and `test:scripts`; none of it compiles Rust |
 | `install` | [Install your checkout](#installing-your-checkout) |
