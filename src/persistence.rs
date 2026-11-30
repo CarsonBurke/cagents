@@ -1344,10 +1344,19 @@ impl StateStore {
             adoptions.push(recovery);
         }
         for restoration in restorations {
+            // A restoration only ever adds an ownership transfer. One whose
+            // pane no longer holds that terminal open, as when it switched to
+            // a chat since, has nothing left to restore, and refusing the
+            // window for it would leave every other pane unsaved.
             if !state.cards.iter().any(|card| card.id == restoration.canonical
                 && card.existence.is_open()
                 && matches!(&card.kind, CardKind::Terminal(session) if session.id == restoration.terminal)) {
-                return Err(invalid_state!("terminal restoration needs its exact open canonical pane"));
+                tracing::warn!(
+                    card = %restoration.canonical,
+                    terminal = %restoration.terminal,
+                    "passing over a terminal restoration its pane no longer holds"
+                );
+                continue;
             }
             if let Some(adoption) = select_closed_terminal_adoption(
                 &transaction,
@@ -1359,6 +1368,8 @@ impl StateStore {
                 adoptions.push(adoption);
             }
         }
+        // The panes whose terminal ownership this commit transfers.
+        let mut transferring = BTreeSet::new();
         for adoption in &adoptions {
             let source = state
                 .cards
@@ -1439,9 +1450,14 @@ impl StateStore {
             }
             transaction.execute(INVALIDATE_CARD_HASH, [adoption.canonical.to_string()])?;
             generations.insert(adoption.alias, next);
+            transferring.extend([adoption.alias, adoption.canonical]);
         }
-        // An ownership transfer commits with its whole window or not at all.
-        let commit = save_workspace_transaction(
+        // An ownership transfer commits with both of its panes or not at all.
+        // Any other pane whose content storage refuses keeps what storage
+        // holds for it, as in an ordinary snapshot: one refused pane must not
+        // leave the rest of the window, and every pane's first message,
+        // unsaved.
+        let mut commit = save_workspace_transaction(
             &transaction,
             &prepared,
             SnapshotBase {
@@ -1449,10 +1465,16 @@ impl StateStore {
                 cards: &generations,
             },
             offered_cards,
-            false,
+            true,
             transaction.total_changes() != changes_before,
             handoffs,
         )?;
+        if let Some(index) = commit.refused.iter().position(
+            |error| matches!(error, StoreError::Card { card, .. } if transferring.contains(card)),
+        ) {
+            // Dropping the transaction rolls the transfer back with the rest.
+            return Err(commit.refused.swap_remove(index));
+        }
         transaction.commit()?;
         Ok(commit)
     }
@@ -8879,6 +8901,234 @@ mod tests {
         assert_eq!(owner, canonical.to_string());
     }
 
+    /// A terminal ownership transfer commits with its own two panes or not at
+    /// all, but another pane storage refuses is set aside as in any snapshot.
+    /// Refusing the window for it left every other pane unsaved, and every
+    /// new conversation in the window unable to start, for as long as that
+    /// one pane stayed as it was.
+    #[test]
+    fn an_ownership_transfer_saves_the_window_around_a_refused_bystander() {
+        let directory = tempdir().unwrap();
+        let boot_id = boot("adoption");
+        let store =
+            StateStore::open(directory.path().join("state.sqlite3"), boot_id.clone()).unwrap();
+        let mut state = workspace_with_terminal(&boot_id);
+        let mut bystander = state.cards[0].clone();
+        bystander.id = CardId::new();
+        bystander.title = "agy".into();
+        let CardKind::Terminal(agent) = &mut bystander.kind else {
+            unreachable!()
+        };
+        agent.id = TerminalId::new();
+        let agent = agent.clone();
+        state.cards.push(bystander.clone());
+        let mut lane = SaveLane::default();
+        lane.save(&store, &state).unwrap();
+        let stored_bystander = store.load_card(bystander.id, None).unwrap().unwrap().kind;
+
+        let alias = state.cards[0].id;
+        let CardKind::Terminal(session) = state.cards[0].kind.clone() else {
+            unreachable!()
+        };
+        let canonical = CardId::new();
+        let mut pane = state.cards[0].clone();
+        pane.id = canonical;
+        state.cards[0].existence = Existence::Closed {
+            tombstone: Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: 1,
+                reason: Some("adopted".into()),
+            },
+        };
+        state.cards.push(pane);
+        state.focused = Some(canonical);
+        state.chat_drafts.insert(canonical, "first message".into());
+        // The bystander switched to a chat that names no conversation, which
+        // storage refuses as a conversion of its terminal.
+        state.cards[1].kind = CardKind::Chat(crate::chat::Session {
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            id: agent.id,
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Antigravity,
+                recipe: agent.launch.clone(),
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: Some(Box::new(agent.clone())),
+        });
+        let adoption = TerminalPaneAdoption {
+            alias,
+            canonical,
+            terminal: session.id,
+        };
+        let commit = store.save_workspace_with_terminal_adoptions(
+            &state,
+            SnapshotBase {
+                workspace: lane.workspace,
+                cards: &lane.cards,
+            },
+            &[adoption],
+        );
+        let refusal = card_refusal(commit, bystander.id);
+        assert!(
+            refusal
+                .to_string()
+                .contains("invalid chat/terminal conversion"),
+            "{refusal}"
+        );
+
+        // The transfer and the rest of the window landed; the bystander kept
+        // what storage held for it.
+        let owner: String = store
+            .lock_inner()
+            .unwrap()
+            .connection
+            .query_row(
+                "SELECT card_id FROM terminal_recipes WHERE terminal_id=?1",
+                [session.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, canonical.to_string());
+        let restored = store.load_workspace(state.id, None).unwrap().unwrap();
+        assert_eq!(restored.focused, Some(canonical));
+        assert_eq!(
+            restored.chat_drafts.get(&canonical).map(String::as_str),
+            Some("first message")
+        );
+        assert_eq!(
+            store.load_card(bystander.id, None).unwrap().unwrap().kind,
+            stored_bystander
+        );
+    }
+
+    /// The panes an ownership transfer moves commit together: when storage
+    /// refuses the canonical pane, the transfer and the rest of the window
+    /// are refused with it rather than committing an owner whose pane still
+    /// holds another terminal.
+    #[test]
+    fn an_ownership_transfer_is_refused_with_its_canonical_pane() {
+        let directory = tempdir().unwrap();
+        let boot_id = boot("adoption");
+        let store =
+            StateStore::open(directory.path().join("state.sqlite3"), boot_id.clone()).unwrap();
+        let mut state = workspace_with_terminal(&boot_id);
+        let alias = state.cards[0].id;
+        let CardKind::Terminal(session) = state.cards[0].kind.clone() else {
+            unreachable!()
+        };
+        // The canonical pane is already stored as a chat, which storage
+        // refuses to turn into a terminal it never ran.
+        let mut pane = state.cards[0].clone();
+        pane.id = CardId::new();
+        pane.kind = CardKind::Chat(crate::chat::Session {
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    ..session.launch.clone()
+                },
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+        });
+        let canonical = pane.id;
+        state.cards.push(pane);
+        let mut lane = SaveLane::default();
+        lane.save(&store, &state).unwrap();
+
+        state.cards[0].existence = Existence::Closed {
+            tombstone: Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: 1,
+                reason: Some("adopted".into()),
+            },
+        };
+        state.cards[1].kind = CardKind::Terminal(session.clone());
+        state.focused = Some(canonical);
+        let adoption = TerminalPaneAdoption {
+            alias,
+            canonical,
+            terminal: session.id,
+        };
+        let refused = store
+            .save_workspace_with_terminal_adoptions(
+                &state,
+                SnapshotBase {
+                    workspace: lane.workspace,
+                    cards: &lane.cards,
+                },
+                &[adoption],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&refused, StoreError::Card { card, .. } if *card == canonical),
+            "{refused:?}"
+        );
+        let owner: String = store
+            .lock_inner()
+            .unwrap()
+            .connection
+            .query_row(
+                "SELECT card_id FROM terminal_recipes WHERE terminal_id=?1",
+                [session.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, alias.to_string());
+        assert!(
+            store
+                .load_card(alias, None)
+                .unwrap()
+                .unwrap()
+                .existence
+                .is_open()
+        );
+    }
+
+    /// A restoration whose pane no longer holds its terminal has nothing left
+    /// to restore. The window saves without it rather than being refused.
+    #[test]
+    fn a_restoration_its_pane_no_longer_holds_does_not_refuse_the_window() {
+        let directory = tempdir().unwrap();
+        let boot_id = boot("restoration");
+        let store =
+            StateStore::open(directory.path().join("state.sqlite3"), boot_id.clone()).unwrap();
+        let mut state = workspace_with_terminal(&boot_id);
+        let mut lane = SaveLane::default();
+        lane.save(&store, &state).unwrap();
+        let card = state.cards[0].id;
+        state.chat_drafts.insert(card, "kept".into());
+        let commit = store
+            .save_workspace_with_terminal_panes(
+                &state,
+                SnapshotBase {
+                    workspace: lane.workspace,
+                    cards: &lane.cards,
+                },
+                &[],
+                &[TerminalPaneRestoration {
+                    canonical: card,
+                    terminal: TerminalId::new(),
+                }],
+            )
+            .unwrap();
+        assert!(commit.refused.is_empty(), "{commit:?}");
+        let restored = store.load_workspace(state.id, None).unwrap().unwrap();
+        assert_eq!(
+            restored.chat_drafts.get(&card).map(String::as_str),
+            Some("kept")
+        );
+    }
+
     #[test]
     fn canonical_terminal_adoption_is_atomic_and_preserves_history() {
         let directory = tempdir().unwrap();
@@ -16156,25 +16406,38 @@ mod tests {
             workspace: lane.workspace,
             cards: &lane.cards,
         };
-        let refused = store
-            .save_workspace_with_terminal_adoptions(&workspace, base, &[adoption])
-            .unwrap_err();
+        // The unrelated adoption lands around the refused pane, which keeps
+        // the conversation storage holds for it.
+        let commit = store.save_workspace_with_terminal_adoptions(&workspace, base, &[adoption]);
         assert!(
-            refused
+            card_refusal(commit, card)
                 .to_string()
                 .contains("cannot replace stable terminal_id")
         );
+        assert_eq!(stored_card_row(&store, card), original);
         assert!(
-            store
+            !store
                 .load_card(adoption.alias, None)
                 .unwrap()
                 .unwrap()
                 .existence
                 .is_open()
         );
-        assert!(store.load_card(adoption.canonical, None).unwrap().is_none());
+        assert!(
+            store
+                .load_card(adoption.canonical, None)
+                .unwrap()
+                .unwrap()
+                .existence
+                .is_open()
+        );
 
         workspace.cards[0].kind = CardKind::Terminal(terminal.clone());
+        let stored = store.stored_generations(workspace.id).unwrap();
+        let base = SnapshotBase {
+            workspace: stored.workspace,
+            cards: &stored.cards,
+        };
         let commit = store
             .save_workspace_with_terminal_adoptions(&workspace, base, &[adoption])
             .unwrap();
@@ -16351,18 +16614,39 @@ mod tests {
                 canonical: canonical.id,
                 terminal: other.id,
             };
-            assert!(
-                store
-                    .save_workspace_resolving_handoffs(
+            // An unverified handoff keeps its pane as storage holds it while
+            // the unrelated adoption lands around it.
+            assert!(matches!(
+                card_refusal(
+                    store.save_workspace_resolving_handoffs(
                         &workspace,
                         snapshot_base,
                         &[adoption],
                         &[],
                         |_, _, _| false,
-                    )
-                    .is_err()
+                    ),
+                    card
+                ),
+                StoreError::InvalidState(_)
+            ));
+            assert_eq!(stored_card_row(&store, card), original);
+            assert_eq!(
+                store.load_transcript_metadata(source.id).unwrap(),
+                Some((1, metadata.clone()))
             );
-            assert!(store.load_card(canonical.id, None).unwrap().is_none());
+            assert!(
+                store
+                    .load_card(canonical.id, None)
+                    .unwrap()
+                    .unwrap()
+                    .existence
+                    .is_open()
+            );
+            let base = store.stored_generations(workspace.id).unwrap();
+            let snapshot_base = SnapshotBase {
+                workspace: base.workspace,
+                cards: &base.cards,
+            };
 
             // A fresh, exact daemon receipt still cannot move a different transcript.
             let set_path = |path: &Path| {
@@ -16374,19 +16658,32 @@ mod tests {
                     .unwrap();
             };
             set_path(Path::new("/unrelated/transcript"));
-            assert!(
-                store
-                    .save_workspace_resolving_handoffs(
+            assert!(matches!(
+                card_refusal(
+                    store.save_workspace_resolving_handoffs(
                         &workspace,
                         snapshot_base,
                         &[adoption],
                         &[],
                         verify,
-                    )
-                    .is_err()
+                    ),
+                    card
+                ),
+                StoreError::InvalidState(_)
+            ));
+            assert_eq!(stored_card_row(&store, card), original);
+            assert!(
+                store
+                    .load_transcript_metadata(terminal.id)
+                    .unwrap()
+                    .is_none()
             );
-            assert!(store.load_card(canonical.id, None).unwrap().is_none());
             set_path(&metadata.path);
+            let base = store.stored_generations(workspace.id).unwrap();
+            let snapshot_base = SnapshotBase {
+                workspace: base.workspace,
+                cards: &base.cards,
+            };
 
             let commit = store
                 .save_workspace_resolving_handoffs(
@@ -16475,6 +16772,61 @@ mod tests {
                 .contains("invalid chat/terminal conversion"),
             "{refusal}"
         );
+    }
+
+    /// `agy --resume <id>` and `agy -r <id>` are `agy --conversation <id>`
+    /// under the names Antigravity documents for it. A terminal running one
+    /// hands its conversation to a native chat exactly as one running
+    /// `--conversation` does. Read as an unknown option, the alias named no
+    /// conversation, and the chat the pane switched to was one storage refuses
+    /// for every snapshot that holds it.
+    #[test]
+    fn an_antigravity_terminal_resumed_by_an_alias_hands_its_conversation_to_chat() {
+        for selector in ["--conversation", "--resume", "-r"] {
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("state.sqlite3");
+            let boot_id = boot("chat-boot");
+            let mut workspace = workspace_with_terminal(&boot_id);
+            let card = workspace.cards[0].id;
+            let id = "8366ac47-03b0-4534-a0c6-bf94ed680926";
+            let CardKind::Terminal(source) = &mut workspace.cards[0].kind else {
+                unreachable!()
+            };
+            source.launch.program = "agy".into();
+            source.launch.arguments = vec![selector.into(), id.into()];
+            source.resume_hint = crate::model::agent_recovery::hint_from_launch(&source.launch);
+            let source = source.clone();
+            let store = StateStore::open(&path, boot_id).unwrap();
+            let mut lane = SaveLane::default();
+            lane.save(&store, &workspace).unwrap();
+
+            let recipe = source
+                .agent_resume_recipe()
+                .unwrap_or_else(|| panic!("`agy {selector} <id>` resumes its conversation"));
+            assert_eq!(recipe.arguments, ["--conversation", id], "{selector}");
+            let chat = crate::chat::Session {
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                id: source.id,
+                launch: crate::chat::Launch {
+                    provider: crate::agent::Provider::Antigravity,
+                    recipe,
+                    session_id: Some(id.into()),
+                    draft_model: None,
+                },
+                proof: None,
+                terminal: Some(Box::new(source)),
+            };
+            let mut converted = workspace.clone();
+            converted.cards[0].kind = CardKind::Chat(chat.clone());
+            let commit = lane.save(&store, &converted).unwrap();
+            assert!(commit.refused.is_empty(), "{selector}: {commit:?}");
+            assert_eq!(
+                store.load_card(card, None).unwrap().unwrap().kind,
+                CardKind::Chat(chat),
+                "{selector}"
+            );
+        }
     }
 
     /// The user closed the card already, so nothing they can see or act on is

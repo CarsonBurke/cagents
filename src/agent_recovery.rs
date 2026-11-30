@@ -3474,6 +3474,8 @@ mod tests {
             ("claude", vec!["--resume", "search term"]),
             ("codex", vec!["--unknown", "resume", id]),
             ("agy", vec!["--conversation", id]),
+            ("agy", vec!["--resume", id]),
+            ("agy", vec!["-r", id]),
         ] {
             assert!(
                 names_conversation(&launch(program, &arguments)),
