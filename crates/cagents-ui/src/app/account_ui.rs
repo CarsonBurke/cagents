@@ -10101,15 +10101,9 @@ mod app_tests {
     const NOW: Millis = 1_790_000_000_000;
 
     fn escape() -> keyboard::Event {
-        keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        }
+        crate::app::tests::KeyPress::named(keyboard::key::Named::Escape)
+            .code(keyboard::key::Code::Escape)
+            .event()
     }
 
     /// An app with one worktree, `/repo`, on screen.

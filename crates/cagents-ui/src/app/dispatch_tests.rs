@@ -2,6 +2,7 @@
 //! way of another message dispatches that message within its own update,
 //! held to the same gates, rather than running a whole update of its own.
 use super::terminal_output_tests::projections;
+use super::tests::KeyPress;
 use super::*;
 use crate::workspace::FocusDirection;
 use keyboard::key::{Code, Named};
@@ -29,18 +30,10 @@ fn two_pane_app() -> (Cagents, CardId, CardId) {
 /// A shortcut pressed where the workspace surface takes it, as it takes
 /// every global chord before the pane under it sees the key.
 fn press(key: keyboard::Key, code: Code, modifiers: keyboard::Modifiers) -> Message {
-    Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            modified_key: key.clone(),
-            key,
-            physical_key: keyboard::key::Physical::Code(code),
-            location: keyboard::Location::Standard,
-            modifiers,
-            text: None,
-            repeat: false,
-        },
-        captured: true,
-    }
+    KeyPress::new(key)
+        .code(code)
+        .modifiers(modifiers)
+        .message(true)
 }
 
 fn alt_digit(digit: &str, code: Code) -> Message {
@@ -56,18 +49,9 @@ fn ctrl_named(named: Named, code: Code) -> Message {
 }
 
 fn escape(captured: bool) -> Message {
-    Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(Named::Escape),
-            modified_key: keyboard::Key::Named(Named::Escape),
-            physical_key: keyboard::key::Physical::Code(Code::Escape),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        },
-        captured,
-    }
+    KeyPress::named(Named::Escape)
+        .code(Code::Escape)
+        .message(captured)
 }
 
 fn repository_app() -> (Cagents, CardId) {

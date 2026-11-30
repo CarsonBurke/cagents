@@ -2,6 +2,7 @@
 //! A private framed peer gates cleanup and owns no providers or real daemon.
 //! Mounted widget events are headless component evidence, not native acceptance.
 use super::*;
+use crate::app::tests::repository_runtime as editor;
 use crate::terminal::ipc::{
     ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
     read_frame, write_frame,
@@ -202,13 +203,6 @@ fn peer_close_retains_a_late_clean_recovery_owner_until_resolution() {
         "app::project_ui::close_edit_regression::peer_close_retains_a_late_clean_recovery_owner_until_resolution",
         Case::RecoveryDuringCleanup,
     );
-}
-
-fn editor(app: &Cagents, card: CardId) -> &RepositoryRuntime {
-    let Some(CardRuntime::Repository(editor)) = app.cards.get(&card) else {
-        panic!("the original editor must remain installed");
-    };
-    editor
 }
 
 async fn repository_output(task: iced::Task<RepositoryAction>) -> RepositoryAction {

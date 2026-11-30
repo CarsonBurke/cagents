@@ -3278,10 +3278,7 @@ mod tests {
     }
 
     fn diagnostic_cursor(app: &Cagents, card: CardId) -> Option<crate::lsp::LspPosition> {
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            panic!("fixture editor is retained")
-        };
-        runtime.cursor_position()
+        crate::app::tests::repository_runtime(app, card).cursor_position()
     }
 
     fn click_diagnostic_palette_row(app: &Cagents, card: CardId, forward: bool) -> Message {

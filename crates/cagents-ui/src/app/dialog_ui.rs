@@ -250,17 +250,7 @@ pub(super) mod tests {
         messages.pop().unwrap()
     }
     pub(in crate::app) fn key_press(key: keyboard::key::Named) -> keyboard::Event {
-        keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(key),
-            modified_key: keyboard::Key::Named(key),
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        }
+        crate::app::tests::KeyPress::named(key).event()
     }
 
     pub(in crate::app) fn key_control(

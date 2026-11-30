@@ -327,6 +327,7 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::tests::repository_runtime as runtime;
     use cosmic::iced::futures::StreamExt;
 
     fn app() -> Cagents {
@@ -351,13 +352,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    fn runtime(app: &Cagents, card: CardId) -> &RepositoryRuntime {
-        let CardRuntime::Repository(runtime) = &app.cards[&card] else {
-            panic!("expected editor")
-        };
-        runtime
     }
 
     #[tokio::test]

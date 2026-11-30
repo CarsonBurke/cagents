@@ -4177,9 +4177,7 @@ pub(in crate::app) mod tests {
             assert_eq!(current.generation, before.generation);
             assert!(current.existence.is_open());
             assert_eq!(app.durable.card_scopes.get(&successor), Some(&scope));
-            let Some(CardRuntime::Repository(runtime)) = app.cards.get(&successor) else {
-                panic!("successor runtime")
-            };
+            let runtime = crate::app::tests::repository_runtime(&app, successor);
             assert_eq!(runtime.lsp_document(), Some(new_doc));
             assert_eq!(
                 runtime.editor_text().as_deref(),
@@ -4334,9 +4332,7 @@ pub(in crate::app) mod tests {
             assert!(!app.lsp_documents.contains_key(&doc));
             assert!(app.lsp_contexts[&card].failure.is_none());
             assert!(app.card_state(card).unwrap().existence.is_open());
-            let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-                panic!("retained buffer")
-            };
+            let runtime = crate::app::tests::repository_runtime(&app, card);
             assert!(runtime.is_dirty());
             assert_eq!(runtime.editor_text().as_deref(), Some("unsaved\n"));
             assert_eq!(runtime.lsp_document(), None);
@@ -4377,9 +4373,7 @@ pub(in crate::app) mod tests {
             assert_eq!(app.lsp_document(card), Some(reopened));
             assert_eq!(app.lsp_documents.get(&reopened), Some(&card));
             assert!(app.card_state(card).unwrap().existence.is_open());
-            let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-                panic!("reopened card")
-            };
+            let runtime = crate::app::tests::repository_runtime(&app, card);
             assert_eq!(runtime.lsp_document(), Some(reopened));
         });
     }
