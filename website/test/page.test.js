@@ -26,9 +26,9 @@ const released = renderSitePage(source, {
   },
 });
 const featurePages = Object.entries(features).map(([name, { path }]) =>
-  renderSitePage(readFileSync(new URL(`${path}index.html`, root), "utf8"), { root, screens, release: null, feature: name }));
+  renderSitePage(readFileSync(new URL(`${path}index.html`, root), "utf8"), { root, screens, release: null, page: name }));
 const releasesPage = renderSitePage(readFileSync(new URL("releases/index.html", root), "utf8"),
-  { root, screens, release: null, releases: releaseNotes(loadCurated(root), null) });
+  { root, screens, release: null, releases: releaseNotes(loadCurated(root), null), page: "releases" });
 
 test("every screenshot has both formats in every theme it lists, at a sensible weight", () => {
   for (const [name, screen] of Object.entries(screens)) {
@@ -109,7 +109,7 @@ test("install actions lead to project guides or release downloads", () => {
     /curl\s|install\.sh|\bsh -c\b|\b(?:brew|apt|apt-get|dnf|pacman|yay|flatpak|snap) install\b|\bdpkg -i\b|\brpm -i/,
     "the page shows no install command",
   );
-  assert.ok(page.includes('href="releases/"'), "the closing band links the release notes");
+  assert.ok(page.includes('href="/releases/"'), "the closing band links the release notes");
   const text = page.replace(/<svg[\s\S]*?<\/svg>/g, "").replace(/<[^>]*>/g, " ");
   assert.doesNotMatch(text, /\bv?\d+\.\d+\.\d+\b/, "the page names no release version");
 });
@@ -310,7 +310,7 @@ test("the Features menu lists every feature page with its icon and summary, on e
     const sheet = html.slice(html.indexOf('id="site-menu"'), html.indexOf("</dialog>", html.indexOf('id="site-menu"')));
     for (const menu of [panel, sheet]) {
       const items = [...menu.matchAll(/<a class="menu-item" href="([^"]+)"( aria-current="page")?><svg class="menu-icon"[\s\S]*?<span class="menu-name">([^<]+)<\/span><span class="menu-summary">([^<]+)<\/span>/g)];
-      assert.deepEqual(items.map(([, href]) => href), pages.map(([, { path }]) => `${current ? "../" : ""}${path}`));
+      assert.deepEqual(items.map(([, href]) => href), pages.map(([, { path }]) => `/${path}`));
       assert.deepEqual(items.map(([, , here]) => Boolean(here)), pages.map(([key]) => key === current));
       for (const [, , , name, summary] of items) assert.ok(name.length > 3 && summary.length > 20, `${name}: ${summary}`);
     }

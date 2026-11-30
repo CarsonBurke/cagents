@@ -1,6 +1,6 @@
 import { escapeHtml } from "./html.js";
 import { renderPage } from "./screens.js";
-import { pageMetadata } from "./seo.js";
+import { featureImage, featureMetadata } from "./seo.js";
 
 // The feature pages. `name` and `summary` are how the Features menu lists a
 // page, under its `group`, beside its `icon` (lib/icons.js). Each page shows
@@ -48,6 +48,12 @@ export const features = {
   },
 };
 
+// The preview shows the page's first screenshot, which its alt text describes.
+function socialImage(name, screens) {
+  const { screenshots: [first] } = features[name];
+  return featureImage(name, `${features[name].name} in cagents: ${screens[first].alt}`);
+}
+
 export function renderFeature(html, name, screens) {
   const feature = features[name];
   const displayed = Object.fromEntries(feature.screenshots.map((key) => [key, screens[key]]));
@@ -60,10 +66,10 @@ export function renderFeature(html, name, screens) {
     return `<figure class="feature-shot">${shot}${caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : ""}</figure>`;
   });
   const related = Object.entries(features).filter(([key]) => key !== name).map(([, page]) =>
-    `<li><a class="arrow-link" href="../${page.path}">${escapeHtml(page.label)}</a></li>`,
+    `<li><a class="arrow-link" href="/${page.path}">${escapeHtml(page.label)}</a></li>`,
   );
   const shots = figures.length > 1 ? `<div class="feature-shots">${figures.join("")}</div>` : figures[0];
   return renderPage(html.replace("<!--feature-screenshots-->", () => shots), { screens: displayed })
-    .replace("<!--page-metadata-->", () => pageMetadata(feature))
+    .replace("<!--page-metadata-->", () => featureMetadata({ ...feature, image: socialImage(name, screens) }))
     .replace("<!--related-features-->", () => related.join("\n          "));
 }

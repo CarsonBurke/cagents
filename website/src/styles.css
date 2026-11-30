@@ -1195,6 +1195,17 @@ main > .section:has(+ .closing) {
   padding-bottom: var(--section-space);
 }
 
+.not-found-features {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: 1rem 1.5rem;
+  max-width: 58rem;
+  padding: 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
 .feature-shot {
   margin: 0;
   max-width: 58rem;
