@@ -1661,15 +1661,22 @@ fn a_window_left_behind_by_a_reopen_is_told_to_reconnect() {
     .unwrap();
     idle(&host, session.id);
     let handle = host.lock().unwrap().chats[&session.id].handle.clone();
-    assert!(
-        handle
-            .try_stop_if_idle(
-                handle.resident_generation(),
-                crate::daemon::owned_children::DetachedWork::Spare,
-            )
-            .unwrap()
-    );
+    // The provider may still publish after its turn, such as its usage; a
+    // stop refused for that changed generation is retried at the new one.
     let deadline = Instant::now() + Duration::from_secs(10);
+    while !handle
+        .try_stop_if_idle(
+            handle.resident_generation(),
+            crate::daemon::owned_children::DetachedWork::Spare,
+        )
+        .unwrap()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the chat never stopped while idle"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     while !host.lock().unwrap().chats[&session.id]
         .handle
         .is_completed()
