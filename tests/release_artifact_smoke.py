@@ -29,7 +29,7 @@ _custody_spec.loader.exec_module(fixture_custody)
 TMP_DIR = os.environ.get("TMPDIR", "/var/tmp")
 VERSION = "1.2.3"
 BUILD_CACHE_ID = (
-    "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.15.2 "
+    "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.17.1 "
     "242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a\n"
 )
 SMOKE_CACHE_ID = (

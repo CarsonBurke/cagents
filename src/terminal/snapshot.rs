@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 #[cfg(feature = "host")]
-use libghostty_vt::{
+use ghostty_vt::{
     RenderState, Terminal,
     render::{CellIterator, CursorVisualStyle, Dirty, RowIterator},
     style::{RgbColor as GhosttyRgb, Underline as GhosttyUnderline},
@@ -294,9 +294,9 @@ impl RenderSnapshot {
 
 #[cfg(feature = "host")]
 pub(crate) struct VisualResources {
-    render_state: RenderState<'static>,
-    rows: RowIterator<'static>,
-    cells: CellIterator<'static>,
+    render_state: RenderState,
+    rows: RowIterator,
+    cells: CellIterator,
     previous: Option<Arc<RenderSnapshot>>,
     /// Reused across every cell of every capture. Ghostty appends the cluster
     /// to a caller-provided `String`; owning one keeps the per-cell cost at a
@@ -307,7 +307,7 @@ pub(crate) struct VisualResources {
 
 #[cfg(feature = "host")]
 impl VisualResources {
-    pub(crate) fn new() -> Result<Self, libghostty_vt::Error> {
+    pub(crate) fn new() -> Result<Self, ghostty_vt::Error> {
         Ok(Self {
             render_state: RenderState::new()?,
             rows: RowIterator::new()?,
@@ -322,19 +322,19 @@ impl VisualResources {
     /// Both layers of Ghostty damage are cleared only after their data is copied.
     pub(crate) fn capture(
         &mut self,
-        terminal: &Terminal<'static, 'static>,
+        terminal: &Terminal<'static>,
         generation: u64,
         force: bool,
         activity: Option<crate::model::TerminalOutputActivity>,
-    ) -> Result<Option<Arc<RenderSnapshot>>, libghostty_vt::Error> {
+    ) -> Result<Option<Arc<RenderSnapshot>>, ghostty_vt::Error> {
         let scrollbar = terminal.scrollbar()?;
         let scroll = ScrollSnapshot {
             total: scrollbar.total,
             offset: scrollbar.offset,
             len: scrollbar.len,
-            alternate_screen: terminal.active_screen()? == libghostty_vt::screen::Screen::Alternate,
+            alternate_screen: terminal.active_screen()? == ghostty_vt::screen::Screen::Alternate,
             mouse_tracking: terminal.is_mouse_tracking()?,
-            bracketed_paste: terminal.mode(libghostty_vt::terminal::Mode::BRACKETED_PASTE)?,
+            bracketed_paste: terminal.mode(ghostty_vt::terminal::Mode::BRACKETED_PASTE)?,
         };
         let snapshot = self.render_state.update(terminal)?;
         let damage = snapshot.dirty()?;
@@ -381,14 +381,14 @@ impl VisualResources {
                     if cell.raw_cell()?.has_hyperlink()? {
                         let column = owned_cells.len() as u16;
                         let reference =
-                            terminal.grid_ref(libghostty_vt::terminal::Point::Viewport(
-                                libghostty_vt::terminal::PointCoordinate {
+                            terminal.grid_ref(ghostty_vt::terminal::Point::Viewport(
+                                ghostty_vt::terminal::PointCoordinate {
                                     x: column,
                                     y: row_index as u32,
                                 },
                             ))?;
                         let length = match reference.hyperlink_uri(&mut self.hyperlink_scratch) {
-                            Err(libghostty_vt::Error::OutOfSpace { required })
+                            Err(ghostty_vt::Error::OutOfSpace { required })
                                 if required <= 65536 =>
                             {
                                 self.hyperlink_scratch.resize(required, 0);
@@ -575,7 +575,7 @@ fn map_cursor(value: CursorVisualStyle) -> CursorShape {
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
-    use libghostty_vt::TerminalOptions;
+    use ghostty_vt::TerminalOptions;
 
     #[test]
     fn share_unchanged_rows_reuses_equal_rows_and_keeps_changed_ones() {
@@ -830,7 +830,7 @@ mod tests {
 
     #[test]
     fn scroll_metadata_tracks_output_absolute_boundaries_and_alternate_screen() {
-        use libghostty_vt::terminal::ScrollViewport;
+        use ghostty_vt::terminal::ScrollViewport;
         let mut terminal = Terminal::new(TerminalOptions {
             cols: 8,
             rows: 3,
@@ -1035,12 +1035,12 @@ mod tests {
 /// own their text, styles and links.
 #[cfg(feature = "host")]
 pub(crate) fn capture_viewport(
-    terminal: &Terminal<'static, 'static>,
+    terminal: &Terminal<'static>,
     base: &RenderSnapshot,
     offset: Option<u64>,
     rows: u16,
-) -> Result<Arc<RenderSnapshot>, libghostty_vt::Error> {
-    use libghostty_vt::{
+) -> Result<Arc<RenderSnapshot>, ghostty_vt::Error> {
+    use ghostty_vt::{
         style::StyleColor,
         terminal::{Point, PointCoordinate},
     };
@@ -1050,10 +1050,10 @@ pub(crate) fn capture_viewport(
     snapshot.scroll.total = terminal.total_rows()? as u64;
     snapshot.scroll.mouse_tracking = terminal.is_mouse_tracking()?;
     snapshot.scroll.bracketed_paste =
-        terminal.mode(libghostty_vt::terminal::Mode::BRACKETED_PASTE)?;
+        terminal.mode(ghostty_vt::terminal::Mode::BRACKETED_PASTE)?;
     snapshot.scroll.len = u64::from(snapshot.rows).min(snapshot.scroll.total);
     snapshot.scroll.alternate_screen =
-        terminal.active_screen()? == libghostty_vt::screen::Screen::Alternate;
+        terminal.active_screen()? == ghostty_vt::screen::Screen::Alternate;
     snapshot.scroll.offset = offset
         .unwrap_or(snapshot.scroll.max_offset())
         .min(snapshot.scroll.max_offset());
@@ -1100,7 +1100,7 @@ pub(crate) fn capture_viewport(
                 std::mem::swap(&mut fg, &mut bg);
             }
             let length = match reference.graphemes(&mut graphemes) {
-                Err(libghostty_vt::Error::OutOfSpace { required }) => {
+                Err(ghostty_vt::Error::OutOfSpace { required }) => {
                     graphemes.resize(required, '\0');
                     reference.graphemes(&mut graphemes)?
                 }
@@ -1126,7 +1126,7 @@ pub(crate) fn capture_viewport(
             });
             if has_hyperlink && reference.cell()?.has_hyperlink()? {
                 let length = match reference.hyperlink_uri(&mut uri) {
-                    Err(libghostty_vt::Error::OutOfSpace { required }) if required <= 65536 => {
+                    Err(ghostty_vt::Error::OutOfSpace { required }) if required <= 65536 => {
                         uri.resize(required, 0);
                         reference.hyperlink_uri(&mut uri)?
                     }

@@ -177,11 +177,11 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           cargo --version  # rustup reads the pinned rust-toolchain.toml
-          zig=zig-aarch64-macos-0.15.2
+          zig=zig-aarch64-macos-0.17.1
           archive="$RUNNER_TEMP/$zig.tar.xz"
           curl --disable --proto '=https' --tlsv1.2 --fail --location \
-            "https://ziglang.org/download/0.15.2/$zig.tar.xz" --output "$archive"
-          printf '%s  %s\n' 3cc2bab367e185cdfb27501c4b30b1b0653c28d9f73df8dc91488e66ece5fa6b "$archive" \
+            "https://ziglang.org/download/0.17.1/$zig.tar.xz" --output "$archive"
+          printf '%s  %s\n' 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d "$archive" \
             | shasum -a 256 --check --strict
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/$zig" >> "$GITHUB_PATH"

@@ -1,7 +1,7 @@
 //! Owned completed-terminal history. No emulator, PTY, encoder or worker survives.
 use std::sync::Arc;
 
-use libghostty_vt::{
+use ghostty_vt::{
     Terminal,
     screen::CellWide,
     terminal::{Point, PointCoordinate, ScrollViewport},
@@ -38,7 +38,7 @@ struct Row {
 
 impl Row {
     fn capture(
-        terminal: &Terminal<'static, 'static>,
+        terminal: &Terminal<'static>,
         row: &RowSnapshot,
         y: usize,
         columns: u16,
@@ -224,7 +224,7 @@ impl History {
     /// Captures the current active screen before carry switches to primary.
     /// The budget accounts for owned capacities, including indices and styles.
     pub(super) fn capture(
-        terminal: &mut Terminal<'static, 'static>,
+        terminal: &mut Terminal<'static>,
         _base: &RenderSnapshot,
         budget: usize,
     ) -> Result<Self, String> {
@@ -495,7 +495,7 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libghostty_vt::TerminalOptions;
+    use ghostty_vt::TerminalOptions;
 
     #[test]
     #[ignore]
@@ -546,7 +546,7 @@ mod tests {
         }
     }
 
-    fn terminal(text: &str) -> Terminal<'static, 'static> {
+    fn terminal(text: &str) -> Terminal<'static> {
         let mut terminal = Terminal::new(TerminalOptions {
             cols: 12,
             rows: 3,

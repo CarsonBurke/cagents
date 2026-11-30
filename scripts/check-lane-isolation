@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 # The packages each lane must never resolve, with what they stand for.
-GHOSTTY = {"libghostty-vt": "Ghostty"}
+GHOSTTY = {"ghostty-vt-sys": "Ghostty"}
 SERVO = {"servo": "Servo"}
 UI = {"libcosmic": "libcosmic"}
 SQLITE = {"rusqlite": "SQLite"}

@@ -16,7 +16,7 @@ the recovery key are built and signed on the local release path.
 ## Building a release
 
 `scripts/build-release-linux` builds an exact Git tag in a private, rootless
-Ubuntu 22.04 environment with Rust 1.93, Zig 0.15.2, and Git 2.55. This
+Ubuntu 22.04 environment with Rust 1.93, Zig 0.17.1, and Git 2.55. This
 keeps the glibc 2.35 baseline instead of inheriting a newer workstation's libc.
 It runs no tests itself: every lane's tests (CLI, host, browserless UI,
 integrated UI, dictation helper and editor) gate a release earlier, when main's

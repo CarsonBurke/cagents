@@ -496,7 +496,7 @@ class Prebuild(unittest.TestCase):
         (self.store.bundle(self.first) / "dist").mkdir(parents=True)
         self.cache.mkdir(mode=0o700)
         (self.cache / ".cagents-release-cache").write_text(
-            "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.15.2 "
+            "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.17.1 "
             "242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a\n"
         )
         stale = self.cache / "run.ABC123"

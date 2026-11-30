@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-dictate", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api"]
+members = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-dictate", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt"]
 # A plain Cargo invocation selects the shared library and the CLI.
 default-members = [".", "crates/cagents-cli"]
 resolver = "3"
@@ -53,7 +53,7 @@ host = [
     "dep:hmac",
     "dep:image",
     "dep:ksni",
-    "dep:libghostty-vt",
+    "dep:ghostty-vt",
     "dep:percent-encoding",
     "dep:portable-pty",
     "dep:rusqlite",
@@ -135,6 +135,8 @@ ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] 
 errno = "0.3"
 # The one-time key a phone pairs with; already in the graph through uuid.
 getrandom = "0.4"
+# The terminal emulator. Daemon only.
+ghostty-vt = { path = "crates/ghostty-vt", optional = true }
 glob = "0.3.4"
 # Seals the messages the daemon delivers between sessions, so a conversation
 # can tell them apart from text that merely looks like one. Daemon only.
@@ -144,7 +146,6 @@ iced_accessibility = { git = "https://github.com/pop-os/libcosmic.git", rev = "c
 libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["a11y", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"], optional = true }
 imara-diff = "0.2.0"
 libc = "0.2.189"
-libghostty-vt = { version = "0.2.1", default-features = false, features = ["tracing"], optional = true }
 notify.workspace = true
 p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
 percent-encoding = { version = "2.3", optional = true }
@@ -259,9 +260,6 @@ codegen-units = 256
 [profile.dev.package."*"]
 debug = 0
 
-[profile.dev.package."libghostty-vt-sys"]
-debug = "line-tables-only"
-
 [profile.dev-runtime]
 inherits = "dev"
 
@@ -269,9 +267,10 @@ inherits = "dev"
 opt-level = 2
 debug = 0
 
-[profile.dev-runtime.package."libghostty-vt-sys"]
+# The terminal's libghostty-vt wrapper is a workspace crate, which the
+# wildcard above leaves out; it runs per cell of every frame.
+[profile.dev-runtime.package.ghostty-vt]
 opt-level = 2
-debug = 0
 
 # With debug assertions, WGPU captures a backtrace whenever it takes its
 # snatch lock, which every rendered frame does. Under the runner's
@@ -296,12 +295,6 @@ opt-level = 3
 # unoptimized build makes several times slower than what ships: terminal
 # emulation, SQLite, regular expressions and syntax highlighting, and text
 # shaping. Optimize those alone; workspace code keeps its debug assertions.
-# libghostty-vt-sys builds Zig in Debug whenever it has debug info, and in
-# ReleaseFast, as releases do, without it. Its dev-profile setting would
-# otherwise win over the wildcard above, so turn it off by name.
-[profile.test.package."libghostty-vt-sys"]
-debug = 0
-
 [profile.test.package.libsqlite3-sys]
 opt-level = 2
 
@@ -355,8 +348,6 @@ iced_widget = { path = "vendor/iced-widget" }
 [patch.crates-io]
 # Keep rusqlite/Servo compatibility while backporting upstream SQLite 3.50.7.
 libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
-# Build the terminal library for the target's baseline CPU.
-libghostty-vt-sys = { path = "vendor/libghostty-vt-sys" }
 # Display-only immutable full-context layout snapshots; see vendor/cosmic-text/LOCAL_CHANGES.md.
 cosmic-text = { path = "vendor/cosmic-text" }
 harfrust = { path = "vendor/harfrust" }

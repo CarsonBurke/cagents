@@ -140,10 +140,10 @@ impl Matcher {
 
 #[cfg(feature = "host")]
 pub(super) fn selected_text(
-    terminal: &libghostty_vt::Terminal<'_, '_>,
+    terminal: &ghostty_vt::Terminal<'_>,
     range: SearchMatch,
 ) -> Result<String, String> {
-    use libghostty_vt::{
+    use ghostty_vt::{
         fmt::{Format, Formatter, FormatterOptions},
         selection::Selection,
         terminal::{Point, PointCoordinate},
@@ -193,12 +193,12 @@ pub(super) fn selected_text(
 
 #[cfg(feature = "host")]
 pub(super) fn search(
-    terminal: &libghostty_vt::Terminal<'_, '_>,
+    terminal: &ghostty_vt::Terminal<'_>,
     query: &str,
     case_sensitive: bool,
     cancelled: impl Fn() -> bool,
-) -> Result<Option<(Vec<SearchMatch>, bool)>, libghostty_vt::Error> {
-    use libghostty_vt::{
+) -> Result<Option<(Vec<SearchMatch>, bool)>, ghostty_vt::Error> {
+    use ghostty_vt::{
         fmt::{Format, Formatter, FormatterOptions},
         selection::Selection,
         terminal::{Point, PointCoordinate},
@@ -231,7 +231,7 @@ pub(super) fn search(
             .with_unwrap(false)
             .with_trim(false)
             .with_selection(&selection);
-        let bytes = Formatter::new(terminal, options)?.format_alloc(None)?;
+        let bytes = Formatter::new(terminal, options)?.format_vec()?;
         let text = String::from_utf8_lossy(&bytes);
         for (index, text) in text.split('\n').take((end - first) as usize).enumerate() {
             let row = first + index as u64;
@@ -244,13 +244,13 @@ pub(super) fn search(
                     let point = reference(row, x)?;
                     let cell = point.cell()?;
                     let width = match cell.wide()? {
-                        libghostty_vt::screen::CellWide::SpacerTail
-                        | libghostty_vt::screen::CellWide::SpacerHead => continue,
-                        libghostty_vt::screen::CellWide::Wide => 2,
-                        libghostty_vt::screen::CellWide::Narrow => 1,
+                        ghostty_vt::screen::CellWide::SpacerTail
+                        | ghostty_vt::screen::CellWide::SpacerHead => continue,
+                        ghostty_vt::screen::CellWide::Wide => 2,
+                        ghostty_vt::screen::CellWide::Narrow => 1,
                     };
                     let length = match point.graphemes(&mut graphemes) {
-                        Err(libghostty_vt::Error::OutOfSpace { required }) => {
+                        Err(ghostty_vt::Error::OutOfSpace { required }) => {
                             graphemes.resize(required, '\0');
                             point.graphemes(&mut graphemes)?
                         }
@@ -277,7 +277,7 @@ pub(super) fn search(
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
-    use libghostty_vt::{Terminal, TerminalOptions};
+    use ghostty_vt::{Terminal, TerminalOptions};
 
     // Independent whole-logical-line oracle: deliberately scan each byte,
     // rather than sharing the streaming matcher's search or suffix handling.

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use libghostty_vt::{
+use ghostty_vt::{
     Terminal,
     terminal::{CompressionActivity, CompressionMode, CompressionResult},
 };
@@ -16,14 +16,14 @@ pub(super) struct IdleCompression {
 }
 
 impl IdleCompression {
-    pub(super) fn new(terminal: &Terminal<'_, '_>) -> Option<Self> {
+    pub(super) fn new(terminal: &Terminal<'_>) -> Option<Self> {
         Some(Self {
             activity: terminal.compression_activity().ok()?,
             deadline: None,
         })
     }
 
-    pub(super) fn delay(&mut self, terminal: &Terminal<'_, '_>, now: Instant) -> Option<Duration> {
+    pub(super) fn delay(&mut self, terminal: &Terminal<'_>, now: Instant) -> Option<Duration> {
         let activity = terminal.compression_activity().ok()?;
         if activity != self.activity {
             self.activity = activity;
@@ -35,9 +35,9 @@ impl IdleCompression {
 
     pub(super) fn run_if_due(
         &mut self,
-        terminal: &mut Terminal<'_, '_>,
+        terminal: &mut Terminal<'_>,
         now: impl Fn() -> Instant,
-    ) -> Option<Result<CompressionResult, libghostty_vt::Error>> {
+    ) -> Option<Result<CompressionResult, ghostty_vt::Error>> {
         if self.delay(terminal, now())? != Duration::ZERO {
             return None;
         }
@@ -54,7 +54,7 @@ impl IdleCompression {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libghostty_vt::TerminalOptions;
+    use ghostty_vt::TerminalOptions;
 
     #[test]
     fn new_scrollback_rearms_a_single_idle_pass() {

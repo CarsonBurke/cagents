@@ -1,7 +1,7 @@
 //! A terminal's screen as bytes that draw it again on a new terminal, so a
 //! successor daemon shows exactly what its predecessor did.
 
-use libghostty_vt::{
+use ghostty_vt::{
     Terminal,
     fmt::{Format, Formatter, FormatterOptions},
     screen::Screen,
@@ -15,8 +15,8 @@ use libghostty_vt::{
 /// that is showing, then its title.
 ///
 /// Leaves `terminal` on its primary screen: this is its last use.
-pub(super) fn screen(terminal: &mut Terminal<'_, '_>, budget: usize) -> Result<Vec<u8>, String> {
-    let failed = |error: libghostty_vt::Error| format!("format terminal screen: {error}");
+pub(super) fn screen(terminal: &mut Terminal<'_>, budget: usize) -> Result<Vec<u8>, String> {
+    let failed = |error: ghostty_vt::Error| format!("format terminal screen: {error}");
     let alternate = match terminal.active_screen().map_err(failed)? {
         Screen::Primary => None,
         Screen::Alternate => {
@@ -71,7 +71,7 @@ const HOME: &[u8] = b"\x1b[H";
 /// The active area with everything that is not content: modes, scrolling
 /// region, tab stops, keyboard protocols, working directory, cursor style
 /// and position. Drawn from the top left.
-fn active(terminal: &Terminal<'_, '_>) -> Result<Vec<u8>, libghostty_vt::Error> {
+fn active(terminal: &Terminal<'_>) -> Result<Vec<u8>, ghostty_vt::Error> {
     let last = PointCoordinate {
         x: terminal.cols()?.saturating_sub(1),
         y: u32::from(terminal.rows()?.saturating_sub(1)),
@@ -93,9 +93,7 @@ fn active(terminal: &Terminal<'_, '_>) -> Result<Vec<u8>, libghostty_vt::Error> 
         .with_tabstops(true)
         .with_pwd(true)
         .with_cursor(true);
-    let mut active = Formatter::new(terminal, options)?
-        .format_alloc(None)?
-        .to_vec();
+    let mut active = Formatter::new(terminal, options)?.format_vec()?;
     // The formatter places the cursor before it sets the scrolling region
     // and tab stops, both of which move it. With origin mode on, a position
     // would be read within the scrolling region; the formatter's is kept.
@@ -109,7 +107,7 @@ fn active(terminal: &Terminal<'_, '_>) -> Result<Vec<u8>, libghostty_vt::Error> 
 /// The newest scrollback that fits in `budget` bytes, without a final line
 /// break. Each halving of the rows kept costs one more format, and only a
 /// history that does not fit is formatted twice.
-fn history(terminal: &Terminal<'_, '_>, budget: usize) -> Result<Vec<u8>, libghostty_vt::Error> {
+fn history(terminal: &Terminal<'_>, budget: usize) -> Result<Vec<u8>, ghostty_vt::Error> {
     let total = terminal.scrollback_rows()?;
     let last = terminal.cols()?.saturating_sub(1);
     let mut kept = total;
@@ -125,9 +123,9 @@ fn history(terminal: &Terminal<'_, '_>, budget: usize) -> Result<Vec<u8>, libgho
             .with_style(true)
             .with_hyperlink(true)
             .with_protection(true);
-        let history = Formatter::new(terminal, options)?.format_alloc(None)?;
+        let history = Formatter::new(terminal, options)?.format_vec()?;
         if history.len() <= budget {
-            return Ok(history.to_vec());
+            return Ok(history);
         }
         kept /= 2;
     }
@@ -136,7 +134,7 @@ fn history(terminal: &Terminal<'_, '_>, budget: usize) -> Result<Vec<u8>, libgho
 
 /// The title as the sequence that sets it, when there is one. Control
 /// characters could end or extend the sequence, so they are left out.
-fn title(terminal: &Terminal<'_, '_>) -> Vec<u8> {
+fn title(terminal: &Terminal<'_>) -> Vec<u8> {
     let title: String = terminal
         .title()
         .unwrap_or_default()
@@ -152,12 +150,12 @@ fn title(terminal: &Terminal<'_, '_>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libghostty_vt::TerminalOptions;
+    use ghostty_vt::TerminalOptions;
 
     const COLS: u16 = 20;
     const ROWS: u16 = 4;
 
-    fn terminal() -> Terminal<'static, 'static> {
+    fn terminal() -> Terminal<'static> {
         Terminal::new(TerminalOptions {
             cols: COLS,
             rows: ROWS,
@@ -180,7 +178,7 @@ mod tests {
         keyboard: String,
     }
 
-    fn row(terminal: &Terminal<'_, '_>, point: impl Fn(u16) -> Point) -> String {
+    fn row(terminal: &Terminal<'_>, point: impl Fn(u16) -> Point) -> String {
         let mut text = String::new();
         let mut buffer = ['\0'; 16];
         for x in 0..COLS {
@@ -193,7 +191,7 @@ mod tests {
         text.trim_end().to_owned()
     }
 
-    fn seen(terminal: &Terminal<'_, '_>) -> Seen {
+    fn seen(terminal: &Terminal<'_>) -> Seen {
         let history = (0..terminal.scrollback_rows().unwrap() as u32)
             .map(|y| row(terminal, |x| Point::History(PointCoordinate { x, y })))
             .collect();

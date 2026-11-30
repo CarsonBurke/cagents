@@ -1,0 +1,238 @@
+//! Writing the screen out as text, VT sequences or HTML.
+
+use std::{ffi::c_void, marker::PhantomData, ptr::NonNull};
+
+use crate::{
+    error::{Error, Result, from_result, from_result_with_len, infallible},
+    ffi,
+    selection::Selection,
+    terminal::Terminal,
+};
+
+/// The output a formatter writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// Text alone.
+    Plain,
+    /// Text and the sequences that redraw it on another terminal.
+    Vt,
+    /// Styled HTML.
+    Html,
+}
+
+/// What a formatter writes. A new value formats the whole active screen as
+/// plain text, without trimming or unwrapping, and with no extras.
+#[derive(Debug, Clone)]
+pub struct FormatterOptions<'t> {
+    emit: Format,
+    unwrap: bool,
+    trim: bool,
+    selection: Option<ffi::Selection>,
+    extras: u32,
+    _selection: PhantomData<Selection<'t>>,
+}
+
+impl Default for FormatterOptions<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+macro_rules! extras {
+    ($($(#[$meta:meta])* $name:ident => $flag:ident,)*) => {$(
+        $(#[$meta])*
+        #[must_use]
+        pub fn $name(mut self, value: bool) -> Self {
+            if value {
+                self.extras |= ffi::$flag;
+            } else {
+                self.extras &= !ffi::$flag;
+            }
+            self
+        }
+    )*};
+}
+
+impl<'t> FormatterOptions<'t> {
+    /// Plain text of the whole active screen, as written.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            emit: Format::Plain,
+            unwrap: false,
+            trim: false,
+            selection: None,
+            extras: ffi::FORMATTER_EXTRAS_NONE,
+            _selection: PhantomData,
+        }
+    }
+
+    /// The output format.
+    #[must_use]
+    pub fn with_format(mut self, value: Format) -> Self {
+        self.emit = value;
+        self
+    }
+
+    /// Joins rows the terminal wrapped back into the lines that were written.
+    #[must_use]
+    pub fn with_unwrap(mut self, value: bool) -> Self {
+        self.unwrap = value;
+        self
+    }
+
+    /// Removes the blanks that end each line.
+    #[must_use]
+    pub fn with_trim(mut self, value: bool) -> Self {
+        self.trim = value;
+        self
+    }
+
+    /// Formats only `selection`.
+    #[must_use]
+    pub fn with_selection(mut self, selection: &Selection<'t>) -> Self {
+        self.selection = Some(selection.inner);
+        self
+    }
+
+    extras! {
+        /// VT output restores the palette.
+        with_palette => FORMATTER_EXTRA_PALETTE,
+        /// VT output restores modes that differ from their defaults.
+        with_modes => FORMATTER_EXTRA_MODES,
+        /// VT output restores the scrolling region.
+        with_scrolling_region => FORMATTER_EXTRA_SCROLLING_REGION,
+        /// VT output restores tab stops.
+        with_tabstops => FORMATTER_EXTRA_TABSTOPS,
+        /// VT output restores the working directory.
+        with_pwd => FORMATTER_EXTRA_PWD,
+        /// VT output restores keyboard modes such as modifyOtherKeys.
+        with_keyboard => FORMATTER_EXTRA_KEYBOARD,
+        /// VT output restores the cursor's position.
+        with_cursor => FORMATTER_EXTRA_CURSOR,
+        /// VT output restores the style the cursor writes with.
+        with_style => FORMATTER_EXTRA_STYLE,
+        /// VT output restores the hyperlink the cursor writes with.
+        with_hyperlink => FORMATTER_EXTRA_HYPERLINK,
+        /// VT output restores character protection.
+        with_protection => FORMATTER_EXTRA_PROTECTION,
+        /// VT output restores the Kitty keyboard protocol's flags.
+        with_kitty_keyboard => FORMATTER_EXTRA_KITTY_KEYBOARD,
+        /// VT output restores the character sets.
+        with_charsets => FORMATTER_EXTRA_CHARSETS,
+    }
+}
+
+/// Formats a terminal's active screen; it reads the terminal on every call.
+#[derive(Debug)]
+pub struct Formatter<'t> {
+    inner: NonNull<ffi::FormatterImpl>,
+    _terminal: PhantomData<&'t ffi::TerminalImpl>,
+}
+
+impl<'t> Formatter<'t> {
+    /// A formatter of `terminal` that writes what `options` asks for.
+    pub fn new(terminal: &'t Terminal<'_>, options: FormatterOptions<'t>) -> Result<Self> {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the terminal outlives the formatter, which borrows it.
+        from_result(unsafe {
+            ffi::ghostty_formatter_terminal_new(std::ptr::null(), &raw mut raw, terminal.as_raw())
+        })?;
+        let formatter = Self {
+            inner: NonNull::new(raw).ok_or(Error::OutOfMemory)?,
+            _terminal: PhantomData,
+        };
+        let emit = match options.emit {
+            Format::Plain => ffi::FormatterFormat::PLAIN,
+            Format::Vt => ffi::FormatterFormat::VT,
+            Format::Html => ffi::FormatterFormat::HTML,
+        };
+        formatter.set(ffi::FormatterOption::EMIT, &emit);
+        formatter.set(ffi::FormatterOption::UNWRAP, &options.unwrap);
+        formatter.set(ffi::FormatterOption::TRIM, &options.trim);
+        formatter.set(ffi::FormatterOption::EXTRAS, &options.extras);
+        if let Some(selection) = &options.selection {
+            // A selection of refs from this terminal is valid; the borrow of
+            // the terminal keeps them current.
+            formatter.set(ffi::FormatterOption::SELECTION, selection);
+        }
+        Ok(formatter)
+    }
+
+    fn set<T>(&self, option: ffi::FormatterOption::Type, value: &T) {
+        // SAFETY: each option is passed the type its documentation names.
+        infallible(unsafe {
+            ffi::ghostty_formatter_set(self.inner.as_ptr(), option, std::ptr::from_ref(value).cast())
+        });
+    }
+
+    /// The formatted output.
+    pub fn format_vec(&mut self) -> Result<Vec<u8>> {
+        struct Sink {
+            out: Vec<u8>,
+            out_of_memory: bool,
+        }
+        unsafe extern "C" fn write(userdata: *mut c_void, data: *const u8, len: usize) -> bool {
+            // SAFETY: `userdata` is the `Sink` below, borrowed exclusively for
+            // the synchronous format call, and `data` holds `len` bytes.
+            let sink = unsafe { &mut *userdata.cast::<Sink>() };
+            if sink.out.try_reserve(len).is_err() {
+                sink.out_of_memory = true;
+                return false;
+            }
+            if len > 0 {
+                sink.out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+            }
+            true
+        }
+        let mut sink = Sink {
+            out: Vec::new(),
+            out_of_memory: false,
+        };
+        let writer = ffi::Writer {
+            write: Some(write),
+            userdata: (&raw mut sink).cast(),
+        };
+        // SAFETY: the writer's callback only touches `sink`, which outlives
+        // the call.
+        let result = unsafe { ffi::ghostty_formatter_format(self.inner.as_ptr(), writer) };
+        match from_result(result) {
+            Ok(()) => Ok(sink.out),
+            Err(_) if sink.out_of_memory => Err(Error::OutOfMemory),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Writes the output into `buf` and returns its length. A short `buf`
+    /// fails with the length the output needs.
+    pub fn format_buf(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let mut len = 0;
+        // SAFETY: `buf` is writable for its length.
+        let result = unsafe {
+            ffi::ghostty_formatter_format_buf(self.inner.as_ptr(), buf.as_mut_ptr(), buf.len(), &raw mut len)
+        };
+        from_result_with_len(result, len)
+    }
+
+    /// The length of the output.
+    pub fn format_len(&mut self) -> Result<usize> {
+        let mut len = 0;
+        // SAFETY: a null buffer asks for the length alone.
+        let result = unsafe {
+            ffi::ghostty_formatter_format_buf(self.inner.as_ptr(), std::ptr::null_mut(), 0, &raw mut len)
+        };
+        // Output that needs room reports it as being out of space; empty
+        // output succeeds.
+        match from_result_with_len(result, len) {
+            Ok(len) | Err(Error::OutOfSpace { required: len }) => Ok(len),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for Formatter<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the formatter is live and dropped once.
+        unsafe { ffi::ghostty_formatter_free(self.inner.as_ptr()) }
+    }
+}

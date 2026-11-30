@@ -154,6 +154,9 @@ if Path('broken-' + lane).exists():
         daemon = self.origin / "crates/cagents-host/Cargo.toml"
         daemon.parent.mkdir(parents=True)
         daemon.write_text('[package]\nname = "cagents-host"\n')
+        terminal = self.origin / "crates/ghostty-vt/Cargo.toml"
+        terminal.parent.mkdir(parents=True)
+        terminal.write_text('[package]\nname = "ghostty-vt"\n')
         dictation = self.origin / "crates/cagents-dictate/Cargo.toml"
         dictation.parent.mkdir(parents=True)
         dictation.write_text('[package]\nname = "cagents-dictate"\n')
@@ -1052,7 +1055,7 @@ sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 with open(os.environ['SENTINEL_CALLS'], 'a') as out:
     out.write(json.dumps(['check-lane-isolation', sha]) + '\\n')
 if Path('leaky').exists():
-    print('check-lane-isolation: the ui lane resolves Ghostty (libghostty-vt)', file=sys.stderr)
+    print('check-lane-isolation: the ui lane resolves Ghostty (ghostty-vt-sys)', file=sys.stderr)
     sys.exit(1)
 print('check-lane-isolation: 6 lanes resolve only their own graphs')
 ''')

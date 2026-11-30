@@ -135,7 +135,7 @@ build host's slots.
 
 ## Prerequisites
 
-Development builds require Rust 1.93, Zig 0.15.2, and the native dependencies
+Development builds require Rust 1.93, Zig 0.17.1, and the native dependencies
 used by the release build. On Ubuntu 22.04:
 
 ```sh
@@ -173,7 +173,7 @@ mise run setup
 mise reads only configuration you have trusted, and every worktree has its own
 `mise.toml`. To trust the checkout and every worktree beneath it at once, run
 `mise settings add trusted_config_paths "$PWD"` from its root instead of
-`mise trust`. Without mise, install Zig 0.15.2 from
+`mise trust`. Without mise, install Zig 0.17.1 from
 [ziglang.org](https://ziglang.org/download/) and put it on `PATH`.
 
 `mise run doctor` checks the toolchains, Git and Python, and where Rust
@@ -273,8 +273,8 @@ gated like that fixture.
 Each task runs one `scripts/cargo-gate clippy --locked` command with its lane's
 features. `mise.toml` defines the lanes once. The CLI lane selects
 `--package cagents --package cagents-cli`. The `host` lane selects the
-shared library and the daemon,
-`--package cagents --package cagents-host --features cagents/host`. The `ui` lane selects both packages,
+shared library, the daemon and the libghostty-vt wrapper,
+`--package cagents --package cagents-host --package ghostty-vt --features cagents/host`. The `ui` lane selects both packages,
 `--package cagents --package cagents-ui --package cagents-ui-kit --features cagents/ui`,
 and `browser` selects `--package cagents-ui --package cagents-ui-kit --features cagents-ui/browser-protocol-fixture`: the
 integrated browser with the Wayland registry test server its tests use, as main's
@@ -3469,7 +3469,7 @@ and the startup bind fixture's check skips without a C compiler.
 
 | Symptom | What to do |
 | --- | --- |
-| `required command not found: zig` | Run `mise run setup`, or install Zig 0.15.2 and put it on `PATH`. |
+| `required command not found: zig` | Run `mise run setup`, or install Zig 0.17.1 and put it on `PATH`. |
 | `Config files in .../mise.toml are not trusted` | Run `mise trust` in that worktree, or trust the whole checkout with `mise settings add trusted_config_paths PATH`. |
 | Something else is missing | `mise run doctor` names each missing prerequisite and its fix. |
 | The UI talks to an old daemon after you changed daemon, host, or IPC code | Relaunch with `--fresh-daemon`. |

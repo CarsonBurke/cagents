@@ -3889,7 +3889,7 @@ fn control_c_interrupts_whatever_keyboard_protocol_the_shell_left_behind() {
     })
     .unwrap();
     let mut encoder = KeyEncoder::new().unwrap();
-    let mut control_c = |terminal: &Terminal<'_, '_>, text: &str| {
+    let mut control_c = |terminal: &Terminal<'_>, text: &str| {
         let mut input = key_input(
             KeyAction::Press,
             TerminalKey::Character('c'),
@@ -3987,7 +3987,7 @@ fn control_c_interrupts_on_a_non_latin_layout() {
     let mut encoder = KeyEncoder::new().unwrap();
     // Ctrl+С on a Russian layout: the widget names the Latin key in its
     // place and hands over the layout's own text.
-    let mut control = |terminal: &Terminal<'_, '_>, key, typed: &str| {
+    let mut control = |terminal: &Terminal<'_>, key, typed: &str| {
         let mut input = key_input(
             KeyAction::Press,
             TerminalKey::Character(key),

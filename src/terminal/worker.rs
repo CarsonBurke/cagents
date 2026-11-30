@@ -37,7 +37,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
-use libghostty_vt::{
+use ghostty_vt::{
     Terminal, TerminalOptions, focus,
     key::{self, Encoder as KeyEncoder},
     mouse::{self, Encoder as MouseEncoder},
@@ -3410,11 +3410,11 @@ struct Worker {
     exit_completion: Option<TerminalEvent>,
     pty_eof: bool,
     natural_close: Option<NaturalClose>,
-    terminal: Terminal<'static, 'static>,
+    terminal: Terminal<'static>,
     scrollback_compression: Option<scrollback_compression::IdleCompression>,
     theme: Rc<Cell<TerminalTheme>>,
-    key_encoder: KeyEncoder<'static>,
-    mouse_encoder: MouseEncoder<'static>,
+    key_encoder: KeyEncoder,
+    mouse_encoder: MouseEncoder,
     effects: Rc<RefCell<Effects>>,
     bell: Bell,
     visual: Option<VisualResources>,
@@ -5086,7 +5086,7 @@ impl Worker {
         release.action = KeyAction::Release;
         release.text = None;
         input.action = KeyAction::Press;
-        let encoded = (|| -> Result<_, libghostty_vt::Error> {
+        let encoded = (|| -> Result<_, ghostty_vt::Error> {
             let mut bytes = encode_key_input(&self.terminal, &mut self.key_encoder, input)?;
             if !bytes.is_empty() {
                 bytes.extend(encode_key_input(
@@ -6804,9 +6804,9 @@ fn coalesce_scroll_command_with(
 }
 
 fn apply_theme(
-    terminal: &mut Terminal<'_, '_>,
+    terminal: &mut Terminal<'_>,
     theme: TerminalTheme,
-) -> Result<(), libghostty_vt::Error> {
+) -> Result<(), ghostty_vt::Error> {
     let palette = theme.palette();
     let rgb = |color: super::ThemeColor| {
         let (r, g, b) = color.rgb();
@@ -7516,14 +7516,14 @@ fn transcript_attributes_unsupported(error: &std::io::Error) -> bool {
 }
 
 fn encode_key_input(
-    terminal: &Terminal<'_, '_>,
-    encoder: &mut KeyEncoder<'_>,
+    terminal: &Terminal<'_>,
+    encoder: &mut KeyEncoder,
     input: KeyInput,
-) -> Result<Vec<u8>, libghostty_vt::Error> {
+) -> Result<Vec<u8>, ghostty_vt::Error> {
     // Use the same checked bound reserved before Handle admission. The pinned
     // wrapper retries a short buffer only once; allocating the proved bound
     // also handles large associated-text events across negotiated modes.
-    let capacity = key_storage_bound(&input).ok_or(libghostty_vt::Error::OutOfSpace {
+    let capacity = key_storage_bound(&input).ok_or(ghostty_vt::Error::OutOfSpace {
         required: usize::MAX,
     })?;
     // Legacy encodings have no repeat event type, so a repeated event must be
@@ -7581,10 +7581,10 @@ const BRACKETED_PASTE_FRAME_BYTES: usize = 12;
 /// character but TAB becomes a space, so text dragged in - which its source
 /// chose - can be read, edited and entered, but never enters itself.
 fn encode_paste(
-    terminal: &Terminal<'_, '_>,
+    terminal: &Terminal<'_>,
     text: &str,
     origin: PasteOrigin,
-) -> Result<Vec<u8>, libghostty_vt::Error> {
+) -> Result<Vec<u8>, ghostty_vt::Error> {
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -7607,7 +7607,7 @@ fn encode_paste(
     // Encoding only replaces bytes in place and adds the frame, so this is
     // the most it can write.
     let mut encoded = vec![0; data.len() + BRACKETED_PASTE_FRAME_BYTES];
-    let written = libghostty_vt::paste::encode(&mut data, bracketed, &mut encoded)?;
+    let written = ghostty_vt::paste::encode(&mut data, bracketed, &mut encoded)?;
     encoded.truncate(written);
     Ok(encoded)
 }

@@ -11,7 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/check-lane-isolation"
 # Stand-ins named like the real graphs' marker packages.
-MARKERS = ("libcosmic", "libghostty-vt", "servo", "rusqlite")
+MARKERS = ("libcosmic", "ghostty-vt-sys", "servo", "rusqlite")
 VARS = {
     "cli": "--no-default-features --package cagents --package cagents-cli",
     "host": "--no-default-features --package cagents --package cagents-host --features cagents/host",
@@ -43,10 +43,10 @@ class LaneIsolationTests(unittest.TestCase):
         for marker in MARKERS:
             self.package(f"markers/{marker}", marker)
         self.package(".", "cagents", features={
-            "host": ["dep:libghostty-vt", "dep:rusqlite"],
+            "host": ["dep:ghostty-vt-sys", "dep:rusqlite"],
             "ui": ["dep:libcosmic", "dep:rusqlite"],
         }, dependencies={
-            "libghostty-vt": '{ path = "markers/libghostty-vt", optional = true }',
+            "ghostty-vt-sys": '{ path = "markers/ghostty-vt-sys", optional = true }',
             "libcosmic": '{ path = "markers/libcosmic", optional = true }',
             "rusqlite": '{ path = "markers/rusqlite", optional = true }',
         }, workspace=True)
@@ -107,8 +107,8 @@ class LaneIsolationTests(unittest.TestCase):
         self.write_vars(dict(VARS, ui=VARS["ui"] + ",cagents/host"))
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("the ui lane resolves Ghostty (libghostty-vt), through:", result.stderr)
-        self.assertIn("libghostty-vt v0.1.0", result.stderr)
+        self.assertIn("the ui lane resolves Ghostty (ghostty-vt-sys), through:", result.stderr)
+        self.assertIn("ghostty-vt-sys v0.1.0", result.stderr)
         self.assertNotIn("the host lane", result.stderr)
 
     def test_a_lane_that_builds_the_daemon_fails(self):
