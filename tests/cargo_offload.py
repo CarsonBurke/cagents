@@ -2869,6 +2869,7 @@ class RemoteRun(unittest.TestCase):
         (slot / "owner").write_text(f"{owner}\n")
         leased = time.time() - age
         os.utime(slot / "owner", (leased, leased))
+        (slot / "released").unlink(missing_ok=True)
 
     def leased_slot(self, base, slots):
         lease, lines = self.lease(base, slots=slots)
@@ -2898,10 +2899,12 @@ class RemoteRun(unittest.TestCase):
         with open(slot / "synced-tree", "wb") as file:
             marshal.dump({group: (digest, written) for group, digest in tree.items()}, file)
         if built is not None:
-            target = os.stat(slot / "src" / "target")
+            (slot / "src/target/.cagents-offload-built").write_text("token")
+            content = {group: digest for group, digest in tree.items()
+                       if group.partition(":")[0] in offload.BY_CONTENT}
             with open(slot / "built-at", "wb") as file:
-                marshal.dump({"target": (target.st_dev, target.st_ino),
-                              "built": {compiles: time.time() - built}}, file)
+                marshal.dump({"target": "token",
+                              "built": {compiles: (time.time() - built, content)}}, file)
 
     def test_without_its_own_slot_a_lease_takes_the_one_nearest_its_sources(self):
         mine = {"lockfile": "a", "src:": "a", "src:crates/x": "a", "tests:": "a", "other:": "a"}
@@ -2952,13 +2955,17 @@ class RemoteRun(unittest.TestCase):
 
     def test_a_hold_records_its_build_from_when_its_sources_were_last_sealed(self):
         with self.slots() as base:
-            for kind, recorded in (("hold:test-lib", True), ("test:1", False)):
-                with self.subTest(kind=kind):
+            # Only a hold whose last build, of the sources last sealed, succeeded.
+            for kind, ended, recorded in (("hold:test-lib", "3 0", True), ("test:1", "3 0", False),
+                                          ("hold:test-lib", "3 101", False),
+                                          ("hold:test-lib", "2 0", False)):
+                with self.subTest(kind=kind, ended=ended):
                     lease, lines = self.lease(base, slots=1, compiles="held", kind=kind)
                     leased = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
                     slot = Path(base, "slot-0")
                     (slot / "src/target").mkdir(exist_ok=True)
                     (slot / "sources-sealed").write_text(f"{leased['generation']} 3")
+                    (slot / "last-build").write_text(f"{leased['generation']} {ended}")
                     sealed = time.time() - 30
                     os.utime(slot / "sources-sealed", (sealed, sealed))
                     lease.stdin.close()
@@ -2966,7 +2973,9 @@ class RemoteRun(unittest.TestCase):
                     built = agent_scope()["built_record"](str(slot))
                     self.assertEqual("held" in built, recorded)
                     if recorded:
-                        self.assertAlmostEqual(built["held"], sealed, delta=1)
+                        self.assertAlmostEqual(built["held"][0], sealed, delta=1)
+                    # Its lease ended now, which counts as recent use.
+                    self.assertAlmostEqual((slot / "released").stat().st_mtime, time.time(), delta=30)
                     (slot / "built-at").unlink(missing_ok=True)
 
     def test_of_its_own_slots_a_checkout_takes_the_one_it_used_last(self):
@@ -4053,8 +4062,16 @@ class Sources(unittest.TestCase):
             second = agent["synced_tree"](str(slot))
             self.assertEqual(second["tests:"], first["tests:"])
             mine = {group: entry[0] for group, entry in second.items()}
-            self.assertEqual(offload.tree_distance(mine, second, built), offload.group_weight("src:"))
-            self.assertEqual(offload.tree_distance(mine, second, time.time()), 0)
+            content = {group: mine[group] for group in ("manifest:", "lockfile")}
+            self.assertEqual(offload.tree_distance(mine, second, (built, content)),
+                             offload.group_weight("src:"))
+            self.assertEqual(offload.tree_distance(mine, second, (time.time(), content)), 0)
+            # A group Cargo judges by content counts by what the build had,
+            # whatever the slot's copy says now, as after another command's sync.
+            self.assertEqual(offload.tree_distance(mine, second, (time.time(), {**content, "lockfile": "old"})),
+                             offload.group_weight("lockfile"))
+            self.assertEqual(offload.tree_distance(mine, second, (time.time(), {"manifest:": content["manifest:"]})),
+                             offload.group_weight("lockfile"))
             self.assertEqual(offload.tree_distance(mine, second, None), agent["UNBUILT"])
             rebuilt = time.time()
             # The lockfile goes by what it says, as Cargo judges it: a
@@ -4065,7 +4082,7 @@ class Sources(unittest.TestCase):
             self.assertNotEqual(third["lockfile"], second["lockfile"])
             self.assertEqual(set(third), set(second))
             mine["lockfile"] = third["lockfile"][0]
-            self.assertEqual(offload.tree_distance(mine, third, rebuilt), 0)
+            self.assertEqual(offload.tree_distance(mine, third, (rebuilt, {**content, "lockfile": mine["lockfile"]})), 0)
             # A lease since that no gate keeping the record followed leaves
             # the slot's sources unknown.
             os.utime(slot / "owner", (time.time() + 1,) * 2)

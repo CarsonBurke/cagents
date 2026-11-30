@@ -874,16 +874,20 @@ def tree_distance(mine, synced, built):
     """How much a build of sources whose groups are `mine` compiles in a
     slot whose sources are `synced`, each group's digest and when it was
     written there, and which last started a successful build of the same
-    command at `built`, or never, when that is None: each group that
-    differs, or, but for those Cargo judges by content, was written since,
-    by its weight."""
+    command at `built`, with the digests then of the groups Cargo judges by
+    content, or never, when that is None: each group of those that differs
+    from what that build had, and each other that differs from the slot's
+    or was written since that build, by its weight."""
+    started, content = built if built is not None else (
+        None, {group: entry[0] for group, entry in synced.items()})
     def stale(group):
+        if group.partition(":")[0] in BY_CONTENT:
+            return mine.get(group) != content.get(group)
         if group not in synced or mine.get(group) != synced[group][0]:
             return True
-        return built is not None and group.partition(":")[0] not in BY_CONTENT \
-            and synced[group][1] >= built
+        return built is not None and synced[group][1] >= started
     return (UNBUILT if built is None else 0) + sum(
-        group_weight(group) for group in mine.keys() | synced.keys() if stale(group))
+        group_weight(group) for group in mine.keys() | synced.keys() | content.keys() if stale(group))
 '''
 exec(compile(SOURCE_TREES, "cargo-offload", "exec"))
 # The local digests of a checkout's sources, in its Git directory.
@@ -1505,6 +1509,10 @@ def record_line(path, entry):
 # with when it built; and when the slot last built each Cargo command, at
 # most the BUILT_KEPT latest.
 SYNCED_FILES = "synced-files"
+# How the slot's last build ended: its lease, operation and status.
+LAST_BUILD = "last-build"
+# When the slot's last lease ended.
+RELEASED = "released"
 SYNCED_TREE = "synced-tree"
 BUILT_AT = "built-at"
 BUILT_KEPT = 64
@@ -1619,14 +1627,24 @@ def refresh_synced(slot, written):
     if changed:
         record_synced(slot, files)
 
-def target_identity(slot):
-    """Which build output the slot has: once its target directory is
-    removed, as below the disk floor, what it recorded built is gone."""
+TARGET_TOKEN = ".cagents-offload-built"
+
+def target_identity(slot, make=False):
+    """Which build output the slot has, by a token in its target directory:
+    once that is removed, as below the disk floor, what the slot recorded
+    built is gone. With `make`, a target without one is given one."""
+    path = os.path.join(slot, "src", "target", TARGET_TOKEN)
     try:
-        status = os.stat(os.path.join(slot, "src", "target"))
-    except OSError:
-        return None
-    return (status.st_dev, status.st_ino)
+        with open(path) as file:
+            return file.read().strip() or None
+    except FileNotFoundError:
+        if not make or not os.path.isdir(os.path.dirname(path)):
+            return None
+    token = os.urandom(16).hex()
+    with open(path + ".new", "w") as file:
+        file.write(token)
+    os.replace(path + ".new", path)
+    return token
 
 def built_record(slot):
     """When the slot last started each command that built, for its build
@@ -1636,16 +1654,38 @@ def built_record(slot):
     if identity is None or record.get("target") != identity or not isinstance(record.get("built"), dict):
         return {}
     kept = time.time() - DEPENDENCY_IDLE
-    return {command: when for command, when in record["built"].items()
-            if isinstance(command, str) and isinstance(when, float) and when > kept}
+    return {command: entry for command, entry in record["built"].items()
+            if isinstance(command, str) and isinstance(entry, tuple) and len(entry) == 2
+            and isinstance(entry[0], float) and entry[0] > kept and isinstance(entry[1], dict)
+            and all(isinstance(group, str) and isinstance(digest, str)
+                    for group, digest in entry[1].items())}
 
-def record_built(slot, command, started):
-    """Records that a build of `command` that started at `started` finished."""
+def built_content(slot):
+    """The digests of the slot's groups Cargo judges by content, as a build
+    that ended now left them: each a single file, which Cargo may have
+    rewritten, as it does a lockfile."""
+    files = read_record(os.path.join(slot, SYNCED_FILES)) or {}
+    root = os.fsencode(os.path.join(slot, "src"))
+    digests = {}
+    for group, names in group_members(files).items():
+        if group.partition(":")[0] in BY_CONTENT:
+            for name in names:
+                path = os.path.join(root, name)
+                try:
+                    digests[name] = source_digest(path, os.lstat(path))
+                except OSError:
+                    pass
+    return {group: digest for group, digest in source_groups(digests).items()
+            if group.partition(":")[0] in BY_CONTENT}
+
+def record_built(slot, command, started, content):
+    """Records that a build of `command` that started at `started`, with
+    the groups Cargo judges by content as `content`, finished."""
     built = built_record(slot)
-    built[command] = started
+    built[command] = (started, content)
     write_record(os.path.join(slot, BUILT_AT), {
-        "target": target_identity(slot),
-        "built": dict(sorted(built.items(), key=lambda entry: entry[1])[-BUILT_KEPT:])})
+        "target": target_identity(slot, make=True),
+        "built": dict(sorted(built.items(), key=lambda entry: entry[1][0])[-BUILT_KEPT:])})
 
 def slot_distance(slot, tree, command):
     """How far the slot's build output is from sources whose groups are
@@ -1931,12 +1971,19 @@ if command == "lease":
             # stand for the hold's: from when its sources were last sealed,
             # after which nothing was sent.
             try:
+                open(os.path.join(leases[0], RELEASED), "a").close()
+                os.utime(os.path.join(leases[0], RELEASED))
                 sealed = os.path.join(leases[0], "sources-sealed")
                 with open(sealed) as file:
-                    built = kind.startswith("hold") and generation is not None and compiles \
-                        and file.read().partition(" ")[0] == generation
+                    operation = file.read().split()
+                with open(os.path.join(leases[0], LAST_BUILD)) as file:
+                    ended = file.read().split()
+                # Its last build, of the sources last sealed, succeeded.
+                built = kind.startswith("hold") and generation is not None and compiles \
+                    and operation[:1] == [generation] and ended == operation + ["0"]
                 if built:
-                    record_built(leases[0], compiles, os.stat(sealed).st_mtime)
+                    record_built(leases[0], compiles, os.stat(sealed).st_mtime,
+                                 built_content(leases[0]))
             except Exception:
                 # A record is no reason to keep the slot.
                 pass
@@ -1987,6 +2034,13 @@ if command == "lease":
             return os.stat(os.path.join(base, f"slot-{index}", "owner")).st_mtime_ns
         except OSError:
             return 0
+    def released_at(index):
+        # When its last lease ended, or else began.
+        slot = os.path.join(base, f"slot-{index}")
+        try:
+            return max(os.stat(os.path.join(slot, RELEASED)).st_mtime, leased_at(index) / 1e9)
+        except OSError:
+            return leased_at(index) / 1e9
     def distance(index):
         if tree is None:
             return None
@@ -2028,7 +2082,7 @@ if command == "lease":
             # checkout's, by distance band and then the one leased least
             # lately first; empty ones, and then a new one, in turn.
             recency = -leased_at(index) if own else leased_at(index) if made else 0
-            band = distance_band(distance(index), time.time() - leased_at(index) / 1e9) \
+            band = distance_band(distance(index), time.time() - released_at(index)) \
                 if made and not own else 0
             return (not own, not made, band, recency, index)
         return sorted(indices, key=order), None
@@ -2580,13 +2634,18 @@ elif command in ("run", "run-client"):
         signal_group(build, signal.SIGKILL)
         status = build.wait()
         child = None
-    if status == 0 and isinstance(request.get("compiles"), str) and request["compiles"]:
-        # What it built is the slot's, for slot_distance: Cargo then judges
-        # each file by whether it was written after its unit was built.
-        try:
-            record_built(base, request["compiles"], started)
-        except Exception:
-            pass
+    try:
+        # How the build for this operation ended, for a hold's lease.
+        with open(os.path.join(base, LAST_BUILD + ".new"), "w") as file:
+            file.write(f"{request.get('generation')} {request.get('operation') or ''} {status}")
+        os.replace(os.path.join(base, LAST_BUILD + ".new"), os.path.join(base, LAST_BUILD))
+        if status == 0 and isinstance(request.get("compiles"), str) and request["compiles"]:
+            # What it built is the slot's, for slot_distance: Cargo then
+            # judges each file by whether it was written after its unit
+            # was built.
+            record_built(base, request["compiles"], started, built_content(base))
+    except Exception:
+        pass
     remove_evicted([base])
     os._exit(status if status >= 0 else 128 - status)
 '''

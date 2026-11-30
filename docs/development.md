@@ -1303,12 +1303,15 @@ for this worktree's sources and Cargo command, in coarse bands, and within a
 band the one leased least lately. Each slot records its sources by group, such
 as a package's library, its tests, the lockfile or the toolchain, with when a
 file of each was last written there (`synced-tree`), and when it last started
-a build of each Cargo command that succeeded (`built-at`). A group counts when
-it differs from this worktree's or, as Cargo judges a package's files, was
-written since that build; each counts by how much a change in it rebuilds: the
+a build of each Cargo command that succeeded, with the toolchain, settings,
+lockfile and manifests it ended with (`built-at`). Those count when they differ
+from what that build had, as Cargo judges them by what they say; any other
+group when it differs from this worktree's or, as Cargo judges a package's
+files, was written since that build. Each counts by how much a change in it
+rebuilds: the
 lockfile, a manifest or the root and vendored packages' libraries far more
 than a test or a document. A slot that never built the command counts a fixed
-amount more, and one leased in the last 15 minutes counts more too, as its
+amount more, and one used in the last 15 minutes counts more too, as its
 worktree is likely to come back for it. When each
 of the worktree's own slots is busy, as with another of its commands, the
 build waits for one, outside the queue, while the time that command is
