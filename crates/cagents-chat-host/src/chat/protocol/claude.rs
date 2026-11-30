@@ -269,9 +269,27 @@ fn create_inner(
             stop_marker_root,
             titles: super::claude_titles::ClaudeTitles::new(launch),
             selected: launch_model(&launch.recipe.arguments),
+            plans: config_dir(launch, &launch.recipe.working_directory)
+                .map(|config| plan::directory(&config)),
             ..Claude::default()
         }),
     ))
+}
+
+/// The Claude Code configuration directory a launch runs with, which holds
+/// its account, transcripts and plans: `CLAUDE_CONFIG_DIR`, relative to the
+/// working directory `cwd`, or else `.claude` in the home directory.
+fn config_dir(launch: &Launch, cwd: &Path) -> Option<PathBuf> {
+    let environment = &launch.recipe.environment;
+    match environment
+        .get("CLAUDE_CONFIG_DIR")
+        .filter(|config| !config.is_empty())
+    {
+        Some(config) => Some(cwd.join(config)),
+        None => environment
+            .get("HOME")
+            .map(|home| Path::new(home).join(".claude")),
+    }
 }
 
 /// The model a launch asks for with `--model`, the last one where it repeats,
@@ -1111,6 +1129,12 @@ struct Claude {
     tool_input_order: VecDeque<ScopedId>,
     dismissed_denials: VecDeque<String>,
     permissions: Option<super::claude_permissions::Snapshot>,
+    /// The account's plans directory, the only place a proposed plan's file
+    /// is read from; unknown when the launch names no configuration.
+    plans: Option<PathBuf>,
+    /// The last permission mode other than plan the session reported, which
+    /// a plan may be approved back into.
+    mode_before_plan: Option<String>,
     tool_order: VecDeque<ScopedId>,
     /// Running background tasks, oldest first.
     tasks: VecDeque<String>,
@@ -2162,6 +2186,24 @@ impl Claude {
         if string(request, "subtype") == "elicitation" {
             return self.answer_elicitation(id, action, answers);
         }
+        if plan::is_plan(raw) {
+            let response = plan::response(raw, &action, &answers)?;
+            if encoded_len(&response)? >= MAX_PAYLOAD {
+                return Err("Claude permission response must be smaller than 30 MiB".into());
+            }
+            if response["behavior"] == "deny" {
+                let call = request["tool_use_id"].as_str().map(str::to_owned);
+                self.answered_not_refused(call);
+            }
+            let mut step = Step {
+                writes: vec![
+                    json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":response}}),
+                ],
+                ..Step::default()
+            };
+            self.retire(id, &mut step);
+            return Ok(step);
+        }
         if string(request, "subtype") != "can_use_tool"
             || (request["requires_user_interaction"].as_bool() == Some(true)
                 && string(request, "tool_name") != "AskUserQuestion")
@@ -2227,8 +2269,10 @@ impl Claude {
             ],
             events: vec![],
         };
-        if action == "deny"
-            && string(request, "tool_name") != "AskUserQuestion"
+        if action == "deny" && string(request, "tool_name") == "AskUserQuestion" {
+            let call = request["tool_use_id"].as_str().map(str::to_owned);
+            self.answered_not_refused(call);
+        } else if action == "deny"
             && let Some(tool_use_id) = request["tool_use_id"].as_str()
         {
             self.permission_denied(
@@ -2258,6 +2302,23 @@ impl Claude {
         let request = &raw["request"];
         if string(request, "subtype") == "elicitation" {
             return self.elicitation(raw);
+        }
+        if string(request, "subtype") == "can_use_tool"
+            && string(request, "tool_name") == plan::TOOL
+            && request["input"].is_object()
+        {
+            let mut raw = raw;
+            let prompt = plan::request(
+                &id,
+                &mut raw,
+                self.plans.as_deref(),
+                self.mode_before_plan.as_deref(),
+            );
+            self.pending.insert(id, raw);
+            return Ok(Step {
+                events: vec![Event::Request(prompt)],
+                ..Step::default()
+            });
         }
         if string(request, "subtype") == "request_user_dialog"
             || (request["requires_user_interaction"].as_bool() == Some(true)
@@ -5515,9 +5576,7 @@ impl Claude {
                             if let Some(mode) =
                                 response["response"]["current_permission_mode"].as_str()
                             {
-                                step.events.push(Event::PermissionMode(Some(
-                                    if mode == "default" { "manual" } else { mode }.into(),
-                                )));
+                                self.permission_mode(mode, &mut step);
                             }
                             self.status(self.busy, "Claude connected", &mut step);
                             self.context_usage_stale = true;
@@ -5604,8 +5663,7 @@ impl Claude {
                             self.metadata(&Value::Null, &mut step);
                         }
                         "set_permission_mode" => {
-                            step.events
-                                .push(Event::PermissionMode(Some(string(&request, "mode").into())));
+                            self.permission_mode(string(&request, "mode"), &mut step);
                             step.events.push(Event::Status {
                                 busy: self.busy,
                                 detail: format!(
@@ -8893,14 +8951,35 @@ impl Claude {
         Ok(())
     }
 
+    /// Keep a call the person answered by declining, by skipping Claude's
+    /// questions or keeping it planning, out of the permissions Claude was
+    /// refused, where its result would otherwise list it.
+    fn answered_not_refused(&mut self, call: Option<String>) {
+        let Some(call) = call else { return };
+        if !self.dismissed_denials.contains(&call) {
+            self.dismissed_denials.push_back(call);
+            if self.dismissed_denials.len() > chat::PermissionDenial::LIMIT {
+                self.dismissed_denials.pop_front();
+            }
+        }
+    }
+
+    /// Report the permission mode Claude says the session is in, remembering
+    /// the last one other than plan for approving a plan back into.
+    fn permission_mode(&mut self, mode: &str, step: &mut Step) {
+        let mode = if mode == "default" { "manual" } else { mode };
+        if mode != "plan" && !mode.is_empty() {
+            self.mode_before_plan = Some(mode.into());
+        }
+        step.events.push(Event::PermissionMode(Some(mode.into())));
+    }
+
     fn system(&mut self, frame: &Value, step: &mut Step) -> Result<(), String> {
         let subtype = required(frame, "subtype")?;
         // Both initial metadata and autonomous plan-mode transitions report
         // the effective permission mode, independent of our control replies.
         if let Some(mode) = frame["permissionMode"].as_str() {
-            step.events.push(Event::PermissionMode(Some(
-                if mode == "default" { "manual" } else { mode }.into(),
-            )));
+            self.permission_mode(mode, step);
         }
         match subtype {
             "permission_denied" => {
@@ -9986,31 +10065,7 @@ impl History {
                 )));
             }
         };
-        let config = launch
-            .recipe
-            .environment
-            .get("CLAUDE_CONFIG_DIR")
-            .cloned()
-            .filter(|s| !s.is_empty());
-        let config = match config {
-            Some(config) => {
-                let path = PathBuf::from(config);
-                if path.is_absolute() {
-                    path
-                } else {
-                    cwd.join(path)
-                }
-            }
-            None => {
-                let home = launch
-                    .recipe
-                    .environment
-                    .get("HOME")
-                    .cloned()
-                    .ok_or("Cannot locate Claude config without HOME")?;
-                PathBuf::from(home).join(".claude")
-            }
-        };
+        let config = config_dir(launch, &cwd).ok_or("Cannot locate Claude config without HOME")?;
         Ok((config, cwd))
     }
 
@@ -11262,6 +11317,7 @@ mod history_branches;
 #[cfg(test)]
 mod history_tests;
 mod narration;
+mod plan;
 mod stop_markers;
 mod streamed_input;
 mod tool_bodies;

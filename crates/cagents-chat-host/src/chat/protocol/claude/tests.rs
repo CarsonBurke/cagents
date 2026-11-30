@@ -3572,7 +3572,7 @@ fn approval_is_explicit_preserves_input_and_cannot_be_answered_twice() {
 }
 
 #[test]
-fn cancelled_and_local_only_requests_never_receive_generic_approval() {
+fn cancelled_and_unsupported_interactive_requests_are_never_generically_answered() {
     let mut adapter = Claude::default();
     adapter.receive(approval("p1", "Bash", json!({}))).unwrap();
     let cancel = adapter
@@ -3580,26 +3580,260 @@ fn cancelled_and_local_only_requests_never_receive_generic_approval() {
         .unwrap();
     assert!(cancel.writes.is_empty());
     assert!(adapter.answer("p1".into(), "allow".into(), vec![]).is_err());
-    let mut local = approval(
-        "local",
-        "ExitPlanMode",
-        json!({"plan":"sensitive local consent"}),
-    );
+    // A tool only a person may answer, whose dialog cagents doesn't know,
+    // stays pending with nothing to choose.
+    let mut local = approval("local", "PublishPlugin", json!({"name":"plugin"}));
     local["request"]["requires_user_interaction"] = json!(true);
     let step = adapter.receive(local).unwrap();
     assert!(step.writes.is_empty());
-    assert!(
-        step.events
+    assert!(step.events.iter().any(
+        |e| matches!(e, Event::Request(r) if r.actions.is_empty() && r.kind == chat::RequestKind::Consent)
+    ));
+    for action in ["allow", "deny", "approve:acceptEdits"] {
+        assert!(
+            adapter
+                .answer("local".into(), action.into(), vec![])
+                .is_err(),
+            "{action}"
+        );
+    }
+    let dialog = adapter.receive(json!({"type":"control_request","request_id":"dialog","request":{"subtype":"request_user_dialog","dialog_kind":"unknown","payload":{}}})).unwrap();
+    assert!(dialog.writes.is_empty());
+}
+
+fn plan_request(id: &str, input: Value) -> Value {
+    let mut request = approval(id, "ExitPlanMode", input);
+    request["request"]["requires_user_interaction"] = json!(true);
+    request
+}
+
+fn requested(step: &Step) -> &Request {
+    step.events
+        .iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request),
+            _ => None,
+        })
+        .expect("a request")
+}
+
+/// Claude's plan is shown for the person to approve, in a mode they choose,
+/// or to send back with what should change, as Claude Code's dialog offers.
+#[test]
+fn a_proposed_plan_is_approved_into_a_chosen_mode_or_kept_in_planning() {
+    let mut adapter = Claude::default();
+    let input = json!({"plan":"# Plan\n\n1. Edit `a.rs`","planFilePath":"/nowhere/plan.md"});
+    let step = adapter
+        .receive(plan_request("plan", input.clone()))
+        .unwrap();
+    assert!(step.writes.is_empty());
+    let request = requested(&step);
+    assert_eq!(request.kind, chat::RequestKind::Plan);
+    assert_eq!(request.title, "Claude proposed a plan");
+    assert_eq!(request.description, "# Plan\n\n1. Edit `a.rs`");
+    assert_eq!(
+        request
+            .actions
             .iter()
-            .any(|e| matches!(e, Event::Request(r) if r.actions.is_empty()))
+            .map(|action| (action.id.as_str(), action.label.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("approve:acceptEdits", "Approve and auto-accept edits"),
+            ("approve:manual", "Approve and review edits"),
+            ("deny", "Keep planning"),
+        ]
+    );
+    assert!(
+        request
+            .actions
+            .iter()
+            .all(|action| !action.description.is_empty())
+    );
+    let [feedback] = request.fields.as_slice() else {
+        panic!("{:?}", request.fields)
+    };
+    assert!(feedback.choices.is_empty() && !feedback.label.is_empty());
+
+    // Approving names the mode, which Claude would otherwise take back from
+    // before it planned.
+    let approve = |mode: &str| {
+        json!({"behavior":"allow","updatedInput":input,"updatedPermissions":[
+            {"type":"setMode","mode":mode,"destination":"session"}
+        ]})
+    };
+    assert!(
+        adapter
+            .answer("plan".into(), "allow".into(), vec![])
+            .is_err()
     );
     assert!(
         adapter
-            .answer("local".into(), "allow".into(), vec![])
+            .answer("plan".into(), "approve:bypassPermissions".into(), vec![])
+            .is_err(),
+        "a mode that wasn't offered"
+    );
+    let typed = vec![Answer {
+        field: "feedback".into(),
+        values: vec!["Smaller steps".into()],
+    }];
+    assert!(
+        adapter
+            .answer("plan".into(), "approve:manual".into(), typed.clone())
+            .is_err(),
+        "what should change goes only with keeping planning"
+    );
+    let approved = adapter
+        .answer("plan".into(), "approve:manual".into(), vec![])
+        .unwrap();
+    assert_eq!(approved.writes, vec![reply("plan", approve("default"))]);
+    assert!(
+        approved
+            .events
+            .contains(&Event::RequestResolved { id: "plan".into() })
+    );
+    assert!(
+        adapter
+            .answer("plan".into(), "deny".into(), vec![])
             .is_err()
     );
-    let dialog = adapter.receive(json!({"type":"control_request","request_id":"dialog","request":{"subtype":"request_user_dialog","dialog_kind":"unknown","payload":{}}})).unwrap();
-    assert!(dialog.writes.is_empty());
+
+    adapter
+        .receive(plan_request("again", input.clone()))
+        .unwrap();
+    let approved = adapter
+        .answer("again".into(), "approve:acceptEdits".into(), vec![])
+        .unwrap();
+    assert_eq!(
+        approved.writes,
+        vec![reply("again", approve("acceptEdits"))]
+    );
+
+    // Keeping it planning tells Claude what should change, and is no
+    // refused permission.
+    adapter
+        .receive(plan_request("revise", input.clone()))
+        .unwrap();
+    let kept = adapter
+        .answer("revise".into(), "deny".into(), typed)
+        .unwrap();
+    let response = &kept.writes[0]["response"]["response"];
+    assert_eq!(response["behavior"], "deny");
+    let message = response["message"].as_str().unwrap();
+    assert!(message.contains("keep planning"), "{message}");
+    assert!(
+        message.ends_with("What they want changed:\nSmaller steps"),
+        "{message}"
+    );
+    assert!(
+        !kept
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::PermissionDenied(_))),
+        "{:?}",
+        kept.events
+    );
+    let result = adapter
+        .receive(json!({"type":"result","permission_denials":[{"tool_use_id":"tool-1","tool_name":"ExitPlanMode","tool_input":input}]}))
+        .unwrap();
+    assert!(
+        !result
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::PermissionDenied(_))),
+        "{:?}",
+        result.events
+    );
+}
+
+/// A session that bypassed permissions or used auto mode before it planned
+/// may be approved back into that mode; one that never did is not offered it.
+#[test]
+fn a_plan_offers_the_looser_mode_the_session_had_before_planning() {
+    let offered = |modes: &[&str]| {
+        let mut adapter = Claude::default();
+        for mode in modes {
+            adapter
+                .receive(
+                    json!({"type":"system","subtype":"status","status":null,"permissionMode":mode}),
+                )
+                .unwrap();
+        }
+        let step = adapter
+            .receive(plan_request("plan", json!({"plan":"Plan"})))
+            .unwrap();
+        requested(&step)
+            .actions
+            .iter()
+            .map(|action| action.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let ordinary = ["approve:acceptEdits", "approve:manual", "deny"];
+    assert_eq!(offered(&[]), ordinary);
+    assert_eq!(offered(&["plan"]), ordinary);
+    assert_eq!(offered(&["default", "plan"]), ordinary);
+    assert_eq!(
+        offered(&["bypassPermissions", "plan"]),
+        [
+            "approve:bypassPermissions",
+            "approve:acceptEdits",
+            "approve:manual",
+            "deny"
+        ]
+    );
+    assert_eq!(
+        offered(&["auto", "plan"]),
+        [
+            "approve:auto",
+            "approve:acceptEdits",
+            "approve:manual",
+            "deny"
+        ]
+    );
+    // The latest mode before planning counts, not the loosest ever.
+    assert_eq!(offered(&["bypassPermissions", "default", "plan"]), ordinary);
+
+    let mut adapter = Claude::default();
+    adapter
+        .receive(json!({"type":"system","subtype":"status","status":null,"permissionMode":"bypassPermissions"}))
+        .unwrap();
+    adapter
+        .receive(plan_request("plan", json!({"plan":"Plan"})))
+        .unwrap();
+    let approved = adapter
+        .answer("plan".into(), "approve:bypassPermissions".into(), vec![])
+        .unwrap();
+    assert_eq!(
+        approved.writes[0]["response"]["response"]["updatedPermissions"],
+        json!([{"type":"setMode","mode":"bypassPermissions","destination":"session"}])
+    );
+}
+
+/// Without the plan in its input, the plan is read from the file Claude
+/// names in the account's plans directory, and from nowhere else.
+#[test]
+fn a_plan_without_its_text_is_read_from_the_account_s_plans_directory() {
+    let config = tempfile::tempdir().unwrap();
+    let plans = config.path().join("plans");
+    std::fs::create_dir(&plans).unwrap();
+    std::fs::write(plans.join("plan-a.md"), "# From the file").unwrap();
+    std::fs::write(config.path().join("elsewhere.md"), "private").unwrap();
+    let mut adapter = Claude {
+        plans: Some(plans.clone()),
+        ..Claude::default()
+    };
+    let shown = |adapter: &mut Claude, id: &str, path: std::path::PathBuf| {
+        let step = adapter
+            .receive(plan_request(id, json!({"planFilePath": path})))
+            .unwrap();
+        requested(&step).description.clone()
+    };
+    assert_eq!(
+        shown(&mut adapter, "inside", plans.join("plan-a.md")),
+        "# From the file"
+    );
+    let outside = shown(&mut adapter, "outside", config.path().join("elsewhere.md"));
+    assert!(!outside.contains("private"), "{outside}");
+    assert!(outside.contains("didn't include its plan"), "{outside}");
 }
 
 #[test]

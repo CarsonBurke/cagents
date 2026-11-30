@@ -2306,19 +2306,38 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
     let mut lines = Vec::new();
     for request in requests {
         lines.push(format!("request {}: {}", request.id, request.title));
-        if !request.description.trim().is_empty() {
-            lines.push(format!("  {}", request.description.trim()));
+        // A description, such as a plan, may run to many lines.
+        lines.extend(
+            request
+                .description
+                .trim()
+                .lines()
+                .map(|line| format!("  {line}").trim_end().to_owned()),
+        );
+        lines.push("  actions:".into());
+        for action in &request.actions {
+            // What each does, where it says more than its ID.
+            let said = [action.label.trim(), action.description.trim()]
+                .into_iter()
+                .filter(|text| !text.is_empty() && !text.eq_ignore_ascii_case(&action.id))
+                .collect::<Vec<_>>();
+            let mut line = format!("    {}", action.id);
+            if !said.is_empty() {
+                line.push_str(&format!("  {}", said.join(": ")));
+            }
+            lines.push(line);
         }
-        let actions: Vec<_> = request.actions.iter().map(|a| a.id.as_str()).collect();
-        lines.push(format!("  actions: {}", actions.join(", ")));
         for field in &request.fields {
-            // A field with no header is named by its question.
+            // A field with no header is named by its question; one with a
+            // header is explained by it.
             let label = if field.label.is_empty() {
-                &field.description
+                field.description.trim().to_owned()
+            } else if field.description.trim().is_empty() {
+                field.label.trim().to_owned()
             } else {
-                &field.label
+                format!("{} {}", field.label.trim(), field.description.trim())
             };
-            let mut line = format!("  --field {}=…  {}", field.id, label.trim());
+            let mut line = format!("  --field {}=…  {label}", field.id);
             if !field.choices.is_empty() {
                 let choices: Vec<_> = field.choices.iter().map(|c| c.id.as_str()).collect();
                 line.push_str(&format!(" (one of {}", choices.join(", ")));
@@ -3835,6 +3854,47 @@ mod tests {
         assert_eq!(
             console_run_outcome(&run).unwrap(),
             "Finished (12 input, 3 output tokens)"
+        );
+    }
+
+    /// An agent reading another's requests sees what each action does, as
+    /// a plan's approvals differ only in the mode they name, and the whole
+    /// of a description that runs to several lines.
+    #[test]
+    fn requests_say_what_each_action_does() {
+        use cagents::chat::{Choice, Field, Request, RequestKind};
+        let choice = |id: &str, label: &str, description: &str| Choice {
+            id: id.into(),
+            label: label.into(),
+            description: description.into(),
+        };
+        let request = Request {
+            kind: RequestKind::Plan,
+            id: "plan-1".into(),
+            title: "Claude proposed a plan".into(),
+            description: "# Plan\n\n1. Edit".into(),
+            fields: vec![Field {
+                id: "feedback".into(),
+                label: "What should change?".into(),
+                description: "Optional.".into(),
+                choices: vec![],
+                multiple: false,
+                secret: false,
+                initial: String::new(),
+                choices_only: false,
+            }],
+            actions: vec![
+                choice("approve:manual", "Approve and review edits", "Asks first."),
+                choice("deny", "Deny", ""),
+            ],
+        };
+        let agent = AgentId::new();
+        let text = requests_lines(agent, &[request], Handles::default());
+        assert!(
+            text.starts_with(
+                "request plan-1: Claude proposed a plan\n  # Plan\n\n  1. Edit\n  actions:\n    approve:manual  Approve and review edits: Asks first.\n    deny\n  --field feedback=…  What should change? Optional.\n"
+            ),
+            "{text}"
         );
     }
 

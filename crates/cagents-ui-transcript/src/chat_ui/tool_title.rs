@@ -651,12 +651,10 @@ impl Title {
                 verb("Asking", "Asked", "Tried to ask"),
                 fields.questions.as_deref().and_then(asked),
             ),
+            // A plan the person kept in planning was still proposed; its
+            // result says what they want changed.
             "ExitPlanMode" => named(
-                verb(
-                    "Proposing a plan",
-                    "Proposed a plan",
-                    "Tried to propose a plan",
-                ),
+                verb("Proposing a plan", "Proposed a plan", "Proposed a plan"),
                 None,
             ),
             "EnterPlanMode" => named(
@@ -1167,6 +1165,7 @@ mod tests {
             ("WebSearch", ToolStatus::Succeeded, "Searched the web"),
             ("WebSearch", ToolStatus::Running, "Searching the web"),
             ("WebSearch", ToolStatus::Failed, "Tried to search the web"),
+            ("ExitPlanMode", ToolStatus::Failed, "Proposed a plan"),
             ("Grep", ToolStatus::Succeeded, "Searched"),
             ("ToolSearch", ToolStatus::Succeeded, "Looked up tools"),
         ] {

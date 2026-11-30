@@ -201,6 +201,11 @@ while IFS= read -r frame; do
           ;;
       esac
       case "$frame" in
+        # An approved plan names the mode the session goes on in.
+        *'"behavior":"allow"'*'"mode":"'*)
+          mode=${frame#*'"mode":"'}
+          printf 'allow %s\n' "${mode%%'"'*}" >> "$HOME/../decisions"
+          ;;
         *'"behavior":"allow"'*) printf 'allow\n' >> "$HOME/../decisions" ;;
         *) printf 'deny\n' >> "$HOME/../decisions" ;;
       esac
@@ -264,6 +269,10 @@ while IFS= read -r frame; do
       case "$frame" in
         *ASK_PERMISSION*)
           printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
+          continue
+          ;;
+        *ASK_PLAN*)
+          printf '{"type":"control_request","request_id":"plan-%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$n" "$n"
           continue
           ;;
       esac
@@ -4531,6 +4540,39 @@ fn an_agent_gives_its_children_no_more_permission_than_its_own() {
     assert_eq!(
         std::fs::read_to_string(root.join("decisions")).unwrap(),
         "deny\n"
+    );
+
+    // Its child's plan may be approved only into a mode the agent could
+    // start that child in; keeping it planning is always open.
+    let planning = spawn(&agent, "planning", Provider::Claude, None, "ASK_PLAN").unwrap();
+    let [plan] = pending(&host, &agent, planning.agent.id)
+        .try_into()
+        .unwrap();
+    assert_eq!(plan.kind, chat::RequestKind::Plan);
+    let answer_plan = |action: &str| {
+        process(
+            &host,
+            agent.clone(),
+            Operation::Control {
+                agent: planning.agent.id,
+                command: Control::Answer {
+                    request_id: plan.id.clone(),
+                    action: action.into(),
+                    answers: Vec::new(),
+                },
+            },
+        )
+        .map(|_| ())
+    };
+    assert_eq!(
+        answer_plan("approve:acceptEdits").unwrap_err(),
+        "This agent runs in default mode, so it can't approve its child's plan in acceptEdits mode. It can approve with `approve:manual`, or keep the child planning (`deny`). Or ask the person to answer it in the child's pane in cagents; the child stays yours."
+    );
+    answer_plan("approve:manual").unwrap();
+    assert_eq!(settled(&host, planning.run.id).state, State::Succeeded);
+    assert_eq!(
+        std::fs::read_to_string(root.join("decisions")).unwrap(),
+        "deny\nallow default\n"
     );
 
     // Another provider's child gets the strictest mode of the parent's tier.
