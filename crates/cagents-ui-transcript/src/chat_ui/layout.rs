@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn contents_do_not_change_the_reading_column_and_the_body_spans_the_pane() {
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let renderer = crate::tests::headless_renderer();
         for available in [280.0_f32, 600.0, 956.0, 1440.0] {
             let expected = available.min(READING_COLUMN);
             for footer_width in [0.0, 150.25, 900.0, 3000.0] {

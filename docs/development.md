@@ -214,9 +214,9 @@ library's `ui` feature. The chat pane's rendering leaves, the modules of
 `app::chat_ui` that name neither the application's state (`Cagents`) nor its
 `Message` (Markdown, tool titles, patches, folds and hovers, the composer's
 attachments, and the transcript's virtualized column, retained rows and reading
-column, which are generic over the message type), are the `cagents-ui-transcript` package in
-`crates/cagents-ui-transcript`, beside the kit and on top of it. The
-application (`crates/cagents-ui/src/app`, the integrated browser) and the
+column, which are generic over the message type), are the
+`cagents-ui-transcript` package in `crates/cagents-ui-transcript`, beside the
+kit and on top of it. The application (`crates/cagents-ui/src/app`, the integrated browser) and the
 `cagents-ui` binary are the `cagents-ui` package in `crates/cagents-ui`, on top
 of both; its `crate::settings_widgets` and the like are re-exports of the
 kit's modules, and its `chat_ui::markdown` and the like of the transcript

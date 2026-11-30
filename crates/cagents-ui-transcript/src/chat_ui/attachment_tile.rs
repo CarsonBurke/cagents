@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn assistive_tools_find_every_tile_in_the_tray() {
         let ids = [widget::Id::unique(), widget::Id::unique()];
-        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut renderer = crate::tests::headless_renderer();
         let ui = UserInterface::build(
             tray(&ids),
             Size::new(400.0, 100.0),
@@ -504,7 +504,7 @@ mod tests {
     #[test]
     fn clicking_a_tile_takes_focus_from_the_one_that_had_it() {
         let ids = [widget::Id::unique(), widget::Id::unique()];
-        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut renderer = crate::tests::headless_renderer();
         let mut ui = UserInterface::build(
             tray(&ids),
             Size::new(400.0, 100.0),
@@ -543,7 +543,7 @@ mod tests {
     fn a_focused_tile_passes_the_messages_undo_on_and_leaves_a_missing_redo() {
         use keyboard::key::{Code, Physical};
         let ids = [widget::Id::unique(), widget::Id::unique()];
-        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut renderer = crate::tests::headless_renderer();
         let mut ui = UserInterface::build(
             tray(&ids),
             Size::new(400.0, 100.0),

@@ -1096,9 +1096,9 @@ impl Operation for UpdateViewport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, rc::Rc, sync::Arc};
 
     type Message = ();
-    use std::{cell::Cell, rc::Rc, sync::Arc};
 
     #[derive(Default)]
     struct Placeholders(HashMap<Id, Rectangle>);
@@ -1156,7 +1156,7 @@ mod tests {
             bottom: false,
         })));
         let mut column = column(rows, viewport);
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let renderer = crate::tests::headless_renderer();
         let mut tree = Tree::new(&column);
         let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
         let node = column.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -1243,7 +1243,7 @@ mod tests {
                 }
             }
         }
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let renderer = crate::tests::headless_renderer();
         for axis in [Axis::Vertical, Axis::Horizontal] {
             let id = Id::unique();
             let mut element = reader(axis, 300, false, id.clone());
@@ -1340,7 +1340,7 @@ mod tests {
     /// placeholder sits where the rows above it end.
     #[test]
     fn a_column_rebuilt_each_frame_keeps_offsets_exact() {
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let renderer = crate::tests::headless_renderer();
         let window = Rc::new(Cell::new(Some(Viewport {
             top: 0.0,
             height: 100.0,
@@ -1411,7 +1411,7 @@ mod tests {
     /// reindex would place it.
     #[test]
     fn a_measured_row_changed_offscreen_keeps_its_measured_height() {
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let renderer = crate::tests::headless_renderer();
         let window = Rc::new(Cell::new(Some(Viewport {
             top: 0.0,
             height: 100.0,
@@ -1511,7 +1511,7 @@ mod tests {
             ])
             .into()
         }
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let renderer = crate::tests::headless_renderer();
         let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
         let mut ordinary: Element<'_, Message> = widget::column::with_children(vec![activity()])
             .width(Length::Fill)
@@ -1574,7 +1574,7 @@ mod tests {
 
     #[test]
     fn resizing_keeps_offscreen_indexes_and_invalidates_old_measurements() {
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let renderer = crate::tests::headless_renderer();
         let window = Rc::new(Cell::new(Some(Viewport {
             top: 0.0,
             height: 100.0,
@@ -1673,7 +1673,7 @@ mod tests {
             ) {
             }
         }
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let renderer = crate::tests::headless_renderer();
         let owners = Rc::new(std::cell::RefCell::new(Vec::new()));
         let window = Rc::new(Cell::new(Some(Viewport {
             top: 0.0,
@@ -1732,7 +1732,7 @@ mod tests {
 
     #[test]
     fn only_viewport_rows_are_instantiated_and_evicted_trees_are_released() {
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let renderer = crate::tests::headless_renderer();
         let built = Rc::new(Cell::new(0));
         let window = Rc::new(Cell::new(Some(Viewport {
             top: 40000.0,

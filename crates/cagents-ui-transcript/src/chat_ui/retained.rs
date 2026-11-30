@@ -253,13 +253,13 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    type Message = ();
     use cosmic::widget;
     use iced::advanced::clipboard;
     use iced::runtime::{UserInterface, user_interface::Cache};
     use std::cell::Cell;
     use std::rc::Rc;
+
+    type Message = ();
 
     /// A fixed-size leaf that counts its layouts, and asks for a new one when
     /// it receives any event, the way a widget that changed its own size does.
@@ -316,7 +316,7 @@ mod tests {
     impl Frames {
         fn new() -> Self {
             Self {
-                renderer: crate::ui_controls::accessibility_probe::headless_renderer(),
+                renderer: crate::tests::headless_renderer(),
                 cache: Cache::new(),
                 layouts: Rc::default(),
             }
@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn retained_layouts_share_descendants_and_place_each_root_independently() {
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let renderer = crate::tests::headless_renderer();
         let mut element = kept::<Message>(1, || {
             widget::container(widget::Space::new().width(Length::Fill).height(20))
                 .padding(5)
