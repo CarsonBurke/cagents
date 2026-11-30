@@ -13433,8 +13433,10 @@ impl Cagents {
                 // page's native surface must not draw over the document.
                 .obscured(self.pane_content_inputs_blocked(id) || browser.document.is_some())
                 .on_shortcut(move |event| browser_shortcut(id, &event))
-                // Typing in the address bar is not typing in the page.
+                // Typing in the address bar is not typing in the page, but
+                // the pane's shortcuts, such as reload, still answer there.
                 .model_focused(card_focused && !browser.address_focused)
+                .shortcuts_focused(card_focused)
                 .on_focus(Message::PaneWidgetFocused(id))
                 .scale_factor(effective_surface_scale(
                     self.window_scale_factor,
@@ -20638,12 +20640,26 @@ impl Cagents {
                     _ => return Task::none(),
                 };
                 match url {
-                    Ok(url) => browser_command(
-                        &self.cards,
-                        card,
-                        |handle| handle.navigate(url),
-                        &mut self.status,
-                    ),
+                    Ok(url) => {
+                        let navigate = browser_command(
+                            &self.cards,
+                            card,
+                            |handle| handle.navigate(url),
+                            &mut self.status,
+                        );
+                        // The page takes the keyboard once its address is
+                        // opened, as in other browsers, so Space or Page
+                        // Down scrolls it rather than editing the address.
+                        if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+                            browser.address_focused = false;
+                        }
+                        Task::batch([
+                            navigate,
+                            iced::runtime::task::effect(iced::runtime::Action::widget(
+                                iced::advanced::widget::operation::focusable::unfocus(),
+                            )),
+                        ])
+                    }
                     Err(_) => {
                         self.status = Some(TransientNotice::error("invalid browser location"));
                         Task::none()
