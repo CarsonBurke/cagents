@@ -31,6 +31,30 @@ struct Frame {
     // The command's aggregate credit survives transfer into its encoded bytes.
     _permit: Option<Arc<admission::Permit>>,
 }
+/// The release a held press is owed, as its view would have sent it.
+#[derive(Clone, Debug)]
+pub(super) enum Release {
+    Key(KeyInput),
+    Mouse(MouseInput),
+}
+impl Release {
+    fn key(press: &KeyInput) -> Self {
+        Self::Key(KeyInput {
+            action: KeyAction::Release,
+            key: press.key,
+            modifiers: press.modifiers,
+            text: None,
+            unshifted_codepoint: press.unshifted_codepoint,
+        })
+    }
+    fn mouse(press: &MouseInput) -> Self {
+        Self::Mouse(MouseInput {
+            action: MouseAction::Release,
+            any_button_pressed: false,
+            ..*press
+        })
+    }
+}
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 struct Owner {
@@ -40,6 +64,7 @@ struct Owner {
     paired: bool,
     releasing: bool,
     claim: Option<Arc<admission::Cleanup>>,
+    release: Release,
 }
 
 #[derive(Debug, Default)]
@@ -63,6 +88,14 @@ impl PendingInput {
     }
     pub(super) fn has_held_input(&self) -> bool {
         !self.owners.is_empty()
+    }
+    /// Whether the child holds a press it is owed a release for. A hold its
+    /// view never released, but which the child never saw or could not be
+    /// told the end of, leaves it as idle as no hold at all.
+    pub(super) fn owes_release(&self) -> bool {
+        self.owners
+            .iter()
+            .any(|owner| owner.releasing || owner.escaped && owner.paired)
     }
     pub(super) fn has_key_owner(&self, key: &KeyInput) -> bool {
         self.owners
@@ -234,6 +267,7 @@ impl PendingInput {
             paired,
             permit,
             claim,
+            || Release::key(input),
         )
     }
     pub(super) fn admit_mouse(
@@ -267,6 +301,7 @@ impl PendingInput {
             true,
             permit,
             claim,
+            || Release::mouse(input),
         )
     }
     fn admit_pair(
@@ -277,6 +312,7 @@ impl PendingInput {
         paired: bool,
         permit: Option<Arc<admission::Permit>>,
         claim: Option<Arc<admission::Cleanup>>,
+        release: impl FnOnce() -> Release,
     ) -> bool {
         let found = self.owners.iter().position(|owner| {
             owner.identity == identity
@@ -386,6 +422,7 @@ impl PendingInput {
             paired,
             releasing: false,
             claim,
+            release: release(),
         });
         self.append(bytes, Kind::Press(token), paired, permit);
         true
@@ -441,6 +478,53 @@ impl PendingInput {
             if !keep && let Some(claim) = &owner.claim { claim.released(); }
             keep
         });
+    }
+    /// Settles every hold before another owner takes the terminal. A view
+    /// releases what it pressed only while it keeps focus: a shortcut that
+    /// moves focus, a workspace switch or a closed window leaves its press
+    /// held for good, and no later owner could release it. A press the child
+    /// never saw, or one sent in a protocol without releases, owes nothing
+    /// and is forgotten. A release the child is owed is queued, as `encode`
+    /// writes it in the child's current protocol, or forgotten when that
+    /// protocol has none. A hold whose press is still queued, or whose
+    /// release cannot be encoded or queued, stays.
+    pub(super) fn settle_holds(&mut self, mut encode: impl FnMut(&Release) -> Option<Vec<u8>>) {
+        let mut index = 0;
+        while index < self.owners.len() {
+            let owner = &self.owners[index];
+            let token = owner.token;
+            let queued = self.frames.iter().any(
+                |frame| matches!(frame.kind, Kind::Press(id) | Kind::Repeat(id) if id == token),
+            );
+            if owner.releasing || queued {
+                index += 1;
+                continue;
+            }
+            if owner.escaped && owner.paired {
+                let Some(bytes) = encode(&owner.release) else {
+                    index += 1;
+                    continue;
+                };
+                if !bytes.is_empty() {
+                    // Its own reservation is what makes room for it.
+                    let reservations = self.reservations().saturating_sub(1);
+                    if bytes.len() <= RELEASE_BYTES && self.fits(bytes.len(), 1, reservations) {
+                        self.owners[index].releasing = true;
+                        self.append(&bytes, Kind::Release(token), true, None);
+                    }
+                    index += 1;
+                    continue;
+                }
+            }
+            let owner = self.owners.remove(index);
+            if let Some(claim) = owner.claim {
+                if owner.escaped {
+                    claim.released();
+                } else {
+                    claim.canceled();
+                }
+            }
+        }
     }
     pub(super) fn cancel(&mut self) {
         // Keep only owners whose press may have reached the original child.

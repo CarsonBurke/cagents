@@ -4861,7 +4861,7 @@ impl Worker {
                 let result = if !token.load(Ordering::Acquire) {
                     Err("Terminal input preparation was cancelled".into())
                 } else {
-                    self.settle_viewport_reads_for_handoff();
+                    self.settle_for_handoff();
                     self.input_drained_for_handoff()
                         .and_then(|()| self.stop_reading())
                         .and_then(|()| self.input_drained_for_handoff())
@@ -4879,7 +4879,7 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Command::PrepareUpgrade(reply) => {
-                self.settle_viewport_reads_for_handoff();
+                self.settle_for_handoff();
                 let result = self.input_drained_for_handoff().and_then(|()| self
                     .inspect_close(std::time::Instant::now() + std::time::Duration::from_secs(3)))
                     .and_then(|(active, family)| {
@@ -4916,7 +4916,7 @@ impl Worker {
                     ));
                     return false;
                 }
-                self.settle_viewport_reads_for_handoff();
+                self.settle_for_handoff();
                 let result = self
                     .input_drained_for_handoff()
                     .and_then(|()| self.stop_reading())
@@ -5169,37 +5169,8 @@ impl Worker {
     }
 
     fn encode_mouse(&mut self, input: MouseInput) {
-        let mut event = match mouse::Event::new() {
-            Ok(event) => event,
-            Err(error) => {
-                self.error("create mouse event", error.to_string());
-                return;
-            }
-        };
-        event
-            .set_action(map_mouse_action(input.action))
-            .set_button(input.button.map(map_mouse_button))
-            .set_mods(map_modifiers(input.modifiers))
-            .set_position(mouse::Position {
-                x: input.x,
-                y: input.y,
-            });
-        self.mouse_encoder
-            .set_options_from_terminal(&self.terminal)
-            .set_any_button_pressed(input.any_button_pressed)
-            .set_size(mouse::EncoderSize {
-                screen_width: input.screen_width.max(1),
-                screen_height: input.screen_height.max(1),
-                cell_width: input.cell_width.max(1),
-                cell_height: input.cell_height.max(1),
-                padding_top: 0,
-                padding_bottom: 0,
-                padding_right: 0,
-                padding_left: 0,
-            });
-        let mut encoded = Vec::with_capacity(32);
-        match self.mouse_encoder.encode_to_vec(&event, &mut encoded) {
-            Ok(()) => {
+        match encode_mouse_input(&self.terminal, &mut self.mouse_encoder, &input) {
+            Ok(encoded) => {
                 if self.pending_input.mouse_release_protocol_unknown(
                     &input,
                     &encoded,
@@ -5677,7 +5648,7 @@ impl Worker {
     /// cannot be detached is read again; one whose reader would not stop is
     /// left to that reader.
     fn carry(&mut self, socket: &std::path::Path) -> Result<Carried, String> {
-        self.settle_viewport_reads_for_handoff();
+        self.settle_for_handoff();
         let result = (|| {
             self.input_drained_for_handoff()?;
             self.refresh_resume_hint(true);
@@ -5886,6 +5857,34 @@ impl Worker {
         Ok(())
     }
 
+    /// What a handoff can settle itself, before checking that nothing else
+    /// is left to carry.
+    fn settle_for_handoff(&mut self) {
+        self.settle_viewport_reads_for_handoff();
+        self.settle_holds_for_handoff();
+    }
+
+    /// A key or button its view pressed and never released, typically because
+    /// a shortcut, a workspace switch or a closed window moved focus first,
+    /// would otherwise hold the terminal back from every handoff for the rest
+    /// of its life: nothing but that view's release clears it. No later owner
+    /// can deliver that release, so the child is sent it now, and a press it
+    /// never saw is forgotten.
+    fn settle_holds_for_handoff(&mut self) {
+        let terminal = &self.terminal;
+        let key_encoder = &mut self.key_encoder;
+        let mouse_encoder = &mut self.mouse_encoder;
+        self.pending_input.settle_holds(|release| match release {
+            input_queue::Release::Key(input) => {
+                encode_key_input(terminal, key_encoder, input.clone()).ok()
+            }
+            input_queue::Release::Mouse(input) => {
+                encode_mouse_input(terminal, mouse_encoder, input).ok()
+            }
+        });
+        self.flush_pty_input();
+    }
+
     /// A viewport read waits for the next complete frame, which a handoff may
     /// never draw here. The daemon admits a snapshot only while its read is
     /// queued, so a read queued just before a handoff can still be waiting
@@ -5907,24 +5906,39 @@ impl Worker {
     }
 
     fn input_drained_for_handoff(&self) -> Result<(), String> {
-        if !self.pending_input.is_empty()
-            || self.reply_pending()
-            || self.pending_input.has_held_input()
-            || !self.viewport_reads.is_empty()
-            || !self
-                .published
-                .cleanup_commands
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_empty()
+        let pending = if !self.pending_input.is_empty() {
+            "input it was sent is still pending, unread by the program in it"
+        } else if self.reply_pending() {
+            "a reply to the program in it is still pending"
+        } else if self.pending_input.has_held_input() {
+            "a key or button it was sent is still pending release"
+        } else if !self.viewport_reads.is_empty() {
+            "a read of its screen is still pending"
+        } else if !self
+            .published
+            .cleanup_commands
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
             || !self.commands.is_empty()
             || !self.retained_commands.is_empty()
         {
-            return Err(
-                "Terminal input or control is still pending and cannot be checkpointed".into(),
-            );
+            "input or control sent to it is still pending"
+        } else {
+            return Ok(());
+        };
+        Err(format!(
+            "{} cannot be checkpointed: {pending}",
+            self.handoff_name()
+        ))
+    }
+
+    /// The terminal as its tab names it, for a refusal the reader must act on.
+    fn handoff_name(&self) -> String {
+        match self.display_title.trim() {
+            "" => "A terminal".into(),
+            title => format!("Terminal \u{201c}{title}\u{201d}"),
         }
-        Ok(())
     }
 
     fn checked_close(
@@ -6052,7 +6066,7 @@ impl Worker {
                 || foreground != root.process.group
                 || !idle_shell
                 || !self.pending_input.is_empty()
-                || self.pending_input.has_held_input()
+                || self.pending_input.owes_release()
                 || !self.commands.is_empty()
                 || !self.retained_commands.is_empty()
                 || self.published.interrupt_requested.load(Ordering::Acquire)
@@ -7534,6 +7548,38 @@ fn transcript_attributes_unsupported(error: &std::io::Error) -> bool {
     error
         .raw_os_error()
         .is_some_and(|errno| errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP)
+}
+
+fn encode_mouse_input(
+    terminal: &Terminal<'_>,
+    encoder: &mut MouseEncoder,
+    input: &MouseInput,
+) -> Result<Vec<u8>, ghostty_vt::Error> {
+    let mut event = mouse::Event::new()?;
+    event
+        .set_action(map_mouse_action(input.action))
+        .set_button(input.button.map(map_mouse_button))
+        .set_mods(map_modifiers(input.modifiers))
+        .set_position(mouse::Position {
+            x: input.x,
+            y: input.y,
+        });
+    encoder
+        .set_options_from_terminal(terminal)
+        .set_any_button_pressed(input.any_button_pressed)
+        .set_size(mouse::EncoderSize {
+            screen_width: input.screen_width.max(1),
+            screen_height: input.screen_height.max(1),
+            cell_width: input.cell_width.max(1),
+            cell_height: input.cell_height.max(1),
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        });
+    let mut encoded = Vec::with_capacity(32);
+    encoder.encode_to_vec(&event, &mut encoded)?;
+    Ok(encoded)
 }
 
 fn encode_key_input(

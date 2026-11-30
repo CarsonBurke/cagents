@@ -4159,6 +4159,144 @@ fn wheel_key_repeat_keeps_the_physical_release_obligation_after_a_mode_change() 
     worker.run();
 }
 
+/// Prepares an upgrade and returns its refusal, if any.
+fn prepare_upgrade_refusal(worker: &mut Worker) -> Option<String> {
+    let (reply, prepared) = crossbeam_channel::bounded(1);
+    worker.handle_command(Command::PrepareUpgrade(reply));
+    prepared.recv_timeout(Duration::from_secs(5)).unwrap().err()
+}
+
+/// Carries to nowhere, which fails only after the drain checks have passed,
+/// and returns the refusal.
+fn carry_refusal(worker: &mut Worker) -> Option<String> {
+    let (reply, carried) = crossbeam_channel::bounded(1);
+    worker.handle_command(Command::Carry {
+        socket: PathBuf::from("/nonexistent/carry.sock"),
+        reply,
+    });
+    carried.recv_timeout(Duration::from_secs(5)).unwrap().err()
+}
+
+#[test]
+fn a_modifier_whose_release_went_to_another_view_does_not_hold_back_a_handoff() {
+    // A modifier is pressed in this terminal, a shortcut held with it moves
+    // focus to another tab, and the release goes to that tab. The press was
+    // never written, but nothing else would ever forget it.
+    for handoff in [prepare_upgrade_refusal, carry_refusal] {
+        let (mut worker, _) = capture_worker();
+        worker.handle_command(Command::Key(key_input(
+            KeyAction::Press,
+            TerminalKey::Unidentified,
+            None,
+            None,
+        )));
+        assert!(worker.pending_input.is_empty());
+        assert!(worker.pending_input.has_held_input());
+
+        if let Some(error) = handoff(&mut worker) {
+            assert!(
+                !error.contains("pending"),
+                "a press the child never saw held back the handoff: {error}"
+            );
+        }
+        assert!(!worker.pending_input.has_held_input());
+        worker.run();
+    }
+}
+
+#[test]
+fn a_held_key_in_a_release_reporting_protocol_is_released_before_a_handoff() {
+    let (mut worker, _) = capture_worker();
+    worker.test_write_budget = Some(0);
+    worker.terminal.vt_write(b"\x1b[>2u");
+    let arrow = |action| Command::Key(key_input(action, TerminalKey::ArrowDown, None, None));
+    worker.handle_command(arrow(KeyAction::Press));
+    assert_eq!(worker.pending_input.front(), b"\x1b[1;1:1B");
+    worker.pending_input.consume(b"\x1b[1;1:1B".len());
+
+    // The child saw the press and is owed its release, which no later owner
+    // could send: send it now.
+    worker.settle_holds_for_handoff();
+    assert_eq!(worker.pending_input.front(), b"\x1b[1;1:3B");
+    assert!(worker.input_drained_for_handoff().is_err());
+    worker.pending_input.consume(b"\x1b[1;1:3B".len());
+    assert!(!worker.pending_input.has_held_input());
+    assert!(worker.input_drained_for_handoff().is_ok());
+
+    // The view's own release, arriving late, owes nothing more.
+    worker.handle_command(arrow(KeyAction::Release));
+    assert!(worker.pending_input.is_empty());
+    worker.run();
+}
+
+#[test]
+fn a_held_key_whose_protocol_no_longer_reports_releases_is_forgotten_before_a_handoff() {
+    let (mut worker, _) = capture_worker();
+    worker.test_write_budget = Some(0);
+    worker.terminal.vt_write(b"\x1b[>2u");
+    let arrow = |action| Command::Key(key_input(action, TerminalKey::ArrowDown, None, None));
+    worker.handle_command(arrow(KeyAction::Press));
+    worker.pending_input.consume(b"\x1b[1;1:1B".len());
+    worker.terminal.vt_write(b"\x1b[<u");
+
+    worker.settle_holds_for_handoff();
+    assert!(worker.pending_input.is_empty());
+    assert!(!worker.pending_input.has_held_input());
+    assert!(worker.input_drained_for_handoff().is_ok());
+    worker.run();
+}
+
+#[test]
+fn a_held_mouse_button_is_released_where_it_was_pressed_before_a_handoff() {
+    let (mut worker, _) = capture_worker();
+    worker.test_write_budget = Some(0);
+    worker.terminal.vt_write(b"\x1b[?1000h\x1b[?1006h");
+    let press = MouseInput {
+        action: MouseAction::Press,
+        button: Some(MouseButton::Left),
+        modifiers: KeyModifiers::default(),
+        x: 25.0,
+        y: 45.0,
+        screen_width: 800,
+        screen_height: 600,
+        cell_width: 10,
+        cell_height: 20,
+        any_button_pressed: true,
+    };
+    worker.handle_command(Command::Mouse(press));
+    assert_eq!(worker.pending_input.front(), b"\x1b[<0;3;3M");
+    worker.pending_input.consume(b"\x1b[<0;3;3M".len());
+
+    worker.settle_holds_for_handoff();
+    assert_eq!(worker.pending_input.front(), b"\x1b[<0;3;3m");
+    worker.pending_input.consume(b"\x1b[<0;3;3m".len());
+    assert!(worker.input_drained_for_handoff().is_ok());
+    worker.run();
+}
+
+#[test]
+fn a_press_still_queued_keeps_its_hold_and_the_refusal_names_the_terminal() {
+    let (mut worker, _) = capture_worker();
+    worker.test_write_budget = Some(0);
+    worker.display_title = "agy".into();
+    worker.terminal.vt_write(b"\x1b[>2u");
+    worker.handle_command(Command::Key(key_input(
+        KeyAction::Press,
+        TerminalKey::ArrowDown,
+        None,
+        None,
+    )));
+
+    // Its press has not been written, so its release is not yet owed.
+    worker.settle_holds_for_handoff();
+    assert_eq!(worker.pending_input.front(), b"\x1b[1;1:1B");
+    assert!(worker.pending_input.has_held_input());
+    let error = worker.input_drained_for_handoff().unwrap_err();
+    assert!(error.contains("\u{201c}agy\u{201d}"), "{error}");
+    assert!(error.contains("still pending"), "{error}");
+    worker.run();
+}
+
 #[test]
 fn event_reporting_protocol_preserves_repeat_semantics() {
     let mut terminal = Terminal::new(TerminalOptions {

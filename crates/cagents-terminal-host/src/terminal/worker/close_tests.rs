@@ -1085,3 +1085,21 @@ fn a_shell_script_requires_confirmation_even_without_child_jobs() {
         TerminalCloseResult::Closed
     );
 }
+
+#[test]
+fn a_modifier_whose_release_went_to_another_view_leaves_an_idle_shell_idle() {
+    // A shortcut held with a modifier moved focus away, so the release went
+    // to another view. The child never saw the press.
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    shell
+        .terminal
+        .key(KeyInput {
+            action: KeyAction::Press,
+            key: TerminalKey::Unidentified,
+            modifiers: KeyModifiers::default(),
+            text: None,
+            unshifted_codepoint: None,
+        })
+        .unwrap();
+    shell.assert_idle_shell_close_policy();
+}
