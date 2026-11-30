@@ -439,6 +439,28 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
     assert!(error.message.contains("The person took over"), "{error:?}");
     assert_eq!(strip(&host, &Scope::Channel(elsewhere)), vec![popup.pane]);
+    // A popup from a page the person took over is theirs to use as well.
+    let taken = match browser_as(
+        &host,
+        PERSON,
+        Request::Popup {
+            opener: popup.browser,
+            url: "https://example.com/consent".parse().unwrap(),
+            operation: uuid::Uuid::new_v4(),
+        },
+    )
+    .unwrap()
+    {
+        Browser::Opened(pane) => pane,
+        reply => panic!("unexpected popup reply {reply:?}"),
+    };
+    assert_eq!(taken.lineage, Lineage(agent.id));
+    assert_eq!(taken.control, BrowserControl::Person);
+    assert_eq!(
+        control_of(&host, taken.browser),
+        Some(BrowserControl::Person)
+    );
+    close_as(&host, PERSON, taken.browser).unwrap();
     // Closing the session's own pane ends its panes: no session of its
     // lineage remains.
     let ServerResponse::WorkspaceModel { model: current } =
