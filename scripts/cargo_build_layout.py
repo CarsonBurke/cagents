@@ -21,6 +21,7 @@ import sys
 
 UNIT_HASH = re.compile(r"[0-9a-f]{16}")
 LEGACY_UNIT = re.compile(r"(.+)-([0-9a-f]+)")
+EXAMPLE_OUTPUT = re.compile(r"(.+)-([0-9a-f]{16})")
 HASHED_LIBRARY = re.compile(r"lib.+-[0-9a-f]{16}\.(rlib|rmeta)")
 # The scratch directory rustc writes crate metadata through beside its output
 # (tempfile's "rmeta" prefix and six random letters or digits). One whose
@@ -207,6 +208,10 @@ class BuildProfile:
     # rustc's scratch directories in deps/, recognized only for a caller
     # handling old build debris; see RUSTC_SCRATCH.
     scratch: tuple[Path, ...] = ()
+    # For such a caller too, outputs in examples/ named after a unit no
+    # fingerprint is left of: Cargo builds a unit again without one, so
+    # nothing reads them.
+    unclaimed: tuple[Path, ...] = ()
 
     @property
     def known_layout(self):
@@ -275,6 +280,20 @@ class BuildProfile:
                 elif output.suffix == ".d":
                     dependencies.append(output)
                 probe = probe or output
+            # An example's outputs, named after its unit; the uplifted copy
+            # beside them, and anything else there, belongs to no unit.
+            # Cargo makes no symbolic links there: one makes the layout
+            # unknown, as in deps/.
+            unclaimed = []
+            for output in _entries(build / "examples", parents_checked=True):
+                match = EXAMPLE_OUTPUT.fullmatch(output.name.split(".", 1)[0])
+                if not match or not stat.S_ISREG(output.lstat().st_mode):
+                    continue
+                matching = legacy_hashes.get(match[2], ())
+                if len(matching) == 1:
+                    outputs[matching[0]].append(output)
+                elif not matching and allow_unfingerprinted and legacy:
+                    unclaimed.append(output)
 
             modern = False
             legacy_script_outputs = {}
@@ -343,7 +362,8 @@ class BuildProfile:
                 unit_outputs = outputs[package, unit_hash]
                 parts = (fingerprint, *unit_outputs)
                 unit_dependencies = tuple(path for path in unit_outputs
-                                          if path.parent == build / "deps" and path.suffix == ".d")
+                                          if path.parent in (build / "deps", build / "examples")
+                                          and path.suffix == ".d")
                 units.append(ArtifactUnit(package, unit_hash, fingerprint, parts,
                                           unit_dependencies, legacy_script_outputs.get((package, unit_hash), ())))
 
@@ -355,7 +375,7 @@ class BuildProfile:
                 *orphaned_script_outputs, *(path for unit in units for path in unit.build_script_outputs))))
             layout = "mixed" if legacy and modern else "legacy" if legacy else "unit"
             return cls(target, build, layout, tuple(units), tuple(sorted(set(dependencies))),
-                       script_outputs, seed_parts, probe, tuple(scratch))
+                       script_outputs, seed_parts, probe, tuple(scratch), tuple(unclaimed))
         except (OSError, ValueError):
             return unknown
 

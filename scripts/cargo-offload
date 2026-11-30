@@ -1378,7 +1378,8 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
     entire unit.
 
     So does a scratch directory a killed rustc left in deps/, which would
-    otherwise hide the whole profile from this sweep.
+    otherwise hide the whole profile from this sweep, and an example's output
+    whose unit has gone.
     """
     moved = 0
     build = Path(slot).resolve() / "src/target"
@@ -1392,6 +1393,14 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
                     moved += held
             except OSError:
                 continue
+        for output in profile.unclaimed:
+            try:
+                status = output.lstat()
+                if max(status.st_atime, status.st_mtime) < cutoff:
+                    evict(slot, output)
+                    moved += status.st_blocks * 512
+            except OSError:
+                continue
         for unit in profile.units:
             parts = []
             newest = 0.0
@@ -1403,7 +1412,10 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
                 if stat.S_ISDIR(status.st_mode):
                     used, held = newest_file(path)
                 elif stat.S_ISREG(status.st_mode):
-                    used, held = max(status.st_atime, status.st_mtime), status.st_blocks * 512
+                    # The copy Cargo links beside the target or in examples/
+                    # keeps an executable's blocks.
+                    used = max(status.st_atime, status.st_mtime)
+                    held = status.st_blocks * 512 if status.st_nlink == 1 else 0
                 else:
                     break
                 newest = max(newest, used)

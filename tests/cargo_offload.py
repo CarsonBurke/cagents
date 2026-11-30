@@ -3753,6 +3753,26 @@ class Trim(unittest.TestCase):
         # file system would mark a read.
         self.assertEqual(os.stat(dependency[1]).st_atime, read)
 
+    def test_a_stale_examples_executable_goes_with_its_unit(self):
+        profile = self.slot / "src/target/debug"
+        def written(path, days):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"output")
+            then = time.time() - days * 86400
+            os.utime(path, (then, then))
+            return path
+        unit_hash = "0123456789abcdef"
+        fingerprint = written(profile / f".fingerprint/some-crate-{unit_hash}/example-demo", 4).parent
+        executable = written(profile / f"examples/demo-{unit_hash}", 4)
+        uplifted = profile / "examples/demo"
+        os.link(executable, uplifted)
+        # Of a unit an earlier sweep moved out, or that a build reads now.
+        unclaimed = written(profile / "examples/gone-fedcba9876543210", 4)
+        running = written(profile / "examples/kept-0011223344556677", 0)
+        self.assertGreater(self.agent["sweep_dependencies"](str(self.slot), time.time() - 3 * 86400), 0)
+        self.assertEqual([path.exists() for path in (fingerprint, executable, uplifted, unclaimed, running)],
+                         [False, False, True, False, True])
+
     def test_from_cargo_1_100_a_stale_unit_directory_goes_whole(self):
         """Cargo 1.100 keeps each unit in <profile>/build/<package>/<hash>,
         its fingerprint beside its outputs, with no .fingerprint or deps."""
