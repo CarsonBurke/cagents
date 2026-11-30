@@ -277,7 +277,7 @@ impl PinnedProcess {
     /// `SO_PEERPIDFD`. Its process is whichever one the descriptor names.
     #[cfg(target_os = "linux")]
     #[cfg(feature = "host")]
-    pub(crate) fn from_pidfd(pid: u32, pidfd: OwnedFd) -> Self {
+    pub fn from_pidfd(pid: u32, pidfd: OwnedFd) -> Self {
         Self {
             pid,
             pin: imp::Pin { pidfd },
@@ -295,7 +295,7 @@ impl PinnedProcess {
     /// the pin cannot be made.
     #[cfg(target_os = "macos")]
     #[cfg(feature = "host")]
-    pub(crate) fn open_started(pid: u32, started: u64) -> io::Result<Self> {
+    pub fn open_started(pid: u32, started: u64) -> io::Result<Self> {
         let pin = match Self::open_unreaped(pid) {
             Ok(process) if process.started_ticks() == started => return Ok(process),
             Ok(_) => imp::Pin::gone(started)?,
@@ -308,7 +308,7 @@ impl PinnedProcess {
     /// Pins a live process at the given start epoch without waiting for XNU
     /// to publish an exiting process's zombie record.
     #[cfg(all(target_os = "macos", feature = "host"))]
-    pub(crate) fn open_live_started(pid: u32, started: u64) -> io::Result<Self> {
+    pub fn open_live_started(pid: u32, started: u64) -> io::Result<Self> {
         if pid <= 1 || libc::pid_t::try_from(pid).is_err() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
         }
@@ -326,7 +326,7 @@ impl PinnedProcess {
     ///
     /// Returns the underlying error when the pin cannot be duplicated.
     #[cfg(feature = "host")]
-    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+    pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             pid: self.pid,
             pin: self.pin.try_clone()?,
@@ -353,7 +353,7 @@ impl PinnedProcess {
     }
 
     /// The number the process held when it was pinned.
-    pub(crate) fn pid(&self) -> u32 {
+    pub fn pid(&self) -> u32 {
         self.pid
     }
 
@@ -376,7 +376,7 @@ impl PinnedProcess {
         self.wait_for_exit_until(std::time::Instant::now() + timeout)
     }
 
-    pub(crate) fn wait_for_exit_until(&self, deadline: std::time::Instant) -> io::Result<bool> {
+    pub fn wait_for_exit_until(&self, deadline: std::time::Instant) -> io::Result<bool> {
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             match ready(self.exit_readiness(), remaining) {
@@ -416,7 +416,7 @@ impl PinnedProcess {
     ///
     /// Returns `NotFound` when the process has exited, so the answer can never
     /// describe a successor.
-    pub(crate) fn executable(&self) -> io::Result<PathBuf> {
+    pub fn executable(&self) -> io::Result<PathBuf> {
         self.while_running(self.pin.executable(self.pid))
     }
 
@@ -478,7 +478,7 @@ impl PinnedProcess {
 
     /// Foreground group of the expected controlling terminal of this root.
     #[cfg(all(target_os = "macos", feature = "host"))]
-    pub(crate) fn terminal_foreground_group(&self, device: u64) -> Option<libc::pid_t> {
+    pub fn terminal_foreground_group(&self, device: u64) -> Option<libc::pid_t> {
         let info = self.while_running(imp::bsd_info(self.pid)).ok()?;
         let group = libc::pid_t::try_from(info.e_tpgid).ok()?;
         (u64::from(info.e_tdev) == device && group > 0).then_some(group)
@@ -569,7 +569,7 @@ impl PinnedChild {
     ///
     /// Returns `ECHILD` when `pid` names no unreaped child of this process,
     /// and the underlying error for every other failure.
-    pub(crate) fn of_pid(pid: u32) -> io::Result<Self> {
+    pub fn of_pid(pid: u32) -> io::Result<Self> {
         let process = PinnedProcess::open_unreaped(pid)?;
         if !process.pin.is_unreaped_child(pid)? {
             return Err(io::Error::from_raw_os_error(libc::ECHILD));
@@ -589,13 +589,13 @@ impl PinnedChild {
     }
 
     /// The pin as a process pin, for a holder of pins of either kind.
-    #[cfg(test)]
-    pub(crate) fn into_process(self) -> PinnedProcess {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn into_process(self) -> PinnedProcess {
         self.process
     }
 
     /// See [`PinnedProcess::exit_readiness`].
-    pub(crate) fn exit_readiness(&self) -> BorrowedFd<'_> {
+    pub fn exit_readiness(&self) -> BorrowedFd<'_> {
         self.process.exit_readiness()
     }
 
@@ -604,7 +604,7 @@ impl PinnedChild {
     /// # Errors
     ///
     /// Returns the underlying error when the pin cannot be queried.
-    pub(crate) fn exited(&self) -> io::Result<bool> {
+    pub fn exited(&self) -> io::Result<bool> {
         self.process.exited()
     }
 
@@ -769,7 +769,7 @@ pub(crate) fn wall_clock_start_of(pid: u32, ticks: u64) -> io::Result<std::time:
 ///
 /// Returns the underlying error when the process cannot be inspected.
 #[cfg(target_os = "macos")]
-pub(crate) fn exited_since(pid: u32, ticks: u64) -> io::Result<bool> {
+pub fn exited_since(pid: u32, ticks: u64) -> io::Result<bool> {
     let still_started = || match imp::start_of(pid) {
         Ok(start) => Ok(start.ticks() == ticks),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),

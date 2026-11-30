@@ -197,7 +197,7 @@ fn group_has_other_members(group: u32) -> io::Result<bool> {
 }
 
 #[cfg(all(target_os = "macos", feature = "host"))]
-pub(crate) fn group_members(group: u32) -> io::Result<Vec<libc::pid_t>> {
+pub fn group_members(group: u32) -> io::Result<Vec<libc::pid_t>> {
     // XNU's PROC_PGRP_ONLY lists the exact group even when a member changed
     // UID. A same-user census could miss a member that refused the signal.
     const PROC_PGRP_ONLY: u32 = 2;

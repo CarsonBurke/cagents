@@ -114,7 +114,7 @@ impl Store {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn write_holder_lineage_binding(
+    pub fn write_holder_lineage_binding(
         &self,
         record: &crate::terminal::holder::Record,
         owner: [u8; 32],
@@ -145,7 +145,7 @@ impl Store {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn extend_holder_history(
+    pub fn extend_holder_history(
         &self,
         prior: &Reference,
         source: &TerminalSession,
@@ -160,7 +160,7 @@ impl Store {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn verifies_holder_edge(
+    pub fn verifies_holder_edge(
         &self,
         reference: &Reference,
         prior: &Reference,

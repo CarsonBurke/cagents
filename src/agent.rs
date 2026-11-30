@@ -590,7 +590,7 @@ impl Provider {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn forwards_to_native_child(self) -> bool {
+    pub fn forwards_to_native_child(self) -> bool {
         self.adapter().forwards_to_native_child
     }
 
@@ -712,7 +712,7 @@ impl Provider {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn session_directory(self) -> &'static str {
+    pub fn session_directory(self) -> &'static str {
         self.adapter().session_directory
     }
 

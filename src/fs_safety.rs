@@ -1884,7 +1884,7 @@ fn read_attribute(file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
     read_attribute_with_limit(file, name, usize::MAX)
 }
 
-pub(crate) fn read_attribute_with_limit(
+pub fn read_attribute_with_limit(
     file: &File,
     name: &CStr,
     limit: usize,
@@ -1938,7 +1938,7 @@ pub(crate) fn read_attribute_with_limit(
 }
 
 /// Sets one attribute on an open file.
-pub(crate) fn write_attribute(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
+pub fn write_attribute(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
     // SAFETY: `name` and `value` outlive the call and the length passed is the
     // value's own. A zero flag means "create or replace".
     let status = unsafe {

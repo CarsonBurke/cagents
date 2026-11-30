@@ -23,7 +23,7 @@ pub(crate) fn tempdir_with_prefix(prefix: &str) -> io::Result<tempfile::TempDir>
 
 /// Explicit roots use the same protections as TMPDIR. In particular, changing
 /// HOME does not make the account's real home an acceptable fixture location.
-pub(crate) fn try_tempdir_in(root: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+pub fn try_tempdir_in(root: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
     create_in(root, prefix, &protected_roots()?)
 }
 

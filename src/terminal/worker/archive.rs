@@ -7,8 +7,10 @@ use ghostty_vt::{
     terminal::{Point, PointCoordinate, ScrollViewport},
 };
 
-use crate::terminal::snapshot::{HyperlinkSpan, VisualResources};
-use crate::terminal::{CellSnapshot, CellStyle, RenderSnapshot, Rgb, RowSnapshot, SearchMatch};
+use super::{search, visual::VisualResources};
+use crate::terminal::{
+    CellSnapshot, CellStyle, HyperlinkSpan, RenderSnapshot, Rgb, RowSnapshot, SearchMatch,
+};
 
 #[derive(Clone, Copy)]
 struct Cell {
@@ -146,7 +148,7 @@ impl Row {
         })
     }
 
-    fn append_search(&self, matcher: &mut crate::terminal::search::Matcher, row: u64) {
+    fn append_search(&self, matcher: &mut search::Matcher, row: u64) {
         let mut column = 0;
         for (index, cell) in self.cells.iter().enumerate() {
             while column < cell.column {
@@ -389,9 +391,9 @@ impl History {
         self.base.scroll.offset = 0;
     }
 
-    pub(super) fn set_theme(&mut self, theme: crate::terminal::theme::TerminalTheme) {
+    pub(super) fn set_theme(&mut self, theme: crate::terminal::TerminalTheme) {
         let palette = theme.palette();
-        let color = |value: crate::terminal::theme::ThemeColor| {
+        let color = |value: crate::terminal::ThemeColor| {
             let (red, green, blue) = value.rgb();
             Rgb { red, green, blue }
         };
@@ -429,7 +431,7 @@ impl Source {
         if query.is_empty() {
             return Some((Vec::new(), false));
         }
-        let mut matcher = crate::terminal::search::Matcher::new(query, case_sensitive);
+        let mut matcher = search::Matcher::new(query, case_sensitive);
         for (index, row) in self.rows.iter().enumerate() {
             if index % 128 == 0 && cancelled() {
                 return None;
@@ -575,7 +577,7 @@ mod tests {
         for query in ["é", "hit", "https://example.test", "👩‍💻", "last", ""] {
             assert_eq!(
                 source.search(query, false, || false).unwrap(),
-                crate::terminal::search::search(&terminal, query, false, || false)
+                search::search(&terminal, query, false, || false)
                     .unwrap()
                     .unwrap(),
                 "{query}"
@@ -590,7 +592,7 @@ mod tests {
         };
         assert_eq!(
             source.copy(range).unwrap(),
-            crate::terminal::search::selected_text(&terminal, range).unwrap()
+            search::selected_text(&terminal, range).unwrap()
         );
         for row in 0..total {
             let range = SearchMatch {
@@ -601,7 +603,7 @@ mod tests {
             };
             assert_eq!(
                 source.copy(range).unwrap(),
-                crate::terminal::search::selected_text(&terminal, range).unwrap(),
+                search::selected_text(&terminal, range).unwrap(),
                 "row {row}"
             );
         }

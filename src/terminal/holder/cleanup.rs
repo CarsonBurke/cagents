@@ -44,7 +44,7 @@ pub(super) fn digest(source: &TerminalSession) -> Result<[u8; 32], String> {
     Ok(Sha256::digest(serde_json::to_vec(&source).map_err(|e| e.to_string())?).into())
 }
 
-pub(crate) fn publish(record: &Record, recovery: &Recovery) -> Result<(), String> {
+pub fn publish(record: &Record, recovery: &Recovery) -> Result<(), String> {
     if record.root.is_current() {
         return Err("Terminal root has not been reaped".into());
     }
@@ -88,7 +88,7 @@ pub(crate) fn publish(record: &Record, recovery: &Recovery) -> Result<(), String
     result
 }
 
-pub(crate) fn authorize(proof: &HostSessionProof) -> Result<(), String> {
+pub fn authorize(proof: &HostSessionProof) -> Result<(), String> {
     let paths = crate::daemon::RuntimePaths::discover().map_err(|e| e.to_string())?;
     if crate::daemon::lease_owner(&paths.lock, proof).map_err(|e| e.to_string())?
         != std::process::id()

@@ -279,7 +279,7 @@ pub fn open_private_append_file(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn open_private_read_append_file(path: &Path) -> io::Result<File> {
+pub fn open_private_read_append_file(path: &Path) -> io::Result<File> {
     open_private_append(path, true)
 }
 
