@@ -510,7 +510,6 @@ fn a_take_over_by_a_press_says_so_and_offers_the_page_back() {
     }));
     let notice = &app.browser_agents.notices[&browser];
     assert_eq!(notice.text, "You took over from Ada");
-    assert!(notice.offers_return);
 }
 
 #[cfg(feature = "integrated-browser")]

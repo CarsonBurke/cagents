@@ -112,9 +112,6 @@ struct Notice {
     text: String,
     /// Its number, as [`State::last_notice`] gave it.
     number: u64,
-    /// It follows a take-over the person's press or key made, so it offers
-    /// the page back.
-    offers_return: bool,
 }
 
 impl State {
@@ -1007,7 +1004,7 @@ impl Cagents {
             } else {
                 "Blocked a popup from this page"
             };
-            return Some(self.show_notice(browser, notice.into(), false));
+            return Some(self.show_notice(browser, notice.into()));
         };
         let opener = agent.browser;
         Some(request(
@@ -1062,7 +1059,7 @@ impl Cagents {
                     self.browser_agents.requested.remove(&browser);
                 }
                 // A press that only meant to focus the page took it over;
-                // say so, and offer it back.
+                // say so. Return sits beside the indicator in the toolbar.
                 #[cfg(feature = "integrated-browser")]
                 if result.is_ok()
                     && pressed
@@ -1070,7 +1067,7 @@ impl Cagents {
                     && let Some(agent) = self.browser_agent(browser)
                 {
                     let notice = format!("You took over from {}", agent.name);
-                    return self.show_notice(browser, notice, true);
+                    return self.show_notice(browser, notice);
                 }
                 #[cfg(not(feature = "integrated-browser"))]
                 let _ = pressed;
@@ -1101,7 +1098,7 @@ impl Cagents {
                 // person's logins, on a page's say alone; it is blocked.
                 tracing::info!(%opener, %message, "blocked an agent page's popup the daemon refused");
                 let notice = self.blocked_popup_notice(opener, &message);
-                self.show_notice(opener, notice, false)
+                self.show_notice(opener, notice)
             }
             #[cfg(feature = "integrated-browser")]
             Action::WaitOverdue => Task::none(),
@@ -1130,17 +1127,12 @@ impl Cagents {
         &mut self,
         browser: BrowserId,
         text: String,
-        offers_return: bool,
     ) -> Task<Message> {
         self.browser_agents.last_notice += 1;
         let number = self.browser_agents.last_notice;
         self.browser_agents.notices.insert(
             browser,
-            Notice {
-                text,
-                number,
-                offers_return,
-            },
+            Notice { text, number },
         );
         cosmic::task::future(async move {
             tokio::time::sleep(NOTICE).await;
@@ -1192,7 +1184,7 @@ impl Cagents {
             return Task::none();
         };
         let browser = session.id;
-        self.show_notice(browser, refusal_notice(scheme, popup), false)
+        self.show_notice(browser, refusal_notice(scheme, popup))
     }
 
     /// Opens waiting browser pane `card` blank in the person's profile, its
@@ -1233,30 +1225,9 @@ impl Cagents {
         browser: BrowserId,
     ) -> Option<Element<'a, Message>> {
         let notice = self.browser_agents.notices.get(&browser)?;
-        let mut row = vec![design::caption(notice.text.as_str()).into()];
-        if notice.offers_return
-            && self
-                .browser_agent(browser)
-                .is_some_and(|agent| agent.control == BrowserControl::Person)
-        {
-            row.push(
-                crate::ui_controls::button::quiet("Return")
-                    .name("Return this page to its agent")
-                    .on_press(Message::BrowserAgent(Action::SetControl {
-                        browser,
-                        control: BrowserControl::Agent,
-                        pressed: false,
-                    }))
-                    .into(),
-            );
-        }
         Some(
-            widget::container(
-                widget::row::with_children(row)
-                    .align_y(Alignment::Center)
-                    .spacing(space::XS),
-            )
-            .padding([space::XXS, space::S])
+            widget::container(design::caption(notice.text.as_str()))
+                .padding([space::XXS, space::S])
             .into(),
         )
     }
