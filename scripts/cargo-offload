@@ -1549,16 +1549,25 @@ def record_synced(slot, digests):
     write_record(os.path.join(slot, SYNCED_FILES), digests)
     write_record(os.path.join(slot, SYNCED_TREE), {group: tuple(entry) for group, entry in tree.items()})
 
-def refresh_synced(slot):
-    """Records the slot's sources again after a command, with what it wrote
-    in them, such as a lockfile Cargo updated, which the caller takes back."""
-    files = read_record(os.path.join(slot, SYNCED_FILES))
+def refresh_synced(slot, written):
+    """Records the slot's sources again after a command, with the files it
+    `written` there, such as a lockfile Cargo updated, which the caller
+    takes back."""
+    files = read_record(os.path.join(slot, SYNCED_FILES)) if written else None
     if files is None or synced_tree(slot) is None:
         return
-    names = set(files) | {base64.b64decode(name) for name, new in written_since(slot) if new}
-    have, _ = source_digests(os.fsencode(os.path.join(slot, "src")), names,
-                             load_digests(os.path.join(slot, "source-digests")))
-    record_synced(slot, have)
+    root = os.fsencode(os.path.join(slot, "src"))
+    for name in written:
+        path = os.path.join(root, name)
+        try:
+            digest = source_digest(path, os.lstat(path))
+        except OSError:
+            digest = None
+        if digest is None:
+            files.pop(name, None)
+        else:
+            files[name] = digest
+    record_synced(slot, files)
 
 def record_built(slot, command):
     """Records that the slot built `command` now."""
@@ -2272,7 +2281,12 @@ elif command == "written":
     running = open(os.path.join(base, "running"), "a")
     fcntl.flock(running, fcntl.LOCK_EX)
     require_generation(base, *sys.argv[3:])
-    print(json.dumps(written_since(base)))
+    written = written_since(base)
+    try:
+        refresh_synced(base, [base64.b64decode(name) for name, _ in written])
+    except (OSError, ValueError):
+        pass
+    print(json.dumps(written))
 
 elif command == "trim":
     # Trims the slots no lease holds, of every repository under `base`, the
@@ -2494,9 +2508,8 @@ elif command in ("run", "run-client"):
     if isinstance(request.get("compiles"), str) and request["compiles"]:
         # What it built is the slot's, done or not, for slot_distance.
         try:
-            refresh_synced(base)
             record_built(base, request["compiles"])
-        except (OSError, ValueError):
+        except OSError:
             pass
     remove_evicted([base])
     os._exit(status if status >= 0 else 128 - status)
