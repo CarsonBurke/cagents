@@ -340,13 +340,20 @@ impl<'a, Message> BrowserWidget<'a, Message> {
     }
 }
 
-/// Whether pressing `key`, as the layout names it without modifiers, with
-/// `modifiers` held, is direct input in the page: typing, deleting,
-/// submitting, pasting, cutting or undoing. Reading it isn't: moving the
-/// caret or the view, selecting, copying, finding, a modifier alone, or a
-/// function key.
-fn edits(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
-    use keyboard::{Key, key::Named};
+/// Whether pressing `key`, as the layout names it without modifiers, at
+/// `physical` with `modifiers` held, is direct input in the page: typing,
+/// deleting, submitting, pasting, cutting or undoing. Reading it isn't:
+/// moving the caret or the view, selecting, copying, finding, a modifier
+/// alone, or a function key.
+fn edits(
+    key: &keyboard::Key,
+    physical: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> bool {
+    use keyboard::{
+        Key,
+        key::{Code, Named, Physical},
+    };
     let editing = matches!(
         key,
         Key::Named(
@@ -360,9 +367,18 @@ fn edits(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
         )
     );
     if modifiers.control() || modifiers.logo() {
+        // A shortcut is the letter a Latin layout names; on any other, the
+        // one a US layout has at that key, as the page reads it.
         return editing
-            || matches!(key, Key::Character(character)
-                if matches!(character.to_lowercase().as_str(), "v" | "x" | "z" | "y"));
+            || match key {
+                Key::Character(character) if character.is_ascii() => {
+                    matches!(character.to_lowercase().as_str(), "v" | "x" | "z" | "y")
+                }
+                _ => matches!(
+                    physical,
+                    Physical::Code(Code::KeyV | Code::KeyX | Code::KeyZ | Code::KeyY)
+                ),
+            };
     }
     // Space scrolls a page, so it counts as reading; iced names it as the
     // character.
@@ -603,7 +619,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 if !self.model_focused {
                     return;
                 }
-                if !repeat && edits(plain_key, *modifiers) {
+                if !repeat && edits(plain_key, *physical_key, *modifiers) {
                     self.publish_direct_input(shell);
                 }
                 self.send(
@@ -838,9 +854,19 @@ mod tests {
 
     #[test]
     fn only_editing_keys_are_direct_input() {
-        use keyboard::{Key, Modifiers, key::Named};
+        use keyboard::{
+            Key, Modifiers,
+            key::{Named, NativeCode, Physical},
+        };
         let character = |c: &str| Key::Character(c.into());
         let none = Modifiers::empty();
+        let edits = |key: &Key, modifiers| {
+            edits(
+                key,
+                Physical::Unidentified(NativeCode::Unidentified),
+                modifiers,
+            )
+        };
         for (key, modifiers) in [
             (character("a"), none),
             (character("A"), Modifiers::SHIFT),
@@ -884,6 +910,34 @@ mod tests {
         ] {
             assert!(!edits(&key, modifiers), "{key:?} with {modifiers:?}");
         }
+    }
+
+    #[test]
+    fn a_shortcut_on_a_non_latin_layout_is_the_key_a_us_layout_has_there() {
+        use keyboard::{
+            Key, Modifiers,
+            key::{Code, Physical},
+        };
+        // Russian: the key that is V on a US layout types "м".
+        let ru = |c: &str| Key::Character(c.into());
+        assert!(edits(&ru("м"), Physical::Code(Code::KeyV), Modifiers::CTRL));
+        assert!(edits(&ru("я"), Physical::Code(Code::KeyZ), Modifiers::CTRL));
+        assert!(!edits(
+            &ru("с"),
+            Physical::Code(Code::KeyC),
+            Modifiers::CTRL
+        ));
+        // Dvorak: a Latin layout's own letter decides, wherever it is.
+        assert!(edits(
+            &ru("v"),
+            Physical::Code(Code::Period),
+            Modifiers::CTRL
+        ));
+        assert!(!edits(
+            &ru("j"),
+            Physical::Code(Code::KeyC),
+            Modifiers::CTRL
+        ));
     }
 
     #[test]
