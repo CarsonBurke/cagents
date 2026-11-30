@@ -2678,6 +2678,10 @@ fn a_restored_omp_actor_can_branch_and_upgrade_again() {
         .unwrap();
 
     let handle = host.lock().unwrap().chats[&first.id].handle.clone();
+    // The restored actor confirms its conversation before OMP finishes
+    // loading history over its structured connection, and refuses commands
+    // until then. A loaded host stretches that gap.
+    completion_wait_until(|| handle.is_ready());
     handle
         .command(chat::Command::Branch {
             id: Some("fixture-entry".into()),

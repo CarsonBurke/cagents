@@ -682,25 +682,20 @@ impl ProcessCensus {
         &self,
         scope: LinuxCensusScope<'_>,
         deadline: Instant,
-        accept_changes: impl FnOnce(&[CloseProcess]) -> bool,
+        mut accept_changes: impl FnMut(&[CloseProcess]) -> bool,
     ) -> Result<bool, String> {
-        let current = if self.processes.len() == self.roster.entries.len() {
+        let mut current = if self.processes.len() == self.roster.entries.len() {
             LinuxProcessRoster::read(deadline, linux_fork_count())?
         } else {
             let mut rows = self.processes.iter().peekable();
-            for entry in &self.roster.entries {
-                if rows.next_if(|row| row.pid == entry.pid).is_some() {
-                    continue;
-                }
-                check_deadline(deadline)?;
-                // SAFETY: the PID came from a numeric /proc directory;
-                // signal 0 checks existence without delivering a signal.
-                let status = unsafe { libc::kill(entry.pid, 0) };
-                if status == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-                    // A procfs visibility change can hide a live process.
-                    return Err("A live process disappeared from the terminal census".into());
-                }
-            }
+            confirm_ended(
+                self.roster
+                    .entries
+                    .iter()
+                    .map(|entry| entry.pid)
+                    .filter(|&pid| rows.next_if(|row| row.pid == pid).is_none()),
+                deadline,
+            )?;
             // A vanished, unclassified PID could have left a successor.
             // Start a fresh enumeration after observing its disappearance.
             // With no new forks during that walk, another handoff cannot
@@ -710,15 +705,49 @@ impl ProcessCensus {
             };
             current
         };
-        self.roster.confirms(
-            &current,
-            scope,
-            &self.processes,
-            deadline,
-            LinuxProcessEntry::read_at,
-            accept_changes,
-        )
+        loop {
+            match self.roster.confirms(
+                &current,
+                scope,
+                &self.processes,
+                deadline,
+                LinuxProcessEntry::read_at,
+                &mut accept_changes,
+            )? {
+                RosterConfirmation::Confirmed => return Ok(true),
+                RosterConfirmation::Changed => return Ok(false),
+                // A PID in the later roster ended before its stat could be
+                // read, leaving the same doubt as one missing from this
+                // census. Resolve it the same way rather than starting a new
+                // census, whose own reads a busy host would give as many
+                // processes to vanish from.
+                RosterConfirmation::Vanished(pids) => {
+                    confirm_ended(pids.into_iter(), deadline)?;
+                    let Some(next) = LinuxProcessRoster::read_without_forks(deadline)? else {
+                        return Ok(false);
+                    };
+                    current = next;
+                }
+            }
+        }
     }
+}
+
+/// Confirms that PIDs whose stat could not be read have ended, rather than
+/// become hidden from procfs.
+#[cfg(target_os = "linux")]
+fn confirm_ended(pids: impl Iterator<Item = libc::pid_t>, deadline: Instant) -> Result<(), String> {
+    for pid in pids {
+        check_deadline(deadline)?;
+        // SAFETY: the PID came from a numeric /proc directory;
+        // signal 0 checks existence without delivering a signal.
+        let status = unsafe { libc::kill(pid, 0) };
+        if status == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            // A procfs visibility change can hide a live process.
+            return Err("A live process disappeared from the terminal census".into());
+        }
+    }
+    Ok(())
 }
 
 fn prepare_census(deadline: Instant) -> Result<(), String> {
@@ -896,6 +925,16 @@ impl LinuxCensusScope<'_> {
     }
 }
 
+/// How a later roster compares with a census.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum RosterConfirmation {
+    Confirmed,
+    Changed,
+    /// These PIDs in the later roster ended before their stat was read.
+    Vanished(Vec<libc::pid_t>),
+}
+
 #[cfg(target_os = "linux")]
 impl LinuxProcessRoster {
     fn read(deadline: Instant, forks_before: Option<u64>) -> Result<Self, String> {
@@ -906,23 +945,50 @@ impl LinuxProcessRoster {
         })
     }
 
+    /// A complete walk during which no process was created anywhere on the
+    /// host, or `None` once the deadline leaves no time for another walk.
     fn read_without_forks(deadline: Instant) -> Result<Option<Self>, String> {
-        let Some(mut before) = linux_fork_count() else {
-            return Ok(None);
-        };
+        Self::read_without_forks_with(deadline, linux_fork_count, |deadline, before| {
+            Self::read(deadline, Some(before))
+        })
+    }
+
+    fn read_without_forks_with(
+        deadline: Instant,
+        mut fork_count: impl FnMut() -> Option<u64>,
+        mut walk: impl FnMut(Instant, u64) -> Result<Self, String>,
+    ) -> Result<Option<Self>, String> {
         // Retry only the directory walk. Reading every stat again would
         // give unrelated short-lived processes another full scan to vanish.
-        for _ in 0..3 {
-            let roster = Self::read(deadline, Some(before))?;
-            let Some(after) = linux_fork_count() else {
+        // Whether a walk sees no fork depends on the whole host's fork rate,
+        // not on this terminal: a busy build host forks during most walks.
+        // Keep walking for the rest of the deadline, so a close settles as
+        // soon as the host allows one fork-free walk.
+        loop {
+            let Some(before) = fork_count() else {
+                return Ok(None);
+            };
+            let started = Instant::now();
+            let roster = walk(deadline, before)?;
+            let Some(after) = fork_count() else {
                 return Ok(None);
             };
             if before == after {
                 return Ok(Some(roster));
             }
-            before = after;
+            // Each walk's count is read just before it, so pausing does not
+            // lengthen the window that must be fork-free; it only spends
+            // fewer walks. Pause four times as long as the walk took, so on a
+            // host that never stops forking this thread walks for a fifth of
+            // the deadline rather than all of it, but no more than 10 ms, so
+            // a slow walk still gets enough tries.
+            let walked = started.elapsed();
+            let pause = (walked * 4).min(Duration::from_millis(10));
+            if Instant::now() + pause + walked >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(pause);
         }
-        Ok(None)
     }
 
     fn entry(&self, pid: libc::pid_t) -> Option<&LinuxProcessEntry> {
@@ -940,9 +1006,14 @@ impl LinuxProcessRoster {
         deadline: Instant,
         mut read_process: impl FnMut(LinuxProcessEntry, Option<u64>) -> io::Result<CloseProcess>,
         accept_changes: impl FnOnce(&[CloseProcess]) -> bool,
-    ) -> Result<bool, String> {
+    ) -> Result<RosterConfirmation, String> {
+        use RosterConfirmation::{Changed, Confirmed};
         if self.entries == current.entries {
-            return Ok(self.entries.len() == processes.len());
+            return Ok(if self.entries.len() == processes.len() {
+                Confirmed
+            } else {
+                Changed
+            });
         }
         let (unchanged, changed): (Vec<_>, Vec<_>) = current
             .entries
@@ -966,17 +1037,25 @@ impl LinuxProcessRoster {
             }
             read_process(entry, current.started_before)
         })?);
-        if rows.len() != current.entries.len() {
-            return Ok(false);
-        }
         rows.sort_unstable_by_key(|process| process.pid);
+        if rows.len() != current.entries.len() {
+            let mut read = rows.iter().map(|row| row.pid).peekable();
+            return Ok(RosterConfirmation::Vanished(
+                current
+                    .entries
+                    .iter()
+                    .map(|entry| entry.pid)
+                    .filter(|&pid| read.next_if_eq(&pid).is_none())
+                    .collect(),
+            ));
+        }
         let session = scope.session();
         let outside = |process: &CloseProcess| scope.outside(process, fork_free);
         let mut previous = processes.iter().peekable();
         for (process, entry) in rows.iter().zip(&current.entries) {
             while let Some(departed) = previous.next_if(|other| other.pid < process.pid) {
                 if !outside(departed) {
-                    return Ok(false);
+                    return Ok(RosterConfirmation::Changed);
                 }
             }
             if let Some(other) = previous.next_if(|other| other.pid == process.pid) {
@@ -985,15 +1064,19 @@ impl LinuxProcessRoster {
                     || other.start != process.start
                     || (touches_session && !same_identity(other, process))
                 {
-                    return Ok(false);
+                    return Ok(RosterConfirmation::Changed);
                 }
             } else if self.entry(process.pid).is_some() || !outside(process) {
                 // A previously unreadable PID must stay absent. Even if it
                 // can now be read, its original identity is still unknown.
-                return Ok(false);
+                return Ok(RosterConfirmation::Changed);
             }
         }
-        Ok(previous.all(outside) && accept_changes(&rows))
+        Ok(if previous.all(outside) && accept_changes(&rows) {
+            Confirmed
+        } else {
+            Changed
+        })
     }
 }
 
@@ -1394,8 +1477,18 @@ mod tests {
     fn matching_roster(
         past: &[CloseProcess],
         later_pids: &[libc::pid_t],
-        mut read: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+        read: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
     ) -> Result<bool, String> {
+        roster_confirmation(past, later_pids, read)
+            .map(|confirmation| confirmation == RosterConfirmation::Confirmed)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn roster_confirmation(
+        past: &[CloseProcess],
+        later_pids: &[libc::pid_t],
+        mut read: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+    ) -> Result<RosterConfirmation, String> {
         let before = test_roster(100, past.iter().map(|row| row.pid));
         let later = test_roster(200, later_pids.iter().copied());
         before.confirms(
@@ -1428,6 +1521,7 @@ mod tests {
                     |_| true,
                 )
                 .unwrap()
+                == RosterConfirmation::Confirmed
         };
         assert!(check(&[20]));
         assert!(!check(&[19, 20]));
@@ -1473,12 +1567,14 @@ mod tests {
             })
             .unwrap()
         );
+        // A PID that ends before its stat is read is named for a fresh walk.
         for errno in [libc::ENOENT, libc::ESRCH] {
-            assert!(
-                !matching_roster(&prior, &[21], |_| {
-                    Err(io::Error::from_raw_os_error(errno))
-                })
-                .unwrap()
+            assert_eq!(
+                roster_confirmation(&prior, &[19, 21], |pid| match pid {
+                    19 => Ok(roster_row(19, 2, 90)),
+                    _ => Err(io::Error::from_raw_os_error(errno)),
+                }),
+                Ok(RosterConfirmation::Vanished(vec![21]))
             );
         }
         assert!(
@@ -1591,6 +1687,62 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fork_free_roster_walk_is_retried_for_the_whole_deadline() {
+        let roster = |before| {
+            Ok(LinuxProcessRoster {
+                started_before: None,
+                forks_before: Some(before),
+                entries: Vec::new(),
+            })
+        };
+        // A host that forks during every pause between walks, and during
+        // each of the first ten walks. Only a fork during a walk matters.
+        let forks = std::cell::Cell::new(0);
+        let mut reads = 0;
+        let mut count = || {
+            reads += 1;
+            let count = forks.get();
+            if reads % 2 == 0 {
+                forks.set(count + 1);
+            }
+            Some(count)
+        };
+        let mut walks = 0;
+        let completed = LinuxProcessRoster::read_without_forks_with(
+            Instant::now() + Duration::from_secs(30),
+            &mut count,
+            |_, before| {
+                walks += 1;
+                if walks <= 10 {
+                    forks.set(forks.get() + 1);
+                }
+                roster(before)
+            },
+        )
+        .unwrap()
+        .expect("the first fork-free walk completes the roster");
+        assert_eq!((walks, completed.forks_before), (11, Some(20)));
+
+        // A host that forks during every walk yields no roster by the deadline.
+        let deadline = Instant::now() + Duration::from_millis(50);
+        assert!(
+            LinuxProcessRoster::read_without_forks_with(
+                deadline,
+                || Some(forks.get()),
+                |_, before| {
+                    // A walk takes time, which sets the pause after it.
+                    std::thread::sleep(Duration::from_millis(1));
+                    forks.set(forks.get() + 1);
+                    roster(before)
+                },
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[cfg(target_os = "linux")]

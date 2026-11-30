@@ -2415,12 +2415,17 @@ for line in sys.stdin:
     #[test]
     fn rebuild_stop_waits_for_original_exit_and_preserves_live_timeout() {
         use std::time::Duration;
+        // The stop waits on the original process's exit, so a fixture that
+        // exits returns at once however long the bound. A loaded host can
+        // take seconds to run Python's SIGTERM handler and shutdown; only
+        // the refusal below needs a short bound, and waits all of it.
+        let patient = Duration::from_secs(60);
         let root = tempdir().unwrap();
         let paths = paths(root.path().to_path_buf());
         let mut normal = StopFixture::start(&paths, "normal");
         let pin =
             open_validated_pidfd(&File::open(&paths.lock).unwrap(), normal.child.id()).unwrap();
-        assert!(terminate_daemon_at(&paths, Duration::from_secs(2)).unwrap());
+        assert!(terminate_daemon_at(&paths, patient).unwrap());
         assert!(
             pin.wait_for_exit(Duration::ZERO).unwrap(),
             "success requires the ORIGINAL process exit, not just SIGTERM delivery"
@@ -2468,7 +2473,7 @@ for line in sys.stdin:
         // An owner that exits without removing its listener leaves a stale
         // socket behind; once its lease is free, nothing can be serving it.
         let mut leftover = StopFixture::start(&paths, "leftover");
-        assert!(terminate_daemon_at(&paths, Duration::from_secs(2)).unwrap());
+        assert!(terminate_daemon_at(&paths, patient).unwrap());
         let status = leftover.child.wait().unwrap();
         assert!(status.success(), "leftover fixture exited with {status}");
         assert!(!HostLease::is_held(&paths).unwrap());
