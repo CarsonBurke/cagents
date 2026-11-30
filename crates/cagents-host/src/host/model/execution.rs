@@ -265,7 +265,168 @@ pub(super) fn downgrade_agent_continuations(tx: &Transaction<'_>) -> Result<(), 
     .map_err(|error| error.to_string())
 }
 
+/// Runs whose outcome a confirmed update knowingly gives up, each recorded
+/// before the update acts: one it stops (`stopped`), recorded before it asks
+/// the provider to stop the turn, or one whose turn it carries to the next
+/// daemon without a way to record how it ends, recorded before the source
+/// prepares. An unfinished run with a mark ended because of the update, not
+/// for a reason nobody can explain, so whichever daemon serves next settles
+/// it without anyone having to acknowledge it, and the prompts queued behind
+/// it go on in order. The mark ends with its run.
+pub(super) fn migrate_update_suspensions(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE agent_run_update_suspensions (
+             run TEXT PRIMARY KEY REFERENCES agent_runs(id),
+             marked_ms INTEGER NOT NULL,
+             stopped INTEGER NOT NULL CHECK(stopped IN (0, 1))
+         ) STRICT;
+         CREATE TRIGGER agent_run_update_suspension_ends AFTER UPDATE OF state ON agent_runs
+         WHEN NEW.state NOT IN ('accepted', 'running', 'waiting')
+         BEGIN DELETE FROM agent_run_update_suspensions WHERE run = NEW.id; END;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// An older daemon has no marks: it settles a run an update stopped as one
+/// interrupted without proof of its outcome, which asks for acknowledgment.
+pub(super) fn downgrade_update_suspensions(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "DROP TRIGGER agent_run_update_suspension_ends;
+         DROP TABLE agent_run_update_suspensions;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// What a run an update stopped says once it has ended.
+pub(crate) const STOPPED_FOR_UPDATE: &str =
+    "Stopped by a cagents update. Prompts queued behind it are sent after the update, in order";
+/// The same, when the daemon stopped before the provider reported the end of
+/// the turn, so nothing confirms how far it got.
+pub(crate) const STOPPED_FOR_UPDATE_UNCONFIRMED: &str = "Stopped by a cagents update before its provider confirmed the end of the turn, so its effects may be incomplete. Prompts queued behind it are sent after the update, in order";
+/// What a run whose turn went on through an update says: the turn may have
+/// finished, but nothing recorded how.
+pub(crate) const CARRIED_THROUGH_UPDATE: &str = "Its turn went on through a cagents update, which could not record how it ended; the conversation shows its result. Prompts queued behind it are sent after the update, in order";
+
+/// How a confirmed update gave up `run`'s outcome, if it did.
+fn update_suspension(db: &Connection, run: RunId) -> Result<Option<UpdateSuspension>, String> {
+    db.query_row(
+        "SELECT stopped FROM agent_run_update_suspensions WHERE run = ?1",
+        [run.to_string()],
+        |row| row.get::<_, bool>(0),
+    )
+    .optional()
+    .map(|stopped| {
+        stopped.map(|stopped| {
+            if stopped {
+                UpdateSuspension::Stopped
+            } else {
+                UpdateSuspension::Carried
+            }
+        })
+    })
+    .map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateSuspension {
+    /// The update asked the provider to stop the run's turn.
+    Stopped,
+    /// The turn went on through the update with no way to record its end.
+    Carried,
+}
+
+impl UpdateSuspension {
+    /// Why the run ended, once a daemon settles it without its outcome.
+    fn unconfirmed(self) -> &'static str {
+        match self {
+            Self::Stopped => STOPPED_FOR_UPDATE_UNCONFIRMED,
+            Self::Carried => CARRIED_THROUGH_UPDATE,
+        }
+    }
+}
+
 impl Registry {
+    /// Records, before a confirmed update stops it, that the update stops
+    /// the run `agent` has under way, and returns that run. `None` when the
+    /// agent has no run under way: its earliest unfinished run, if any, is
+    /// still queued unsent and waits for the update like the rest.
+    pub(in crate::host) fn mark_update_suspension(
+        &mut self,
+        agent: AgentId,
+        now_ms: u64,
+    ) -> Result<Option<RunId>, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some(run) = active_run(&tx, agent)? else {
+            return Ok(None);
+        };
+        if run_is_unsent(&tx, run)? {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO agent_run_update_suspensions(run, marked_ms, stopped) VALUES (?1, ?2, 1)
+             ON CONFLICT(run) DO UPDATE SET stopped = 1",
+            params![run.to_string(), now_ms],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Some(run))
+    }
+
+    /// Withdraws [`Self::mark_update_suspension`]'s mark when the provider
+    /// refused to stop the run's turn, which goes on as before.
+    pub(in crate::host) fn clear_update_suspension(&mut self, run: RunId) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM agent_run_update_suspensions WHERE run = ?1",
+                [run.to_string()],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Records, before the source prepares, that a confirmed update carries
+    /// these runs' turns to the next daemon without a way to record how they
+    /// end. Runs that already ended, or that it stopped, are left as they are.
+    pub(in crate::host) fn mark_update_carried_runs(
+        &mut self,
+        runs: &[RunId],
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        for run in runs {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_run_update_suspensions(run, marked_ms, stopped)
+                 SELECT id, ?2, 0 FROM agent_runs WHERE id = ?1 AND state IN ('running', 'waiting')",
+                params![run.to_string(), now_ms],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
+    /// Withdraws the marks [`Self::mark_update_carried_runs`] made, when the
+    /// source refused to prepare and goes on serving them.
+    pub(in crate::host) fn clear_update_carried_runs(
+        &mut self,
+        runs: &[RunId],
+    ) -> Result<(), String> {
+        for run in runs {
+            self.db
+                .execute(
+                    "DELETE FROM agent_run_update_suspensions WHERE run = ?1 AND stopped = 0",
+                    [run.to_string()],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     pub(in crate::host) fn inspect_resident_release(
         &mut self,
         source: &HostedSession,
@@ -2546,12 +2707,27 @@ impl Registry {
                 // successor, unless it cut short the work they wait on: what
                 // that did is unknown, so nothing more goes until someone has
                 // looked. Closing the agent withdraws them with everything else.
-                let cut_short = records.iter().any(|(_, unsent)| !unsent);
-                for (record, unsent) in records {
+                // A run a confirmed update stopped ended because of the
+                // update, so the prompts behind it still go after it.
+                let records = records
+                    .into_iter()
+                    .map(|(record, unsent)| {
+                        let run: Run = decode(&record)?;
+                        let suspended = if unsent {
+                            None
+                        } else {
+                            update_suspension(&tx, run.id)?
+                        };
+                        Ok((run, unsent, suspended))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let cut_short = records
+                    .iter()
+                    .any(|(_, unsent, suspended)| !unsent && suspended.is_none());
+                for (mut run, unsent, suspended) in records {
                     if unsent && end == ProcessEnd::Stopped && pending.is_none() && !cut_short {
                         continue;
                     }
-                    let mut run: Run = decode(&record)?;
                     // A claimed prompt may be with the provider, awaiting its
                     // acknowledgement, so only a queued one is proved unsent.
                     let returned = unsent && super::mailbox::return_run_message_in(&tx, run.id)?;
@@ -2571,6 +2747,11 @@ impl Registry {
                             }
                             .into(),
                         );
+                    } else if let Some(suspension) =
+                        suspended.filter(|_| end == ProcessEnd::Stopped)
+                    {
+                        changed = true;
+                        run.result.diagnostic = Some(suspension.unconfirmed().into());
                     } else if end == ProcessEnd::Stopped {
                         changed = true;
                         run.result.diagnostic = Some("The agent's process stopped before this prompt finished, so its effects may be incomplete. It was not resent; inspect the conversation before sending more work.".into());
@@ -3051,13 +3232,30 @@ impl Registry {
             }) {
                 continue;
             }
-            self.update_agent_run(run.id, run.revision, Update::Finished {
-                state: State::Interrupted,
-                result: ResultSummary {
-                    diagnostic: Some("The daemon restarted without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.".into()),
-                    ..Default::default()
+            // A run a confirmed update stopped ended because of the update,
+            // even when the daemon went before the provider said so: it
+            // ends as stopped, and its agent goes on to its queued prompts.
+            let (state, diagnostic) = if let Some(suspension) = update_suspension(&self.db, run.id)?
+            {
+                (State::Cancelled, suspension.unconfirmed())
+            } else {
+                (
+                    State::Interrupted,
+                    "The daemon restarted without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
+                )
+            };
+            self.update_agent_run(
+                run.id,
+                run.revision,
+                Update::Finished {
+                    state,
+                    result: ResultSummary {
+                        diagnostic: Some(diagnostic.into()),
+                        ..Default::default()
+                    },
                 },
-            }, now_ms)?;
+                now_ms,
+            )?;
         }
         Ok(())
     }
@@ -3183,6 +3381,13 @@ fn advance_agent_run_in(
                 && (unstarted == Unstarted::Unsubmitted || run_is_unsent(tx, id)?)
             {
                 super::mailbox::return_run_message_in(tx, id)?;
+            }
+            // The turn a confirmed update stopped says why it stopped.
+            if state == State::Cancelled
+                && result.diagnostic.is_none()
+                && update_suspension(tx, id)? == Some(UpdateSuspension::Stopped)
+            {
+                result.diagnostic = Some(STOPPED_FOR_UPDATE.into());
             }
             result.bound();
             run.result = result;
@@ -8496,6 +8701,192 @@ mod tests {
             (head.run.id, State::Interrupted)
         );
         assert!(registry.agent_has_unverified_run(head.agent.id).unwrap());
+    }
+
+    /// A run an update stopped settles as stopped at whichever daemon
+    /// serves next, without acknowledgment, and its queue stays queued.
+    #[test]
+    fn a_run_an_update_stopped_settles_without_blocking_its_queue() {
+        let (mut registry, _directory, spawn) = fixture();
+        let head = registry.submit_agent(&Origin::User, &spawn, 10).unwrap();
+        let agent = head.agent.id;
+        let queued = registry
+            .submit_agent(&Origin::User, &follow_up(agent, "behind"), 11)
+            .unwrap();
+        // Nothing was sent yet, so the update holds it like the rest.
+        assert_eq!(registry.mark_update_suspension(agent, 11).unwrap(), None);
+        assert!(registry.claim_agent_dispatch(&head, 12).unwrap());
+        for _ in 0..2 {
+            assert_eq!(
+                registry.mark_update_suspension(agent, 13).unwrap(),
+                Some(head.run.id)
+            );
+        }
+        // The other unexplained loss still needs someone to look.
+        let (mut other, _other_directory, other_spawn) = fixture();
+        let lost = other.submit_agent(&Origin::User, &other_spawn, 10).unwrap();
+        assert!(other.claim_agent_dispatch(&lost, 12).unwrap());
+        other.interrupt_unproven_agent_runs(14).unwrap();
+        assert_eq!(
+            other.agent_run(lost.run.id).unwrap().state,
+            State::Interrupted
+        );
+        assert!(other.agent_has_unverified_run(lost.agent.id).unwrap());
+
+        registry.interrupt_unproven_agent_runs(14).unwrap();
+        let stopped = registry.agent_run(head.run.id).unwrap();
+        assert_eq!(stopped.state, State::Cancelled);
+        assert_eq!(
+            stopped.result.diagnostic.as_deref(),
+            Some(STOPPED_FOR_UPDATE_UNCONFIRMED)
+        );
+        assert!(!registry.agent_has_unverified_run(agent).unwrap());
+        assert!(registry.agent_run_is_queued(queued.run.id).unwrap());
+        assert_eq!(update_suspension(&registry.db, head.run.id).unwrap(), None);
+    }
+
+    /// The provider's own report that the turn stopped says the update did
+    /// it; a refused stop leaves the run as any other.
+    #[test]
+    fn an_update_suspension_explains_the_reported_stop_and_ends_with_its_run() {
+        let (mut registry, _directory, spawn) = fixture();
+        let head = registry.submit_agent(&Origin::User, &spawn, 10).unwrap();
+        let agent = head.agent.id;
+        assert!(registry.claim_agent_dispatch(&head, 11).unwrap());
+        let claimed = registry.agent_run(head.run.id).unwrap();
+        let started = registry
+            .update_agent_run(
+                head.run.id,
+                claimed.revision,
+                Update::Started {
+                    provider_key: "turn".into(),
+                },
+                12,
+            )
+            .unwrap();
+        assert_eq!(
+            registry.mark_update_suspension(agent, 13).unwrap(),
+            Some(head.run.id)
+        );
+        registry.clear_update_suspension(head.run.id).unwrap();
+        assert_eq!(update_suspension(&registry.db, head.run.id).unwrap(), None);
+        registry.mark_update_suspension(agent, 14).unwrap();
+        let stopped = registry
+            .update_agent_run(
+                head.run.id,
+                started.revision,
+                Update::Finished {
+                    state: State::Cancelled,
+                    result: ResultSummary::default(),
+                },
+                15,
+            )
+            .unwrap();
+        assert_eq!(
+            stopped.result.diagnostic.as_deref(),
+            Some(STOPPED_FOR_UPDATE)
+        );
+        assert_eq!(update_suspension(&registry.db, head.run.id).unwrap(), None);
+    }
+
+    /// A turn the update carries to the next daemon with no way to record
+    /// its end settles there without blocking the queue; a source that
+    /// refuses to prepare withdraws the mark and the run stays as any other.
+    #[test]
+    fn a_run_an_update_carried_settles_without_blocking_its_queue() {
+        let (mut registry, _directory, spawn) = fixture();
+        let head = registry.submit_agent(&Origin::User, &spawn, 10).unwrap();
+        let agent = head.agent.id;
+        let queued = registry
+            .submit_agent(&Origin::User, &follow_up(agent, "behind"), 11)
+            .unwrap();
+        // Not yet running: nothing is carried.
+        registry
+            .mark_update_carried_runs(&[head.run.id], 11)
+            .unwrap();
+        assert_eq!(update_suspension(&registry.db, head.run.id).unwrap(), None);
+        assert!(registry.claim_agent_dispatch(&head, 12).unwrap());
+        let claimed = registry.agent_run(head.run.id).unwrap();
+        registry
+            .update_agent_run(
+                head.run.id,
+                claimed.revision,
+                Update::Started {
+                    provider_key: "turn".into(),
+                },
+                12,
+            )
+            .unwrap();
+        registry
+            .mark_update_carried_runs(&[head.run.id], 13)
+            .unwrap();
+        assert_eq!(
+            update_suspension(&registry.db, head.run.id).unwrap(),
+            Some(UpdateSuspension::Carried)
+        );
+        registry.clear_update_carried_runs(&[head.run.id]).unwrap();
+        assert_eq!(update_suspension(&registry.db, head.run.id).unwrap(), None);
+        // A stop the update made stays a stop when it later carries the run.
+        registry.mark_update_suspension(agent, 13).unwrap();
+        registry
+            .mark_update_carried_runs(&[head.run.id], 13)
+            .unwrap();
+        registry.clear_update_carried_runs(&[head.run.id]).unwrap();
+        assert_eq!(
+            update_suspension(&registry.db, head.run.id).unwrap(),
+            Some(UpdateSuspension::Stopped)
+        );
+        registry.clear_update_suspension(head.run.id).unwrap();
+        registry
+            .mark_update_carried_runs(&[head.run.id], 13)
+            .unwrap();
+
+        registry.interrupt_unproven_agent_runs(14).unwrap();
+        let carried = registry.agent_run(head.run.id).unwrap();
+        assert_eq!(carried.state, State::Cancelled);
+        assert_eq!(
+            carried.result.diagnostic.as_deref(),
+            Some(CARRIED_THROUGH_UPDATE)
+        );
+        assert!(!registry.agent_has_unverified_run(agent).unwrap());
+        assert!(registry.agent_run_is_queued(queued.run.id).unwrap());
+    }
+
+    /// An older daemon has no marks, and settles what remains running as
+    /// it always did.
+    #[test]
+    fn downgrading_drops_update_suspensions() {
+        let (mut registry, directory, spawn) = fixture();
+        let head = registry.submit_agent(&Origin::User, &spawn, 10).unwrap();
+        assert!(registry.claim_agent_dispatch(&head, 11).unwrap());
+        registry
+            .mark_update_suspension(head.agent.id, 12)
+            .unwrap()
+            .unwrap();
+        drop(registry);
+        let path = directory.path().join("model.sqlite3");
+        assert_eq!(
+            super::super::schema::downgrade(&path, 38).unwrap(),
+            Some(super::super::SCHEMA_VERSION)
+        );
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'agent_run_update_suspension%'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        drop(db);
+        let mut registry = Registry::at(&path).unwrap();
+        assert_eq!(update_suspension(&registry.db, head.run.id).unwrap(), None);
+        registry.interrupt_unproven_agent_runs(13).unwrap();
+        assert_eq!(
+            registry.agent_run(head.run.id).unwrap().state,
+            State::Interrupted
+        );
     }
 
     #[test]

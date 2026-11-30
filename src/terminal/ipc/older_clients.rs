@@ -648,7 +648,8 @@ impl OlderClient {
                             | crate::agent_execution::Operation::CompactionStatus(_)
                             | crate::agent_execution::Operation::SessionsWithPlacement(_)
                             | crate::agent_execution::Operation::ContinueInterrupted { .. }
-                            | crate::agent_execution::Operation::CloseInterrupted { .. },
+                            | crate::agent_execution::Operation::CloseInterrupted { .. }
+                            | crate::agent_execution::Operation::SuspendForUpdate { .. },
                         ..
                     }
             )

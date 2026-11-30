@@ -203,6 +203,13 @@ while IFS= read -r frame; do
       n=$((n + 1))
       printf 'prompt\n' >> "$HOME/../prompts"
       case "$frame" in
+        # Records the order queued work reaches the provider.
+        *QUEUE_ORDER_*)
+          order=${frame#*QUEUE_ORDER_}
+          printf '%s\n' "${order%%[!0-9]*}" >> "$HOME/../order"
+          ;;
+      esac
+      case "$frame" in
         # Ends the provider mid-turn, as a usage limit does.
         *EXIT_NOW*) exit 3 ;;
         # Refuses the turn as Claude does when the account is out of usage.
@@ -8460,6 +8467,197 @@ fn an_interrupt_keeps_the_messages_waiting_behind_the_run() {
     assert_eq!(message.state, Delivery::Delivered);
     assert_eq!(prompts(root), 2, "the message ran once, as its run");
     drop(courier);
+}
+
+/// Queues, behind `agent`'s current run, a prompt of the person's own for
+/// each odd `order` and a message for each even one, each saying its order.
+fn queue_in_order(
+    host: &SharedHost,
+    request: &Submit,
+    agent: AgentId,
+    orders: &[usize],
+) -> Vec<RunId> {
+    use crate::agent_execution::{Start, mailbox::Handoff};
+    orders
+        .iter()
+        .map(|order| {
+            let body = format!("QUEUE_ORDER_{order}");
+            if order % 2 == 1 {
+                let (accepted, start) = super::prompt(
+                    host,
+                    &Authority::default(),
+                    Submit {
+                        destination: Destination::Existing(agent),
+                        prompt: body,
+                        idempotency_key: format!("queued-{order}"),
+                        ..request.clone()
+                    },
+                    false,
+                )
+                .unwrap();
+                assert!(matches!(start, Start::Queued { .. }), "{start:?}");
+                accepted.run.id
+            } else {
+                let handed = deliver(host, agent.to_string(), &body);
+                let Some(Handoff::Run {
+                    run,
+                    start: Start::Queued { .. },
+                    ..
+                }) = handed.agent
+                else {
+                    panic!("a busy agent queues the message: {handed:?}");
+                };
+                run
+            }
+        })
+        .collect()
+}
+
+/// The conversation `agent` runs in.
+fn chat_of(host: &SharedHost, agent: AgentId) -> TerminalId {
+    let (agent, _) = status(host, &Authority::default(), agent).unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("expected the agent's chat");
+    };
+    session.id
+}
+
+fn provider_order(root: &Path) -> Vec<usize> {
+    std::fs::read_to_string(root.join("order"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+
+fn assert_queued(host: &SharedHost, runs: &[RunId]) {
+    let registry = registry(host).unwrap();
+    let registry = registry.lock().unwrap();
+    for run in runs {
+        assert!(
+            registry.agent_run_is_queued(*run).unwrap(),
+            "{:?}",
+            registry.agent_run(*run)
+        );
+    }
+}
+
+/// An update stops the agent's run without withdrawing what waits behind
+/// it, as an owner's interrupt does. When the update then stops, as when it
+/// fails or the person cancels it, the same daemon goes on to the queue in
+/// order, each once, with no one acknowledging anything.
+#[test]
+fn an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next() {
+    if isolated("an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = busy_agent(&host, request.clone(), root);
+    let agent = first.agent.id;
+    let queued = queue_in_order(&host, &request, agent, &[1, 2, 3]);
+    let chat = chat_of(&host, agent);
+    let suspend = || {
+        process(
+            &host,
+            Authority::default(),
+            Operation::SuspendForUpdate { chat },
+        )
+    };
+
+    // Without a confirmed update holding new turns, nothing is stopped.
+    let refused = suspend().unwrap_err();
+    assert!(refused.contains("No confirmed update"), "{refused}");
+    assert!(!root.join("interrupts").exists());
+
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    assert!(matches!(suspend().unwrap(), Reply::Requests(requests) if requests.is_empty()));
+    // Let the held turn end with the interrupt, as a provider does.
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    let stopped = settled(&host, first.run.id);
+    assert_eq!(stopped.state, State::Cancelled, "{stopped:?}");
+    assert_eq!(
+        stopped.result.diagnostic.as_deref(),
+        Some(crate::host::model::STOPPED_FOR_UPDATE)
+    );
+    assert!(root.join("interrupts").exists());
+    assert_queued(&host, &queued);
+
+    // The update holds the queue while it drains.
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    assert_eq!(prompts(root), 1);
+    assert_queued(&host, &queued);
+
+    // The update stops short, and this daemon serves on.
+    drop(drain);
+    for run in &queued {
+        let run = settled(&host, *run);
+        assert_eq!(run.state, State::Succeeded, "{run:?}");
+    }
+    courier.wake_and_wait_for_scan();
+    assert_eq!(provider_order(root), [1, 2, 3]);
+    assert_eq!(prompts(root), 4, "each queued prompt and message ran once");
+    drop(courier);
+}
+
+/// The daemon is lost after the update stopped the run but before anything
+/// recorded how the run ended. The daemon that serves next settles that run
+/// as the update's, so the queue behind it goes on in order, each once,
+/// with no one acknowledging an interruption.
+#[test]
+fn a_daemon_lost_before_an_update_suspended_run_ends_still_sends_the_queue() {
+    if isolated("a_daemon_lost_before_an_update_suspended_run_ends_still_sends_the_queue").is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = busy_agent(&host, request.clone(), root);
+    let agent = first.agent.id;
+    let queued = queue_in_order(&host, &request, agent, &[1, 2]);
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    let chat = chat_of(&host, agent);
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+    // The provider holds its turn, so nothing records how the run ended.
+    let store = registry(&host).unwrap();
+    assert_eq!(
+        store.lock().unwrap().agent_run(first.run.id).unwrap().state,
+        State::Running
+    );
+
+    // The next daemon settles at startup what the last one left running.
+    Registry::at(&path)
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    let stopped = store.lock().unwrap().agent_run(first.run.id).unwrap();
+    assert_eq!(stopped.state, State::Cancelled, "{stopped:?}");
+    assert_eq!(
+        stopped.result.diagnostic.as_deref(),
+        Some(crate::host::model::STOPPED_FOR_UPDATE_UNCONFIRMED)
+    );
+    assert_queued(&host, &queued);
+    // The provider's turn ends; the run stays as it was settled, and the
+    // queue goes on once the update no longer holds it.
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    drop(drain);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    for run in &queued {
+        let run = settled(&host, *run);
+        assert_eq!(run.state, State::Succeeded, "{run:?}");
+    }
+    courier.wake_and_wait_for_scan();
+    assert_eq!(provider_order(root), [1, 2]);
+    assert_eq!(
+        store.lock().unwrap().agent_run(first.run.id).unwrap(),
+        stopped
+    );
 }
 
 #[test]

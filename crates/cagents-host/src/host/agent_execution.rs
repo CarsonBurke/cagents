@@ -2547,6 +2547,9 @@ pub(super) fn process(
         Operation::Control { agent, command } => {
             control(host, &authority, agent, command).map(Reply::Requests)
         }
+        Operation::SuspendForUpdate { chat } => {
+            suspend_for_update(host, &authority, chat).map(|()| Reply::Requests(Vec::new()))
+        }
         Operation::SendMessage(outgoing) => mailbox::send(host, &authority, outgoing)
             .map(Reply::Sent)
             .map_err(|error| error.to_string()),
@@ -2585,6 +2588,85 @@ pub(super) fn process(
             mailbox::compaction_status(host, &authority, request).map(Reply::TrackedCompaction)
         }
     }
+}
+
+/// Stops the turn under way in conversation `chat` for a confirmed update.
+/// Unlike an owner's interrupt, which withdraws the prompts queued behind its
+/// run, this keeps every prompt and message queued, in order, for after the
+/// update. An agent's run under way there is recorded as the update's before
+/// the turn is asked to stop, so whichever daemon serves next, even after
+/// this one stops before the provider confirms the turn's end, settles that
+/// run as stopped and the agent goes on to its queue. The provider refuses
+/// if a background subagent is still running.
+///
+/// Only the person's own update asks: a caller without a session's authority,
+/// while a confirmed update holds new turns. It acts on conversations of any
+/// owner, as the update the person confirmed stops them all.
+fn suspend_for_update(
+    host: &SharedHost,
+    authority: &Authority,
+    chat: TerminalId,
+) -> Result<(), String> {
+    if authority.token().is_some() {
+        return Err("Only the person's own update can suspend a conversation's turn".into());
+    }
+    if !mailbox::defers_for_update(host) {
+        return Err("No confirmed update holds new turns; nothing was stopped".into());
+    }
+    let (session, handle) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&chat)
+            .filter(|record| !record.handle.is_completed())
+            .map(|record| (record.session.clone(), record.handle.clone()))
+            .ok_or("The conversation's provider is no longer live")?
+    };
+    let registry = registry(host)?;
+    // The agent whose live provider this is, if any. A record naming another
+    // process of the same conversation has no turn under way here.
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(chat)?
+        .filter(|agent| {
+            matches!(&agent.session, Some(HostedSession::Chat(bound))
+                if crate::agent_execution::same_chat_process(bound, &session))
+        });
+    // Held until the turn is asked to stop, so no dispatch starts between.
+    let gate = agent.as_ref().map(|agent| agent_gate(host, agent.id));
+    let dispatch = gate
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
+    // A dispatcher still waiting for its provider has sent nothing yet, and
+    // its prompt is kept rather than withdrawn. The update asks again once
+    // the turn that prompt starts is under way.
+    if dispatch.as_ref().is_some_and(|dispatch| dispatch.is_some()) {
+        return Ok(());
+    }
+    let run = match &agent {
+        Some(agent) => registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .mark_update_suspension(agent.id, now())?,
+        None => None,
+    };
+    // No run under way and nothing running: nothing holds anything back.
+    if run.is_none() && handle.is_idle() {
+        return Ok(());
+    }
+    handle.interrupt_owned(run, false).inspect_err(|_| {
+        // The provider refused to stop the turn, which goes on as before; a
+        // later restart must not take it for the update's.
+        if let Some(run) = run
+            && let Err(error) = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear_update_suspension(run)
+        {
+            tracing::warn!(%error, %run, "could not withdraw the update's mark on a run it did not stop");
+        }
+    })
 }
 
 /// The live provider of an open agent the caller owns, and the agent's

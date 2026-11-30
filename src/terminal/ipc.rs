@@ -443,7 +443,12 @@ use crate::{
 /// for the browser panes agent sessions open, and the panes' owners and
 /// control as `WorkspaceModel::browser_agents` and `EditEffects::browser_agents`.
 /// An older client is sent the model without them.
-pub const PROTOCOL_VERSION: u16 = 256;
+/// Version 257 lets an update stop an agent's run as its own suspension,
+/// recorded before the turn stops, keeping the prompts queued behind it.
+pub const PROTOCOL_VERSION: u16 = 257;
+/// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
+/// update from an older source stops agent runs as an interrupt does.
+pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;
 pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
 pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
 /// The refusal of a retired channel-work request or workspace edit.

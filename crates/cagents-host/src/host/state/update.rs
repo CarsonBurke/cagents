@@ -149,6 +149,58 @@ pub(in crate::host) fn inspect(
     Ok(impact)
 }
 
+/// Records, before the source prepares, each agent run the confirmed impact
+/// warned about: a turn this update carries to the next daemon, or one still
+/// unsettled, whose outcome no daemon will be able to record. Whichever daemon
+/// serves next then settles it as the update's and goes on to the prompts
+/// queued behind it. Returns the runs, so a refused preparation can withdraw
+/// the marks while this daemon keeps serving them.
+pub(in crate::host) fn mark_carried_agent_runs(
+    host: &SharedHost,
+    impact: &DaemonImpact,
+) -> Result<Vec<crate::model::RunId>, ProtocolError> {
+    let Some(registry) = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .execution_registry
+        .clone()
+    else {
+        return Ok(Vec::new());
+    };
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let at_risk = registry
+        .agent_runs_at_risk_on_restart()
+        .map_err(upgrade_error)?;
+    let runs: Vec<_> = impact
+        .sessions
+        .iter()
+        .filter(|item| item.kind == SessionKind::NativeChat && item.reason.unconfirmed_agent_run())
+        .filter_map(|item| at_risk.get(&item.id))
+        .flat_map(|risk| risk.runs.iter().copied())
+        .collect();
+    registry
+        .mark_update_carried_runs(&runs, crate::chat::now_ms().unwrap_or(0))
+        .map_err(upgrade_error)?;
+    Ok(runs)
+}
+
+/// Withdraws [`mark_carried_agent_runs`]' marks after a refused preparation.
+pub(in crate::host) fn clear_carried_agent_runs(host: &SharedHost, runs: &[crate::model::RunId]) {
+    let registry = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .execution_registry
+        .clone();
+    if let Some(registry) = registry
+        && let Err(error) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_update_carried_runs(runs)
+    {
+        tracing::warn!(%error, "a refused update left its marks on agent runs it carried");
+    }
+}
+
 fn mark_ready_queue(item: &mut SessionImpact) {
     if item.kind == SessionKind::NativeChat
         && item.disposition == Disposition::Resumes
