@@ -190,6 +190,16 @@ class OfflineReviewCache(unittest.TestCase):
             self.assertEqual(self.git(project, "rev-parse", local_ref), oid)
         self.assertEqual(json.loads(self.helper("--live").stdout), printed)
 
+    def test_website_review_has_four_files_two_already_viewed(self):
+        printed = json.loads(self.helper("--live", "--website").stdout)
+        review = json.loads(self.graphql(self.refresh_query()).stdout.split("\n\n", 1)[1])
+        review = review["data"]["repository"]["pullRequest"]
+        self.assertEqual([(node["path"], node["viewerViewedState"]) for node in review["files"]["nodes"]],
+                         [("docs/caching.md", "VIEWED"), ("src/cache.rs", "UNVIEWED"),
+                          ("src/handler.rs", "VIEWED"), ("tests/cache.rs", "UNVIEWED")])
+        self.assertEqual(review["changedFiles"], 4)
+        self.assertEqual(json.loads(self.helper("--live", "--website").stdout), printed)
+
     def test_cached_review_still_gets_a_not_found_response(self):
         self.make_store()
         self.helper()

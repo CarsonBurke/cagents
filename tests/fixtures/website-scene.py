@@ -22,6 +22,14 @@ are dated the same; some get an open, draft or approved pull request on the
 offline forge. Run it after the session starts, since restoring the seed
 dates every file then. The board shows the pull requests within seconds.
 
+    website-scene.py automation ROOT PROJECT NAME
+
+prints one of the scene's saved automations in PROJECT as the JSON definition
+`cagents automation create` reads: `triage`, a weekday-morning triage of new
+issues, or `dependencies`, a weekly dependency check. Their times come from
+AUTOMATIONS; none falls within an hour of now, so neither runs during a
+capture.
+
 Nothing here reaches the network or a real provider home.
 """
 
@@ -37,6 +45,7 @@ import json
 import os
 import subprocess
 import time
+import zoneinfo
 
 DATA = Path(__file__).resolve().parent / "website-scene"
 MINUTE = 60
@@ -96,6 +105,19 @@ BOARD = {
     },
     "docs-site": {"feat-dark-mode": (3 * DAY + 4 * HOUR, None)},
     "infra": {"feat-dark-mode": (21 * DAY, None)},
+}
+# The Automations dialog's saved automations: name, prompt, schedule pattern
+# and timezone. An enabled schedule runs whenever its time comes, so
+# automation() refuses to print one due within the hour.
+AUTOMATIONS = {
+    "triage": ("Weekday issue triage",
+               "Triage the issues opened since yesterday: label each one, link duplicates, "
+               "and list anything that needs a person today.",
+               {"weekdays": {"hour": 8, "minute": 30}}, "America/New_York"),
+    "dependencies": ("Weekly dependency check",
+                     "Check for outdated and vulnerable dependencies, update the safe ones on a branch, "
+                     "and run the tests.",
+                     {"weekly": {"weekday": 5, "hour": 16, "minute": 0}}, "America/New_York"),
 }
 GIT_ENVIRONMENT = {
     "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -252,6 +274,23 @@ def board(root):
     write_json(root / "home" / ".config" / "fixture-forge-prs.json", seeds)
 
 
+def automation(root, project, name):
+    require_fixture_home("fixture project", Path(project))
+    title, prompt, pattern, timezone = AUTOMATIONS[name]
+    (when,) = pattern.values()
+    local = datetime.datetime.now(zoneinfo.ZoneInfo(timezone))
+    scheduled = local.replace(hour=when["hour"], minute=when["minute"], second=0, microsecond=0)
+    if abs((scheduled - local).total_seconds()) < HOUR:
+        raise SystemExit(f"website-scene.py: {title} is due within the hour; capture later")
+    print(json.dumps({
+        "name": title, "prompt": prompt,
+        "agent": {"provider": "Claude", "account": None,
+                  "target": {"repository": project, "directory": project, "channel": None},
+                  "surface": "Chat", "model": None, "permission_mode": None},
+        "schedule": {"pattern": pattern, "timezone": timezone},
+        "session_mode": "fresh", "precheck": None}))
+
+
 def main():
     match sys.argv[1:]:
         case ["homes", root]:
@@ -260,6 +299,8 @@ def main():
             regression_turn(root, worktree)
         case ["board", root]:
             board(root)
+        case ["automation", root, project, name] if name in AUTOMATIONS:
+            automation(root, project, name)
         case _:
             print(__doc__.strip(), file=sys.stderr)
             raise SystemExit(2)

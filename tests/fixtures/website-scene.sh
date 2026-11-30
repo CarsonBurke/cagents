@@ -16,6 +16,7 @@
 #   scripts/native-evidence nested niri msg output winit scale 2
 #   tests/fixtures/website-scene.sh live        # each session
 #   tests/fixtures/website-scene.sh board       # or this, for the Work board
+#   tests/fixtures/website-scene.sh automations # after live, for the dialog
 #
 # `prepare` seeds the sidebar profile, writes the provider homes and switches
 # the offline forge on, so the app finds avatars as it starts, then saves the
@@ -29,6 +30,8 @@
 # scene") explains how to switch theme between them. `board` only dates the
 # worktrees, for a session of the Work board alone: without live's chats, no
 # card's age is counted in minutes, so it reads the same in both frames.
+# `automations` saves and enables two automations in acme-api for the
+# Automations dialog; run it after `live`, with the daemon up.
 set -euo pipefail
 fixture_guard=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh
 . "$fixture_guard"
@@ -69,6 +72,16 @@ live)
         --worktree "$project/.worktrees/feat-webhook-retries" \
         'Review the empty-cart case in src/api.rs.' >/dev/null
     printf '%s\n' "$channel"
+    ;;
+automations)
+    for name in triage dependencies; do
+        definition=$fixture/automation-$name.json
+        python3 -I "$scene" automation "$fixture" "$project" "$name" >"$definition"
+        created=$(evidence cli --json automation create --definition "$definition")
+        id=$(jq -er '[.. | objects | select(has("revision")) | .id] | first' <<<"$created")
+        revision=$(jq -er '[.. | objects | select(has("revision")) | .revision] | first' <<<"$created")
+        evidence cli automation enable "$id" --revision "$revision" --confirm >/dev/null
+    done
     ;;
 *)
     sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
