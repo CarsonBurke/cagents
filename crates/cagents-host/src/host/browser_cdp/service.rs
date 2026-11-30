@@ -1,0 +1,236 @@
+//! The endpoint's listener: bound on the first mint, then kept for the
+//! daemon's lifetime, so every URL a daemon mints names the same port.
+
+use std::{
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use tungstenite::protocol::WebSocketConfig;
+
+use super::endpoint::{self, Grant, Tokens};
+use crate::agent_execution::Lineage;
+
+/// Connections served at once, handshakes included. Each holds a thread.
+const CONNECTIONS: usize = 32;
+
+/// How long a client has to complete its handshake.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The largest CDP message either side may send: a full-page screenshot of
+/// a large page is tens of megabytes of base64.
+pub(super) const MESSAGE_LIMIT: usize = 64 << 20;
+
+/// What serves an admitted connection.
+pub(in crate::host) type Serve =
+    Arc<dyn Fn(Grant, tungstenite::WebSocket<TcpStream>) + Send + Sync>;
+
+pub(in crate::host) struct Service {
+    state: Mutex<State>,
+    serving: AtomicUsize,
+    serve: Serve,
+}
+
+#[derive(Default)]
+struct State {
+    tokens: Tokens,
+    port: Option<u16>,
+}
+
+impl Service {
+    pub(in crate::host) fn new(serve: Serve) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::default(),
+            serving: AtomicUsize::new(0),
+            serve,
+        })
+    }
+
+    /// A URL admitting one connection for `grant`, binding the listener
+    /// first if this daemon has not yet.
+    pub(in crate::host) fn mint(self: &Arc<Self>, grant: Grant) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let port = match state.port {
+            Some(port) => port,
+            None => {
+                let port = self.listen()?;
+                state.port = Some(port);
+                port
+            }
+        };
+        let token = state.tokens.mint(grant, Instant::now())?;
+        Ok(endpoint::url(port, token))
+    }
+
+    /// Expires the unspent URLs of a lineage that ended.
+    pub(in crate::host) fn revoke(&self, lineage: Lineage) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tokens
+            .revoke(lineage);
+    }
+
+    fn listen(self: &Arc<Self>) -> Result<u16, String> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|error| format!("listen on a loopback port for browser connections: {error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| format!("read the browser endpoint's port: {error}"))?
+            .port();
+        let service = Arc::downgrade(self);
+        thread::Builder::new()
+            .name("browser-cdp-accept".into())
+            .spawn(move || accept(listener, port, service))
+            .map_err(|error| format!("start the browser endpoint: {error}"))?;
+        Ok(port)
+    }
+
+    fn redeem(&self, token: endpoint::Token) -> Option<Grant> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tokens
+            .redeem(token, Instant::now())
+    }
+}
+
+/// Accepts connections until the daemon drops the service.
+fn accept(listener: TcpListener, port: u16, service: Weak<Service>) {
+    for stream in listener.incoming() {
+        let Some(service) = service.upgrade() else {
+            return;
+        };
+        let Ok(stream) = stream else {
+            continue;
+        };
+        if service.serving.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
+            service.serving.fetch_sub(1, Ordering::AcqRel);
+            continue;
+        }
+        let spawned = thread::Builder::new()
+            .name("browser-cdp".into())
+            .spawn({
+                let service = service.clone();
+                move || {
+                    handshake(&service, stream, port);
+                    service.serving.fetch_sub(1, Ordering::AcqRel);
+                }
+            });
+        if spawned.is_err() {
+            service.serving.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn config() -> WebSocketConfig {
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(MESSAGE_LIMIT);
+    config.max_frame_size = Some(MESSAGE_LIMIT);
+    config.max_write_buffer_size = 2 * MESSAGE_LIMIT;
+    config
+}
+
+fn handshake(service: &Service, stream: TcpStream, port: u16) {
+    let deadline = Some(HANDSHAKE_DEADLINE);
+    if stream.set_read_timeout(deadline).is_err() || stream.set_write_timeout(deadline).is_err() {
+        return;
+    }
+    let mut admitted = None;
+    let callback = endpoint::callback(port, |token| service.redeem(token), &mut admitted);
+    let Ok(socket) = tungstenite::accept_hdr_with_config(stream, callback, Some(config())) else {
+        return;
+    };
+    let Some(grant) = admitted else {
+        return;
+    };
+    if socket.get_ref().set_read_timeout(None).is_err() {
+        return;
+    }
+    (service.serve)(grant, socket);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use tungstenite::{Message, client::IntoClientRequest};
+
+    fn echo() -> (Arc<Service>, mpsc::Receiver<Grant>) {
+        let (sender, grants) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let service = Service::new(Arc::new(move |grant, mut socket| {
+            sender.lock().unwrap().send(grant).unwrap();
+            while let Ok(message) = socket.read() {
+                if message.is_text() && socket.send(message).is_err() {
+                    return;
+                }
+            }
+        }));
+        (service, grants)
+    }
+
+    fn connect(url: &str) -> Result<tungstenite::WebSocket<TcpStream>, tungstenite::Error> {
+        let request = url.into_client_request().unwrap();
+        let address = format!(
+            "{}:{}",
+            request.uri().host().unwrap(),
+            request.uri().port_u16().unwrap()
+        );
+        let stream = TcpStream::connect(address).unwrap();
+        tungstenite::client(request, stream)
+            .map(|(socket, _)| socket)
+            .map_err(|error| match error {
+                tungstenite::HandshakeError::Failure(error) => error,
+                tungstenite::HandshakeError::Interrupted(_) => unreachable!("blocking"),
+            })
+    }
+
+    #[test]
+    fn a_minted_url_connects_once_on_one_port() {
+        let (service, grants) = echo();
+        let first = service.mint(Grant::Person).unwrap();
+        let second = service.mint(Grant::Person).unwrap();
+        let port = |url: &str| url.split(['/', ':']).nth(4).unwrap().to_owned();
+        assert_eq!(port(&first), port(&second));
+
+        let mut socket = connect(&first).unwrap();
+        assert_eq!(grants.recv_timeout(Duration::from_secs(5)).unwrap(), Grant::Person);
+        socket.send(Message::text("{\"id\":1}")).unwrap();
+        assert_eq!(socket.read().unwrap(), Message::text("{\"id\":1}"));
+
+        match connect(&first) {
+            Err(tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), 410);
+                let body = String::from_utf8(response.body().clone().unwrap()).unwrap();
+                assert_eq!(body, endpoint::SPENT);
+            }
+            other => panic!("a spent URL connected: {:?}", other.map(|_| ())),
+        }
+        assert!(connect(&second).is_ok());
+    }
+
+    #[test]
+    fn a_page_cannot_connect_and_its_attempt_spends_nothing() {
+        let (service, grants) = echo();
+        let url = service.mint(Grant::Person).unwrap();
+        let mut request = url.as_str().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", "https://example.com".parse().unwrap());
+        let address = format!("127.0.0.1:{}", request.uri().port_u16().unwrap());
+        let refused = tungstenite::client(request, TcpStream::connect(address).unwrap());
+        assert!(matches!(
+            refused,
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(ref response)))
+                if response.status() == 403
+        ));
+        assert!(grants.try_recv().is_err());
+        assert!(connect(&url).is_ok());
+    }
+}

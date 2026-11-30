@@ -407,6 +407,9 @@ pub(crate) struct HostState {
     pub(super) agent_client_authorities: BTreeMap<ClientId, crate::agent_execution::Authority>,
     /// What linked computers' sessions hold on their connections.
     pub(super) peers: super::device_trust::Peers,
+    /// The CDP endpoint agents drive their browser panes through, once one
+    /// asked for it.
+    pub(super) browser_cdp: Option<Arc<super::browser_cdp::Service>>,
     pub(super) automations: Option<super::automations::Handle>,
     /// Answers Work board reads; absent before startup and after shutdown.
     pub(super) work: Option<super::work::Handle>,
@@ -668,6 +671,7 @@ impl HostState {
             execution_registry: None,
             agent_clients: BTreeMap::new(),
             agent_client_authorities: BTreeMap::new(),
+            browser_cdp: None,
             peers: Default::default(),
             automations: None,
             work: None,

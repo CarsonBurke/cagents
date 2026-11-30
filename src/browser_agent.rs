@@ -144,6 +144,10 @@ pub enum Request {
         browser: BrowserId,
         control: BrowserControl,
     },
+    /// A one-use URL of the daemon's CDP endpoint, reaching the panes the
+    /// caller controls. An agent session needs Full access, as for
+    /// [`Request::Open`]; the person's reaches every agent's pane.
+    Endpoint,
 }
 
 /// An agent browser pane as a reply describes it.
@@ -170,6 +174,9 @@ pub enum Reply {
     Closed(BrowserPane),
     /// The pane under its new control.
     Controlled(BrowserPane),
+    /// A `ws://127.0.0.1:PORT/devtools/browser/TOKEN` URL that admits one
+    /// connection within a minute.
+    Endpoint(String),
 }
 
 /// Why an agent's pane may not load `url`, if it may not. Agent panes load
@@ -311,6 +318,7 @@ mod tests {
                 browser,
                 control: BrowserControl::Person,
             },
+            Request::Endpoint,
         ] {
             let request = ClientRequest::Browser(request);
             let bytes = postcard::to_allocvec(&request).unwrap();

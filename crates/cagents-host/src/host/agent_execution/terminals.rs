@@ -296,6 +296,9 @@ pub(in crate::host) fn admit(
                         "This agent can't open or close browser panes because its approvals are limited: a browser reaches the network and this computer's files from outside its sandbox. Ask the person to open the page".into()
                     })
                 }
+                Request::Endpoint => require_full_terminal_access(host, client_id, || {
+                    "This agent can't drive browser panes because its approvals are limited: a browser reaches the network and this computer's files from outside its sandbox".into()
+                }),
                 Request::Popup { .. } => Err(denied(
                     "Only the person's window opens a page's popup as a browser pane",
                 )),

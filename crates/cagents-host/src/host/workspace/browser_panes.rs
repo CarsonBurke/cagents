@@ -23,6 +23,7 @@ use crate::{
     },
     host::{
         agent_execution::{self as execution, terminals},
+        browser_cdp,
         model::browser_owners::{Closed, Closer, Opening, Owner},
         state::{ClientId, SharedHost},
     },
@@ -105,6 +106,15 @@ pub(in crate::host) fn browser(
                 return Err(refused("Only the person hands a browser pane over"));
             }
             set_control(host, browser, control).map(Reply::Controlled)
+        }
+        Request::Endpoint => {
+            let grant = match caller {
+                Some((lineage, _)) => browser_cdp::Grant::Lineage(lineage),
+                None => browser_cdp::Grant::Person,
+            };
+            browser_cdp::mint(host, grant)
+                .map(Reply::Endpoint)
+                .map_err(unavailable)
         }
     }
 }
