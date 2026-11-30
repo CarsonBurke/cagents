@@ -2,26 +2,20 @@ import { escapeHtml } from "./html.js";
 import { renderPage } from "./screens.js";
 import { pageMetadata } from "./seo.js";
 
-// Each page shows its screenshots, named as in screens.json, in order, side by
-// side where there is room. `captions` labels them when there are several.
+// The feature pages. `name` and `summary` are how the Features menu lists a
+// page, under its `group`, beside its `icon` (lib/icons.js). Each page shows
+// its screenshots, named as in screens.json, in order, side by side where
+// there is room. `captions` labels them when there are several.
+export const GROUPS = ["Agents", "Code"];
+
 export const features = {
-  accounts: {
-    path: "accounts/",
-    label: "Agent accounts",
-    title: "Manage Claude Code and Codex accounts · cagents",
-    description: "Use work and personal Claude Code or Codex accounts together. Check allowances, choose a login for each conversation, or let cagents select one.",
-    screenshots: ["accounts"],
-  },
-  ceditor: {
-    path: "ceditor/",
-    label: "Ceditor",
-    title: "Ceditor code editor for coding agents · cagents",
-    description: "Edit files and review working-tree changes beside your agent in cagents. Ceditor also runs as a standalone code editor on Linux.",
-    screenshots: ["editor"],
-  },
   chat: {
     path: "chat/",
     label: "Native agent chat",
+    name: "Native chat",
+    summary: "Readable agent conversations that switch to a terminal and back",
+    group: "Agents",
+    icon: "chat",
     title: "Native coding-agent chat and terminals · cagents",
     description: "Use native chat for Claude Code, Codex, Antigravity, Muse and Oh My Pi beside real terminals, files and diffs.",
     screenshots: ["agents", "agents-terminal"],
@@ -29,6 +23,28 @@ export const features = {
       agents: "In chat, with the test command expanded",
       "agents-terminal": "The same conversation, resumed in a terminal",
     },
+  },
+  accounts: {
+    path: "accounts/",
+    label: "Agent accounts",
+    name: "Accounts and usage",
+    summary: "Work and personal Claude Code and Codex logins, side by side",
+    group: "Agents",
+    icon: "accounts",
+    title: "Manage Claude Code and Codex accounts · cagents",
+    description: "Use work and personal Claude Code or Codex accounts together. Check allowances, choose a login for each conversation, or let cagents select one.",
+    screenshots: ["accounts"],
+  },
+  ceditor: {
+    path: "ceditor/",
+    label: "Ceditor",
+    name: "Editor",
+    summary: "Edit what your agent is changing, or run Ceditor on its own",
+    group: "Code",
+    icon: "editor",
+    title: "Ceditor code editor for coding agents · cagents",
+    description: "Edit files and review working-tree changes beside your agent in cagents. Ceditor also runs as a standalone code editor on Linux.",
+    screenshots: ["editor"],
   },
 };
 

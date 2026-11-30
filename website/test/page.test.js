@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import test from "node:test";
 import { renderDownloads, SITE, VISITOR_PLATFORMS } from "../lib/downloads.js";
-import { features } from "../lib/features.js";
+import { features, GROUPS } from "../lib/features.js";
 import { renderArrowLinks } from "../lib/links.js";
 import { renderSitePage } from "../lib/page.js";
 import { decodeQr } from "./qr-decode.js";
@@ -297,4 +297,28 @@ test("the footer doesn't advertise the font licences, which stay beside the font
   for (const file of ["OpenSans-OFL.txt", "NotoSansMono-OFL.txt"]) {
     assert.ok(existsSync(new URL(`public/fonts/${file}`, root)), `${file} must ship with the fonts`);
   }
+});
+
+test("the Features menu lists every feature page with its icon and summary, on every page", () => {
+  const pages = Object.entries(features);
+  for (const [index, html] of [page, ...featurePages].entries()) {
+    const current = index === 0 ? undefined : pages[index - 1][0];
+    const panel = html.slice(html.indexOf('id="features-menu"'), html.indexOf("</header>"));
+    const sheet = html.slice(html.indexOf('id="site-menu"'), html.indexOf("</dialog>", html.indexOf('id="site-menu"')));
+    for (const menu of [panel, sheet]) {
+      const items = [...menu.matchAll(/<a class="menu-item" href="([^"]+)"( aria-current="page")?><svg class="menu-icon"[\s\S]*?<span class="menu-name">([^<]+)<\/span><span class="menu-summary">([^<]+)<\/span>/g)];
+      assert.deepEqual(items.map(([, href]) => href), pages.map(([, { path }]) => `${current ? "../" : ""}${path}`));
+      assert.deepEqual(items.map(([, , here]) => Boolean(here)), pages.map(([key]) => key === current));
+      for (const [, , , name, summary] of items) assert.ok(name.length > 3 && summary.length > 20, `${name}: ${summary}`);
+    }
+    const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => id);
+    assert.deepEqual(ids.filter((id, at) => ids.indexOf(id) !== at), [], "ids are unique");
+    for (const [, target] of html.matchAll(/aria-labelledby="([^"]+)"/g)) assert.ok(ids.includes(target), target);
+    // Every page's header offers the visitor's download, or the guide.
+    const header = html.slice(html.indexOf('<header class="nav"'), html.indexOf("</header>"));
+    assert.deepEqual([...header.matchAll(/class="button primary compact" data-for="([^"]+)"/g)].map(([, platforms]) => platforms),
+      ["linux", "mac", "other android"]);
+    assert.match(header, /data-for="linux" href="[^"]+" aria-label="Install on Linux">Install</);
+  }
+  for (const [, page] of pages) assert.ok(GROUPS.includes(page.group), `${page.name} is in no menu group`);
 });

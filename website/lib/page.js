@@ -9,7 +9,7 @@ import { renderHomeSeo } from "./seo.js";
 
 // `feature` names the feature page, or is undefined for the home page.
 export function renderSitePage(html, { root, screens, release, feature }) {
-  const layout = renderLayout(html, root, { feature: Boolean(feature) });
+  const layout = renderLayout(html, root, { feature });
   const page = feature ? renderFeature(layout, feature, screens)
     : renderHomeSeo(renderPage(layout, { screens }), release);
   return renderArrowLinks(renderDownloads(page, { release }));

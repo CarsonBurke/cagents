@@ -1,4 +1,8 @@
+import { setUpFeaturesMenu, setUpSiteMenu } from "./nav.js";
 import { currentPlatform } from "./platform.js";
+
+setUpFeaturesMenu();
+setUpSiteMenu();
 
 const viewer = document.querySelector(".screenshot-viewer");
 const imageRegion = viewer.querySelector(".viewer-image");

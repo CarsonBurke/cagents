@@ -98,7 +98,8 @@ test("the built home page has a canonical preview and structured data matching i
     const headings = [...feature.matchAll(/<h([1-6])\b/g)].map(([, level]) => Number(level));
     assert.deepEqual(headings, [1, 2]);
     assert.match(feature, /<img src="\.\.\/assets\/[^\"]+\.webp" width="\d+" height="\d+" alt="[^\"]+"/);
-    assert.equal([...feature.matchAll(/class="button primary[^\"]*"/g)].length, 1);
+    const main = feature.slice(feature.indexOf("<main"), feature.indexOf("</main>"));
+    assert.equal([...main.matchAll(/class="button primary[^\"]*"/g)].length, 1);
     assert.ok(feature.includes('href="../#downloads"'));
     assert.ok(feature.includes('href="../"'));
     if (path === "ceditor/") {

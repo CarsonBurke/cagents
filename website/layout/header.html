@@ -1,12 +1,28 @@
     <header class="nav">
-      <a class="brand" href="<!--home-path-->#top">
+      <a class="brand" href="<!--home-link-->">
         <img src="/icon.svg" width="32" height="32" alt="" />
         <span>cagents</span>
         <span class="tag">Beta</span>
       </a>
-      <nav aria-label="Primary">
-        <ul>
-          <li class="nav-text"><a href="<!--home-path-->#features">Features</a></li>
+      <nav class="nav-primary" aria-label="Primary">
+        <ul class="nav-links">
+          <li class="nav-features">
+            <!-- The script turns this link into the button that opens the
+                 panel; without it, hover and focus open the panel. -->
+            <a class="nav-trigger" href="<!--home-path-->#features" aria-controls="features-menu">
+              Features
+              <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            </a>
+            <div class="mega" id="features-menu">
+              <div class="mega-panel">
+                <div class="mega-groups"><!--features-menu--></div>
+                <div class="mega-foot">
+                  <a class="arrow-link" href="<!--home-path-->#features">Tour every feature</a>
+                  <a class="mega-aside" href="<!--home-path-->#android"><!--icon:phone-->Android companion<span class="tag">Not released</span></a>
+                </div>
+              </div>
+            </div>
+          </li>
           <li class="nav-text"><a href="https://github.com/CarsonBurke/cagents/blob/main/docs/user-guide.md">Docs</a></li>
           <li>
             <a class="nav-github" href="https://github.com/CarsonBurke/cagents" aria-label="GitHub">
@@ -14,7 +30,30 @@
               <span class="nav-github-label">GitHub</span>
             </a>
           </li>
-          <!--header-install-->
         </ul>
       </nav>
+      <div class="nav-actions">
+        <!--header-download-->
+        <button class="nav-menu-button" type="button" aria-haspopup="dialog" aria-controls="site-menu" hidden>
+          <!--icon:menu-->
+          <span>Menu</span>
+        </button>
+      </div>
     </header>
+    <dialog class="nav-sheet" id="site-menu" aria-label="Site menu">
+      <div class="sheet-head">
+        <span class="brand"><img src="/icon.svg" width="28" height="28" alt="" /><span>cagents</span></span>
+        <form method="dialog"><button class="sheet-close" type="submit" aria-label="Close menu"><!--icon:close--></button></form>
+      </div>
+      <nav aria-label="Site">
+        <p class="menu-heading">Features</p>
+        <div class="sheet-groups"><!--features-sheet--></div>
+        <ul class="sheet-links">
+          <li><a href="<!--home-path-->#features">Tour every feature</a></li>
+          <li><a href="<!--home-path-->#android"><!--icon:phone-->Android companion<span class="tag">Not released</span></a></li>
+          <li><a href="https://github.com/CarsonBurke/cagents/blob/main/docs/user-guide.md">Docs</a></li>
+          <li><a href="https://github.com/CarsonBurke/cagents">GitHub</a></li>
+        </ul>
+      </nav>
+      <div class="sheet-actions"><!--sheet-download--></div>
+    </dialog>
