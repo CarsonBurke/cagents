@@ -24,7 +24,9 @@
 # channel that opens PATH COUNT times (default 1); 8 is all an agent may have
 # open, so a popup from its pages is refused. `requests` prints what the
 # server saw, `url PATH` the address of a page, for opening one as the person.
-# `stop` stops the server, which stops itself after 30 minutes anyway.
+# `serve` only starts the server and prints its address, for pages the
+# person opens. `stop` stops the server, which stops itself after 30 minutes
+# anyway.
 #
 # Every command runs through scripts/native-evidence, so the scene works from
 # a User shell beside the session or, with CAGENTS_EVIDENCE_REMOTE, over SSH.
@@ -88,8 +90,8 @@ start_agent() {
     return 1
 }
 
-case "${1:-}" in
-live)
+serve() {
+    local server
     server=$(<"$here/tests/fixtures/agent-browser-pages.py")
     stop_server
     in_fixture '
@@ -104,6 +106,15 @@ live)
         echo "agent-browser-scene: the page server did not start" >&2
         exit 1
     ' "$server"
+}
+
+case "${1:-}" in
+serve)
+    serve
+    page /
+    ;;
+live)
+    serve
     project=$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)
     evidence cli project open "$project" >/dev/null
     channel=$(evidence cli --json channel spawn --repository "$project" --title 'Agent pages' |
@@ -126,7 +137,7 @@ stop)
     stop_server
     ;;
 *)
-    echo "usage: $0 live | agent NAME PATH [COUNT] | url PATH | requests | stop" >&2
+    echo "usage: $0 serve | live | agent NAME PATH [COUNT] | url PATH | requests | stop" >&2
     exit 2
     ;;
 esac
