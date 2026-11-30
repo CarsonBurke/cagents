@@ -21152,6 +21152,9 @@ pub(super) fn show_chat_snapshot_for_test(
 pub(in crate::app) mod tests;
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 #[path = "chat_ui/first_start_checkpoint_tests.rs"]
 mod first_start_checkpoint_tests;
 
