@@ -291,7 +291,19 @@ impl Cagents {
             SidebarAction::RefreshProject {
                 project_id,
                 repository,
-            } => self.repository_load_task(repository, Some(project_id), false),
+            } => {
+                // The row says it is trying again until the read answers,
+                // and a device read that fails again then says why.
+                if let Some(project) = self
+                    .sidebar_model
+                    .projects
+                    .iter_mut()
+                    .find(|project| project.id == project_id)
+                {
+                    project.reloading = true;
+                }
+                self.repository_load_task(repository, Some(project_id), false)
+            }
             SidebarAction::CreatePullRequest {
                 project_id,
                 worktree,

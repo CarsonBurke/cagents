@@ -504,7 +504,9 @@ async fn read_with_retry<T, F: std::future::Future<Output = Result<T, ReadFailur
         if cancellation.is_cancelled() || started.elapsed() + delay > budget {
             return Err(failure);
         }
-        tracing::debug!(%failure, ?delay, "device read lost its connection; retrying");
+        if let ReadFailure::Disconnected { detail, .. } = &failure {
+            tracing::debug!(%detail, ?delay, "device read lost its connection; retrying");
+        }
         tokio::time::sleep(delay).await;
         // A newer read may have superseded this one during the wait.
         if cancellation.is_cancelled() {
@@ -622,13 +624,14 @@ impl Cagents {
                             "a device project read kept losing its connection"
                         );
                         // Background refresh reads it again while the
-                        // device stays away; only the first loss says so.
+                        // device stays away; only the first loss, or a read
+                        // someone asked for with Try again, says so.
                         let newly = !self.device_ui.disconnected.contains_key(&project_id);
                         self.device_ui
                             .disconnected
                             .entry(project_id)
                             .or_insert(true);
-                        newly.then(|| {
+                        (newly || project.reloading).then(|| {
                             TransientNotice::warning(format!(
                                 "Couldn’t read project {}: {reason}",
                                 project.name
@@ -702,7 +705,10 @@ impl Cagents {
     /// at a time through the refresh schedule.
     fn reread_reconnected_projects(&mut self) {
         for (&project, owed) in &mut self.device_ui.disconnected {
-            if std::mem::take(owed) {
+            // A read still retrying answers for itself; should it fail, the
+            // project stays owed for the next answer.
+            if *owed && !self.refresh_ui.projects.contains_key(&project) {
+                *owed = false;
                 self.refresh_ui.finished(project, true);
                 self.refresh_ui.mark_stale(project);
             }
@@ -4616,6 +4622,15 @@ mod tests {
         app.repository_generations.insert(project_id, 2);
         drop(app.device_project_loaded(project_id, 2, Err(disconnected(detail))));
         assert_eq!(app.status.as_ref().unwrap().message, "Something else");
+        // But one someone asked for with Try again says why it failed.
+        app.sidebar_model.projects[0].reloading = true;
+        app.repository_generations.insert(project_id, 2);
+        drop(app.device_project_loaded(project_id, 2, Err(disconnected(detail))));
+        assert_eq!(
+            app.status.as_ref().unwrap().message,
+            "Couldn’t read project repositories: lost the connection to amd"
+        );
+        assert!(!app.sidebar_model.project(project_id).unwrap().reloading);
 
         // An answer from the device is a checkout that cannot be read, which
         // is retried from its row instead.
@@ -4700,6 +4715,43 @@ mod tests {
         // It failed again with the device answering: no second early read.
         load(&mut app, lost, Err(disconnected("reset")));
         load(&mut app, answered, answer());
+        assert!(!app.refresh_ui.is_stale(lost));
+    }
+
+    /// A project still retrying when the device answers another read keeps
+    /// its early read for the next answer, should its own read fail.
+    #[test]
+    fn a_project_still_retrying_keeps_its_early_read() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let [answered, lost] = [ProjectId::new(), ProjectId::new()];
+        *app.sidebar_model.projects = [(answered, "answered"), (lost, "lost")]
+            .into_iter()
+            .map(|(id, name)| {
+                SidebarProject::new(
+                    id,
+                    RepositoryId(id.as_uuid()),
+                    name.into(),
+                    PathBuf::from(format!("/srv/device-only/{name}")),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        app.repository_generations.insert(lost, 1);
+        drop(app.device_project_loaded(lost, 1, Err(disconnected("reset"))));
+        app.refresh_ui
+            .projects
+            .insert(lost, CancellationToken::new());
+        app.repository_generations.insert(answered, 1);
+        drop(app.device_project_loaded(
+            answered,
+            1,
+            Ok(crate::device_service::Navigation {
+                repository: "/srv/device-only/answered".into(),
+                worktrees: Vec::new(),
+            }),
+        ));
+        assert_eq!(app.device_ui.disconnected.get(&lost), Some(&true));
         assert!(!app.refresh_ui.is_stale(lost));
     }
 }
