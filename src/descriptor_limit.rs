@@ -99,6 +99,16 @@ fn ceiling(hard: libc::rlim_t) -> libc::rlim_t {
     }
 }
 
+/// A command for one of cagents' own executables, which starts with the
+/// limit this process was started with: another window or a daemon it
+/// starts then raises its own limit from there, and a daemon keeps it for its
+/// terminals.
+pub fn companion(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    inherit(&mut command);
+    command
+}
+
 /// Starts `command` with the limit this process was started with.
 pub fn inherit(command: &mut Command) {
     let Some(&limit) = INHERITED.get() else {

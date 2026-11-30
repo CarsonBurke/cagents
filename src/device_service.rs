@@ -2890,18 +2890,28 @@ fn connection_lost(error: &crate::control::ControlError) -> bool {
 fn read_failure(error: crate::control::ControlError) -> ReadFailure {
     read_failure_from(
         crate::device::selected().map(|device| device.name.as_str()),
+        crate::device::newest_stream_diagnostic,
         error,
     )
 }
 
 /// A lost connection is only a lost device connection in a device window;
-/// this computer's own daemon keeps its own words.
+/// this computer's own daemon keeps its own words. The details add what SSH
+/// said, which names the cause, such as a refused connection or SSH that
+/// could not start, where the client saw only its connection close.
 #[cfg(feature = "ui")]
-fn read_failure_from(device: Option<&str>, error: crate::control::ControlError) -> ReadFailure {
+fn read_failure_from(
+    device: Option<&str>,
+    diagnostic: impl FnOnce() -> Option<String>,
+    error: crate::control::ControlError,
+) -> ReadFailure {
     match device {
         Some(device) if connection_lost(&error) => ReadFailure::Disconnected {
             device: device.to_owned(),
-            detail: error.to_string(),
+            detail: match diagnostic() {
+                Some(diagnostic) => format!("{error}\n{diagnostic}"),
+                None => error.to_string(),
+            },
         },
         _ => ReadFailure::Failed(reader_message(error)),
     }

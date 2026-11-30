@@ -532,7 +532,13 @@ fn a_bridge_dropping_the_connection_unread_is_a_lost_device_connection() {
             true,
             || Ok(socket),
             || panic!("no daemon is started"),
-            |error| super::read_failure_from(device, error),
+            |error| {
+                super::read_failure_from(
+                    device,
+                    || Some("Could not start SSH to amd: Too many open files".into()),
+                    error,
+                )
+            },
         )
         .unwrap_err();
         dropper.join().unwrap();
@@ -543,6 +549,7 @@ fn a_bridge_dropping_the_connection_unread_is_a_lost_device_connection() {
                 };
                 assert_eq!(named, device);
                 assert!(detail.contains("os error 104"), "{detail}");
+                assert!(detail.ends_with("\nCould not start SSH to amd: Too many open files"));
                 assert_eq!(failure.to_string(), "lost the connection to amd");
             }
             None => assert_eq!(

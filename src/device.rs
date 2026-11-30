@@ -321,6 +321,15 @@ pub(crate) fn existing_daemon_missing() -> bool {
         .and_then(|transport| transport.newest_stream())
         .is_some_and(|stream| stream.failure().daemon_missing)
 }
+/// What SSH, or this computer starting it, said when the selected device's
+/// newest stream failed: for the details of a connection the caller lost,
+/// which is most likely that stream.
+pub fn newest_stream_diagnostic() -> Option<String> {
+    let failure = selected_transport(bridge_no_start())?
+        .newest_stream()?
+        .failure();
+    failure.unreachable.or(failure.diagnostic)
+}
 /// What a failed read-only bridge established about the device.
 pub enum RemoteStatusRefusal {
     LeaseHeld { daemon_present: bool },
@@ -600,10 +609,12 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
     // descriptors. At the customary soft limit, a window holding its cards
     // and chats ran out at about ninety, and the bridge then dropped each new
     // connection with its request unread, which its client read as a reset.
-    // Its children keep the raised limit: what a window starts is SSH, which
-    // polls, and programs the person opens, and restoring the limit for them
-    // takes a pre-exec hook, which makes every spawn of this large process a
-    // full fork rather than a `posix_spawn`.
+    // SSH, which polls, keeps the raised limit: restoring it takes a
+    // pre-exec hook, which would make each stream's spawn of this large
+    // process a full fork rather than a `posix_spawn`. cagents' own
+    // executables, which start rarely, get back the limit this process was
+    // given (`descriptor_limit::companion`), so a daemon one of them starts
+    // still gives its terminals that limit.
     crate::descriptor_limit::raise();
     Ok(())
 }
