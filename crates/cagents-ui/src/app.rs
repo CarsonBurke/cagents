@@ -13433,7 +13433,8 @@ impl Cagents {
                 // page's native surface must not draw over the document.
                 .obscured(self.pane_content_inputs_blocked(id) || browser.document.is_some())
                 .on_shortcut(move |event| browser_shortcut(id, &event))
-                .model_focused(card_focused)
+                // Typing in the address bar is not typing in the page.
+                .model_focused(card_focused && !browser.address_focused)
                 .on_focus(Message::PaneWidgetFocused(id))
                 .scale_factor(effective_surface_scale(
                     self.window_scale_factor,
