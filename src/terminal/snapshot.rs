@@ -1049,8 +1049,7 @@ pub(crate) fn capture_viewport(
     snapshot.rows = rows.clamp(1, 500);
     snapshot.scroll.total = terminal.total_rows()? as u64;
     snapshot.scroll.mouse_tracking = terminal.is_mouse_tracking()?;
-    snapshot.scroll.bracketed_paste =
-        terminal.mode(ghostty_vt::terminal::Mode::BRACKETED_PASTE)?;
+    snapshot.scroll.bracketed_paste = terminal.mode(ghostty_vt::terminal::Mode::BRACKETED_PASTE)?;
     snapshot.scroll.len = u64::from(snapshot.rows).min(snapshot.scroll.total);
     snapshot.scroll.alternate_screen =
         terminal.active_screen()? == ghostty_vt::screen::Screen::Alternate;

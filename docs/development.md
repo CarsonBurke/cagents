@@ -162,6 +162,14 @@ Install [rustup](https://rustup.rs/); `mise run setup` below installs the Rust
 toolchain `rust-toolchain.toml` pins, which rustup then selects in the checkout.
 
 The terminal host uses Ghostty's native library, so daemon builds require Zig.
+`crates/ghostty-vt-sys` builds libghostty-vt from Ghostty's signed release
+tarballs, which the first build downloads; set `GHOSTTY_VT_ARCHIVE_DIR` to a
+directory holding them to build offline. The tarballs and the built library are
+cached under `~/.cache/cagents/ghostty-vt` (`~/Library/Caches` on macOS), keyed
+by the tarballs' checksums, Zig's version and the target, so a clean target
+directory or another worktree links the cached build instead of rebuilding it.
+`crates/ghostty-vt-sys/README.md` lists the build's settings, including linking a
+system libghostty-vt.
 Install [mise](https://mise.jdx.dev/getting-started.html), trust the checkout's
 `mise.toml`, and let `setup` install the pinned Zig and Rust toolchains:
 
@@ -1644,8 +1652,8 @@ dependencies, parallel `cc` builds share Cargo's jobserver; CMake uses it for
 supported Makefile builds and otherwise may start a separate pool based on
 `NUM_JOBS`. SpiderMonkey's Make 4.4 compatibility path also starts a separate
 pool sized by `NUM_JOBS`, potentially approaching twice the Cargo job count.
-Ghostty's build script invokes `zig build` without forwarding a job limit, so
-Cargo's setting does not bound Zig's internal parallelism. A single compiler or
+Zig has no jobserver client, so `ghostty-vt-sys` bounds `zig build -j` by the
+jobserver tokens free when it starts; it builds once per cache key. A single compiler or
 linker can still need substantial RAM. The reduced dependency debug information
 and optimized `dev-runtime` dependencies are intentional.
 

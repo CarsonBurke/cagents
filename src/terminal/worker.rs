@@ -6803,10 +6803,7 @@ fn coalesce_scroll_command_with(
     command
 }
 
-fn apply_theme(
-    terminal: &mut Terminal<'_>,
-    theme: TerminalTheme,
-) -> Result<(), ghostty_vt::Error> {
+fn apply_theme(terminal: &mut Terminal<'_>, theme: TerminalTheme) -> Result<(), ghostty_vt::Error> {
     let palette = theme.palette();
     let rgb = |color: super::ThemeColor| {
         let (r, g, b) = color.rgb();

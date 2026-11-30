@@ -107,12 +107,10 @@ impl ParseCallbacks for Names {
             .iter()
             .find(|(name, _)| *name == enum_name)
             .map_or_else(|| shouty_snake(enum_name), |(_, prefix)| (*prefix).to_owned());
-        Some(
-            variant
-                .trim_start_matches(&prefix)
-                .trim_start_matches('_')
-                .to_owned(),
-        )
+        let Some(name) = variant.strip_prefix(&prefix) else {
+            panic!("{variant} does not start with {prefix}; add {enum_name}'s prefix to PREFIXES");
+        };
+        Some(name.trim_start_matches('_').to_owned())
     }
 
     fn process_comment(&self, comment: &str) -> Option<String> {
