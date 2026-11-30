@@ -4,8 +4,9 @@
 //! A helper leads its own session and starts its provider as the leader of a
 //! process group inside it. While anything is left in that session or group,
 //! the conversation can still run, so Close refuses it
-//! ([`crate::chat::runtime::retained_actor_abandoned`] and
-//! [`crate::chat::runtime::codex_execution_abandoned`] look for the same
+//! (`chat::runtime::retained_actor_abandoned` and
+//! `chat::runtime::codex_execution_abandoned` in the daemon's native chat
+//! crate look for the same
 //! members as [`census`]). The person can then end them here, rather than in
 //! a shell. One case differs: for a retained Claude actor whose helper or
 //! provider PID another process now holds, Close still counts that process's

@@ -26,7 +26,7 @@ SERVO = {"servo": "Servo"}
 UI = {"libcosmic": "libcosmic"}
 SQLITE = {"rusqlite": "SQLite"}
 APPLICATION = {"cagents-ui": "the application"}
-DAEMON = {"cagents-host": "the daemon"}
+DAEMON = {"cagents-host": "the daemon", "cagents-chat-host": "the daemon's native chat"}
 CLI = {"cagents-cli": "CLI execution"}
 FORBIDDEN = {
     "cli": {**UI, **GHOSTTY, **SQLITE, **SERVO, **DAEMON},

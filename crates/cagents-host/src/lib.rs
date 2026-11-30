@@ -11,6 +11,13 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 use cagents::*;
 
+/// The shared library's chat modules, with the native conversations the
+/// daemon runs beside them.
+pub mod chat {
+    pub use cagents::chat::*;
+    pub use cagents_chat_host::chat::{native_holder, protocol, runtime};
+}
+
 pub mod host;
 
 cagents::test_binary_setup!();

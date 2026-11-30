@@ -1332,6 +1332,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-chat-host"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "cagents",
+ "crossbeam-channel",
+ "jiff",
+ "libc",
+ "percent-encoding",
+ "postcard",
+ "rusqlite",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tracing",
+ "tungstenite",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cagents-cli"
 version = "0.2.7"
 dependencies = [
@@ -1381,6 +1404,7 @@ version = "0.2.7"
 dependencies = [
  "ashpd 0.12.3",
  "cagents",
+ "cagents-chat-host",
  "clap",
  "crossbeam-channel",
  "diesel",

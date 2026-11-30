@@ -23,19 +23,11 @@ pub const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_secs(
 #[cfg(any(feature = "host", target_os = "macos", test))]
 pub const NATIVE_HOLDER_START_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-#[cfg(feature = "host")]
-pub(crate) mod claude_metadata;
 #[cfg(any(
     feature = "ui",
     all(any(test, feature = "test-support"), feature = "host")
 ))]
 pub mod client;
-#[cfg(feature = "host")]
-pub mod native_holder;
-#[cfg(feature = "host")]
-pub mod protocol;
-#[cfg(feature = "host")]
-pub mod runtime;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod skills;
 #[cfg(any(feature = "ui", feature = "host"))]
