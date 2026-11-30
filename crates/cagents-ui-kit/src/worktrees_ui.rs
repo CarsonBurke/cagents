@@ -330,6 +330,7 @@ impl State {
         device: Option<&'a str>,
         current: Option<(ProjectId, WorktreeId)>,
         modal_open: bool,
+        shortcuts: &'a crate::settings::KeyboardShortcuts,
     ) -> Element<'a, Action> {
         let view = View {
             state: self,
@@ -338,6 +339,7 @@ impl State {
             device,
             current,
             modal_open,
+            shortcuts,
         };
         widget::column::with_children(vec![view.header(), design::horizontal_rule(), view.body()])
             .width(Length::Fill)
@@ -498,6 +500,8 @@ struct View<'a> {
     /// The checkout of the pane the user was last in.
     current: Option<(ProjectId, WorktreeId)>,
     modal_open: bool,
+    /// For the chord of opening a project, which the sidebar binds.
+    shortcuts: &'a crate::settings::KeyboardShortcuts,
 }
 
 impl<'a> View<'a> {
@@ -541,6 +545,10 @@ impl<'a> View<'a> {
             // are: a labelled button wrapped onto two lines in a pane beside
             // a chat.
             icon_button(Icon::OpenFolder, "Open project…")
+                .shortcut(
+                    crate::workspace_widget::GlobalShortcut::OpenProject,
+                    self.shortcuts,
+                )
                 .on_press_maybe(self.sidebar(SidebarAction::OpenRepositoryPicker))
                 .into(),
         ])
@@ -1719,6 +1727,7 @@ mod tests {
             device: None,
             current: None,
             modal_open: false,
+            shortcuts: &crate::settings::KeyboardShortcuts::default(),
         };
         names(view.project_heading(project, true))
     }
@@ -1795,6 +1804,7 @@ mod tests {
             device: None,
             current: Some((key.project_id, key.worktree_id)),
             modal_open: false,
+            shortcuts: &crate::settings::KeyboardShortcuts::default(),
         };
         let row = names(view.folder(&projects[0]));
         assert_eq!(

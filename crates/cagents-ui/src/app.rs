@@ -3810,11 +3810,14 @@ pub enum SettingsField {
     ShortcutRenamePane,
     ShortcutOpenWorktrees,
     ShortcutDictate,
+    ShortcutFilterAttention,
+    ShortcutOpenProject,
+    ShortcutToggleCheckouts,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    const SHORTCUTS: [Self; 40] = [
+    const SHORTCUTS: [Self; 43] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -3855,6 +3858,9 @@ impl SettingsField {
         Self::ShortcutRenamePane,
         Self::ShortcutOpenWorktrees,
         Self::ShortcutDictate,
+        Self::ShortcutFilterAttention,
+        Self::ShortcutOpenProject,
+        Self::ShortcutToggleCheckouts,
     ];
 
     /// The label the settings pane shows for this setting, which is also
@@ -3906,6 +3912,9 @@ impl SettingsField {
             Self::ShortcutChatModel => "Choose chat model",
             Self::ShortcutChatAccount => "Choose chat account",
             Self::ShortcutDictate => "Dictate",
+            Self::ShortcutFilterAttention => "Show projects needing attention",
+            Self::ShortcutOpenProject => "New project",
+            Self::ShortcutToggleCheckouts => "Show or hide checkouts",
             Self::ShortcutToggleInspector => "Toggle inspector",
             Self::ShortcutOpenSettings => "Open settings",
             Self::ShortcutOpenWorktrees => "Open worktrees",
@@ -4034,6 +4043,9 @@ impl SettingsField {
             | Self::ShortcutChatModel
             | Self::ShortcutChatAccount
             | Self::ShortcutDictate
+            | Self::ShortcutFilterAttention
+            | Self::ShortcutOpenProject
+            | Self::ShortcutToggleCheckouts
             | Self::ShortcutToggleInspector
             | Self::ShortcutOpenSettings
             | Self::ShortcutOpenWorktrees
@@ -4094,6 +4106,9 @@ struct ShortcutDraft {
     chat_model: String,
     chat_account: String,
     dictate: String,
+    filter_attention: String,
+    open_project: String,
+    toggle_checkouts: String,
     toggle_inspector: String,
     open_settings: String,
     open_worktrees: String,
@@ -4139,6 +4154,9 @@ impl ShortcutDraft {
             chat_model: settings::format_chords(&shortcuts.chat_model),
             chat_account: settings::format_chords(&shortcuts.chat_account),
             dictate: settings::format_chords(&shortcuts.dictate),
+            filter_attention: settings::format_chords(&shortcuts.filter_attention),
+            open_project: settings::format_chords(&shortcuts.open_project),
+            toggle_checkouts: settings::format_chords(&shortcuts.toggle_checkouts),
             toggle_inspector: settings::format_chords(&shortcuts.toggle_inspector),
             open_settings: settings::format_chords(&shortcuts.open_settings),
             open_worktrees: settings::format_chords(&shortcuts.open_worktrees),
@@ -4445,6 +4463,13 @@ impl SettingsDraft {
             SettingsField::ShortcutChatModel => self.keyboard_shortcuts.chat_model = value,
             SettingsField::ShortcutChatAccount => self.keyboard_shortcuts.chat_account = value,
             SettingsField::ShortcutDictate => self.keyboard_shortcuts.dictate = value,
+            SettingsField::ShortcutFilterAttention => {
+                self.keyboard_shortcuts.filter_attention = value
+            }
+            SettingsField::ShortcutOpenProject => self.keyboard_shortcuts.open_project = value,
+            SettingsField::ShortcutToggleCheckouts => {
+                self.keyboard_shortcuts.toggle_checkouts = value
+            }
             SettingsField::ShortcutToggleInspector => {
                 self.keyboard_shortcuts.toggle_inspector = value
             }
@@ -4550,6 +4575,18 @@ fn settings_update(
         }
         SettingsField::ShortcutDictate => {
             next.keyboard_shortcuts.dictate = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutFilterAttention => {
+            next.keyboard_shortcuts.filter_attention = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutOpenProject => {
+            next.keyboard_shortcuts.open_project = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutToggleCheckouts => {
+            next.keyboard_shortcuts.toggle_checkouts = settings::parse_chords(value);
             Ok(())
         }
         SettingsField::ShortcutChatModel => {
@@ -13450,6 +13487,7 @@ impl Cagents {
                     self.sidebar_model.device.as_deref(),
                     self.worktrees_current(),
                     self.modal_is_open(),
+                    &self.settings.keyboard_shortcuts,
                 )
                 .map(Message::WorktreesUi),
             Some(CardRuntime::Work) => self.work_ui.view().map(Message::WorkUi),

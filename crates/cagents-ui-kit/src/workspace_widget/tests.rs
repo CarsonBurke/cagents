@@ -1430,12 +1430,12 @@ fn global_shortcuts_match_configured_chords_and_repeat_presses() {
     for repeat in [false, true] {
         assert_eq!(
             global_shortcut(
-                &key_press("A", Code::KeyA, keyboard::Modifiers::ALT, repeat),
+                &key_press("B", Code::KeyB, keyboard::Modifiers::ALT, repeat),
                 &shortcuts,
                 FocusedPane::Other,
             ),
             None,
-            "Alt+A must be forwarded on initial and repeated key presses"
+            "an unbound Alt+B, a shell's backward-word, must be forwarded on initial and repeated key presses"
         );
     }
 
@@ -3475,11 +3475,11 @@ fn chat_selection_shortcuts_only_capture_keys_in_native_chat() {
     let shortcuts = linux_shortcuts();
     let ctrl = keyboard::Modifiers::CTRL;
     let ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
-    // Ctrl+U is kill-line, Ctrl+M carriage return and Ctrl+O
+    // Ctrl+A is beginning-of-line, Ctrl+M carriage return and Ctrl+O
     // operate-and-get-next to a shell: a focused terminal must still receive
     // each.
     for (key, code, modifiers, action) in [
-        ("u", Code::KeyU, ctrl, GlobalShortcut::ChatAccount),
+        ("a", Code::KeyA, ctrl, GlobalShortcut::ChatAccount),
         ("m", Code::KeyM, ctrl, GlobalShortcut::ChatModel),
         ("o", Code::KeyO, ctrl, GlobalShortcut::ChatPermissions),
         (" ", Code::Space, ctrl_shift, GlobalShortcut::Dictate),
@@ -3511,12 +3511,7 @@ fn chat_selection_shortcuts_only_capture_keys_in_native_chat() {
         }
     }
     // The composer keeps the editing chords beside the pickers'.
-    for (key, code) in [
-        ("a", Code::KeyA),
-        ("c", Code::KeyC),
-        ("x", Code::KeyX),
-        ("v", Code::KeyV),
-    ] {
+    for (key, code) in [("c", Code::KeyC), ("x", Code::KeyX), ("v", Code::KeyV)] {
         assert_eq!(
             global_shortcut(
                 &key_press(key, code, ctrl, false),
@@ -3527,6 +3522,19 @@ fn chat_selection_shortcuts_only_capture_keys_in_native_chat() {
             "Ctrl+{key} was taken from the composer"
         );
     }
+    // The account picker's Ctrl+A is also Select All: the pane's content
+    // sees it first, and the picker opens only when nothing there took it.
+    let select_all = key_press("a", Code::KeyA, ctrl, false);
+    assert!(deferred_shortcut_taken(
+        &select_all,
+        true,
+        FocusedPane::Chat
+    ));
+    assert!(!deferred_shortcut_taken(
+        &select_all,
+        false,
+        FocusedPane::Chat
+    ));
     let customized = KeyboardShortcuts {
         chat_model: vec!["Alt+M".into()],
         ..shortcuts
@@ -3580,7 +3588,14 @@ fn every_shortcut_descriptor_has_a_unique_configurable_binding() {
     for descriptor in GLOBAL_SHORTCUT_DESCRIPTORS {
         assert!(!descriptor.label.is_empty());
         let keys = shortcut_keys(descriptor.action, &shortcuts);
-        assert!(!keys.is_empty());
+        // Showing or hiding checkouts changes a lasting preference, so it
+        // is the one action left for the user to bind.
+        assert_eq!(
+            keys.is_empty(),
+            descriptor.action == GlobalShortcut::ToggleCheckouts,
+            "{} is bound by default exactly when it should be",
+            descriptor.label
+        );
         for chord in keys {
             assert!(parse_shortcut(chord).is_ok());
             // Distinct across every action, not merely within one, or a

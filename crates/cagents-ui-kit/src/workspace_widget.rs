@@ -57,6 +57,13 @@ pub enum WorkspaceViewportEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalShortcut {
     ToggleProjects,
+    /// Narrows the Projects sidebar to the projects needing attention, or
+    /// back to all of them.
+    FilterAttention,
+    /// Shows or hides every project's checkouts in the sidebar.
+    ToggleCheckouts,
+    /// Opens a folder as a new project.
+    OpenProject,
     RenamePane,
     CommandPalette,
     NewThread,
@@ -204,6 +211,24 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     ShortcutDescriptor {
         action: GlobalShortcut::ToggleProjects,
         label: "Toggle Projects sidebar",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::FilterAttention,
+        label: "Show projects needing attention",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::ToggleCheckouts,
+        label: "Show or hide checkouts",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::OpenProject,
+        label: "New project",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
@@ -430,6 +455,9 @@ pub fn shortcut_descriptor(action: GlobalShortcut) -> &'static ShortcutDescripto
 pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &[String] {
     match action {
         GlobalShortcut::ToggleProjects => &shortcuts.toggle_projects,
+        GlobalShortcut::FilterAttention => &shortcuts.filter_attention,
+        GlobalShortcut::ToggleCheckouts => &shortcuts.toggle_checkouts,
+        GlobalShortcut::OpenProject => &shortcuts.open_project,
         GlobalShortcut::RenamePane => &shortcuts.rename_pane,
         GlobalShortcut::CommandPalette => &shortcuts.command_palette,
         GlobalShortcut::NewThread => &shortcuts.new_native_thread,
@@ -1066,17 +1094,18 @@ pub fn recordable_shortcut_character(
     })
 }
 
-/// Whether a chord is undo or redo (primary+Z, primary+Shift+Z, primary+Y,
-/// the primary modifier being Ctrl on Linux and Cmd on macOS) pressed in a
-/// pane that can hold a text editor with an undo history of its own: a
-/// chat's message editor, a review comment, a file being edited.
+/// Whether a chord is one a text editor owns, pressed in a pane that can hold
+/// one: undo or redo (primary+Z, primary+Shift+Z, primary+Y) or Select All
+/// (primary+A), the primary modifier being Ctrl on Linux and Cmd on macOS, in
+/// a chat's message editor, a review comment, a file being edited.
 ///
 /// The pane's content sees such a chord before the workspace does: the
 /// focused editor takes it, and the workspace's action bound to the same
-/// chord, such as reopening a closed pane on primary+Shift+Z, runs only when
-/// nothing there took it ([`deferred_shortcut_taken`]). A terminal and a
-/// browser page are left out: each takes every key for its program, so the
-/// chord would never reach the workspace.
+/// chord, such as reopening a closed pane on primary+Shift+Z or choosing the
+/// chat's account on primary+A, runs only when nothing there took it
+/// ([`deferred_shortcut_taken`]). A terminal and a browser page are left out:
+/// each takes every key for its program, so the chord would never reach the
+/// workspace.
 pub(crate) fn defers_to_focused_editor(
     key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
@@ -1089,7 +1118,7 @@ pub(crate) fn defers_to_focused_editor(
     ) && crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
         && match latin_key(key, physical_key) {
             Some('z') => true,
-            Some('y') => !modifiers.shift(),
+            Some('y' | 'a') => !modifiers.shift(),
             _ => false,
         }
 }

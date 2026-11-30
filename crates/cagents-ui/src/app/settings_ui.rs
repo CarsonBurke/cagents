@@ -1651,6 +1651,9 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::CommandPalette
         | Action::FocusProjectSearch
         | Action::ToggleProjects
+        | Action::FilterAttention
+        | Action::ToggleCheckouts
+        | Action::OpenProject
         | Action::OpenSettings
         | Action::OpenWorktrees => "Navigation",
         _ => "Panes",
