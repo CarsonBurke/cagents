@@ -2655,18 +2655,26 @@ fn suspend_for_update(
     if run.is_none() && handle.is_idle() {
         return Ok(());
     }
-    handle.interrupt_owned(run, false).inspect_err(|_| {
-        // The provider refused to stop the turn, which goes on as before; a
-        // later restart must not take it for the update's.
-        if let Some(run) = run
-            && let Err(error) = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear_update_suspension(run)
-        {
-            tracing::warn!(%error, %run, "could not withdraw the update's mark on a run it did not stop");
-        }
-    })
+    let Err(refusal) = handle.interrupt_owned(run, false) else {
+        return Ok(());
+    };
+    // The update did not stop this run, so a later restart must not take it
+    // for the update's.
+    if let Some(run) = run
+        && let Err(error) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_update_suspension(run)
+    {
+        tracing::warn!(%error, %run, "could not withdraw the update's mark on a run it did not stop");
+    }
+    // The turn ended on its own before the provider heard the request; its
+    // outcome is recorded as reported, and the update observes the next turn
+    // afresh. A provider that would not stop a turn still under way refuses.
+    if refusal == chat::runtime::RUN_NO_LONGER_ACTIVE {
+        return Ok(());
+    }
+    Err(refusal)
 }
 
 /// The live provider of an open agent the caller owns, and the agent's

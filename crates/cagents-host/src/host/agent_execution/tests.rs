@@ -159,6 +159,7 @@ printf 'spawn\n' >> "$HOME/../spawns"
 pwd -P >> "$HOME/../directories"
 printf '%s\n' "$@" > "$HOME/../claude-arguments"
 n=0
+held=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 # Confirms the mode it was launched in, as Claude's initialize reply does.
 confirmed='{}'
@@ -174,7 +175,14 @@ while IFS= read -r frame; do
   case "$frame" in
     *'"type":"control_request"'*)
       case "$frame" in
-        *'"subtype":"interrupt"'*) printf 'interrupt\n' >> "$HOME/../interrupts" ;;
+        *'"subtype":"interrupt"'*)
+          printf 'interrupt\n' >> "$HOME/../interrupts"
+          # A turn left open ends as Claude ends an interrupted one.
+          if [ "$held" = 1 ]; then
+            held=0
+            printf '{"type":"result","uuid":"interrupted-%s","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming","session_id":"%s"}\n' "$n" "$session"
+          fi
+          ;;
       esac
       id=${frame#*'"request_id":"'}
       id=${id%%'"'*}
@@ -219,6 +227,12 @@ while IFS= read -r frame; do
           ;;
       esac
       case "$frame" in
+        # Leaves the turn open until it is interrupted.
+        *HOLD_UNTIL_INTERRUPT*)
+          held=1
+          : > "$HOME/../turn-open"
+          continue
+          ;;
         *HOLD_CLEANUP_BUSY*)
           : > "$HOME/../cleanup-busy"
           attempts=0
@@ -8530,14 +8544,16 @@ fn provider_order(root: &Path) -> Vec<usize> {
         .collect()
 }
 
+/// Each run still waits, accepted and never started: nothing withdrew it,
+/// though the conversation may already hold it, unsent, for the update.
 fn assert_queued(host: &SharedHost, runs: &[RunId]) {
     let registry = registry(host).unwrap();
     let registry = registry.lock().unwrap();
     for run in runs {
+        let run = registry.agent_run(*run).unwrap();
         assert!(
-            registry.agent_run_is_queued(*run).unwrap(),
-            "{:?}",
-            registry.agent_run(*run)
+            run.state == State::Accepted && run.started_ms.is_none(),
+            "{run:?}"
         );
     }
 }
@@ -8551,9 +8567,14 @@ fn an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next() {
     if isolated("an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next").is_some() {
         return;
     }
-    let (host, request, path) = fixture();
+    let (host, mut request, path) = fixture();
     let root = path.parent().unwrap();
-    let first = busy_agent(&host, request.clone(), root);
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
     let agent = first.agent.id;
     let queued = queue_in_order(&host, &request, agent, &[1, 2, 3]);
     let chat = chat_of(&host, agent);
@@ -8572,15 +8593,20 @@ fn an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next() {
 
     let drain = crate::instance::UpdateDrain::acquire().unwrap();
     assert!(matches!(suspend().unwrap(), Reply::Requests(requests) if requests.is_empty()));
-    // This fake provider finishes the held turn before it reads the
-    // interrupt, so the run keeps the result it reported. The Codex fixture
-    // in native_upgrade_tests covers a turn the provider ends as stopped.
-    std::fs::write(root.join("cleanup-release"), "").unwrap();
-    let finished = settled(&host, first.run.id);
-    assert_eq!(finished.state, State::Succeeded, "{finished:?}");
-    eventually(
-        || root.join("interrupts").exists(),
-        "the update never asked the provider to stop",
+    let stopped = settled(&host, first.run.id);
+    assert_eq!(stopped.state, State::Cancelled, "{stopped:?}");
+    assert_eq!(
+        stopped.result.diagnostic.as_deref(),
+        Some(crate::host::model::STOPPED_FOR_UPDATE)
+    );
+    assert!(
+        !registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_has_unverified_run(agent)
+            .unwrap(),
+        "the update's stop needs no acknowledgment"
     );
     assert_queued(&host, &queued);
 
@@ -8599,6 +8625,7 @@ fn an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next() {
     courier.wake_and_wait_for_scan();
     assert_eq!(provider_order(root), [1, 2, 3]);
     assert_eq!(prompts(root), 4, "each queued prompt and message ran once");
+    assert_eq!(settled(&host, first.run.id), stopped);
     drop(courier);
 }
 
@@ -8642,6 +8669,13 @@ fn a_daemon_lost_before_an_update_suspended_run_ends_still_sends_the_queue() {
     assert_eq!(
         stopped.result.diagnostic.as_deref(),
         Some(crate::host::model::STOPPED_FOR_UPDATE_UNCONFIRMED)
+    );
+    assert!(
+        !Registry::at(&path)
+            .unwrap()
+            .agent_has_unverified_run(agent)
+            .unwrap(),
+        "the update's stop needs no acknowledgment"
     );
     assert_queued(&host, &queued);
     // The provider's turn ends; the run stays as it was settled, and the

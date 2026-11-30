@@ -1,5 +1,5 @@
 use super::*;
-use crate::host::model::AgentRunUpdateRisk;
+use crate::host::model::{AgentRunUpdateRisk, UpdateSuspension};
 use crate::update::impact::{
     DaemonImpact, Disposition, Policy, QueuedPrompts, SessionCause, SessionImpact, SessionKind,
 };
@@ -171,17 +171,25 @@ pub(in crate::host) fn mark_carried_agent_runs(
     let at_risk = registry
         .agent_runs_at_risk_on_restart()
         .map_err(upgrade_error)?;
+    // Only a conversation that keeps running carries its turn; the update
+    // stops the process of any other.
     let runs: Vec<_> = impact
         .sessions
         .iter()
         .filter(|item| item.kind == SessionKind::NativeChat && item.reason.unconfirmed_agent_run())
-        .filter_map(|item| at_risk.get(&item.id))
-        .flat_map(|risk| risk.runs.iter().copied())
+        .filter_map(|item| {
+            let suspension = if item.disposition == Disposition::Continues {
+                UpdateSuspension::Carried
+            } else {
+                UpdateSuspension::Stopped
+            };
+            Some((at_risk.get(&item.id)?, suspension))
+        })
+        .flat_map(|(risk, suspension)| risk.runs.iter().map(move |run| (*run, suspension)))
         .collect();
     registry
         .mark_update_carried_runs(&runs, crate::chat::now_ms().unwrap_or(0))
-        .map_err(upgrade_error)?;
-    Ok(runs)
+        .map_err(upgrade_error)
 }
 
 /// Withdraws [`mark_carried_agent_runs`]' marks after a refused preparation.

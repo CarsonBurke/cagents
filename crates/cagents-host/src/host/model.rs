@@ -51,7 +51,9 @@ pub(super) mod floor;
 pub(super) use execution::{AuthorityError, ResidentRelease};
 mod lineage;
 mod mailbox;
-pub(super) use execution::{AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND};
+pub(super) use execution::{
+    AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
+};
 #[cfg(test)]
 pub(super) use execution::{STOPPED_FOR_UPDATE, STOPPED_FOR_UPDATE_UNCONFIRMED};
 pub(crate) use mailbox::DeliveredFrames;

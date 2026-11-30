@@ -328,8 +328,8 @@ fn update_suspension(db: &Connection, run: RunId) -> Result<Option<UpdateSuspens
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UpdateSuspension {
-    /// The update asked the provider to stop the run's turn.
+pub(in crate::host) enum UpdateSuspension {
+    /// The update stopped the run's turn, or its process.
     Stopped,
     /// The turn went on through the update with no way to record its end.
     Carried,
@@ -387,42 +387,49 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    /// Records, before the source prepares, that a confirmed update carries
-    /// these runs' turns to the next daemon without a way to record how they
-    /// end. Runs that already ended, or that it stopped, are left as they are.
+    /// Records, before the source prepares, how a confirmed update gives up
+    /// each of these runs' outcomes: it carries the turn to the next daemon
+    /// with no way to record how it ends, or stops the turn's process.
+    /// Runs that already ended, or that the update already stopped, are left
+    /// as they are. Returns the runs it marked.
     pub(in crate::host) fn mark_update_carried_runs(
         &mut self,
-        runs: &[RunId],
+        runs: &[(RunId, UpdateSuspension)],
         now_ms: u64,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<RunId>, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        for run in runs {
-            tx.execute(
-                "INSERT OR IGNORE INTO agent_run_update_suspensions(run, marked_ms, stopped)
-                 SELECT id, ?2, 0 FROM agent_runs WHERE id = ?1 AND state IN ('running', 'waiting')",
-                params![run.to_string(), now_ms],
-            )
-            .map_err(|error| error.to_string())?;
+        let mut marked = Vec::new();
+        for (run, suspension) in runs {
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO agent_run_update_suspensions(run, marked_ms, stopped)
+                     SELECT id, ?2, ?3 FROM agent_runs WHERE id = ?1 AND state IN ('running', 'waiting')",
+                    params![
+                        run.to_string(),
+                        now_ms,
+                        *suspension == UpdateSuspension::Stopped
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+            if inserted == 1 {
+                marked.push(*run);
+            }
         }
-        tx.commit().map_err(|error| error.to_string())
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(marked)
     }
 
     /// Withdraws the marks [`Self::mark_update_carried_runs`] made, when the
     /// source refused to prepare and goes on serving them.
     pub(in crate::host) fn clear_update_carried_runs(
         &mut self,
-        runs: &[RunId],
+        marked: &[RunId],
     ) -> Result<(), String> {
-        for run in runs {
-            self.db
-                .execute(
-                    "DELETE FROM agent_run_update_suspensions WHERE run = ?1 AND stopped = 0",
-                    [run.to_string()],
-                )
-                .map_err(|error| error.to_string())?;
+        for run in marked {
+            self.clear_update_suspension(*run)?;
         }
         Ok(())
     }
@@ -8800,10 +8807,14 @@ mod tests {
         let queued = registry
             .submit_agent(&Origin::User, &follow_up(agent, "behind"), 11)
             .unwrap();
+        let carry = [(head.run.id, UpdateSuspension::Carried)];
         // Not yet running: nothing is carried.
-        registry
-            .mark_update_carried_runs(&[head.run.id], 11)
-            .unwrap();
+        assert!(
+            registry
+                .mark_update_carried_runs(&carry, 11)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(update_suspension(&registry.db, head.run.id).unwrap(), None);
         assert!(registry.claim_agent_dispatch(&head, 12).unwrap());
         let claimed = registry.agent_run(head.run.id).unwrap();
@@ -8817,29 +8828,34 @@ mod tests {
                 12,
             )
             .unwrap();
-        registry
-            .mark_update_carried_runs(&[head.run.id], 13)
-            .unwrap();
+        let marked = registry.mark_update_carried_runs(&carry, 13).unwrap();
+        assert_eq!(marked, [head.run.id]);
         assert_eq!(
             update_suspension(&registry.db, head.run.id).unwrap(),
             Some(UpdateSuspension::Carried)
         );
-        registry.clear_update_carried_runs(&[head.run.id]).unwrap();
+        registry.clear_update_carried_runs(&marked).unwrap();
+        assert_eq!(update_suspension(&registry.db, head.run.id).unwrap(), None);
+        // A run whose process the update stops is marked as stopped.
+        let stop = [(head.run.id, UpdateSuspension::Stopped)];
+        let marked = registry.mark_update_carried_runs(&stop, 13).unwrap();
+        assert_eq!(
+            update_suspension(&registry.db, head.run.id).unwrap(),
+            Some(UpdateSuspension::Stopped)
+        );
+        registry.clear_update_carried_runs(&marked).unwrap();
         assert_eq!(update_suspension(&registry.db, head.run.id).unwrap(), None);
         // A stop the update made stays a stop when it later carries the run.
         registry.mark_update_suspension(agent, 13).unwrap();
-        registry
-            .mark_update_carried_runs(&[head.run.id], 13)
-            .unwrap();
-        registry.clear_update_carried_runs(&[head.run.id]).unwrap();
+        let marked = registry.mark_update_carried_runs(&carry, 13).unwrap();
+        assert!(marked.is_empty());
+        registry.clear_update_carried_runs(&marked).unwrap();
         assert_eq!(
             update_suspension(&registry.db, head.run.id).unwrap(),
             Some(UpdateSuspension::Stopped)
         );
         registry.clear_update_suspension(head.run.id).unwrap();
-        registry
-            .mark_update_carried_runs(&[head.run.id], 13)
-            .unwrap();
+        registry.mark_update_carried_runs(&carry, 13).unwrap();
 
         registry.interrupt_unproven_agent_runs(14).unwrap();
         let carried = registry.agent_run(head.run.id).unwrap();
