@@ -1072,6 +1072,7 @@ pub fn draw_glyph(
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub mod fixture {
     use super::*;
     use crate::work::{ConversationPullRequest, PullRequest, Relation, TranscriptCoverage};

@@ -253,7 +253,9 @@ mise run check:dictate
 compiling anything: it resolves each lane's selection from `mise.toml` with
 `cargo tree` and fails, naming the dependency path, when a lane resolves
 another's graph, such as Ghostty in a UI lane or libcosmic or Servo in the
-daemon's, or the application in ceditor. It first fetches,
+daemon's, or the application in ceditor or in the transcript crate's lane
+(a dev-dependency back on `cagents-ui` would compile the application for the
+transcript's tests). It first fetches,
 without rewriting `Cargo.lock`, whatever this host's dependencies lack, since
 builds run on the build host and this one may never have downloaded a new
 crate; then it resolves offline in seconds, though Cargo first waits for its
@@ -972,7 +974,9 @@ lints the library's production paths only with it; `mise run check:host -- --lib
 runs the same lane before review. A `transcript` lane checks
 `-p cagents-ui-transcript --lib`, the chat pane's rendering leaves without the
 `test-support` feature the application's tests enable, as the application
-links them; `scripts/test-lib ui-transcript` ends with the same kind of check.
+links them; `scripts/test-lib ui-transcript` ends with the same check, of
+mise.toml's `transcript` lane, rather than of the whole `ui` lane, so an edit
+there is not followed by a check of the application.
 The sentinel also runs the
 `check:macos:cli`, `check:macos:host` and `check:macos:ui` mise tasks with
 `--lib --bins`. These cross-check the Apple Silicon libraries and executables

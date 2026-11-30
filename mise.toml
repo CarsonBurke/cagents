@@ -22,6 +22,9 @@ ui = "--locked --no-default-features --package cagents --package cagents-ui --pa
 # browser tests use, as main's build check selects it.
 browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-kit --package cagents-ui-transcript --features cagents-ui/browser-protocol-fixture"
 editor = "--locked --package ceditor"
+# The chat pane's rendering leaves alone, without the application above them,
+# as `scripts/test-lib ui-transcript` checks them once their tests pass.
+transcript = "--locked --no-default-features --package cagents-ui-transcript"
 # The dictation helper with its speech engine: onnxruntime, audio capture and
 # model downloads, which no other lane resolves.
 dictate = "--locked --no-default-features --package cagents-dictate --features engine"

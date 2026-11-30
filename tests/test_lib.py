@@ -599,7 +599,8 @@ class TestLib(unittest.TestCase):
                                "--package", "cagents-ui-transcript", "--features", "cagents/ui"]}
         lanes["shared-cli"] = lanes["cli"]
         lanes["shared-host"] = lanes["host"]
-        lanes["ui"] = lanes["ui-kit"] = lanes["ui-transcript"] = lanes["shared-ui"]
+        lanes["ui"] = lanes["ui-kit"] = lanes["shared-ui"]
+        lanes["ui-transcript"] = ["--locked", "--no-default-features", "--package", "cagents-ui-transcript"]
         lanes["browser"] = ["--locked", "--no-default-features", "--package", "cagents-ui",
                             "--package", "cagents-ui-kit", "--package", "cagents-ui-transcript", "--features",
                             "cagents-ui/browser-protocol-fixture"]

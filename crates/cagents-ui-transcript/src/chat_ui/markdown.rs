@@ -3257,6 +3257,12 @@ pub mod census {
 
     /// The size of one stored run.
     pub const RUN_SIZE: usize = std::mem::size_of::<Run>();
+
+    /// Whether `copy` shares `original`'s parsed spans rather than holding
+    /// its own, and has not been styled.
+    pub fn shares_cold_spans(original: &Text, copy: &Text) -> bool {
+        std::sync::Arc::ptr_eq(&original.spans, &copy.spans) && copy.styled_cache.borrow().is_none()
+    }
 }
 
 #[cfg(test)]

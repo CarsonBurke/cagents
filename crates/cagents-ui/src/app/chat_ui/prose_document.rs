@@ -498,6 +498,21 @@ mod tests {
             "publishing cold prose must not style text"
         );
         assert_eq!(document.items().len(), content.items().len());
+        for (parsed, published) in content.items().iter().zip(document.items()) {
+            assert_eq!(
+                std::mem::discriminant(parsed),
+                std::mem::discriminant(published),
+                "publishing keeps the parsed shape"
+            );
+            if let (markdown::Item::Paragraph(parsed), markdown::Item::Paragraph(published)) =
+                (parsed, published)
+            {
+                assert!(
+                    markdown::census::shares_cold_spans(parsed, published),
+                    "a published paragraph shares its parsed spans, unstyled"
+                );
+            }
+        }
     }
     #[test]
     fn real_recursive_quotes_prepare_aggregate_topology_and_flat_outline_on_worker() {
