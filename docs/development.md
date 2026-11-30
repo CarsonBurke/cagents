@@ -1267,10 +1267,13 @@ then one another worktree has built in, the one leased least lately. When each
 of the worktree's own slots is busy, as with another of its commands, the
 build waits for one, outside the queue, while the time that command is
 expected still to take is less than what moving costs: the host records how
-long each lease held its slot (`holds.log` beside the slots), and compares
-recent leases that moved to another worktree's slot with those that stayed,
-and the holder with the recent leases of its kind that had lasted as long. It
-says so, and until the record has enough of both kinds it does not wait.
+long each lease held its slot (`holds.log` beside the slots) and what kind of
+command it was, such as a `check` or a `test` that runs there, or a hold by
+the script it runs. It compares recent leases of the waiting command's kind
+that moved to another worktree's slot with those that stayed, and the holder
+with recent leases of its kind that had lasted as long. It starts waiting
+only when another worktree's slot is free, and otherwise keeps its place in
+line. It says so, and until the record has enough of both it does not wait.
 `leases.log` records each lease, whether it found the worktree's own slot and
 how long it waited for it. A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only

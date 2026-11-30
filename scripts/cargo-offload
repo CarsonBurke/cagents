@@ -1739,9 +1739,10 @@ if command == "lease":
     # when, and until when the record of leases says it is worth it.
     own_wait = None
     own_waited = None
-    def wait_for_own(order):
-        """Whether to wait, as this checkout's own slots, first in `order`,
-        are busy, and another checkout's is free."""
+    def waiting_for_own(order):
+        """Whether to go on waiting for one of this checkout's own slots,
+        all busy, rather than take another checkout's: until the wait is
+        no longer worth it, or another checkout took the slot."""
         global own_wait, own_waited
         mine = [index for index in order if owner(index) == key]
         now = time.time()
@@ -1759,29 +1760,32 @@ if command == "lease":
                                  claim.get("kind"), claim.get("own"))
         left = min((rest(index) for index in mine),
                    key=lambda left: float("inf") if left is None else left, default=None)
-        # Another checkout took the slot meanwhile, or the wait is no longer
-        # worth it.
         if worth is None or left is None or left >= worth or now - since >= worth:
             own_waited = now - since
             own_wait = None
-            # Back in line first, then on to another slot.
-            return queue.closed
+            return False
         return True
     while True:
         order, why = candidates()
+        if own_wait is not None and not waiting_for_own(order):
+            # Given up: back in line, then on to another slot.
+            queue = join_queue()
+            order, why = candidates()
         if why != "same" and queue.closed and own_wait is None:
             # The build it waited for has ended: back in line, behind the
             # builds that went on meanwhile.
             queue = join_queue()
             order, why = candidates()
         # A slot is taken only from the head of the queue: one that waited
-        # for the same build, once it ends, gets back in line first.
+        # for the same build, once it ends, gets back in line first. One
+        # waiting for its own, out of the queue, takes no other.
         taken = False
         for index in order if why != "same" else ():
             slot = os.path.join(base, f"slot-{index}")
-            # With nowhere else to go, it stays in line, its own slots first.
-            if owner(index) != key and not (os.path.isdir(slot) and leased(slot)) \
-                    and wait_for_own(order):
+            if owner(index) != key and (own_wait is not None or (
+                    # With nowhere else to go, it stays in line, its own
+                    # slots first.
+                    not (os.path.isdir(slot) and leased(slot)) and waiting_for_own(order))):
                 break
             if not os.path.isdir(slot):
                 os.makedirs(os.path.join(slot, "src"), exist_ok=True)
@@ -3534,7 +3538,11 @@ class Hold(Offload):
         return ""
 
     def lease_kind(self):
-        return "hold"
+        # By what it runs: the script an interpreter runs, such as
+        # test-lib, or else the program.
+        program = next((word for word in self.program[1:]
+                        if not word.startswith("-") and os.path.isfile(word)), self.program[0])
+        return "hold:" + os.path.basename(program)
 
     def tests_there(self):
         # The builds in it learn of the marker when they run tests.

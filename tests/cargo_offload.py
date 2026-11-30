@@ -283,7 +283,7 @@ class RemoteCommand(unittest.TestCase):
         # The kernel takes no single argument longer than 128 KiB; the agent
         # alone is near that, and a lease's arguments carry Cargo settings.
         lease = offload.remote_command(["lease", "~/base", 8, "host:" + "/x" * 200, 0, "s" * 4096])
-        self.assertLess(max(map(len, lease)), 2**17 // 2)
+        self.assertLess(len(" ".join(lease)), 2**17 // 2)
         for shell in ("sh", "bash", "fish"):
             if shutil.which(shell):
                 with self.subTest(shell=shell):
@@ -3013,6 +3013,35 @@ class RemoteRun(unittest.TestCase):
             lease.stdin.close()
             self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
             lock.close()
+
+    def test_a_wait_for_its_own_slot_ends_in_line_even_with_every_slot_busy(self):
+        with self.slots() as base:
+            self.recorded_holds(base, moved=42, stayed=40)
+            self.hold(base, 0, {"build": "", "key": "key", "own": True})
+            old = time.time() - 39
+            os.utime(Path(base, "slot-0", "owner"), (old, old))
+            self.slot_leased(base, 1, "checkout-1", 600)
+            lease, lines = self.lease(base)
+            self.assertEqual(lines.next(HANG_GUARD), "wait own")
+            # Taken meanwhile, so nothing is free once the wait ends.
+            other = open(Path(base, "slot-1", "lock"), "a")
+            self.addCleanup(other.close)
+            fcntl.flock(other, fcntl.LOCK_EX)
+            queue = open(Path(base, "queue"), "a")
+            self.addCleanup(queue.close)
+
+            def in_line():
+                try:
+                    fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                fcntl.flock(queue, fcntl.LOCK_UN)
+                return False
+            wait_until(in_line)
+            other.close()
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
 
     def test_with_every_slot_busy_a_checkout_keeps_its_place_in_line(self):
         with self.slots() as base:
