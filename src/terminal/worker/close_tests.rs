@@ -354,18 +354,21 @@ fn checked_close_reports_the_workers_answer_when_inspection_spends_its_whole_bud
         .unwrap() = Some((inspected, resumed));
     let outcome = std::thread::scope(|scope| {
         let close = scope.spawn(|| shell.terminal.close_checked(true));
-        inspection.recv_timeout(Duration::from_secs(10)).unwrap();
-        // Hold the worker past its deadline, as a host too busy for the
-        // inspection to finish would. Its answer must still reach the caller.
-        std::thread::sleep(CHECKED_CLOSE_BUDGET);
+        let deadline = inspection.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Hold the worker until its own deadline has passed, as a host too
+        // busy for the inspection to finish would.
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
         resume.send(()).unwrap();
         close.join().unwrap()
     });
-    assert_eq!(
-        outcome,
-        TerminalCloseResult::Unknown(
-            "Close inspection expired; stopped processes were released".into()
-        )
+    // The worker's answer is the reason its inspection failed or expired.
+    let TerminalCloseResult::Unknown(detail) = outcome else {
+        panic!("a close past its deadline cannot be confirmed: {outcome:?}");
+    };
+    assert_ne!(
+        detail,
+        crossbeam_channel::RecvTimeoutError::Timeout.to_string(),
+        "the caller stopped waiting before the worker answered"
     );
 }
 

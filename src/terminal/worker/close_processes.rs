@@ -919,9 +919,6 @@ impl LinuxProcessRoster {
         mut fork_count: impl FnMut() -> Option<u64>,
         mut walk: impl FnMut(Instant, u64) -> Result<Self, String>,
     ) -> Result<Option<Self>, String> {
-        let Some(mut before) = fork_count() else {
-            return Ok(None);
-        };
         // Retry only the directory walk. Reading every stat again would
         // give unrelated short-lived processes another full scan to vanish.
         // Whether a walk sees no fork depends on the whole host's fork rate,
@@ -929,6 +926,9 @@ impl LinuxProcessRoster {
         // Keep walking for the rest of the deadline, so a close settles as
         // soon as the host allows one fork-free walk.
         loop {
+            let Some(before) = fork_count() else {
+                return Ok(None);
+            };
             let started = Instant::now();
             let roster = walk(deadline, before)?;
             let Some(after) = fork_count() else {
@@ -937,11 +937,13 @@ impl LinuxProcessRoster {
             if before == after {
                 return Ok(Some(roster));
             }
-            before = after;
-            // Pause as long as the walk took, so a host that never stops
-            // forking costs this thread half its time rather than all of it.
-            let pause = started.elapsed();
-            if Instant::now() + pause >= deadline {
+            // Each walk's count is read just before it, so pausing does not
+            // lengthen the window that must be fork-free. Pause four times as
+            // long as the walk took: on a host that never stops forking, this
+            // thread walks for a fifth of the deadline rather than all of it.
+            let walked = started.elapsed();
+            let pause = walked * 4;
+            if Instant::now() + pause + walked >= deadline {
                 return Ok(None);
             }
             std::thread::sleep(pause);
@@ -1619,38 +1621,60 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_fork_free_roster_walk_is_retried_for_the_whole_deadline() {
-        let walk = |_, before| {
+        let roster = |before| {
             Ok(LinuxProcessRoster {
                 started_before: None,
                 forks_before: Some(before),
                 entries: Vec::new(),
             })
         };
-        // A host that forks during the first ten walks, then pauses.
-        let mut forks = (0..10).chain(std::iter::repeat(10));
+        // A host that forks during every pause between walks, and during
+        // each of the first ten walks. Only a fork during a walk matters.
+        let forks = std::cell::Cell::new(0);
+        let mut reads = 0;
+        let mut count = || {
+            reads += 1;
+            let count = forks.get();
+            if reads % 2 == 0 {
+                forks.set(count + 1);
+            }
+            Some(count)
+        };
         let mut walks = 0;
-        let roster = LinuxProcessRoster::read_without_forks_with(
+        let completed = LinuxProcessRoster::read_without_forks_with(
             Instant::now() + Duration::from_secs(30),
-            || forks.next(),
-            |deadline, before| {
+            &mut count,
+            |_, before| {
                 walks += 1;
-                walk(deadline, before)
+                if walks <= 10 {
+                    forks.set(forks.get() + 1);
+                }
+                roster(before)
             },
         )
         .unwrap()
         .expect("the first fork-free walk completes the roster");
-        assert_eq!((walks, roster.forks_before), (11, Some(10)));
+        assert_eq!((walks, completed.forks_before), (11, Some(20)));
 
-        // A host that never stops forking yields no roster by the deadline.
-        let mut forks = 0..;
+        // A host that forks during every walk yields no roster by the deadline.
         let deadline = Instant::now() + Duration::from_millis(50);
         assert!(
-            LinuxProcessRoster::read_without_forks_with(deadline, || forks.next(), walk)
-                .unwrap()
-                .is_none()
+            LinuxProcessRoster::read_without_forks_with(
+                deadline,
+                || Some(forks.get()),
+                |_, before| {
+                    // A walk takes time, which sets the pause after it.
+                    std::thread::sleep(Duration::from_millis(1));
+                    forks.set(forks.get() + 1);
+                    roster(before)
+                },
+            )
+            .unwrap()
+            .is_none()
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn frozen_family_requires_a_stable_census_even_without_new_targets() {
         let child = isolated_child("exec sleep 60");

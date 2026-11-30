@@ -100,13 +100,15 @@ const CHILD_SHUTDOWN_CONFIRMATION_RESERVE: Duration = CHILD_HANGUP_GRACE;
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a checked close may inspect and stop a terminal's family. The
 /// worker enforces it and answers by then, with the outcome or the reason
-/// the inspection expired.
+/// the inspection expired; a close that waits for a natural exit answers
+/// once its teardown finishes.
 const CHECKED_CLOSE_BUDGET: Duration = Duration::from_secs(3);
-/// How much longer than that budget a caller waits for the answer. It only
-/// detects a worker that stopped answering. A caller that stopped waiting
-/// exactly at the worker's deadline would lose the answer the worker sends
-/// then, which can report families already killed as unconfirmed.
-const CHECKED_CLOSE_REPLY_GUARD: Duration = Duration::from_secs(2);
+/// How much longer than a deadline the worker enforces itself a caller waits
+/// for the worker's answer. It only detects a worker that stopped answering.
+/// A caller that stopped waiting exactly at that deadline would lose the
+/// answer the worker sends then, and could report a family it had already
+/// killed as unconfirmed.
+const WORKER_REPLY_GUARD: Duration = Duration::from_secs(2);
 
 /// The wall-clock budget ordinary shutdown gives a terminal's family, and
 /// itself, to end and confirm that end. The product always runs with
@@ -652,7 +654,7 @@ struct PublishedState {
     cleanup_commands: Mutex<VecDeque<(Arc<admission::Cleanup>, u64, Command)>>,
     priority_close: Mutex<Option<Command>>,
     #[cfg(any(test, feature = "test-support"))]
-    close_inspection_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    close_inspection_gate: Mutex<Option<(Sender<Instant>, Receiver<()>)>>,
     #[cfg(any(test, feature = "test-support"))]
     test_input_root_pidfd: OnceLock<PinnedProcess>,
     /// Final result ownership survives emulator teardown and daemon crashes.
@@ -1943,7 +1945,7 @@ impl TerminalHandle {
                 deadline,
             })
             .is_ok()
-            && let Ok(activity) = result.recv_timeout(timeout)
+            && let Ok(activity) = result.recv_deadline(deadline + WORKER_REPLY_GUARD)
         {
             return activity;
         }
@@ -2730,7 +2732,7 @@ impl TerminalHandle {
             return TerminalCloseResult::Unknown(error.to_string());
         }
         let outcome = result
-            .recv_deadline(deadline + CHECKED_CLOSE_REPLY_GUARD)
+            .recv_deadline(deadline + WORKER_REPLY_GUARD)
             .unwrap_or_else(|error| TerminalCloseResult::Unknown(error.to_string()));
         if matches!(outcome, TerminalCloseResult::Unknown(_)) {
             // An adopted root can already be reaped when preparation tries to
@@ -5991,7 +5993,7 @@ impl Worker {
         if let Some((inspected, resume)) =
             self.published.close_inspection_gate.lock().unwrap().take()
         {
-            inspected.send(()).unwrap();
+            inspected.send(deadline).unwrap();
             resume.recv_timeout(Duration::from_secs(5)).unwrap();
         }
         let outcome = match inspection {
