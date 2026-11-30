@@ -391,7 +391,7 @@ impl HostState {
                 source.launch.session_id = confirmed.clone();
             }
             let migration = crate::upgrade::handoff::validate_chat_source(&source, &launch);
-            let agent_warning = || {
+            let agent_warning = |stops: bool| {
                 let risk = agent_runs.get(&id).filter(|risk| {
                     crate::agent_execution::same_chat_process(&risk.session, &record.session)
                 })?;
@@ -407,8 +407,13 @@ impl HostState {
                 }
                 // This daemon suspends a run for the update rather than
                 // interrupting it, so the prompts queued behind it are kept.
+                // A turn the update stops carries on after it, unless an
+                // automation or a person decides what the agent does next; one
+                // the update carries goes on, its end unrecorded.
                 Some(SessionCause::AgentRunUnconfirmed {
-                    queued_prompts: if risk.queued_prompts {
+                    queued_prompts: if stops && risk.continues {
+                        QueuedPrompts::Continues
+                    } else if risk.queued_prompts {
                         QueuedPrompts::Kept
                     } else {
                         QueuedPrompts::None
@@ -444,7 +449,7 @@ impl HostState {
             } else if durable {
                 (
                     Disposition::Continues,
-                    agent_warning().unwrap_or_else(|| {
+                    agent_warning(false).unwrap_or_else(|| {
                         "The provider, active turn, and pending approvals stay alive while the application reconnects.".into()
                     }),
                 )
@@ -452,17 +457,17 @@ impl HostState {
                 match policy {
                     Policy::WhenIdle => (
                         Disposition::WaitsForIdle,
-                        agent_warning().unwrap_or_else(|| waits_for_idle_reason(&hold).into()),
+                        agent_warning(true).unwrap_or_else(|| waits_for_idle_reason(&hold).into()),
                     ),
                     Policy::Interrupt => (
                         Disposition::Interrupted,
-                        agent_warning().unwrap_or_else(|| interrupted_reason(&hold).into()),
+                        agent_warning(true).unwrap_or_else(|| interrupted_reason(&hold).into()),
                     ),
                 }
             } else {
                 (
                     Disposition::Resumes,
-                    agent_warning().unwrap_or_else(|| {
+                    agent_warning(true).unwrap_or_else(|| {
                         "The saved conversation will reopen with a new provider process.".into()
                     }),
                 )

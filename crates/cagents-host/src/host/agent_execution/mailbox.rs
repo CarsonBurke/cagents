@@ -1535,13 +1535,15 @@ impl Handle {
         if !handle.is_idle() {
             return None;
         }
-        let message = self
-            .0
-            .registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .run_is_message(accepted.run.id)
-            .unwrap_or(false);
+        // One carrying on the turn an update stopped is not a message
+        // waiting to be read: its message is already with the provider.
+        let message = {
+            let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+            registry.run_is_message(accepted.run.id).unwrap_or(false)
+                && !registry
+                    .agent_run_resumes_after_update(accepted.run.id)
+                    .unwrap_or(false)
+        };
         if !message {
             return None;
         }

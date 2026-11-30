@@ -756,6 +756,12 @@ fn interrupt_ahead(
             if withdraw_undelivered(host, &mut dispatch, Some(run))? {
                 return Ok(());
             }
+            // The follow-up takes over from the turn it interrupts, even one
+            // a confirmed update stops too.
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forgo_update_suspensions(agent)?;
             handle
                 .ok_or_else(|| {
                     "The agent's provider is not running, so there was nothing to interrupt"
@@ -1077,6 +1083,10 @@ fn wake_if_idle_after_requeue(host: &SharedHost, handle: &chat::runtime::Handle)
     }
 }
 
+/// What a run carrying on the turn a cagents update stopped asks its
+/// conversation, in place of its prompt.
+pub(crate) const CONTINUE_AFTER_UPDATE: &str = "cagents was updated while you were working on this, and the update stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off.";
+
 fn dispatch(
     host: &SharedHost,
     accepted: &Accepted,
@@ -1163,11 +1173,19 @@ fn dispatch(
                 .into(),
         ));
     }
-    let request = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_request(accepted.run.id)
-        .map_err(before)?;
+    let (request, resumes) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            registry.agent_request(accepted.run.id).map_err(before)?,
+            registry
+                .agent_run_resumes_after_update(accepted.run.id)
+                .map_err(before)?,
+        )
+    };
+    // Carrying on a stopped turn needs the conversation that had it.
+    if resumes && !matches!(accepted.agent.session, Some(HostedSession::Chat(_))) {
+        return Err(before("its conversation is no longer open".into()));
+    }
     let (session, handle) = if let Some(HostedSession::Chat(session)) = &accepted.agent.session {
         let ended = registry
             .lock()
@@ -1402,7 +1420,20 @@ fn dispatch(
     #[cfg(test)]
     tests::before_dispatch_input();
     let run = accepted.run.id;
-    let submission = if request
+    // A run carrying on the turn an update stopped asks its conversation to
+    // go on: the provider already has its prompt, or its message.
+    let submission = if resumes {
+        submit_work(Some(host), session.id, &handle, || {
+            handle.command_for_run(
+                run,
+                Command::Prompt {
+                    text: CONTINUE_AFTER_UPDATE.into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+        })
+    } else if request
         .idempotency_key
         .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
     {
@@ -1474,7 +1505,7 @@ pub(super) fn observed(
             {
                 return Ok(false);
             }
-            store.update_agent_run(run, current.revision, update, now())?;
+            store.report_agent_run(run, current.revision, update, now())?;
             Ok::<_, String>(true)
         })()
     };
@@ -2806,16 +2837,24 @@ fn control(
             // they queued behind the current run are withdrawn unsent.
             // Messages others sent stay queued as runs, in order, and still
             // arrive once the interrupted turn ends.
+            // A turn the owner stops stays stopped, even one a confirmed
+            // update stops too, and one waiting to carry on such a turn is
+            // the owner's work.
             let registry = registry(host)?;
             let (unfinished, queued) = {
-                let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                store.forgo_update_suspensions(id)?;
                 let unfinished = store.unfinished_agent_runs(id)?;
                 let queued = unfinished
                     .iter()
                     .map(|run| {
                         Ok(match store.agent_run_is_queued(run.id)? {
                             false => Queued::No,
-                            true if store.run_is_message(run.id)? => Queued::Message,
+                            true if store.run_is_message(run.id)?
+                                && !store.agent_run_resumes_after_update(run.id)? =>
+                            {
+                                Queued::Message
+                            }
                             true => Queued::Prompt,
                         })
                     })
@@ -3227,6 +3266,12 @@ fn console(
         } => {
             let gate = agent_gate(host, id);
             let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+            // The person's interrupt stands, even over a turn a confirmed
+            // update stops too.
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forgo_update_suspensions(id)?;
             if !withdraw_undelivered(host, &mut dispatch, None)? {
                 handle.interrupt_owned(None, including_subagents)?;
             }
