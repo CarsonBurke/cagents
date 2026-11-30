@@ -487,8 +487,22 @@ class Comparison(unittest.TestCase):
             {**identity,'event':'notification','method':'turn/completed','status':'interrupted','time':3}]
         self.assertTrue(records.confirmed_interruption(before,after,'agent'))
         self.assertFalse(any(row['regression'] for row in records.compare(before,after)))
+        # A yes to the review of an update that interrupts by default (#5589).
+        by_default = copy.deepcopy(after)
+        by_default['target'].update(working='',interrupt_consented=True)
+        self.assertTrue(records.confirmed_interruption(before,by_default,'agent'))
+        # A window card saved before Codex named its thread (#5607): the
+        # daemon's record of the chat names it.
+        unnamed = copy.deepcopy(before)
+        cards = unnamed['stores']['windows/main/sessions.sqlite3']['rows']['cards']
+        cards[1]['content'] = copy.deepcopy(cards[1]['content'])
+        cards[1]['content']['launch']['session_id'] = None
+        self.assertTrue(records.confirmed_interruption(unnamed,after,'agent'))
+        unnamed['agents']['agent']['agent']['session']['Chat']['launch']['session_id'] = None
+        self.assertFalse(records.confirmed_interruption(unnamed,after,'agent'))
         for name, mutate in {
             'enter':lambda a:a['target'].update(working=''),
+            'waited':lambda a:a['target'].update(working='',interrupt_consented=False),
             'new-run':lambda a:a['agents']['agent'].update(run='other'),
             'no-receipt':lambda a:a['fixture_events'].pop(),
             'child-only':lambda a:a['fixture_events'][3].update(parent=False),

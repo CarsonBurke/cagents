@@ -2656,8 +2656,13 @@ class Rehearsal:
                 update_args.append('--require-working')
             if args.natural_idle:
                 update_args.append('--require-idle')
+            # Since #5589 a confirmed update interrupts active turns unless
+            # told to wait, so answering its review yes consents to that.
+            waits = args.natural_idle or '--wait-for-idle' in args.upgrade_arg
+            confirms = args.yes or args.answer.strip().lower() in ('','y','yes')
             (self.root/'rehearsal-target.json').write_text(json.dumps({
-                'version':args.new_version,'working':args.working,'started':time.time()})+'\n')
+                'version':args.new_version,'working':args.working,'started':time.time(),
+                'interrupt_consented':args.working=='i' or (confirms and not waits)})+'\n')
             if args.feed:
                 self.header_offers_update(args.new_version)
             transcripts = queued.snapshot_transcripts(self.root,self.root/'records/before/transcripts.json')

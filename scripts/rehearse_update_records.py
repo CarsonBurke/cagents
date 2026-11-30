@@ -1175,7 +1175,9 @@ def console_relaunch(before: dict, after: dict, terminal_id: str) -> bool:
 
 def confirmed_interruption(before: dict, after: dict, key: str) -> bool:
     """A cancelled run needs this rehearsal's consent and exact parent receipt."""
-    if after.get("target",{}).get("working") != "i" or verified_recovery(before,after) is None:
+    target = after.get("target",{})
+    consented = target.get("working") == "i" or target.get("interrupt_consented") is True
+    if not consented or verified_recovery(before,after) is None:
         return False
     old, new = before["agents"][key], after["agents"].get(key,{})
     source = old.get("agent",{}).get("session",{}).get("Chat",{})
@@ -1186,6 +1188,10 @@ def confirmed_interruption(before: dict, after: dict, key: str) -> bool:
                for pane in panes(before).values()
                if pane.get("session_id") == source.get("id") and pane.get("content",{}).get("proof") == before.get("serving")}
     threads.discard(None)
+    # A window can save its Codex card before the thread is named (#5607);
+    # the daemon's own record of the chat names it then.
+    if not threads and source.get("launch",{}).get("session_id"):
+        threads = {source["launch"]["session_id"]}
     if len(threads)!=1:
         return False
     thread = next(iter(threads))
