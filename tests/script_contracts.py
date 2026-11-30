@@ -211,6 +211,8 @@ class RepositoryManifest(unittest.TestCase):
         self.assertIn("provider credential guard", crates)
         self.assertNotIn("cli-only library tests", crates)
         self.assertNotIn("native evidence", crates)
+        self.assertEqual(selected("docs/installation.md"), {"macOS installer publication"})
+        self.assertEqual(selected("docs/development.md", "README.md"), set())
 
 
 class Verification(Tree):
@@ -527,17 +529,18 @@ class Sharding(Tree):
 
 
 class Selection(unittest.TestCase):
-    def test_rust_sources_are_the_only_paths_that_narrow_the_run(self):
+    def test_only_rust_sources_and_markdown_narrow_the_run(self):
         for path in ("src/lib.rs", "src/terminal/ipc.rs", "crates/cagents-ui/src/app.rs", "crates/x/build.rs",
-                     "tests/cli.rs", "tests/support/mod.rs", "vendor/iced-widget/build.rs", "vendor/a/src/b.rs"):
+                     "tests/cli.rs", "tests/support/mod.rs", "examples/demo.rs", "vendor/iced-widget/build.rs", "vendor/a/src/b.rs",
+                     "README.md", "docs/development.md", "vendor/iced-wgpu/README.cagents.md"):
             with self.subTest(path=path):
-                self.assertTrue(contracts.rust_source(path))
-        for path in ("tests/fixtures/protocol.rs", "tests/fixtures/a/b.rs", "build.rs", "examples/demo.rs",
+                self.assertTrue(contracts.narrows(path))
+        for path in ("tests/fixtures/protocol.rs", "tests/fixtures/a/b.rs", "build.rs", "build/stated_version.rs",
                      "src/lib.rs.orig", "src/data.json", "crates/x/Cargo.toml", "vendor/a/Cargo.toml",
-                     "Cargo.lock", "scripts/check-format", "tests/script_contracts.py", "docs/development.md",
-                     "srcx/lib.rs", "a/src/lib.rs"):
+                     "Cargo.lock", "scripts/check-format", "tests/script_contracts.py", "tests/fixtures/notes.md",
+                     "docs/website.png", "srcx/lib.rs", "a/src/lib.rs", "README.md.orig"):
             with self.subTest(path=path):
-                self.assertFalse(contracts.rust_source(path))
+                self.assertFalse(contracts.narrows(path))
 
     def test_globs_span_directories_only_with_a_double_star(self):
         pattern = contracts.glob_pattern
@@ -559,6 +562,7 @@ class Selection(unittest.TestCase):
                 Suite("record", "tests/record.py", sources=("src/persistence.rs",)),
                 Suite("vendor", "tests/vendor.py", sources=("vendor/hooks/build.rs",)),
                 Suite("other", "tests/other.py", sources=("scripts/other",)),
+                Suite("guide", "tests/guide.py", sources=("docs/guide.md",)),
             )),
         )
 
@@ -566,12 +570,12 @@ class Selection(unittest.TestCase):
         jobs, reason = contracts.select(self.jobs(), changed)
         return {job.name: ([suite.name for suite in job.suites], job.shards) for job in jobs}, reason
 
-    def test_every_suite_runs_unless_only_rust_sources_changed(self):
-        everything = {"sharded": (["evidence"], 3), "tooling": (["scan", "record", "vendor", "other"], 1)}
+    def test_every_suite_runs_unless_only_rust_sources_or_markdown_changed(self):
+        everything = {"sharded": (["evidence"], 3), "tooling": (["scan", "record", "vendor", "other", "guide"], 1)}
         for changed, why in ((None, "no pull request change"), ([], "no path changed"),
-                             (["src/lib.rs", "scripts/other"], "scripts/other is not a Rust source"),
-                             (["src/lib.rs", "tests/fixtures/x.rs"], "tests/fixtures/x.rs is not a Rust source"),
-                             (["Cargo.lock"], "Cargo.lock is not a Rust source")):
+                             (["src/lib.rs", "scripts/other"], "scripts/other is neither"),
+                             (["src/lib.rs", "tests/fixtures/x.rs"], "tests/fixtures/x.rs is neither"),
+                             (["Cargo.lock"], "Cargo.lock is neither")):
             with self.subTest(changed=changed):
                 selected, reason = self.selected(changed)
                 self.assertEqual(selected, everything)
@@ -583,12 +587,13 @@ class Selection(unittest.TestCase):
             (["src/persistence.rs"], {"tooling": (["scan", "record"], 1)}),
             (["crates/ui/src/app.rs", "tests/cli.rs"], {"tooling": (["scan"], 1)}),
             (["vendor/hooks/build.rs"], {"tooling": (["vendor"], 1)}),
-            (["tests/cli.rs", "vendor/other/src/lib.rs"], {}),
+            (["docs/guide.md"], {"tooling": (["guide"], 1)}),
+            (["tests/cli.rs", "vendor/other/src/lib.rs", "README.md"], {}),
         ):
             with self.subTest(changed=changed):
                 selected, reason = self.selected(changed)
                 self.assertEqual(selected, expected)
-                self.assertIn("only Rust sources changed", reason)
+                self.assertIn("only Rust sources or Markdown changed", reason)
 
     def test_a_selected_sharded_job_keeps_every_shard_and_an_empty_selection_plans_nothing(self):
         jobs = (Job("sharded", (Suite("evidence", "tests/evidence.py", reads=("src/**.rs",)),), shards=3),)
@@ -683,7 +688,7 @@ class Changes(GitTree):
         names = {name for entry in json.loads(result.stdout) for name in entry["suites"]}
         self.assertIn("provider credential guard", names)
         self.assertNotIn("doctor", names)
-        self.assertRegex(result.stderr, r"^Selected \d+ suites: only Rust sources changed \(3 paths\)")
+        self.assertRegex(result.stderr, r"^Selected \d+ suites: only Rust sources or Markdown changed \(3 paths\)")
         result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "--root", str(repository), "plan"],
                                 capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(result.stdout), contracts.plan())

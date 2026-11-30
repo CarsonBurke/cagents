@@ -10,8 +10,8 @@ older-head applicability case to tolerate.
                     syntax; every problem is reported at once
   plan [--event EVENT] [--base REV]
                     print the CI matrix, one entry per job shard. A pull
-                    request whose change is only Rust sources gets just the
-                    suites that test or read a changed one; any other change,
+                    request whose change is only Rust sources or Markdown gets
+                    just the suites that read a changed file; any other change,
                     event or unknown diff gets every suite. --base previews
                     the selection for HEAD's commits since it left REV
   protocol-base     print the commit the protocol contract compares with
@@ -53,9 +53,9 @@ class Suite:
     syntax: tuple[tuple[str, str], ...] = ()
     isolated: bool = True
     env: tuple[tuple[str, str], ...] = ()
-    # Globs over the checkout's Rust sources the suite reads beyond its
+    # Globs over the Rust sources or Markdown the suite reads beyond its
     # `sources`, such as a scan of every module. A pull request that changes
-    # only Rust sources runs just the suites that read a changed one.
+    # only such files runs just the suites that read a changed one.
     reads: tuple[str, ...] = ()
 
 
@@ -139,10 +139,12 @@ JOBS = (
                       ("bash", "scripts/measure-work-polling"),
                       ("sh", "scripts/run-redraw-latency"))),
         Suite("Cargo artifacts", "tests/cargo_artifacts.py", sources=("scripts/cargo_artifacts.py",)),
+        # Reads every patched vendor's build script or library root.
         Suite("vendored checkout-cache hooks", "tests/checkout_cache_vendor_hooks.py",
               sources=("scripts/qualify-checkout-cache.py", "Cargo.toml", "vendor/iced-widget/build.rs",
                        "vendor/libghostty-vt-sys/build.rs",
-                       "scripts/cargo_artifacts.py")),
+                       "scripts/cargo_artifacts.py"),
+              reads=("vendor/*/build.rs", "vendor/*/src/lib.rs")),
         Suite("lane warnings", "tests/cargo_lane.py", sources=("scripts/cargo-lane", "scripts/cargo_warnings.py")),
         Suite("script contracts", "tests/script_contracts.py", sources=("scripts/script-contracts",)),
         Suite("mise tasks", "tests/mise_tasks.py", sources=("mise.toml", "scripts/main-build-sentinel")),
@@ -212,8 +214,9 @@ JOBS = (
               syntax=(("bash", "scripts/release-github-tags.sh"),)),
         Suite("release archive layouts", "tests/release_editor_archive.py",
               sources=("scripts/publish-release",)),
+        # Builds from the checkout's own commit, reading its protocol version.
         Suite("release artifact smoke", "tests/release_artifact_smoke.py",
-              sources=("scripts/build-release-linux", "scripts/release-build-cache",
+              sources=("scripts/build-release-linux", "src/terminal/ipc.rs", "crates/ceditor/build.rs", "scripts/release-build-cache",
                        "scripts/release-cache-identity", "scripts/cargo-gate-command.py",
                        "tests/fixture_custody.py", "scripts/prepare-release-smoke-rootfs", "scripts/smoke-release-artifacts",
                        "packaging/smoke-release-artifact", "packaging/appimage/prepare-runtime"),
@@ -244,10 +247,10 @@ JOBS = (
         # Reads the whole checkout's source text; compiles nothing.
         Suite("provider credential guard", "tests/check_credential_guard.py",
               sources=("scripts/check-credential-guard", "src/account.rs"),
-              reads=("src/**.rs", "crates/**.rs", "tests/**.rs")),
+              reads=("src/**.rs", "crates/**.rs", "tests/**.rs", "examples/**.rs")),
         # Reads the library's module tree; compiles nothing.
         Suite("cli-only library tests", "tests/check_cli_only_tests.py",
-              sources=("scripts/check-cli-only-tests",), reads=("src/**.rs",)),
+              sources=("scripts/check-cli-only-tests",), reads=("src/**.rs", "tests/**.rs")),
     )),
     # The rehearsal's pure contracts: records, comparison, staging and retry.
     # The desktop, installed archives and a real update run only on fw16 (see
@@ -469,11 +472,12 @@ def plan(jobs=JOBS):
 
 
 # The paths a pull request may change without running every suite: Rust
-# sources, which GitHub CI never compiles. Recorded fixtures are data that
-# suites read, so they are not among them. Any other changed path runs every
-# suite, so a new kind of dependency fails safe.
-RUST_SOURCES = ("src/**.rs", "crates/**.rs", "tests/**.rs", "vendor/**.rs")
-NOT_RUST_SOURCES = ("tests/fixtures/**",)
+# sources, which GitHub CI never compiles, and Markdown. A suite depends on
+# one only by reading it, which it declares in `sources` or `reads`. Recorded
+# fixtures are data that suites read, so they are not among them. Any other
+# changed path runs every suite, so a new kind of dependency fails safe.
+NARROWING = ("src/**.rs", "crates/**.rs", "tests/**.rs", "examples/**.rs", "vendor/**.rs", "**.md")
+NOT_NARROWING = ("tests/fixtures/**",)
 
 
 def glob_pattern(glob):
@@ -487,8 +491,9 @@ def matches(path, globs):
     return any(glob_pattern(glob).fullmatch(path) for glob in globs)
 
 
-def rust_source(path):
-    return matches(path, RUST_SOURCES) and not matches(path, NOT_RUST_SOURCES)
+def narrows(path):
+    """Whether a change to PATH runs only the suites that read it."""
+    return matches(path, NARROWING) and not matches(path, NOT_NARROWING)
 
 
 def affects(suite, path):
@@ -516,24 +521,24 @@ def changed_paths(root, base, merge_base=False):
 def select(jobs, changed):
     """The jobs and suites a change affects, and why.
 
-    Every suite runs unless CHANGED is known, nonempty and only Rust sources;
-    then only the suites that test or read a changed path run, and a job
-    left with none is dropped.
+    Every suite runs unless CHANGED is known, nonempty and only Rust sources
+    or Markdown; then only the suites that test or read a changed path run,
+    and a job left with none is dropped.
     """
     if changed is None:
         return tuple(jobs), "no pull request change to narrow by, so every suite runs"
     if not changed:
         return tuple(jobs), "no path changed, so every suite runs"
-    other = [path for path in changed if not rust_source(path)]
+    other = [path for path in changed if not narrows(path)]
     if other:
-        return tuple(jobs), f"{other[0]} is not a Rust source, so every suite runs"
+        return tuple(jobs), f"{other[0]} is neither a Rust source nor Markdown, so every suite runs"
     selected = []
     for job in jobs:
         suites = tuple(suite for suite in job.suites if any(affects(suite, path) for path in changed))
         if suites:
             selected.append(Job(job.name, suites, job.shards))
     count = sum(len(job.suites) for job in selected)
-    return tuple(selected), (f"only Rust sources changed ({len(changed)} paths), so {count} of "
+    return tuple(selected), (f"only Rust sources or Markdown changed ({len(changed)} paths), so {count} of "
                              f"{sum(len(job.suites) for job in jobs)} suites read one")
 
 

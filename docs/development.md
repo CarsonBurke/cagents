@@ -2151,18 +2151,19 @@ into shards that partition its tests. The `Script contracts` check passes only
 when every job passed.
 
 A pull request whose change is only Rust sources (`.rs` files under `src/`,
-`crates/`, `tests/` or `vendor/`, outside `tests/fixtures/`) runs only the
-suites that test or read one of them; formatting and the protocol checks
-always run. Nothing here compiles Rust, so most suites cannot be affected by
-such a change. A suite reads a Rust source when the file is among its
-`sources`, or matches one of its `reads` globs, which scanning suites such as
-the credential guard declare. Any other changed path, any other event, or a
-diff the plan cannot compute runs every suite, and every `main` push runs them
-all, so a dependency the manifest misses is caught as soon as it merges. When
-a suite starts reading Rust sources, list them in its `sources` or `reads`;
-`verify` refuses a `reads` glob that matches no file. When no suite is
-selected, the suite jobs are skipped and `Script contracts` passes on the
-remaining jobs.
+`crates/`, `tests/`, `examples/` or `vendor/`) or Markdown, outside
+`tests/fixtures/`, runs only the suites that test or read one of them;
+formatting and the protocol checks always run. Nothing here compiles Rust or
+renders documentation, so most suites cannot be affected by such a change. A
+suite reads one of these files when it is among the suite's `sources`, or
+matches one of its `reads` globs, which scanning suites such as the
+credential guard declare. Any other changed path, any other event, or a diff
+the plan cannot compute runs every suite, and every `main` push runs them all,
+so a dependency the manifest misses is caught as soon as it merges. When a
+suite starts reading Rust sources or Markdown from the checkout, directly or
+through Git, list them in its `sources` or `reads`; `verify` refuses a `reads`
+glob that matches no file. When no suite is selected, the suite jobs are
+skipped and `Script contracts` passes on the remaining jobs.
 
 Run the same steps locally:
 
