@@ -898,12 +898,18 @@ LOCAL_DIGESTS = "cagents-offload-digests"
 # read-only layout adapter with the agent, as with the Git ancestry check.
 _companion = Path(__file__).resolve().with_name
 _layout_source = _companion("cargo_build_layout.py").read_text(encoding="utf-8")
+# Starts the agent and arguments `remote_command` encodes; the agent starts
+# itself this way too, so its source is AGENT_SOURCE.
+BOOTSTRAP_CODE = ("import base64, json, sys, zlib; AGENT_SOURCE, sys.argv[1:] = "
+                  "json.loads(zlib.decompress(base64.b64decode(sys.argv[1]))); "
+                  "exec(compile(AGENT_SOURCE, \"cargo-offload\", \"exec\"))")
 REMOTE_AGENT = _companion("git_ancestry.py").read_text(encoding="utf-8") + f'''
 import sys, types
 from pathlib import Path
 layout = types.ModuleType("cargo_build_layout")
 sys.modules[layout.__name__] = layout
 exec(compile({_layout_source!r}, "cargo_build_layout.py", "exec"), layout.__dict__)
+BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
 ''' + r'''
 import base64, fcntl, glob, hashlib, json, marshal, os, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
@@ -1019,6 +1025,10 @@ SLOT_FILLS = 12 * 3600
 INCREMENTAL_BUDGET = 20 * GIB  # INCREMENTAL_GIB on the calling side
 # Below twice the floor, a slot keeps this share of it.
 PRESSED_SHARE = 4
+# With this much more free than its floor, a lease trims alongside the copy
+# of the sources rather than before it: more than one build adds. The
+# variable is for tests standing in for the build host; ssh does not pass it on.
+TRIM_ALONGSIDE = int(os.environ.get("CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES") or 16 * GIB)
 # A compiled unit whose fingerprint no build has read for this long is
 # removed, and Cargo builds it again if a build needs it: old versions and
 # feature sets otherwise stay for good. Not where access times are not kept.
@@ -1190,12 +1200,12 @@ def repair_incremental(slot, build, epoch):
 
 
 def trim(slot, budget, pressed):
-    """Bounds the build output of `slot`, whose lease and `running` lock the
-    caller holds, so no build of its own runs there: keeps the incremental
-    sessions of the crates its builds compiled most recently until they
-    fill `budget` bytes, or a quarter of it when `pressed`, and moves out
-    the rest, and every few hours, or at once when `pressed`, compiled
-    units no build has looked at for days.
+    """Bounds the build output of `slot`, whose lease the caller holds and
+    whose next command starts Cargo only after this, under TRIMMING: keeps
+    the incremental sessions of the crates its builds compiled most recently
+    until they fill `budget` bytes, or a quarter of it when `pressed`, and
+    moves out the rest, and every few hours, or at once when `pressed`,
+    compiled units no build has looked at for days.
     Returns the bytes moved out. A crate whose session a rustc holds stays,
     whatever started it."""
     if pressed:
@@ -1429,6 +1439,19 @@ def evicted_left(slot):
         return bool(os.listdir(os.path.join(slot, "evicted")))
     except OSError:
         return False
+
+
+def start_agent(arguments):
+    """Starts this agent with `arguments` in a session of its own, which
+    outlives this one, at a lower priority than builds."""
+    encoded = base64.b64encode(zlib.compress(json.dumps(
+        [AGENT_SOURCE, [str(argument) for argument in arguments]]).encode(), 6)).decode()
+    lower = [shutil.which("nice") or "nice", "-n", "10"]
+    if shutil.which("ionice"):
+        lower += [shutil.which("ionice"), "-c2", "-n7"]
+    subprocess.Popen([*lower, sys.executable, "-c", BOOTSTRAP_CODE, encoded],
+                     cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def remove_evicted(slots, wait=False):
@@ -1889,6 +1912,8 @@ SLOT_MARK = "CAGENTS_OFFLOAD_SLOT"
 
 
 CHECKOUT_BEFORE = "checkout-before.json"
+# Held while a lease trims its slot alongside the sources' copy; see "lease".
+TRIMMING = "trimming"
 
 def checkout_state(source, skip):
     """Each file and link of the slot's checkout outside the directories in
@@ -1997,6 +2022,11 @@ if command == "lease":
             if granted is not None:
                 record_line(os.path.join(base, "holds.log"),
                             dict(granted, held=round(time.time() - granted["time"], 1)))
+            try:
+                # Should this end between the trim and its removal.
+                remove_evicted(leases[:1])
+            except OSError:
+                pass
         os._exit(0)
     until_closed(release)
     # Waiters line up on a queue lock, and the one at its head takes the
@@ -2205,21 +2235,53 @@ if command == "lease":
     # builds used last within its budget; below twice the floor, so does
     # every slot no lease holds. The removal itself goes on after.
     pressed = free() < pressure_floor(base, floor)
-    if not announced:
-        # Measuring sessions it has not seen before may take a while.
-        slow = threading.Timer(5, say, ("wait", "trim"))
-        slow.daemon = True
-        slow.start()
     trimmed = [slot]
-    try:
-        trim(slot, budget, pressed)
+    # The trim goes on while the caller sends the sources, which it leaves
+    # alone: it holds TRIMMING, and a command starts Cargo only once it has
+    # the lock too. Only near the floor, where whether this build fits
+    # depends on what it moves out, does the lease trim first.
+    trimming = open(os.path.join(slot, TRIMMING), "a")
+    fcntl.flock(trimming, fcntl.LOCK_EX)
+    def trim_mine():
+        # This slot's trim is all Cargo waits for.
+        try:
+            trim(slot, budget, pressed)
+        except OSError:
+            pass
+        finally:
+            fcntl.flock(trimming, fcntl.LOCK_UN)
+    if free() - floor >= TRIM_ALONGSIDE:
         if pressed:
-            trimmed += [other for other, _ in trim_free(base, budget, floor, mine=slot)]
-    except OSError:
-        pass
-    if not announced:
-        slow.cancel()
-        slow.join()
+            # In a session of its own, which passes over this slot: this
+            # lease may end, with a short build, well before every other
+            # slot is trimmed.
+            try:
+                start_agent(["trim-free", base, budget, floor])
+            except Exception:
+                pass  # The next lease trims them.
+        def trim_alongside():
+            try:
+                trim_mine()
+                remove_evicted([slot])
+            except Exception:
+                pass  # The next lease trims again.
+        threading.Thread(target=trim_alongside, daemon=True).start()
+        trimmed = []
+    else:
+        if not announced:
+            # Measuring sessions it has not seen before may take a while.
+            slow = threading.Timer(5, say, ("wait", "trim"))
+            slow.daemon = True
+            slow.start()
+        trim_mine()
+        if pressed:
+            try:
+                trimmed += [other for other, _ in trim_free(base, budget, floor, mine=slot)]
+            except OSError:
+                pass
+        if not announced:
+            slow.cancel()
+            slow.join()
     if free() < floor:
         # What it moved out may be enough.
         say("wait")
@@ -2423,6 +2485,12 @@ elif command == "written":
         pass
     print(json.dumps(written))
 
+elif command == "trim-free":
+    # Trims the slots no lease holds under `base`, of one repository, and
+    # removes what it moved out: a lease far enough above the floor starts
+    # this alongside its build. Bytes, not GiB.
+    remove_evicted([slot for slot, _ in trim_free(base, int(sys.argv[3]), int(sys.argv[4]))])
+
 elif command == "trim":
     # Trims the slots no lease holds, of every repository under `base`, the
     # offload root, for scripts/build-disk-guard: the most incremental state
@@ -2516,6 +2584,9 @@ elif command in ("run", "run-client"):
     running = open(os.path.join(base, "running"), "a")
     fcntl.flock(running, fcntl.LOCK_EX)
     require_generation(base, request.get("generation"), request.get("operation"))
+    # Its lease's trim of the build output ends before Cargo starts.
+    with open(os.path.join(base, TRIMMING), "a") as trimming:
+        fcntl.flock(trimming, fcntl.LOCK_SH)
     os.chdir(os.path.join(base, "src", directory))
     environment = dict(os.environ, **environment)
     # Temporary files go in a directory of this slot's own, rather than in
@@ -2674,9 +2745,7 @@ def remote_payload(encoded):
     return json.loads(zlib.decompress(base64.b64decode(encoded)))
 
 
-BOOTSTRAP = ("'import base64, json, sys, zlib; code, sys.argv[1:] = "
-             "json.loads(zlib.decompress(base64.b64decode(sys.argv[1]))); "
-             "exec(compile(code, \"cargo-offload\", \"exec\"))'")
+BOOTSTRAP = f"'{BOOTSTRAP_CODE}'"
 
 
 # ssh binds a build's connection at ControlPath plus a 17-byte suffix while
@@ -4148,7 +4217,8 @@ def main(arguments):
         os.closerange(3, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
         budget = positive(os.environ, "CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB", INCREMENTAL_GIB, least=0)
         sys.argv = ["cargo-offload", "trim", root, str(budget), *arguments[1:]]
-        exec(compile(REMOTE_AGENT, "cargo-offload", "exec"), {"__name__": "cargo-offload-agent"})
+        exec(compile(REMOTE_AGENT, "cargo-offload", "exec"),
+             {"__name__": "cargo-offload-agent", "AGENT_SOURCE": REMOTE_AGENT})
         return 0
     # The gate passes on where it found builds go, so this cannot decide
     # otherwise, such as when a slow name lookup ends differently, and exit

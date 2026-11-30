@@ -1434,8 +1434,13 @@ build and 68–74 s for the library tests, against 54–79 s, 104–145 s and
 166–217 s with `CARGO_INCREMENTAL=0`.
 Measuring a full slot's sessions takes 1–2 seconds. Rustc gives each finalized
 session a new name, so the lease can look up sessions it has already measured
-in the slot's `incremental-sizes` file. A lease that takes over 5 seconds says
-it is trimming the slot.
+in the slot's `incremental-sizes` file. With at least 16 GiB free beyond the
+floor, the lease trims its slot while the caller sends the sources, and the
+command starts Cargo only once that trim has ended (the slot's `trimming`
+lock); below twice the floor, a process of its own, which outlasts a short
+build, trims the other free slots meanwhile.
+Nearer the floor it trims first, as whether the build fits depends on it; a
+lease that then takes over 5 seconds says it is trimming the slot.
 
 Before each Cargo command under the slot's running lock, the gate checks the
 incremental state in its configured build directory. Rust 1.93 can overwrite
