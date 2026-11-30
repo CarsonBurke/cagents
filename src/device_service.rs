@@ -2843,6 +2843,94 @@ pub fn request_for_reader(operation: Operation) -> Result<Reply, String> {
     )
 }
 
+/// Why a read sent to the selected daemon brought back no answer.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadFailure {
+    /// The connection to the device ended before it answered: SSH dropped
+    /// it, this computer could not keep it open, or the device's daemon went
+    /// away. A read may be sent again.
+    Disconnected {
+        device: String,
+        /// What the transport reported, for a log rather than a person.
+        detail: String,
+    },
+    /// The daemon's answer, or a failure that sending again would repeat.
+    Failed(String),
+}
+
+#[cfg(feature = "ui")]
+impl std::fmt::Display for ReadFailure {
+    /// Lower case, to follow a colon, as Git's and the filesystem's do.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disconnected { device, .. } => {
+                write!(formatter, "lost the connection to {device}")
+            }
+            Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
+#[cfg(feature = "ui")]
+impl From<String> for ReadFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+/// Whether `error` means the connection ended rather than the daemon
+/// answering: a closed or reset stream, or a bridge socket nothing accepts on.
+#[cfg(feature = "ui")]
+fn connection_lost(error: &crate::control::ControlError) -> bool {
+    error.is_connection_closed() || matches!(error, crate::control::ControlError::Connect(_))
+}
+
+#[cfg(feature = "ui")]
+fn read_failure(error: crate::control::ControlError) -> ReadFailure {
+    read_failure_from(
+        crate::device::selected().map(|device| device.name.as_str()),
+        crate::device::newest_stream_diagnostic,
+        error,
+    )
+}
+
+/// A lost connection is only a lost device connection in a device window;
+/// this computer's own daemon keeps its own words. The details add what SSH
+/// said, which names the cause, such as a refused connection or SSH that
+/// could not start, where the client saw only its connection close.
+#[cfg(feature = "ui")]
+fn read_failure_from(
+    device: Option<&str>,
+    diagnostic: impl FnOnce() -> Option<String>,
+    error: crate::control::ControlError,
+) -> ReadFailure {
+    match device {
+        Some(device) if connection_lost(&error) => ReadFailure::Disconnected {
+            device: device.to_owned(),
+            detail: match diagnostic() {
+                Some(diagnostic) => format!("{error}\n{diagnostic}"),
+                None => error.to_string(),
+            },
+        },
+        _ => ReadFailure::Failed(reader_message(error)),
+    }
+}
+
+/// [`request_for_reader`] that tells a lost device connection from the
+/// device's answer, so a read can be sent again and the loss said plainly.
+#[cfg(feature = "ui")]
+pub fn request_read(operation: Operation) -> Result<Reply, ReadFailure> {
+    request_described(
+        operation,
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        read_failure,
+    )
+}
+
 /// [`request`] for a caller that leaves its state as it was, and says so,
 /// when the daemon was too busy to admit the operation.
 #[cfg(feature = "ui")]
@@ -2866,14 +2954,14 @@ fn ready_client() -> Result<crate::control::ControlClient, ReadyError> {
         .map_err(|error| ready_error(error, crate::device::is_remote()))
 }
 
-/// A device's protocol refusal stays typed so it can say which side to
-/// update. This computer's own daemon keeps its rebuild guidance.
+/// A device's connection failure stays typed, so a caller can say which
+/// side to update or that the connection was lost. This computer's own
+/// daemon keeps its rebuild guidance.
 fn ready_error(error: crate::terminal::HostedTerminalStartError, remote: bool) -> ReadyError {
     use crate::terminal::HostedTerminalStartError;
     match error {
-        HostedTerminalStartError::Connect(
-            error @ crate::control::ControlError::UnsupportedVersion { .. },
-        ) => ReadyError::Control(error),
+        // Transparent, so a caller that only words the error sees the same.
+        HostedTerminalStartError::Connect(error) => ReadyError::Control(error),
         HostedTerminalStartError::HostIncompatible { actual } if remote => {
             ReadyError::Control(crate::control::ControlError::UnsupportedVersion { actual })
         }
@@ -2953,12 +3041,7 @@ fn connect_described<E: From<String>>(
     // Presence, including an empty/invalid capability, must never become User
     // startup or scope. Use the same captured authority after resolving a socket.
     let mut client = if authority.token().is_some() || no_start {
-        crate::control::ControlClient::connect(&selected_socket()?).map_err(
-            |error| match error {
-                error @ crate::control::ControlError::UnsupportedVersion { .. } => describe(error),
-                error => E::from(error.to_string()),
-            },
-        )?
+        crate::control::ControlClient::connect(&selected_socket()?).map_err(&mut describe)?
     } else {
         ready_client().map_err(|error| match error {
             ReadyError::Control(error) => describe(error),

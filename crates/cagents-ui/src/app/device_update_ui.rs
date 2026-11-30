@@ -469,7 +469,7 @@ fn update_device(device: &str, mut progress: impl FnMut(String)) -> Result<Succe
     let executable = crate::companion::Product::Cli
         .beside_current()
         .map_err(|error| failure(error.to_string()))?;
-    let mut child = std::process::Command::new(executable)
+    let mut child = crate::descriptor_limit::companion(executable)
         .args(["--json", "device", "update", device, "--yes"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

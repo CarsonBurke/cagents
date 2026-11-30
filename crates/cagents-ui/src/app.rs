@@ -5289,7 +5289,7 @@ pub enum Message {
     DeviceProjectLoaded {
         project_id: ProjectId,
         generation: u64,
-        result: Result<crate::device_service::Navigation, String>,
+        result: Result<crate::device_service::Navigation, crate::device_service::ReadFailure>,
     },
     RepositoryLoaded {
         open_cards: bool,
@@ -6904,11 +6904,7 @@ impl Cagents {
         kind: Option<ProjectKind>,
     ) -> Task<Message> {
         if crate::device::is_remote() {
-            let project_id = project_id.unwrap_or_default();
-            self.repository_load_sequence = self.repository_load_sequence.wrapping_add(1);
-            let generation = self.repository_load_sequence;
-            self.repository_generations.insert(project_id, generation);
-            return self.device_project_read_task(path, project_id, generation, kind);
+            return self.device_project_load_task(path, project_id.unwrap_or_default(), kind);
         }
         let project_id = project_id.unwrap_or_default();
         if open_cards && let Ok(repository) = crate::workspace_model::canonical_repository(&path) {

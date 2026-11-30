@@ -156,7 +156,7 @@ fn open_here(device: &str, slot: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     // Naming this computer skips the record, so it can go once the window
     // is on its way.
-    std::process::Command::new(launcher)
+    crate::descriptor_limit::companion(launcher)
         .args(["--device", "local", "ui", "--window"])
         .arg(origin.as_deref().unwrap_or(crate::instance::PRIMARY_WINDOW))
         .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)

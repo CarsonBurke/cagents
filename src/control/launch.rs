@@ -163,6 +163,7 @@ pub fn spawn_ui_process(command: &mut Command) -> io::Result<Option<String>> {
     unsafe {
         command.pre_exec(crate::daemon::seal_inherited_descriptors);
     }
+    crate::descriptor_limit::inherit(command);
     let mut child = command.spawn()?;
     let mut stdout = child.stdout.take();
     let result = stdout

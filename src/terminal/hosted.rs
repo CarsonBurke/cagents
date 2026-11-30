@@ -2050,6 +2050,7 @@ fn spawn_daemon(
     unsafe {
         command.pre_exec(crate::daemon::seal_inherited_descriptors);
     }
+    crate::descriptor_limit::inherit(&mut command);
     crate::instance::inherit_daemon_fence(&mut command)?;
     crate::daemon::lease_handoff::inherit_target_daemon_lease(&mut command)?;
     command.spawn()

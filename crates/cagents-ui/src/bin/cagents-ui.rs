@@ -1039,7 +1039,7 @@ fn relaunch() -> Result<(), String> {
             launcher.display()
         ));
     }
-    std::process::Command::new(launcher)
+    cagents::descriptor_limit::companion(launcher)
         .arg("ui")
         .env_remove(cagents::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(cagents::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)

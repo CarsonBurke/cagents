@@ -592,6 +592,14 @@ impl Cagents {
         self.refresh_ui.reconcile_deadline(needed);
     }
 
+    /// Whether `project` is read on its schedule though not selected: not
+    /// one that cannot be read, except one that lost its connection to the
+    /// device, which is read again, with the schedule's failure backoff, so
+    /// it recovers once the device can be reached.
+    pub(super) fn refreshes_in_background(&self, project: &SidebarProject) -> bool {
+        project.unreachable.is_none() || self.device_ui.disconnected.contains_key(&project.id)
+    }
+
     /// Compute the next selected/other project poll without turning a
     /// not-yet-due project into a fixed app tick. Local windows poll GitHub;
     /// device windows use the same scheduler to reload their daemon catalog.
@@ -627,7 +635,7 @@ impl Cagents {
         });
         for project in self.sidebar_model.projects.iter().filter(|project| {
             Some(project.id) != selected
-                && project.unreachable.is_none()
+                && self.refreshes_in_background(project)
                 && (remote || project.kind == ProjectKind::Git)
         }) {
             let interval = if remote || project.has_open_pull_request() {
@@ -705,13 +713,16 @@ impl Cagents {
             self.refresh_ui
                 .schedule
                 .retain(|id| projects.iter().any(|project| project.id == id));
+            self.device_ui
+                .disconnected
+                .retain(|id, _| projects.iter().any(|project| project.id == *id));
             let selected = sidebar::selected_project(&self.sidebar_model, &self.sidebar_state)
                 .map(|project| project.id);
             let target = self.refresh_ui.schedule.next(
                 selected,
                 projects
                     .iter()
-                    .filter(|project| project.unreachable.is_none())
+                    .filter(|project| self.refreshes_in_background(project))
                     .map(|project| (project.id, ACTIVE_PROJECT_INTERVAL)),
                 &self.refresh_ui.projects,
                 regained_focus,
