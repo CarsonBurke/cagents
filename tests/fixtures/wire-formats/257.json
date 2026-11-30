@@ -1679,6 +1679,17 @@
               ]
             ]
           }
+        ],
+        [
+          "SuspendForUpdate",
+          {
+            "Struct": [
+              [
+                "chat",
+                "Bytes"
+              ]
+            ]
+          }
         ]
       ]
     },

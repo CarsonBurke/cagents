@@ -452,7 +452,19 @@ fn issue(
             fence(client, consent, deadline)?;
             observed.observe_run(&directory(client, deadline)?)?;
             let guarded = matches!(command, Command::Interrupt) && observed.activity.atomic_parent;
-            let operation = if guarded {
+            // A source that can suspend a turn for the update keeps the
+            // prompts queued behind an agent's run and records why it
+            // stopped, where an owner's interrupt would withdraw them. Its
+            // provider also refuses to stop a background child the review
+            // did not cover, whoever owns the conversation.
+            let suspended = matches!(command, Command::Interrupt)
+                && client.protocol() >= crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL;
+            let operation = if suspended {
+                ClientRequest::Agent {
+                    authority: agent_execution::Authority::default(),
+                    operation: agent_execution::Operation::SuspendForUpdate { chat: *id },
+                }
+            } else if guarded {
                 let run = observed
                     .run
                     .as_ref()
@@ -473,8 +485,9 @@ fn issue(
                 }
             };
             match request(client, operation, deadline)? {
-                ServerResponse::Accepted if !guarded => (),
-                ServerResponse::Agent(agent_execution::Reply::Requests(_)) if guarded => (),
+                ServerResponse::Accepted if !guarded && !suspended => (),
+                ServerResponse::Agent(agent_execution::Reply::Requests(_))
+                    if guarded || suspended => {}
                 _ => {
                     return Err(invalid(
                         "The source did not accept the reviewed interruption",
@@ -603,7 +616,17 @@ mod tests {
         writer: &mut impl std::io::Write,
         value: &T,
     ) -> Result<(), crate::terminal_ipc::FrameError> {
-        crate::terminal_ipc::encoding_for(156, || crate::terminal_ipc::write_frame(writer, value))
+        write_frame_at(156, writer, value)
+    }
+
+    fn write_frame_at<T: serde::Serialize>(
+        protocol: u16,
+        writer: &mut impl std::io::Write,
+        value: &T,
+    ) -> Result<(), crate::terminal_ipc::FrameError> {
+        crate::terminal_ipc::encoding_for(protocol, || {
+            crate::terminal_ipc::write_frame(writer, value)
+        })
     }
 
     /// Runs a fake protocol 156 source on its own thread, reading the client's
@@ -611,7 +634,14 @@ mod tests {
     fn spawn_source<R: Send + 'static>(
         source: impl FnOnce() -> R + Send + 'static,
     ) -> thread::JoinHandle<R> {
-        thread::spawn(move || crate::terminal_ipc::decoding_from(156, source))
+        spawn_source_at(156, source)
+    }
+
+    fn spawn_source_at<R: Send + 'static>(
+        protocol: u16,
+        source: impl FnOnce() -> R + Send + 'static,
+    ) -> thread::JoinHandle<R> {
+        thread::spawn(move || crate::terminal_ipc::decoding_from(protocol, source))
     }
 
     fn fixture() -> (Session, impact::DaemonImpact, directory::Entry) {
@@ -738,7 +768,20 @@ mod tests {
         assert_quiescence(true, false);
     }
 
+    /// A source that can suspend an agent's run for the update is asked to,
+    /// so the prompts queued behind the run stay queued; an owner's
+    /// interrupt, which withdraws them, is never sent.
+    #[test]
+    fn a_suspending_source_stops_agent_runs_for_the_update_and_keeps_their_queue() {
+        assert_quiescence_at(false, true, crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL);
+    }
+
     fn assert_quiescence(known_blocked: bool, queued: bool) {
+        assert_quiescence_at(known_blocked, queued, 156);
+    }
+
+    fn assert_quiescence_at(known_blocked: bool, queued: bool, protocol: u16) {
+        let suspends = protocol >= crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL;
         let (session, mut daemon, entry) = fixture();
         if known_blocked {
             daemon.sessions.push(impact::SessionImpact {
@@ -763,7 +806,7 @@ mod tests {
         let source = session.clone();
         let impact = daemon.clone();
         let late_run = RunId::new();
-        let server = spawn_source(move || {
+        let server = spawn_source_at(protocol, move || {
             while let Some(envelope) = read_frame::<ClientEnvelope>(&mut server_stream).unwrap() {
                 let phase = server_phase.load(Ordering::SeqCst);
                 let response = match envelope.request {
@@ -798,9 +841,17 @@ mod tests {
                     ClientRequest::ChatCommand {
                         chat_id,
                         command: Command::Interrupt,
-                    } if chat_id == source.id => {
+                    } if chat_id == source.id && !suspends => {
                         server_commands.fetch_add(1, Ordering::SeqCst);
                         ServerResponse::Accepted
+                    }
+                    ClientRequest::Agent {
+                        authority,
+                        operation: agent_execution::Operation::SuspendForUpdate { chat },
+                    } if suspends && chat == source.id => {
+                        assert!(authority.token().is_none());
+                        server_commands.fetch_add(1, Ordering::SeqCst);
+                        ServerResponse::Agent(agent_execution::Reply::Requests(Vec::new()))
                     }
                     ClientRequest::ChatRead {
                         chat_id,
@@ -834,10 +885,11 @@ mod tests {
                     }
                     other => panic!("unexpected or work-starting request: {other:?}"),
                 };
-                write_frame(
+                write_frame_at(
+                    protocol,
                     &mut server_stream,
                     &ServerEnvelope {
-                        version: 156,
+                        version: protocol,
                         request_id: Some(envelope.request_id),
                         proof: proof.clone(),
                         message: ServerMessage::Response { response },
@@ -848,7 +900,7 @@ mod tests {
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut client =
-            ControlClient::from_stream_at_source_protocol(stream, deadline, 156).unwrap();
+            ControlClient::from_stream_at_source_protocol(stream, deadline, protocol).unwrap();
         let mut observations = begin_with(&mut client, &daemon, deadline).unwrap();
         assert_eq!(commands.load(Ordering::SeqCst), 1);
         assert_eq!(

@@ -2357,11 +2357,12 @@ fn process_admitted_request(
                     false,
                 ));
             }
-            let (terminals, chats) = super::state::prepare_preserving_upgrade(
-                host,
-                current.capability,
-                relaunch_agents,
-            )?;
+            let carried = super::state::update::mark_carried_agent_runs(host, &current)?;
+            let (terminals, chats) =
+                super::state::prepare_preserving_upgrade(host, current.capability, relaunch_agents)
+                    .inspect_err(|_| {
+                        super::state::update::clear_carried_agent_runs(host, &carried)
+                    })?;
             Ok((
                 ServerResponse::UpgradePrepared { terminals, chats },
                 Vec::new(),

@@ -1,7 +1,7 @@
 use super::*;
-use crate::host::model::AgentRunUpdateRisk;
+use crate::host::model::{AgentRunUpdateRisk, UpdateSuspension};
 use crate::update::impact::{
-    DaemonImpact, Disposition, Policy, SessionCause, SessionImpact, SessionKind,
+    DaemonImpact, Disposition, Policy, QueuedPrompts, SessionCause, SessionImpact, SessionKind,
 };
 use sha2::{Digest, Sha256};
 
@@ -147,6 +147,66 @@ pub(in crate::host) fn inspect(
     }
     impact.blockers.extend(blockers);
     Ok(impact)
+}
+
+/// Records, before the source prepares, each agent run the confirmed impact
+/// warned about: a turn this update carries to the next daemon, or one still
+/// unsettled, whose outcome no daemon will be able to record. Whichever daemon
+/// serves next then settles it as the update's and goes on to the prompts
+/// queued behind it. Returns the runs, so a refused preparation can withdraw
+/// the marks while this daemon keeps serving them.
+pub(in crate::host) fn mark_carried_agent_runs(
+    host: &SharedHost,
+    impact: &DaemonImpact,
+) -> Result<Vec<crate::model::RunId>, ProtocolError> {
+    let Some(registry) = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .execution_registry
+        .clone()
+    else {
+        return Ok(Vec::new());
+    };
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let at_risk = registry
+        .agent_runs_at_risk_on_restart()
+        .map_err(upgrade_error)?;
+    // Only a conversation that keeps running carries its turn; the update
+    // stops the process of any other.
+    let runs: Vec<_> = impact
+        .sessions
+        .iter()
+        .filter(|item| item.kind == SessionKind::NativeChat && item.reason.unconfirmed_agent_run())
+        .filter_map(|item| {
+            let suspension = if item.disposition == Disposition::Continues {
+                UpdateSuspension::Carried
+            } else {
+                UpdateSuspension::Stopped
+            };
+            Some((at_risk.get(&item.id)?, suspension))
+        })
+        .flat_map(|(risk, suspension)| risk.runs.iter().map(move |run| (*run, suspension)))
+        .collect();
+    registry
+        .mark_update_carried_runs(&runs, crate::chat::now_ms().unwrap_or(0))
+        .map_err(upgrade_error)
+}
+
+/// Withdraws [`mark_carried_agent_runs`]' marks after a refused preparation.
+pub(in crate::host) fn clear_carried_agent_runs(host: &SharedHost, runs: &[crate::model::RunId]) {
+    let registry = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .execution_registry
+        .clone();
+    if let Some(registry) = registry
+        && let Err(error) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_update_carried_runs(runs)
+    {
+        tracing::warn!(%error, "a refused update left its marks on agent runs it carried");
+    }
 }
 
 fn mark_ready_queue(item: &mut SessionImpact) {
@@ -345,8 +405,14 @@ impl HostState {
                         return None;
                     }
                 }
+                // This daemon suspends a run for the update rather than
+                // interrupting it, so the prompts queued behind it are kept.
                 Some(SessionCause::AgentRunUnconfirmed {
-                    queued_prompts: risk.queued_prompts,
+                    queued_prompts: if risk.queued_prompts {
+                        QueuedPrompts::Kept
+                    } else {
+                        QueuedPrompts::None
+                    },
                 })
             };
             let (disposition, reason) = if record.returning_terminal {

@@ -809,6 +809,7 @@ mod tests {
                 "agent_run_continuations",
                 "browser_owners",
                 "browser_closes",
+                "agent_run_update_suspensions",
             ] {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
             }

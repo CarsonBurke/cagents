@@ -57,6 +57,7 @@ const QUEUED_PROMPTS_READY: &str =
 const AGENT_RUN_UNCONFIRMED: &str = "Updating now ends this agent's run with an unknown outcome.";
 const AGENT_RUN_UNCONFIRMED_WITH_QUEUE: &str =
     "Updating now ends this agent's run with an unknown outcome and leaves queued prompts unsent.";
+const AGENT_RUN_SUSPENDED_WITH_QUEUE: &str = "Updating now ends this agent's run with an unknown outcome; its queued prompts are kept for after the update.";
 
 /// The reason for an update disposition. The existing wire and on-disk review
 /// records store text, so their fixed messages are decoded at this boundary.
@@ -73,8 +74,22 @@ pub enum SessionCause {
     UnrecordedConversation,
     TerminalCannotCarry,
     PairedTerminalCannotCarry,
-    AgentRunUnconfirmed { queued_prompts: bool },
+    AgentRunUnconfirmed { queued_prompts: QueuedPrompts },
     Detail(String),
+}
+
+/// What an update that stops an agent's run does to the prompts queued behind
+/// it. The source daemon reports this, since it decides how the run stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedPrompts {
+    None,
+    /// A source before [`crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL`]
+    /// interrupts a run as its owner would, which some providers answer by
+    /// withdrawing the prompts queued behind it.
+    Withdrawable,
+    /// The source suspends the run for the update and keeps its queue, which
+    /// whichever daemon serves next sends in order.
+    Kept,
 }
 
 impl SessionCause {
@@ -90,12 +105,11 @@ impl SessionCause {
             Self::UnrecordedConversation => UNRECORDED_CONVERSATION,
             Self::TerminalCannotCarry => TERMINAL_CANNOT_CARRY,
             Self::PairedTerminalCannotCarry => PAIRED_TERMINAL_CANNOT_CARRY,
-            Self::AgentRunUnconfirmed {
-                queued_prompts: false,
-            } => AGENT_RUN_UNCONFIRMED,
-            Self::AgentRunUnconfirmed {
-                queued_prompts: true,
-            } => AGENT_RUN_UNCONFIRMED_WITH_QUEUE,
+            Self::AgentRunUnconfirmed { queued_prompts } => match queued_prompts {
+                QueuedPrompts::None => AGENT_RUN_UNCONFIRMED,
+                QueuedPrompts::Withdrawable => AGENT_RUN_UNCONFIRMED_WITH_QUEUE,
+                QueuedPrompts::Kept => AGENT_RUN_SUSPENDED_WITH_QUEUE,
+            },
             Self::Detail(text) => text,
         }
     }
@@ -105,20 +119,20 @@ impl SessionCause {
     }
 
     fn permits_agent_run_warning(&self, observed: &Self) -> bool {
-        match observed {
-            Self::AgentRunUnconfirmed {
-                queued_prompts: true,
-            } => {
-                matches!(
-                    self,
-                    Self::AgentRunUnconfirmed {
-                        queued_prompts: true
-                    }
-                )
-            }
-            Self::AgentRunUnconfirmed {
-                queued_prompts: false,
-            } => self.unconfirmed_agent_run(),
+        // A warning about a queue covers a gentler one, never a harsher one.
+        let severity = |queue: QueuedPrompts| match queue {
+            QueuedPrompts::None => 0,
+            QueuedPrompts::Kept => 1,
+            QueuedPrompts::Withdrawable => 2,
+        };
+        match (self, observed) {
+            (
+                Self::AgentRunUnconfirmed { queued_prompts },
+                Self::AgentRunUnconfirmed {
+                    queued_prompts: observed,
+                },
+            ) => severity(*queued_prompts) >= severity(*observed),
+            (_, Self::AgentRunUnconfirmed { .. }) => false,
             _ => true,
         }
     }
@@ -138,10 +152,13 @@ impl From<String> for SessionCause {
             TERMINAL_CANNOT_CARRY => Self::TerminalCannotCarry,
             PAIRED_TERMINAL_CANNOT_CARRY => Self::PairedTerminalCannotCarry,
             AGENT_RUN_UNCONFIRMED => Self::AgentRunUnconfirmed {
-                queued_prompts: false,
+                queued_prompts: QueuedPrompts::None,
             },
             AGENT_RUN_UNCONFIRMED_WITH_QUEUE => Self::AgentRunUnconfirmed {
-                queued_prompts: true,
+                queued_prompts: QueuedPrompts::Withdrawable,
+            },
+            AGENT_RUN_SUSPENDED_WITH_QUEUE => Self::AgentRunUnconfirmed {
+                queued_prompts: QueuedPrompts::Kept,
             },
             _ => Self::Detail(text),
         }
@@ -305,14 +322,15 @@ impl SessionImpact {
                 " Updating ends"
             });
             reason.push_str(" this agent’s current run as stopped");
-            // A provider whose interrupt also stops background agents is
-            // interrupted as its owner would, which withdraws the prompts
-            // queued behind the run; other providers keep them (#5571).
-            // Messages other agents sent arrive after the update either way.
-            reason.push_str(if queued_prompts {
-                " and can withdraw the prompts queued behind it, unsent; messages from other agents are still sent after the update."
-            } else {
-                "; the agent takes new prompts after the update."
+            // An older source interrupts the run as its owner would, which
+            // withdraws the prompts queued behind it where the provider's
+            // interrupt also stops background agents; a current one suspends
+            // the run and keeps them (#5571). Messages other agents sent
+            // arrive after the update either way.
+            reason.push_str(match queued_prompts {
+                QueuedPrompts::None => "; the agent takes new prompts after the update.",
+                QueuedPrompts::Withdrawable => " and can withdraw the prompts queued behind it, unsent; messages from other agents are still sent after the update.",
+                QueuedPrompts::Kept => "; the prompts queued behind it are kept and sent after the update, in order.",
             });
         }
         SessionReview {
@@ -600,13 +618,19 @@ pub(super) mod tests {
             (
                 AGENT_RUN_UNCONFIRMED,
                 SessionCause::AgentRunUnconfirmed {
-                    queued_prompts: false,
+                    queued_prompts: QueuedPrompts::None,
                 },
             ),
             (
                 AGENT_RUN_UNCONFIRMED_WITH_QUEUE,
                 SessionCause::AgentRunUnconfirmed {
-                    queued_prompts: true,
+                    queued_prompts: QueuedPrompts::Withdrawable,
+                },
+            ),
+            (
+                AGENT_RUN_SUSPENDED_WITH_QUEUE,
+                SessionCause::AgentRunUnconfirmed {
+                    queued_prompts: QueuedPrompts::Kept,
                 },
             ),
             (
@@ -757,20 +781,32 @@ pub(super) mod tests {
         ordinary.sessions[0].disposition = Disposition::Interrupted;
         let mut run = ordinary.clone();
         run.sessions[0].reason = SessionCause::AgentRunUnconfirmed {
-            queued_prompts: false,
+            queued_prompts: QueuedPrompts::None,
         };
         let mut queued = run.clone();
         queued.sessions[0].reason = SessionCause::AgentRunUnconfirmed {
-            queued_prompts: true,
+            queued_prompts: QueuedPrompts::Withdrawable,
+        };
+
+        let mut kept = run.clone();
+        kept.sessions[0].reason = SessionCause::AgentRunUnconfirmed {
+            queued_prompts: QueuedPrompts::Kept,
         };
 
         let ordinary = preview_with_daemon(ordinary);
         let run = preview_with_daemon(run);
+        let kept = preview_with_daemon(kept);
         let mut queued = preview_with_daemon(queued);
         assert!(!ordinary.preserves_consent(&run));
         assert!(!run.preserves_consent(&queued));
         assert!(queued.preserves_consent(&run));
         assert!(run.preserves_consent(&ordinary));
+        // A kept queue is news to someone warned only about the run, and no
+        // cover for prompts the update could withdraw.
+        assert!(!run.preserves_consent(&kept));
+        assert!(kept.preserves_consent(&run));
+        assert!(!kept.preserves_consent(&queued));
+        assert!(queued.preserves_consent(&kept));
 
         // A person who chose to wait can keep waiting after a prompt queues.
         let mut still_working = run;

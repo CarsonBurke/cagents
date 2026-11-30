@@ -745,6 +745,19 @@ pub enum Operation {
         agent: AgentId,
         interrupted: RunId,
     },
+    /// Stop the turn under way in conversation `chat` for a confirmed
+    /// update, whoever owns it. The provider refuses if a background
+    /// subagent is still running, which the update stops first on its own.
+    /// When an agent's run is under way there, unlike `Control::Interrupt`
+    /// every prompt queued behind it stays queued for after the update, and
+    /// the run is recorded as the update's before its turn stops, so the
+    /// agent goes on to its queue even if the daemon stops before the
+    /// provider confirms the turn's end. Only the person's own update may
+    /// ask, while it holds new turns. Since protocol
+    /// [`crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL`].
+    SuspendForUpdate {
+        chat: TerminalId,
+    },
 }
 
 /// What became of a prompt accepted for an existing agent.

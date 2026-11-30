@@ -2195,8 +2195,10 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
         NativeContinuity::ReconnectOnly
     );
     use crate::update::impact::Disposition;
-    verify_agent_run_warning(&host, &root, ids[retained], Disposition::Continues, &[]);
-    let (agent, queued) = verify_agent_run_warning(
+    let (_, _, drain) =
+        verify_agent_run_warning(&host, &root, ids[retained], Disposition::Continues, &[]);
+    drop(drain);
+    let (agent, queued, drain) = verify_agent_run_warning(
         &host,
         &root,
         ids[restarted],
@@ -2221,6 +2223,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
     ));
     super::super::finish_chat_shutdown(&host).unwrap();
     drop(host);
+    drop(drain);
     let store = || Store::discover().unwrap();
     let checkpoint = store().load().unwrap().unwrap();
     assert_eq!(checkpoint.phase, Phase::Ready);
@@ -2312,10 +2315,11 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
     assert_eq!(
         delivered.lines().collect::<Vec<_>>(),
         [
-            format!("{restarted} first accepted message"),
-            format!("{restarted} second accepted message"),
+            format!("{restarted} {FIRST_MESSAGE}"),
+            format!("{restarted} {QUEUED_PROMPT}"),
+            format!("{restarted} {SECOND_MESSAGE}"),
         ],
-        "the restored provider must get each message once, on the exact conversation and in order",
+        "the restored provider must get each queued prompt and message once, on the exact conversation and in order",
     );
     drop(courier);
     // The two that failed were stopped, down to the stalled server, and are
@@ -2476,6 +2480,8 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
 const HELD_PROMPT: &str = "Work until this test interrupts the turn";
 const FIRST_MESSAGE: &str = "first accepted message";
 const SECOND_MESSAGE: &str = "second accepted message";
+/// A prompt the person queued behind the run the update stops.
+const QUEUED_PROMPT: &str = "queued direct prompt";
 
 fn verify_agent_run_warning(
     host: &SharedHost,
@@ -2483,7 +2489,11 @@ fn verify_agent_run_warning(
     id: TerminalId,
     disposition: crate::update::impact::Disposition,
     messages: &[&str],
-) -> (crate::model::AgentId, Vec<crate::model::RunId>) {
+) -> (
+    crate::model::AgentId,
+    Vec<crate::model::RunId>,
+    crate::instance::UpdateDrain,
+) {
     use super::super::agent_execution as execution;
     use crate::agent_execution::{
         Authority, Destination, HostedSession, Origin, Spec, Start, State, Submit, Surface, Target,
@@ -2525,17 +2535,14 @@ fn verify_agent_run_warning(
         .unwrap();
     let agent = accepted.agent.id;
     let run = accepted.run.id;
-    let handle = {
+    {
         let mut state = host.lock().unwrap();
-        let record = &state.chats[&id];
-        let session = HostedSession::Chat(record.session.clone());
-        let handle = record.handle.clone();
+        let session = HostedSession::Chat(state.chats[&id].session.clone());
         registry.reserve_agent_launch(agent, &session).unwrap();
         registry.bind_agent(agent, None, session).unwrap();
         accepted.agent = registry.agent(agent).unwrap();
         state.install_model(registry);
-        handle
-    };
+    }
     let registry = execution::registry(host).unwrap();
     let state = || registry.lock().unwrap().agent_run(run).unwrap().state;
     execution::dispatch_accepted(host, accepted).unwrap();
@@ -2544,9 +2551,28 @@ fn verify_agent_run_warning(
         "the original turn did not start",
     );
 
+    // With messages queued, the person also queues a prompt of their own
+    // between them, which the update must keep as it keeps the messages.
+    let direct = |body: &str| {
+        let (accepted, start) = execution::prompt(
+            host,
+            &Authority::default(),
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: body.into(),
+                idempotency_key: format!("queued-prompt-{id}"),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(matches!(start, Start::Queued { .. }), "{start:?}");
+        accepted.run.id
+    };
     let queued: Vec<_> = messages
         .iter()
-        .map(|&body| {
+        .enumerate()
+        .flat_map(|(index, &body)| {
             let handed = execution::mailbox::hand(
                 host,
                 &Authority::default(),
@@ -2569,11 +2595,11 @@ fn verify_agent_run_warning(
                 );
             };
             assert!(registry.lock().unwrap().agent_run_is_queued(run).unwrap());
-            run
+            std::iter::once(run).chain((index == 0).then(|| direct(QUEUED_PROMPT)))
         })
         .collect();
 
-    use crate::update::impact::{Disposition, Policy, SessionCause};
+    use crate::update::impact::{Disposition, Policy, QueuedPrompts, SessionCause};
     let idle_disposition = if disposition == Disposition::Interrupted {
         Disposition::WaitsForIdle
     } else {
@@ -2587,23 +2613,56 @@ fn verify_agent_run_warning(
         assert!(!impact.blocked(), "{impact:?}");
         let session = impact.sessions.iter().find(|item| item.id == id).unwrap();
         assert_eq!(session.disposition, expected);
+        let queued_prompts = if messages.is_empty() {
+            QueuedPrompts::None
+        } else {
+            QueuedPrompts::Kept
+        };
         assert_eq!(
             session.reason,
-            SessionCause::AgentRunUnconfirmed {
-                queued_prompts: false
-            }
+            SessionCause::AgentRunUnconfirmed { queued_prompts }
         );
         let reason = session.review().reason;
         assert!(reason.contains("current run as stopped"), "{reason}");
-        assert!(!reason.contains("queued prompts"), "{reason}");
+        assert_eq!(
+            reason.contains(
+                "the prompts queued behind it are kept and sent after the update, in order"
+            ),
+            !messages.is_empty(),
+            "{reason}"
+        );
     }
-    // Interrupt the exact active run. The held message runs stay unclaimed.
-    handle.interrupt_run(run).unwrap();
+    // Only an update the person confirmed suspends a run for it.
+    let suspend = || {
+        execution::process(
+            host,
+            Authority::default(),
+            crate::agent_execution::Operation::SuspendForUpdate { chat: id },
+        )
+    };
+    let refused = suspend().unwrap_err();
+    assert!(refused.contains("No confirmed update"), "{refused}");
+    assert_eq!(state(), State::Running);
+    // The update stops the exact active run as its worker does, and keeps
+    // every prompt and message queued behind it for the next daemon.
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    assert!(matches!(
+        suspend().unwrap(),
+        crate::agent_execution::Reply::Requests(requests) if requests.is_empty()
+    ));
     wait_until(
         || state() == State::Cancelled,
         "the provider did not confirm interruption",
     );
-    (agent, queued)
+    let stopped = registry.lock().unwrap().agent_run(run).unwrap();
+    assert_eq!(
+        stopped.result.diagnostic.as_deref(),
+        Some(crate::host::model::STOPPED_FOR_UPDATE)
+    );
+    for run in &queued {
+        assert!(registry.lock().unwrap().agent_run_is_queued(*run).unwrap());
+    }
+    (agent, queued, drain)
 }
 
 #[cfg(target_os = "linux")]
@@ -3120,7 +3179,7 @@ fn provider() {
                             .append(true)
                             .open(root.join("queued-provider-inputs"))
                             .unwrap();
-                        let mut bodies = [FIRST_MESSAGE, SECOND_MESSAGE]
+                        let mut bodies = [FIRST_MESSAGE, SECOND_MESSAGE, QUEUED_PROMPT]
                             .into_iter()
                             .filter(|body| text.contains(body));
                         let body = bodies.next().expect("one accepted message per prompt");

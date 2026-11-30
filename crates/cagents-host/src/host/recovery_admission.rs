@@ -274,6 +274,7 @@ fn agent_access(operation: &AgentOperation) -> Access<'static> {
         | O::Send(_)
         | O::Prompt { .. }
         | O::ContinueInterrupted { .. }
+        | O::SuspendForUpdate { .. }
         | O::Deliver(_)
         | O::Resume(_)
         | O::Compact(_)

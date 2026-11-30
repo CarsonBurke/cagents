@@ -238,6 +238,9 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon reads an update's suspension of a run as the
+            // run it left running, and recovery settles it as interrupted.
+            40 => super::execution::downgrade_update_suspensions(&tx)?,
             // An older daemon has no agent browser panes; their panes stay,
             // the person's.
             39 => tx
@@ -448,6 +451,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static THIRTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static THIRTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static THIRTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -477,6 +481,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         37 => &THIRTY_SEVEN,
         38 => &THIRTY_EIGHT,
         39 => &THIRTY_NINE,
+        40 => &FORTY,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1423,8 +1428,9 @@ mod tests {
             // indexes for mailbox run receipts and unfinished runs. Schema 32
             // keeps automation attention resolution outside the bounded audit.
             // Schema 35 records later chat replacements in a separate table.
-            // Schema 38 indexes consoles by provider session ID, and schema
-            // 39 records agent browser panes.
+            // Schema 38 indexes consoles by provider session ID, schema 39
+            // records agent browser panes, and schema 40 records the agent
+            // runs an update stops or carries.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1446,6 +1452,8 @@ mod tests {
                 "agent_runs_unfinished_by_agent",
                 "agent_consoles_by_provider_id",
                 "agent_run_continuations",
+                "agent_run_update_suspensions",
+                "agent_run_update_suspension_ends",
                 "automation_attention_resolution",
                 "session_lineage_predecessors",
                 "project_order",
@@ -1482,6 +1490,7 @@ mod tests {
                 "agent_run_continuations",
                 "browser_owners",
                 "browser_closes",
+                "agent_run_update_suspensions",
             ] {
                 assert_eq!(
                     registry
@@ -1852,7 +1861,7 @@ mod tests {
         let _clear = Clear;
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

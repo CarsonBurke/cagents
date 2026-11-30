@@ -1578,6 +1578,10 @@ impl ControlClient {
                     },
                     ..
                 }
+                | ClientRequest::Agent {
+                    operation: crate::agent_execution::Operation::SuspendForUpdate { .. },
+                    ..
+                }
         ) {
             return Err(ControlError::Configure(io::Error::other(
                 "Unqualified update quiescence operation",

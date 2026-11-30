@@ -1159,7 +1159,11 @@ mod tests {
     fn a_new_interruption_warning_renews_the_nonce_and_keeps_the_idle_approval() {
         let mut current = working_preview();
         let mut review = Review::new(impact::Policy::WhenIdle, current.clone(), Approval::Granted);
-        for queued_prompts in [false, true] {
+        for queued_prompts in [
+            impact::QueuedPrompts::None,
+            impact::QueuedPrompts::Kept,
+            impact::QueuedPrompts::Withdrawable,
+        ] {
             let before = review.nonce.clone();
             current.daemon.as_mut().unwrap().sessions[0].reason =
                 impact::SessionCause::AgentRunUnconfirmed { queued_prompts };
@@ -1170,7 +1174,7 @@ mod tests {
         let warned = review.nonce.clone();
         current.daemon.as_mut().unwrap().sessions[0].reason =
             impact::SessionCause::AgentRunUnconfirmed {
-                queued_prompts: false,
+                queued_prompts: impact::QueuedPrompts::None,
             };
         review.observe(current);
         assert_eq!(review.nonce, warned);
@@ -1684,7 +1688,7 @@ mod tests {
             let mut current = previous.clone();
             current.daemon.as_mut().unwrap().sessions[0].reason =
                 impact::SessionCause::AgentRunUnconfirmed {
-                    queued_prompts: true,
+                    queued_prompts: impact::QueuedPrompts::Withdrawable,
                 };
             let mut first = true;
             wait_approved(&path, &mut job(&path), false, previous, |policy| {
@@ -1801,13 +1805,13 @@ mod tests {
         let mut before = working_preview();
         before.daemon.as_mut().unwrap().sessions[0].reason =
             impact::SessionCause::AgentRunUnconfirmed {
-                queued_prompts: false,
+                queued_prompts: impact::QueuedPrompts::None,
             };
         let mut after = super::super::review::interruption_review(&before);
         assert!(interruption_preserves_review(&before, &after));
         after.daemon.as_mut().unwrap().sessions[0].reason =
             impact::SessionCause::AgentRunUnconfirmed {
-                queued_prompts: true,
+                queued_prompts: impact::QueuedPrompts::Withdrawable,
             };
         assert!(!interruption_preserves_review(&before, &after));
     }
