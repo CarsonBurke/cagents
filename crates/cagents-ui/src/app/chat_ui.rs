@@ -390,6 +390,25 @@ pub enum Removal {
     Pointer,
 }
 
+/// A picker whose result rows send typed text to its search field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchPicker {
+    Subagent,
+    Model,
+    Account,
+}
+
+impl SearchPicker {
+    /// The control id of this picker's search field.
+    pub(super) fn search_control(self) -> &'static str {
+        match self {
+            Self::Subagent => "chat-subagent-search",
+            Self::Model => "chat-model-search",
+            Self::Account => ACCOUNT_SEARCH_CONTROL,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Action {
     PreparationAvailable,
@@ -556,8 +575,12 @@ pub enum Action {
     /// subagents the strip counts.
     SubagentChooser(Target, child_navigation::Section),
     SubagentQuery(Target, String),
-    /// Text typed on one of the chooser's rows, which goes on searching.
-    SubagentType(Target, String),
+    /// Text typed on one of an open picker's rows, which goes on searching
+    /// in that picker's own field.
+    SearchType(Target, SearchPicker, String),
+    /// The account picker's search took focus by a click, so the arrows'
+    /// walk starts again from it.
+    SearchFocused(Target),
     /// The chooser's list moved to this offset, in a viewport this tall.
     SubagentScroll(Target, f32, f32),
     /// The pointer came over the strip of subagent tabs, or left it.
@@ -1140,7 +1163,8 @@ impl Action {
             Self::SubagentPicker(..) => "SubagentPicker",
             Self::SubagentChooser(..) => "SubagentChooser",
             Self::SubagentQuery(..) => "SubagentQuery",
-            Self::SubagentType(..) => "SubagentType",
+            Self::SearchType(..) => "SearchType",
+            Self::SearchFocused(..) => "SearchFocused",
             Self::SubagentScroll(..) => "SubagentScroll",
             Self::SubagentStripHover(..) => "SubagentStripHover",
             Self::ToggleFailure(..) => "ToggleFailure",
@@ -8730,11 +8754,11 @@ impl Runtime {
     /// The named control that should receive the keyboard for this card.
     pub(super) fn focus_control(&self) -> &'static str {
         if self.child_picker.is_some() {
-            "chat-subagent-search"
+            SearchPicker::Subagent.search_control()
         } else if self.model_picker.is_some() {
-            "chat-model-search"
+            SearchPicker::Model.search_control()
         } else if self.account_picker && self.account_query.is_some() {
-            ACCOUNT_SEARCH_CONTROL
+            SearchPicker::Account.search_control()
         } else {
             "chat-composer"
         }
@@ -19485,18 +19509,48 @@ impl Cagents {
                     .map(cosmic::Action::App);
                 }
             }
-            Action::SubagentType(target, text) => {
-                if let Some(query) = self
-                    .chat_runtime_mut(target)
-                    .and_then(|runtime| runtime.child_picker.as_ref())
-                    .map(|picker| format!("{}{text}", picker.query))
+            Action::SearchType(target, picker, text) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                let extended = |query: &str| format!("{query}{text}");
+                // The picker whose row had the keyboard, not whichever open
+                // picker would take focus first: a letter typed on an account
+                // row stays in the account search even with the subagent
+                // chooser also open.
+                let query = match picker {
+                    SearchPicker::Subagent => runtime
+                        .child_picker
+                        .as_ref()
+                        .map(|picker| Action::SubagentQuery(target, extended(&picker.query))),
+                    SearchPicker::Model => runtime
+                        .model_picker
+                        .as_ref()
+                        .map(|picker| Action::ModelQuery(target, extended(&picker.query))),
+                    SearchPicker::Account => runtime
+                        .account_query
+                        .as_deref()
+                        .filter(|_| runtime.account_picker)
+                        .map(|query| Action::AccountQuery(target, extended(query))),
+                };
+                let Some(query) = query else {
+                    return Task::none();
+                };
+                // The keyboard goes back to the field it typed into, with its
+                // cursor after the new text, so the next letters land there.
+                let search = card_control_id(target.card, picker.search_control());
+                runtime.picker_focus = 0;
+                return Task::batch([
+                    self.handle_chat_ui(query),
+                    widget::text_input::focus(search.clone()).map(cosmic::Action::App),
+                    widget::text_input::move_cursor_to_end(search).map(cosmic::Action::App),
+                ]);
+            }
+            Action::SearchFocused(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && runtime.account_picker
                 {
-                    let search = card_control_id(target.card, "chat-subagent-search");
-                    return Task::batch([
-                        self.handle_chat_ui(Action::SubagentQuery(target, query)),
-                        widget::text_input::focus(search.clone()).map(cosmic::Action::App),
-                        widget::text_input::move_cursor_to_end(search).map(cosmic::Action::App),
-                    ]);
+                    runtime.picker_focus = 0;
                 }
             }
             Action::SubagentStripHover(target, over) => {

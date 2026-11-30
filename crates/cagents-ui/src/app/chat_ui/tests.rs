@@ -7477,6 +7477,235 @@ fn a_long_account_choice_searches_and_walks_its_matches() {
     assert_eq!(chat_runtime(&app, card).account_query.as_deref(), Some(""));
 }
 
+/// Letters typed while a result row has focus go on searching in the
+/// picker's field, and clicking back into the field starts the arrows' walk
+/// from it again, in the account picker and the model picker alike (#5618).
+#[test]
+fn typing_on_a_picker_row_searches_and_a_clicked_search_restarts_the_walk() {
+    use crate::workspace_widget::GlobalShortcut;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for (key, label) in ["Work", "Side project", "Team billing", "Projects"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = app
+            .account_ui
+            .add_managed_fixture(Provider::Codex, 5000 + key as u128);
+        app.account_ui.set_fixture_label(&id, Some(label));
+    }
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    drop(app.open_chat_control(GlobalShortcut::ChatAccount));
+    let down = permission_key(
+        keyboard::key::Named::ArrowDown,
+        keyboard::Modifiers::empty(),
+    );
+    assert!(app.chat_picker_key(&down).is_some());
+    assert!(app.chat_picker_key(&down).is_some());
+    assert_eq!(chat_runtime(&app, card).picker_focus, 2);
+
+    let search = card_control_id(card, ACCOUNT_SEARCH_CONTROL);
+    let typed = app.handle_chat_ui(Action::SearchType(
+        target,
+        SearchPicker::Account,
+        "te".into(),
+    ));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.account_query.as_deref(), Some("te"));
+    assert_eq!(
+        runtime.picker_focus, 0,
+        "the walk starts again from the search"
+    );
+    assert_eq!(
+        task_focuses(typed, &search),
+        (true, false),
+        "the keyboard goes back to the search"
+    );
+    drop(app.handle_chat_ui(Action::SearchType(
+        target,
+        SearchPicker::Account,
+        "am".into(),
+    )));
+    assert_eq!(
+        chat_runtime(&app, card).account_query.as_deref(),
+        Some("team"),
+        "later letters follow on"
+    );
+
+    // Arrowing into the list, then clicking the search, leaves the next Down
+    // on the first match rather than past it.
+    drop(app.handle_chat_ui(Action::AccountQuery(target, String::new())));
+    assert!(app.chat_picker_key(&down).is_some());
+    assert!(app.chat_picker_key(&down).is_some());
+    drop(app.handle_chat_ui(Action::SearchFocused(target)));
+    assert_eq!(chat_runtime(&app, card).picker_focus, 0);
+    assert!(app.chat_picker_key(&down).is_some());
+    assert_eq!(chat_runtime(&app, card).picker_focus, 1);
+
+    // The model picker's rows search its own field.
+    drop(app.handle_chat_ui(Action::AccountPicker(target, false)));
+    drop(app.handle_chat_ui(Action::ModelPicker(target, true)));
+    let typed = app.handle_chat_ui(Action::SearchType(target, SearchPicker::Model, "op".into()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime
+            .model_picker
+            .as_ref()
+            .map(|picker| picker.query.as_str()),
+        Some("op")
+    );
+    assert_eq!(
+        runtime.account_query, None,
+        "the closed picker is untouched"
+    );
+    assert_eq!(
+        task_focuses(typed, &card_control_id(card, "chat-model-search")),
+        (true, false)
+    );
+}
+
+/// The search a letter typed on `row` asks for, once the rendered `element`
+/// gives that row the keyboard: what each picker's rows are wrapped in, not
+/// only what the action does once sent.
+pub(super) fn typed_on_row(
+    element: Element<'_, Message>,
+    row: widget::Id,
+    text: &str,
+) -> Vec<(SearchPicker, String)> {
+    use iced::advanced::{clipboard, widget::operation::focusable};
+    use iced::runtime::user_interface::{Cache, UserInterface};
+    let mut renderer = crate::app::tests::headless_renderer();
+    let mut ui = UserInterface::build(
+        element,
+        iced::Size::new(1200.0, 900.0),
+        Cache::default(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    ui.update(
+        &[],
+        iced::mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    ui.operate(&renderer, &mut focusable::focus::<()>(row));
+    let key = keyboard::Key::Character(text.into());
+    ui.update(
+        &[iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some(text.into()),
+            repeat: false,
+        })],
+        iced::mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    messages
+        .into_iter()
+        .filter_map(|message| match message {
+            Message::ChatUi(Action::SearchType(_, picker, text)) => Some((picker, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The account and model pickers, as drawn, send a letter typed on one of
+/// their rows to their own search (#5618).
+#[test]
+fn rendered_account_and_model_rows_send_typing_to_their_search() {
+    use crate::workspace_widget::GlobalShortcut;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for key in 0..4 {
+        app.account_ui
+            .add_managed_fixture(Provider::Codex, 5000 + key as u128);
+    }
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    drop(app.open_chat_control(GlobalShortcut::ChatAccount));
+    assert!(chat_runtime(&app, card).account_query.is_some());
+    assert_eq!(
+        typed_on_row(
+            app.card_view(card, true, false),
+            card_control_id(card, "chat-account-choice-1"),
+            "w",
+        ),
+        [(SearchPicker::Account, "w".to_owned())]
+    );
+
+    drop(app.handle_chat_ui(Action::AccountPicker(target, false)));
+    drop(app.handle_chat_ui(Action::ModelPicker(target, true)));
+    assert_eq!(
+        typed_on_row(
+            app.card_view(card, true, false),
+            card_control_id(card, "chat-model-choice-Codex-default"),
+            "o",
+        ),
+        [(SearchPicker::Model, "o".to_owned())]
+    );
+}
+
+/// Typing goes to the picker whose row had the keyboard, even with the
+/// subagent chooser open too, whose search would otherwise take focus first.
+#[test]
+fn typing_searches_the_picker_it_was_typed_in() {
+    use crate::workspace_widget::GlobalShortcut;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for key in 0..4 {
+        app.account_ui
+            .add_managed_fixture(Provider::Codex, 5000 + key as u128);
+    }
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    drop(app.open_chat_control(GlobalShortcut::ChatAccount));
+    {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.child_picker = Some(runtime.child_picker_for_now());
+    }
+
+    let typed = app.handle_chat_ui(Action::SearchType(
+        target,
+        SearchPicker::Account,
+        "w".into(),
+    ));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.account_query.as_deref(), Some("w"));
+    assert_eq!(runtime.child_picker.as_ref().unwrap().query, "");
+    assert_eq!(
+        task_focuses(typed, &card_control_id(card, ACCOUNT_SEARCH_CONTROL)),
+        (true, false)
+    );
+
+    let typed = app.handle_chat_ui(Action::SearchType(
+        target,
+        SearchPicker::Subagent,
+        "r".into(),
+    ));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.child_picker.as_ref().unwrap().query, "r");
+    assert_eq!(runtime.account_query.as_deref(), Some("w"));
+    assert_eq!(
+        task_focuses(typed, &card_control_id(card, "chat-subagent-search")),
+        (true, false)
+    );
+
+    // A picker that has closed takes nothing.
+    drop(app.handle_chat_ui(Action::AccountPicker(target, false)));
+    drop(app.handle_chat_ui(Action::SearchType(
+        target,
+        SearchPicker::Account,
+        "x".into(),
+    )));
+    assert_eq!(chat_runtime(&app, card).account_query, None);
+}
+
 /// A handful of accounts reads at a glance, with no search before it.
 #[test]
 fn a_short_account_choice_has_no_search() {

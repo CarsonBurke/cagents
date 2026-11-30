@@ -1026,20 +1026,14 @@ impl Runtime {
             ));
         }
         // A letter typed on a row goes on searching, as it would in the field.
-        let list = crate::interaction::focused_key(
+        let list = crate::interaction::type_to_search(
             crate::interaction::keyed_list_rows(list),
-            move |event| match event {
-                iced::keyboard::Event::KeyPressed {
-                    text: Some(text),
-                    modifiers,
-                    ..
-                } if !(modifiers.control() || modifiers.alt() || modifiers.logo())
-                    && text.chars().all(|letter| !letter.is_control())
-                    && !text.trim().is_empty() =>
-                {
-                    Some(action(Action::SubagentType(target, text.to_string())))
-                }
-                _ => None,
+            move |text| {
+                action(Action::SearchType(
+                    target,
+                    super::SearchPicker::Subagent,
+                    text,
+                ))
             },
         );
         let header = widget::column::with_children(vec![
@@ -1416,6 +1410,26 @@ mod tests {
         assert_eq!(
             Runtime::selected_task(&children[0]),
             Some(children[0].description.as_str()),
+        );
+    }
+
+    /// The chooser, as drawn, sends a letter typed on one of its rows to its
+    /// own search (#5618).
+    #[test]
+    fn a_letter_typed_on_a_chooser_row_searches() {
+        use chat::ToolStatus::*;
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents =
+            vec![named("live", "Explore", Running, false)];
+        runtime.child_picker = Some(runtime.child_picker_for_now());
+        let card = runtime.target.card;
+        assert_eq!(
+            super::super::tests::typed_on_row(
+                runtime.child_picker_view().expect("an open chooser"),
+                card_control_id(card, "chat-subagent-live"),
+                "e",
+            ),
+            [(super::super::SearchPicker::Subagent, "e".to_owned())]
         );
     }
 
