@@ -283,9 +283,19 @@ width×height+left+top in its pixels:
 | `accounts` | The Accounts page in the right half | 1328x1610+1858+100 |
 | `agents` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1250x1060+528+100 |
 | `agents-terminal` | The same chat switched to its terminal | 1240x800+528+140 |
-| `review` | The work account's chat, with source control and the diff of `src/api.rs` beside it | 2310x1216+886+88 |
-| `editor` | The same chat, with `src/api.rs` open in the editor | 2400x1263+528+88 |
+| `review` | feat-webhook-retries' working-tree diff of `src/api.rs` filling the workspace, with source control beside it | 3092x1858+104+90 |
+| `editor` | The same file open in the editor, with source control beside it | 3092x1858+104+90 |
 | `worktrees` | The Work board filling the window | 2668x1404+528+88 |
+| `compare-claude-chat` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1330x1856+522+90 |
+| `compare-claude-terminal` | The same chat switched to its terminal | 1330x800+522+90 |
+| `compare-claude-chat-mobile` | The chat after `scripts/native-evidence nested niri msg action set-column-width 534` narrows the window | 840x1850+100+90 |
+| `compare-claude-terminal-mobile` | Its terminal in the same narrowed window | 840x740+100+90 |
+| `worktrees-pane` | The Worktrees pane (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) beside feat-webhook-retries' source control | 1530x1858+1652+90 |
+| `cli` | A terminal in acme-api after `cagents ls` and `cagents agent spawn --wait`, run in `env PS1='$ ' bash --norc` | 2310x1420+104+142 |
+| `devices` | The status bar's device menu open | 780x390+2420+1610 |
+| `account-picker` | A new chat in feat-webhook-retries with its account picker open (<kbd>Ctrl</kbd>+<kbd>A</kbd>) | 1248x460+1852+1480 |
+| `sidebar-attention` | The Projects sidebar with its attention filter (the bell) on | 520x1320+0+90 |
+| `terminals` | After `terminals` and `terminal-agents` (below), the billing-service channel's two agent terminals | 3200x1944+0+0 |
 
 Take both themes of a scene in the same session, one shot straight after the
 other, and move the pointer off every control first, so neither frame has a
@@ -298,6 +308,15 @@ can't confirm its saved session, so switch **App theme** in Settings for that
 scene instead. A few things only settle after a step of their own:
 
 - The accounts linked by `live` appear after the first relaunch.
+- For `terminals`, run `tests/fixtures/website-scene.sh terminals` instead of
+  `live`, open the **Cut the invoice export's memory** channel in
+  billing-service, open two terminals in it with
+  <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>, and run
+  `tests/fixtures/website-scene.sh terminal-agents`, which starts Claude Code
+  in one and Codex in the other. A terminal started from the CLI is a pane of
+  no channel, so the agents are typed into shells the channel already holds.
+  Switch **App theme** in Settings between the frames: a relaunch would end
+  the agents' turns.
 - Reset times count down, so press each account's refresh button just before
   each accounts shot.
 - Take the Work board in a session of its own, running
