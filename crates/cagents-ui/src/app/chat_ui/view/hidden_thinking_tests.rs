@@ -2,7 +2,8 @@
 
 use super::figure_tests::{texts, view};
 use super::*;
-use iced::advanced::{Layout, layout, widget::Tree};
+use crate::app::chat_ui::test_support::operated;
+use iced::advanced::{layout, widget::Tree};
 use iced::{Rectangle, Size};
 
 fn stamped(
@@ -216,10 +217,7 @@ fn placed_texts(runtime: &Runtime, tree: &mut Option<Tree>) -> Vec<(String, f32,
         element
             .as_widget_mut()
             .layout(tree, &renderer, &layout::Limits::new(Size::ZERO, size));
-    let mut placed = Placed(Vec::new());
-    element
-        .as_widget_mut()
-        .operate(tree, Layout::new(&node), &renderer, &mut placed);
+    let placed = operated(&mut element, tree, &node, &renderer, Placed(Vec::new()));
     placed.0
 }
 

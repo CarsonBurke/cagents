@@ -4,6 +4,7 @@
 //! goes to whatever holds the keyboard.
 use super::super::tests::{chat_runtime, draft_chat, live_chat, task_focuses};
 use super::*;
+use crate::app::chat_ui::test_support::{PlacedTexts, laid_out, operated, texts};
 use crate::app::dialog_ui::tests::{key_control, key_press};
 use images::{Gallery, ViewerHost, viewer_focus};
 use keyboard::key::Named;
@@ -677,8 +678,7 @@ fn the_viewer_holds_the_transcript_area_and_keeps_the_composer_in_place() {
 /// which is how the app's key handler knows to leave the viewer open.
 #[test]
 fn the_image_menu_claims_the_escape_that_closes_it() {
-    use iced::advanced::layout::{Layout, Limits};
-    use iced::advanced::widget::Tree;
+    use iced::advanced::layout::Layout;
     use iced::advanced::{Shell, clipboard, mouse};
     let (mut runtime, _handle) = super::tests::furnished_runtime();
     let images = show_images(&mut runtime, 1);
@@ -687,12 +687,7 @@ fn the_image_menu_claims_the_escape_that_closes_it() {
     let window = iced::Size::new(900.0, 700.0);
     let viewport = iced::Rectangle::with_size(window);
     let mut element = gallery.pane_view(runtime.target, window.width, 0.0);
-    let mut tree = Tree::new(&element);
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &Limits::new(iced::Size::ZERO, window),
-    );
+    let (mut tree, node) = laid_out(&mut element, &renderer, window);
     let pointer = mouse::Cursor::Available(viewport.center());
     let mut send = |element: &mut Element<'_, Message>, event: iced::Event| {
         let mut messages = Vec::new();
@@ -764,8 +759,7 @@ fn switching_to_a_subagent_closes_the_viewer_of_its_parent() {
 /// the window, and that dialog answers Escape itself.
 #[test]
 fn a_device_file_opens_as_a_dialog_that_escape_closes() {
-    use iced::advanced::layout::{Layout, Limits};
-    use iced::advanced::widget::Tree;
+    use iced::advanced::layout::Layout;
     use iced::advanced::{Shell, clipboard, mouse};
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.chat_ui.image_dialog = Some(Gallery::file(
@@ -778,12 +772,7 @@ fn a_device_file_opens_as_a_dialog_that_escape_closes() {
     let window = iced::Size::new(900.0, 700.0);
     let viewport = iced::Rectangle::with_size(window);
     let mut element = app.chat_ui.image_dialog.as_ref().unwrap().dialog_view();
-    let mut tree = Tree::new(&element);
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &Limits::new(iced::Size::ZERO, window),
-    );
+    let (mut tree, node) = laid_out(&mut element, &renderer, window);
     let mut messages = Vec::new();
     let mut shell = Shell::new(&mut messages);
     element.as_widget_mut().update(
@@ -813,20 +802,6 @@ fn a_device_file_opens_as_a_dialog_that_escape_closes() {
 /// does, so Close is never under the toggle.
 #[test]
 fn the_toolbar_clears_the_inspector_toggle() {
-    use iced::advanced::widget::{Operation, Tree, operation::Focusable};
-    use iced::advanced::{Layout, layout::Limits};
-    struct Texts(Vec<(iced::Rectangle, String)>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn container(&mut self, _: Option<&widget::Id>, _: iced::Rectangle) {}
-        fn focusable(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, _: &mut dyn Focusable) {
-        }
-        fn text(&mut self, _: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
-            self.0.push((bounds, text.to_owned()));
-        }
-    }
     let (mut runtime, _handle) = super::tests::furnished_runtime();
     let images = show_images(&mut runtime, 2);
     let gallery = Gallery::new(&runtime, &images[0].0).unwrap();
@@ -834,20 +809,18 @@ fn the_toolbar_clears_the_inspector_toggle() {
     let clearance = crate::app::pane_inspector::TOGGLE_CLEARANCE;
     let width = 640.0;
     let mut element = gallery.pane_view(runtime.target, width, clearance);
-    let mut tree = Tree::new(&element);
-    let node = element.as_widget_mut().layout(
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 600.0));
+    let texts = operated(
+        &mut element,
         &mut tree,
+        &node,
         &renderer,
-        &Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)),
+        PlacedTexts::default(),
     );
-    let mut texts = Texts(Vec::new());
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
-    let (open, _) = texts
+    let (_, open) = texts
         .0
         .iter()
-        .find(|(_, text)| text == "Open externally")
+        .find(|(text, _)| text == "Open externally")
         .expect("the wide toolbar names its commands");
     // Close follows the last named command on the toolbar's row, and the
     // row ends where the clearance begins.
@@ -902,44 +875,21 @@ fn a_picture_of_another_gallery_stays_out_of_the_viewer() {
 /// between arrows that could never be pressed; a gallery of two counts them.
 #[test]
 fn a_lone_picture_draws_no_gallery_counter() {
-    use iced::advanced::widget::{Operation, Tree, operation::Focusable};
-    use iced::advanced::{Layout, layout::Limits};
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn container(&mut self, _: Option<&widget::Id>, _: iced::Rectangle) {}
-        fn focusable(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, _: &mut dyn Focusable) {
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-    }
-    let texts = |count: u8| {
+    let drawn = |count: u8| {
         let (mut runtime, _handle) = super::tests::furnished_runtime();
         let images = show_images(&mut runtime, count);
         let gallery = Gallery::new(&runtime, &images[0].0).unwrap();
-        let renderer = crate::app::tests::headless_renderer();
-        let mut element = gallery.pane_view(runtime.target, 640.0, 0.0);
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &Limits::new(iced::Size::ZERO, iced::Size::new(640.0, 600.0)),
-        );
-        let mut texts = Texts(Vec::new());
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
-        texts.0
+        texts(
+            &mut gallery.pane_view(runtime.target, 640.0, 0.0),
+            iced::Size::new(640.0, 600.0),
+        )
     };
-    let lone = texts(1);
+    let lone = drawn(1);
     assert!(
         lone.iter().any(|text| text == "Open externally"),
         "{lone:?}"
     );
     assert!(!lone.iter().any(|text| text.contains(" / ")), "{lone:?}");
-    let pair = texts(2);
+    let pair = drawn(2);
     assert!(pair.iter().any(|text| text == "1 / 2"), "{pair:?}");
 }

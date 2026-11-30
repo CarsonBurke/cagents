@@ -1608,7 +1608,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::app) mod tests {
     use super::*;
 
     #[test]
@@ -3456,8 +3456,9 @@ mod tests {
         assert_eq!((prose.anchor, prose.end), (0, 0));
     }
 
+    /// A clipboard holding one text.
     #[derive(Default)]
-    struct ClipboardText(String);
+    pub(in crate::app) struct ClipboardText(pub(in crate::app) String);
     impl Clipboard for ClipboardText {
         fn read(&self, _: iced::advanced::clipboard::Kind) -> Option<String> {
             Some(self.0.clone())
@@ -3466,7 +3467,8 @@ mod tests {
             self.0 = contents;
         }
     }
-    fn command(key: &str) -> Event {
+    /// `key` pressed with the platform's command modifier.
+    pub(in crate::app) fn command(key: &str) -> Event {
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Character(key.into()),
             modified_key: keyboard::Key::Character(key.into()),

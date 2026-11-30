@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::chat_ui::test_support::{operated, texts};
 use iced::advanced::{
     Layout, Shell, clipboard, layout, mouse,
     widget::{Operation, Tree, operation::Focusable},
@@ -90,10 +91,7 @@ fn click_prompt(renderer: &cosmic::Renderer, runtime: &Runtime, item: &chat::Ite
         renderer,
         &layout::Limits::new(Size::ZERO, viewport.size()),
     );
-    let mut prompt = Prompt::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), renderer, &mut prompt);
+    let prompt = operated(&mut element, &mut tree, &node, renderer, Prompt::default());
     // The preview button hugs its rendered image. The message-copy footer is
     // a compact icon button, smaller than any fixture image.
     let previews: Vec<_> = prompt
@@ -486,26 +484,10 @@ fn an_image_attachment_is_named_by_its_reference_and_its_source() {
     assert_eq!(attachment_title(&file), "notes.txt");
     assert_eq!(attachment_source(&file), None);
 
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, value: &str) {
-            self.0.push(value.to_owned());
-        }
-    }
-    let renderer = crate::app::tests::headless_renderer();
     let attachments = [pasted, file];
     let mut row = queue_row(QueueTiming::NextTurn, "".into(), &attachments, Vec::new());
-    let mut tree = Tree::new(row.as_widget());
-    let node = row.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(600.0, 200.0)),
+    assert_eq!(
+        texts(&mut row, Size::new(600.0, 200.0)),
+        ["Image 243, notes.txt"]
     );
-    let mut texts = Texts(Vec::new());
-    row.as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
-    assert_eq!(texts.0, ["Image 243, notes.txt"]);
 }

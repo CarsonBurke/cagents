@@ -1,22 +1,9 @@
 //! Markdown images in the actual transcript view.
 
 use super::*;
+use crate::app::chat_ui::test_support::{Texts, operated};
 use iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
 use iced::{Event, Rectangle, Size, mouse};
-
-fn answer(text: String) -> chat::Item {
-    chat::Item {
-        id: "answer".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Text {
-            text,
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
-        at: None,
-        started_at: None,
-    }
-}
 
 /// An answer long enough that its blocks are laid out one by one, with an
 /// image among them.
@@ -26,23 +13,11 @@ fn document() -> chat::Item {
         text.push_str(&format!("Paragraph {index} before the mockup.\n\n"));
     }
     text.push_str("![Mockup](/var/tmp/mockup.png)\n\nAnd one after it.\n");
-    answer(text)
+    crate::app::chat_ui::test_support::said("answer", chat::Role::Assistant, text)
 }
 
 pub(super) fn view(runtime: &Runtime) -> Element<'_, Message> {
-    runtime.view(
-        None,
-        false,
-        true,
-        &Default::default(),
-        620.0,
-        0.0,
-        Place { branch: None },
-        true,
-        None,
-        vec![],
-        true,
-    )
+    super::tests::view_at(runtime, 620.0)
 }
 
 /// What the transcript asks for when it is drawn once.
@@ -90,16 +65,6 @@ fn an_answer_on_screen_asks_for_its_local_image() {
 
 /// The text the transcript shows, read from a tree kept across frames.
 pub(super) fn texts(runtime: &Runtime, tree: &mut Option<Tree>) -> Vec<String> {
-    use iced::advanced::widget::Operation;
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-    }
     let renderer = crate::app::tests::headless_renderer();
     let mut element = view(runtime);
     let tree = match tree {
@@ -114,10 +79,7 @@ pub(super) fn texts(runtime: &Runtime, tree: &mut Option<Tree>) -> Vec<String> {
         element
             .as_widget_mut()
             .layout(tree, &renderer, &layout::Limits::new(Size::ZERO, size));
-    let mut texts = Texts(Vec::new());
-    element
-        .as_widget_mut()
-        .operate(tree, Layout::new(&node), &renderer, &mut texts);
+    let texts = operated(&mut element, tree, &node, &renderer, Texts(Vec::new()));
     texts.0
 }
 

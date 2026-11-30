@@ -3,6 +3,7 @@ use super::tests::{
     fresh_close_request, live_chat,
 };
 use super::*;
+use crate::app::chat_ui::test_support::{a11y_nodes, operated};
 use iced_accessibility::{
     A11yTree,
     accesskit::{Action as A11yAction, ActionRequest, NodeId, Role, TreeId},
@@ -44,10 +45,7 @@ fn frame(
     );
     let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
     if let Some(label) = click {
-        let matches = tree
-            .root()
-            .iter()
-            .chain(tree.children())
+        let matches = a11y_nodes(&tree)
             .filter(|node| {
                 node.node().role() == Role::Button
                     && node.node().label() == Some(label)
@@ -59,9 +57,7 @@ fn frame(
             matches.len(),
             1,
             "one enabled recovery action: {label}; nodes: {:?}",
-            tree.root()
-                .iter()
-                .chain(tree.children())
+            a11y_nodes(&tree)
                 .filter(|node| node.node().role() == Role::Button)
                 .map(|node| (
                     node.node().label(),
@@ -95,9 +91,7 @@ fn frame(
 }
 
 fn labels(tree: &A11yTree) -> Vec<&str> {
-    tree.root()
-        .iter()
-        .chain(tree.children())
+    a11y_nodes(tree)
         .filter_map(|node| node.node().label())
         .collect()
 }
@@ -220,10 +214,7 @@ fn blocked_recovery_actions_are_enabled_and_dispatch_for_every_settled_surface()
 #[test]
 fn blocked_failed_card_leads_with_fresh_and_disables_it_while_closing() {
     let buttons = |tree: &A11yTree| {
-        let mut buttons = tree
-            .root()
-            .iter()
-            .chain(tree.children())
+        let mut buttons = a11y_nodes(tree)
             .filter(|node| node.node().role() == Role::Button && !node.node().is_hidden())
             .filter_map(|node| {
                 let label = node.node().label()?;
@@ -487,10 +478,7 @@ fn blocked_first_message_disables_unchanged_send_and_close_requires_discard() {
     let (tree, mut close) = frame(app.card_view(card, true, false), 900.0, Some("Close"));
     assert!(labels(&tree).contains(&blocked_recovery::DRAFT_HEADLINE));
     assert!(labels(&tree).contains(&blocked_recovery::DRAFT_GUIDANCE));
-    let send = tree
-        .root()
-        .iter()
-        .chain(tree.children())
+    let send = a11y_nodes(&tree)
         .filter(|node| {
             node.node().role() == Role::Button
                 && node
@@ -517,11 +505,12 @@ fn blocked_first_message_disables_unchanged_send_and_close_requires_discard() {
             &renderer,
             &layout::Limits::new(iced::Size::ZERO, viewport.size()),
         );
-        element.as_widget_mut().operate(
+        operated(
+            &mut element,
             &mut tree,
-            Layout::new(&node),
+            &node,
             &renderer,
-            &mut iced::advanced::widget::operation::focusable::focus::<()>(card_control_id(
+            iced::advanced::widget::operation::focusable::focus::<()>(card_control_id(
                 card,
                 "chat-composer",
             )),
@@ -617,7 +606,7 @@ fn typed_remediable_first_message_keeps_send_enabled() {
         );
         assert!(chat_runtime(&app, card).start_blocked.is_none());
         let (tree, _) = frame(app.card_view(card, true, false), 900.0, None);
-        assert!(tree.root().iter().chain(tree.children()).any(|node| {
+        assert!(a11y_nodes(&tree).any(|node| {
             node.node().role() == Role::Button
                 && node
                     .node()
@@ -728,7 +717,7 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
             matches!(messages.as_slice(), [Message::ChatUi(Action::ResumeAfterSignIn(actual))] if *actual == target)
         );
         assert!(
-            tree.root().iter().chain(tree.children()).any(|node| {
+            a11y_nodes(&tree).any(|node| {
                 node.node().role() == Role::Button
                     && node.node().label() == Some("Sign in")
                     && !node.node().is_disabled()
@@ -1085,10 +1074,7 @@ fn a_blocked_agent_pane_offers_close_but_not_fresh() {
                 "runtime {runtime}, by card {by_card}"
             );
             let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
-            let labels = tree
-                .root()
-                .iter()
-                .chain(tree.children())
+            let labels = a11y_nodes(&tree)
                 .filter(|node| node.node().role() == Role::Button && !node.node().is_hidden())
                 .filter_map(|node| node.node().label().map(str::to_owned))
                 .collect::<Vec<_>>();
@@ -1250,9 +1236,7 @@ fn a_closing_chat_keeps_its_draft_in_the_read_only_composer() {
         .unwrap()
         .replace_draft(text_editor::Content::with_text(&draft));
     let composer = |tree: &A11yTree| {
-        tree.root()
-            .iter()
-            .chain(tree.children())
+        a11y_nodes(tree)
             .filter(|node| {
                 node.node().role() == Role::MultilineTextInput
                     && node.node().label() == Some("Message")
@@ -1340,9 +1324,7 @@ fn pane_labels(app: &mut Cagents, card: CardId) -> Vec<String> {
 
 pub(super) fn buttons(app: &Cagents, card: CardId) -> Vec<(String, bool)> {
     let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
-    tree.root()
-        .iter()
-        .chain(tree.children())
+    a11y_nodes(&tree)
         .filter(|node| node.node().role() == Role::Button && !node.node().is_hidden())
         .filter_map(|node| Some((node.node().label()?.to_owned(), !node.node().is_disabled())))
         .collect()
@@ -1628,9 +1610,7 @@ fn update_recovery_rearms_and_releases_waiting_panes_under_a_dialog_or_menu() {
 fn a_refused_saved_conversation_keeps_its_message_read_only() {
     let composer = |app: &Cagents, card| {
         let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
-        tree.root()
-            .iter()
-            .chain(tree.children())
+        a11y_nodes(&tree)
             .filter(|node| {
                 node.node().role() == Role::MultilineTextInput
                     && node.node().label() == Some("Message")
@@ -1823,10 +1803,7 @@ fn blocked_send_says_why_it_cannot_send() {
             "{reopen:?}"
         );
         let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
-        let send = tree
-            .root()
-            .iter()
-            .chain(tree.children())
+        let send = a11y_nodes(&tree)
             .filter(|node| {
                 node.node().role() == Role::Button
                     && node

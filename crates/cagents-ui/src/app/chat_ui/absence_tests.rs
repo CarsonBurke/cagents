@@ -1,6 +1,7 @@
 //! A snapshot says what the registry holds, not what anyone closed. These
 //! regressions drive the first send through registry reads, scoped receipts,
 //! and deletion edges while the new pane's publication is still in flight.
+use super::tests::chat_runtime as runtime;
 use super::*;
 use crate::app::workspace_model_sync::{ModelUpdate, test_server};
 use crate::workspace_model::{
@@ -17,13 +18,6 @@ enum Unrelated {
     OtherViewEdit,
     /// A peer adds a pane to this same channel, so the view is not empty.
     PeerPaneHere,
-}
-
-fn runtime(app: &Cagents, card: CardId) -> &Runtime {
-    match app.cards.get(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => panic!("expected a chat runtime"),
-    }
 }
 
 struct World {
