@@ -44,6 +44,14 @@ pub fn setup_pipe() {
     let (writer, reader) = unsafe {
         assert_eq!(libc::pipe2(to_browser.as_mut_ptr(), libc::O_CLOEXEC), 0);
         assert_eq!(libc::pipe2(from_browser.as_mut_ptr(), libc::O_CLOEXEC), 0);
+        // pipe2 may hand out 3 and 4 themselves; move every end above them
+        // first, or dup2 clobbers the relay's own ends.
+        for fd in to_browser.iter_mut().chain(from_browser.iter_mut()) {
+            let moved = libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 10);
+            assert!(moved >= 10);
+            libc::close(*fd);
+            *fd = moved;
+        }
         // dup2 clears close-on-exec on the target, as the pipe protocol has it.
         assert_eq!(libc::dup2(to_browser[0], 3), 3);
         assert_eq!(libc::dup2(from_browser[1], 4), 4);
