@@ -8,8 +8,10 @@ It listens on a free loopback port, writes the port to DIRECTORY/port, and
 appends one line per request to DIRECTORY/requests.log: the path and the
 cookies the request carried. That shows whose browser profile a page ran in.
 A page at /set gives its browser a cookie; every page shows the cookies it
-was sent, links to /check, and has a link and a button that open /popup in a
-new window. It serves nothing but these invented pages.
+was sent and the state of the permissions a site may be granted, links to
+/check, and has a link and a button that open /popup in a new window, and a
+form for autofill and saved passwords to fill. It serves nothing but these
+invented pages.
 """
 
 import html
@@ -35,7 +37,21 @@ class Pages(http.server.BaseHTTPRequestHandler):
 <p><a href="/check">Check cookies</a> &middot;
 <a href="/popup" target="_blank">Open a popup</a></p>
 <button onclick="window.open('/popup')">Open a popup from script</button>
-<p><input placeholder="Type here"></p>
+<form action="/signed" method="get">
+<input name="name" autocomplete="name" placeholder="Name">
+<input name="email" autocomplete="email" placeholder="Email">
+<input name="username" autocomplete="username" placeholder="User">
+<input name="password" type="password" autocomplete="current-password" placeholder="Password">
+<button>Sign in</button>
+</form>
+<p id="permissions">Permissions: checking</p>
+<script>
+Promise.all(["geolocation", "notifications", "camera", "microphone", "clipboard-read"].map(
+  name => navigator.permissions.query({{name}}).then(
+    status => name + "=" + status.state, () => name + "=?")))
+  .then(states => document.getElementById("permissions").textContent =
+    "Permissions: " + states.join(" "));
+</script>
 </body></html>
 """.encode()
         self.send_response(200)
