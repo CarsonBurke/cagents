@@ -1227,51 +1227,7 @@ fn wrapped_handoff_retains_coalesced_input_and_refuses_before_transfer() {
     // unregistered legacy rejection would not test its pending-input guard.
     let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
     for operation in 0..3 {
-        let mut session = shell_session("stty raw -echo; echo ready; exec sleep 600");
-        session.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
-            host_session_id: proof.host_session_id.clone(),
-            boot_id: proof.boot_id.clone(),
-            host_incarnation: proof.host_incarnation.clone(),
-        };
-        let recovery = crate::terminal::holder::Recovery {
-            source: session.clone(),
-            previous_sources: Vec::new(),
-            relaunches: Vec::new(),
-            options: crate::terminal::TerminalSpawnOptions::default(),
-            execution_environment: None,
-            execution_recipe: None,
-            archived_history: None,
-        };
-        let (commands, receiver) = command_channel(4);
-        let (events, received) = crossbeam_channel::unbounded();
-        let published = Arc::new(PublishedState::new(true, Arc::new(|_| {})));
-        let mut worker = Worker::start(
-            session,
-            TerminalConfig {
-                holder_recovery: Some(recovery),
-                ..TerminalConfig::default()
-            },
-            None,
-            receiver,
-            events,
-            published.clone(),
-        )
-        .unwrap()
-        .0;
-        let mut root = InputRootGuard::new(&published);
-        let handle = TerminalHandle {
-            inner: Arc::new(HandleInner {
-                commands,
-                events: received,
-                worker: joins::JoinOwner::empty(published.clone()),
-                published,
-            }),
-        };
-        observe_worker_marker(&mut worker, b"ready");
-        assert!(
-            worker.holder.registered(),
-            "Preserve must reach its actual input-drain guard"
-        );
+        let (mut worker, handle, mut root) = registered_input_worker(&proof);
         let socket = paths
             .directory
             .join(format!("unreached-input-carry-{operation}.sock"));
@@ -1344,6 +1300,99 @@ fn wrapped_handoff_retains_coalesced_input_and_refuses_before_transfer() {
 // These additive stable-cut controls use the actual captured Worker on its
 // creating thread. They assert holder/root settlement, not an empty join-owner
 // standing in for an OS Worker join.
+/// A worker whose holder is registered under the caller's host lease, so
+/// that Preserve reaches its input guards rather than refusing a legacy
+/// terminal. Its shell is raw and idle, and never reads.
+fn registered_input_worker(
+    proof: &crate::model::HostSessionProof,
+) -> (Worker, TerminalHandle, InputRootGuard) {
+    let mut session = shell_session("stty raw -echo; echo ready; exec sleep 600");
+    session.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    let recovery = crate::terminal::holder::Recovery {
+        source: session.clone(),
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: crate::terminal::TerminalSpawnOptions::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+    let (commands, receiver) = command_channel(4);
+    let (events, received) = crossbeam_channel::unbounded();
+    let published = Arc::new(PublishedState::new(true, Arc::new(|_| {})));
+    let mut worker = Worker::start(
+        session,
+        TerminalConfig {
+            holder_recovery: Some(recovery),
+            ..TerminalConfig::default()
+        },
+        None,
+        receiver,
+        events,
+        published.clone(),
+    )
+    .unwrap()
+    .0;
+    let root = InputRootGuard::new(&published);
+    let handle = TerminalHandle {
+        inner: Arc::new(HandleInner {
+            commands,
+            events: received,
+            worker: joins::JoinOwner::empty(published.clone()),
+            published,
+        }),
+    };
+    observe_worker_marker(&mut worker, b"ready");
+    assert!(
+        worker.holder.registered(),
+        "Preserve must reach its actual input-drain guard"
+    );
+    (worker, handle, root)
+}
+
+#[test]
+fn preservation_releases_a_hold_after_all_else_and_a_refusal_keeps_that_release() {
+    if isolated_input_case(
+        "preservation_releases_a_hold_after_all_else_and_a_refusal_keeps_that_release",
+    ) {
+        return;
+    }
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("preserve-held-input"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: crate::model::HostIncarnation::new("preserve-held-input"),
+    };
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let (mut worker, handle, mut root) = registered_input_worker(&proof);
+    worker.terminal.vt_write(b"\x1b[>2u");
+    let arrow = |action| key_input(action, TerminalKey::ArrowDown, None, None);
+    handle.key(arrow(KeyAction::Press)).unwrap();
+    worker.handle_command(worker.commands.try_recv().unwrap());
+    assert!(worker.pending_input.is_empty());
+
+    // The child cannot take the release now, so preservation refuses after
+    // settling, and keeps the release queued, owed exactly once.
+    worker.test_write_budget = Some(0);
+    let (reply, preserved) = crossbeam_channel::bounded(1);
+    handle
+        .try_command(Command::PreserveForRestart(reply))
+        .unwrap();
+    assert!(!worker.handle_command(worker.commands.try_recv().unwrap()));
+    let refused = preserved.try_recv().unwrap().unwrap_err();
+    assert!(refused.contains("still pending"), "{refused}");
+    assert!(!worker.carried);
+    assert_eq!(worker.pending_input.front(), b"\x1b[1;1:3B");
+    worker.pending_input.consume(b"\x1b[1;1:3B".len());
+    assert!(!worker.pending_input.has_held_input());
+    worker.published.request_shutdown();
+    finish_captured_input_worker(worker, &handle, &mut root);
+}
+
 fn input_handoff_worker(script: &str) -> (Worker, TerminalHandle, InputRootGuard) {
     let mut recipe = LaunchRecipe {
         program: "/usr/bin/python3".into(),

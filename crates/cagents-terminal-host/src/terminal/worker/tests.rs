@@ -4159,11 +4159,12 @@ fn wheel_key_repeat_keeps_the_physical_release_obligation_after_a_mode_change() 
     worker.run();
 }
 
-/// Prepares an upgrade and returns its refusal, if any.
-fn prepare_upgrade_refusal(worker: &mut Worker) -> Option<String> {
-    let (reply, prepared) = crossbeam_channel::bounded(1);
-    worker.handle_command(Command::PrepareUpgrade(reply));
-    prepared.recv_timeout(Duration::from_secs(5)).unwrap().err()
+/// The control a handle sent, without its admission wrapper.
+fn unwrapped(command: &Command) -> &Command {
+    match command {
+        Command::Admitted { command, .. } => unwrapped(command),
+        command => command,
+    }
 }
 
 /// Carries to nowhere, which fails only after the drain checks have passed,
@@ -4209,22 +4210,6 @@ fn a_modifier_whose_release_went_to_another_view_does_not_hold_back_a_carry() {
 }
 
 #[test]
-fn upgrade_preparation_counts_a_hold_as_neither_pending_nor_active_and_leaves_it_held() {
-    let (mut worker, _) = capture_worker();
-    press_a_modifier_and_move_focus(&mut worker);
-    if let Some(error) = prepare_upgrade_refusal(&mut worker) {
-        assert!(
-            !error.contains("cannot be checkpointed"),
-            "a press the child never saw held back the preparation: {error}"
-        );
-    }
-    // The update can still be declined: the hold is released only when
-    // ownership moves.
-    assert!(worker.pending_input.has_held_input());
-    worker.run();
-}
-
-#[test]
 fn a_hold_is_not_released_ahead_of_earlier_input_a_refused_handoff_keeps() {
     let (mut worker, _) = capture_worker();
     worker.test_write_budget = Some(0);
@@ -4255,13 +4240,9 @@ fn a_hold_is_not_released_ahead_of_earlier_input_a_refused_handoff_keeps() {
     worker.run();
 }
 
-#[test]
-fn each_release_once_around_a_failed_carry() {
-    if isolated_input_case("each_release_once_around_a_failed_carry") {
-        return;
-    }
-    let (mut worker, handle, mut root) = input_handoff_worker(
-        r#"
+/// A raw-mode child that reports key events and records what it reads until
+/// `END`, in `received`.
+const RECORDING_KEY_CHILD: &str = r#"
 import os, pathlib, tty
 tty.setraw(0)
 os.write(1, b'\x1b[>2uHOLD_READY')
@@ -4270,51 +4251,145 @@ while not received.endswith(b'END'): received.extend(os.read(0, 4096))
 pathlib.Path('received.tmp').write_bytes(received)
 os.replace('received.tmp', 'received')
 while True: os.read(0, 4096)
-"#,
-    );
-    observe_worker_marker(&mut worker, b"HOLD_READY");
-    let arrow = |action| key_input(action, TerminalKey::ArrowDown, None, None);
-    let page = |action| key_input(action, TerminalKey::PageDown, None, None);
+"#;
 
-    // One release is already waiting in the cleanup mailbox: the handoff
-    // refuses before settling anything, and the view's release goes out.
-    handle.key(page(KeyAction::Press)).unwrap();
-    worker.handle_command(worker.commands.try_recv().unwrap());
-    handle.key(page(KeyAction::Release)).unwrap();
-    assert_eq!(worker.published.cleanup_commands.lock().unwrap().len(), 1);
-    let refused = carry_refusal(&mut worker).unwrap();
-    assert!(refused.contains("still pending"), "{refused}");
-    worker.handle_command(worker.published.take_cleanup_command(true).unwrap());
-
-    // The other's view went away. The carry releases it, then fails to detach.
-    handle.key(arrow(KeyAction::Press)).unwrap();
-    worker.handle_command(worker.commands.try_recv().unwrap());
-    let failed = carry_refusal(&mut worker).unwrap();
-    assert!(!failed.contains("cannot be checkpointed"), "{failed}");
-    assert!(!worker.pending_input.has_held_input());
-
-    // The view's own release, arriving late, adds nothing; later input works.
-    handle.key(arrow(KeyAction::Release)).unwrap();
-    assert!(worker.published.cleanup_commands.lock().unwrap().is_empty());
-    worker.handle_command(worker.commands.try_recv().unwrap());
-    handle.input(b"END".to_vec()).unwrap();
-    worker.handle_command(worker.commands.try_recv().unwrap());
-
+fn received_by_recording_child(worker: &mut Worker) -> String {
     let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
-    let received = loop {
+    loop {
         worker.flush_pty_input();
         if let Ok(bytes) = fs::read("received") {
-            break bytes;
+            return String::from_utf8_lossy(&bytes).into_owned();
         }
         assert!(
             Instant::now() < deadline,
             "the child did not read its input"
         );
         thread::sleep(Duration::from_millis(5));
-    };
+    }
+}
+
+#[test]
+fn each_release_once_around_a_failed_carry() {
+    if isolated_input_case("each_release_once_around_a_failed_carry") {
+        return;
+    }
+    let (mut worker, handle, mut root) = input_handoff_worker(RECORDING_KEY_CHILD);
+    observe_worker_marker(&mut worker, b"HOLD_READY");
+    let arrow = |action| key_input(action, TerminalKey::ArrowDown, None, None);
+    let page = |action| key_input(action, TerminalKey::PageDown, None, None);
+
+    // PageDown's release waits in the cleanup mailbox, and ArrowDown's view
+    // went away without one. The carry refuses before settling anything:
+    // releasing ArrowDown here would overtake PageDown's release.
+    handle.key(page(KeyAction::Press)).unwrap();
+    worker.handle_command(worker.commands.try_recv().unwrap());
+    handle.key(arrow(KeyAction::Press)).unwrap();
+    worker.handle_command(worker.commands.try_recv().unwrap());
+    handle.key(page(KeyAction::Release)).unwrap();
+    assert_eq!(worker.published.cleanup_commands.lock().unwrap().len(), 1);
+    let refused = carry_refusal(&mut worker).unwrap();
+    assert!(refused.contains("still pending"), "{refused}");
+    assert!(worker.pending_input.has_held_input());
+    worker.handle_command(worker.published.take_cleanup_command(true).unwrap());
+
+    // Through the handle, as the daemon carries. Once the carry is admitted
+    // the view's release is refused, the carry releases ArrowDown itself,
+    // then fails to detach.
+    let failed = thread::scope(|scope| {
+        let carrier = handle.clone();
+        let carry = scope.spawn(move || carrier.carry(PathBuf::from("/nonexistent/carry.sock")));
+        let command = worker
+            .commands
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .unwrap();
+        assert!(matches!(unwrapped(&command), Command::Carry { .. }));
+        assert!(matches!(
+            handle.key(arrow(KeyAction::Release)),
+            Err(TerminalSendError::Closed)
+        ));
+        assert!(!worker.handle_command(command));
+        carry.join().unwrap().err().unwrap()
+    });
+    assert!(!failed.contains("cannot be checkpointed"), "{failed}");
+    assert!(!worker.pending_input.has_held_input());
+
+    // Input reopens once the reader is back. The view's release, sent
+    // again, adds nothing; later input works.
+    let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+    while !worker.resume_reader_after_refusal()
+        && worker.published.input_order.lock().unwrap().handoff
+    {
+        assert!(Instant::now() < deadline, "the reader did not resume");
+        thread::sleep(Duration::from_millis(5));
+    }
+    handle.key(arrow(KeyAction::Release)).unwrap();
+    assert!(worker.published.cleanup_commands.lock().unwrap().is_empty());
+    worker.handle_command(worker.commands.try_recv().unwrap());
+    handle.input(b"END".to_vec()).unwrap();
+    worker.handle_command(worker.commands.try_recv().unwrap());
+
     assert_eq!(
-        String::from_utf8_lossy(&received),
-        "\x1b[6~\x1b[6;1:3~\x1b[1;1:1B\x1b[1;1:3BEND"
+        received_by_recording_child(&mut worker),
+        "\x1b[6~\x1b[1;1:1B\x1b[6;1:3~\x1b[1;1:3BEND"
+    );
+    worker.published.request_shutdown();
+    finish_captured_input_worker(worker, &handle, &mut root);
+}
+
+#[test]
+fn a_cancelled_input_handoff_resumes_with_its_holds_already_released() {
+    if isolated_input_case("a_cancelled_input_handoff_resumes_with_its_holds_already_released") {
+        return;
+    }
+    let (mut worker, handle, mut root) = input_handoff_worker(RECORDING_KEY_CHILD);
+    observe_worker_marker(&mut worker, b"HOLD_READY");
+    let arrow = |action| key_input(action, TerminalKey::ArrowDown, None, None);
+    handle.key(arrow(KeyAction::Press)).unwrap();
+    worker.handle_command(worker.commands.try_recv().unwrap());
+
+    // The update's cut releases the hold its view will never release.
+    let token = Arc::new(AtomicBool::new(true));
+    let (resumed, resumption) = crossbeam_channel::bounded(1);
+    thread::scope(|scope| {
+        let preparer = handle.clone();
+        let cut = token.clone();
+        let prepared = scope.spawn(move || preparer.prepare_input_handoff(cut, resumed));
+        let command = worker
+            .commands
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .unwrap();
+        assert!(matches!(
+            unwrapped(&command),
+            Command::PrepareInputHandoff { .. }
+        ));
+        worker.handle_command(command);
+        prepared.join().unwrap().unwrap();
+    });
+    assert!(!worker.pending_input.has_held_input());
+    assert!(matches!(
+        handle.key(arrow(KeyAction::Release)),
+        Err(TerminalSendError::Closed)
+    ));
+
+    // The update is declined: the terminal resumes here with the key up.
+    handle.cancel_input_handoff(&token);
+    let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+    while !worker.resume_cancelled_input_handoff() {
+        assert!(Instant::now() < deadline, "the cut did not resume");
+        thread::sleep(Duration::from_millis(5));
+    }
+    resumption
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .unwrap()
+        .unwrap();
+    handle.key(arrow(KeyAction::Release)).unwrap();
+    worker.handle_command(worker.commands.try_recv().unwrap());
+    handle.input(b"END".to_vec()).unwrap();
+    worker.handle_command(worker.commands.try_recv().unwrap());
+
+    assert_eq!(
+        received_by_recording_child(&mut worker),
+        "\x1b[1;1:1B\x1b[1;1:3BEND"
     );
     worker.published.request_shutdown();
     finish_captured_input_worker(worker, &handle, &mut root);

@@ -922,7 +922,15 @@ mod tests {
         bytes: &[u8],
         paired: bool,
     ) -> Arc<admission::Cleanup> {
-        let input = key(KeyAction::Press);
+        claimed_press_of(queue, pool, key(KeyAction::Press), bytes, paired)
+    }
+    fn claimed_press_of(
+        queue: &mut PendingInput,
+        pool: &admission::CleanupPool,
+        input: KeyInput,
+        bytes: &[u8],
+        paired: bool,
+    ) -> Arc<admission::Cleanup> {
         let (claim, ticket) = pool.press(Identity::key(&input)).unwrap();
         assert!(queue.admit_key(&input, bytes, paired, None, Some(claim.clone())));
         drop(ticket);
@@ -1010,5 +1018,67 @@ mod tests {
         assert!(queue.has_held_input());
         assert_eq!(queue.front(), b"D");
         assert_eq!(claim.phase(), 1);
+    }
+    #[test]
+    fn settling_keeps_a_hold_whose_release_is_too_long_to_queue() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let claim = claimed_press(&mut queue, &pool, b"D", true);
+        assert_eq!(drain(&mut queue), b"D");
+        queue.settle_holds(|_| Some(vec![b'U'; RELEASE_BYTES + 1]));
+        assert!(queue.is_empty());
+        assert!(queue.has_held_input());
+        assert_eq!(claim.phase(), 1);
+        // A release that fits is still sent later.
+        queue.settle_holds(|_| Some(b"U".to_vec()));
+        assert_eq!(drain(&mut queue), b"U");
+        assert!(!queue.has_held_input());
+        assert_eq!(claim.phase(), 3);
+    }
+    #[test]
+    fn settling_treats_each_of_several_holds_by_what_its_child_saw() {
+        let (wake, _rx) = crossbeam_channel::bounded(1);
+        let pool = admission::CleanupPool::new(wake);
+        let mut queue = PendingInput::default();
+        let press = |c| KeyInput {
+            key: TerminalKey::Character(c),
+            unshifted_codepoint: Some(c),
+            ..key(KeyAction::Press)
+        };
+        let owed = claimed_press_of(&mut queue, &pool, press('a'), b"A", true);
+        let legacy = claimed_press_of(&mut queue, &pool, press('b'), b"B", false);
+        assert_eq!(drain(&mut queue), b"AB");
+        let unseen = claimed_press_of(&mut queue, &pool, press('c'), b"", false);
+        let lost = claimed_press_of(&mut queue, &pool, press('d'), b"D", true);
+        assert_eq!(drain(&mut queue), b"D");
+        let queued = claimed_press_of(&mut queue, &pool, press('e'), b"E", true);
+
+        let mut asked = Vec::new();
+        queue.settle_holds(|release| {
+            let Release::Key(input) = release else {
+                panic!("only keys are held");
+            };
+            asked.push(input.key);
+            match input.key {
+                TerminalKey::Character('a') => Some(b"a".to_vec()),
+                TerminalKey::Character('d') => Some(Vec::new()),
+                other => panic!("{other:?} owes no release yet"),
+            }
+        });
+        assert_eq!(
+            asked,
+            [TerminalKey::Character('a'), TerminalKey::Character('d')]
+        );
+        assert_eq!(legacy.phase(), 3);
+        assert_eq!(unseen.phase(), 2);
+        assert_eq!(lost.phase(), 3);
+        assert_eq!(owed.phase(), 1);
+        assert_eq!(queued.phase(), 1);
+        // The queued press goes first, its hold untouched; then the release.
+        assert_eq!(drain(&mut queue), b"Ea");
+        assert_eq!(owed.phase(), 3);
+        assert!(queue.has_held_input(), "the queued press is still held");
+        assert_eq!(queued.phase(), 1);
     }
 }

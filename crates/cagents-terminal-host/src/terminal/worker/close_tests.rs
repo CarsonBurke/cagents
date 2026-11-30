@@ -1086,6 +1086,50 @@ fn a_shell_script_requires_confirmation_even_without_child_jobs() {
     );
 }
 
+/// A key the shell saw go down, whose view went away before its release.
+/// An update counts it as no activity, since moving the terminal releases it,
+/// but leaves it held, since the update can still be declined; a close sends
+/// no release, so it confirms first.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_owed_release_is_no_activity_to_an_update_but_keeps_a_close_active() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    shell
+        .terminal
+        .input(b"printf '\\033[>2uK%sY\\n' ON\r")
+        .unwrap();
+    shell.wait_for_text("KONY");
+    let arrow = |action| KeyInput {
+        action,
+        key: TerminalKey::ArrowDown,
+        modifiers: KeyModifiers::default(),
+        text: None,
+        unshifted_codepoint: None,
+    };
+    shell.terminal.key(arrow(KeyAction::Press)).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let snapshot = loop {
+        match shell.terminal.prepare_upgrade() {
+            Ok(snapshot) => break snapshot,
+            Err(error) => {
+                assert!(!error.contains("pending release"), "{error}");
+                assert!(Instant::now() < deadline, "{error}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    assert!(!snapshot.active, "the hold counted as activity");
+    assert_eq!(
+        shell.terminal.close_checked(false),
+        TerminalCloseResult::Active
+    );
+
+    // Its release is the only difference: the shell then closes unconfirmed.
+    shell.terminal.key(arrow(KeyAction::Release)).unwrap();
+    shell.assert_idle_shell_close_policy();
+}
+
 #[test]
 fn a_modifier_whose_release_went_to_another_view_leaves_an_idle_shell_idle() {
     // A shortcut held with a modifier moved focus away, so the release went

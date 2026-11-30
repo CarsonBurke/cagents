@@ -3152,6 +3152,12 @@ impl TerminalHandle {
             // A stable upgrade cut has no cleanup/retry escape hatch: it was
             // admitted only after all held input settled. The exact-token
             // rollback must restore the reader before any new command enters.
+            // Settling sent the program every release it was owed, so an
+            // update declined after this point resumes with those keys and
+            // buttons already up. The view's own release then finds nothing
+            // to release and is dropped. That is the safer side: a key the
+            // program saw go up early costs at most a repeat, while one held
+            // across a handoff no view can release stays down for good.
             return Err(TerminalSendError::Closed);
         }
         if let Some((identity, KeyAction::Release)) = command_pair(&command) {
@@ -5880,13 +5886,19 @@ impl Worker {
         let terminal = &self.terminal;
         let key_encoder = &mut self.key_encoder;
         let mouse_encoder = &mut self.mouse_encoder;
-        self.pending_input.settle_holds(|release| match release {
-            input_queue::Release::Key(input) => {
-                encode_key_input(terminal, key_encoder, input.clone()).ok()
+        self.pending_input.settle_holds(|release| {
+            match release {
+                input_queue::Release::Key(input) => {
+                    encode_key_input(terminal, key_encoder, input.clone())
+                }
+                input_queue::Release::Mouse(input) => {
+                    encode_mouse_input(terminal, mouse_encoder, input)
+                }
             }
-            input_queue::Release::Mouse(input) => {
-                encode_mouse_input(terminal, mouse_encoder, input).ok()
-            }
+            .inspect_err(|error| {
+                tracing::warn!(%error, "Could not encode a held input's release for a handoff");
+            })
+            .ok()
         });
         self.flush_pty_input();
     }
@@ -5950,24 +5962,20 @@ impl Worker {
 
     /// The terminal as its tab names it, for a refusal the reader must act
     /// on. The program in it chose that title, so only a short, printable
-    /// part of it is quoted.
+    /// part of it is quoted, without the controls and bidirectional
+    /// overrides that could reorder the refusal around it.
     fn handoff_name(&self) -> String {
         const LIMIT: usize = 48;
-        let title = self.display_title.trim();
-        let mut name: String = title
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(LIMIT)
-            .collect();
+        let printable = || {
+            self.display_title.trim().chars().filter(|&c| {
+                !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        };
+        let mut name: String = printable().take(LIMIT).collect();
         if name.is_empty() {
             return "A terminal".into();
         }
-        if title
-            .chars()
-            .filter(|c| !c.is_control())
-            .nth(LIMIT)
-            .is_some()
-        {
+        if printable().nth(LIMIT).is_some() {
             name.push('\u{2026}');
         }
         format!("Terminal \u{201c}{name}\u{201d}")
@@ -6081,8 +6089,10 @@ impl Worker {
     }
 
     /// Whether the terminal is doing anything, and its process family. A
-    /// handoff passes `holds_settle`: it releases every hold before ownership
-    /// moves, so none of them is activity.
+    /// handoff passes `holds_settle`: a hold it carries is released as
+    /// ownership moves, and one it does not carry ends with its process, so
+    /// none of them is activity. A close delivers no release, so a hold the
+    /// program saw still counts.
     fn inspect_close(
         &self,
         deadline: std::time::Instant,
