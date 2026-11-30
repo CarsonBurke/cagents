@@ -1,5 +1,5 @@
 //! Retain daemon warning and error metadata without formatting event fields.
-use super::{Event, LockBusy, Product, Recorder, SourceText, TraceLevel, bounded, source_path};
+use super::{Event, Product, Recorder, SourceText, TraceLevel, bounded, source_path, transient};
 use std::{
     io,
     sync::{
@@ -88,9 +88,9 @@ fn start(mut recorder: Recorder) -> io::Result<(Events, Writer)> {
         .name("cagents-daemon-trace".into())
         .spawn(move || {
             while let Ok(Work::Append(event)) = events.recv() {
-                let skipped = skipped_for_writer.swap(0, Ordering::Relaxed);
-                if let Err(error) = recorder.append_with_gap(event, skipped) {
-                    if error.get_ref().is_some_and(|error| error.is::<LockBusy>()) {
+                let mut skipped = skipped_for_writer.swap(0, Ordering::Relaxed);
+                if let Err(error) = recorder.append_with_gap(event, &mut skipped) {
+                    if transient(&error) {
                         add_skipped(&skipped_for_writer, skipped.saturating_add(1));
                     } else {
                         eprintln!("{LOG_UNAVAILABLE}");
@@ -100,7 +100,7 @@ fn start(mut recorder: Recorder) -> io::Result<(Events, Writer)> {
             }
             let count = skipped_for_writer.swap(0, Ordering::Relaxed);
             if count > 0 {
-                let _ = recorder.append_with_gap(Event::EventsSkipped { count }, 0);
+                let _ = recorder.append_with_gap(Event::EventsSkipped { count }, &mut 0);
             }
         })?;
     Ok((
