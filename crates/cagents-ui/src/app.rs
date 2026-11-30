@@ -13497,7 +13497,10 @@ impl Cagents {
                     &self.settings.keyboard_shortcuts,
                 )
                 .map(Message::WorktreesUi),
-            Some(CardRuntime::Work) => self.work_ui.view().map(Message::WorkUi),
+            Some(CardRuntime::Work) => self
+                .work_ui
+                .view(&self.settings.keyboard_shortcuts)
+                .map(Message::WorkUi),
             Some(CardRuntime::Completed) => {
                 self.ended_terminal_placeholder(id, self.ended_terminal(id))
             }
@@ -16483,6 +16486,12 @@ impl Cagents {
         self.workspace
             .focused()
             .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Settings)))
+    }
+
+    fn work_card_focused(&self) -> bool {
+        self.workspace
+            .focused()
+            .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Work)))
     }
 
     /// Shows the window's one pane of a utility `kind` where the user is.

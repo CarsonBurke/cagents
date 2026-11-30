@@ -1525,6 +1525,16 @@ impl Cagents {
                     return iced::widget::operation::focus(crate::settings_widgets::search_id())
                         .map(cosmic::Action::App);
                 }
+                if self.work_card_focused() {
+                    return if self.work_ui.shows_worktrees() {
+                        iced::widget::operation::focus(widget::Id::new(
+                            crate::worktrees_ui::FILTER_ID,
+                        ))
+                        .map(cosmic::Action::App)
+                    } else {
+                        self.update_work_ui(crate::work_ui::Action::OpenFilter)
+                    };
+                }
                 match self.focused_editable_repository_card() {
                     Some(card) => {
                         self.dispatch(Message::Repository(RepositoryAction::OpenFind { card }))

@@ -2276,6 +2276,119 @@ mod tests {
         in_corner(toggle_bounds(&app, card, size), "docked");
     }
 
+    /// The open inspector's panel and every focusable control the pane
+    /// lays out, as `(id, bounds)`.
+    fn panel_and_controls(
+        app: &Cagents,
+        card: CardId,
+        size: iced::Size,
+    ) -> (iced::Rectangle, Vec<(Option<widget::Id>, iced::Rectangle)>) {
+        use cosmic::iced::advanced::widget::{Operation, Tree, operation::Focusable};
+        use cosmic::iced::advanced::{Layout, layout};
+
+        struct Find {
+            panel_id: widget::Id,
+            panel: Option<iced::Rectangle>,
+            controls: Vec<(Option<widget::Id>, iced::Rectangle)>,
+        }
+        impl Operation for Find {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
+                if id == Some(&self.panel_id) {
+                    self.panel = Some(bounds);
+                }
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                bounds: iced::Rectangle,
+                _: &mut dyn Focusable,
+            ) {
+                self.controls.push((id.cloned(), bounds));
+            }
+        }
+
+        let renderer = super::super::tests::headless_renderer();
+        let mut element = app.card_view(card, true, false);
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, size),
+        );
+        let mut find = Find {
+            panel_id: card_control_id(card, "inspector.panel"),
+            panel: None,
+            controls: Vec::new(),
+        };
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
+        (
+            find.panel.expect("the pane draws its open inspector"),
+            find.controls,
+        )
+    }
+
+    /// The toggle ends whichever row leads the open inspector, centred on it
+    /// as that row's text is, and at a toolbar control's size: on the
+    /// activity block, as tall as the pane header beside it, and on the
+    /// first section's header when the block is left out.
+    #[test]
+    fn the_open_inspectors_toggle_is_centred_on_the_row_it_ends() {
+        let size = iced::Size::new(1400.0, 800.0);
+        for activity in [true, false] {
+            let mut app = super::super::tests::context_inspector_test_app(true);
+            app.settings.inspector_show_activity = activity;
+            let card = app.workspace.focused().unwrap();
+            drop(app.workspace.resize_viewport(size.width));
+            app.open_pane_inspector_now(card);
+            app.sync_pane_inspectors();
+            assert_eq!(
+                app.pane_inspector_layout(card),
+                Some(InspectorLayout::Docked)
+            );
+            let toggle = toggle_bounds(&app, card, size);
+            let (panel, controls) = panel_and_controls(&app, card, size);
+            assert_eq!(
+                (toggle.width, toggle.height),
+                (design::PRIMARY_CONTROL_SIZE, design::PRIMARY_CONTROL_SIZE),
+                "activity {activity}: the toggle keeps its size wherever it sits"
+            );
+            let row = if activity {
+                // The block's row spans the pane header's height.
+                (panel.y, design::HEADER_CONTENT_HEIGHT)
+            } else {
+                // The section's disclosure: the widest control on the
+                // toggle's line.
+                let header = controls
+                    .iter()
+                    .filter(|(id, bounds)| {
+                        id.as_ref() != Some(&app.pane_inspector_toggle_id(card))
+                            && bounds.y < toggle.y + toggle.height
+                            && toggle.y < bounds.y + bounds.height
+                    })
+                    .map(|(_, bounds)| *bounds)
+                    .max_by(|a, b| a.width.total_cmp(&b.width))
+                    .expect("the first section's header shares the toggle's line");
+                (header.y, header.height)
+            };
+            let row_centre = row.0 + row.1 / 2.0;
+            let toggle_centre = toggle.y + toggle.height / 2.0;
+            assert!(
+                (row_centre - toggle_centre).abs() <= 0.5,
+                "activity {activity}: the toggle {toggle:?} is centred on its row \
+                 ({row:?}, centre {row_centre})"
+            );
+            assert!(
+                panel.x + panel.width - (toggle.x + toggle.width) <= design::list::GUTTER + 0.5,
+                "activity {activity}: the toggle ends the row at the gutter: {toggle:?} in {panel:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_rail_stands_in_for_an_open_inspector_exactly_where_it_cannot_dock() {
         let narrow = iced::Size::new(600.0, 800.0);

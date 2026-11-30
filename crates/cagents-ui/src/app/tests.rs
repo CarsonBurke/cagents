@@ -7830,6 +7830,52 @@ fn project_search_shortcut_does_not_redirect_to_focused_settings_find() {
 }
 
 #[test]
+fn find_in_pane_opens_the_focused_work_boards_card_filter() {
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.cards.insert(card, CardRuntime::Work);
+    app.card_state_mut(card).unwrap().kind = CardKind::Work;
+    let find = |app: &mut Cagents| {
+        drop(app.run_workspace_command(
+            workspace_widget::GlobalShortcut::FindInPane,
+            keyboard::Modifiers::empty(),
+        ));
+    };
+    // Until the board arrives there is nothing to filter, as the disabled
+    // button says, so Find opens nothing.
+    find(&mut app);
+    assert!(!app.work_ui.filter_shown());
+    let pane = app.work_ui.pane();
+    drop(app.update(Message::WorkUi(crate::work_ui::Action::Watched(
+        pane,
+        crate::work_ui::Watch::Board {
+            version: crate::work_ui::BoardVersion {
+                daemon: Arc::new(HostSessionProof {
+                    host_session_id: crate::model::HostSessionId::new("host"),
+                    boot_id: crate::model::BootId::new("boot"),
+                    host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+                }),
+                revision: 1,
+            },
+            board: Arc::new(crate::work::Board {
+                generated_at_unix_ms: 1_000,
+                stale_after_days: 7,
+                projects: Vec::new(),
+                items: Vec::new(),
+                linear_unavailable: None,
+            }),
+            first: true,
+        },
+    ))));
+    find(&mut app);
+    assert!(app.work_ui.filter_shown());
+    // Escape in the field clears it and folds it back into its button.
+    drop(app.update(Message::WorkUi(crate::work_ui::Action::CloseFilter)));
+    assert!(!app.work_ui.filter_shown());
+    assert_eq!(app.workspace.focused(), Some(card));
+}
+
+#[test]
 fn one_unreadable_project_keeps_every_other_project_listed() {
     let mut app = context_inspector_test_app(false);
     let broken = ProjectId::new();
