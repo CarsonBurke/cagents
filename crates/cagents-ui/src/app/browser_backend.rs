@@ -881,19 +881,84 @@ mod action_tests {
             crate::browser::assume_profiles_separate(None);
         }
 
-        #[tokio::test(flavor = "current_thread")]
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
         async fn without_the_daemon_an_unknown_page_waits_and_says_so() {
             crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             app.browser_agents.forget_registry();
+            // A daemon without its model store gives no model either.
+            app.shared_views.registry_unavailable = true;
             hydrate(&mut app, card, parent).await;
             assert!(spawns.spawns().is_empty(), "nothing says whose it is");
             assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
-            // It says why only once the daemon is overdue.
+            let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
+                unreachable!()
+            };
+            let (browser, address) = (session.id, session.current_url.clone());
+            assert!(
+                !app.browser_agents.records_persons(browser),
+                "a page whose owner is unknown is never recorded as the person's"
+            );
+            // It says why once it has waited long enough itself.
             assert!(!app.browser_waits_for_daemon(card));
-            drop(app.update(Message::BrowserAgent(browser_agents::Action::OwnersOverdue)));
+            app.browser_agents
+                .backdate_wait(card, browser_agents::OWNERS_OVERDUE);
             assert!(app.browser_waits_for_daemon(card));
+
+            // The person opens it blank: it loads nothing of the page's in
+            // the person's profile, and offers the address to go to.
+            let task = app.update(Message::BrowserAgent(browser_agents::Action::OpenBlank {
+                card,
+            }));
+            sweep(&mut app, task).await;
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 1);
+            assert_eq!(spawned[0].1, None);
+            assert_eq!(spawned[0].0.url.as_str(), "about:blank");
+            assert_eq!(spawned[0].0.history.len(), 1);
+            assert!(matches!(
+                app.cards.get(&card),
+                Some(CardRuntime::Browser(runtime))
+                    if runtime.address.as_str() == address.as_str()
+            ));
+            assert!(!app.browser_waits_for_daemon(card));
+            assert!(!app.browser_agents.records_persons(browser));
+
+            // The daemon comes back and lists it as an agent's: it reopens
+            // in the agent's profile, at the agent's page.
+            let agent = agent_page(&mut app, card);
+            app.workspace_model.browser_agents.push(agent.clone());
+            let (task, _) = app.settle_browser_agents();
+            sweep(&mut app, task).await;
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 2);
+            assert_eq!(spawned[1].1, browser_agents::profile(agent.lineage));
+            assert_eq!(spawned[1].0.url, address);
+            crate::browser::assume_profiles_separate(None);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn without_the_daemon_a_page_known_to_be_an_agents_opens_in_its_profile() {
+            crate::browser::assume_profiles_separate(Some(true));
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            app.browser_agents.forget_registry();
+            app.shared_views.registry_unavailable = true;
+            let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
+                unreachable!()
+            };
+            let (browser, address) = (session.id, session.current_url.clone());
+            let lineage = crate::agent_execution::Lineage(crate::model::TerminalId::new());
+            app.browser_agents.recorded_agents(browser, lineage);
+            // Recorded as the person's too, as a damaged record might: the
+            // agent's record wins.
+            app.browser_agents.recorded_persons(browser);
+            hydrate(&mut app, card, parent).await;
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 1);
+            assert_eq!(spawned[0].1, browser_agents::profile(lineage));
+            assert_eq!(spawned[0].0.url, address);
             crate::browser::assume_profiles_separate(None);
         }
 

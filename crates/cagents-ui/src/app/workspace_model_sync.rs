@@ -1953,6 +1953,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.shared_views.registry_unavailable = false;
+                self.browser_agents.reconnected();
                 self.join_workspace_model(model.identity);
                 self.install_workspace_model_snapshot(model);
                 self.shared_views.closed.extend(closed);

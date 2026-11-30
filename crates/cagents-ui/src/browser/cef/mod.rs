@@ -886,6 +886,10 @@ impl Client {
                 card.events
                     .semantic(BrowserEvent::Error(BrowserError::Host(message)));
             }
+            Event::Refused { scheme, popup, .. } => {
+                card.events
+                    .semantic(BrowserEvent::Refused { scheme, popup });
+            }
             Event::Ready { .. } | Event::Pong { .. } => {}
         }
         for (pool, buffer) in released {
@@ -991,23 +995,12 @@ impl Client {
         } else if let Some(presenter) = &self.presenter {
             let _ = presenter.flush();
         }
-        let mut released: Vec<Profile> = self
-            .cards
-            .iter()
-            .filter(|card| card.closed)
-            .filter_map(|card| card.profile.clone())
-            .collect();
-        self.cards.retain(|card| !card.closed);
-        // A profile no card holds, not even hibernated, has no page to come
-        // back to: the host lets its context and sign-ins go.
-        released.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-        released.dedup();
-        released.retain(|profile| {
-            !self
-                .cards
+        let released = released_profiles(
+            self.cards
                 .iter()
-                .any(|card| card.profile.as_ref() == Some(profile))
-        });
+                .map(|card| (card.closed, card.profile.as_ref())),
+        );
+        self.cards.retain(|card| !card.closed);
         if let Some(host) = &mut self.host {
             for profile in released {
                 host.send(Request::ReleaseProfile { profile });
@@ -1111,9 +1104,52 @@ fn size(viewport: PhysicalViewport) -> wire::Size {
     wire::Size::new(viewport.width, viewport.height)
 }
 
+/// The agent profiles to release once the `closed` cards among `cards`, each
+/// with the profile it runs in, are gone: those a closed card ran in and no
+/// card left runs in, each once. A hibernated card has closed its browser,
+/// so it doesn't keep its profile; one woken after the host's grace starts
+/// signed out.
+fn released_profiles<'a>(
+    cards: impl Iterator<Item = (bool, Option<&'a Profile>)> + Clone,
+) -> Vec<Profile> {
+    let mut released: Vec<Profile> = cards
+        .clone()
+        .filter_map(|(closed, profile)| profile.filter(|_| closed))
+        .filter(|profile| {
+            !cards
+                .clone()
+                .any(|(closed, held)| !closed && held == Some(*profile))
+        })
+        .cloned()
+        .collect();
+    released.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    released.dedup();
+    released
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_is_released_once_when_its_last_card_closes() {
+        let profile = |key: &str| Profile::new(key).unwrap();
+        let (a, b, c) = (profile("a"), profile("b"), profile("c"));
+        let cards = [
+            // Two of a's cards close at once: one release.
+            (true, Some(&a)),
+            (true, Some(&a)),
+            // b's other card stays open: b stays.
+            (true, Some(&b)),
+            (false, Some(&b)),
+            // c runs on untouched, and the person's cards hold no profile.
+            (false, Some(&c)),
+            (true, None),
+            (false, None),
+        ];
+        assert_eq!(released_profiles(cards.into_iter()), [a]);
+        assert!(released_profiles(std::iter::empty()).is_empty());
+    }
 
     #[test]
     fn long_text_is_attached_and_short_text_is_not() {

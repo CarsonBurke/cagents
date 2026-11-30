@@ -362,6 +362,7 @@ enum EventKind {
     Crashed,
     Closed,
     Lifecycle,
+    Refused,
 }
 
 fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
@@ -374,6 +375,7 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
         BrowserEvent::InputMethod(_) => Some(EventKind::InputMethod),
         BrowserEvent::CursorChanged(_) => Some(EventKind::Cursor),
         BrowserEvent::Error(_) => Some(EventKind::Error),
+        BrowserEvent::Refused { .. } => Some(EventKind::Refused),
         BrowserEvent::Delegate(
             DelegateRequest::ClipboardClear | DelegateRequest::ClipboardWrite { .. },
         ) => Some(EventKind::ClipboardMutation),

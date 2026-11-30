@@ -57,41 +57,39 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
     let card = browser_card(browser);
     let (mut model, sequences) = shown(&card, 7);
 
-    // Before any model, a restored pane may be an agent's the window
-    // hasn't heard of yet, unless the daemon has no model to give.
+    let none = HashSet::new();
+    let no_agents = HashMap::new();
+    // Before any model, as when the daemon is away or has no model to
+    // give, a restored pane may be an agent's the window hasn't heard of.
     assert_eq!(
         owner(
-            &model,
-            None,
-            &sequences,
-            false,
-            &HashSet::new(),
-            card.id,
-            browser
+            &model, None, &sequences, &none, &no_agents, card.id, browser
         ),
         Owner::Unknown
-    );
-    assert_eq!(
-        owner(
-            &model,
-            None,
-            &sequences,
-            true,
-            &HashSet::new(),
-            card.id,
-            browser
-        ),
-        Owner::Person
     );
     // One the window has known to be the person's stays the person's.
     let persons = HashSet::from([browser]);
     for through in [None, Some(5)] {
         assert_eq!(
             owner(
-                &model, through, &sequences, false, &persons, card.id, browser
+                &model, through, &sequences, &persons, &no_agents, card.id, browser
             ),
             Owner::Person
         );
+    }
+    // One it has known to be an agent's stays the agent's, with no model
+    // at all, and even were it recorded as the person's too.
+    let lineage = lineage();
+    let agents = HashMap::from([(browser, lineage)]);
+    for through in [None, Some(5), Some(7)] {
+        for persons in [&none, &persons] {
+            assert_eq!(
+                owner(
+                    &model, through, &sequences, persons, &agents, card.id, browser
+                ),
+                Owner::Agent(lineage)
+            );
+        }
     }
     // A receipt or a scoped read showed the view as of sequence 7, ahead of
     // the edges that list agent panes: the edge that inserted the pane may
@@ -101,8 +99,8 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
             &model,
             Some(5),
             &sequences,
-            false,
             &HashSet::new(),
+            &HashMap::new(),
             card.id,
             browser
         ),
@@ -114,8 +112,8 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
             &model,
             Some(7),
             &sequences,
-            false,
             &HashSet::new(),
+            &HashMap::new(),
             card.id,
             browser
         ),
@@ -131,15 +129,14 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
             &model,
             Some(0),
             &sequences,
-            false,
             &HashSet::new(),
+            &HashMap::new(),
             local.id,
             session.id
         ),
         Owner::Person
     );
     // Listed, it is the agent's whatever the sequences say.
-    let lineage = lineage();
     model
         .browser_agents
         .push(agent(browser, lineage, BrowserControl::Agent));
@@ -149,8 +146,8 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
                 &model,
                 through,
                 &sequences,
-                false,
                 &HashSet::new(),
+                &HashMap::new(),
                 card.id,
                 browser
             ),
@@ -177,7 +174,7 @@ fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
     assert!(
         agent
             .tip
-            .starts_with("Ada opened this page and is using it.")
+            .starts_with("Ada opened this page and controls it.")
     );
     assert_eq!(
         agent.action,
@@ -188,7 +185,7 @@ fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
         })
     );
     let person = indicator("Ada", BrowserControl::Person, true);
-    assert!(person.tip.contains("you have taken it over"));
+    assert!(person.tip.contains("you took it over"));
     assert_eq!(
         person.action,
         Some(HandOver {
@@ -278,6 +275,7 @@ fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     drop(app.update_browser_agent(Action::SetControl {
         browser,
         control: BrowserControl::Person,
+        pressed: false,
     }));
     assert_eq!(
         app.browser_agents.requested.get(&browser),
@@ -294,6 +292,7 @@ fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     drop(app.update_browser_agent(Action::ControlSet {
         browser,
         control: BrowserControl::Person,
+        pressed: false,
         result: Err("the daemon is busy".into()),
     }));
     assert!(app.browser_agents.requested.is_empty());
@@ -309,6 +308,7 @@ fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     drop(app.update_browser_agent(Action::SetControl {
         browser,
         control: BrowserControl::Person,
+        pressed: false,
     }));
     app.workspace_model.browser_agents[0].control = BrowserControl::Person;
     drop(app.settle_browser_agents());
@@ -319,12 +319,14 @@ fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     drop(app.update_browser_agent(Action::SetControl {
         browser,
         control: BrowserControl::Agent,
+        pressed: false,
     }));
     app.workspace_model.browser_agents[0].control = BrowserControl::Agent;
     app.browser_agents.seen = app.workspace_model.browser_agents.clone();
     drop(app.update_browser_agent(Action::ControlSet {
         browser,
         control: BrowserControl::Agent,
+        pressed: false,
         result: Ok(()),
     }));
     assert!(app.browser_agents.requested.is_empty());
@@ -333,6 +335,7 @@ fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     drop(app.update_browser_agent(Action::SetControl {
         browser,
         control: BrowserControl::Person,
+        pressed: false,
     }));
     assert!(app.browser_agents.requested.is_empty());
 }
@@ -346,6 +349,7 @@ fn only_the_persons_press_in_a_page_the_agent_controls_takes_it_over() {
         Some(Message::BrowserAgent(Action::SetControl {
             browser: taken,
             control: BrowserControl::Person,
+            pressed: true,
         })) if taken == browser
     ));
     for control in [BrowserControl::Person, BrowserControl::Ended] {
@@ -383,11 +387,11 @@ async fn a_popup_the_daemon_refuses_is_blocked_with_a_notice_that_retires() {
     let (mut app, _, browser) = app_with_agent_page(BrowserControl::Agent);
     let task = app.update_browser_agent(Action::PopupOpened {
         opener: browser,
-        result: Err("over the limit".into()),
+        result: Err("the daemon is busy".into()),
     });
     assert!(app.browser_agent_notice(browser).is_some());
     assert_eq!(
-        app.browser_agents.blocked_popups[&browser].0,
+        app.browser_agents.notices[&browser].text,
         "Blocked a popup from this page"
     );
     // Nothing opens in the person's profile: the task only retires the
@@ -400,21 +404,18 @@ async fn a_popup_the_daemon_refuses_is_blocked_with_a_notice_that_retires() {
             }
         }
     }
-    let [Message::BrowserAgent(expired @ Action::PopupNoticeExpired { .. })] = &messages[..] else {
+    let [Message::BrowserAgent(expired @ Action::NoticeExpired { .. })] = &messages[..] else {
         panic!("expected only the notice's expiry, got {messages:?}");
     };
     // A later refusal's notice outlives an earlier one's expiry.
     drop(app.update_browser_agent(Action::PopupOpened {
         opener: browser,
-        result: Err("over the limit".into()),
+        result: Err("the daemon is busy".into()),
     }));
     drop(app.update_browser_agent(expired.clone()));
     assert!(app.browser_agent_notice(browser).is_some());
-    let notice = app.browser_agents.notices;
-    drop(app.update_browser_agent(Action::PopupNoticeExpired {
-        opener: browser,
-        notice,
-    }));
+    let number = app.browser_agents.last_notice;
+    drop(app.update_browser_agent(Action::NoticeExpired { browser, number }));
     assert!(app.browser_agent_notice(browser).is_none());
 }
 
@@ -431,9 +432,30 @@ fn a_blocked_popup_says_when_its_agent_is_at_its_limit() {
             BrowserControl::Agent,
         ));
     }
+    let limit = format!(
+        "{}12 agent browser panes",
+        crate::browser_agent::refusals::LIMIT
+    );
     assert_eq!(
-        app.blocked_popup_notice(browser),
+        app.blocked_popup_notice(browser, &limit),
         "Blocked a popup: this agent has as many pages open as it may"
+    );
+    // Below its own limit, the limit it met is every agent's together.
+    app.workspace_model.browser_agents.truncate(1);
+    assert_eq!(
+        app.blocked_popup_notice(browser, &limit),
+        "Blocked a popup: agents have as many pages open as they may"
+    );
+    // Another refusal isn't put down to a limit, however many are open.
+    app.workspace_model.browser_agents.truncate(1);
+    assert_eq!(
+        app.blocked_popup_notice(browser, "the daemon is busy"),
+        "Blocked a popup from this page"
+    );
+    let ended = crate::browser_agent::refusals::SESSION_CLOSED;
+    assert_eq!(
+        app.blocked_popup_notice(browser, ended),
+        "Blocked a popup: the agent that opened this page has ended"
     );
 }
 
@@ -446,9 +468,131 @@ fn a_page_the_model_lists_as_an_agents_leaves_the_record_of_the_persons() {
     assert_eq!(app.browser_pane_owner(card, browser), Owner::Person);
     app.workspace_model.browser_agents = listed;
     drop(app.settle_browser_agents());
-    assert!(!app.browser_agents.persons.contains(&browser));
+    assert!(!app.browser_agents.known.persons.contains(&browser));
+    assert!(app.browser_agents.known.agents.contains_key(&browser));
     assert!(matches!(
         app.browser_pane_owner(card, browser),
         Owner::Agent(_)
     ));
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn a_take_over_by_a_press_says_so_and_offers_the_page_back() {
+    let (mut app, _, browser) = app_with_agent_page(BrowserControl::Agent);
+    // By the button, or refused, it adds no notice: the indicator, or the
+    // window's status, says it.
+    for (pressed, result) in [(false, Ok(())), (true, Err("the daemon is busy".into()))] {
+        drop(app.update_browser_agent(Action::ControlSet {
+            browser,
+            control: BrowserControl::Person,
+            pressed,
+            result,
+        }));
+        assert!(app.browser_agents.notices.is_empty());
+    }
+    drop(app.update_browser_agent(Action::ControlSet {
+        browser,
+        control: BrowserControl::Person,
+        pressed: true,
+        result: Ok(()),
+    }));
+    let notice = &app.browser_agents.notices[&browser];
+    assert_eq!(notice.text, "You took over from Ada");
+    assert!(notice.offers_return);
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn a_copy_of_an_agents_page_is_the_persons_and_opens_blank() {
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
+    drop(app.settle_browser_agents());
+    let CardKind::Browser(source) = &app.card_state(card).unwrap().kind else {
+        unreachable!()
+    };
+    let source = source.clone();
+    let copy_of = |app: &mut Cagents, from: &BrowserSession| {
+        let mut copy = from.clone();
+        let card = CardId::new();
+        copy.id = BrowserId::new();
+        app.copy_browser_session(card, from.id, &mut copy);
+        (card, copy)
+    };
+
+    let (copied, copy) = copy_of(&mut app, &source);
+    assert_eq!(copy.current_url.as_str(), crate::browser_agent::BLANK_PAGE);
+    assert_eq!(copy.history, [copy.current_url.clone()]);
+    assert_eq!(copy.history_index, 0);
+    assert_eq!(
+        app.browser_unloaded_address(copied),
+        Some(&source.current_url)
+    );
+    assert!(app.browser_agents.known.persons.contains(&copy.id));
+    assert!(
+        !app.browser_agents.known.persons.contains(&browser),
+        "the agent's page is never recorded as the person's"
+    );
+
+    // Reopened once its agent is gone from the model, it still opens blank:
+    // the window recorded it as an agent's while it held the pane.
+    app.workspace_model.browser_agents.clear();
+    drop(app.settle_browser_agents());
+    assert!(matches!(
+        app.browser_pane_owner(card, browser),
+        Owner::Agent(_)
+    ));
+    let (_, reopened) = copy_of(&mut app, &source);
+    assert_eq!(
+        reopened.current_url.as_str(),
+        crate::browser_agent::BLANK_PAGE
+    );
+
+    // A copy of the person's own page is the page as it is.
+    let mut mine = copy.clone();
+    mine.current_url = Url::parse("https://example.test/mine").unwrap();
+    let (copied, kept) = copy_of(&mut app, &mine);
+    assert_eq!(kept.current_url, mine.current_url);
+    assert!(app.browser_unloaded_address(copied).is_none());
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn a_refused_address_says_what_was_blocked() {
+    assert_eq!(
+        refusal_notice("file", false),
+        "Blocked an address (file:): an agent's page opens only web pages"
+    );
+    assert_eq!(
+        refusal_notice("", true),
+        "Blocked a window: an agent's page opens only web pages"
+    );
+}
+
+#[cfg(feature = "integrated-browser")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_repeated_refusal_shows_one_notice_until_the_last_expires() {
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
+    drop(app.browser_navigation_refused(card, "file", false));
+    let first = app.browser_agents.last_notice;
+    drop(app.browser_navigation_refused(card, "file", false));
+    assert_eq!(app.browser_agents.notices.len(), 1);
+    // The first's expiry leaves the repeat showing.
+    drop(app.update_browser_agent(Action::NoticeExpired {
+        browser,
+        number: first,
+    }));
+    assert!(app.browser_agent_notice(browser).is_some());
+    let number = app.browser_agents.last_notice;
+    drop(app.update_browser_agent(Action::NoticeExpired { browser, number }));
+    assert!(app.browser_agent_notice(browser).is_none());
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn a_refused_take_over_is_asked_again_after_reconnecting() {
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
+    app.browser_agents.refused.insert(browser);
+    assert!(app.browser_take_over_on_input(card).is_none());
+    app.browser_agents.reconnected();
+    assert!(app.browser_take_over_on_input(card).is_some());
 }

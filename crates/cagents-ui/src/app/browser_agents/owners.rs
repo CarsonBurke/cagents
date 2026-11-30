@@ -1,13 +1,15 @@
-//! The browser panes a window last knew to be the person's, kept beside its
-//! saved workspace so a later start without the daemon can still open them.
+//! Whose the window's browser panes are, as far as it knows for certain,
+//! kept beside its saved workspace so a later start without the daemon can
+//! still open them: the person's in the person's profile, an agent's in its
+//! lineage's.
 //!
-//! The daemon gives every pane an agent opens a new browser session, so a
-//! session the window once knew to be the person's stays the person's: the
-//! record can only be stale by naming a pane that has since closed, which
-//! opens nothing. A pane it doesn't name waits for the daemon.
+//! The daemon gives every pane an agent opens a new browser session, and the
+//! person's panes get theirs from the window, so a session's owner never
+//! changes: the record can only be stale by naming a pane that has since
+//! closed, which opens nothing. A pane it doesn't name waits for the daemon.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -15,12 +17,57 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::BrowserId;
+use crate::{agent_execution::Lineage, model::BrowserId};
+
+/// Whose browser sessions the window knows.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Known {
+    pub persons: HashSet<BrowserId>,
+    pub agents: HashMap<BrowserId, Lineage>,
+}
 
 /// What the file holds.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
     persons: Vec<BrowserId>,
+    #[serde(default)]
+    agents: Vec<RecordedAgent>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RecordedAgent {
+    browser: BrowserId,
+    lineage: Lineage,
+}
+
+impl From<Record> for Known {
+    fn from(record: Record) -> Self {
+        Self {
+            persons: record.persons.into_iter().collect(),
+            agents: record
+                .agents
+                .into_iter()
+                .map(|agent| (agent.browser, agent.lineage))
+                .collect(),
+        }
+    }
+}
+
+impl From<&Known> for Record {
+    fn from(known: &Known) -> Self {
+        let mut persons: Vec<BrowserId> = known.persons.iter().copied().collect();
+        persons.sort_unstable_by_key(|browser| browser.to_string());
+        let mut agents: Vec<RecordedAgent> = known
+            .agents
+            .iter()
+            .map(|(browser, lineage)| RecordedAgent {
+                browser: *browser,
+                lineage: *lineage,
+            })
+            .collect();
+        agents.sort_unstable_by_key(|agent| agent.browser.to_string());
+        Self { persons, agents }
+    }
 }
 
 /// The file for the window whose workspace is saved at `database`.
@@ -30,19 +77,19 @@ pub(super) fn path_beside(database: &Path) -> PathBuf {
 
 /// The record at `path`; nothing when it is missing or unreadable, which
 /// only means its panes wait for the daemon.
-pub(super) fn load(path: &Path) -> HashSet<BrowserId> {
+pub(super) fn load(path: &Path) -> Known {
     match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Record>(&bytes) {
-            Ok(record) => record.persons.into_iter().collect(),
+            Ok(record) => record.into(),
             Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "ignored an unreadable record of the person's browser panes");
-                HashSet::new()
+                tracing::warn!(path = %path.display(), %error, "ignored an unreadable record of whose browser panes are whose");
+                Known::default()
             }
         },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => HashSet::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Known::default(),
         Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "could not read the record of the person's browser panes");
-            HashSet::new()
+            tracing::warn!(path = %path.display(), %error, "could not read the record of whose browser panes are whose");
+            Known::default()
         }
     }
 }
@@ -53,7 +100,7 @@ pub(super) fn load(path: &Path) -> HashSet<BrowserId> {
 pub(super) struct Writer {
     path: PathBuf,
     /// The newest record and its generation.
-    newest: Mutex<(u64, Vec<BrowserId>)>,
+    newest: Mutex<(u64, Known)>,
     /// The generation on disk, held while writing.
     written: Mutex<u64>,
 }
@@ -62,7 +109,7 @@ impl Writer {
     pub(super) fn new(path: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             path,
-            newest: Mutex::new((0, Vec::new())),
+            newest: Mutex::new((0, Known::default())),
             written: Mutex::new(0),
         })
     }
@@ -71,34 +118,34 @@ impl Writer {
         &self.path
     }
 
-    pub(super) fn save(self: &Arc<Self>, persons: Vec<BrowserId>) {
+    pub(super) fn save(self: &Arc<Self>, known: Known) {
         {
             let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
             newest.0 += 1;
-            newest.1 = persons;
+            newest.1 = known;
         }
         let writer = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("cagents-browser-owners".into())
             .spawn(move || writer.write_newest());
         if let Err(error) = spawned {
-            tracing::warn!(%error, "could not start saving the person's browser panes");
+            tracing::warn!(%error, "could not start saving whose browser panes are whose");
         }
     }
 
     fn write_newest(&self) {
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
-        let (generation, persons) = {
+        let (generation, known) = {
             let newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
             (newest.0, newest.1.clone())
         };
         if generation <= *written {
             return;
         }
-        match write(&self.path, &Record { persons }) {
+        match write(&self.path, &Record::from(&known)) {
             Ok(()) => *written = generation,
             Err(error) => {
-                tracing::warn!(path = %self.path.display(), %error, "could not save the person's browser panes");
+                tracing::warn!(path = %self.path.display(), %error, "could not save whose browser panes are whose");
             }
         }
     }
@@ -119,21 +166,30 @@ mod tests {
     fn the_record_survives_a_restart_and_a_damaged_one_names_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let path = path_beside(&directory.path().join("sessions.sqlite3"));
-        assert!(load(&path).is_empty());
-        let persons = vec![BrowserId::new(), BrowserId::new()];
+        assert_eq!(load(&path), Known::default());
+        let known = Known {
+            persons: HashSet::from([BrowserId::new(), BrowserId::new()]),
+            agents: HashMap::from([(BrowserId::new(), Lineage(crate::model::TerminalId::new()))]),
+        };
         let writer = Writer::new(path.clone());
-        writer.save(vec![BrowserId::new()]);
-        writer.save(persons.clone());
+        writer.save(Known {
+            persons: HashSet::from([BrowserId::new()]),
+            ..Known::default()
+        });
+        writer.save(known.clone());
         // Each save's thread writes the newest; wait for the last word.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while load(&path) != persons.iter().copied().collect::<HashSet<_>>() {
+        while load(&path) != known {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the record was not saved"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        // A record from before agents were kept names only the person's.
+        std::fs::write(&path, br#"{"persons":[]}"#).unwrap();
+        assert_eq!(load(&path), Known::default());
         std::fs::write(&path, b"{not json").unwrap();
-        assert!(load(&path).is_empty());
+        assert_eq!(load(&path), Known::default());
     }
 }

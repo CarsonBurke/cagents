@@ -7957,7 +7957,11 @@ impl Cagents {
                 card.title = session.launch.provider.chat_title().into();
             }
             CardKind::Browser(session) => {
-                session.id = crate::model::BrowserId::new();
+                let source = std::mem::replace(&mut session.id, crate::model::BrowserId::new());
+                #[cfg(feature = "integrated-browser")]
+                self.copy_browser_session(card.id, source, session);
+                #[cfg(not(feature = "integrated-browser"))]
+                let _ = source;
             }
             CardKind::Repository(_) | CardKind::PullRequests(_) => {
                 residency = Residency::Hot;
@@ -9007,6 +9011,7 @@ impl Cagents {
                 true,
                 effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                 Some(factory),
+                None,
             ) {
                 Ok(runtime) => {
                     self.cards
@@ -10992,7 +10997,7 @@ impl Cagents {
                 };
                 let profile = match self.browser_launch(card) {
                     browser_agents::Launch::Open(profile) => profile,
-                    browser_agents::Launch::Wait => return Task::none(),
+                    browser_agents::Launch::Wait => return self.browser_wait_deadline(),
                     browser_agents::Launch::Unsupported => {
                         self.fail_runtime(card, crate::browser::AGENT_ENGINE_NEEDED.into());
                         return Task::none();
@@ -11004,6 +11009,7 @@ impl Cagents {
                     exposure == Exposure::Visible,
                     effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                     Some(factory),
+                    self.browser_unloaded_address(card),
                 ) {
                     Ok(runtime) => {
                         self.cards
@@ -12426,7 +12432,10 @@ impl Cagents {
                         let profile = match self.browser_launch(card) {
                             browser_agents::Launch::Open(profile) => profile,
                             // Resumed once the window knows whose it is.
-                            browser_agents::Launch::Wait => continue,
+                            browser_agents::Launch::Wait => {
+                                tasks.push(self.browser_wait_deadline());
+                                continue;
+                            }
                             browser_agents::Launch::Unsupported => {
                                 self.fail_runtime(card, crate::browser::AGENT_ENGINE_NEEDED.into());
                                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
@@ -12442,6 +12451,7 @@ impl Cagents {
                                 self.settings.ui_scale,
                             ),
                             Some(factory),
+                            self.browser_unloaded_address(card),
                         ) {
                             Ok(runtime) => {
                                 self.cards
@@ -13010,6 +13020,9 @@ impl Cagents {
             BrowserEvent::Unrenderable(document) => {
                 tasks.push(self.browser_document_found(id, document));
             }
+            BrowserEvent::Refused { scheme, popup } => {
+                tasks.push(self.browser_navigation_refused(id, &scheme, popup));
+            }
             BrowserEvent::Ready { .. } => {
                 if self.finish_initial_hydration(id, Ok(())) {
                     let delay = Duration::from_millis(self.settings.hibernation_delay_ms);
@@ -13563,7 +13576,7 @@ impl Cagents {
             }
             #[cfg(feature = "integrated-browser")]
             Some(CardRuntime::Loading) if self.browser_waits_for_daemon(id) => {
-                self.browser_daemon_wait_placeholder()
+                self.browser_daemon_wait_placeholder(id)
             }
             // A fenced pane never attaches, so it must not look like it is
             // still starting, nor offer a retry that would use its stale
@@ -17876,8 +17889,6 @@ impl Application for Cagents {
         if let Some(cache) = crate::browser_cache::directory() {
             tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());
         }
-        #[cfg(feature = "integrated-browser")]
-        tasks.push(Self::browser_owners_deadline());
         // Unused default chats are never saved. Recreate the active scope's
         // placeholder only after restored runtimes have been initialized.
         tasks.push(app.ensure_default_pane());
@@ -20710,6 +20721,7 @@ impl Cagents {
                 };
                 match url {
                     Ok(url) => {
+                        self.browser_left_unloaded(card);
                         let navigate = browser_command(
                             &self.cards,
                             card,
@@ -21818,6 +21830,7 @@ fn spawn_browser(
     visible: bool,
     scale_factor: f32,
     fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
+    draft: Option<&Url>,
 ) -> Result<BrowserRuntime, String> {
     let restore = BrowserRestoreState {
         url: session.current_url.clone(),
@@ -21842,7 +21855,10 @@ fn spawn_browser(
             } else {
                 BrowserLifecycle::Hibernated
             },
-            address: BrowserAddress::location(&session.current_url),
+            address: draft.map_or_else(
+                || BrowserAddress::location(&session.current_url),
+                |draft| BrowserAddress::user_input(draft.to_string()),
+            ),
             load_state: None,
             document: None,
         })

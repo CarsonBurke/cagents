@@ -45,7 +45,7 @@ pub use widget::BrowserWidget;
 pub use cagents_browser::agent::Profile;
 
 /// Why an agent's pane doesn't load under an engine without profiles.
-pub const AGENT_ENGINE_NEEDED: &str = "Agent pages need the Chromium engine";
+pub const AGENT_ENGINE_NEEDED: &str = "Agent pages need the integrated browser";
 
 /// Whether this process's engine runs each agent's pages in a profile of its
 /// own. Servo has one profile for every page, so it opens no agent's pane.

@@ -330,6 +330,12 @@ pub enum BrowserEvent {
     ClosedByContent,
     /// The page loaded is one Servo cannot show, such as a PDF.
     Unrenderable(super::UnrenderableDocument),
+    /// The person asked an agent's page to go to, or open a window at, an
+    /// address of `scheme` it may not; empty when the address has none.
+    Refused {
+        scheme: String,
+        popup: bool,
+    },
     Error(BrowserError),
     Crashed {
         reason: String,
