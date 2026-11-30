@@ -1565,13 +1565,13 @@ class ChatViews(unittest.TestCase):
                 db.execute('INSERT INTO view_scopes VALUES (?,?)', (1,'channel'))
                 db.execute('INSERT INTO panes VALUES (?,?,?,?,?)',
                            ('agent',1,'chat',1,json.dumps({'kind':'chat',**expected})))
-            for version in ('0.2.4', '0.2.7'):
+            for version in ('0.2.4', '0.2.7', '0.2.7+local.9b007edb2'):
                 with self.subTest(source_version=version):
                     bound = selected('known-thread', source_version=version)
                     self.assertEqual(bound['session'],expected)
                     self.assertEqual(bound['thread_source'],'workspace-model.sqlite3')
                     self.assertIsNone(selected('different-thread', source_version=version))
-            for source_version in (None, '0.2.3', '0.2.6', '0.2.7+local.fixed'):
+            for source_version in (None, '0.2.3', '0.2.6', '0.2.6+local.aaaaaaaaa', '0.2.8'):
                 with self.subTest(source_version=source_version):
                     self.assertIsNone(selected('known-thread', source_version=source_version))
             with closing(sqlite3.connect(local)) as db:
