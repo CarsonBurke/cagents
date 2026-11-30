@@ -1794,6 +1794,9 @@ pub(super) struct State {
     /// A message to resume a conversation's stopped work, held for a card
     /// reopening without a chat runtime until its conversation attaches.
     held_for_start: HashMap<CardId, HeldUpdateResume>,
+    /// Prompts a confirmed update held, saved by an earlier window, for each
+    /// chat to send once it can: see [`crate::model::UpdateHeldPrompt`].
+    held_for_update: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
     /// Cards given a message to resume stopped work that are on their way
     /// to taking it, with how many more of their pane's ways back they may
     /// still take for it. Once attached, one whose provider is still stopped
@@ -1866,6 +1869,7 @@ impl Default for State {
             capacity_offers: HashSet::new(),
             blocked_starts: HashMap::new(),
             held_for_start: HashMap::new(),
+            held_for_update: HashMap::new(),
             resuming_on_attach: HashMap::new(),
             update_recovery: update_recovery::Watch::default(),
             reattach: reattach::Reattach::default(),
@@ -1886,6 +1890,9 @@ impl State {
         )
         .with_waiting_messages(workspace.chat_waiting_messages.clone())
         .with_draft_models(workspace.chat_draft_models.clone());
+        state
+            .held_for_update
+            .clone_from(&workspace.chat_update_held);
         state
             .draft_deliveries
             .clone_from(&workspace.chat_draft_deliveries);
@@ -3950,6 +3957,9 @@ pub(super) struct Runtime {
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
     followups: Vec<Followup>,
+    /// Whether a confirmed update holds this conversation's new turns, as
+    /// the update's latest state said, so its queue says why it waits.
+    pub(super) update_holds: bool,
     resume_guards: Vec<ResumeGuard>,
     /// The place of the next thing the reader writes: a held follow-up's ID,
     /// or a message's, so that what comes back to the composer from both
@@ -5974,11 +5984,48 @@ impl Runtime {
         self.unsent_with_held(self.queued.as_ref())
     }
 
+    /// [`Self::persistent_draft`] without the held follow-ups, which an
+    /// update holds and saves to send on their own.
+    fn persistent_draft_without_followups(&self) -> (String, Vec<Attachment>) {
+        self.unsent_with(self.queued.as_ref(), false)
+    }
+
+    /// The held follow-ups, in the order they were written.
+    fn update_held_prompts(&self) -> Vec<crate::model::UpdateHeldPrompt> {
+        self.followups
+            .iter()
+            .map(|followup| crate::model::UpdateHeldPrompt {
+                text: followup.text.clone(),
+                attachments: followup.attachments.clone(),
+            })
+            .collect()
+    }
+
+    /// Queues prompts an update held before this conversation reopened.
+    fn hold_update_prompts(&mut self, held: Vec<crate::model::UpdateHeldPrompt>) {
+        for prompt in held {
+            let id = self.next_written;
+            self.next_written += 1;
+            self.followups.push(Followup {
+                id,
+                preview: prompt::queue_preview(&prompt.text),
+                text: prompt.text,
+                attachments: prompt.attachments,
+            });
+        }
+        let _ = self.present();
+    }
+
     /// The composer's text and attachments, after `queued`, the messages on
     /// their way the provider has not taken yet, and the held follow-ups,
     /// each part on its own line, every attachment once.
     fn unsent_with_held(&self, queued: Option<&Queued>) -> (String, Vec<Attachment>) {
-        let followups = (!self.followups.is_empty()).then(|| self.combined_followups());
+        self.unsent_with(queued, true)
+    }
+
+    fn unsent_with(&self, queued: Option<&Queued>, followups: bool) -> (String, Vec<Attachment>) {
+        let followups =
+            (followups && !self.followups.is_empty()).then(|| self.combined_followups());
         let held = queued
             .map(|queued| &queued.prompt)
             .into_iter()
@@ -6129,6 +6176,7 @@ impl Runtime {
             agent_addresses: Default::default(),
             queued: None,
             followups: Vec::new(),
+            update_holds: false,
             resume_guards: Vec::new(),
             next_written: 0,
             recalling: Vec::new(),
@@ -11565,6 +11613,14 @@ impl Cagents {
             .filter(|(card, _)| open_cards.contains(card))
             .map(|(card, delivery)| (*card, delivery.clone()))
             .collect::<HashMap<_, _>>();
+        // What an earlier window saved and no chat has taken yet stays saved.
+        let mut chat_update_held = self
+            .chat_ui
+            .held_for_update
+            .iter()
+            .filter(|(card, _)| open_cards.contains(card))
+            .map(|(card, held)| (*card, held.clone()))
+            .collect::<HashMap<_, _>>();
         let open_chat_runtimes = self
             .cards
             .iter()
@@ -11581,7 +11637,18 @@ impl Cagents {
             } else if !runtime.session.is_unstarted() {
                 chat_draft_models.remove(card);
             }
-            let (draft, attachments) = runtime.persistent_draft();
+            // Prompts a confirmed update holds are saved to send on their
+            // own once the conversation reopens, not folded into its draft.
+            let (draft, attachments) =
+                if !runtime.followups.is_empty() && self.update_holds_turns(runtime.session.id) {
+                    chat_update_held
+                        .entry(*card)
+                        .or_default()
+                        .extend(runtime.update_held_prompts());
+                    runtime.persistent_draft_without_followups()
+                } else {
+                    runtime.persistent_draft()
+                };
             if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {
                 chat_draft_deliveries.insert(*card, delivery.clone());
             } else {
@@ -11701,6 +11768,9 @@ impl Cagents {
         }
         if chat_waiting_messages != self.durable.chat_waiting_messages {
             Arc::make_mut(&mut self.durable).chat_waiting_messages = chat_waiting_messages;
+        }
+        if chat_update_held != self.durable.chat_update_held {
+            Arc::make_mut(&mut self.durable).chat_update_held = chat_update_held;
         }
         if repository_navigation != self.durable.repository_navigation {
             let durable = Arc::make_mut(&mut self.durable);
@@ -12556,6 +12626,13 @@ impl Cagents {
     /// retired, to chat `to`, whose own draft is empty.
     pub(super) fn move_unsent_chat(&mut self, from: CardId, to: CardId) {
         self.stash_unsent_chat(from);
+        if let Some(held) = self.chat_ui.held_for_update.remove(&from) {
+            self.chat_ui
+                .held_for_update
+                .entry(to)
+                .or_default()
+                .extend(held);
+        }
         let delivery = self.chat_ui.draft_deliveries.remove(&from);
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
@@ -12742,6 +12819,7 @@ impl Cagents {
         self.forget_saved_chat_draft(card);
         self.chat_ui.draft_models.remove(&card);
         self.chat_ui.held_for_start.remove(&card);
+        self.chat_ui.held_for_update.remove(&card);
         self.chat_ui.resuming_on_attach.remove(&card);
         self.chat_ui.waiting.remove(&card);
         self.chat_ui.restored_queues.remove(&card);
@@ -14101,6 +14179,52 @@ impl Cagents {
         }
     }
 
+    /// Sends what each chat queued while an update held its turns, now that
+    /// it no longer does.
+    pub(super) fn dispatch_followups_held_for_update(&mut self) -> Task<Message> {
+        let targets: Vec<_> = self
+            .cards
+            .values()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime) if !runtime.followups.is_empty() => Some(runtime.target),
+                _ => None,
+            })
+            .collect();
+        Task::batch(
+            targets
+                .into_iter()
+                .map(|target| self.dispatch_queued(target)),
+        )
+    }
+
+    /// Brings each open conversation's account of the update's hold in line
+    /// with the update's latest state, for its queue to say why it waits.
+    pub(super) fn sync_chat_update_holds(&mut self) {
+        let held: HashSet<CardId> = self
+            .cards
+            .iter()
+            .filter_map(|(card, runtime)| match runtime {
+                CardRuntime::Chat(runtime) if self.update_holds_turns(runtime.session.id) => {
+                    Some(*card)
+                }
+                _ => None,
+            })
+            .collect();
+        for (card, runtime) in &mut self.cards {
+            if let CardRuntime::Chat(runtime) = runtime {
+                runtime.update_holds = held.contains(card);
+            }
+        }
+    }
+
+    /// Whether a confirmed update holds new turns in `target`'s
+    /// conversation, so what is sent to it waits in its queue.
+    fn chat_held_for_update(&mut self, target: Target) -> bool {
+        self.chat_runtime_mut(target)
+            .map(|runtime| runtime.session.id)
+            .is_some_and(|id| self.update_holds_turns(id))
+    }
+
     fn chat_runtime_mut(&mut self, target: Target) -> Option<&mut Runtime> {
         match self.cards.get_mut(&target.card) {
             Some(CardRuntime::Chat(runtime)) if runtime.target == target => Some(runtime),
@@ -14664,14 +14788,21 @@ impl Cagents {
     /// instead, and the transcript says so.
     fn dispatch_queued(&mut self, target: Target) -> Task<Message> {
         let held = self.chat_ui.held_for_start.remove(&target.card);
+        let prompts = self.chat_ui.held_for_update.remove(&target.card);
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             if let Some(held) = held {
                 self.chat_ui.held_for_start.insert(target.card, held);
+            }
+            if let Some(prompts) = prompts {
+                self.chat_ui.held_for_update.insert(target.card, prompts);
             }
             return Task::none();
         };
         if let Some(held) = held {
             runtime.hold_update_resume(held);
+        }
+        if let Some(prompts) = prompts {
+            runtime.hold_update_prompts(prompts);
         }
         if runtime.discard_superseded_resumes() {
             if runtime.resume_guards.is_empty() {
@@ -14709,6 +14840,11 @@ impl Cagents {
                     self.chat_ui.resuming_on_attach.remove(&target.card);
                 }
             }
+        }
+        // Held until a confirmed update is installed or given up, when the
+        // update's own end dispatches it here or after the window reopens.
+        if self.chat_held_for_update(target) {
+            return Task::none();
         }
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
@@ -18272,9 +18408,11 @@ impl Cagents {
                         Some((revision, mode)),
                     );
                 }
+                let held_for_update = self.chat_held_for_update(target);
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                runtime.update_holds = held_for_update;
                 if matches!(
                     slash_invocation(&runtime.composer.text(), &runtime.snapshot),
                     Some(SlashInvocation::PermissionsArguments)
@@ -18331,7 +18469,9 @@ impl Cagents {
                 if runtime.is_draft() {
                     return self.start_chat_draft(target);
                 }
-                if (!runtime.followups.is_empty() && mode != PromptMode::Steer
+                // A confirmed update holds new turns: the prompt waits in
+                // the queue like any other until the update is installed.
+                if ((held_for_update || !runtime.followups.is_empty()) && mode != PromptMode::Steer
                     || mode == PromptMode::Queue
                         && !runtime.snapshot.capabilities.queue
                         && runtime.turn_under_way())

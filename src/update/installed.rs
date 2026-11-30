@@ -421,12 +421,14 @@ pub(super) fn perform(
         .and_then(|name| name.to_str())
         .ok_or_else(unsupported_install)?;
     let context = ReviewContext::capture(selected_version, window_owner_bin)?;
-    let confirmed = confirmation::wait(state, job, terminal, |policy| {
+    let (confirmed, drain) = confirmation::wait_draining(state, job, terminal, |policy| {
         Ok(context.apply(observe(policy)?.with_inspection(&inspection)))
     })?;
     let mut recovery = recovery::Context::default();
     recovery.capture(state, job)?;
     let mut guard = crate::instance::UiUpdateGuard::acquire()?;
+    // The launch fence now holds new work, as the drain did until here.
+    drop(drain);
     confirmation::check_cancelled(state, job)?;
     if let Some(expected) = window_owner_bin {
         verify_installed_window_owner(&layout, expected, &guard.verified_windows()?)?;

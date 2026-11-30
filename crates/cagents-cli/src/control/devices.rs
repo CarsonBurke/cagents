@@ -10,7 +10,8 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
     if let DeviceCommand::Update {
         name,
         yes,
-        interrupt,
+        wait_for_idle,
+        interrupt: _,
         check,
     } = command
     {
@@ -19,7 +20,7 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
         }
         return update(
             &name,
-            cagents::device::provision::Options { yes, interrupt },
+            cagents::device::provision::Options { yes, wait_for_idle },
         );
     }
     if let DeviceCommand::RetireWindow {

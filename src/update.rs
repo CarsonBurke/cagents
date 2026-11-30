@@ -940,13 +940,13 @@ fn installed_daemon_owner(layout: &InstallLayout) -> Result<Option<InstallLayout
 
 /// CLI entry point for the same leased worker, exact preview and window fence
 /// used by the application. The served candidate always supplies the worker.
-pub fn upgrade_installed(yes: bool, interrupt: bool) -> Result<UpdateJob, UpdateError> {
+pub fn upgrade_installed(yes: bool, policy: impact::Policy) -> Result<UpdateJob, UpdateError> {
     let _interrupt = cancellation::Interrupt::install()?;
     if cancellation::requested() {
         return Err(UpdateError::Cancelled);
     }
     let initial = apply_installed_from(None)?;
-    drive_terminal_review(initial, yes, interrupt)
+    drive_terminal_review(initial, yes, policy)
 }
 
 fn installed_terminal_candidate(
@@ -986,7 +986,7 @@ pub(crate) fn macos_device_release(version: &str) -> Result<(String, String), Up
 pub fn upgrade_release(
     version: &str,
     yes: bool,
-    interrupt: bool,
+    policy: impact::Policy,
     require_release: Option<(&str, u16)>,
 ) -> Result<UpdateJob, UpdateError> {
     if require_release.is_some() && !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -1017,7 +1017,7 @@ pub fn upgrade_release(
         &selected.version,
         &UpdateRequest::ReleaseFromTerminal(selected.clone()),
     )?;
-    drive_terminal_review(initial, yes, interrupt)
+    drive_terminal_review(initial, yes, policy)
 }
 
 /// The verified release `version`, when it is newer than `installation`.
@@ -1063,12 +1063,12 @@ pub fn recover_pending(
 fn drive_terminal_review(
     initial: UpdateJob,
     yes: bool,
-    interrupt: bool,
+    policy: impact::Policy,
 ) -> Result<UpdateJob, UpdateError> {
     let mut terminal = NativeTerminalReview {
         progress: progress::TerminalChanges::watch().ok(),
     };
-    drive_terminal_review_with(initial, yes, interrupt, &mut terminal)
+    drive_terminal_review_with(initial, yes, policy, &mut terminal)
 }
 
 trait TerminalReview: Write {
@@ -1246,9 +1246,9 @@ impl TerminalReview for NativeTerminalReview {
     }
 }
 
-/// What a terminal says as an idle wait progresses: the conversations it
-/// waits for when it starts, then each one as it becomes idle and how many
-/// remain, so a long wait shows it is still moving and on what.
+/// What a terminal says as a confirmed update drains: the turns it waits
+/// for when it starts, then each one as it finishes and what remains, so a
+/// long wait shows it is still moving and on what.
 fn idle_wait_progress(
     previous: Option<&Vec<(crate::model::TerminalId, String)>>,
     current: &[(crate::model::TerminalId, String)],
@@ -1263,7 +1263,7 @@ fn idle_wait_progress(
     let Some(previous) = previous.filter(|previous| !previous.is_empty()) else {
         return (!current.is_empty()).then(|| {
             format!(
-                "Waiting for these conversations to finish their current work:\n  {}\nCtrl-C cancels the update; nothing has been ended or stopped.\n",
+                "The update installs once these conversations finish their current turn:\n  {}\nNew messages to them wait and are sent after the update. Ctrl-C cancels the update; nothing has been interrupted.\n",
                 names(current)
             )
         });
@@ -1274,7 +1274,7 @@ fn idle_wait_progress(
     let mut progress = String::new();
     for (id, name) in previous {
         if !held(current, *id) {
-            progress.push_str(&format!("{name} is idle.\n"));
+            progress.push_str(&format!("{name} finished.\n"));
         }
     }
     let joined: Vec<_> = current
@@ -1288,10 +1288,10 @@ fn idle_wait_progress(
     if progress.is_empty() {
         return None;
     }
-    match current.len() {
-        0 => {}
-        1 => progress.push_str(&format!("Still waiting for {}.\n", current[0].1)),
-        count => progress.push_str(&format!("Still waiting for {count} conversations.\n")),
+    if let Some(finishing) =
+        impact::finishing_summary(current.iter().map(|(_, name)| name.as_str()))
+    {
+        progress.push_str(&format!("{finishing}.\n"));
     }
     Some(progress)
 }
@@ -1299,17 +1299,20 @@ fn idle_wait_progress(
 fn drive_terminal_review_with(
     initial: UpdateJob,
     yes: bool,
-    interrupt: bool,
+    policy: impact::Policy,
     terminal: &mut impl TerminalReview,
 ) -> Result<UpdateJob, UpdateError> {
-    let mut choose_interrupt = interrupt;
+    // The policy asked for, until the first review shows which it uses.
+    let mut choose_policy = Some(policy);
     let mut submitted = std::collections::BTreeSet::new();
     let mut waiting = None;
     let mut reviewed = None;
     // The review the person confirmed. A renewal it still covers, by the same
     // rule the worker uses to keep an approval, needs no second answer.
     let mut confirmed: Option<impact::Preview> = None;
-    let deadline = Instant::now() + Duration::from_secs(45 * 60);
+    // The worker gives a confirmed wait for turns up to its own limit, and
+    // then needs time to install; follow it that long.
+    let deadline = Instant::now() + Duration::from_secs(45 * 60) + confirmation::DRAIN_LIMIT;
     let mut finishing_message_shown = false;
     #[cfg(target_os = "macos")]
     let mut tried_interrupted_installation = false;
@@ -1366,7 +1369,7 @@ fn drive_terminal_review_with(
             }
         } else if let Some(confirmation) = job.active_confirmation() {
             if job.phase == UpdatePhase::WaitingForIdle {
-                choose_interrupt = false;
+                choose_policy = None;
                 let labels = confirmation.preview.waiting_for_idle();
                 if let Some(progress) = idle_wait_progress(waiting.as_ref(), &labels) {
                     write!(terminal, "{progress}")?;
@@ -1376,17 +1379,17 @@ fn drive_terminal_review_with(
                 // it with a fresh nonce during its cancellable idle wait.
                 submitted.insert(confirmation.nonce.clone());
             }
-            if choose_interrupt
+            if let Some(policy) = choose_policy
                 && confirmation.stop.is_none()
                 && let Some(daemon) = &confirmation.preview.daemon
             {
-                choose_interrupt = false;
-                if daemon.policy != impact::Policy::Interrupt {
+                choose_policy = None;
+                if daemon.policy != policy {
                     submit_current_choice(
                         terminal,
                         &job.id,
                         &confirmation.nonce,
-                        UpdateChoice::Policy(impact::Policy::Interrupt),
+                        UpdateChoice::Policy(policy),
                     )?;
                     submitted.insert(confirmation.nonce.clone());
                     continue;
@@ -2922,7 +2925,7 @@ fn perform_update(
         Installation::detect()?;
         turns.apply(observe_impact(&staged.identity, policy)?)
     };
-    let confirmed = confirmation::wait(state, job, terminal, |policy| {
+    let (confirmed, drain) = confirmation::wait_draining(state, job, terminal, |policy| {
         Ok(context.apply(observe(policy)?.with_inspection(&inspection)))
     })?;
     if confirmed.replaces_daemon {
@@ -2935,6 +2938,8 @@ fn perform_update(
     let mut recovery = recovery::Context::default();
     recovery.capture(state, job)?;
     let mut guard = crate::instance::UiUpdateGuard::acquire()?;
+    // The launch fence now holds new work, as the drain did until here.
+    drop(drain);
     confirmation::check_cancelled(state, job)?;
     let native_startup_verified = windows::verify_candidate(
         state,
@@ -4718,7 +4723,7 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_wait_names_each_conversation_as_it_becomes_idle() {
+    fn a_drain_names_each_conversation_as_its_turn_finishes() {
         use crate::model::TerminalId;
         let [lead, review, build] = [(); 3].map(|()| TerminalId::new());
         let named = |items: &[(TerminalId, &str)]| {
@@ -4730,7 +4735,7 @@ mod tests {
         let all = named(&[(lead, "lead"), (review, "review"), (build, "build")]);
         let started = idle_wait_progress(None, &all).unwrap();
         assert!(started.starts_with(
-            "Waiting for these conversations to finish their current work:\n  lead\n  review\n  build\n"
+            "The update installs once these conversations finish their current turn:\n  lead\n  review\n  build\n"
         ));
         assert!(started.contains("Ctrl-C cancels the update"));
         // An unchanged list says nothing more.
@@ -4738,21 +4743,21 @@ mod tests {
         let two = named(&[(lead, "lead"), (build, "build")]);
         assert_eq!(
             idle_wait_progress(Some(&all), &two).unwrap(),
-            "review is idle.\nStill waiting for 2 conversations.\n"
+            "review finished.\n2 turns still finishing: lead, build.\n"
         );
         let one = named(&[(lead, "lead")]);
         assert_eq!(
             idle_wait_progress(Some(&two), &one).unwrap(),
-            "build is idle.\nStill waiting for lead.\n"
+            "build finished.\n1 turn still finishing: lead.\n"
         );
         let joined = named(&[(lead, "lead"), (review, "review")]);
         assert_eq!(
             idle_wait_progress(Some(&one), &joined).unwrap(),
-            "Also waiting for:\n  review\nStill waiting for 2 conversations.\n"
+            "Also waiting for:\n  review\n2 turns still finishing: lead, review.\n"
         );
         assert_eq!(
             idle_wait_progress(Some(&one), &[]).unwrap(),
-            "lead is idle.\n"
+            "lead finished.\n"
         );
     }
 
@@ -7599,7 +7604,8 @@ sys.stdin.buffer.read(1)
             decided: Vec::new(),
             output: Vec::new(),
         };
-        let error = drive_terminal_review_with(job, false, false, &mut terminal).unwrap_err();
+        let error = drive_terminal_review_with(job, false, impact::Policy::WhenIdle, &mut terminal)
+            .unwrap_err();
         assert!(matches!(terminal.decided[..], [UpdateChoice::Cancel]));
         assert!(
             matches!(&error, UpdateError::Refused(refusal) if !refusal.sessions.is_empty()),
@@ -7697,7 +7703,7 @@ sys.stdin.buffer.read(1)
             worker_checks: 0,
             output: Vec::new(),
         };
-        let error = drive_terminal_review_with(job, false, false, &mut terminal)
+        let error = drive_terminal_review_with(job, false, impact::Policy::WhenIdle, &mut terminal)
             .unwrap_err()
             .to_string();
         assert_eq!(terminal.pauses, 1);

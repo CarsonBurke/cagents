@@ -566,6 +566,16 @@ impl KeptChatDraft {
     }
 }
 
+/// A prompt written to a conversation while a confirmed update held its new
+/// turns. The window that shows the conversation next, on whichever daemon
+/// then serves it, sends it as it would have been sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateHeldPrompt {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::chat::Attachment>,
+}
+
 /// A chat provider's queue as last saved, with the daemon that held it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedQueue {
@@ -1893,6 +1903,10 @@ pub struct WorkspaceState {
     /// a reopened conversation returns these to its composer, unsent.
     #[serde(default)]
     pub chat_waiting_messages: HashMap<CardId, SavedQueue>,
+    /// Prompts a confirmed update held, in the order they were written,
+    /// keyed by the chat's card: see [`UpdateHeldPrompt`].
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub chat_update_held: HashMap<CardId, Vec<UpdateHeldPrompt>>,
     /// What chats closed in this window had not sent, keyed by the closed
     /// card, so reopening the conversation brings it back to the composer.
     #[serde(default)]
@@ -1965,6 +1979,7 @@ impl Default for WorkspaceState {
             chat_draft_deliveries: HashMap::new(),
             chat_draft_models: HashMap::new(),
             chat_waiting_messages: HashMap::new(),
+            chat_update_held: HashMap::new(),
             kept_chat_drafts: HashMap::new(),
             returned_chat_queues: BTreeMap::new(),
             stopping_chats: Vec::new(),

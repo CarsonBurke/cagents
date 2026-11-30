@@ -1541,18 +1541,24 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
         DaemonCommand::Upgrade {
             version,
             yes,
-            interrupt,
+            wait_for_idle,
+            interrupt: _,
             require_release,
             require_protocol,
         } => {
+            let policy = if wait_for_idle {
+                cagents::update::impact::Policy::WhenIdle
+            } else {
+                cagents::update::impact::Policy::Interrupt
+            };
             let job = match version {
                 Some(version) => cagents::update::upgrade_release(
                     &version,
                     yes,
-                    interrupt,
+                    policy,
                     require_release.as_deref().zip(require_protocol),
                 ),
-                None => cagents::update::upgrade_installed(yes, interrupt),
+                None => cagents::update::upgrade_installed(yes, policy),
             }
             .map_err(|error| AppError::new("update", error))?;
             Ok(CommandOutput {

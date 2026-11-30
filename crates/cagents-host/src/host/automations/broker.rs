@@ -275,6 +275,8 @@ impl Handle {
             return Ok(previous);
         }
         let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
+        // A run started now would be a new turn a confirmed update has to
+        // wait for or interrupt, as a person's new agent launch would.
         if agent_execution::mailbox::defers_for_update(&host) {
             return Err(service::Error::UpdateInProgress);
         }
@@ -599,8 +601,11 @@ impl Handle {
         let Some(_control) = control.try_shared() else {
             return Ok(Some(Duration::from_millis(250)));
         };
+        // A confirmed update's drain lets firings already claimed finish,
+        // since the update waits for their prechecks and runs, but claims
+        // no new one (below). Only its launch fence stops them all.
         if crate::host::client::ensure_control_open(host).is_err()
-            || agent_execution::mailbox::defers_for_update(host)
+            || agent_execution::mailbox::refuses_for_update(host)
         {
             // The updater takes the launch fence before draining control
             // admission. Leave scheduled claims, slot retries and precheck
@@ -679,6 +684,12 @@ impl Handle {
             ) {
                 checking |= self.observe_precheck(host, &firing, now)?;
             }
+        }
+        // A firing waiting for an agent slot, or one newly due, would start
+        // a new turn. While a confirmed update drains, both stay pending,
+        // durably, for whichever daemon serves next; recheck until it ends.
+        if agent_execution::mailbox::defers_for_update(host) {
+            return Ok(Some(Duration::from_millis(250)));
         }
         // Before this wake's claims, so a freed slot goes to the firing that
         // has waited for it rather than to a later occurrence.

@@ -4028,8 +4028,11 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
             }
         );
         let reason = impact.sessions[0].review().reason;
-        assert!(reason.contains("without a confirmed result"), "{reason}");
-        assert!(reason.contains("queued prompts unsent"), "{reason}");
+        assert!(reason.contains("current run as stopped"), "{reason}");
+        assert!(
+            reason.contains("can withdraw the prompts queued behind it, unsent"),
+            "{reason}"
+        );
     }
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     // A delivery already in flight is never redispatched after a restart:

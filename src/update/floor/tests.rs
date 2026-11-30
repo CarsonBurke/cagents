@@ -2668,7 +2668,7 @@ fn terminal_update_prompts_once_through_idle_wait_and_typed_stop() {
                 "the full terminal update stalled"
             );
             if String::from_utf8_lossy(&self.output)
-                .contains("Ctrl-C cancels the update; nothing has been ended or stopped.")
+                .contains("Ctrl-C cancels the update; nothing has been interrupted.")
             {
                 self.settled.store(true, Ordering::Release);
             }
@@ -2727,7 +2727,8 @@ fn terminal_update_prompts_once_through_idle_wait_and_typed_stop() {
             settled,
             deadline: Instant::now() + Duration::from_secs(10),
         };
-        drive_terminal_review_with(initial, false, false, &mut terminal).unwrap();
+        drive_terminal_review_with(initial, false, impact::Policy::WhenIdle, &mut terminal)
+            .unwrap();
         let (result, source) = finish(worker);
         result.unwrap();
         let output = String::from_utf8(terminal.output).unwrap();
@@ -2741,8 +2742,8 @@ fn terminal_update_prompts_once_through_idle_wait_and_typed_stop() {
         }
         if ordinary_answer == "\n" {
             for message in [
-                "Waiting for these conversations to finish their current work:",
-                "Ctrl-C cancels the update; nothing has been ended or stopped.",
+                "The update installs once these conversations finish their current turn:",
+                "Ctrl-C cancels the update; nothing has been interrupted.",
             ] {
                 assert_eq!(output.matches(message).count(), 1, "{output}");
             }

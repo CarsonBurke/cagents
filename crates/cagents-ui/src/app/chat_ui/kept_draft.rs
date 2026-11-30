@@ -87,7 +87,7 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
             _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
         };
-        let (mut text, attachments, mut sending) = match runtime {
+        let (mut text, mut attachments, mut sending) = match runtime {
             Some(runtime) => runtime.kept_draft(loss != Some(ConfirmedLoss::FirstMessage)),
             // A card without a runtime holds its draft where the last one left it.
             None => (
@@ -118,6 +118,22 @@ impl Cagents {
                 sending = None;
                 format!("{}\n{text}", held.text)
             };
+        }
+        // Prompts an update held, saved for this pane before it reopened
+        // and not yet sent, are kept as what was written first.
+        if let Some(held) = self.chat_ui.held_for_update.get(&card) {
+            let written = held.iter().map(|prompt| prompt.text.as_str());
+            text = written
+                .chain((!text.is_empty()).then_some(text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            sending = None;
+            let mut kept: Vec<_> = held
+                .iter()
+                .flat_map(|prompt| prompt.attachments.iter().cloned())
+                .collect();
+            kept.append(&mut attachments);
+            attachments = kept;
         }
         KeptChatDraft {
             text,
@@ -701,6 +717,13 @@ impl Cagents {
         }
         if let Some(attachments) = self.chat_ui.draft_attachments.remove(&source) {
             self.chat_ui.draft_attachments.insert(card, attachments);
+        }
+        if let Some(held) = self.chat_ui.held_for_update.remove(&source) {
+            self.chat_ui
+                .held_for_update
+                .entry(card)
+                .or_default()
+                .extend(held);
         }
         if let Some(draft) = self.chat_ui.drafts.remove(&source) {
             self.chat_ui.draft_deliveries.remove(&card);

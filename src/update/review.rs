@@ -761,8 +761,14 @@ mod tests {
             output.contains("Running conversation: its conversation keeps running"),
             "{output}"
         );
-        assert!(output.contains("without a confirmed result"), "{output}");
-        assert!(output.contains("queued prompts unsent"), "{output}");
+        assert!(
+            output.contains("ends this agent’s current run as stopped"),
+            "{output}"
+        );
+        assert!(
+            output.contains("can withdraw the prompts queued behind it, unsent"),
+            "{output}"
+        );
     }
 
     #[test]

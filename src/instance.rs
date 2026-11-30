@@ -1727,21 +1727,91 @@ fn lease_released(lock: &File, expected: &fs::Metadata) -> io::Result<bool> {
     exclusive_lock_is_held(&probe).map(|held| !held)
 }
 
-/// An open observation of the exact launch fence an update already holds.
+/// Held by an update's worker from the moment the person confirms an update
+/// that replaces the daemon until it holds the launch fence. While it is held
+/// the daemon starts no new agent work, so the conversations the update waits
+/// for drain instead of starting new turns. Agent work it holds stays queued
+/// and durable, and starts once the lock is released or the successor daemon
+/// takes over. Unlike the launch fence it lets windows open and terminals
+/// start. The lock ends with its holder, so a worker that dies releases it.
+#[derive(Debug)]
+pub struct UpdateDrain {
+    _lock: OwnedLock,
+}
+
+impl UpdateDrain {
+    /// Starts draining, or says why it could not: another worker drains
+    /// already, or the runtime directory is unavailable.
+    pub fn acquire() -> io::Result<Self> {
+        Self::acquire_in(&runtime_directory()?)
+    }
+
+    /// [`Self::acquire`] in `runtime`, which tests choose.
+    #[doc(hidden)]
+    pub fn acquire_in(runtime: &Path) -> io::Result<Self> {
+        // A probe asking whether an update drains holds the file shared for
+        // a moment; only another drain refuses this one.
+        acquire_window_slot(&drain_path_in(runtime), std::thread::sleep)
+            .map(|lock| Self { _lock: lock })
+    }
+}
+
+/// Outside the window slot namespace, which is the lock file name and a dot.
+fn drain_path_in(runtime: &Path) -> PathBuf {
+    runtime.join(format!("{APPLICATION_LOCK_FILE}-update-drain"))
+}
+
+/// Whether a confirmed update is draining: see [`UpdateDrain`].
+pub fn update_drains() -> bool {
+    runtime_directory()
+        .and_then(|runtime| update_drains_in(&runtime))
+        .unwrap_or(false)
+}
+
+pub(crate) fn update_drains_in(runtime: &Path) -> io::Result<bool> {
+    let path = drain_path_in(runtime);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => {
+            result?;
+        }
+    }
+    exclusive_lock_is_held(&open_owned_lock(&path)?)
+}
+
+/// Whether the update's launch fence is held in `runtime`: the update has
+/// gone past draining and is saving windows or installing.
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub fn update_fence_held_in(runtime: &Path) -> io::Result<bool> {
+    exclusive_lock_is_held(&open_owned_lock(&daemon_admission::fence_path_in(runtime))?)
+}
+
+/// An open observation of the exact launch fence, or drain, an update
+/// already holds.
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub struct UpdateFenceRelease(File);
 
 #[cfg(feature = "host")]
 impl UpdateFenceRelease {
+    /// The launch fence, if held, or else the drain lock, if held. Waiting
+    /// for the drain to end then wakes its observer, which observes again
+    /// and finds the fence when the update went on to take it.
     pub fn observe(runtime: &Path) -> io::Result<Option<Self>> {
-        let path = daemon_admission::fence_path_in(runtime);
-        let file = open_owned_lock(&path)?;
+        match Self::observe_at(&daemon_admission::fence_path_in(runtime))? {
+            Some(fence) => Ok(Some(fence)),
+            None => Self::observe_at(&drain_path_in(runtime)),
+        }
+    }
+
+    fn observe_at(path: &Path) -> io::Result<Option<Self>> {
+        let file = open_owned_lock(path)?;
         match file.try_lock_shared() {
             Ok(()) => file.unlock().map(|()| None),
             Err(fs::TryLockError::WouldBlock) => {
                 let opened = file.metadata()?;
-                let named = fs::symlink_metadata(&path)?;
+                let named = fs::symlink_metadata(path)?;
                 if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
                     return Err(io::Error::other("the observed update fence changed"));
                 }
@@ -1754,6 +1824,12 @@ impl UpdateFenceRelease {
     pub fn wait(self) -> io::Result<()> {
         owned_file_lock(self.0, libc::LOCK_SH).map(drop)
     }
+}
+
+/// Whether the daemon should hold new agent work: an update is draining or
+/// past it.
+pub fn update_holds_new_work() -> bool {
+    update_in_progress() || update_drains()
 }
 
 pub fn update_in_progress() -> bool {

@@ -292,6 +292,7 @@ pub struct WorkspaceManifest {
     pub chat_draft_deliveries: HashMap<CardId, crate::model::ChatDraftDelivery>,
     pub chat_draft_models: HashMap<CardId, crate::model::ChatDraftModel>,
     pub chat_waiting_messages: HashMap<CardId, crate::model::SavedQueue>,
+    pub chat_update_held: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
     pub pending_chat_close_acknowledgements: BTreeSet<uuid::Uuid>,
@@ -2445,6 +2446,7 @@ impl StateStore {
             chat_draft_deliveries: manifest.chat_draft_deliveries,
             chat_draft_models: manifest.chat_draft_models,
             chat_waiting_messages: manifest.chat_waiting_messages,
+            chat_update_held: manifest.chat_update_held,
             kept_chat_drafts: manifest.kept_chat_drafts,
             returned_chat_queues,
             stopping_chats: manifest.stopping_chats,
@@ -2477,6 +2479,9 @@ impl StateStore {
         state
             .pending_chat_admissions
             .retain(|id, source| open_chats.get(id).is_some_and(|open| **open == *source));
+        state
+            .chat_update_held
+            .retain(|id, held| open_chats.contains_key(id) && !held.is_empty());
         state.chat_waiting_messages.retain(|id, queue| {
             let Some(source) = open_chats.get(id) else {
                 return false;
@@ -5099,6 +5104,17 @@ fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:chat_waiting_messages"),
         &ordered_map_json(&waiting)?,
     )?;
+    let update_held = state
+        .chat_update_held
+        .iter()
+        .filter(|(id, held)| open_chats.contains_key(*id) && !held.is_empty())
+        .map(|(id, held)| (*id, held.clone()))
+        .collect::<HashMap<_, _>>();
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:chat_update_held"),
+        &ordered_map_json(&update_held)?,
+    )?;
     let mut kept_drafts = state
         .kept_chat_drafts
         .iter()
@@ -7370,6 +7386,13 @@ fn load_workspace_manifest_connection(
         .map(|value| from_json("workspace chat waiting messages", &value))
         .transpose()?
         .unwrap_or_default(),
+        chat_update_held: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:chat_update_held"),
+        )?
+        .map(|value| from_json("workspace prompts held for an update", &value))
+        .transpose()?
+        .unwrap_or_default(),
         kept_chat_drafts: metadata(
             connection,
             &format!("workspace:{id}:navigation:kept_chat_drafts"),
@@ -8120,6 +8143,7 @@ mod tests {
             chat_draft_deliveries: HashMap::new(),
             chat_draft_models: HashMap::new(),
             chat_waiting_messages: HashMap::new(),
+            chat_update_held: HashMap::new(),
             kept_chat_drafts: HashMap::new(),
             returned_chat_queues: Default::default(),
             stopping_chats: Vec::new(),

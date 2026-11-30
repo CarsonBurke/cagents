@@ -744,3 +744,13 @@ fn a_stopped_updated_device_must_select_the_matching_installer_build() {
         assert_eq!(result.is_ok(), expected, "{result:?}");
     }
 }
+
+/// A Mac's own CLI drives its release update, so it is asked to wait only
+/// once it has the choice; an older one would interrupt regardless.
+#[test]
+fn only_a_cli_with_the_choice_is_asked_to_wait_for_idle() {
+    assert!(!remote_waits_for_idle(&installed("0.2.6")));
+    assert!(remote_waits_for_idle(&installed("0.2.7")));
+    assert!(remote_waits_for_idle(&installed("0.3.0")));
+    assert!(!remote_waits_for_idle(&installed("not-a-version")));
+}

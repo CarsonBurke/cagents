@@ -45,8 +45,22 @@ const COMPRESSION: u32 = 1;
 pub struct Options {
     /// Accept the device's update review without a prompt.
     pub yes: bool,
-    /// Permit active native turns on the device to stop.
-    pub interrupt: bool,
+    /// Wait for active native turns on the device to finish rather than
+    /// interrupting them to resume after the update.
+    pub wait_for_idle: bool,
+}
+
+/// The first release whose `daemon upgrade` takes `--wait-for-idle`.
+const WAIT_FOR_IDLE_SINCE: semver::Version = semver::Version::new(0, 2, 7);
+
+/// Whether the device's installed CLI takes `--wait-for-idle`.
+fn remote_waits_for_idle(remote: &Remote) -> bool {
+    remote
+        .installation
+        .as_ref()
+        .and_then(|found| found.current.as_deref())
+        .and_then(|current| semver::Version::parse(current).ok())
+        .is_some_and(|current| current >= WAIT_FOR_IDLE_SINCE)
 }
 
 /// What `update` did.
@@ -158,7 +172,18 @@ pub fn update(
     // Refuse before sending anything when nobody can answer the review.
     if hands_over && !options.yes && !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
         return Err(io::Error::other(format!(
-            "{name}'s update needs a decision about its running work. Run `cagents device update {name}` in a terminal to review it, or pass --yes to accept the safe choice: terminals continue, other conversations wait until idle, and anything else that would stop blocks the update.",
+            "{name}'s update needs a decision about its running work. Run `cagents device update {name}` in a terminal to review it, or pass --yes to accept it: terminals continue, other conversations have their current turn interrupted and resume after the update, and anything else that would stop blocks the update.",
+            name = device.name
+        )));
+    }
+    // A Mac's release update is driven by its own installed CLI, which can
+    // be asked to wait only from the release that added the choice.
+    if options.wait_for_idle
+        && matches!(plan.action, Action::MacRelease { .. })
+        && !remote_waits_for_idle(&remote)
+    {
+        return Err(io::Error::other(format!(
+            "{name}'s installed cagents cannot be asked to wait for its conversations from here. Update it without --wait-for-idle to interrupt and resume their turns, or update from the cagents app on {name}.",
             name = device.name
         )));
     }
@@ -1073,9 +1098,14 @@ impl Session {
         if options.yes {
             remote.push_str(" --yes");
         }
-        if options.interrupt {
-            remote.push_str(" --interrupt");
-        }
+        // Every device line reads `--interrupt`; those before interruption
+        // became the default would otherwise wait for idle. Only a CLI that
+        // has the choice is asked to wait (`update` refuses the others).
+        remote.push_str(if options.wait_for_idle {
+            " --wait-for-idle"
+        } else {
+            " --interrupt"
+        });
         let mut command = ssh(self.control.as_deref());
         if interactive {
             // The review prompts on a terminal; give it the person's.

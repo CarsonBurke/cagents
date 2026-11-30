@@ -502,8 +502,14 @@ pub enum DaemonCommand {
         /// Approve the displayed impact without an interactive prompt.
         #[arg(long)]
         yes: bool,
-        /// Permit active native turns and their background subagents to stop.
+        /// Wait for active native turns to finish instead of interrupting
+        /// them. By default they stop and resume after the update; new turns
+        /// are held either way and start once it is installed.
         #[arg(long)]
+        wait_for_idle: bool,
+        /// Interrupt active native turns and their background subagents; the
+        /// turns resume after the update. This is the default.
+        #[arg(long, hide = true, conflicts_with = "wait_for_idle")]
         interrupt: bool,
         /// Require the signed release approved by the computer controlling this Mac.
         #[arg(long, value_name = "SHA256", requires_all = ["version", "require_protocol"])]
