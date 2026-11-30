@@ -861,15 +861,29 @@ def group_weight(group):
         return 20
     return 1
 
+# Cargo judges these by what they say, through the dependency graph and
+# settings they make, and the rest by when they were written: a package's
+# files are stale once written after Cargo last built them.
+BY_CONTENT = ("toolchain", "settings", "lockfile", "manifest")
+# What a slot that never built the command, or not since its build output
+# went, compiles beyond what differs: about that command's own packages, as
+# much as a change to the lockfile or the shared library would make it.
+UNBUILT = 1500
+
 def tree_distance(mine, synced, built):
     """How much a build of sources whose groups are `mine` compiles in a
     slot whose sources are `synced`, each group's digest and when it was
-    written there, and which last built the same command at `built`, or
-    never, when that is None: every group that differs or was written since,
-    each by its weight."""
-    return sum(group_weight(group) for group in mine.keys() | synced.keys()
-               if group not in synced or mine.get(group) != synced[group][0]
-               or built is None or synced[group][1] > built)
+    written there, and which last started a successful build of the same
+    command at `built`, or never, when that is None: each group that
+    differs, or, but for those Cargo judges by content, was written since,
+    by its weight."""
+    def stale(group):
+        if group not in synced or mine.get(group) != synced[group][0]:
+            return True
+        return built is not None and group.partition(":")[0] not in BY_CONTENT \
+            and synced[group][1] >= built
+    return (UNBUILT if built is None else 0) + sum(
+        group_weight(group) for group in mine.keys() | synced.keys() if stale(group))
 '''
 exec(compile(SOURCE_TREES, "cargo-offload", "exec"))
 # The local digests of a checkout's sources, in its Git directory.
@@ -1494,6 +1508,24 @@ SYNCED_FILES = "synced-files"
 SYNCED_TREE = "synced-tree"
 BUILT_AT = "built-at"
 BUILT_KEPT = 64
+# Of another checkout's slots, those whose distance falls in the same band
+# go by when they were leased, least lately first. A slot leased within
+# ACTIVE_SECONDS counts ACTIVE_COST further: its checkout is likely to come
+# back for it, and then to build elsewhere. Of the leases that took another
+# checkout's slot, its checkout came back within ten minutes for 37-57% of
+# those leased within the 15 minutes before, and 7% of those idle longer.
+DISTANCE_BANDS = (30, 300, 1500, 5000)
+ACTIVE_SECONDS = 15 * 60
+ACTIVE_COST = 1000
+
+def distance_band(distance, idle):
+    """Where a slot `distance` from the sources, last leased `idle` seconds
+    ago, stands among another checkout's slots; past every band when its
+    distance cannot be told."""
+    if distance is None:
+        return len(DISTANCE_BANDS) + 1
+    cost = distance + (ACTIVE_COST if idle < ACTIVE_SECONDS else 0)
+    return sum(1 for bound in DISTANCE_BANDS if cost >= bound)
 
 def write_record(path, value):
     temporary = f"{path}.{os.getpid()}.{os.urandom(4).hex()}"
@@ -1527,54 +1559,93 @@ def synced_tree(slot):
     except OSError:
         return None
     tree = read_record(path)
-    if tree is None or not all(isinstance(entry, tuple) and len(entry) == 2
-                               for entry in tree.values()):
+    if tree is None or not all(
+            isinstance(group, str) and isinstance(entry, tuple) and len(entry) == 2
+            and isinstance(entry[0], str) and isinstance(entry[1], float)
+            for group, entry in tree.items()):
         return None
     return tree
 
+def forget_synced(slot):
+    """Leaves the slot's sources unknown, as when they are about to change."""
+    for name in (SYNCED_TREE, SYNCED_FILES):
+        try:
+            os.unlink(os.path.join(slot, name))
+        except OSError:
+            pass
+
 def record_synced(slot, digests):
     """Records the slot's sources as `digests`, each file's by name."""
-    root = os.path.join(slot, "src")
+    root = os.fsencode(os.path.join(slot, "src"))
     digests = {name: digest for name, digest in digests.items() if digest is not None}
     tree = {}
-    for group, digest in source_groups(digests).items():
-        tree[group] = [digest, 0.0]
     for group, names in group_members(digests).items():
+        written = 0.0
         for name in names:
             try:
-                written = os.lstat(os.path.join(os.fsencode(root), name)).st_mtime
+                written = max(written, os.lstat(os.path.join(root, name)).st_mtime)
             except OSError:
                 written = time.time()
-            tree[group][1] = max(tree[group][1], written)
+        tree[group] = written
+    groups = source_groups(digests)
     write_record(os.path.join(slot, SYNCED_FILES), digests)
-    write_record(os.path.join(slot, SYNCED_TREE), {group: tuple(entry) for group, entry in tree.items()})
+    write_record(os.path.join(slot, SYNCED_TREE),
+                 {group: (groups[group], written) for group, written in tree.items()})
 
 def refresh_synced(slot, written):
-    """Records the slot's sources again after a command, with the files it
-    `written` there, such as a lockfile Cargo updated, which the caller
-    takes back."""
+    """Records the slot's sources again after a command, with what it wrote
+    in their files, such as a lockfile Cargo updated, which the caller takes
+    back. A file it added is left out: the caller may ignore it, and the
+    next comparison of the sources counts it if not."""
     files = read_record(os.path.join(slot, SYNCED_FILES)) if written else None
-    if files is None or synced_tree(slot) is None:
+    if files is None or synced_tree(slot) is None or not all(
+            isinstance(name, bytes) and isinstance(digest, str) for name, digest in files.items()):
         return
     root = os.fsencode(os.path.join(slot, "src"))
+    changed = False
     for name in written:
+        if name not in files:
+            continue
         path = os.path.join(root, name)
         try:
             digest = source_digest(path, os.lstat(path))
         except OSError:
             digest = None
         if digest is None:
-            files.pop(name, None)
+            del files[name]
         else:
             files[name] = digest
-    record_synced(slot, files)
+        changed = True
+    if changed:
+        record_synced(slot, files)
 
-def record_built(slot, command):
-    """Records that the slot built `command` now."""
-    path = os.path.join(slot, BUILT_AT)
-    built = read_record(path) or {}
-    built[command] = time.time()
-    write_record(path, dict(sorted(built.items(), key=lambda entry: entry[1])[-BUILT_KEPT:]))
+def target_identity(slot):
+    """Which build output the slot has: once its target directory is
+    removed, as below the disk floor, what it recorded built is gone."""
+    try:
+        status = os.stat(os.path.join(slot, "src", "target"))
+    except OSError:
+        return None
+    return (status.st_dev, status.st_ino)
+
+def built_record(slot):
+    """When the slot last started each command that built, for its build
+    output as it is, within the time its unused dependencies are kept."""
+    record = read_record(os.path.join(slot, BUILT_AT)) or {}
+    identity = target_identity(slot)
+    if identity is None or record.get("target") != identity or not isinstance(record.get("built"), dict):
+        return {}
+    kept = time.time() - DEPENDENCY_IDLE
+    return {command: when for command, when in record["built"].items()
+            if isinstance(command, str) and isinstance(when, float) and when > kept}
+
+def record_built(slot, command, started):
+    """Records that a build of `command` that started at `started` finished."""
+    built = built_record(slot)
+    built[command] = started
+    write_record(os.path.join(slot, BUILT_AT), {
+        "target": target_identity(slot),
+        "built": dict(sorted(built.items(), key=lambda entry: entry[1])[-BUILT_KEPT:])})
 
 def slot_distance(slot, tree, command):
     """How far the slot's build output is from sources whose groups are
@@ -1582,10 +1653,7 @@ def slot_distance(slot, tree, command):
     synced = synced_tree(slot)
     if synced is None:
         return None
-    built = read_record(os.path.join(slot, BUILT_AT)) or {}
-    when = built.get(command)
-    return tree_distance(tree, synced, when if isinstance(when, float) else None)
-
+    return tree_distance(tree, synced, built_record(slot).get(command))
 
 def recent_holds(base):
     """How long the latest leases of the repository's slots were held, in
@@ -1859,14 +1927,18 @@ if command == "lease":
         if leases:
             with open(os.path.join(leases[0], "running"), "a") as running:
                 fcntl.flock(running, fcntl.LOCK_EX)
-            # Its sources sealed for a command, which then built in it.
+            # A hold's builds, which each record their own command, also
+            # stand for the hold's: from when its sources were last sealed,
+            # after which nothing was sent.
             try:
-                with open(os.path.join(leases[0], "sources-sealed")) as sealed:
-                    built = generation is not None and compiles and \
-                        sealed.read().partition(" ")[0] == generation
+                sealed = os.path.join(leases[0], "sources-sealed")
+                with open(sealed) as file:
+                    built = kind.startswith("hold") and generation is not None and compiles \
+                        and file.read().partition(" ")[0] == generation
                 if built:
-                    record_built(leases[0], compiles)
-            except OSError:
+                    record_built(leases[0], compiles, os.stat(sealed).st_mtime)
+            except Exception:
+                # A record is no reason to keep the slot.
                 pass
             if granted is not None:
                 record_line(os.path.join(base, "holds.log"),
@@ -1918,7 +1990,11 @@ if command == "lease":
     def distance(index):
         if tree is None:
             return None
-        return slot_distance(os.path.join(base, f"slot-{index}"), tree, compiles)
+        try:
+            return slot_distance(os.path.join(base, f"slot-{index}"), tree, compiles)
+        except Exception:
+            # A damaged record leaves the slot's distance unknown.
+            return None
     def free():
         stat = os.statvfs(base)
         return stat.f_bavail * stat.f_frsize
@@ -1949,11 +2025,12 @@ if command == "lease":
         def order(index):
             own, made = owner(index) == key, built(index)
             # This checkout's own slots, the one it used last first; another
-            # checkout's, the nearest and then the one leased least lately
-            # first; empty ones, and then a new one, in turn.
+            # checkout's, by distance band and then the one leased least
+            # lately first; empty ones, and then a new one, in turn.
             recency = -leased_at(index) if own else leased_at(index) if made else 0
-            near = distance(index) if made and not own else 0
-            return (not own, not made, float("inf") if near is None else near, recency, index)
+            band = distance_band(distance(index), time.time() - leased_at(index) / 1e9) \
+                if made and not own else 0
+            return (not own, not made, band, recency, index)
         return sorted(indices, key=order), None
     # Whether this lease waits for its checkout's own slot, held by
     # another of its commands, rather than take another checkout's: since
@@ -2093,10 +2170,6 @@ if command == "lease":
         # This slot's build output is the one this build may discard.
         say("wait")
         shutil.rmtree(os.path.join(slot, "src", "target"), ignore_errors=True)
-        try:
-            os.unlink(os.path.join(slot, BUILT_AT))
-        except OSError:
-            pass
         if free() < floor:
             say("refuse", free() // 2**30, sys.argv[5])
             sys.exit(0)
@@ -2138,8 +2211,8 @@ if command == "lease":
         file.write(f"{stamp()} {epoch}\n")
     # Files a command's settings name on the calling host, copied in beside
     # the checkout: from the checkout's ignored files, or its target.
-    for kind in ("checkout", "target"):
-        os.makedirs(os.path.join(slot, "inputs", kind), exist_ok=True)
+    for inputs in ("checkout", "target"):
+        os.makedirs(os.path.join(slot, "inputs", inputs), exist_ok=True)
     config = os.path.join(slot, ".cargo", "config.toml")
     os.makedirs(os.path.dirname(config), exist_ok=True)
     try:
@@ -2234,6 +2307,7 @@ elif command in ("prune", "sources"):
         save_digests(record, known)
         needed = [name for name, digest in wanted.items() if have[name] != digest]
         if needed:
+            forget_synced(base)
             sys.stdout.buffer.write(b"needed\n" + b"".join(name + b"\0" for name in needed))
             sys.exit(0)
         # Whole, as about to be sealed: what the slot's sources are now.
@@ -2284,7 +2358,7 @@ elif command == "written":
     written = written_since(base)
     try:
         refresh_synced(base, [base64.b64decode(name) for name, _ in written])
-    except (OSError, ValueError):
+    except Exception:
         pass
     print(json.dumps(written))
 
@@ -2493,6 +2567,7 @@ elif command in ("run", "run-client"):
     # could alias a later same-size source update within one timestamp tick.
     arguments = [sys.executable, "-I", "-B", os.path.join(tools, "build-host"), "cargo",
                  *admission, "--", *arguments]
+    started = time.time()
     build = start(arguments, env=environment, stdin=subprocess.DEVNULL)
     if command != "run-client":
         until_closed(cancel)
@@ -2505,11 +2580,12 @@ elif command in ("run", "run-client"):
         signal_group(build, signal.SIGKILL)
         status = build.wait()
         child = None
-    if isinstance(request.get("compiles"), str) and request["compiles"]:
-        # What it built is the slot's, done or not, for slot_distance.
+    if status == 0 and isinstance(request.get("compiles"), str) and request["compiles"]:
+        # What it built is the slot's, for slot_distance: Cargo then judges
+        # each file by whether it was written after its unit was built.
         try:
-            record_built(base, request["compiles"])
-        except OSError:
+            record_built(base, request["compiles"], started)
+        except Exception:
             pass
     remove_evicted([base])
     os._exit(status if status >= 0 else 128 - status)

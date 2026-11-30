@@ -1299,14 +1299,17 @@ build copies the
 checkout's tracked and untracked, not ignored, files into a free slot and
 removes the slot's other files. It prefers the slot this worktree used last,
 then one another worktree has built in: the one with least to compile again
-for this worktree's sources and Cargo command, then the one leased least
-lately. Each slot records its sources by group, such as a package's library,
-its tests, the lockfile or the toolchain, with when each was written there
-(`synced-tree`), and when it last built each Cargo command (`built-at`). A
-group that differs from this worktree's, or was written since the slot built
-the command, counts by how much a change in it rebuilds: the lockfile, a
-manifest or the root and vendored packages' libraries far more than a test or
-a document. A slot that never built the command counts every group. When each
+for this worktree's sources and Cargo command, in coarse bands, and within a
+band the one leased least lately. Each slot records its sources by group, such
+as a package's library, its tests, the lockfile or the toolchain, with when a
+file of each was last written there (`synced-tree`), and when it last started
+a build of each Cargo command that succeeded (`built-at`). A group counts when
+it differs from this worktree's or, as Cargo judges a package's files, was
+written since that build; each counts by how much a change in it rebuilds: the
+lockfile, a manifest or the root and vendored packages' libraries far more
+than a test or a document. A slot that never built the command counts a fixed
+amount more, and one leased in the last 15 minutes counts more too, as its
+worktree is likely to come back for it. When each
 of the worktree's own slots is busy, as with another of its commands, the
 build waits for one, outside the queue, while the time that command is
 expected still to take is less than what moving costs: the host records how
