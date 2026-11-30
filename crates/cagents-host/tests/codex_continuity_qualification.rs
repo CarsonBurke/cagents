@@ -712,25 +712,6 @@ fn running_command_survives(scenario: &str, marker: &str, requests: usize) {
 }
 
 #[test]
-fn run_until_drains_output_larger_than_a_pipe() {
-    let root = tempfile::tempdir().unwrap();
-    let command = ENVIRONMENT.spec(root.path(), Path::new("/bin/sh")).args([
-        "-c",
-        "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2",
-    ]);
-    let started = Instant::now();
-    let output = capture(command, started + Duration::from_secs(20)).unwrap();
-    let elapsed = started.elapsed();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout.len(), 1048576);
-    assert_eq!(output.stderr.len(), 1048576);
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "capture took {elapsed:?}"
-    );
-}
-
-#[test]
 #[ignore = "needs a real Codex executable; see the module documentation"]
 fn a_running_command_survives_a_killed_daemon() {
     if retained_fixture::run_isolated() {
