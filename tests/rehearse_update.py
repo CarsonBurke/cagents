@@ -1177,7 +1177,7 @@ class QueuedWork(unittest.TestCase):
     def test_work_started_on_old_after_confirmation_or_a_failed_run_fails(self):
         work = self.work("prompt")
         _, errors = self.assess(work, [self.turn(12, "T0", self.OLD)])
-        self.assertTrue(any(f"on {self.OLD}, not NEW" in error for error in errors), errors)
+        self.assertTrue(any(f"on {self.OLD}, not on NEW" in error for error in errors), errors)
         # Before confirmation, OLD may take queued work as usual.
         _, errors = self.assess(work, [self.turn(5, "T0", self.OLD)])
         self.assertEqual(errors, [])
@@ -1186,6 +1186,31 @@ class QueuedWork(unittest.TestCase):
         _, errors = self.queued.assess(work, turns, counts, self.PHASES, new_version=self.NEW,
                                        outcomes={"run-0": "cancelled"})
         self.assertIn("ended cancelled, not succeeded", errors[0])
+
+    def owners(self, old_until):
+        old = f"/r/home/.local/share/cagents-install/versions/{self.OLD}/bin/cagentsd"
+        new = f"/r/home/.local/share/cagents-install/versions/{self.NEW}/bin/cagentsd"
+        return [{"pid": 5, "start_ticks": 1, "executable": old, "first_seen": 0, "last_seen": old_until},
+                {"pid": None, "start_ticks": None, "executable": None, "first_seen": old_until + .02,
+                 "last_seen": old_until + 1},
+                {"pid": 8, "start_ticks": 2, "executable": new, "first_seen": old_until + 1, "last_seen": 60}]
+
+    def test_a_carried_provider_counts_as_new_only_once_the_old_daemon_is_gone(self):
+        # A retained Claude actor keeps OLD's holder above the provider.
+        work = self.work("prompt", "message")
+        turns = [self.turn(30, "T0", self.OLD), self.turn(31, "T1", self.OLD)]
+        result, errors = self.assess(work, turns, owners=self.owners(25))
+        self.assertEqual(errors, [])
+        self.assertEqual([(row["served_by"], row["carried"]) for row in result["items"]],
+                         [("NEW", True), ("NEW", True)])
+        self.assertEqual(result["on_new"], 2)
+        # Started after confirmation while OLD still held the lock: not held.
+        result, errors = self.assess(work, turns, owners=self.owners(30.5))
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("T0 started after the update was confirmed while the old daemon still held", errors[0])
+        # A record that never saw OLD cannot place anything.
+        _, errors = self.assess(work, turns, owners=self.owners(25)[1:])
+        self.assertIn("never seen holding the daemon lock", "\n".join(errors))
 
     def test_wait_for_idle_must_leave_work_for_new_and_drain_within_one_turn(self):
         work = self.work("prompt", "prompt", "held")

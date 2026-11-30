@@ -3406,19 +3406,24 @@ the seed is verified, it sends `chat-alpha`, whose first turn is still running,
 N prompts with `agent send` and, after the first of them, one message with
 `send`. Each holds a unique token. `--send-while-draining` also sends one
 prompt the first time the confirmed update waits for turns to finish, which
-the update must hold for NEW. Use `--turn-seconds SECONDS` to have every fake
-Claude turn end by itself after that long, the first included, so a queue keeps
-the agent working. The seed writes it to `home/.claude/fixture-turn-seconds`.
-Without it, the first turn runs until the update interrupts it.
+the update must hold for NEW. `--queue-behind` needs `--turn-seconds SECONDS`,
+which has every fake Claude turn end by itself after that long, the first
+included, so a queue keeps the agent working. The update carries the Claude
+chat's retained actor, running turn and all, so the queue moves only once that
+turn ends. Make the turn outlast seeding and the update's review, or the queue
+starts before confirmation. The seed writes it to
+`home/.claude/fixture-turn-seconds`.
 
 The Claude fake appends each turn's start and end to
 `home/.claude/fixture-turns.jsonl`. Each line names the time, the provider's
-process, the executables above it (the serving `cagentsd` among them) and the
-prompts it took. After the update, the scenario waits for every queued run on
-NEW and writes `records/after/queued-work.json`. The run fails if an item
-started more than once or never, appears in the transcripts other than once,
-started out of the order it was sent, or started after confirmation on any
-daemon but NEW. It also fails if a run ended other than succeeded, or if an
+process, the executables above it (the `cagentsd` that started it among them)
+and the prompts it took. A provider carried across the update keeps OLD's
+holder above it, so the scenario also records who holds the daemon lock
+(`logs/daemon-owners.json`). After the update, the scenario waits for every
+queued run on NEW and writes `records/after/queued-work.json`. The run fails
+if an item started more than once or never, appears in the transcripts other
+than once, started out of the order it was sent, or started after confirmation
+while OLD still held the daemon lock. It also fails if a run ended other than succeeded, or if an
 update transcript line calls work lost or not sent. With
 `--upgrade-arg=--wait-for-idle` and `--turn-seconds`, at least one queued item
 must have been left for NEW. The drain, from confirmation to closing windows,

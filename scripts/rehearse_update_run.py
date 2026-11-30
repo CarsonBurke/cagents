@@ -1904,14 +1904,30 @@ class Rehearsal:
         """Record the checkpoint's and the update's phases as they change.
 
         ON_DRAIN runs, in its own thread, the first time the update is seen
-        waiting for turns to finish.
+        waiting for turns to finish. Who holds the daemon lock is recorded
+        too, so queued work can be placed before or after the handover.
         """
         import hashlib
         import threading
         self.checkpoint_stop = threading.Event()
         self.checkpoint_observations = []
         self.update_phases = []
+        self.daemon_owners = []
         self.drain_threads = []
+        def watch_owner():
+            now = time.time()
+            identity = daemon_owner(self.root)
+            pid = identity[0] if identity else None
+            current = self.daemon_owners[-1] if self.daemon_owners else None
+            if current and (current['pid'],current['start_ticks']) == (pid,identity[1] if identity else None):
+                current['last_seen'] = now
+                return
+            try:
+                executable = os.readlink(f'/proc/{pid}/exe') if pid else None
+            except OSError:
+                executable = None
+            self.daemon_owners.append({'pid':pid,'start_ticks':identity[1] if identity else None,
+                                       'executable':executable,'first_seen':now,'last_seen':now})
         def watch_status():
             status = self.root/'home/.local/share/cagents-install/.update/status.json'
             try:
@@ -1931,6 +1947,7 @@ class Rehearsal:
             previous = None
             while not self.checkpoint_stop.is_set():
                 watch_status()
+                watch_owner()
                 try:
                     raw = path.read_bytes()
                     phase = json.loads(raw)['phase']
@@ -1960,6 +1977,7 @@ class Rehearsal:
             thread.join(60)
         (self.root/'logs/checkpoint-observations.json').write_text(json.dumps(self.checkpoint_observations,indent=2)+'\n')
         (self.root/'logs/update-phases.json').write_text(json.dumps(self.update_phases,indent=2)+'\n')
+        (self.root/'logs/daemon-owners.json').write_text(json.dumps(self.daemon_owners,indent=2)+'\n')
 
     def reopen_existing_only(self, version):
         self.call('record','existing-only-before',timeout=150)
@@ -2719,6 +2737,7 @@ class Rehearsal:
                                   +(', '.join(self.shown_updated) or 'none seen'))
             if args.queue_behind:
                 result = queued.verify(self,new_version=args.new_version,phases=self.update_phases,
+                                       owners=self.daemon_owners,
                                        wait_for_idle='--wait-for-idle' in args.upgrade_arg,
                                        update_logs=sorted((self.root/'logs').glob('update-*.log')))
                 self.queued_summary = queued.summary(result)
@@ -2966,6 +2985,9 @@ def main():
         parser.error('working cases forbid --yes because the actual working choice must be observed')
     if args.command in ('run','seed') and (args.queue_behind < 0 or args.turn_seconds < 0):
         parser.error('--queue-behind and --turn-seconds must not be negative')
+    if args.command == 'run' and args.queue_behind and not args.turn_seconds:
+        parser.error('--queue-behind needs --turn-seconds: the update carries the Claude chat, running turn '
+                     'and all, so its queue moves only once that turn ends by itself')
     if args.command == 'run' and args.send_while_draining and not args.queue_behind:
         parser.error('--send-while-draining sends to the agent --queue-behind queues for')
     if args.command in ('run','seed') and (args.scale_chats < 0 or args.scale_entries < 0 or args.scale_bytes < 0):
