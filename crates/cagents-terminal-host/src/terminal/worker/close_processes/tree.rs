@@ -19,14 +19,18 @@
 //! container however busy it is.
 //!
 //! The inits come from one scan of /proc per settled pass, a readlink of
-//! each process's `ns/pid` and a status read where that is refused. One
-//! scan is enough: a member can only enter a namespace while it runs, so
+//! each process's `ns/pid` and a status read where that is refused. A
+//! member of the holder's tree can only enter a namespace while it runs, so
 //! before the capture stopped it and before the pass that scans, and that
 //! namespace's init then lives through the scan, which lists every process
-//! that exists throughout it. A cleanup check ends at the first running
-//! member it meets. An init created after the scan matters only when a
-//! family process creates it, inside the holder's tree, where the walk
-//! meets it as pid 1 of a namespace one level deeper.
+//! that exists throughout it. An init created after the scan matters only
+//! when a family process creates it, inside the holder's tree, where the
+//! walk meets it as pid 1 of a namespace one level deeper. One residual
+//! case is left open, as it is for the escape that preceded the close: a
+//! member that already escaped is still running when the scan reads, and
+//! could enter a namespace created after the scan, fork there and be
+//! reaped by its own init before the walk reads that init's list. The same
+//! goes for a cleanup check, which stops nothing.
 //!
 //! A walk of the holder's tree reads only three kinds of nodes:
 //!
@@ -67,6 +71,10 @@ use std::{
 /// one of its threads exits during the read. Only that node's own processes
 /// can cause this.
 const NODE_READS: usize = 8;
+
+/// How many passes in a row may meet the same thread partway through its
+/// exit, backing off in between, before the census decides instead.
+const EXIT_PASSES: usize = 4;
 
 /// The holder of a terminal that adopts its terminal's orphans.
 pub(in crate::terminal::worker) struct FamilyReaper {
@@ -377,6 +385,9 @@ pub(super) struct Walk<'a, P: Procfs> {
     zombies: HashSet<(libc::pid_t, u64)>,
     /// Each stopped member's threads, as last seen off a CPU.
     stopped: HashMap<libc::pid_t, Vec<(libc::pid_t, ThreadActivity)>>,
+    /// The thread the previous passes met partway through its exit, and in
+    /// how many passes in a row.
+    exiting: Option<(libc::pid_t, usize)>,
 }
 
 impl<'a, P: Procfs> Walk<'a, P> {
@@ -395,6 +406,7 @@ impl<'a, P: Procfs> Walk<'a, P> {
             daemon,
             zombies: HashSet::new(),
             stopped: HashMap::new(),
+            exiting: None,
         }
     }
 
@@ -445,8 +457,9 @@ impl<'a, P: Procfs> Walk<'a, P> {
         };
         let holder_levels = levels;
         // Each node, with whether it is in the tree of another namespace's
-        // init, where depth in its own namespace proves nothing.
-        let mut queue = VecDeque::from([(holder.pid, Role::Holder, levels, false)]);
+        // init, where depth in its own namespace proves nothing, and whether
+        // it was a zombie when listed.
+        let mut queue = VecDeque::from([(holder.pid, Role::Holder, levels, false, false)]);
         let mut inits: Option<std::vec::IntoIter<libc::pid_t>> = None;
         let mut seen: Vec<Seen> = Vec::new();
         let mut reached = HashSet::from([holder.pid]);
@@ -456,11 +469,27 @@ impl<'a, P: Procfs> Walk<'a, P> {
         loop {
             check_deadline(deadline)?;
             let (role, levels, foreign, children) = match queue.pop_front() {
-                Some((pid, role, levels, foreign)) => match self.read_node(pid, role, deadline)? {
-                    Node::Children(children) => (role, levels, foreign, children),
-                    Node::Changed => return Ok(Pass::Unclean),
-                    Node::Fallback(reason) => return Ok(Pass::Fallback(reason)),
-                },
+                Some((pid, role, levels, foreign, zombie)) => {
+                    match self.read_node(pid, role, zombie, deadline)? {
+                        Node::Children(children) => (role, levels, foreign, children),
+                        Node::Changed => return Ok(Pass::Unclean),
+                        Node::Exiting(thread) => {
+                            // Usually done within moments; one that stays,
+                            // as when writing a core dump, is left to the
+                            // census.
+                            let passes = match self.exiting {
+                                Some((previous, passes)) if previous == thread => passes + 1,
+                                _ => 1,
+                            };
+                            if passes >= EXIT_PASSES {
+                                return Ok(Pass::Fallback("a terminal process is still exiting"));
+                            }
+                            self.exiting = Some((thread, passes));
+                            return Ok(Pass::Unclean);
+                        }
+                        Node::Fallback(reason) => return Ok(Pass::Fallback(reason)),
+                    }
+                }
                 // A pass that already has to be repeated need not look
                 // beyond the holder's tree; it will next time.
                 None if unclean || admitted => break,
@@ -471,7 +500,11 @@ impl<'a, P: Procfs> Walk<'a, P> {
                             Err(error) if gone(&error) => {
                                 return Ok(Pass::Fallback("the terminal holder exited"));
                             }
-                            Err(error) => return Err(error.to_string()),
+                            // A process hidden from this one (`hidepid`),
+                            // as the census would see it.
+                            Err(_) => {
+                                return Ok(Pass::Fallback("another pid namespace cannot be read"));
+                            }
                         });
                     }
                     // An inner namespace's init is usually in an outer one's
@@ -485,9 +518,10 @@ impl<'a, P: Procfs> Walk<'a, P> {
                     match self.procfs.stat(init) {
                         Ok(init) => {
                             reached.insert(init.pid);
-                            queue.push_back((init.pid, Role::Foreign, 0, true));
+                            let zombie = matches!(init.state, b'Z' | b'X');
+                            queue.push_back((init.pid, Role::Foreign, 0, true, zombie));
                             seen.push(Seen {
-                                zombie: matches!(init.state, b'Z' | b'X'),
+                                zombie,
                                 process: init,
                             });
                             continue;
@@ -567,10 +601,11 @@ impl<'a, P: Procfs> Walk<'a, P> {
                     process: child.clone(),
                     zombie,
                 });
-                queue.push_back((child.pid, role, child_levels, foreign));
+                queue.push_back((child.pid, role, child_levels, foreign, zombie));
             }
         }
         self.zombies = zombies;
+        self.exiting = None;
         // A child released or moved during its parent's read could have
         // hidden a sibling behind the kernel's cursor.
         for seen in &seen {
@@ -619,16 +654,19 @@ impl<'a, P: Procfs> Walk<'a, P> {
 
     /// One node's children, read until none of them left and none of the
     /// node's threads exited during the read.
-    fn read_node(&self, pid: libc::pid_t, role: Role, deadline: Instant) -> Result<Node, String> {
+    fn read_node(
+        &self,
+        pid: libc::pid_t,
+        role: Role,
+        zombie: bool,
+        deadline: Instant,
+    ) -> Result<Node, String> {
         // A stopped member's threads cannot exit unseen: the end of the pass
         // checks its whole thread set.
         let running = matches!(role, Role::Holder | Role::Leader | Role::Foreign);
         // Whether the main thread was seen exiting, after which every
-        // thread's exit has to be read around the lists.
-        let mut exited_main = false;
-        // Whether the last read was refused for a thread midway through its
-        // exit.
-        let mut exiting = false;
+        // thread's exit has to be read around the lists. A zombie's has.
+        let mut exited_main = running && zombie;
         'read: for _ in 0..NODE_READS {
             check_deadline(deadline)?;
             let mut threads = match self.procfs.threads(pid) {
@@ -647,12 +685,16 @@ impl<'a, P: Procfs> Walk<'a, P> {
             // finished exiting has nothing more to hand on, so the read
             // stands only when each thread was one of those both times.
             let before = if exited_main {
-                exiting = false;
                 match self.exits(pid, &threads)? {
-                    Some(exits) if !exits.contains(&Exit::Exiting) => Some(exits),
-                    Some(_) => {
-                        exiting = true;
-                        continue;
+                    Some(exits) => {
+                        let exiting = threads
+                            .iter()
+                            .zip(&exits)
+                            .find(|&(_, &exit)| exit == Exit::Exiting);
+                        if let Some((&thread, _)) = exiting {
+                            return Ok(Node::Exiting(thread));
+                        }
+                        Some(exits)
                     }
                     None => continue,
                 }
@@ -719,11 +761,6 @@ impl<'a, P: Procfs> Walk<'a, P> {
             }
             return Ok(Node::Children(children));
         }
-        // A thread that stays partway through its exit, as one writing a
-        // core dump does, is left to the census.
-        if exiting {
-            return Ok(Node::Fallback("a terminal process is still exiting"));
-        }
         Ok(Node::Changed)
     }
 
@@ -748,6 +785,9 @@ impl<'a, P: Procfs> Walk<'a, P> {
 enum Node {
     Children(Vec<CloseProcess>),
     Changed,
+    /// A thread is partway through its exit, and may yet hand its children
+    /// to a thread already read.
+    Exiting(libc::pid_t),
     Fallback(&'static str),
 }
 
@@ -1391,20 +1431,27 @@ mod tests {
             leader.threads[1].children.push(child);
             leader.threads[2].exiting = true;
         });
-        fake.after("exit 400/402", |processes| {
-            processes.get_mut(&400).unwrap().threads.pop();
-        });
         let stopped = RefCell::new(Vec::new());
         let mut walk = capture(&fake);
         // An earlier pass saw the zombie leader.
         walk.zombies.insert((400, 1_050));
 
+        assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Unclean));
+        assert!(stopped.borrow().is_empty());
+        // Released before the next pass.
+        fake.processes
+            .borrow_mut()
+            .get_mut(&400)
+            .unwrap()
+            .threads
+            .pop();
         assert_eq!(
             walk.pass(deadline(), stopping(&stopped)),
             Ok(Pass::Admitted)
         );
         assert_eq!(*stopped.borrow(), [410]);
-        // Not read while the thread was partway through its exit.
+        // A zombie's lists are read with every thread's exit around them
+        // from the start, and not while a thread is partway through it.
         assert_eq!(fake.count("children 400/401"), 2);
     }
 
@@ -1415,6 +1462,9 @@ mod tests {
         let stopped = RefCell::new(Vec::new());
         let mut walk = capture(&fake);
 
+        for _ in 1..EXIT_PASSES {
+            assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Unclean));
+        }
         assert_eq!(
             walk.pass(deadline(), stopping(&stopped)),
             Ok(Pass::Fallback("a terminal process is still exiting"))
