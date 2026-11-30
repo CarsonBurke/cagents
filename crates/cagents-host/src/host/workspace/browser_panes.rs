@@ -2,37 +2,62 @@
 //! over: see [`crate::browser_agent`] for the rules.
 //!
 //! An open is a view edit, the `Insert` a window's own new pane sends, placed
-//! directly right of the pane showing the calling session. Its guard checks
-//! the limits and records the owner in the edit's transaction, so the pane
-//! and its record commit together or not at all. Closing removes the pane the
-//! same way a window does, and the record goes with it. A hand-over changes
-//! only the record, and tells the lineage through its mailbox.
+//! right of the pane showing the calling session, after the lineage's panes
+//! already beside it, so successive opens read left to right. Its guard
+//! checks the limits and records the owner in the edit's transaction, so the
+//! pane and its record commit together or not at all. Closing removes the
+//! pane the same way a window does, and the record goes with it. A hand-over
+//! changes only the record. It sends the lineage no message: a message to a
+//! chat agent starts a turn, and the agent learns of the hand-over from
+//! `cagents browser list` and from the refusal of a close or move.
 use super::{
     Registry, edit_then_guarded,
     pane_move::{ATTEMPTS, default_pane_width, shows},
     snapshot, unavailable,
 };
 use crate::{
-    agent_execution::{
-        Lineage,
-        mailbox::{Message, Party, State},
-    },
+    agent_execution::Lineage,
     browser_agent::{
-        BLANK_PAGE, BrowserControl, BrowserPane, Reply, Request, initial_title, refused_url,
+        BLANK_PAGE, BrowserControl, BrowserPane, Reply, Request, initial_title, refusals,
+        refused_opening,
     },
     host::{
         agent_execution::{self as execution, terminals},
-        model::browser_owners::{Opening, Owner},
+        model::browser_owners::{Closed, Closer, Opening, Owner},
         state::{ClientId, SharedHost},
     },
     model::{BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
     workspace_model::{
         ModelEdit, WorkspaceModel,
-        views::{Change, Pane, View},
+        views::{Change, Pane, Scope, View},
     },
 };
 use url::Url;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_EDIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `hook` on this thread before each edit an open or a close commits,
+/// as a window's edit arriving between the read and the edit would; `None`
+/// removes it.
+#[cfg(test)]
+pub(in crate::host) fn before_browser_edit(hook: Option<Box<dyn FnMut()>>) {
+    BEFORE_EDIT.with(|slot| *slot.borrow_mut() = hook);
+}
+
+fn edit_hook() {
+    #[cfg(test)]
+    {
+        let hook = BEFORE_EDIT.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook();
+            BEFORE_EDIT.with(|slot| *slot.borrow_mut() = Some(hook));
+        }
+    }
+}
 
 pub(in crate::host) fn browser(
     host: &SharedHost,
@@ -101,18 +126,12 @@ fn open(
     url: Url,
     operation: uuid::Uuid,
 ) -> Result<BrowserPane, ProtocolError> {
-    if let Some(refusal) = refused_url(&url) {
+    if let Some(refusal) = refused_opening(&url) {
         return Err(refused(refusal));
     }
     // A retried request reports the pane it opened.
     if let Some(owner) = with_registry(host, |registry| registry.browser_opened_by(operation))? {
-        // Only to the session that sent it: another's operation describes
-        // nothing of its pane.
-        if let Beside::Session(lineage, _) = beside
-            && owner.agent.lineage != lineage
-        {
-            return Err(refused("That operation already opened another pane"));
-        }
+        replayed_by(beside, &owner)?;
         return describe(&snapshot(host, None)?, &owner)
             .ok_or_else(|| refused("That browser pane was closed"));
     }
@@ -123,20 +142,27 @@ fn open(
         let model = snapshot(host, None)?;
         let (view, index, owner) = match &beside {
             Beside::Session(lineage, session) => {
-                let (view, index) = locate(&model, |pane| shows(pane, *session)).ok_or_else(|| {
-                    refused(
-                        "Your session has no saved pane in a channel yet, so a browser pane has nowhere to open beside it. Ask the person to open your session in a window",
-                    )
+                // A worktree's old strip takes no new pane; its panes move to
+                // the checkout's channel.
+                let (view, index) = locate(&model, |pane| shows(pane, *session))
+                    .filter(|(view, _)| !matches!(view.scope, Scope::Worktree { .. }))
+                    .ok_or_else(|| {
+                    refused(format!(
+                        "{}, so a browser pane has nowhere to open beside it. Ask the person to open your session in a channel",
+                        refusals::NO_SESSION_PANE
+                    ))
                 })?;
                 let name = identity(host, *lineage, &view.panes[index])?;
-                (view, index, (*lineage, name, BrowserControl::Agent))
+                let owners = with_registry(host, |registry| registry.browser_owners())?;
+                let last = after_lineage(view, index, *lineage, &owners);
+                (view, last, (*lineage, name, BrowserControl::Agent))
             }
             Beside::Opener(opener) => {
                 let found = with_registry(host, |registry| registry.browser_owner(*opener))?
                     .filter(|owner| owner.agent.control != BrowserControl::Ended);
                 let Some(found) = found else {
                     return Err(refused(format!(
-                        "Browser pane {opener} is no agent's; open the popup as an ordinary page"
+                        "Browser pane {opener} is no agent's, so its popup opens no pane"
                     )));
                 };
                 let (view, index) = locate(&model, |pane| pane.id == found.pane)
@@ -189,6 +215,7 @@ fn open(
                 Beside::Session(..) => None,
             },
         };
+        edit_hook();
         let opened = edit_then_guarded(
             host,
             origin,
@@ -207,6 +234,11 @@ fn open(
                 ))
             },
         );
+        // An edit already recorded under `operation` skips the guard, so
+        // the pane it reports may be another session's.
+        if let Ok((_, (Some(owner), _))) = &opened {
+            replayed_by(beside, owner)?;
+        }
         let (owner, model) = match opened {
             Err(error)
                 if error.code == ProtocolErrorCode::ViewConflict && conflicts + 1 < ATTEMPTS =>
@@ -220,6 +252,33 @@ fn open(
             .and_then(|owner| describe(&model, &owner))
             .ok_or_else(|| refused("The browser pane closed as it opened"));
     }
+}
+
+/// Refuses a retried open's report of `owner` unless the session that sent
+/// it opened that pane: another's operation describes nothing of its pane.
+fn replayed_by(beside: Beside, owner: &Owner) -> Result<(), ProtocolError> {
+    match beside {
+        Beside::Session(lineage, _) if owner.agent.lineage != lineage => {
+            Err(refused("That operation already opened another pane"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The index after which a new pane of `lineage` opens in `view`: past the
+/// pane at `index` showing its session and the lineage's panes directly right
+/// of it, so successive opens read left to right.
+fn after_lineage(view: &View, index: usize, lineage: Lineage, owners: &[Owner]) -> usize {
+    let ours = |pane: &Pane| {
+        owners
+            .iter()
+            .any(|owner| owner.pane == pane.id && owner.agent.lineage == lineage)
+    };
+    index
+        + view.panes[index + 1..]
+            .iter()
+            .take_while(|pane| ours(pane))
+            .count()
 }
 
 /// What the pane's indicator calls the lineage: its agent's name, or the
@@ -242,15 +301,29 @@ fn list(host: &SharedHost, caller: Option<Lineage>) -> Result<Vec<BrowserPane>, 
     let owners = match caller {
         None => owners,
         Some(lineage) => {
-            let lineages = with_execution(host, |registry| {
-                terminals::browser_lineages(registry, lineage)
+            let owners = owners
+                .into_iter()
+                .filter(|owner| owner.agent.control != BrowserControl::Ended)
+                .collect::<Vec<_>>();
+            let mut lineages = owners
+                .iter()
+                .map(|owner| owner.agent.lineage)
+                .collect::<Vec<_>>();
+            lineages.sort_unstable_by_key(|lineage| lineage.0);
+            lineages.dedup();
+            let controlled = with_execution(host, |registry| {
+                lineages
+                    .into_iter()
+                    .filter_map(|owner| {
+                        terminals::controls_lineage(registry, lineage, owner)
+                            .map(|controls| controls.then_some(owner))
+                            .transpose()
+                    })
+                    .collect::<Result<Vec<_>, _>>()
             })?;
             owners
                 .into_iter()
-                .filter(|owner| {
-                    owner.agent.control != BrowserControl::Ended
-                        && lineages.contains(&owner.agent.lineage)
-                })
+                .filter(|owner| controlled.contains(&owner.agent.lineage))
                 .collect()
         }
     };
@@ -272,6 +345,11 @@ fn close(
         let Some(owner) = with_registry(host, |registry| registry.browser_owner(browser))? else {
             return closed_before(host, caller, browser);
         };
+        let closer = if caller.is_some() {
+            Closer::Agent
+        } else {
+            Closer::Person
+        };
         if let Some(lineage) = caller {
             authorize(host, lineage, &owner)?;
         }
@@ -289,12 +367,13 @@ fn close(
         };
         // Closed under the control it was authorized at: a hand-over
         // meanwhile reads it again.
+        edit_hook();
         match edit_then_guarded(
             host,
             origin,
             edit,
             None,
-            |_, db| Registry::guard_browser_close(db, &closing),
+            |_, db| Registry::guard_browser_close(db, &closing, closer),
             |_, _| Ok(()),
         ) {
             Err(error)
@@ -307,37 +386,47 @@ fn close(
     }
 }
 
-/// A close of a pane `cagents browser close` already closed, as a retry
-/// sends it: the pane as it closed, to whoever could have closed it.
+/// A close of a pane that closed in the last few minutes, as a retry sends
+/// it: the pane as `cagents browser close` closed it, to whoever could have
+/// closed it. An agent is told plainly when the person closed it.
 fn closed_before(
     host: &SharedHost,
     caller: Option<Lineage>,
     browser: BrowserId,
 ) -> Result<BrowserPane, ProtocolError> {
     let closed = with_registry(host, |registry| registry.browser_closed(browser))?;
-    let Some(closed) = closed else {
+    let Some(Closed {
+        lineage: owner,
+        closer,
+        pane,
+    }) = closed
+    else {
         return Err(unknown(browser));
     };
     if let Some(lineage) = caller {
-        let lineages = with_execution(host, |registry| {
-            terminals::browser_lineages(registry, lineage)
-        })?;
-        if !lineages.contains(&closed.lineage) {
+        if !with_execution(host, |registry| {
+            terminals::controls_lineage(registry, lineage, owner)
+        })? {
             return Err(unknown(browser));
         }
+        if closer == Closer::Person {
+            return Err(refused(format!(
+                "{}{browser}; it is no longer open",
+                refusals::CLOSED_BY_PERSON
+            )));
+        }
     }
-    Ok(closed)
+    pane.ok_or_else(|| unknown(browser))
 }
 
 /// Refuses an agent's close of a pane it does not control now.
 fn authorize(host: &SharedHost, lineage: Lineage, owner: &Owner) -> Result<(), ProtocolError> {
     let browser = owner.agent.browser;
-    let lineages = with_execution(host, |registry| {
-        terminals::browser_lineages(registry, lineage)
-    })?;
-    if !lineages.contains(&owner.agent.lineage) {
+    if !with_execution(host, |registry| {
+        terminals::controls_lineage(registry, lineage, owner.agent.lineage)
+    })? {
         return Err(denied(format!(
-            "Browser pane {browser} belongs to another session. An agent closes only the panes it and the agents it started opened"
+            "Browser pane {browser} belongs to another session. An agent closes only the panes it, the terminals it started and the agents it started opened"
         )));
     }
     match owner.agent.control {
@@ -378,37 +467,7 @@ fn set_control(
     after.agent.control = control;
     let pane = describe(&model, &after).ok_or_else(|| unknown(browser))?;
     if before.agent.control != control {
-        let body = match control {
-            BrowserControl::Person => format!(
-                "The person took over browser pane {browser} ({}). Leave it alone until they return it.",
-                pane.url
-            ),
-            _ => format!("The person returned browser pane {browser} to you."),
-        };
-        let now = crate::chat::now_ms().unwrap_or(0);
-        let notice = Message {
-            id: crate::model::MessageId::new(),
-            from: Party::user(),
-            to: Party {
-                lineage: Some(before.agent.lineage),
-                session: None,
-                title: None,
-            },
-            reply_to: None,
-            body,
-            wait_until_ms: None,
-            state: State::Pending,
-            created_ms: now,
-        };
-        if let Err(error) = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .post_message(&notice)
-        {
-            // The hand-over stands; the agent finds it in `cagents browser list`.
-            tracing::warn!(%error, %browser, "Could not tell the agent about a browser hand-over");
-        }
-        // Publishes the new control and wakes the courier for the notice.
+        // Publishes the new control.
         execution::announce(host, &registry);
     }
     Ok(pane)
@@ -466,7 +525,8 @@ fn with_execution<T>(
 
 fn unknown(browser: BrowserId) -> ProtocolError {
     refused(format!(
-        "No open agent browser pane {browser}: it closed, or no agent opened it. `cagents browser list` lists yours"
+        "{}{browser}: it closed, or no agent opened it. `cagents browser list` lists yours",
+        refusals::UNKNOWN
     ))
 }
 

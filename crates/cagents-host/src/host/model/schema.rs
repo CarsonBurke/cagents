@@ -1456,6 +1456,8 @@ mod tests {
                 "browser_owners_end_closed_agent",
                 "browser_owners_end_rebound_agent",
                 "browser_owners_end_deleted_agent",
+                "browser_owners_end_left_lineage",
+                "browser_owners_keep_close",
             ];
             for name in retention_names {
                 let index = inventory

@@ -41,6 +41,8 @@ pub(super) fn pending_start_test_hook() {
     }
 }
 
+#[cfg(test)]
+pub(super) use browser_panes::before_browser_edit;
 pub(super) use browser_panes::browser;
 #[cfg(test)]
 pub(super) use pane_move::before_transfer;

@@ -9,9 +9,10 @@
 //!
 //! The rules:
 //!
-//! - A lineage controls only the browser panes it opened, and those of the
-//!   agents it delegated to directly. A delegated agent never controls its
-//!   parent's panes, and no lineage controls another's.
+//! - A lineage controls the browser panes it opened, and those of the
+//!   terminals it started and the agents it delegated to directly, as it
+//!   controls those sessions. A delegated agent never controls its parent's
+//!   panes or its own delegates', and no lineage controls another's.
 //! - Opening or closing a pane takes the caller's Full permission ceiling, as
 //!   starting a terminal does: a browser reads `file:` URLs and reaches the
 //!   network from an unsandboxed process, which a limited agent's sandbox
@@ -22,8 +23,10 @@
 //!   storage. The window enforces this, keyed by [`BrowserAgent::lineage`].
 //! - The person takes a pane over by pressing or typing in it, or with its
 //!   Take over button, and returns it with "Return to NAME". Both are
-//!   [`Request::SetControl`], which only the person's connection may send;
-//!   the lineage is told of each through its mailbox.
+//!   [`Request::SetControl`], which only the person's connection may send.
+//!   The lineage gets no message, since one would start a chat agent's turn;
+//!   `cagents browser list` shows the hand-over, and a refused close or move
+//!   names it.
 //! - Once no live session of the lineage remains, its panes stay open, inert
 //!   and the person's: [`BrowserControl::Ended`], labelled "Opened by NAME".
 //!   That is when its last open agent closes, or, for a session the person
@@ -35,8 +38,10 @@
 //!   once: each is a Chromium renderer of a few hundred MB.
 //! - Closing a pane, by anyone, forgets its record in the same transaction,
 //!   so it no longer lists. A pane reopened from history is the person's.
-//!   A retried [`Request::Close`] of a pane it closed reports that pane
-//!   again for a while.
+//!   For ten minutes, a retried [`Request::Close`] of a pane it closed
+//!   reports that pane again, and an agent's close of a pane the person
+//!   closed says so.
+//! - An open or a popup carries a URL of at most [`MAX_URL_LENGTH`] bytes.
 //!
 //! Driving a pane over the DevTools protocol comes later; these records are
 //! what it will authorize against.
@@ -55,6 +60,11 @@ pub const MAX_BROWSERS_PER_LINEAGE: usize = 8;
 /// The most agent browser panes open and not ended at once, across every
 /// lineage.
 pub const MAX_AGENT_BROWSERS: usize = 24;
+
+/// The longest URL, in bytes, an open or a popup carries into a pane. The URL
+/// is saved in the pane and sent to every window, so a page too large for
+/// this is served over http instead of packed into a `data:` URL.
+pub const MAX_URL_LENGTH: usize = 8 * 1024;
 
 /// The page an agent's pane opens when it names none.
 pub const BLANK_PAGE: &str = "about:blank";
@@ -118,8 +128,9 @@ pub enum Request {
     /// A page in agent pane `opener` opened a popup at `url`. It becomes
     /// another pane of the same lineage, right of `opener`, under the same
     /// control and within the limits. Refused when it does not fit or the
-    /// opener is no agent's, and the window then opens the popup as an
-    /// ordinary page. Sent only by the person's window.
+    /// opener is no agent's; the window then blocks the popup and tells the
+    /// person, and never opens it in the person's profile. Sent only by the
+    /// person's window.
     Popup {
         opener: BrowserId,
         url: Url,
@@ -177,6 +188,46 @@ pub fn refused_url(url: &Url) -> Option<String> {
     }
 }
 
+/// How the daemon's refusals of a browser request begin, so a command can
+/// name their kind without parsing the rest.
+pub mod refusals {
+    /// A limit on open panes refused an open.
+    pub const LIMIT: &str = "Browser pane limit reached: ";
+    /// The calling session ended, so it opens nothing more.
+    pub const SESSION_CLOSED: &str = "The session closed, so it opens no more browser panes";
+    /// The calling session has no saved pane to open beside.
+    pub const NO_SESSION_PANE: &str = "Your session has no saved pane in a channel yet";
+    /// No open agent pane has the ID.
+    pub const UNKNOWN: &str = "No open agent browser pane ";
+    /// The person closed the pane an agent closes again.
+    pub const CLOSED_BY_PERSON: &str = "The person closed browser pane ";
+
+    /// The JSON error kind of a refusal `message`, if it is one of these.
+    pub fn kind(message: &str) -> Option<&'static str> {
+        if message.starts_with(LIMIT) {
+            Some("limit_reached")
+        } else if message.starts_with(SESSION_CLOSED) || message.starts_with(NO_SESSION_PANE) {
+            Some("refused")
+        } else if message.starts_with(UNKNOWN) || message.starts_with(CLOSED_BY_PERSON) {
+            Some("not_found")
+        } else {
+            None
+        }
+    }
+}
+
+/// Why an open or a popup may not carry `url` into a new pane, if it may
+/// not: [`refused_url`], or longer than [`MAX_URL_LENGTH`].
+pub fn refused_opening(url: &Url) -> Option<String> {
+    let length = url.as_str().len();
+    if length > MAX_URL_LENGTH {
+        return Some(format!(
+            "That URL is {length} bytes; a browser pane opens URLs of at most {MAX_URL_LENGTH} bytes. Serve a large page over http instead of a data: URL"
+        ));
+    }
+    refused_url(url)
+}
+
 /// The title a new agent pane shows until its page reports one: its host,
 /// as the app titles a page it opens.
 pub fn initial_title(url: &Url) -> String {
@@ -217,6 +268,18 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn a_new_pane_takes_a_url_up_to_the_length_limit() {
+        let page = |length: usize| {
+            let prefix = "data:text/html,";
+            Url::parse(&format!("{prefix}{}", "a".repeat(length - prefix.len()))).unwrap()
+        };
+        assert_eq!(refused_opening(&page(MAX_URL_LENGTH)), None);
+        let refusal = refused_opening(&page(MAX_URL_LENGTH + 1)).unwrap();
+        assert!(refusal.contains("at most 8192 bytes"), "{refusal}");
+        assert!(refused_opening(&Url::parse("file:///etc/passwd").unwrap()).is_some());
     }
 
     #[test]

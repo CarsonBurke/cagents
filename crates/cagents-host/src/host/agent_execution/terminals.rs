@@ -456,25 +456,16 @@ pub(in crate::host) fn agent_session(
     Ok(Some((lineage, session)))
 }
 
-/// The lineages whose browser panes `lineage` controls: its own, and those
-/// of the open agents it delegated to directly. A delegated agent's lineage
-/// does not control its parent's, so this never walks up.
-pub(in crate::host) fn browser_lineages(
+/// Whether `lineage` controls the browser panes of `owner`, as it would
+/// control a terminal of that lineage: its own, those of the terminals it
+/// started and those of the agents it delegated to directly. A delegated
+/// agent's lineage controls neither its parent's nor its own delegates'.
+pub(in crate::host) fn controls_lineage(
     registry: &super::super::model::Registry,
     lineage: Lineage,
-) -> Result<Vec<Lineage>, String> {
-    let mut lineages = vec![lineage];
-    for agent in registry.agents(Some(&Origin::Child { parent: lineage }))? {
-        if let Some(session) = &agent.session {
-            let session = session.id();
-            lineages.push(
-                registry
-                    .session_lineage(session)?
-                    .unwrap_or(Lineage(session)),
-            );
-        }
-    }
-    Ok(lineages)
+    owner: Lineage,
+) -> Result<bool, String> {
+    Ok(lineage_control(registry, lineage, owner, None)?.is_some())
 }
 
 /// Refuses moving `pane` for an agent that does not control its session: its
@@ -504,14 +495,23 @@ pub(in crate::host) fn authorize_move(
             let registry = registry(host).map_err(internal)?;
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             match registry.browser_owner(browser.id).map_err(internal)? {
-                Some(owner) => {
-                    owner.agent.control == crate::browser_agent::BrowserControl::Agent
-                        && owner.pane == pane.id
-                        && browser_lineages(&registry, *lineage)
-                            .map_err(internal)?
-                            .contains(&owner.agent.lineage)
+                Some(owner)
+                    if owner.pane == pane.id
+                        && controls_lineage(&registry, *lineage, owner.agent.lineage)
+                            .map_err(internal)? =>
+                {
+                    match owner.agent.control {
+                        crate::browser_agent::BrowserControl::Agent => true,
+                        crate::browser_agent::BrowserControl::Person => {
+                            return Err(denied(format!(
+                                "The person took over browser pane {}; leave it to them until they return it",
+                                browser.id
+                            )));
+                        }
+                        crate::browser_agent::BrowserControl::Ended => false,
+                    }
                 }
-                None => false,
+                _ => false,
             }
         }
         (None, _) => false,
@@ -626,6 +626,18 @@ fn controls(
     let target = registry
         .session_lineage(terminal)?
         .unwrap_or(Lineage(terminal));
+    lineage_control(&registry, lineage, target, Some(terminal))
+}
+
+/// Whether `lineage` controls the sessions of `target`, and why, as for
+/// [`controls`]; `terminal`, when given, is the session asked about, which
+/// matches a delegated agent's session or console by ID too.
+fn lineage_control(
+    registry: &super::super::model::Registry,
+    lineage: Lineage,
+    target: Lineage,
+    terminal: Option<TerminalId>,
+) -> Result<Option<Control>, String> {
     if target == lineage || registry.terminal_owner(target)? == Some(lineage) {
         return Ok(Some(Control::Own));
     }
@@ -637,7 +649,7 @@ fn controls(
             .into_iter()
             .chain(agent.console.as_ref().map(|console| (console.id, true)));
         for (session, console) in sessions.collect::<Vec<_>>() {
-            if session == terminal
+            if Some(session) == terminal
                 || registry
                     .session_lineage(session)?
                     .unwrap_or(Lineage(session))

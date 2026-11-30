@@ -1708,3 +1708,160 @@ fn a_window_left_behind_by_a_reopen_is_told_to_reconnect() {
     let outcome = crate::chat::failure::DeliveryOutcome::parse(&refused.message).unwrap();
     assert!(!outcome.unknown && outcome.notice);
 }
+
+/// Opens a browser pane for `lineage` in the view showing its session, as
+/// `cagents browser open` records one, and returns it.
+fn open_agent_page(
+    host: &SharedHost,
+    session: crate::model::TerminalId,
+) -> crate::model::BrowserId {
+    use crate::{
+        browser_agent::BrowserControl,
+        host::model::{Registry, browser_owners::Opening},
+        model::{BrowserId, BrowserRestoreFidelity, BrowserSession, CardId},
+        workspace_model::views::{Change, Pane},
+    };
+    let registry = registry(host).unwrap();
+    let mut registry = registry.lock().unwrap();
+    let view = registry
+        .model()
+        .unwrap()
+        .views
+        .into_iter()
+        .find(|view| {
+            view.panes
+                .iter()
+                .any(|pane| matches!(&pane.kind, CardKind::Chat(chat) if chat.id == session))
+        })
+        .unwrap();
+    let (browser, id, operation) = (BrowserId::new(), CardId::new(), uuid::Uuid::new_v4());
+    let url: url::Url = "https://example.com/".parse().unwrap();
+    let edit = ModelEdit::ChangeView {
+        scope: view.scope.clone(),
+        expected_revision: view.revision,
+        operation,
+        change: Change::Insert {
+            pane: Pane {
+                id,
+                title: "example.com".into(),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                kind: CardKind::Browser(BrowserSession {
+                    id: browser,
+                    history: vec![url.clone()],
+                    current_url: url,
+                    history_index: 0,
+                    scroll_x: 0.0,
+                    scroll_y: 0.0,
+                    fidelity: BrowserRestoreFidelity::UrlOnly,
+                }),
+                scope: None,
+            },
+            before: None,
+        },
+    };
+    let lineage = registry
+        .session_lineage(session)
+        .unwrap()
+        .unwrap_or(crate::agent_execution::Lineage(session));
+    registry
+        .apply_delta_guarded(&edit, None, None, |_, db| {
+            Registry::guard_browser_open(
+                db,
+                &Opening {
+                    browser,
+                    pane: id,
+                    lineage,
+                    name: "Agent",
+                    control: BrowserControl::Agent,
+                    operation,
+                    opener: None,
+                },
+            )
+        })
+        .unwrap();
+    browser
+}
+
+fn browser_control(
+    host: &SharedHost,
+    browser: crate::model::BrowserId,
+) -> crate::browser_agent::BrowserControl {
+    registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .browser_owner(browser)
+        .unwrap()
+        .unwrap()
+        .agent
+        .control
+}
+
+/// A browser pane a stopped agent opened stays its agent's through the
+/// person's resume in place: no session of its lineage ever ends.
+#[test]
+fn a_resumed_agent_keeps_its_browser_panes() {
+    if in_child("a_resumed_agent_keeps_its_browser_panes") {
+        return;
+    }
+    use crate::browser_agent::BrowserControl;
+    let (host, accepted, _) = stopped_agent(crate::daemon::read_boot_id().unwrap());
+    let before = session_of(&host, accepted.agent.id);
+    let page = open_agent_page(&host, before.id);
+    let resumed = resume(&host, accepted.agent.id.to_string()).unwrap();
+    assert_eq!(resumed.session, before.id, "{resumed:?}");
+    assert_eq!(browser_control(&host, page), BrowserControl::Agent);
+}
+
+/// A window that reopens a conversation an earlier boot ran prepares a
+/// successor under a new ID, which takes the agent over when it starts.
+/// The agent's browser panes stay its own throughout: the successor joins
+/// the lineage before the pane or the agent moves to it.
+#[test]
+fn a_window_resuming_an_agent_under_a_new_id_keeps_its_browser_panes() {
+    if in_child("a_window_resuming_an_agent_under_a_new_id_keeps_its_browser_panes") {
+        return;
+    }
+    use crate::{
+        browser_agent::BrowserControl,
+        terminal_ipc::{ClientRequest, ServerResponse},
+    };
+    const WINDOW: u64 = 7;
+    let (host, accepted, _) = stopped_agent(BootId::new("a-later-boot"));
+    // The conversation as its pane saved it.
+    let saved = panes(&host).pop().unwrap();
+    assert_eq!(saved.id, session_of(&host, accepted.agent.id).id);
+    let page = open_agent_page(&host, saved.id);
+    let mut prepared = match crate::host::chat::process(
+        &host,
+        WINDOW,
+        ClientRequest::ChatPrepareResume {
+            source: saved.clone(),
+        },
+    ) {
+        Ok(ServerResponse::ChatResumePrepared { session }) => session,
+        other => panic!("the window prepares a resume: {other:?}"),
+    };
+    assert_ne!(prepared.id, saved.id, "a successor under a new ID");
+    assert_eq!(browser_control(&host, page), BrowserControl::Agent);
+    prepared.proof = Some(host.lock().unwrap().proof().clone());
+    crate::host::chat::process(
+        &host,
+        WINDOW,
+        ClientRequest::ChatStart {
+            session: prepared.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        session_of(&host, accepted.agent.id).id,
+        prepared.id,
+        "the successor took the agent over"
+    );
+    assert_eq!(browser_control(&host, page), BrowserControl::Agent);
+}
