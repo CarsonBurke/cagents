@@ -124,6 +124,12 @@ mod tests {
         let reader = watcher.subscribe().unwrap();
         assert!(watcher.connected());
         drop(reader);
+        // A child that another test thread forked meanwhile holds a copy of
+        // the reader until it reaches exec; the hangup follows its exec.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while watcher.connected() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(!watcher.connected());
         let _replacement = watcher.subscribe().unwrap();
         assert!(watcher.connected());
