@@ -351,6 +351,8 @@ pub enum Action {
     Focused(window::Id, bool),
     /// This Changes read's deadline arrived.
     SourceReload(Instant),
+    /// A device project that lost the connection is due to be read again.
+    ProbeLost,
 }
 
 /// The exact refresh deadline is the subscription identity, so replacing it
@@ -368,6 +370,19 @@ fn source_reload_stream(
     cosmic::iced::futures::stream::once(async move {
         tokio::time::sleep_until(deadline).await;
         Message::RefreshUi(Action::SourceReload(deadline.into_std()))
+    })
+}
+
+#[derive(Hash)]
+struct LostProbeDeadline(Instant);
+
+fn lost_probe_stream(
+    deadline: &LostProbeDeadline,
+) -> impl cosmic::iced::futures::Stream<Item = Message> + use<> {
+    let deadline = tokio::time::Instant::from_std(deadline.0);
+    cosmic::iced::futures::stream::once(async move {
+        tokio::time::sleep_until(deadline).await;
+        Message::RefreshUi(Action::ProbeLost)
     })
 }
 
@@ -431,15 +446,23 @@ impl Cagents {
             .map_or_else(Subscription::none, |due| {
                 Subscription::run_with(SourceReloadDeadline(due), source_reload_stream)
             });
+        // A lost device is looked for even while the window is in the
+        // background, where its rows may still be in view.
+        let probe = self
+            .lost_probe_deadline()
+            .filter(|_| !self.update_prepared)
+            .map_or_else(Subscription::none, |deadline| {
+                Subscription::run_with(LostProbeDeadline(deadline), lost_probe_stream)
+            });
         if !self.refresh_ui.focused || self.modal_is_open() || self.update_prepared {
-            return source;
+            return Subscription::batch([source, probe]);
         }
         let refresh = self
             .refresh_deadline(Instant::now())
             .map_or_else(Subscription::none, |deadline| {
                 Subscription::run_with(RefreshDeadline(deadline), refresh_deadline_stream)
             });
-        Subscription::batch([source, refresh])
+        Subscription::batch([source, probe, refresh])
     }
 
     /// What a watched change in `project` owes the Changes panel: `None`
@@ -592,21 +615,29 @@ impl Cagents {
         self.refresh_ui.reconcile_deadline(needed);
     }
 
-    /// Whether `project` is read on its schedule though not selected: not
-    /// one that cannot be read, except one that lost its connection to the
-    /// device, which is read again, with the schedule's failure backoff, so
-    /// it recovers once the device can be reached.
-    pub(super) fn refreshes_in_background(&self, project: &SidebarProject) -> bool {
-        project.unreachable.is_none() || self.device_ui.disconnected.contains_key(&project.id)
+    /// When a device project that lost the connection is next read: never
+    /// while another read is out, whose result sets the next.
+    pub(super) fn lost_probe_deadline(&self) -> Option<Instant> {
+        if !crate::device::is_remote()
+            || self.device_ui.disconnected.is_empty()
+            || self.read_in_flight()
+        {
+            return None;
+        }
+        self.device_ui.probe.due_at()
+    }
+
+    pub(super) fn read_in_flight(&self) -> bool {
+        self.refresh_ui.projects.iter().any(|(id, cancellation)| {
+            self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
+        })
     }
 
     /// Compute the next selected/other project poll without turning a
     /// not-yet-due project into a fixed app tick. Local windows poll GitHub;
     /// device windows use the same scheduler to reload their daemon catalog.
     fn project_refresh_deadline(&self, now: Instant, remote: bool) -> Option<Instant> {
-        if self.refresh_ui.projects.iter().any(|(id, cancellation)| {
-            self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
-        }) {
+        if self.read_in_flight() {
             // A result message re-arms the subscription. Starting another
             // read while one is in flight was never useful.
             return None;
@@ -635,7 +666,7 @@ impl Cagents {
         });
         for project in self.sidebar_model.projects.iter().filter(|project| {
             Some(project.id) != selected
-                && self.refreshes_in_background(project)
+                && project.unreachable.is_none()
                 && (remote || project.kind == ProjectKind::Git)
         }) {
             let interval = if remote || project.has_open_pull_request() {
@@ -660,6 +691,9 @@ impl Cagents {
             }
             Action::Focused(..) => Task::none(),
             Action::SourceReload(deadline) => self.source_reload_fired(deadline),
+            Action::ProbeLost => self
+                .probe_lost_projects(Instant::now())
+                .unwrap_or_else(Task::none),
         }
     }
 
@@ -683,6 +717,8 @@ impl Cagents {
         }
         self.pane_follow_focus_regained();
         self.device_source_activity(true);
+        // Someone is back to look: a project the device lost is read now.
+        self.device_ui.probe.wake(Instant::now());
         Task::batch([
             // A request that arrived while away is offered on return.
             self.read_owed_automation_requests(),
@@ -713,16 +749,13 @@ impl Cagents {
             self.refresh_ui
                 .schedule
                 .retain(|id| projects.iter().any(|project| project.id == id));
-            self.device_ui
-                .disconnected
-                .retain(|id, _| projects.iter().any(|project| project.id == *id));
             let selected = sidebar::selected_project(&self.sidebar_model, &self.sidebar_state)
                 .map(|project| project.id);
             let target = self.refresh_ui.schedule.next(
                 selected,
                 projects
                     .iter()
-                    .filter(|project| self.refreshes_in_background(project))
+                    .filter(|project| project.unreachable.is_none())
                     .map(|project| (project.id, ACTIVE_PROJECT_INTERVAL)),
                 &self.refresh_ui.projects,
                 regained_focus,
@@ -825,7 +858,13 @@ impl Cagents {
         kind: Option<ProjectKind>,
     ) -> Task<Message> {
         if crate::device::is_remote() {
-            return self.device_project_read_task(path, project_id, generation, kind);
+            return self.device_project_read_task(
+                path,
+                project_id,
+                generation,
+                kind,
+                super::device_ui::LOST_READ_RETRY_BUDGET,
+            );
         }
         self.refresh_ui.schedule.started(project_id, Instant::now());
         self.refresh_ui.git.forget(project_id);
