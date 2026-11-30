@@ -73,6 +73,8 @@ struct Pane {
     fields: HashMap<String, Field>,
     /// The frame whose field has the page's focus.
     field_frame: Option<String>,
+    /// The agent profile it runs in; `None` for the person's.
+    profile: Option<Profile>,
 }
 
 /// Input held while a paste finishes: the paste's text arrives from the
@@ -182,8 +184,9 @@ struct Host {
     blitter: Option<Result<vk::Blitter, String>>,
     panes: HashMap<PaneId, Pane>,
     /// Each agent profile's request context, created with its first pane and
-    /// kept for the host's life, so the lineage's later panes share its
-    /// cookies and storage. See [`crate::profiles`].
+    /// kept until the UI releases the profile, so the lineage's later panes,
+    /// and its panes woken from hibernation, share its cookies and storage.
+    /// See [`crate::profiles`].
     contexts: HashMap<Profile, RequestContext>,
     /// The last id given a paste the UI answers.
     last_request: u64,
@@ -414,6 +417,7 @@ pub fn handle(request: Option<Request>) {
             }
         }
         Request::Close { pane } => close(pane),
+        Request::ReleaseProfile { profile } => release_profile(&profile),
         Request::Ping { serial } => send(Event::Pong { serial }, Vec::new()),
         Request::Pointer { pane, x, y, action } => pointer(pane, x, y, action),
         Request::Wheel { pane, x, y, dx, dy } => wheel(pane, x, y, dx, dy),
@@ -806,6 +810,23 @@ fn input_method(pane: PaneId, ime: wire::Ime) {
     }
 }
 
+/// Lets agent profile `profile`'s request context go, unless a pane still
+/// open, rather than closing, runs in it: the UI released the profile and
+/// then opened a pane in it again before this arrived. A closing browser
+/// keeps its own reference until CEF destroys it, and the context's memory
+/// goes with the last.
+fn release_profile(profile: &Profile) {
+    with_host(|host| {
+        let in_use = host
+            .panes
+            .values()
+            .any(|pane| !pane.closing && pane.profile.as_ref() == Some(profile));
+        if !in_use {
+            host.contexts.remove(profile);
+        }
+    });
+}
+
 /// The request context for an agent profile, created the first time a pane
 /// opens in it.
 fn context(profile: &Profile) -> Option<RequestContext> {
@@ -854,6 +875,7 @@ fn open(
                 last_press: None,
                 fields: HashMap::new(),
                 field_frame: None,
+                profile: profile.clone(),
             },
         );
         true

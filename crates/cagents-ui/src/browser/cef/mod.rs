@@ -991,7 +991,28 @@ impl Client {
         } else if let Some(presenter) = &self.presenter {
             let _ = presenter.flush();
         }
+        let mut released: Vec<Profile> = self
+            .cards
+            .iter()
+            .filter(|card| card.closed)
+            .filter_map(|card| card.profile.clone())
+            .collect();
         self.cards.retain(|card| !card.closed);
+        // A profile no card holds, not even hibernated, has no page to come
+        // back to: the host lets its context and sign-ins go.
+        released.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        released.dedup();
+        released.retain(|profile| {
+            !self
+                .cards
+                .iter()
+                .any(|card| card.profile.as_ref() == Some(profile))
+        });
+        if let Some(host) = &mut self.host {
+            for profile in released {
+                host.send(Request::ReleaseProfile { profile });
+            }
+        }
     }
 
     fn flush(&mut self) {

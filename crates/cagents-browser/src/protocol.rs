@@ -275,6 +275,13 @@ pub enum Request {
     Close {
         pane: PaneId,
     },
+    /// The UI holds no pane in agent profile `profile` any more, not even
+    /// a hibernated one: the host lets its request context go, and with it
+    /// the profile's cookies and storage. A pane the UI opens in it later
+    /// starts signed out.
+    ReleaseProfile {
+        profile: crate::agent::Profile,
+    },
     /// Answered with [`Event::Pong`], so the UI can tell a hung host.
     Ping {
         serial: u64,
@@ -558,6 +565,13 @@ mod tests {
         let text = serde_json::to_string(&request).unwrap();
         assert!(text.starts_with(r#"{"type":"open""#), "{text}");
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+
+        let release = Request::ReleaseProfile {
+            profile: crate::agent::Profile::new("0b8f3a525f0c4a8e9d7e2c1f6a3b4d5e").unwrap(),
+        };
+        let text = serde_json::to_string(&release).unwrap();
+        assert!(text.starts_with(r#"{"type":"release_profile""#), "{text}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), release);
 
         let event = Event::Frame {
             pane: PaneId(7),
