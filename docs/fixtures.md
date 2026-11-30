@@ -749,8 +749,8 @@ under `node`, as an npm installation of Codex runs, so cagents recognizes the
 terminal as Codex. `codex PROMPT` starts on that prompt: a turn for it in
 `home/.codex/fixture-terminal-turns.json` draws its steps and stays working,
 with its rollout held open and the turn unfinished, which is what cagents
-reads a Codex terminal's activity from; any other prompt gets an invented
-reply and finishes.
+reads a Codex terminal's activity from, and it names the terminal after the
+turn's `title`; any other prompt gets an invented reply and finishes.
 
 ```sh
 scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-rows \

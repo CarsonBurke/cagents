@@ -34,8 +34,8 @@
 # `automations` saves and enables two automations in acme-api for the
 # Automations dialog; run it after `live`, with the daemon up. `terminals`
 # writes the homes and starts agent CLIs in terminal panes: Claude Code and
-# Codex busy side by side in a billing-service channel, and a channel in
-# acme-api whose Claude Code stopped at a permission prompt. Their turns are in
+# Codex busy in billing-service, and Claude Code in acme-api stopped at a
+# permission prompt. Their turns are in
 # website-scene/*-terminal-turns.json and stay on screen until the session ends.
 set -euo pipefail
 fixture_guard=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh
@@ -90,25 +90,24 @@ automations)
     done
     ;;
 terminals)
-    # Agent CLIs at work in terminal panes: a channel in billing-service where
-    # Claude Code and Codex are busy side by side, and a channel in acme-api
-    # whose Claude Code waits for permission to run a command. Each runs the
-    # fixture's interactive CLI with its prompt, as a person starting one would.
+    # Agent CLIs at work in terminal panes: Claude Code and Codex busy in
+    # billing-service, and Claude Code in acme-api waiting for permission to
+    # run a command. Each runs the fixture's interactive CLI with its prompt,
+    # as a person starting one would. The window adopts each terminal on its
+    # own; move the two in billing-service into the channel this prints, with
+    # the command palette's "Move pane to channel", so they sit side by side.
     python3 -I "$scene" homes "$fixture"
     billing=$fixture/home/projects/billing-service
     terminal() { # directory, then the command
         local directory=$1
         shift
-        evidence cli --json terminal spawn --cwd "$directory" -- "$@" | jq -er '.data.terminal.session.id'
+        evidence cli terminal spawn --cwd "$directory" -- "$@" >/dev/null
     }
     channel=$(evidence cli --json channel spawn --repository "$billing" \
         --title 'Cut the invoice export'"'"'s memory' | jq -er '.data.channel.id // .data.id')
-    claude=$(terminal "$billing" claude 'Profile the invoice export and cut its memory use.')
-    codex=$(terminal "$billing" codex 'Add a test that exports 10k invoices and checks the CSV header and totals.')
-    evidence cli channel move "$claude" --to "$channel" >/dev/null
-    evidence cli channel move "$codex" --to "$channel" >/dev/null
-    waiting=$(terminal "$project" claude 'Run the ignored webhook integration tests and fix what fails.')
-    evidence cli channel move "$waiting" --new 'Fix the webhook tests' >/dev/null
+    terminal "$billing" claude 'Profile the invoice export and cut its memory use.'
+    terminal "$billing" codex 'Add a test that exports 10k invoices and checks the CSV header and totals.'
+    terminal "$project" claude 'Run the ignored webhook integration tests and fix what fails.'
     printf '%s\n' "$channel"
     ;;
 *)

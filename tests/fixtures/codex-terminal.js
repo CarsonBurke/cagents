@@ -160,7 +160,9 @@ function drawTurn(text, turn) {
         });
         out('\n');
     }
-    out(`${cyan('◦')} ${bold('Working')} ${dim(`(${turn.elapsed} • esc to interrupt)`)}\n`);
+    const status = [`${turn.elapsed} • esc to interrupt`, turn.elapsed]
+        .find((detail) => detail.length + 12 <= width) || turn.elapsed;
+    out(`${cyan('◦')} ${bold('Working')} ${dim(`(${status})`)}\n`);
     composer();
     footer();
 }
@@ -170,6 +172,7 @@ function startTurn(text) {
     const turn = scriptedTurn(text);
     if (!turn) return false;
     activeTurn = { text, turn };
+    if (turn.title) out(`\x1b]0;${turn.title}\x07`);
     record('event_msg', { type: 'user_message', message: text });
     record('event_msg', { type: 'task_started', started_at: Math.floor(Date.now() / 1000) });
     drawTurn(text, turn);

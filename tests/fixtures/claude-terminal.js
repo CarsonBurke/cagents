@@ -345,9 +345,10 @@ function submit(text) {
 }
 
 // A scripted turn from CONFIG/fixture-terminal-turns.json, keyed by its
-// prompt, or null. Each turn lists `steps`, then either `permission` (the
-// command it stops to ask about) or `spinner` and `elapsed` (what it is busy
-// with); see docs/chat-composer-fixture.md.
+// prompt, or null. Each turn has the terminal `title` it sets and lists
+// `steps`, then either `permission` (the command it stops to ask about) or
+// `spinner` and `elapsed` (what it is busy with); see
+// docs/chat-composer-fixture.md.
 function scriptedTurn(text) {
     try {
         const turns = JSON.parse(fs.readFileSync(path.join(config, 'fixture-terminal-turns.json'), 'utf8'));
@@ -402,7 +403,10 @@ function drawTurn(text, turn) {
         out(`${accent(`╰${'─'.repeat(inner)}╯`)}\n`);
         return;
     }
-    out(`${accent('✻')} ${accent(turn.spinner)} ${dim(`(${turn.elapsed} · esc to interrupt)`)}\n\n`);
+    // The status drops its hint before it would wrap, as Claude Code's does.
+    const status = [`${turn.elapsed} · esc to interrupt`, turn.elapsed]
+        .find((detail) => turn.spinner.length + detail.length + 5 <= width) || turn.elapsed;
+    out(`${accent('✻')} ${accent(turn.spinner)} ${dim(`(${status})`)}\n\n`);
     prompt();
 }
 
@@ -414,6 +418,8 @@ function startTurn(text) {
     if (!turn) return false;
     append({ type: 'user', message: { role: 'user', content: text } });
     activeTurn = { text, turn };
+    // Claude Code names the terminal after the task it is working on.
+    if (turn.title) out(`\x1b]0;✳ ${turn.title}\x07`);
     drawTurn(text, turn);
     if (turn.permission) {
         setTimeout(() => {

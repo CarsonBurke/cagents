@@ -29,7 +29,8 @@ cagents' recovery hint follows `/clear`. Any other line is a prompt that
 gets an invented reply in the transcript.
 
 `claude PROMPT` starts on that prompt. When `fixture-terminal-turns.json` in
-the config directory holds a turn for it, the pane draws that turn's tool
+the config directory holds a turn for it, the terminal takes the turn's
+`title`, as Claude Code names it after its task, and the pane draws its tool
 calls, diffs and prose, then either a working spinner or, for a turn with a
 `permission` entry, a permission prompt. The turn holds until the process
 ends, and `sessions/PID.json` reports it busy, then waiting at the prompt, as

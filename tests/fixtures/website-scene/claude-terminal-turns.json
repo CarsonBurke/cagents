@@ -1,5 +1,6 @@
 {
  "Profile the invoice export and cut its memory use.": {
+  "title": "Cut invoice export memory",
   "steps": [
    {
     "tool": "Read",
@@ -42,6 +43,7 @@
   "elapsed": "3m 41s · ↓ 6.2k tokens"
  },
  "Run the ignored webhook integration tests and fix what fails.": {
+  "title": "Fix the webhook integration tests",
   "steps": [
    {
     "tool": "Search",

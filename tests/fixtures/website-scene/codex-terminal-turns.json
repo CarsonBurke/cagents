@@ -1,5 +1,6 @@
 {
  "Add a test that exports 10k invoices and checks the CSV header and totals.": {
+  "title": "Test the 10k invoice export",
   "steps": [
    {
     "title": "Explored",
