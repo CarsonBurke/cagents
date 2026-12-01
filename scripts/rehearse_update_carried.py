@@ -36,7 +36,7 @@ LATE_REFUSALS = re.compile(r'cannot safely interrupt this conversation|finish it
 STOPS_TURN = re.compile(r'current turn[^;]*\bstops?\b|stops this agent.s current turn', re.IGNORECASE)
 HELD_TUI = 'exec vi -n\r'
 # A review line saying the update waits for a conversation.
-WAITS = re.compile(r'\bwaits?\b', re.IGNORECASE)
+WAITS = re.compile(r'\bthe update (?:waits|will wait)\b', re.IGNORECASE)
 # The review's count of the agents the update carries, which it lists only
 # where one needs explaining.
 KEPT_AGENTS = re.compile(r'^\s*Keep running \(\d+\).*\b\d+ agents?\b', re.MULTILINE)

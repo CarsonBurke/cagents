@@ -4103,7 +4103,7 @@ class CarriedWork(unittest.TestCase):
     def test_consent_reads_a_changed_review_of_an_agent_that_carries_on(self):
         from rehearse_update_run import interruptions_consented
         changed = ("Update cagents 0.2.7 -> 0.2.8\nUpdate review changed:\n"
-                   "  codex-alpha · Codex rehearsal · alpha: its current turn stops. Updating stops this agent\u2019s "
+                   "  codex-alpha · Codex rehearsal · alpha: its current turn is interrupted. Updating stops this agent\u2019s "
                    "current turn; after the update it carries on from where it stopped, where its conversation can\n"
                    "  chat-subagents · beta: its current turn and its 2 background tasks (\u201cA\u201d and \u201cB\u201d) stop; "
                    "background work will not resume automatically\n"
