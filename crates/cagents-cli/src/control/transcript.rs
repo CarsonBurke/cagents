@@ -186,14 +186,15 @@ fn heading(member: &Member, handle: &str, now: u64) -> String {
         .provider
         .map_or("shell", |provider| provider.executable());
     let state = if member.exited {
-        "exited"
+        Some("exited")
     } else {
-        session.state.label()
+        session.activity_label()
     };
-    let mut line = format!(
-        "Session {} ({provider}, {state})",
-        format::prefix(&id, length)
-    );
+    let mut line = format!("Session {} ({provider}", format::prefix(&id, length));
+    if let Some(state) = state {
+        line.push_str(&format!(", {state}"));
+    }
+    line.push(')');
     if let Some(title) = session.title.as_deref().filter(|title| !title.is_empty()) {
         line.push_str(&format!(" \"{}\"", format::plain(title)));
     }

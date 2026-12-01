@@ -249,14 +249,15 @@ impl PromptCache {
 
 impl Member {
     /// What the session is doing, as a listing names it: a usage limit or an
-    /// exit outranks the activity the provider last reported.
-    pub fn state_label(&self) -> &'static str {
+    /// exit outranks the activity the provider last reported. A live plain
+    /// shell has none to name.
+    pub fn state_label(&self) -> Option<&'static str> {
         if self.exited {
-            "exited"
+            Some("exited")
         } else if self.limit.is_some() {
-            "limited"
+            Some("limited")
         } else {
-            self.session.state.label()
+            self.session.activity_label()
         }
     }
 
@@ -391,13 +392,20 @@ pub struct Members {
 }
 
 impl Entry {
+    /// The activity its provider last reported, as a listing names it. A
+    /// plain shell runs no agent, so it has no activity to report, rather
+    /// than an unknown one.
+    pub fn activity_label(&self) -> Option<&'static str> {
+        self.provider.map(|_| self.state.label())
+    }
+
     /// One line for people and agents scanning a list. IDs are printed whole
     /// because they are what every other command takes.
     pub fn line(&self) -> String {
         let provider = self
             .provider
             .map_or("shell", |provider| provider.executable());
-        let state = self.state.label();
+        let state = self.activity_label().unwrap_or_default();
         let relation = match (self.relation, self.delegation.as_ref().map(|d| &d.owner)) {
             (Relation::Myself, _) => " (me)",
             (Relation::Parent, _) => " (my parent)",
