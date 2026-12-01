@@ -411,8 +411,10 @@ that warns warns too. While the person has a pane, its pages, with their
 frames and workers, load past every service worker in the agent's profile,
 from a popup's first page on, so none the agent registered, on any origin
 or later from another of its panes, serves them. A site there works as it
-would without its service worker, so one meant to work offline doesn't;
-the pane's system browser button opens it in the person's own browser.
+would without its service worker: one meant to work offline doesn't, and
+one that needs its worker to run, such as an in-browser development
+environment, may not work at all; Open in system browser opens it in the
+person's own browser.
 Handed back to the agent, the pane uses service workers again. When the
 lineage ends, its unused endpoint URLs stop working and its connections close, as do
 a session's within a second of the person limiting its approvals.

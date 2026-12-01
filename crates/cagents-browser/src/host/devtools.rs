@@ -291,7 +291,8 @@ wrap_dev_tools_message_observer! {
                 ),
                 None => {}
             }
-            // Others hear it too.
+            // Read, not consumed: CEF goes on to this observer's other
+            // callbacks, which do nothing.
             0
         }
     }
@@ -338,14 +339,16 @@ impl Heard {
             let session = value.pointer("/params/sessionId")?.as_str()?;
             return Some(Self::Attached(session.to_owned()));
         }
-        // A result names its call first; the guard's are small.
-        if !message.starts_with(br#"{"id":"#) {
+        // A result names its call first: only the guard's, which are
+        // small, are read whole.
+        let digits = message.strip_prefix(br#"{"id":"#)?;
+        let end = digits.iter().position(|byte| !byte.is_ascii_digit())?;
+        let id: i64 = std::str::from_utf8(&digits[..end]).ok()?.parse().ok()?;
+        if id < i64::from(GUARD_IDS) {
             return None;
         }
         let value: serde_json::Value = serde_json::from_slice(message).ok()?;
-        let id = value.get("id")?.as_i64()?;
-        let error = value.get("error")?;
-        (id >= i64::from(GUARD_IDS)).then(|| Self::Refused(error.to_string()))
+        Some(Self::Refused(value.get("error")?.to_string()))
     }
 }
 
@@ -398,7 +401,7 @@ fn guard_session(pane: PaneId, browser: &BrowserHost, session: Option<&str>, att
     let ask = |method, params| call(pane, browser, session, method, params);
     ask(
         "Network.enable",
-        serde_json::json!({"maxTotalBufferSize": 0, "maxResourceBufferSize": 0}),
+        serde_json::json!({"maxTotalBufferSize": 0, "maxResourceBufferSize": 0, "maxPostDataSize": 0}),
     );
     ask(
         "Network.setBypassServiceWorker",
