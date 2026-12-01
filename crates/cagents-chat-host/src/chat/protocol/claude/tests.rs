@@ -3432,13 +3432,126 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
 }
 
 #[test]
+fn a_held_courier_message_keeps_the_conversation_busy_past_its_last_decision() {
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        async_input: true,
+        ..Default::default()
+    };
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    let id = adapter
+        .courier_steer(Command::Prompt {
+            text: "[Message from Release notes]".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Steer,
+        })
+        .unwrap()
+        .writes[0]["uuid"]
+        .clone();
+    adapter.receive(lifecycle(&id, "queued")).unwrap();
+    adapter
+        .receive(approval("p", "Bash", json!({"command":"ls"})))
+        .unwrap();
+    adapter
+        .receive(json!({"type":"result","is_error":false}))
+        .unwrap();
+    assert!(adapter.busy);
+    // The last decision answered, Claude Code still holds the message for
+    // its next turn.
+    let answered = adapter
+        .command(Command::Answer {
+            request_id: "p".into(),
+            action: "deny".into(),
+            answers: vec![],
+        })
+        .unwrap();
+    assert!(adapter.busy);
+    assert!(
+        !answered
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Status { busy: false, .. })),
+        "{:?}",
+        answered.events
+    );
+    adapter.receive(lifecycle(&id, "started")).unwrap();
+    assert!(adapter.busy);
+}
+
+#[test]
+fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_is_shown_once_the_next_turn_starts()
+{
+    // Should Claude Code never answer the Stop, the stop it recorded is
+    // still shown, ahead of the turn that follows.
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        async_input: true,
+        ..Default::default()
+    };
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    let id = adapter
+        .courier_steer(Command::Prompt {
+            text: "[Message from Release notes]".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Steer,
+        })
+        .unwrap()
+        .writes[0]["uuid"]
+        .clone();
+    adapter.receive(lifecycle(&id, "queued")).unwrap();
+    adapter.command(Command::Interrupt).unwrap();
+    let recorded = adapter
+        .receive(stop_record_frame(
+            "stop-record",
+            "[Request interrupted by user]",
+        ))
+        .unwrap();
+    let notice = |events: &[Event]| {
+        events.iter().position(|event| {
+            matches!(event, Event::Item(item) if matches!(&item.content,
+            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE))
+        })
+    };
+    assert_eq!(notice(&recorded.events), None);
+    adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"}))
+        .unwrap();
+    let started = adapter.receive(lifecycle(&id, "started")).unwrap();
+    let turn = started
+        .events
+        .iter()
+        .position(|event| matches!(event, Event::TurnStarted));
+    assert!(
+        notice(&started.events)
+            .zip(turn)
+            .is_some_and(|(notice, turn)| notice < turn),
+        "{:?}",
+        started.events
+    );
+}
+
+#[test]
 fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
     use crate::chat::runtime::Rejection;
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
-    // Whether Claude Code's answer to the Stop or the turn's end comes first,
-    // and whether it still holds the message.
-    for (answer_first, keeps) in [(true, false), (false, false), (true, true), (false, true)] {
-        let case = format!("answer first {answer_first}, kept {keeps}");
+    // Whichever of Claude Code's answer to the Stop, the turn's end and
+    // Claude Code's own record of the stop comes first, and whether it still
+    // holds the message.
+    let orders: [&[&str]; 4] = [
+        &["answer", "result"],
+        &["result", "answer"],
+        &["record", "answer", "result"],
+        &["record", "result", "answer"],
+    ];
+    for (order, keeps) in orders
+        .into_iter()
+        .flat_map(|order| [(order, false), (order, true)])
+    {
+        let case = format!("{order:?}, kept {keeps}");
         let mut adapter = Claude {
             ready: true,
             busy: true,
@@ -3463,14 +3576,25 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
         let answer = json!({"type":"control_response","response":{"subtype":"success",
             "request_id":request,"response":{"still_queued":still_queued}}});
         let result = json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"});
+        let record = stop_record_frame("stop-record", "[Request interrupted by user]");
         let mut events = Vec::new();
-        for frame in if answer_first {
-            [answer, result]
-        } else {
-            [result, answer]
-        } {
+        for name in order {
+            let frame = match *name {
+                "answer" => answer.clone(),
+                "result" => result.clone(),
+                _ => record.clone(),
+            };
             events.extend(adapter.receive(frame).unwrap().events);
         }
+        // The stop is shown once.
+        let notices = events
+            .iter()
+            .filter(|event| {
+                matches!(event, Event::Item(item) if matches!(&item.content,
+                ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE))
+            })
+            .count();
+        assert_eq!(notices, 1, "{case}: {events:?}");
         assert_eq!(adapter.busy, keeps, "{case}");
         // One Claude Code no longer holds left its queue for the stopped
         // turn: the courier counts it delivered now, unconfirmed, rather

@@ -1085,6 +1085,11 @@ struct Claude {
     /// Whether this turn has shown where it was stopped: Claude Code records
     /// a stop as a user message, which is drawn as the marker in its place.
     stop_marked: bool,
+    /// The marker of a stop Claude Code recorded before it answered the
+    /// person's Stop, while it held a courier message: its answer says
+    /// whether the stopped turn took the message in, which then shows ahead
+    /// of the marker.
+    held_stop_notice: Option<Item>,
     /// The calls the last tool results refused, in the conversation they
     /// ran in. Claude Code words a call cut short by a stop as the person
     /// declining it, and only the stop's record, which follows, tells the
@@ -1739,6 +1744,22 @@ impl Claude {
             self.status(false, detail, step);
         }
     }
+    /// Whether a stop Claude Code records now waits on its answer to the
+    /// person's Stop to say if the stopped turn took a courier message in.
+    fn stop_awaits_courier_answer(&self) -> bool {
+        self.controls
+            .values()
+            .any(|request| interrupt_generation(request) == Some(self.attention_generation))
+            && self
+                .submissions
+                .values()
+                .any(|submission| submission.courier && submission.admitted && !submission.released)
+    }
+    fn publish_held_stop_notice(&mut self, step: &mut Step) {
+        if let Some(marker) = self.held_stop_notice.take() {
+            step.events.push(Event::Item(marker));
+        }
+    }
     /// Claude Code answers a Stop with the commands it still holds. A courier
     /// message it took but no longer lists left its queue for the turn being
     /// stopped (Claude Code 2.1.325 lists every one still queued, held for
@@ -1788,6 +1809,9 @@ impl Claude {
     }
 
     fn start_turn(&mut self, step: &mut Step) {
+        // A stop's marker still held for an answer that never came belongs
+        // to the turn before.
+        self.publish_held_stop_notice(step);
         self.ended_interrupted = false;
         if self.started_generation != Some(self.attention_generation) {
             self.suggestion_turn = None;
@@ -1846,12 +1870,16 @@ impl Claude {
                 string(request, "subtype") != "interrupt"
                     || request["_cagents_turn"].as_u64() != Some(self.attention_generation)
             });
-            let detail = if self.ended_interrupted {
+            // A courier message Claude Code holds for its next turn still
+            // keeps the conversation at work.
+            let detail = if self.awaiting_courier {
+                "Claude is starting a message from another session"
+            } else if self.ended_interrupted {
                 chat::TURN_INTERRUPTED
             } else {
                 "Claude turn complete"
             };
-            self.status(false, detail, step);
+            self.status(self.awaiting_courier, detail, step);
         }
         self.retired.push_back(id);
         if self.retired.len() > 512 {
@@ -2900,6 +2928,11 @@ impl Claude {
             self.track_carrier(carrier, vec![marker.id.clone()], child);
             if track_refusals {
                 self.settle_stopped_calls(child, step);
+            }
+            if child.is_none() && !history && self.stop_awaits_courier_answer() {
+                self.held_stop_notice = Some(marker);
+                self.stop_marked = true;
+                return;
             }
             step.events.push(Event::Item(marker));
             match child {
@@ -5685,6 +5718,9 @@ impl Claude {
                 self.stream_events.clear();
                 self.carrier_items.clear();
                 self.carrier_order.clear();
+                // A stop's marker held for the cleared conversation goes
+                // with it.
+                self.held_stop_notice = None;
                 self.retracted.clear();
                 self.retracted_order.clear();
                 // Where the conversation compacts is the session's setting,
@@ -5715,6 +5751,7 @@ impl Claude {
                         );
                         self.settle_awaiting_courier(&mut step);
                     }
+                    self.publish_held_stop_notice(&mut step);
                     return Ok(step);
                 };
                 if let Some(generation) = interrupt_generation(&request) {
@@ -5729,11 +5766,15 @@ impl Claude {
                                 &response["response"]["still_queued"],
                                 &mut step,
                             );
+                            self.publish_held_stop_notice(&mut step);
                             self.interrupt_accepted(generation, &mut step);
                             self.settle_awaiting_courier(&mut step);
                             return Ok(step);
                         }
                         "error" => {
+                            // A refused Stop says nothing of the message: the
+                            // stop Claude Code recorded is drawn where it is.
+                            self.publish_held_stop_notice(&mut step);
                             // Either attempt can establish that Stop took. A
                             // refused retry cannot overrule an outstanding one.
                             if self
