@@ -61,6 +61,10 @@ fn binding_owns_work(
     candidate: Option<TerminalId>,
 ) -> Result<bool, ProtocolError> {
     if binding.current == binding.candidate.id {
+        // A succession from it may be about to record its successor.
+        if crate::host::model::in_succession(binding.current) {
+            return Ok(true);
+        }
         if candidate != Some(binding.current)
             && resident_owner(
                 &host.lock().unwrap_or_else(|p| p.into_inner()),
@@ -80,11 +84,10 @@ fn binding_owns_work(
     allocations.sort_unstable();
     allocations.dedup();
     allocations.retain(|allocation| Some(*allocation) != candidate);
-    // A successor leaves the starting list only once resident, so read that
-    // list first.
+    // A successor leaves that list only once resident, so read it first.
     if allocations
         .iter()
-        .any(|allocation| crate::host::model::successor_starting(*allocation))
+        .any(|allocation| crate::host::model::in_succession(*allocation))
     {
         return Ok(true);
     }
@@ -1051,7 +1054,13 @@ for line in sys.stdin:
         );
         let mut stale = local;
         stale.source = first.clone();
-        assert!(Reservation::new(&fixture.host, &stale, &fixture.candidate()).is_err());
+        assert_eq!(
+            Reservation::new(&fixture.host, &stale, &fixture.candidate())
+                .err()
+                .unwrap()
+                .message,
+            PANE_CHANGED
+        );
         assert!(validate_known_allocation(&fixture.host, &first).is_err());
         let mut current = first;
         current.id = retried;
@@ -1087,9 +1096,13 @@ for line in sys.stdin:
                 .is_err()
         );
         stale.source = current;
-        assert!(
-            Reservation::new(&fixture.host, &stale, &fixture.candidate()).is_err(),
-            "typed resume/account/terminal operations keep their own lifecycle; a raw copy is not a fresh draft"
+        assert_eq!(
+            Reservation::new(&fixture.host, &stale, &fixture.candidate())
+                .err()
+                .unwrap()
+                .message,
+            PANE_CHANGED,
+            "a copy of an allocation the pane has moved on from is not its draft"
         );
     }
 
@@ -1408,27 +1421,30 @@ for line in sys.stdin:
                 .remove(&owner);
         }
 
-        // A retained holder that outlived the daemon that started it.
+        // A retained holder of any of them, which outlived the daemon that
+        // started it.
         use crate::daemon::holder_registry::{self as holders, Kind};
         let native = holders::directory(Kind::Native).unwrap();
         crate::secure_file::prepare_private_directory(&native).unwrap();
         let process = holders::Process::read(std::process::id() as i32).unwrap();
-        let holder = holders::Record {
-            version: 4,
-            build: Some(holders::BuildIdentity::current(Kind::Native)),
-            kind: Kind::Native,
-            application: crate::instance::APPLICATION_ID.into(),
-            boot: crate::daemon::read_boot_id().unwrap(),
-            terminal: next,
-            holder: process.clone(),
-            root: process,
-        };
-        holder.create(&native).unwrap();
-        let retained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            blocked("a retained holder");
-        }));
-        holder.remove_record(&native).unwrap();
-        retained.unwrap();
+        for owner in [first.id, successor.id, next] {
+            let holder = holders::Record {
+                version: 4,
+                build: Some(holders::BuildIdentity::current(Kind::Native)),
+                kind: Kind::Native,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: crate::daemon::read_boot_id().unwrap(),
+                terminal: owner,
+                holder: process.clone(),
+                root: process.clone(),
+            };
+            holder.create(&native).unwrap();
+            let retained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                blocked("a retained holder");
+            }));
+            holder.remove_record(&native).unwrap();
+            retained.unwrap();
+        }
 
         // Once all of them are quiescent, the first send starts.
         let candidate = fixture.candidate();
@@ -1439,5 +1455,46 @@ for line in sys.stdin:
             (bound.candidate, bound.current),
             (candidate.clone(), candidate.id)
         );
+    }
+
+    #[test]
+    fn a_source_edit_read_before_a_succession_commits_still_sees_it() {
+        // The execution registry records successions on its own connection,
+        // so a window's edit can read the pane's allocations just before the
+        // successor joins them, and then see no trace of it.
+        let fixture = Fixture::new();
+        let (_, successor) = after_typed_succession(&fixture);
+        let mut fresh = fixture.request.source.clone();
+        fresh.id = TerminalId::new();
+        let mut execution = Registry::at(&fixture._directory.path().join("model.sqlite3")).unwrap();
+        let next = TerminalId::new();
+        let mut refused = None;
+        let succession = execution
+            .succeed(next, successor.id, None, |_| {
+                refused = Some(
+                    crate::host::workspace::edit(
+                        &fixture.host,
+                        1,
+                        update(&fixture, &successor, &fresh),
+                    )
+                    .unwrap_err(),
+                );
+                false
+            })
+            .unwrap();
+        let refused = refused.unwrap();
+        assert!(
+            refused.message.contains("starting or running"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fixture.model().views[0].panes[0].kind,
+            CardKind::Chat(successor.clone())
+        );
+        drop(succession);
+        // The successor never started, so the edit now goes through.
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &successor, &fresh))
+            .unwrap();
+        assert_eq!(binding(&fixture.host, fixture.request.card).current, next);
     }
 }

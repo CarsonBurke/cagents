@@ -12,66 +12,79 @@ pub(in crate::host) struct Binding {
     pub current: TerminalId,
 }
 
-/// Successors that [`Registry::succeed`] has recorded, with the count of
-/// requests holding each. Typed succession makes a successor its pane's current
+/// The sessions of each typed succession in flight, with the count of requests
+/// holding each. [`Registry::succeed`] makes a successor its pane's current
 /// allocation before that successor starts, and in that gap nothing else shows
-/// it starting: it is not resident and has no holder yet. A pane whose current
+/// it starting: it is not resident and has no holder yet. Its predecessor is
+/// listed too, for a reader that read the pane's allocations just before the
+/// succession recorded the successor among them. A pane whose current
 /// allocation is not its first-send candidate may be replaced only when none of
 /// its allocations is listed here, resident or retained.
 ///
 /// The gap is in-process: a successor's start that outlives its request, as
-/// after a prepared resume, is a separate request that checks its allocation
-/// is still current under the workspace writer (`validate_known_allocation`),
-/// so a replaced pane refuses it. A new daemon therefore starts with none.
-static STARTING_SUCCESSORS: std::sync::Mutex<std::collections::BTreeMap<TerminalId, usize>> =
+/// after a prepared resume, is a separate request that checks under the
+/// workspace writer that its allocation is still its pane's current one
+/// (`validate_known_allocation`), so it is refused once a first send has
+/// rebound the pane. A new daemon therefore starts with none listed.
+static IN_SUCCESSION: std::sync::Mutex<std::collections::BTreeMap<TerminalId, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// A successor recorded by [`Registry::succeed`] that has not started yet.
-/// Hold it until the successor is resident, or until this request will not
-/// start it; until then its pane treats it as starting.
+/// A typed succession [`Registry::succeed`] recorded, whose successor has not
+/// started yet. Hold it until the successor is resident, or until this request
+/// will not start it; until then its pane treats both sessions as starting.
 #[must_use = "a successor is starting until this is dropped"]
 pub(crate) struct Succession {
     pub lineage: crate::agent_execution::Lineage,
-    successor: TerminalId,
+    listed: Vec<TerminalId>,
 }
 
 impl Succession {
     /// Listed before the succession can commit, so a reader that sees the
     /// successor as its pane's allocation also sees it starting.
-    pub(super) fn begin(successor: TerminalId) -> Self {
-        *STARTING_SUCCESSORS
+    pub(super) fn begin(successor: TerminalId, predecessor: TerminalId) -> Self {
+        let mut succession = Self {
+            lineage: crate::agent_execution::Lineage(successor),
+            listed: Vec::with_capacity(3),
+        };
+        succession.list(successor);
+        succession.list(predecessor);
+        succession
+    }
+
+    /// Also list `allocation`, the pane's current one that this succession
+    /// replaces when it is not the named predecessor.
+    pub(super) fn list(&mut self, allocation: TerminalId) {
+        *IN_SUCCESSION
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .entry(successor)
+            .entry(allocation)
             .or_default() += 1;
-        Self {
-            lineage: crate::agent_execution::Lineage(successor),
-            successor,
-        }
+        self.listed.push(allocation);
     }
 }
 
 impl Drop for Succession {
     fn drop(&mut self) {
-        let mut starting = STARTING_SUCCESSORS
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if let std::collections::btree_map::Entry::Occupied(mut entry) =
-            starting.entry(self.successor)
-        {
-            *entry.get_mut() -= 1;
-            if *entry.get() == 0 {
-                entry.remove();
+        let mut listed = IN_SUCCESSION.lock().unwrap_or_else(|p| p.into_inner());
+        for allocation in &self.listed {
+            if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                listed.entry(*allocation)
+            {
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
             }
         }
     }
 }
 
-/// Whether a request still holds `allocation`'s [`Succession`]. Check this
-/// before residency: a successor leaves this list only once it is resident or
-/// will not start, so the reverse order could miss it between the two.
-pub(in crate::host) fn successor_starting(allocation: TerminalId) -> bool {
-    STARTING_SUCCESSORS
+/// Whether a request still holds a [`Succession`] naming `allocation`. Check
+/// this before residency: a successor leaves this list only once it is
+/// resident or will not start, so the reverse order could miss it between the
+/// two.
+pub(in crate::host) fn in_succession(allocation: TerminalId) -> bool {
+    IN_SUCCESSION
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .contains_key(&allocation)
@@ -475,7 +488,7 @@ mod tests {
         let mut listed_before_commit = false;
         let succession = registry
             .succeed(successor, source.id, None, |_| {
-                listed_before_commit = successor_starting(successor);
+                listed_before_commit = in_succession(successor);
                 false
             })
             .unwrap();
@@ -484,7 +497,7 @@ mod tests {
             registry.pane_chat_start(card).unwrap().unwrap().current,
             successor
         );
-        assert!(successor_starting(successor));
+        assert!(in_succession(successor));
         assert!(
             registry
                 .succeed(TerminalId::new(), source.id, None, |_| false)
@@ -492,7 +505,7 @@ mod tests {
             "a retry cannot replace a successor that may still start"
         );
         drop(succession);
-        assert!(!successor_starting(successor));
+        assert!(!in_succession(successor));
         let retry = TerminalId::new();
         drop(registry.succeed(retry, source.id, None, |_| false).unwrap());
         assert_eq!(
@@ -519,7 +532,7 @@ mod tests {
         );
         assert!(registry.session_lineage(other.id).unwrap().is_none());
         assert!(
-            !successor_starting(other.id),
+            !in_succession(other.id),
             "a refused succession is not starting"
         );
         assert_eq!(

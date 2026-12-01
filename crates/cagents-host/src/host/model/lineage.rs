@@ -303,7 +303,7 @@ impl Registry {
         root: Option<TerminalId>,
         mut live: impl FnMut(&[TerminalId]) -> bool,
     ) -> Result<super::Succession, String> {
-        let mut succession = super::Succession::begin(successor);
+        let mut succession = super::Succession::begin(successor, predecessor);
         if let Some(lineage) = self.session_lineage(successor)? {
             let tx = self
                 .db
@@ -321,7 +321,7 @@ impl Registry {
         let pane_current = self.pane_chat_allocation(predecessor)?;
         let pane_predecessor = pane_current.unwrap_or(predecessor);
         if pane_predecessor != predecessor
-            && (super::successor_starting(pane_predecessor)
+            && (super::in_succession(pane_predecessor)
                 || live(&[pane_predecessor])
                 || super::pane_chat_starts::retained_owner(pane_predecessor)?)
         {
@@ -357,7 +357,7 @@ impl Registry {
             return Err("This pane changed while its successor was being prepared".into());
         }
         if pane_predecessor != predecessor
-            && (super::successor_starting(pane_predecessor)
+            && (super::in_succession(pane_predecessor)
                 || live(&[pane_predecessor])
                 || super::pane_chat_starts::retained_owner(pane_predecessor)?)
         {
@@ -381,6 +381,9 @@ impl Registry {
                 params![successor.to_string(), recorded.to_string()],
             )
             .map_err(|error| error.to_string())?;
+        }
+        if pane_predecessor != predecessor {
+            succession.list(pane_predecessor);
         }
         let advanced = super::pane_chat_starts::advance(&tx, pane_predecessor, successor)?;
         if pane_current.is_some() && advanced == 0 {
