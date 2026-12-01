@@ -56,6 +56,10 @@ const UNRECORDED_CONVERSATION: &str = "Its provider has not reported which conve
 const TERMINAL_CANNOT_CARRY: &str = "This terminal cannot preserve its live process through this update; finish it or close it before updating.";
 const PAIRED_TERMINAL_CANNOT_CARRY: &str =
     "The paired console cannot preserve its live process through this update.";
+/// A conversation whose provider's background commands a preserving update
+/// cannot keep running, which its preparation refuses. Only daemons with
+/// this cause report it; the review shows its own words.
+const DETACHED_WORK_CANNOT_CARRY: &str = "This update can't keep running any commands this conversation's provider started in the background.";
 /// A terminal the update carries still holds input its program has not
 /// taken, which its preparation would refuse to checkpoint, so the update
 /// waits for it. Only daemons with this cause report it; the review shows its
@@ -93,6 +97,7 @@ pub enum SessionCause {
     UnrecordedConversation,
     TerminalCannotCarry,
     PairedTerminalCannotCarry,
+    DetachedWorkCannotCarry,
     /// A terminal still delivering input to its program, which the update
     /// waits for under either policy, since it never interrupts a terminal.
     TerminalInputSettling,
@@ -136,6 +141,7 @@ impl SessionCause {
             Self::UnrecordedConversation => UNRECORDED_CONVERSATION,
             Self::TerminalCannotCarry => TERMINAL_CANNOT_CARRY,
             Self::PairedTerminalCannotCarry => PAIRED_TERMINAL_CANNOT_CARRY,
+            Self::DetachedWorkCannotCarry => DETACHED_WORK_CANNOT_CARRY,
             Self::TerminalInputSettling => TERMINAL_INPUT_SETTLING,
             Self::AgentRunUnconfirmed { queued_prompts } => match queued_prompts {
                 QueuedPrompts::None => AGENT_RUN_UNCONFIRMED,
@@ -188,6 +194,7 @@ impl From<String> for SessionCause {
             UNRECORDED_CONVERSATION => Self::UnrecordedConversation,
             TERMINAL_CANNOT_CARRY => Self::TerminalCannotCarry,
             PAIRED_TERMINAL_CANNOT_CARRY => Self::PairedTerminalCannotCarry,
+            DETACHED_WORK_CANNOT_CARRY => Self::DetachedWorkCannotCarry,
             TERMINAL_INPUT_SETTLING => Self::TerminalInputSettling,
             AGENT_RUN_UNCONFIRMED => Self::AgentRunUnconfirmed {
                 queued_prompts: QueuedPrompts::None,
@@ -394,6 +401,7 @@ impl SessionImpact {
                 SessionCause::UnrecordedConversation => "Its conversation has not been recorded yet. Send it a message or close it before updating.".into(),
                 SessionCause::TerminalCannotCarry => "Its running processes cannot be preserved through this update. Finish their work or close this terminal before updating.".into(),
                 SessionCause::PairedTerminalCannotCarry => "Its terminal cannot keep running through this update. Finish its work or close it before updating.".into(),
+                SessionCause::DetachedWorkCannotCarry => "This update can't keep running any commands its provider started in the background, so updating would stop this conversation and those commands.".into(),
                 _ => match self.kind {
                     SessionKind::Terminal => "Its terminal could not be prepared for this update. Let its work finish, then try again; close the terminal if the problem continues.".into(),
                     SessionKind::NativeChat => "Its conversation could not be prepared for this update. Let its work finish, then try again; close the conversation if the problem continues.".into(),
@@ -959,6 +967,10 @@ pub(super) mod tests {
                 },
             ),
             (TERMINAL_INPUT_SETTLING, SessionCause::TerminalInputSettling),
+            (
+                DETACHED_WORK_CANNOT_CARRY,
+                SessionCause::DetachedWorkCannotCarry,
+            ),
             (
                 "an old diagnostic",
                 SessionCause::Detail("an old diagnostic".into()),

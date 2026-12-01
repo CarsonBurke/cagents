@@ -1132,6 +1132,19 @@ impl Handle {
         }
     }
 
+    /// Ask whether preparing could release this conversation's app-server
+    /// ([`Self::verify_update_release`]) without waiting for the answer.
+    /// `Err` is a remote owner's definite refusal.
+    #[cfg(target_os = "macos")]
+    pub fn ask_update_release(&self) -> Result<Option<super::UpdateRelease>, String> {
+        match &self.0 {
+            Owner::Local(local) => Ok(local.ask_update_release()),
+            Owner::Remote(_) => {
+                Err("Only a local native holder can prepare an update release".into())
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     pub fn commit_update_release(&self) {
         if let Owner::Local(local) = &self.0 {
