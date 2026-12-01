@@ -1251,20 +1251,49 @@ class QueuedWork(unittest.TestCase):
         _, errors = self.assess(work, turns[2:], original_outcome="Succeeded")
         self.assertEqual(errors, [])
 
-    def test_the_drain_may_last_as_long_as_the_turn_it_waits_for(self):
+    def codex(self, turn, started, completed=None, *, parent=True):
+        events = [{"event": "notification", "method": "turn/started", "time": started, "turn_id": turn,
+                   "parent": parent}]
+        if completed is not None:
+            events.append({"event": "notification", "method": "turn/completed", "time": completed,
+                           "turn_id": turn, "parent": parent})
+        return events
+
+    def test_the_drain_lasts_only_as_long_as_the_codex_turn_it_waits_for(self):
         work = self.work("prompt")
         slow = [*self.PHASES[:2], {"time": 60, "phase": "ClosingWindows"}]
         turns = [self.turn(70, "T0", self.NEW)]
-        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True)
+        # A Claude turn, however long, is carried, not waited for.
+        _, errors = self.assess(work, turns, slow, turn_seconds=60, wait_for_idle=True)
         self.assertTrue(any("drained for 50s" in error for error in errors), errors)
-        result, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, drain_limit=40)
+        # A turn that ended before confirmation, or a child's, is not waited for either.
+        events = [*self.codex("early", 1, 5), *self.codex("child", 5, 58, parent=False)]
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, codex_events=events)
+        self.assertTrue(any("drained for 50s" in error for error in errors), errors)
+        events += self.codex("parent", 5, 50)
+        result, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, codex_events=events)
         self.assertEqual(errors, [])
         self.assertEqual(result["drain_limit_seconds"], 55)
+        self.assertEqual(result["codex_running_at_confirmation"], [{"turn": "parent", "remaining_seconds": 40}])
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True,
+                                codex_events=self.codex("parent", 5, 20))
+        self.assertTrue(any("drained for 50s" in error for error in errors), errors)
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True,
+                                codex_events=self.codex("parent", 5))
+        self.assertIn("never completed", "\n".join(errors))
         # Only a prompt sent during the drain on NEW leaves the case invalid.
         work = self.work("prompt", "held")
         turns = [self.turn(5, "T0", self.OLD), self.turn(70, "T1", self.NEW)]
-        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, drain_limit=40)
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, codex_events=events)
         self.assertTrue(any("case-invalid" in error for error in errors), errors)
+
+    def test_a_lock_holder_of_unknown_executable_is_not_old(self):
+        owners = [*self.owners(25)[:2],
+                  {"pid": 8, "start_ticks": 2, "executable": None, "first_seen": 25.05, "last_seen": 60}]
+        self.assertEqual(self.queued.handover(owners, self.NEW)[0], 25)
+
+    def test_a_confirmation_counts_only_after_the_job_began(self):
+        self.assertEqual(self.queued.phase_times([{"time": 0, "phase": "Complete"}, *self.PHASES]), (10, 20))
 
     def test_the_review_names_the_interruptions_a_yes_consents_to(self):
         from rehearse_update_run import interruptions_consented
@@ -1279,6 +1308,71 @@ class QueuedWork(unittest.TestCase):
         self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Update now? [Y/n]' answer='n']\n")), [])
         self.assertEqual(list(interruptions_consented(review)), [])
         self.assertEqual(list(interruptions_consented(review, approved=True)), ["codex-alpha"])
+        # Enter confirms as yes does; the stop list's [y/N] is not this question.
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Update now? [Y/n]' answer='']\n")),
+                         ["codex-alpha"])
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Stop them? [y/N]' answer='y']\n")), [])
+        # The PTY's line endings are not part of the label.
+        self.assertEqual(list(interruptions_consented(
+            review.replace("\n", "\r\n") + "[rehearsal prompt='Update now? [Y/n]' answer='y']\r\n")), ["codex-alpha"])
+        # A review that changes while open is shown again as only its changes.
+        changed = ("Update review changed:\n"
+                   "  codex-alpha · Offline Codex rehearsal · alpha: finishing its turn; the update waits\n"
+                   "  codex-beta · Second Codex · alpha: its current turn will be interrupted\n"
+                   "Update now? [Y/n] \n[rehearsal prompt='Update now? [Y/n]' answer='yes']\n")
+        self.assertEqual(list(interruptions_consented(review + changed)), ["codex-beta"])
+        # A later review starts afresh; what an earlier yes consented to stays consented.
+        again = ("Update cagents 0.2.7 -> 0.2.8\n"
+                 "  Keep running (1)        1 agent; work continues\n"
+                 "    codex-alpha · Offline Codex rehearsal · alpha: keeps working\n"
+                 "Update now? [Y/n] \n[rehearsal prompt='Update now? [Y/n]' answer='yes']\n")
+        self.assertEqual(list(interruptions_consented(
+            review + "[rehearsal prompt='Update now? [Y/n]' answer='yes']\n" + again)), ["codex-alpha"])
+        self.assertEqual(list(interruptions_consented("Update cagents 0.2.7 -> 0.2.8\n" + review + "x\n" + again)), [])
+
+    def test_a_held_send_starts_no_daemon_and_a_fenced_one_leaves_the_case_invalid(self):
+        class Rehearsal:
+            def __init__(self, root, code, response):
+                self.root, self.errors, self.calls, self.reply = root, [], [], (code, response)
+
+            def cli(self, *args, check=True, timeout=90):
+                self.calls.append(args)
+                return self.reply
+
+        accepted = {"data": {"run": {"id": "r1"}, "start": {"Queued": {"behind": "r0"}}}}
+        fenced = {"ok": False, "error": {"message": "An update is in progress. Try sending the prompt again when it finishes."}}
+        with tempfile.TemporaryDirectory(prefix="ru-held-", dir="/var/tmp") as temporary:
+            work = {"agent": "chat-alpha", "nonce": "n", "items": []}
+            rehearsal = Rehearsal(Path(temporary), 0, accepted)
+            item = self.queued.send_item(rehearsal, work, "prompt", 1, held=True)
+            self.assertEqual(rehearsal.calls[0][:3], ("--no-start", "agent", "send"))
+            self.assertEqual((item["kind"], item["run"], rehearsal.errors), ("held", "r1", []))
+            self.queued.send_item(rehearsal, work, "prompt", 2)
+            self.assertEqual(rehearsal.calls[1][:2], ("agent", "send"))
+            rehearsal = Rehearsal(Path(temporary), 1, fenced)
+            self.queued.send_item(rehearsal, work, "prompt", 3, held=True)
+            self.assertIn("case-invalid", "\n".join(rehearsal.errors))
+            rehearsal = Rehearsal(Path(temporary), 1, fenced)
+            self.queued.send_item(rehearsal, work, "prompt", 4)
+            self.assertIn("exited 1", "\n".join(rehearsal.errors))
+            rehearsal = Rehearsal(Path(temporary), 0, {"data": {}})
+            self.queued.send_item(rehearsal, work, "message", 1)
+            self.assertIn("accepted without a run", "\n".join(rehearsal.errors))
+
+    def test_the_queue_leaves_room_for_the_message_and_the_held_prompt(self):
+        import rehearse_update_run as scenario
+        base = ['script', '/var/tmp/unused', str(SCRIPT), 'run', '--old-dir', 'old', '--old-version', 'old', '--old-installer', 'old/install.sh',
+                '--new-dir', 'new', '--new-version', 'new', '--new-installer', 'new/install.sh', '--turn-seconds', '30']
+        for flags, message in ((['--queue-behind', '8'], 'at most 7'),
+                               (['--queue-behind', '7', '--send-while-draining'], 'at most 6'),
+                               (['--queue-behind', '3', '--fail-new-daemon'], 'cannot be combined'),
+                               (['--queue-behind', '3', '--expect-refusal', 'interrupt'], 'cannot be combined')):
+            with self.subTest(flags=flags), patch.object(sys, 'argv', base + flags), \
+                    patch('sys.stderr', new=io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    scenario.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(message, stderr.getvalue())
 
     def test_wait_for_idle_must_leave_work_for_new_and_drain_within_one_turn(self):
         work = self.work("prompt", "prompt", "held")

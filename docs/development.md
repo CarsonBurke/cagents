@@ -3405,7 +3405,7 @@ Use `--queue-behind N` to rehearse work waiting behind a running turn. Once
 the seed is verified, it sends `chat-alpha`, whose first turn is still running,
 N prompts with `agent send` and, after the first of them, one message with
 `send`. Each holds a unique token. The daemon holds at most eight prompts and
-messages behind a run, so N is at most 7. `--send-while-draining` also sends
+messages behind a run, so N is at most 7, or 6 with `--send-while-draining`. `--send-while-draining` also sends
 one prompt the first time the confirmed update waits for turns to finish,
 which the update must hold for NEW. The update waits only for conversations it
 replaces, not for the carried Claude chat, so give it one to wait for, such as
@@ -3433,7 +3433,9 @@ while OLD still held the daemon lock. It also fails if a run ended other than su
 update transcript line calls work lost or not sent. With
 `--upgrade-arg=--wait-for-idle` and `--turn-seconds`, at least one queued item
 must have been left for NEW. The drain, from confirmation to closing windows,
-must also take no longer than one turn plus 15 seconds. The update's phases
+must also end within 15 seconds of the Codex turns that were running at
+confirmation (in `logs/codex-provider.jsonl`), since those are what it waits
+for. The update's phases
 and their times are in `logs/update-phases.json`, and the report's "Queued
 work" section lists the key numbers. In every scenario, each Claude transcript
 recorded in `records/before/transcripts.json` must be an unchanged prefix of

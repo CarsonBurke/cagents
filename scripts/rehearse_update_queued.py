@@ -166,17 +166,21 @@ def send_while_draining(rehearsal):
         rehearsal.errors.append(f'queued work: sending the prompt during the drain failed: {error!r}')
 
 
-def turn_log(root):
-    path = Path(root)/TURNS
-    if not path.exists():
+def read_jsonl(path):
+    """The JSON lines of PATH, skipping a line still being written; [] if absent."""
+    if not Path(path).exists():
         return []
     rows = []
-    for line in path.read_text().splitlines():
+    for line in Path(path).read_text().splitlines():
         try:
             rows.append(json.loads(line))
         except ValueError:
             continue
     return rows
+
+
+def turn_log(root):
+    return read_jsonl(Path(root)/TURNS)
 
 
 def starts(turns, text):
@@ -212,8 +216,10 @@ def handover(owners, new_version):
     held it. Either time is None when that daemon was never seen; NEW's
     counts only after OLD's last sighting.
     """
+    # A holder whose executable could not be read is neither: it must not
+    # stretch OLD's tenure over NEW's.
     old = [row['last_seen'] for row in owners or ()
-           if row.get('pid') is not None and executable_version(row.get('executable')) != new_version]
+           if row.get('pid') is not None and executable_version(row.get('executable')) not in (None, new_version)]
     old_seen = max(old) if old else None
     new = [row['first_seen'] for row in owners or ()
            if row.get('pid') is not None and executable_version(row.get('executable')) == new_version
@@ -252,26 +258,47 @@ def phase_times(phases):
     """When the update was confirmed and when it began closing windows.
 
     A job is past confirmation from WaitingForIdle on; one approved in
-    advance (`--yes`) never shows AwaitingConfirmation at all.
+    advance (`--yes`) never shows AwaitingConfirmation at all. Confirmation
+    counts only after the job was seen before it, so a status left by an
+    earlier job does not stand for this one's.
     """
     confirmed = closing = None
+    began = False
     for row in phases:
-        if confirmed is None and row['phase'] in ('WaitingForIdle', 'ClosingWindows', 'Installing', 'Complete'):
+        began = began or row['phase'] in ('absent', 'Starting', 'Downloading', 'Verifying', 'AwaitingConfirmation')
+        if began and confirmed is None and row['phase'] in ('WaitingForIdle', 'ClosingWindows', 'Installing', 'Complete'):
             confirmed = row['time']
         if confirmed is not None and closing is None and row['phase'] in ('ClosingWindows', 'Installing', 'Complete'):
             closing = row['time']
     return confirmed, closing
 
 
+def codex_turns(events):
+    """The parent Codex turns in the fixture's provider log: {turn: (started, completed)}."""
+    found = {}
+    for event in events or ():
+        if event.get('event') != 'notification' or not event.get('parent') or not event.get('turn_id'):
+            continue
+        started, completed = found.get(event['turn_id'], (None, None))
+        if event.get('method') == 'turn/started':
+            started = event['time'] if started is None else started
+        elif event.get('method') == 'turn/completed':
+            completed = event['time'] if completed is None else completed
+        found[event['turn_id']] = (started, completed)
+    return found
+
+
 def assess(work, turns, counts, phases, *, new_version, turn_seconds=None, wait_for_idle=False, outcomes=None,
-           owners=None, drain_limit=None, original_outcome=None):
+           owners=None, codex_events=None, original_outcome=None):
     """Measure what became of the queued work. Returns (result, errors).
 
     An item started after confirmation must have started once NEW held the
     daemon lock that OLD released (OWNERS, see `handover`), or, with no
     record of the lock, under a provider NEW started. With
-    --wait-for-idle the drain may last DRAIN_LIMIT, the longest turn the
-    update waits for, plus its own work.
+    --wait-for-idle the drain may last until the Codex turns running at
+    confirmation (CODEX_EVENTS, the fixture's provider log) ended, plus the
+    update's own work: it waits for the conversations it replaces, and
+    carries the Claude chats with their turns running.
     """
     errors = []
     confirmed, closing = phase_times(phases)
@@ -362,11 +389,19 @@ def assess(work, turns, counts, phases, *, new_version, turn_seconds=None, wait_
         if not new_items:
             errors.append('queued work: case-invalid: no queued prompt was left for NEW when the update was '
                           'confirmed, so the turns did not keep restarting; queue more or lengthen the turns')
-        limit = max(turn_seconds, drain_limit or 0)
-        result['drain_limit_seconds'] = limit + DRAIN_SLACK_SECONDS
-        if result['drain_seconds'] is not None and result['drain_seconds'] > limit + DRAIN_SLACK_SECONDS:
-            errors.append(f'queued work: the update drained for {result["drain_seconds"]}s, longer than one '
-                          f'{limit}s turn and {DRAIN_SLACK_SECONDS}s of its own work')
+        waited = [{'turn': turn, 'remaining_seconds': None if completed is None else round(completed-confirmed, 3)}
+                  for turn, (started, completed) in codex_turns(codex_events).items()
+                  if confirmed is not None and started is not None and started < confirmed
+                  and (completed is None or completed >= confirmed)]
+        result['codex_running_at_confirmation'] = waited
+        if any(row['remaining_seconds'] is None for row in waited):
+            errors.append('queued work: the Codex turn the update waited for never completed')
+        else:
+            limit = max((row['remaining_seconds'] for row in waited), default=0)
+            result['drain_limit_seconds'] = round(limit + DRAIN_SLACK_SECONDS, 3)
+            if result['drain_seconds'] is not None and result['drain_seconds'] > result['drain_limit_seconds']:
+                errors.append(f'queued work: the update drained for {result["drain_seconds"]}s, longer than the '
+                              f'{limit}s left of the turns it waits for and {DRAIN_SLACK_SECONDS}s of its own work')
     for row in held:
         if row.get('before_confirmation'):
             errors.append(f'queued work: {row["token"]}, sent while the update drained, started before it was confirmed')
@@ -402,8 +437,7 @@ def wait_for_starts(root, work, deadline):
     return turn_log(root)
 
 
-def verify(rehearsal, *, new_version, phases, owners=None, wait_for_idle=False, update_logs=(), drain_limit=None,
-           held_expected=False):
+def verify(rehearsal, *, new_version, phases, owners=None, wait_for_idle=False, update_logs=(), held_expected=False):
     """Wait for the queued work on NEW, measure it and save the record."""
     root = rehearsal.root
     work = read_work(root)
@@ -422,7 +456,8 @@ def verify(rehearsal, *, new_version, phases, owners=None, wait_for_idle=False, 
     counts = transcript_counts(root, [item['token'] for item in work['items']])
     result, errors = assess(work, turns, counts, phases, new_version=new_version, turn_seconds=turn_seconds,
                             wait_for_idle=wait_for_idle, outcomes=outcomes, owners=owners,
-                            drain_limit=drain_limit, original_outcome=original)
+                            codex_events=read_jsonl(root/'logs/codex-provider.jsonl'),
+                            original_outcome=original)
     if held_expected and not any(item['kind'] == 'held' for item in work['items']):
         errors.append('queued work: case-invalid: no prompt was sent during the drain; the update was never '
                       'seen waiting for turns to finish')
