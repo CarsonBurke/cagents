@@ -853,9 +853,31 @@ fn context(
 /// How many columns of a title a row shows; the whole title is in `--json`.
 const TITLE_WIDTH: usize = 60;
 
-/// How many columns of an account's label a listing shows; `--json` and
-/// `cagents account info` give the whole label.
+/// How many columns of an account's label a listing shows, with the key
+/// beside it when it has one; `--json` and `cagents account info` give the
+/// whole label.
 const LABEL_WIDTH: usize = 24;
+
+/// A label as a listing shows it: without the characters that show nothing,
+/// such as zero-width spaces and direction overrides, which would let two
+/// labels look alike yet differ, and with each run of whitespace or control
+/// characters as one space, which could otherwise read as a column's gap.
+fn shown_label(label: &str) -> String {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+    use unicode_width::UnicodeWidthChar;
+    let visible: String = label
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|&c| {
+            let group = c.general_category_group();
+            // Combining marks are zero-width but change what they follow.
+            group == GeneralCategoryGroup::Mark
+                || (c.general_category() != unicode_properties::GeneralCategory::Format
+                    && (c.is_whitespace() || c.width().is_some_and(|width| width > 0)))
+        })
+        .collect();
+    visible.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 /// Names for the accounts one listing shows, the same in a row and in the
 /// account table. An account is named by its label when it has one, and
@@ -892,9 +914,7 @@ impl AccountNames {
         let labels: Vec<Option<String>> = accounts
             .iter()
             .map(|account| {
-                let label = super::format::plain(account.label.as_deref()?);
-                let label = label.trim();
-                (!label.is_empty()).then(|| super::format::clip(label, LABEL_WIDTH))
+                Some(shown_label(account.label.as_deref()?)).filter(|label| !label.is_empty())
             })
             .collect();
         let shared = |names: &[String], index: usize| {
@@ -906,11 +926,22 @@ impl AccountNames {
         let first: Vec<String> = labels
             .iter()
             .zip(&keys)
-            .map(|(label, key)| label.clone().unwrap_or_else(|| key.clone()))
+            .map(|(label, key)| match label {
+                Some(label) => super::format::clip(label, LABEL_WIDTH),
+                None => key.clone(),
+            })
             .collect();
         let mut names: Vec<String> = (0..first.len())
             .map(|index| match &labels[index] {
-                Some(label) if shared(&first, index) => format!("{label} ({})", keys[index]),
+                Some(label) if shared(&first, index) => {
+                    let key = &keys[index];
+                    // At least a few columns of the label, beside even a
+                    // long key.
+                    let width = LABEL_WIDTH
+                        .saturating_sub(unicode_width::UnicodeWidthStr::width(key.as_str()) + 3)
+                        .max(4);
+                    format!("{} ({key})", super::format::clip(label, width))
+                }
                 _ => first[index].clone(),
             })
             .collect();
@@ -921,7 +952,7 @@ impl AccountNames {
             let alike = |&index: &usize| names[index] != keys[index] && shared(&names, index);
             (0..names.len())
                 .filter(alike)
-                .find(|&index| labels[index].as_ref() == Some(&names[index]))
+                .find(|&index| names[index] == first[index])
                 .or_else(|| (0..names.len()).find(alike))
         } {
             names[index] = keys[index].clone();
@@ -1514,11 +1545,9 @@ pub(super) mod tests {
         let names = AccountNames::of(&[&work, &also, &long, &longer, &blank, &key, &system]);
         assert_eq!(names.name(&work.id), "work (a84362d7)");
         assert_eq!(names.name(&also.id), "work (b31315e3)");
-        assert_eq!(names.name(&long.id), "Personal Max plan, shar… (c9d2a4f1)");
-        assert_eq!(
-            names.name(&longer.id),
-            "Personal Max plan, shar… (d0e1f2a3)"
-        );
+        // Cut to fit beside the key in as many columns as a label alone.
+        assert_eq!(names.name(&long.id), "Personal Max… (c9d2a4f1)");
+        assert_eq!(names.name(&longer.id), "Personal Max… (d0e1f2a3)");
         assert_eq!(names.name(&blank.id), "e1f2a3b4");
         assert_eq!(names.name(&key.id), "e1f2a3b4 (f2a3b4c5)");
         // A label that reads as another account's whole name gives way to
@@ -1528,6 +1557,45 @@ pub(super) mod tests {
         let names = AccountNames::of(&[&work, &long]);
         assert_eq!(names.name(&work.id), "work");
         assert_eq!(names.name(&long.id), "Personal Max plan, shar…");
+
+        // Wide characters are cut by the columns they take.
+        let wide = with(
+            "claude/a84362d7-c93d-4130-af49-34e6fd23b531",
+            Some("研究チーム共有プランの長い名前"),
+        );
+        let names = AccountNames::of(&[&wide]);
+        assert_eq!(names.name(&wide.id), "研究チーム共有プランの…");
+    }
+
+    /// Characters that show nothing are left out, so two labels that look
+    /// alike are told apart, and whitespace reads as one space, not a gap
+    /// between columns.
+    #[test]
+    fn a_label_is_shown_as_it_reads() {
+        assert_eq!(shown_label("team\r\nplan"), "team plan");
+        assert_eq!(shown_label("  team \t plan  "), "team plan");
+        assert_eq!(shown_label("\u{202E}krow\u{2066}"), "krow");
+        assert_eq!(shown_label("wo\u{200B}rk\u{FEFF}"), "work");
+        // A combining accent stays on its letter.
+        assert_eq!(shown_label("e\u{301}quipe"), "e\u{301}quipe");
+        assert_eq!(shown_label("\u{200B}\u{200D}"), "");
+
+        let with = |id: &str, label: &str| {
+            let mut account = account(0.5, false);
+            account.id = id.parse().unwrap();
+            account.label = Some(label.to_owned());
+            account
+        };
+        let plain = with("claude/a84362d7-c93d-4130-af49-34e6fd23b531", "work");
+        let hidden = with(
+            "claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11",
+            "work\u{200B}",
+        );
+        let names = AccountNames::of(&[&plain, &hidden]);
+        assert_eq!(names.name(&plain.id), "work (a84362d7)");
+        assert_eq!(names.name(&hidden.id), "work (b31315e3)");
+        let blank = with("claude/c9d2a4f1-1b2c-4d3e-8f4a-5b6c7d8e9f00", "\u{200B}");
+        assert_eq!(AccountNames::of(&[&blank]).name(&blank.id), "c9d2a4f1");
     }
 
     #[test]
