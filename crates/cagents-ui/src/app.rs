@@ -6607,6 +6607,20 @@ impl Cagents {
         }
     }
 
+    /// Closes the terminal's context menu once another pane has taken the
+    /// workspace's focus since it opened, by keyboard or otherwise: it
+    /// belongs to what the reader was doing when they opened it. Every focus
+    /// move reaches [`Self::apply_viewport`], which calls this.
+    fn reconcile_terminal_context(&mut self) {
+        if self
+            .terminal_context
+            .as_ref()
+            .is_some_and(|context| context.focus != self.workspace.focused())
+        {
+            self.terminal_context = None;
+        }
+    }
+
     fn focus_workspace_card(&mut self, id: CardId) -> Task<Message> {
         // A pane hidden while it closes is gone as far as the reader knows;
         // asking for it does nothing, as asking for any closed pane does.
@@ -12047,6 +12061,7 @@ impl Cagents {
         // Every focus move converges here, including tab cycling and closing a
         // pane. Also revoke ownership when the terminal runtime is replaced.
         self.reconcile_terminal_review_owner();
+        self.reconcile_terminal_context();
         self.cancel_stale_pr_creations();
         // Focus is the only part of the viewport the workspace keeps; the
         // camera and what it exposes belong to this run.
@@ -20415,6 +20430,9 @@ impl Cagents {
                 if matches!(event, WorkspaceViewportEvent::PointerEntered(_))
                     && (!self.settings.focus_follows_mouse
                         || self.chat_menu_open()
+                        // The pointer leaving the menu over the next pane
+                        // must not take the focus, and the menu, from it.
+                        || self.terminal_context.is_some()
                         || self.device_ui.menu_open
                         || self.phone_ui.open)
                 {

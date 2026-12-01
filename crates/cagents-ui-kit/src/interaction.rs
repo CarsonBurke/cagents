@@ -3147,8 +3147,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             return;
         }
         if matches!(self.kind, Kind::Opaque) {
-            if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
-                && cursor.is_over(layout.bounds())
+            if matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+            ) && cursor.is_over(layout.bounds())
             {
                 shell.capture_event();
             }

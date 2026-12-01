@@ -20,7 +20,9 @@ use crate::design::{self, space};
 ///
 /// A press outside *closes* it with `outside`, and focus stays wherever that
 /// press put it: moving it to the opener would take the keyboard from a
-/// field the press had just focused.
+/// field the press had just focused. A press on the popover's anchor is not
+/// outside, since the anchor is the control that toggles it; a
+/// [`popover_menu`] is the exception.
 #[derive(Clone, Debug)]
 pub struct Close<Message> {
     outside: Message,
@@ -28,6 +30,17 @@ pub struct Close<Message> {
     /// Whether Escape dismisses it wherever the keyboard is, rather than
     /// only from inside it.
     from_anywhere: bool,
+    closes: Outside,
+}
+
+/// What closes a popover from outside its surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outside {
+    /// A press beyond the anchor too, which toggles it: COSMIC's own test.
+    BeyondAnchor,
+    /// As a native menu closes: any press outside it, the wheel over the
+    /// surface it was opened on, and the window losing focus.
+    Menu,
 }
 
 impl<Message> Close<Message> {
@@ -42,6 +55,7 @@ impl<Message> Close<Message> {
             outside,
             dismiss: dismiss(opener),
             from_anywhere: true,
+            closes: Outside::BeyondAnchor,
         }
     }
 
@@ -102,6 +116,9 @@ fn is_escape(event: &cosmic::iced::keyboard::Event) -> bool {
 
 /// Shared anchored popup surface. COSMIC owns placement, outside-click dismissal
 /// and overlay hit testing; all application popovers share the same frame.
+///
+/// A press on `anchor` does not close it: the anchor is the control that
+/// toggles it. A menu opened at a point on a surface is [`popover_menu`].
 pub fn popover<'a, Message: Clone + 'static>(
     anchor: impl Into<Element<'a, Message>>,
     content: Option<Element<'a, Message>>,
@@ -127,21 +144,234 @@ pub fn popover<'a, Message: Clone + 'static>(
 /// on a right click by itself. This is for a surface that decides whether a
 /// right click is its own first, such as a terminal whose program may be
 /// reading the mouse.
+///
+/// It closes as the native menu does: a press anywhere outside it closes it
+/// with the [`Close`]'s `outside` message, including one on `anchor`, which
+/// is the surface it was opened on rather than a control that toggles it.
+/// That press closes the menu and nothing more, so it neither drops the
+/// selection the menu was opened on nor reaches a program reading the mouse;
+/// a press elsewhere in the window still does what it would. It also closes
+/// when the wheel moves the content beneath it, since its point no longer
+/// marks what the reader clicked, and when the window loses focus, so the
+/// reader does not come back to a menu left open.
 pub fn popover_menu<'a, Message: Clone + 'static>(
     anchor: impl Into<Element<'a, Message>>,
     items: Option<Vec<MenuItem<'a, Message>>>,
     position: widget::popover::Position,
     close: Close<Message>,
 ) -> Element<'a, Message> {
-    let content = items.map(menu_rows);
     framed(
         anchor,
-        content,
+        items.map(menu_rows),
         position,
-        close,
+        Close {
+            closes: Outside::Menu,
+            ..close
+        },
         iced::Padding::new(design::BORDER_WIDTH),
         cosmic::theme::Container::custom(menu_surface),
     )
+}
+
+/// Closes an open [`popover_menu`] from outside its surface, including from
+/// its anchor, as [`Outside::Menu`] asks.
+///
+/// It sits in the window's own widget tree, beneath the popover's overlay,
+/// so it sees a press only once the surface, which is opaque to presses, has
+/// refused it: every press it sees is outside the popover. COSMIC's test
+/// spares the whole anchor instead, which for a menu opened at a point on a
+/// terminal is the whole terminal, so a click beside the menu left it open.
+struct Dismissal<'a, Message> {
+    content: Element<'a, Message>,
+    /// The message that closes the open menu; `None` while it is closed.
+    outside: Option<Message>,
+}
+
+impl<Message> Dismissal<'_, Message> {
+    fn closes(event: &iced::Event, over_anchor: bool) -> bool {
+        use iced::{Event, mouse, touch, window};
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(touch::Event::FingerPressed { .. })
+            | Event::Window(window::Event::Unfocused) => true,
+            // Over the surface the cursor is masked, so this is the wheel
+            // over the anchor alone, which moves what the menu was opened on.
+            // A touchpad lifting reports a wheel that moved nothing.
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x, y } | mouse::ScrollDelta::Pixels { x, y },
+            }) => over_anchor && (*x != 0.0 || *y != 0.0),
+            _ => false,
+        }
+    }
+
+    fn is_press(event: &iced::Event) -> bool {
+        use iced::{Event, mouse, touch};
+        matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(touch::Event::FingerPressed { .. })
+        )
+    }
+}
+
+impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for Dismissal<'_, Message>
+{
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> iced::Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        let over_anchor = cursor.is_over(layout.bounds());
+        if let Some(outside) = &self.outside
+            && Self::closes(event, over_anchor)
+        {
+            shell.publish(outside.clone());
+            // The press on the surface the menu was opened on only closes
+            // it, as a native menu's dismissing click does.
+            if over_anchor && Self::is_press(event) {
+                shell.capture_event();
+                return;
+            }
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>>
+    {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: iced::advanced::Layout<'_>,
+        tree: &iced::advanced::widget::Tree,
+        cursor: iced::mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    fn drag_destinations(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        destinations: &mut iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            layout,
+            renderer,
+            destinations,
+        );
+    }
 }
 
 /// A [`popover_menu`]'s rows, sized as the native menu sizes them.
@@ -327,8 +557,18 @@ fn framed<'a, Message: Clone + 'static>(
         outside,
         dismiss,
         from_anywhere,
+        closes,
     } = close;
-    let mut popup = widget::popover(anchor).position(position).on_close(outside);
+    let open = content.is_some();
+    let mut popup = widget::popover(anchor).position(position);
+    // COSMIC answers presses beyond the anchor itself; a `Dismissal` around
+    // it answers the rest.
+    let outside = if closes == Outside::BeyondAnchor {
+        popup = popup.on_close(outside);
+        None
+    } else {
+        Some(outside)
+    };
     if let Some(content) = content {
         // iced masks the cursor beneath an overlay only when its surface
         // reports a mouse interaction. Include the frame's padding and inert
@@ -341,7 +581,13 @@ fn framed<'a, Message: Clone + 'static>(
             crate::interaction::focused_escape(surface, move || dismiss.clone())
         });
     }
-    popup.into()
+    match outside {
+        Some(outside) => Element::new(Dismissal {
+            content: popup.into(),
+            outside: open.then_some(outside),
+        }),
+        None => popup.into(),
+    }
 }
 
 /// A full-width menu action with a stable icon column and a secondary description.
@@ -711,6 +957,175 @@ mod tests {
             &mut messages,
         );
         assert_eq!(messages, vec![()]);
+    }
+
+    /// A menu opened at a point on a surface, as the terminal opens its own,
+    /// closes as the native menu does, wherever on that surface the reader
+    /// presses: COSMIC's test spares the whole anchor, so a click on the
+    /// terminal beside the menu left it open.
+    #[test]
+    fn a_menu_opened_on_a_surface_closes_on_a_press_anywhere_outside_it() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Point, Size, mouse, window};
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Menu {
+            /// The surface beneath took a press, as a terminal opens its
+            /// menu on a right click or starts a selection on a left one.
+            Surface,
+            Chosen,
+            Closed,
+            Dismissed,
+        }
+
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        });
+        let press = |button| Event::Mouse(mouse::Event::ButtonPressed(button));
+        let left = press(mouse::Button::Left);
+        let right = press(mouse::Button::Right);
+        // The surface fills 300 by 200 of a 400 by 300 window; the menu
+        // opens at (40, 40) on it and is at least 240 wide.
+        let menu_row = Point::new(60.0, 50.0);
+        let on_surface = Point::new(200.0, 180.0);
+        let beside = Point::new(360.0, 260.0);
+        let unfocused = Event::Window(window::Event::Unfocused);
+        let still = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 0.0 },
+        });
+        let cases: [(&str, Point, &Event, bool, &[Menu]); 9] = [
+            // A press on the surface only closes the menu.
+            (
+                "a click on the surface",
+                on_surface,
+                &left,
+                true,
+                &[Menu::Closed],
+            ),
+            (
+                "a second right click",
+                on_surface,
+                &right,
+                true,
+                &[Menu::Closed],
+            ),
+            (
+                "a click beside the surface",
+                beside,
+                &left,
+                true,
+                &[Menu::Closed],
+            ),
+            (
+                "the wheel over the surface",
+                on_surface,
+                &wheel,
+                true,
+                &[Menu::Closed],
+            ),
+            ("the wheel beside the surface", beside, &wheel, true, &[]),
+            (
+                "the window losing focus",
+                on_surface,
+                &unfocused,
+                true,
+                &[Menu::Closed],
+            ),
+            ("a closed menu", on_surface, &left, false, &[Menu::Surface]),
+            ("the wheel over the menu", menu_row, &wheel, true, &[]),
+            (
+                "a touchpad lifting over the surface",
+                on_surface,
+                &still,
+                true,
+                &[],
+            ),
+        ];
+        let mut renderer = headless_renderer();
+        for (case, point, event, open, expected) in cases {
+            let surface =
+                iced::widget::mouse_area(iced::widget::Space::new().width(300).height(200))
+                    .on_press(Menu::Surface)
+                    .on_right_press(Menu::Surface);
+            let element = widget::container(popover_menu(
+                surface,
+                open.then(|| {
+                    vec![
+                        menu_item("Copy", None, Some(Menu::Chosen)),
+                        menu_item("Paste", None, Some(Menu::Chosen)),
+                    ]
+                }),
+                widget::popover::Position::Point(Point::new(40.0, 40.0)),
+                Close::new(Menu::Closed, widget::Id::new("opener"), |_| Menu::Dismissed),
+            ))
+            .width(400)
+            .height(300);
+            let mut ui = UserInterface::build(
+                element,
+                Size::new(400.0, 300.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                    event.clone(),
+                ],
+                mouse::Cursor::Available(point),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(messages, expected, "{case}");
+        }
+    }
+
+    /// Choosing a row runs it and leaves closing to its handler, as every
+    /// terminal action does; the press never reaches the surface beneath.
+    #[test]
+    fn a_menu_row_takes_its_press_without_closing_the_menu_twice() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Point, Size, mouse};
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Menu {
+            Surface,
+            Chosen,
+            Closed,
+        }
+
+        let mut renderer = headless_renderer();
+        let row = Point::new(60.0, 50.0);
+        let surface = iced::widget::mouse_area(iced::widget::Space::new().width(300).height(200))
+            .on_press(Menu::Surface);
+        let element = popover_menu(
+            surface,
+            Some(vec![menu_item("Copy", None, Some(Menu::Chosen))]),
+            widget::popover::Position::Point(Point::new(40.0, 40.0)),
+            Close::new(Menu::Closed, widget::Id::new("opener"), |_| Menu::Closed),
+        );
+        let mut ui = UserInterface::build(
+            element,
+            Size::new(300.0, 200.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: row }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(row),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert_eq!(messages, [Menu::Chosen]);
     }
 
     #[derive(Clone, Debug, PartialEq)]
