@@ -5162,13 +5162,13 @@ impl Cagents {
         (!title.is_empty()).then(|| title.to_owned())
     }
 
-    /// Whether a pane missing from its shared view should close here. Only a
-    /// recorded removal says someone closed it. The automatic panes below have
-    /// no actor and no work; a view that gained content simply replaces them.
+    /// What a window says when it keeps a pane its shared view dropped, naming
+    /// the pane as its tab does, with the user's name or its agent's rather
+    /// than the raw title it was saved with.
     fn kept_here_notice(&self, id: CardId, consequence: &str) -> String {
         let title = self
             .card_state(id)
-            .map(|card| card.title.as_str())
+            .map(|card| self.card_display_title(card))
             .filter(|title| !title.is_empty())
             .unwrap_or("This pane");
         format!(
@@ -5176,6 +5176,9 @@ impl Cagents {
         )
     }
 
+    /// Whether a pane missing from its shared view should close here. Only a
+    /// recorded removal says someone closed it. The automatic panes below have
+    /// no actor and no work; a view that gained content simply replaces them.
     fn absence_closes_pane(&self, id: CardId, view: &View) -> bool {
         self.pane_retired(id, view)
             || self.chat_is_unused_default(id)

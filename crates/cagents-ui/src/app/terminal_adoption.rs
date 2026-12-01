@@ -502,7 +502,7 @@ impl Cagents {
         let matched = self.worktree_scope_for(&directory);
         // Where a user would look for it: the worktree that owns the launch
         // directory, and otherwise the workspace they are looking at.
-        let scope = matched.clone().or_else(|| self.active_workspace.clone());
+        let scope = matched.or_else(|| self.active_workspace.clone());
         let card_id = CardId::new();
         let card = CardState {
             id: card_id,
@@ -517,14 +517,20 @@ impl Cagents {
         };
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.push(card.clone());
-        if matched.is_none()
-            && let Some(scope) = &scope
-        {
-            // No worktree owns this directory, so discovery cannot re-derive
-            // the filing. Record it, or the user finds the card somewhere else
-            // after a restart.
+        // Every window adopts this terminal from the daemon's inventory on its
+        // own, so none has to share it, and a worktree's view takes no new
+        // pane anyway. Kept local from the start, its absence from that view
+        // is expected rather than news (#5832), and no window publishes it
+        // where another would show it beside the card it adopted itself.
+        //
+        // With no shared view to remember where it was filed, the filing is
+        // recorded here. Discovery alone would refile it when no worktree
+        // owns the directory, or when a folder inside the one that does opens
+        // as its own project, and the user would find it somewhere else.
+        if let Some(scope) = &scope {
             durable.card_scopes.insert(card_id, scope.clone());
         }
+        self.retain_local_pane(card_id);
         self.cards.insert(card_id, CardRuntime::Loading);
         // Adoption is not a user action, so it claims no camera and no focus.
         // The card enters offscreen - cold, or hibernated for an agent's row -
@@ -1075,6 +1081,88 @@ mod tests {
         assert!(!app.workspace.order().any(|card| card == adopted[0].id));
         let _ = app.select_worktree("/repo".into(), false);
         assert!(app.workspace.order().any(|card| card == adopted[0].id));
+    }
+
+    /// Every window adopts a CLI-started terminal from the daemon's inventory
+    /// on its own, and a worktree's view takes no new pane, so the adopted
+    /// card stays in this window. Its absence from that view is no news: it
+    /// raised a warning about other windows while it was the only one (#5832).
+    #[test]
+    fn an_adopted_terminal_stays_in_this_window_without_a_notice() {
+        use crate::app::workspace_model_sync::{ModelUpdate, test_model_channel};
+        use crate::workspace_model::{
+            ModelEdit, WorkspaceModel,
+            views::{Change, View},
+        };
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        register_worktrees(&mut app, &["/repo"]);
+        let _ = app.select_worktree("/repo".into(), false);
+        let scope = app
+            .worktree_view_scope(Path::new("/repo"))
+            .expect("the worktree has a view");
+        let mut model = WorkspaceModel {
+            identity: uuid::Uuid::new_v4(),
+            sequence: 1,
+            views: vec![View {
+                revision: 1,
+                ..View::empty(scope.clone())
+            }],
+            ..Default::default()
+        };
+        assert!(app.install_workspace_model_snapshot(model.clone()));
+        app.shared_views.initialize(scope.clone(), Vec::new());
+        let (sender, published) = test_model_channel();
+        app.workspace_model_tx = sender;
+        app.status = None;
+        let session = hosted("/repo/src");
+
+        drop(app.observe_hosted_terminals(vec![session.clone()]));
+        let card = cards_for(&app, session.id)[0].id;
+        let mut inserted = false;
+        for _ in 0..2 {
+            app.publish_view_changes();
+            // The registry refuses a new pane in a worktree's view, as the
+            // daemon does with `WORKTREE_VIEW_CLOSED`.
+            let refused = std::iter::from_fn(|| published.try_recv_request().ok())
+                .filter_map(|request| match request.edit {
+                    ModelEdit::ChangeView {
+                        scope,
+                        operation,
+                        change: Change::Insert { pane, .. },
+                        ..
+                    } if pane.id == card => Some((scope, operation)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            inserted |= !refused.is_empty();
+            for (scope, operation) in refused {
+                drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+                    scope,
+                    operation,
+                    error: "A worktree's panes now open in its channel; open the worktree again to work there".into(),
+                }));
+            }
+            // Another window's edit moves the view on without this pane.
+            model.sequence += 1;
+            model.views[0].revision += 1;
+            drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        }
+
+        assert_eq!(
+            app.status.as_ref().map(|notice| &notice.message),
+            None,
+            "a lone window has nothing to be warned about"
+        );
+        assert!(
+            !inserted,
+            "no window publishes a terminal every window adopts"
+        );
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        assert!(
+            app.durable.local_only_cards.contains(&card),
+            "it stays this window's across a restart"
+        );
     }
 
     fn card_terminal(app: &Cagents, card: CardId) -> TerminalId {
