@@ -64,6 +64,10 @@ use std::sync::Condvar;
 /// conversation or terminal starting, settling or leaving, a window releasing
 /// the person's follow-ups, an account file changing, or a deadline.
 const RETRY: Duration = Duration::from_secs(15);
+/// How long a hand-over waits for a conversation's answer, beyond which an
+/// unanswered prompt may still have reached it. A sender's own hand-over
+/// waits this long to learn how its message arrived.
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// The longest the courier waits, once a conversation is idle, for a window
 /// to send the follow-ups the person wrote during its turn, which go before
 /// any message from another session. A window sends them the moment it sees
@@ -125,15 +129,7 @@ pub(super) fn deliver_run(
         let prompt = seal.unseal_run(&text).ok_or_else(|| {
             Rejection::Refused("The queued mailbox prompt could not be verified".into())
         })?;
-        return deliver_recorded(
-            Some(host),
-            &frames,
-            &seal,
-            session,
-            handle,
-            chat::runtime::MailboxTarget::Run(run),
-            prompt,
-        );
+        return deliver_recorded(Some(host), &frames, &seal, session, handle, run, prompt);
     }
     super::submit_work(Some(host), session, handle, || {
         handle.command_for_run(
@@ -153,7 +149,7 @@ fn deliver_recorded(
     seal: &Seal,
     session: TerminalId,
     handle: &chat::runtime::Handle,
-    target: chat::runtime::MailboxTarget,
+    run: RunId,
     prompt: FramedPrompt,
 ) -> Result<(), Rejection> {
     let evidence = prompt.evidence(seal, session);
@@ -162,7 +158,7 @@ fn deliver_recorded(
         .record(session, &evidence)
         .map_err(|error| Rejection::Refused(format!("Cannot record mailbox delivery: {error}")))?;
     let result = super::submit_work(host, session, handle, || {
-        handle.deliver_mailbox(target, prompt.text, evidence)
+        handle.deliver_mailbox(run, prompt.text, evidence)
     });
     // An ambiguous submission can already be in provider history.
     if matches!(result, Err(Rejection::Refused(_)))
@@ -172,6 +168,45 @@ fn deliver_recorded(
         tracing::warn!(%session, %error, "cannot retire evidence of a refused mailbox prompt");
     }
     result
+}
+
+/// Gives the courier's prompt to `session` as `entry` says, recording its
+/// evidence first, as [`deliver_recorded`] does, and returns once the
+/// conversation has it, with the digest a refusal must retire.
+fn begin_recorded(
+    frames: &DeliveredFrames,
+    seal: &Seal,
+    session: TerminalId,
+    handle: &chat::runtime::Handle,
+    entry: chat::runtime::CourierEntry,
+    prompt: FramedPrompt,
+) -> Result<(chat::runtime::CourierAnswer, Option<[u8; 32]>), Rejection> {
+    let evidence = prompt.evidence(seal, session);
+    let digest = evidence.digest;
+    let inserted = frames
+        .record(session, &evidence)
+        .map_err(|error| Rejection::Refused(format!("Cannot record mailbox delivery: {error}")))?;
+    let result = handle.begin_courier_prompt(prompt.text, entry, Some(evidence));
+    let recorded = inserted.then_some(digest);
+    match result {
+        Ok(answer) => Ok((answer, recorded)),
+        Err(rejection) => {
+            if matches!(rejection, Rejection::Refused(_)) {
+                forget_refused(frames, session, recorded);
+            }
+            Err(rejection)
+        }
+    }
+}
+
+/// Retires the evidence of a prompt its conversation refused, which never
+/// reached its history.
+fn forget_refused(frames: &DeliveredFrames, session: TerminalId, recorded: Option<[u8; 32]>) {
+    if let Some(digest) = recorded
+        && let Err(error) = frames.forget(session, digest)
+    {
+        tracing::warn!(%session, %error, "cannot retire evidence of a refused mailbox prompt");
+    }
 }
 
 /// Sends as an older CLI asks to, without reporting the recipient.
@@ -1140,6 +1175,9 @@ struct Inner {
     scanned_generation: Mutex<Option<u64>>,
     #[cfg(test)]
     scanned: Condvar,
+    /// How many answers to steers threads of their own wait for.
+    #[cfg(test)]
+    answering: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// A conversation's usage limit as the courier last judged it, and the
@@ -1291,6 +1329,8 @@ impl Courier {
             scanned_generation: Mutex::new(None),
             #[cfg(test)]
             scanned: Condvar::new(),
+            #[cfg(test)]
+            answering: Default::default(),
         }));
         let owner = handle.clone();
         // Publish the handle before the first pass reads HostState, so no
@@ -1780,7 +1820,14 @@ impl Handle {
             .filter_map(|(id, told)| Some((*id, told.limit.clone()?)))
             .collect();
         Ok(
-            match self.to_conversation(message, recipient, &chats, &lineages, &limits)? {
+            match self.to_conversation(
+                message,
+                recipient,
+                &chats,
+                &lineages,
+                &limits,
+                ANSWER_WAIT,
+            )? {
                 Delivered::Given { session, entry } => Some((session, entry)),
                 _ => None,
             },
@@ -1834,7 +1881,14 @@ impl Handle {
             }
         };
         Ok(
-            match self.to_conversation(message, recipient, chats, lineages, limits)? {
+            match self.to_conversation(
+                message,
+                recipient,
+                chats,
+                lineages,
+                limits,
+                Duration::ZERO,
+            )? {
                 Delivered::Elsewhere if failed => Delivered::Failed,
                 delivered => delivered,
             },
@@ -1846,6 +1900,8 @@ impl Handle {
     /// and holds nothing the person queued, which goes first, or steered into
     /// the running turn of one whose agent takes messages mid-turn. An idle
     /// conversation is preferred, so a lineage with both starts no steer.
+    /// A steer's provider answer is waited for as long as `steer_wait`, and
+    /// taken later after that; see [`Self::hand_over`].
     fn to_conversation(
         &self,
         message: &Message,
@@ -1853,6 +1909,7 @@ impl Handle {
         chats: &[Conversation],
         lineages: &BTreeMap<TerminalId, crate::agent_execution::Lineage>,
         limits: &BTreeMap<TerminalId, UsageLimit>,
+        steer_wait: Duration,
     ) -> Result<Delivered, String> {
         let Some((chat, entry)) = chats
             .iter()
@@ -1882,12 +1939,12 @@ impl Handle {
             chat.handle.accepts_mailbox_evidence(),
         )?;
         Ok(
-            match self.hand_over(&messages, chat.id, &chat.handle, entry)? {
+            match self.hand_over(&messages, chat.id, &chat.handle, entry, steer_wait)? {
                 HandOver::Given => Delivered::Given {
                     session: chat.id,
                     entry,
                 },
-                HandOver::Unconfirmed | HandOver::Taken => Delivered::Taken,
+                HandOver::Unconfirmed | HandOver::Answering | HandOver::Taken => Delivered::Taken,
                 HandOver::Waits => Delivered::Elsewhere,
                 HandOver::Retry => Delivered::Failed,
             },
@@ -1958,6 +2015,11 @@ impl Handle {
     /// delivered: a message reaches a conversation at most once. Each message
     /// settles on its own, as its recipient reading it would settle it.
     ///
+    /// A steer's provider says whether it took the messages only once it has
+    /// them, which a stalled provider can take long to do. Past `steer_wait`
+    /// the messages stay delivered, [`HandOver::Answering`], and the answer
+    /// is taken when it comes: one refusing them releases the claim then.
+    ///
     /// A refusal is [`HandOver::Retry`] when the courier must try again on
     /// its own: the conversation refused the messages yet still looks as if
     /// it takes them as `entry` says, so no edge will report it free.
@@ -1967,6 +2029,7 @@ impl Handle {
         session: TerminalId,
         handle: &chat::runtime::Handle,
         entry: chat::runtime::CourierEntry,
+        steer_wait: Duration,
     ) -> Result<HandOver, String> {
         let registry = &self.0.registry;
         let now = super::now();
@@ -1982,62 +2045,181 @@ impl Handle {
         let given = messages
             .iter()
             .filter(|message| claimed.contains(&message.id));
-        let host = self.0.host.upgrade();
-        let result = match &self.0.frames {
-            Some(frames) if handle.accepts_mailbox_evidence() => deliver_recorded(
-                host.as_ref(),
+        // The conversation's work is outstanding until it answers.
+        let work = self
+            .0
+            .host
+            .upgrade()
+            .map_or_else(super::WorkAttempt::default, |host| {
+                super::begin_work(&host, session, handle)
+            });
+        let begun = match &self.0.frames {
+            Some(frames) if handle.accepts_mailbox_evidence() => begin_recorded(
                 frames,
                 &self.0.seal,
                 session,
                 handle,
-                chat::runtime::MailboxTarget::Courier(entry),
+                entry,
                 FramedPrompt::batch(given, now),
             ),
             _ => {
                 let text = self.0.seal.seal_all(given, now);
-                super::submit_work(host.as_ref(), session, handle, || {
-                    handle.try_courier_prompt(text, entry)
-                })
+                handle
+                    .begin_courier_prompt(text, entry, None)
+                    .map(|answer| (answer, None))
             }
         };
-        match result {
-            Ok(()) => {}
-            Err(Rejection::Refused(error)) => {
-                // The conversation took a turn of its own since it was seen
-                // idle, most often for a person's prompt; the messages wait
-                // for that turn to finish.
-                tracing::debug!(%error, messages = claimed.len(), %session, "conversation refused messages");
-                registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .undeliver_messages(&claimed, session)?;
-                // A turn the person started, or what they queued with the
-                // provider, ends in an edge. A refusal that leaves the
-                // conversation free reports nothing.
-                let waits = match entry {
-                    chat::runtime::CourierEntry::Prompt => {
-                        handle.is_completed() || !handle.takes_courier()
-                    }
-                    // A turn that ended, or what the person must answer or
-                    // queued first, ends in an edge. A turn its agent still
-                    // looks to take messages into refused for a reason no
-                    // edge reports, such as its provider not yet naming it.
-                    chat::runtime::CourierEntry::Steer => {
-                        handle.courier_entry() != Some(chat::runtime::CourierEntry::Steer)
-                    }
-                };
-                return Ok(if waits {
-                    HandOver::Waits
-                } else {
-                    HandOver::Retry
+        let (answer, recorded) = match begun {
+            Ok(begun) => begun,
+            Err(rejection) => {
+                work.finish(!matches!(rejection, Rejection::Refused(_)));
+                return answered(Err(rejection), &self.0.registry, &claimed, session, || {
+                    refusal_waits(handle, entry)
                 });
             }
-            Err(Rejection::Unacknowledged(error)) => {
-                tracing::warn!(%error, messages = claimed.len(), %session, "conversation did not acknowledge messages");
-                return Ok(HandOver::Unconfirmed);
+        };
+        let wait = match entry {
+            chat::runtime::CourierEntry::Prompt => ANSWER_WAIT,
+            chat::runtime::CourierEntry::Steer => steer_wait,
+        };
+        let outcome = match answer.within(wait) {
+            Some(outcome) => outcome,
+            None if entry == chat::runtime::CourierEntry::Steer => {
+                self.answer_later(answer, work, claimed, session, recorded);
+                return Ok(HandOver::Answering);
             }
+            None => Err(Rejection::Unacknowledged(
+                "The conversation did not answer in time".into(),
+            )),
+        };
+        work.finish(!matches!(outcome, Err(Rejection::Refused(_))));
+        if matches!(outcome, Err(Rejection::Refused(_)))
+            && let Some(frames) = &self.0.frames
+        {
+            forget_refused(frames, session, recorded);
         }
-        Ok(HandOver::Given)
+        answered(outcome, &self.0.registry, &claimed, session, || {
+            refusal_waits(handle, entry)
+        })
+    }
+
+    /// Takes the answer to a steer the courier stopped waiting for when it
+    /// comes, on a thread of its own: a refusal releases the claim, so the
+    /// courier gives the messages again, as it would have had the refusal
+    /// come in time. The thread holds neither the conversation nor the
+    /// courier, so either can go meanwhile; the answer then comes as the
+    /// conversation goes.
+    fn answer_later(
+        &self,
+        answer: chat::runtime::CourierAnswer,
+        work: super::WorkAttempt,
+        claimed: Vec<MessageId>,
+        session: TerminalId,
+        recorded: Option<[u8; 32]>,
+    ) {
+        let courier = Arc::downgrade(&self.0);
+        let host = self.0.host.clone();
+        let registry = self.0.registry.clone();
+        let frames = self.0.frames.clone();
+        #[cfg(test)]
+        let answering = tests::Answering::new(&self.0.answering);
+        let spawned = std::thread::Builder::new()
+            .name("courier-answer".into())
+            .spawn(move || {
+                #[cfg(test)]
+                let _answering = answering;
+                let outcome = answer.wait();
+                work.finish(!matches!(outcome, Err(Rejection::Refused(_))));
+                if matches!(outcome, Err(Rejection::Refused(_)))
+                    && let Some(frames) = &frames
+                {
+                    forget_refused(frames, session, recorded);
+                }
+                let steer = chat::runtime::CourierEntry::Steer;
+                let settled = answered(outcome, &registry, &claimed, session, || {
+                    // A conversation gone meanwhile takes nothing more; the
+                    // courier finds the lineage's next.
+                    host.upgrade()
+                        .and_then(|host| {
+                            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                            state.chats.get(&session).map(|record| record.handle.clone())
+                        })
+                        .is_none_or(|handle| refusal_waits(&handle, steer))
+                });
+                let wake = || {
+                    if let Some(courier) = courier.upgrade() {
+                        Handle(courier).wake();
+                    }
+                };
+                match settled {
+                    Ok(HandOver::Waits) => wake(),
+                    // As a refusal in time would be, tried again after a
+                    // while rather than at once.
+                    Ok(HandOver::Retry) => {
+                        std::thread::sleep(RETRY);
+                        wake();
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, %session, "cannot release messages a conversation refused");
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, %session, "cannot wait for a conversation's answer; its messages stay delivered");
+        }
+    }
+}
+
+/// Settles a hand-over by the conversation's answer to it. A refusal
+/// releases the claim; `waits` says whether an edge will report when the
+/// conversation may take the messages.
+fn answered(
+    outcome: Result<(), Rejection>,
+    registry: &SharedRegistry,
+    claimed: &[MessageId],
+    session: TerminalId,
+    waits: impl FnOnce() -> bool,
+) -> Result<HandOver, String> {
+    match outcome {
+        Ok(()) => Ok(HandOver::Given),
+        Err(Rejection::Refused(error)) => {
+            // The conversation took a turn of its own since it was seen
+            // idle, most often for a person's prompt; the messages wait for
+            // that turn to finish.
+            tracing::debug!(%error, messages = claimed.len(), %session, "conversation refused messages");
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .undeliver_messages(claimed, session)?;
+            Ok(if waits() {
+                HandOver::Waits
+            } else {
+                HandOver::Retry
+            })
+        }
+        Err(Rejection::Unacknowledged(error)) => {
+            tracing::warn!(%error, messages = claimed.len(), %session, "conversation did not acknowledge messages");
+            Ok(HandOver::Unconfirmed)
+        }
+    }
+}
+
+/// Whether a conversation that refused the courier's messages reports, in
+/// an edge, when it may take them.
+fn refusal_waits(handle: &chat::runtime::Handle, entry: chat::runtime::CourierEntry) -> bool {
+    match entry {
+        // A turn the person started, or what they queued with the provider,
+        // ends in an edge. A refusal that leaves the conversation free
+        // reports nothing.
+        chat::runtime::CourierEntry::Prompt => handle.is_completed() || !handle.takes_courier(),
+        // A turn that ended, or what the person must answer or queued first,
+        // ends in an edge. A turn its agent still looks to take messages into
+        // refused for a reason no edge reports, such as its provider not yet
+        // naming it.
+        chat::runtime::CourierEntry::Steer => {
+            handle.courier_entry() != Some(chat::runtime::CourierEntry::Steer)
+        }
     }
 }
 
@@ -2056,6 +2238,9 @@ enum HandOver {
     /// The conversation did not acknowledge them in time. It may still run
     /// them, so they stay delivered, but nobody is told they arrived.
     Unconfirmed,
+    /// The conversation has the steer, and its provider has yet to say
+    /// whether it took them. They stay delivered unless it refuses them.
+    Answering,
     /// Something else claimed them first.
     Taken,
     /// The conversation refused them; an edge reports when it may take them.
@@ -2351,6 +2536,7 @@ mod tests {
             yielding: Mutex::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
+            answering: Default::default(),
         }));
         let recognizer = frames.recognizer(courier.0.seal.clone(), vec![session]);
         let prompt = prompt_item(FramedPrompt::batch([&message], 0).text);
@@ -2391,6 +2577,7 @@ mod tests {
                 session,
                 &delivery_handle,
                 chat::runtime::CourierEntry::Prompt,
+                Duration::ZERO,
             )
         })));
         actor.wait_for_queued_prompt();
@@ -2423,6 +2610,7 @@ mod tests {
                 session,
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
+                Duration::ZERO,
             )
             .unwrap();
         assert_eq!(stored().state, State::Pending);
@@ -2439,6 +2627,7 @@ mod tests {
                 session,
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
+                Duration::ZERO,
             )
             .unwrap();
         let delivered = stored();
@@ -2452,6 +2641,7 @@ mod tests {
                 session,
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
+                Duration::ZERO,
             )
             .unwrap();
         assert_eq!(stored(), delivered);
@@ -2500,6 +2690,7 @@ mod tests {
             yielding: Mutex::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
+            answering: Default::default(),
         }));
         let mut actor = RequestRaceFixture::with_input_failure(true);
         courier
@@ -2508,6 +2699,7 @@ mod tests {
                 session,
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
+                Duration::ZERO,
             )
             .unwrap();
         let delivered = registry
@@ -2527,6 +2719,7 @@ mod tests {
                 session,
                 &successor.handle,
                 chat::runtime::CourierEntry::Prompt,
+                Duration::ZERO,
             )
             .unwrap();
         assert_eq!(actor.prompt_count(), 1);
@@ -2582,6 +2775,7 @@ mod tests {
                 yielding: Mutex::default(),
                 scanned_generation: Mutex::new(None),
                 scanned: Condvar::new(),
+                answering: Default::default(),
             }));
             let recognizer = frames.recognizer(courier.0.seal.clone(), vec![session]);
             let prompt = prompt_item(FramedPrompt::batch([&message], 0).text);
@@ -2603,6 +2797,7 @@ mod tests {
                     session,
                     &delivery_actor,
                     chat::runtime::CourierEntry::Prompt,
+                    Duration::ZERO,
                 )
             });
             // The proxy admitted the framed input after the courier
@@ -2625,6 +2820,7 @@ mod tests {
                         session,
                         &retry_actor,
                         chat::runtime::CourierEntry::Prompt,
+                        Duration::ZERO,
                     )
                 });
                 assert_eq!(answer(RetainedInputOutcome::Acknowledged(Ok(()))), 1);
@@ -2648,6 +2844,7 @@ mod tests {
                         session,
                         &actor,
                         chat::runtime::CourierEntry::Prompt,
+                        Duration::ZERO,
                     )
                     .unwrap();
                 assert_eq!(stored(), settled);
@@ -2718,6 +2915,7 @@ mod tests {
             yielding: Mutex::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
+            answering: Default::default(),
         }));
         let owner = handle.clone();
         let (reported, received) = std::sync::mpsc::channel();
@@ -2824,6 +3022,7 @@ mod tests {
             update_runtime: None,
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
+            answering: Default::default(),
         }));
         let account = temporary.path().join("account-usage.json");
         std::fs::write(&account, "initial fixture").unwrap();
@@ -2891,6 +3090,7 @@ mod tests {
             yielding: Mutex::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
+            answering: Default::default(),
         }));
         let wake = handle.clone();
         let (reported, received) = std::sync::mpsc::channel();
@@ -3171,6 +3371,7 @@ mod tests {
                 yielding: Mutex::default(),
                 scanned_generation: Mutex::new(None),
                 scanned: Condvar::new(),
+                answering: Default::default(),
             }));
             Self {
                 courier,
@@ -3295,6 +3496,108 @@ mod tests {
         fixture.pass();
         assert_eq!(fixture.actor.steered_texts().len(), 1, "nothing twice");
         fixture.actor.close();
+    }
+
+    /// Counts a thread that waits for a steer's answer while it lives.
+    pub(super) struct Answering(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Answering {
+        pub(super) fn new(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Self(count.clone())
+        }
+    }
+
+    impl Drop for Answering {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// Waits until no thread waits for a steer's answer any more.
+    fn await_answers(fixture: &Delivering) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fixture
+            .courier
+            .0
+            .answering
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            assert!(Instant::now() < deadline, "an answer is still awaited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_steer_refused_after_the_courier_stopped_waiting_is_delivered_after_the_turn() {
+        let mut fixture = Delivering::new(&["First", "Second"]);
+        fixture.actor.set_state("busy");
+        // A stalled provider holds its answer to the steer.
+        fixture.actor.set_state("steer-late");
+        let started = Instant::now();
+        assert_eq!(fixture.pass(), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the courier does not hold other deliveries for the answer"
+        );
+        // Given, perhaps taken: nobody else is given them meanwhile.
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_count(), 0);
+
+        // The provider refuses it at last: they wait for the turn's end.
+        fixture.actor.set_state("refuse-steer");
+        await_answers(&fixture);
+        assert_eq!(fixture.states(), fixture.all(State::Pending));
+        assert!(fixture.actor.steered_texts().is_empty());
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_count(), 0);
+        fixture.actor.settle();
+        fixture.pass();
+        fixture.assert_batch();
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_count(), 1, "once");
+        fixture.actor.close();
+    }
+
+    #[test]
+    fn a_steer_taken_after_the_courier_stopped_waiting_stays_delivered_once() {
+        let mut fixture = Delivering::new(&["First"]);
+        fixture.actor.set_state("busy");
+        fixture.actor.set_state("steer-late");
+        fixture.pass();
+        fixture.actor.set_state("answer-steer");
+        await_answers(&fixture);
+        assert_eq!(fixture.actor.steered_texts().len(), 1);
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        fixture.actor.settle();
+        fixture.pass();
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        assert_eq!(fixture.actor.prompt_count(), 0, "never given again");
+        fixture.actor.close();
+    }
+
+    #[test]
+    fn a_conversation_closed_before_answering_a_steer_leaves_nothing_waiting() {
+        let mut fixture = Delivering::new(&["First"]);
+        fixture.actor.set_state("busy");
+        fixture.actor.set_state("steer-late");
+        fixture.pass();
+        assert_eq!(
+            fixture
+                .courier
+                .0
+                .answering
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        // Its provider goes with the steer unanswered: it may have taken
+        // it, so the message stays delivered, and nothing waits on.
+        fixture.actor.close();
+        await_answers(&fixture);
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
     }
 
     #[test]
@@ -3479,6 +3782,7 @@ mod tests {
                         fixture.session,
                         &fixture.actor.handle,
                         chat::runtime::CourierEntry::Prompt,
+                        Duration::ZERO,
                     )
                     .unwrap(),
                 HandOver::Waits

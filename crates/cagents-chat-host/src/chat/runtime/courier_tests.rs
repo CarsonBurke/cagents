@@ -37,8 +37,16 @@ struct GatedAdapter {
     /// Whether the provider answers a steer only after receiving it, as
     /// Codex answers `turn/steer`, and whether that answer refuses it.
     defers_steer: Option<bool>,
+    /// Whether the provider, having received a steer, holds its answer until
+    /// the test gives it, as a stalled app-server does.
+    holds_answer: bool,
     /// A deferred steer the provider has yet to answer.
     steer_pending: bool,
+    /// The steer a provider that holds its answer has received.
+    held_steer: Option<String>,
+    /// The answer given before the held steer reached the provider: whether
+    /// it refuses it.
+    held_answer: Option<bool>,
     steer_outcome: Option<Result<(), String>>,
 }
 
@@ -142,6 +150,14 @@ impl Adapter for GatedAdapter {
                     "the person's next message".into(),
                 )])],
                 "dequeued" => vec![Event::QueueChanged(Vec::new())],
+                // The answer a provider that holds it gives at last, taking
+                // the steer or refusing it as one that missed its turn,
+                // after which the turn takes no other.
+                "answer-steer" | "refuse-steer" => {
+                    self.held_answer = Some(model == "refuse-steer");
+                    self.answer_held_steer();
+                    Vec::new()
+                }
                 // An agent that takes messages mid-turn, as ACP's
                 // Antigravity does, and one that holds a steer in the
                 // person's queue until it admits it, as Claude does.
@@ -149,12 +165,18 @@ impl Adapter for GatedAdapter {
                 | "steer-held"
                 | "steer-refused"
                 | "steer-deferred"
-                | "steer-deferred-refused" => {
+                | "steer-deferred-refused"
+                | "steer-late" => {
                     self.steerable = model != "steer-held";
                     self.refuses_steer = model == "steer-refused";
-                    self.defers_steer = model
-                        .strip_prefix("steer-deferred")
-                        .map(|refused| !refused.is_empty());
+                    self.holds_answer = model == "steer-late";
+                    self.defers_steer = if self.holds_answer {
+                        Some(false)
+                    } else {
+                        model
+                            .strip_prefix("steer-deferred")
+                            .map(|refused| !refused.is_empty())
+                    };
                     vec![Event::Capabilities(chat::Capabilities {
                         compact: self.compact_supported,
                         steer: true,
@@ -252,6 +274,11 @@ impl Adapter for GatedAdapter {
         }
         // The provider's answer, once the steer has reached it.
         if let Some(text) = frame["courier_fixture_steer"].as_str() {
+            if self.holds_answer {
+                self.held_steer = Some(text.into());
+                self.answer_held_steer();
+                return Ok(Step::default());
+            }
             self.steer_pending = false;
             self.steer_outcome = Some(if self.defers_steer == Some(true) {
                 Err("fixture refuses the steer it received".into())
@@ -266,6 +293,24 @@ impl Adapter for GatedAdapter {
             .ok_or("unexpected fixture pipe frame")?;
         self.observed.echoed.lock().unwrap().push(text.into());
         Ok(Step::default())
+    }
+}
+
+impl GatedAdapter {
+    /// Gives the held answer once both it and the steer are in hand.
+    fn answer_held_steer(&mut self) {
+        if self.held_steer.is_none() || self.held_answer.is_none() {
+            return;
+        }
+        let text = self.held_steer.take().unwrap();
+        self.steer_pending = false;
+        self.steer_outcome = Some(if self.held_answer.take() == Some(true) {
+            self.steerable = false;
+            Err("fixture refuses the steer late".into())
+        } else {
+            self.observed.steered.lock().unwrap().push(text);
+            Ok(())
+        });
     }
 }
 
@@ -339,7 +384,10 @@ impl RequestRaceFixture {
             steerable: false,
             refuses_steer: false,
             defers_steer: None,
+            holds_answer: false,
             steer_pending: false,
+            held_steer: None,
+            held_answer: None,
             steer_outcome: None,
         };
         let mut initial = adapter.initialize().unwrap();
