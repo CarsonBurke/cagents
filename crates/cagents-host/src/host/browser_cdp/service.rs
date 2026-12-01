@@ -2,7 +2,7 @@
 //! daemon's lifetime, so every URL a daemon mints names the same port.
 
 use std::{
-    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -127,6 +127,11 @@ fn accept(listener: TcpListener, port: u16, service: Weak<Service>) {
         let Ok(stream) = stream else {
             continue;
         };
+        // Other users on the machine reach the port too: they take no
+        // handshake, so they can neither try tokens nor crowd agents out.
+        if !from_this_user(&stream) {
+            continue;
+        }
         if service.handshaking.fetch_add(1, Ordering::AcqRel) >= HANDSHAKES {
             service.handshaking.fetch_sub(1, Ordering::AcqRel);
             continue;
@@ -155,6 +160,44 @@ fn accept(listener: TcpListener, port: u16, service: Weak<Service>) {
             service.handshaking.fetch_sub(1, Ordering::AcqRel);
         }
     }
+}
+
+/// Whether the connection's other end is a socket of the daemon's own user,
+/// as the kernel's table of TCP sockets says.
+fn from_this_user(stream: &TcpStream) -> bool {
+    let (Ok(SocketAddr::V4(client)), Ok(SocketAddr::V4(server))) =
+        (stream.peer_addr(), stream.local_addr())
+    else {
+        return false;
+    };
+    let table = match std::fs::read_to_string("/proc/net/tcp") {
+        Ok(table) => table,
+        Err(error) => {
+            tracing::warn!(%error, "could not read whose a browser connection is; refusing it");
+            return false;
+        }
+    };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    owner(&table, client, server) == Some(unsafe { libc::geteuid() })
+}
+
+/// The user owning the socket at `local` connected to `remote`, in the
+/// format of `/proc/net/tcp`: each address the bytes of its IPv4 address,
+/// read as a native-endian integer, in hex, then a colon and its port.
+fn owner(table: &str, local: SocketAddrV4, remote: SocketAddrV4) -> Option<u32> {
+    let address = |field: &str| {
+        let (ip, port) = field.split_once(':')?;
+        let ip = u32::from_str_radix(ip, 16).ok()?;
+        let port = u16::from_str_radix(port, 16).ok()?;
+        Some(SocketAddrV4::new(Ipv4Addr::from(ip.to_ne_bytes()), port))
+    };
+    table.lines().skip(1).find_map(|row| {
+        let fields: Vec<&str> = row.split_whitespace().collect();
+        let (from, to, uid) = (fields.get(1)?, fields.get(2)?, fields.get(7)?);
+        (address(from)? == local && address(to)? == remote)
+            .then(|| uid.parse().ok())
+            .flatten()
+    })
 }
 
 fn config() -> WebSocketConfig {
@@ -309,5 +352,30 @@ mod tests {
         };
         assert!(closed >= HANDSHAKE_DEADLINE - Duration::from_millis(100));
         assert!(connect(&url).is_ok(), "the URL was not spent");
+    }
+
+    #[test]
+    fn a_connection_is_known_by_the_user_owning_its_other_end() {
+        let ne = |ip: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(ip));
+        let loopback = ne([127, 0, 0, 1]);
+        let table = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {loopback}:9C40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1\n\
+             1: {loopback}:D431 {loopback}:9C40 01 00000000:00000000 00:00000000 00000000  1001        0 2 1\n\
+             2: {loopback}:D432 {loopback}:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 3 1\n"
+        );
+        let server = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0x9C40);
+        let client = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        assert_eq!(owner(&table, client(0xD431), server), Some(1001));
+        assert_eq!(owner(&table, client(0xD432), server), Some(1000));
+        assert_eq!(owner(&table, client(0xD433), server), None);
+    }
+
+    #[test]
+    fn the_daemons_own_user_is_recognised_on_a_real_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert!(from_this_user(&accepted));
     }
 }

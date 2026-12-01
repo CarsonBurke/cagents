@@ -367,8 +367,9 @@ An agent drives its panes over the Chrome DevTools Protocol.
 `cagents browser endpoint` prints a loopback WebSocket URL for a CDP client,
 as in `BU_CDP_WS=$(cagents browser endpoint) browser-harness`. Each URL is
 good for one connection within a minute of minting, and needs Full
-permission. The daemon serves it on 127.0.0.1 and refuses a connection that
-names a web origin, so a page cannot reach it.
+permission. The daemon serves it on 127.0.0.1, takes connections only from
+its own user's processes, and refuses one that names a web origin, so
+neither a page nor another user on the machine can reach it.
 
 The connection is a browser session that sees only the pages of the panes
 its caller controls, as `cagents browser list` reports them, with their
@@ -377,12 +378,13 @@ neither listed nor reachable. Run by the person, it sees every agent's
 panes. `Target.createTarget` opens a pane as `cagents browser open` does and
 answers with its target once the page starts, and `Target.closeTarget`
 closes one. Other commands to the browser itself are refused, as are page
-commands that reach past the page: the clipboard, including the paste
-shortcuts and the middle click, since the browser's clipboard and selection
-hold what the person and other agents copied; download settings; and
+commands that reach past the page: the clipboard, including the Paste key,
+the paste shortcuts and the middle click; download settings; and
 files outside the working directory of the session the URL was minted for,
 which `DOM.setFileInputFiles` may otherwise give a page. One session at a
-time may set a page's emulation.
+time may set a page's emulation. Text a page copies goes only to the
+system clipboard, never to the browser's own, so a page an agent drives
+cannot paste what the person or another agent copied in theirs.
 
 While an agent controls a pane, connected or not, the pane keeps running
 off screen rather than hibernating, so its page is there to drive. It takes
