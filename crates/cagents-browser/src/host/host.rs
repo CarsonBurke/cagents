@@ -98,6 +98,9 @@ struct Held {
     /// The hold's last extension: a release posted for an earlier one is
     /// stale.
     generation: u64,
+    /// Until when it waits for the page's focus to settle, which a paste
+    /// finishing meanwhile doesn't cut short.
+    settles: Option<Instant>,
 }
 
 /// How long keys wait for the page to start pasting after the paste key,
@@ -115,7 +118,10 @@ const PRESS_FOCUSES: Duration = Duration::from_secs(1);
 
 /// How long the page takes to say which frame a key or click focused. A
 /// clipboard key waits that long after one, so it is done for the frame
-/// that has the focus rather than for the one that had it.
+/// that has the focus rather than for the one that had it. This is a
+/// time, not a confirmation: a renderer slower than this to report the
+/// focus, or a page's script moving it without a key or click, leaves the
+/// key decided by the focus the browser last heard of.
 const FOCUS_SETTLES_MS: i64 = 150;
 const FOCUS_SETTLES: Duration = Duration::from_millis(FOCUS_SETTLES_MS as u64);
 
@@ -515,6 +521,15 @@ pub fn handle(request: Option<Request>) {
                 .unwrap_or(false);
             if clipboard_key.is_some() && settling {
                 hold(pane, FOCUS_SETTLES_MS, false);
+                with_host(|host| {
+                    if let Some(held) = host
+                        .panes
+                        .get_mut(&pane)
+                        .and_then(|state| state.held.as_mut())
+                    {
+                        held.settles = Some(Instant::now() + FOCUS_SETTLES);
+                    }
+                });
                 handle(Some(Request::Key {
                     pane,
                     pressed,
@@ -638,20 +653,27 @@ fn modifier(events: &[keys::KeyboardEvent]) -> bool {
     const RIGHT_META: i32 = 0x5C;
     const LEFT_SHIFT: i32 = 0xA0;
     const RIGHT_ALT: i32 = 0xA5;
+    const NUM_LOCK: i32 = 0x90;
+    const SCROLL_LOCK: i32 = 0x91;
+    const ALT_GRAPH: i32 = 0xE1;
     events
         .iter()
         .find(|event| event.kind == KeyKind::RawKeyDown)
         .is_some_and(|down| {
             matches!(
                 down.windows_key_code,
-                SHIFT | CONTROL | ALT | CAPS_LOCK | LEFT_META | RIGHT_META | LEFT_SHIFT..=RIGHT_ALT
+                SHIFT | CONTROL | ALT | CAPS_LOCK | LEFT_META | RIGHT_META | LEFT_SHIFT
+                    ..=RIGHT_ALT | NUM_LOCK | SCROLL_LOCK | ALT_GRAPH
             )
         })
 }
 
 /// The focused frame of `pane`, if it runs no clipboard script.
 fn unguarded_focus(pane: PaneId) -> Option<Frame> {
-    let frame = browser(pane)?.focused_frame()?;
+    // Without a focused frame, keys go to the main frame, as copies are
+    // judged by in `frame_focused`.
+    let browser = browser(pane)?;
+    let frame = browser.focused_frame().or_else(|| browser.main_frame())?;
     let identifier = CefString::from(&frame.identifier()).to_string();
     let guarded = with_host(|host| {
         host.panes
@@ -768,6 +790,7 @@ fn hold(pane: PaneId, wait_ms: i64, extend: bool) {
                 state.held = Some(Held {
                     keys: Vec::new(),
                     generation,
+                    settles: None,
                 });
             }
         }
@@ -786,6 +809,14 @@ pub fn release_held(pane: PaneId, generation: Option<u64>) {
         let state = host.panes.get_mut(&pane)?;
         match (&state.held, generation) {
             (Some(held), Some(generation)) if held.generation != generation => None,
+            // A paste finished while a key waits for the focus to settle:
+            // the rest waits that out.
+            (Some(held), None) if held.settles.is_some_and(|settles| Instant::now() < settles) => {
+                let left = held.settles?.saturating_duration_since(Instant::now());
+                let mut task = client::release_task(pane, held.generation);
+                post_delayed_task(ThreadId::UI, Some(&mut task), left.as_millis() as i64 + 1);
+                None
+            }
             _ => state.held.take(),
         }
     });
@@ -1526,6 +1557,8 @@ fn paste(pane: PaneId, id: u64, text: Option<String>) {
     let Some(pending) = with_host(|host| host.panes.get_mut(&pane)?.pastes.remove(&id)) else {
         return;
     };
+    // An agent took the pane back while the text was on its way.
+    let text = text.filter(|_| !driven(pane));
     let Some(token) = pending.token else {
         // Typed where the paste began, if the focus is still there.
         let focused = browser(pane)
