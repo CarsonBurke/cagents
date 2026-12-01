@@ -216,6 +216,18 @@ def dialog(connection, session, out):
     return result
 
 
+def endpoint():
+    """A new endpoint for the agent's connection: each serves one."""
+    minted = subprocess.run(
+        [os.environ["CAGENTS_BIN"], "browser", "endpoint"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    return minted.stdout.strip().splitlines()[-1]
+
+
 def dropped_dialog(connection, session, target):
     """Opens a confirm() and leaves without answering it, then connects
     again to read what the page was answered: a dialog an agent leaves
@@ -226,7 +238,7 @@ def dropped_dialog(connection, session, target):
     waited = not answers(connection, session)
     connection.socket.close()
     time.sleep(3)
-    connection = Connection(os.environ["BU_CDP_WS"])
+    connection = Connection(endpoint())
     attached = connection.call("Target.attachToTarget", {"targetId": target, "flatten": True})
     session = attached["result"]["sessionId"]
     connection.socket.settimeout(10)
