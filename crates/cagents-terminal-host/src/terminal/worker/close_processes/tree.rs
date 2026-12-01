@@ -946,30 +946,7 @@ fn capture_family(
     let mut backoff = Backoff::new();
     loop {
         check_deadline(deadline)?;
-        let pass = walk.pass(deadline, |process| {
-            if family
-                .targets
-                .iter()
-                .any(|known| same_identity(&known.identity, process))
-            {
-                return Ok(Member::Known);
-            }
-            let pidfd = match open_target(process) {
-                Ok(pidfd) => pidfd,
-                Err(error) if census_identity_changed(&error) => return Ok(Member::Vanished),
-                Err(error) => return Err(error.to_string()),
-            };
-            // An exited orphan, which the holder is about to reap, has
-            // nothing left to stop. A zombie leader's other threads can
-            // still run, and its pidfd reads as exited only once they end.
-            if matches!(process.state, b'Z' | b'X')
-                && pidfd.exited().map_err(|error| error.to_string())?
-            {
-                return Ok(Member::Exited);
-            }
-            family.freeze(process.clone(), pidfd, deadline)?;
-            Ok(Member::Admitted)
-        })?;
+        let pass = walk.pass(deadline, |process| admit(&mut family, process, deadline))?;
         match pass {
             Pass::Clean => {
                 family.confirm_stopped(deadline)?;
@@ -1060,6 +1037,42 @@ pub(super) fn observe(
     }
     // A root its holder no longer parents took its family out of the tree.
     Ok(found_root.then_some(family))
+}
+
+/// Stops a family member the walk reached, unless it already was or has
+/// nothing left to stop.
+pub(super) fn admit(
+    family: &mut FrozenFamily,
+    process: &CloseProcess,
+    deadline: Instant,
+) -> Result<Member, String> {
+    if family
+        .targets
+        .iter()
+        .any(|known| same_identity(&known.identity, process))
+    {
+        return Ok(Member::Known);
+    }
+    let pidfd = match open_target(process) {
+        Ok(pidfd) => pidfd,
+        Err(error) if census_identity_changed(&error) => return Ok(Member::Vanished),
+        Err(error) => return Err(error.to_string()),
+    };
+    // A member that was exiting when the walk read it ignores the stop, and
+    // the holder reaps an orphan as soon as it has exited.
+    let Some(target) = FrozenFamily::stop(process.clone(), pidfd, deadline)? else {
+        return Ok(Member::Vanished);
+    };
+    // An exited orphan, which the holder is about to reap, has nothing left
+    // to stop. A zombie leader's other threads can still run, and its pidfd
+    // reads as exited only once they end.
+    if matches!(target.identity.state, b'Z' | b'X')
+        && target.pidfd.exited().map_err(|error| error.to_string())?
+    {
+        return Ok(Member::Exited);
+    }
+    family.targets.push(target);
+    Ok(Member::Admitted)
 }
 
 /// Whether anything of the exited root's session still runs, from its
