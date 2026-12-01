@@ -7360,7 +7360,7 @@ fn alt_tab_previews_workspace_history_and_commits_only_a_choice() {
 
 impl Cagents {
     /// One step right through the workspace switcher with Alt held.
-    fn cycle_right(&mut self) {
+    pub(super) fn cycle_right(&mut self) {
         drop(self.cycle_workspace(
             crate::workspace::FocusDirection::Right,
             keyboard::Modifiers::ALT,
@@ -7387,7 +7387,17 @@ fn assert_on_first_folder(app: &Cagents) {
 }
 
 pub(super) fn workspace_switcher_test_app(count: usize) -> Cagents {
-    let mut app = context_inspector_test_app(false);
+    with_switcher_folders(context_inspector_test_app(false), count)
+}
+
+/// [`workspace_switcher_test_app`] with a focused pane, whose page the
+/// switcher may cover.
+#[cfg(feature = "integrated-browser")]
+pub(super) fn workspace_switcher_test_app_with_pane(count: usize) -> Cagents {
+    with_switcher_folders(context_inspector_test_app(true), count)
+}
+
+fn with_switcher_folders(mut app: Cagents, count: usize) -> Cagents {
     *app.sidebar_model.projects = (0..count)
         .map(|index| {
             SidebarProject::new(
@@ -7403,6 +7413,17 @@ pub(super) fn workspace_switcher_test_app(count: usize) -> Cagents {
         .collect();
     app.active_workspace = Some("/folder-0".into());
     app
+}
+
+/// Drawn in the window, the switcher hears of the pointer only once it
+/// moves, so the first row the pointer enters is chosen.
+#[test]
+fn the_window_switchers_first_row_entered_is_chosen() {
+    let mut app = workspace_switcher_test_app(5);
+    app.cycle_right();
+    let since = app.chrome_ui.workspace_preview_since.unwrap();
+    drop(app.update(Message::WorkspaceSwitcherSelected { since, index: 3 }));
+    assert_eq!(app.workspace_history.cycle_index(), Some(3));
 }
 
 #[test]

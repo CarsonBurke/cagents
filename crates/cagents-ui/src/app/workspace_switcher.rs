@@ -72,6 +72,23 @@ impl Row {
     }
 }
 
+/// Whether the pointer has moved over the switcher's surface during the hold.
+///
+/// There the pointer chooses a row only once it has moved. The switcher can
+/// come up under a pointer at rest, and its surface, opening there, is told
+/// where the pointer is as if it had moved: taken as a choice, that would
+/// replace the workspace the keys selected.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Pointer {
+    /// Not yet found over the switcher.
+    #[default]
+    Unseen,
+    /// Found at this point, and not seen anywhere else since.
+    Rests(iced::Point),
+    /// Seen to move: the row it is over is chosen, and each it enters.
+    Moved,
+}
+
 /// The pane of the highlighted workspace its preview shows, read when the
 /// selection moves.
 #[derive(Debug, Default)]
@@ -287,6 +304,8 @@ impl Cagents {
         state.workspace_switcher_panes = Panes::default();
         state.workspace_switcher_rested = None;
         state.workspace_switcher_moved = None;
+        state.workspace_switcher_pointer = Pointer::Unseen;
+        state.workspace_switcher_hovered = None;
         state.workspace_preview.take()
     }
 
@@ -523,6 +542,25 @@ impl Cagents {
             && scroll + view - (top + ROW_HEIGHT) >= fade(content - scroll - view)
     }
 
+    /// Whether the switcher is held open, and so drawn.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn workspace_switcher_open(&self) -> bool {
+        self.chrome_ui.workspace_preview_since.is_some()
+            && self.workspace_switcher_selection().is_some()
+    }
+
+    /// Scrolls the list back to the selection, as a surface of its own
+    /// opening shows it from its top. Its first frame may already have
+    /// reported that top as the list's scroll, so this keeps the selected
+    /// row in view rather than trusting the offset alone.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn restore_workspace_switcher_scroll(&mut self) -> Task<Message> {
+        if !self.workspace_switcher_open() {
+            return Task::none();
+        }
+        self.reveal_workspace_selection()
+    }
+
     pub(super) fn workspace_switcher_selection(&self) -> Option<WorkspaceDestination> {
         self.chrome_ui
             .workspace_preview
@@ -553,6 +591,54 @@ impl Cagents {
             self.workspace_selection_moved(),
             self.reveal_workspace_selection(),
         ])
+    }
+
+    /// The pointer is at `at` over the switcher, before it has been seen to
+    /// move: the first place it is found is where it rests, and anywhere
+    /// else after shows it moving, which chooses the row it is over.
+    pub(super) fn workspace_switcher_pointed(&mut self, at: iced::Point) -> Task<Message> {
+        let pointer = &mut self.chrome_ui.workspace_switcher_pointer;
+        match *pointer {
+            Pointer::Unseen => {
+                *pointer = Pointer::Rests(at);
+                Task::none()
+            }
+            Pointer::Rests(rests) if rests == at => Task::none(),
+            Pointer::Rests(_) | Pointer::Moved => {
+                *pointer = Pointer::Moved;
+                self.chrome_ui
+                    .workspace_switcher_hovered
+                    .map_or_else(Task::none, |index| self.select_workspace_preview(index))
+            }
+        }
+    }
+
+    /// Whether the pointer has yet to be seen moving over the switcher's
+    /// surface. Drawn in the window, the switcher hears of the pointer only
+    /// when it moves, so a first report there is movement already.
+    fn workspace_switcher_pointer_unmoved(&self) -> bool {
+        #[cfg(feature = "integrated-browser")]
+        let on_surface = self.modal_is_surface();
+        #[cfg(not(feature = "integrated-browser"))]
+        let on_surface = false;
+        on_surface && self.chrome_ui.workspace_switcher_pointer != Pointer::Moved
+    }
+
+    /// The pointer entered row `index`, which it chooses once it has moved.
+    pub(super) fn workspace_switcher_row_entered(&mut self, index: usize) -> Task<Message> {
+        self.chrome_ui.workspace_switcher_hovered = Some(index);
+        if !self.workspace_switcher_pointer_unmoved() {
+            self.select_workspace_preview(index)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// The pointer left row `index`.
+    pub(super) fn workspace_switcher_row_left(&mut self, index: usize) {
+        if self.chrome_ui.workspace_switcher_hovered == Some(index) {
+            self.chrome_ui.workspace_switcher_hovered = None;
+        }
     }
 
     /// Opens row `index` of the hold, as a click or its number does. Nothing
@@ -966,9 +1052,16 @@ impl Cagents {
         let centered = widget::container(crate::interaction::opaque(panel))
             .center_x(Length::Fill)
             .center_y(Length::Fill);
-        Some(crate::interaction::keyboard_modal(
-            crate::interaction::layer(scrim, centered.into()),
-        ))
+        // Until the pointer is seen to move, each place it is found at over
+        // the switcher is reported; after, its steps are not. The area stays
+        // either way, so the rows under it keep their state.
+        let layer = widget::mouse_area(crate::interaction::layer(scrim, centered.into()));
+        let layer = if self.workspace_switcher_pointer_unmoved() {
+            layer.on_move(move |at| Message::WorkspaceSwitcherPointed { since, at })
+        } else {
+            layer
+        };
+        Some(crate::interaction::keyboard_modal(layer))
     }
 
     fn workspace_switcher_row<'a>(
@@ -1043,6 +1136,7 @@ impl Cagents {
             .on_press(Message::WorkspaceSwitcherActivate { since, index });
         widget::mouse_area(button)
             .on_enter(Message::WorkspaceSwitcherSelected { since, index })
+            .on_exit(Message::WorkspaceSwitcherLeft { since, index })
             .into()
     }
 

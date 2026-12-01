@@ -127,7 +127,11 @@ both use the same fixture data and selected providers.
   drive ARGS...   Run niri-harness against the session (observe, click, key...).
   nested CMD...   Run a command in the nested compositor's environment, on the
                   app's bus, so with --portal, gsettings set changes what the
-                  session's portal reports to the app.
+                  session's portal reports to the app. To shoot a state held
+                  by a key, such as Alt held across a Tab, run the hold in the
+                  background: `nested wtype -M alt -k Tab -s 9000 -m alt &`.
+                  A shot takes several seconds, so hold well past the shots
+                  meant to land within it.
   notification wait [--timeout SECONDS]
                   Wait for the next desktop notification no earlier wait
                   printed, up to SECONDS (default 30, at most 600), and print

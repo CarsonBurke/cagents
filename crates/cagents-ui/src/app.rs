@@ -5464,6 +5464,17 @@ pub enum Message {
         since: Instant,
         index: usize,
     },
+    /// The pointer left row `index` of the switcher held open since `since`.
+    WorkspaceSwitcherLeft {
+        since: Instant,
+        index: usize,
+    },
+    /// The pointer is at `at` over the switcher held open since `since`,
+    /// before it has been seen to move.
+    WorkspaceSwitcherPointed {
+        since: Instant,
+        at: iced::Point,
+    },
     WorkspaceSwitcherActivate {
         since: Instant,
         index: usize,
@@ -16102,8 +16113,9 @@ impl Cagents {
     }
 
     /// Whether what the window draws covers pane `card`'s content: an
-    /// inspector over the pane, or a dialog, the palette, a rename or a
-    /// chrome popup drawn in the window rather than as a surface above it.
+    /// inspector over the pane, or a dialog, the workspace switcher, the
+    /// palette, a rename or a chrome popup drawn in the window rather than
+    /// as a surface above it.
     /// A browser page's native surface would draw over any of them, so it
     /// is hidden while one is open.
     #[cfg(feature = "integrated-browser")]
@@ -16111,7 +16123,7 @@ impl Cagents {
         let popup_in_window = self.chrome_ui.open_popup().is_some() && !chrome_popup::surfaces();
         let overlay_in_window = (self.palette.is_open() || self.chrome_ui.is_renaming())
             && !self.window_overlay_is_surface();
-        let modal_in_window = self.modal_is_open() && !self.modal_is_surface();
+        let modal_in_window = self.window_layer_open() && !self.modal_is_surface();
         modal_in_window
             || overlay_in_window
             || popup_in_window
@@ -18901,7 +18913,12 @@ impl Application for Cagents {
                     .width(Length::Fill)
                     .into()
             })
-            .or_else(|| self.workspace_switcher())
+            .or_else(|| {
+                #[cfg(feature = "integrated-browser")]
+                return self.window_switcher();
+                #[cfg(not(feature = "integrated-browser"))]
+                self.workspace_switcher()
+            })
             .unwrap_or_else(|| iced::widget::Space::new().into());
         let surface = crate::interaction::layer(surface, switcher);
         drop(bars_part);
@@ -20600,7 +20617,20 @@ impl Cagents {
             }
             Message::WorkspaceSwitcherSelected { since, index } => {
                 if self.chrome_ui.workspace_preview_since == Some(since) {
-                    self.select_workspace_preview(index)
+                    self.workspace_switcher_row_entered(index)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::WorkspaceSwitcherLeft { since, index } => {
+                if self.chrome_ui.workspace_preview_since == Some(since) {
+                    self.workspace_switcher_row_left(index);
+                }
+                Task::none()
+            }
+            Message::WorkspaceSwitcherPointed { since, at } => {
+                if self.chrome_ui.workspace_preview_since == Some(since) {
+                    self.workspace_switcher_pointed(at)
                 } else {
                     Task::none()
                 }
