@@ -5,7 +5,7 @@ use std::{
     net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -190,10 +190,12 @@ fn from_this_user(stream: &TcpStream) -> bool {
 /// `sock_diag` query for that socket alone: its cost doesn't grow with the
 /// machine's other sockets, so connections a user floods the port with cost
 /// little each.
+#[cfg(target_os = "linux")]
 fn socket_owner(local: SocketAddrV4, remote: SocketAddrV4) -> std::io::Result<Option<u32>> {
     use std::{
         io::Error,
         os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        sync::atomic::AtomicBool,
     };
     const SOCK_DIAG_BY_FAMILY: u16 = 20;
     const NLMSG_ERROR: u16 = 2;
@@ -296,6 +298,13 @@ fn socket_owner(local: SocketAddrV4, remote: SocketAddrV4) -> std::io::Result<Op
         }
         _ => Err(Error::other("an unexpected sock_diag answer")),
     }
+}
+
+/// Only Linux has socket diagnostics. Elsewhere no connection's owner is
+/// known, so none is admitted.
+#[cfg(not(target_os = "linux"))]
+fn socket_owner(_local: SocketAddrV4, _remote: SocketAddrV4) -> std::io::Result<Option<u32>> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// The user owning the socket at `local` connected to `remote`, in the
