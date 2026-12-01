@@ -267,7 +267,12 @@ stop_agent() {
 # tool call and its result on every turn, so a rendering check can choose the
 # exact calls and outputs it needs. A spec with "stream": SECONDS first
 # streams its input as Claude does, in input_json_delta fragments that many
-# seconds apart, so the native UI's partial states can be observed.
+# seconds apart, so the native UI's partial states can be observed. A spec
+# with "denied": REASON is a call Claude Code's permission check blocked: it
+# reports the block as a permission_denied advisory, as auto mode's
+# classifier does, naming the call but not its input, and the call fails
+# with REASON in place of any "result", so the composer offers to
+# resolve blocked permissions.
 tools_file=$config/fixture-tools.jsonl
 tools_turn() {
     call=0
@@ -288,7 +293,9 @@ tools_turn() {
             jq -cn '{type:"stream_event",event:{type:"message_stop"}}'
         fi
         emit_record "$(printf '%s' "$spec" | jq -c --arg id "$id" '{type:"assistant",uuid:("fixture-"+$id),message:{id:("fixture-"+$id),role:"assistant",content:[{type:"tool_use",id:$id,name:.name,input:.input}]}}')"
-        emit_record "$(printf '%s' "$spec" | jq -c --arg id "$id" '{type:"user",uuid:("fixture-"+$id+"-result"),message:{role:"user",content:[{type:"tool_result",tool_use_id:$id,is_error:(.is_error // false),content:(.result // "")}]}}')"
+        printf '%s' "$spec" | jq -c --arg id "$id" --arg session "$session" \
+            'select(.denied | type == "string") | {type:"system",subtype:"permission_denied",uuid:("fixture-"+$id+"-denied"),tool_use_id:$id,tool_name:.name,decision_reason_type:"classifier",decision_reason:.denied,message:.denied,session_id:$session}'
+        emit_record "$(printf '%s' "$spec" | jq -c --arg id "$id" '(.denied | type == "string") as $denied | {type:"user",uuid:("fixture-"+$id+"-result"),message:{role:"user",content:[{type:"tool_result",tool_use_id:$id,is_error:(if $denied then true else .is_error // false end),content:(if $denied then .denied else .result // "" end)}]}}')"
     done < "$tools_file"
 }
 
