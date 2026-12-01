@@ -72,9 +72,15 @@ use std::{
 /// can cause this.
 const NODE_READS: usize = 8;
 
-/// How many passes in a row may meet the same thread partway through its
-/// exit, backing off in between, before the census decides instead.
-const EXIT_PASSES: usize = 4;
+/// How many times a node is read again, a millisecond apart, while one of
+/// its threads is partway through its exit.
+const EXIT_READS: usize = 2;
+
+/// How many passes in a row the same node may leave unsettled, backing off
+/// in between, before the census decides instead. A busy process outside the
+/// family can keep changing its own threads and children indefinitely; the
+/// census is no less sound, only slower.
+const UNSETTLED_PASSES: usize = 4;
 
 /// The holder of a terminal that adopts its terminal's orphans.
 pub(in crate::terminal::worker) struct FamilyReaper {
@@ -385,9 +391,9 @@ pub(super) struct Walk<'a, P: Procfs> {
     zombies: HashSet<(libc::pid_t, u64)>,
     /// Each stopped member's threads, as last seen off a CPU.
     stopped: HashMap<libc::pid_t, Vec<(libc::pid_t, ThreadActivity)>>,
-    /// The thread the previous passes met partway through its exit, and in
-    /// how many passes in a row.
-    exiting: Option<(libc::pid_t, usize)>,
+    /// The node, by pid and start, that left the previous passes unsettled,
+    /// and how many in a row.
+    unsettled: Option<((libc::pid_t, u64), usize)>,
 }
 
 impl<'a, P: Procfs> Walk<'a, P> {
@@ -406,7 +412,7 @@ impl<'a, P: Procfs> Walk<'a, P> {
             daemon,
             zombies: HashSet::new(),
             stopped: HashMap::new(),
-            exiting: None,
+            unsettled: None,
         }
     }
 
@@ -465,10 +471,14 @@ impl<'a, P: Procfs> Walk<'a, P> {
             return Ok(Pass::Fallback("the terminal holder exited"));
         };
         let holder_levels = levels;
-        // Each node, with whether it is in the tree of another namespace's
-        // init, where depth in its own namespace proves nothing, and whether
-        // it was a zombie when listed.
-        let mut queue = VecDeque::from([(holder.pid, Role::Holder, levels, false, false)]);
+        let mut queue = VecDeque::from([Queued {
+            pid: holder.pid,
+            start: holder.start,
+            role: Role::Holder,
+            levels,
+            foreign: false,
+            zombie: false,
+        }]);
         let mut inits: Option<std::vec::IntoIter<libc::pid_t>> = None;
         let mut seen: Vec<Seen> = Vec::new();
         let mut reached = HashSet::from([holder.pid]);
@@ -478,27 +488,16 @@ impl<'a, P: Procfs> Walk<'a, P> {
         loop {
             check_deadline(deadline)?;
             let (role, levels, foreign, children) = match queue.pop_front() {
-                Some((pid, role, levels, foreign, zombie)) => {
-                    match self.read_node(pid, role, zombie, deadline)? {
-                        Node::Children(children) => (role, levels, foreign, children),
-                        Node::Changed => return Ok(Pass::Unclean),
-                        Node::Exiting(thread) => {
-                            // Usually done within moments; one that stays,
-                            // as when writing a core dump, is left to the
-                            // census.
-                            let passes = match self.exiting {
-                                Some((previous, passes)) if previous == thread => passes + 1,
-                                _ => 1,
-                            };
-                            if passes >= EXIT_PASSES {
-                                return Ok(Pass::Fallback("a terminal process is still exiting"));
-                            }
-                            self.exiting = Some((thread, passes));
-                            return Ok(Pass::Unclean);
-                        }
-                        Node::Fallback(reason) => return Ok(Pass::Fallback(reason)),
+                Some(node) => match self.read_node(node.pid, node.role, node.zombie, deadline)? {
+                    Node::Children(children) => (node.role, node.levels, node.foreign, children),
+                    Node::Changed => {
+                        return Ok(self.unsettled_by(&node, "a terminal process keeps changing"));
                     }
-                }
+                    Node::Exiting => {
+                        return Ok(self.unsettled_by(&node, "a terminal process is still exiting"));
+                    }
+                    Node::Fallback(reason) => return Ok(Pass::Fallback(reason)),
+                },
                 // A pass that already has to be repeated need not look
                 // beyond the holder's tree; it will next time.
                 None if unclean || admitted => break,
@@ -528,7 +527,14 @@ impl<'a, P: Procfs> Walk<'a, P> {
                         Ok(init) => {
                             reached.insert(init.pid);
                             let zombie = matches!(init.state, b'Z' | b'X');
-                            queue.push_back((init.pid, Role::Foreign, 0, true, zombie));
+                            queue.push_back(Queued {
+                                pid: init.pid,
+                                start: init.start,
+                                role: Role::Foreign,
+                                levels: 0,
+                                foreign: true,
+                                zombie,
+                            });
                             seen.push(Seen {
                                 zombie,
                                 process: init,
@@ -610,11 +616,18 @@ impl<'a, P: Procfs> Walk<'a, P> {
                     process: child.clone(),
                     zombie,
                 });
-                queue.push_back((child.pid, role, child_levels, foreign, zombie));
+                queue.push_back(Queued {
+                    pid: child.pid,
+                    start: child.start,
+                    role,
+                    levels: child_levels,
+                    foreign,
+                    zombie,
+                });
             }
         }
         self.zombies = zombies;
-        self.exiting = None;
+        self.unsettled = None;
         // A child released or moved during its parent's read could have
         // hidden a sibling behind the kernel's cursor.
         for seen in &seen {
@@ -676,8 +689,8 @@ impl<'a, P: Procfs> Walk<'a, P> {
         // Whether the main thread was seen exiting, after which every
         // thread's exit has to be read around the lists. A zombie's has.
         let mut exited_main = running && zombie;
-        // The thread the last read found partway through its exit.
-        let mut exiting = None;
+        // Reads made again while a thread was partway through its exit.
+        let mut exit_reads = 0;
         'read: for _ in 0..NODE_READS {
             check_deadline(deadline)?;
             let mut threads = match self.procfs.threads(pid) {
@@ -698,12 +711,11 @@ impl<'a, P: Procfs> Walk<'a, P> {
             let before = if exited_main {
                 match self.exits(pid, &threads)? {
                     Some(exits) => {
-                        exiting = threads
-                            .iter()
-                            .zip(&exits)
-                            .find(|&(_, &exit)| exit == Exit::Exiting)
-                            .map(|(&thread, _)| thread);
-                        if exiting.is_some() {
+                        if exits.contains(&Exit::Exiting) {
+                            if exit_reads == EXIT_READS {
+                                return Ok(Node::Exiting);
+                            }
+                            exit_reads += 1;
                             // An exit usually finishes within moments.
                             std::thread::sleep(
                                 Duration::from_millis(1)
@@ -778,7 +790,22 @@ impl<'a, P: Procfs> Walk<'a, P> {
             }
             return Ok(Node::Children(children));
         }
-        Ok(exiting.map_or(Node::Changed, Node::Exiting))
+        Ok(Node::Changed)
+    }
+
+    /// Repeats a pass the node left unsettled, until the same node has done
+    /// so too many times in a row.
+    fn unsettled_by(&mut self, node: &Queued, reason: &'static str) -> Pass {
+        let key = (node.pid, node.start);
+        let passes = match self.unsettled {
+            Some((previous, passes)) if previous == key => passes + 1,
+            _ => 1,
+        };
+        if passes >= UNSETTLED_PASSES {
+            return Pass::Fallback(reason);
+        }
+        self.unsettled = Some((key, passes));
+        Pass::Unclean
     }
 
     /// How far each thread is through its exit, or `None` when one is gone.
@@ -799,12 +826,25 @@ impl<'a, P: Procfs> Walk<'a, P> {
     }
 }
 
+/// A node the walk has yet to read.
+struct Queued {
+    pid: libc::pid_t,
+    start: u64,
+    role: Role,
+    levels: usize,
+    /// In the tree of another namespace's init, where depth in its own
+    /// namespace proves nothing.
+    foreign: bool,
+    /// A zombie when listed.
+    zombie: bool,
+}
+
 enum Node {
     Children(Vec<CloseProcess>),
     Changed,
     /// A thread stayed partway through its exit across the node's reads, and
     /// may yet hand its children to a thread already read.
-    Exiting(libc::pid_t),
+    Exiting,
     Fallback(&'static str),
 }
 
@@ -1479,7 +1519,7 @@ mod tests {
         let stopped = RefCell::new(Vec::new());
         let mut walk = capture(&fake);
 
-        for _ in 1..EXIT_PASSES {
+        for _ in 1..UNSETTLED_PASSES {
             assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Unclean));
         }
         assert_eq!(
@@ -1727,6 +1767,31 @@ mod tests {
             capture(&fake).pass(deadline(), stopping(&stopped)),
             Ok(Pass::Fallback(_))
         ));
+    }
+
+    #[test]
+    fn a_process_that_keeps_changing_is_left_to_the_census() {
+        // A busy leader outside the family whose list never reads the same
+        // twice: each pass is repeated, and then the census decides.
+        let fake = Fake::terminal();
+        fake.add(400, HOLDER, 400, 1_050, b'S');
+        fake.add(410, 400, 400, 1_055, b'S');
+        fake.processes
+            .borrow_mut()
+            .get_mut(&410)
+            .unwrap()
+            .stat
+            .parent = 999;
+        let stopped = RefCell::new(Vec::new());
+        let mut walk = capture(&fake);
+
+        for _ in 1..UNSETTLED_PASSES {
+            assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Unclean));
+        }
+        assert_eq!(
+            walk.pass(deadline(), stopping(&stopped)),
+            Ok(Pass::Fallback("a terminal process keeps changing"))
+        );
     }
 
     #[test]
