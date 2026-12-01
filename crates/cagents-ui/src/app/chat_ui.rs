@@ -18887,11 +18887,12 @@ impl Cagents {
                     runtime.fork_requested = true;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
                 }
-                // Stopped from the keyboard, focus moves to the subagent's
-                // tab, which outlasts its Stop control, rather than being
-                // lost with it.
-                if let Command::StopSubagent { id } = &command {
-                    let tab = card_control_id(target.card, &format!("chat-subagent-tab-{id}"));
+                // Stopped from the keyboard, focus moves back to the Main
+                // tab rather than being lost with the Stop control. The
+                // subagent's own tab, selected, is no focus stop, so Main is
+                // the one before Stop, where Shift+Tab would have gone.
+                if matches!(command, Command::StopSubagent { .. }) {
+                    let tab = card_control_id(target.card, "chat-subagent-main");
                     let keep = iced::widget::operation::is_focused(card_control_id(
                         target.card,
                         child_navigation::STOP_CONTROL,
