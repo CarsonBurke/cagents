@@ -9,7 +9,9 @@
 //! agent pane's browser exists, its own DevTools session is asked for the
 //! target it is, and the answer goes to the UI as [`Event::Target`]. A
 //! fresh load of a page the person took over from its agent asks that
-//! session, too, to forget the origin's service workers first.
+//! session, too, to forget the origin's service workers first, and while
+//! the person has the pane, the session keeps every service worker from
+//! its pages.
 
 use std::sync::{
     OnceLock,
@@ -256,42 +258,181 @@ fn run(pane: PaneId, mut steps: Vec<Step>, then: Then) {
     }
 }
 
-/// Has the pages of `pane` load past any service worker, or no longer. The
-/// pane's own DevTools session holds the setting, for its page's requests
-/// and the first load of each frame in it. The setting takes effect only
-/// while that session's network domain is on, which keeps nothing of what
-/// it sees: none of its events has an observer.
-pub fn bypass_workers(pane: PaneId, browser: &BrowserHost, bypass: bool) {
-    let call = |method: &str, params: &[(&str, Option<bool>)]| {
-        let Some(mut dictionary) = dictionary_value_create() else {
-            return false;
-        };
-        for (key, value) in params {
-            let key = CefString::from(*key);
-            match value {
-                Some(value) => dictionary.set_bool(Some(&key), (*value).into()),
-                None => dictionary.set_int(Some(&key), 0),
-            };
+/// The first method id of the calls that guard a pane's service workers, far
+/// above [`NEXT_FORGET`]'s, so that a pane's guard tells its answers apart.
+const GUARD_IDS: i32 = 1 << 30;
+static NEXT_GUARD: AtomicI32 = AtomicI32::new(GUARD_IDS);
+
+#[derive(Clone, Copy)]
+struct Guarded(PaneId);
+
+wrap_dev_tools_message_observer! {
+    struct GuardBuilder {
+        guarded: Guarded,
+    }
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_message(
+            &self,
+            _browser: Option<&mut Browser>,
+            message: Option<&[u8]>,
+        ) -> ::std::os::raw::c_int {
+            let pane = self.guarded.0;
+            match message.and_then(Heard::of) {
+                // Told to run from within the notice of it, what Chromium
+                // held stays held: it runs once the notice is done.
+                Some(Heard::Attached(session)) => {
+                    let mut task = AttachedTaskBuilder::new(Attached { pane, session });
+                    post_task(ThreadId::UI, Some(&mut task));
+                }
+                Some(Heard::Refused(error)) => eprintln!(
+                    "cagents-browser: pane {} could not keep service workers from the person: {error}",
+                    pane.0
+                ),
+                None => {}
+            }
+            // Others hear it too.
+            0
         }
-        let id = NEXT_FORGET.fetch_add(1, Ordering::Relaxed);
-        browser.execute_dev_tools_method(id, Some(&CefString::from(method)), Some(&mut dictionary))
-            == id
-    };
-    let sent = if bypass {
-        call(
-            "Network.enable",
-            &[
-                ("maxTotalBufferSize", None),
-                ("maxResourceBufferSize", None),
-            ],
-        ) && call("Network.setBypassServiceWorker", &[("bypass", Some(true))])
-    } else {
-        call("Network.setBypassServiceWorker", &[("bypass", Some(false))])
-            && call("Network.disable", &[])
-    };
-    if !sent {
+    }
+}
+
+/// A frame or worker a guard attached to, by its DevTools session.
+#[derive(Clone)]
+struct Attached {
+    pane: PaneId,
+    session: String,
+}
+
+wrap_task! {
+    struct AttachedTaskBuilder {
+        attached: Attached,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let Attached { pane, session } = &self.attached;
+            if let Some(browser) = crate::host::browser_host(*pane) {
+                guard_session(*pane, &browser, Some(session), true);
+            }
+        }
+    }
+}
+
+/// What a guard hears on its pane's DevTools session.
+enum Heard {
+    /// A frame or worker the guard attached to, by its session, held until
+    /// the guard lets it run.
+    Attached(String),
+    /// One of the guard's own calls failed, with the error.
+    Refused(String),
+}
+
+impl Heard {
+    fn of(message: &[u8]) -> Option<Self> {
+        // Chromium writes an event's method first, and the network domain
+        // sends many, so only this one is read whole.
+        const ATTACHED: &[u8] = br#"{"method":"Target.attachedToTarget""#;
+        if message.starts_with(ATTACHED) {
+            let value: serde_json::Value = serde_json::from_slice(message).ok()?;
+            let session = value.pointer("/params/sessionId")?.as_str()?;
+            return Some(Self::Attached(session.to_owned()));
+        }
+        // A result names its call first; the guard's are small.
+        if !message.starts_with(br#"{"id":"#) {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_slice(message).ok()?;
+        let id = value.get("id")?.as_i64()?;
+        let error = value.get("error")?;
+        (id >= i64::from(GUARD_IDS)).then(|| Self::Refused(error.to_string()))
+    }
+}
+
+/// Has the pages of `pane`, and every frame and worker in them, load past
+/// any service worker while `guard`, or no longer. A service worker the
+/// agent registered, on any origin, would otherwise serve the person's
+/// pages as the agent chose, and see what the person does in them. The
+/// pane's own DevTools session holds the setting for its page; each frame
+/// on another site, and each worker, has a target of its own, which the
+/// session attaches to as it starts and holds until it carries the setting
+/// too. The setting takes effect only while each session's network domain is
+/// on, which keeps nothing of what it sees. The returned registration must
+/// be kept while guarding, and lets the guard go when dropped.
+pub fn guard_workers(pane: PaneId, browser: &BrowserHost, guard: bool) -> Option<Registration> {
+    if !guard {
+        for (method, params) in [
+            (
+                "Target.setAutoAttach",
+                serde_json::json!({"autoAttach": false, "waitForDebuggerOnStart": false}),
+            ),
+            (
+                "Network.setBypassServiceWorker",
+                serde_json::json!({"bypass": false}),
+            ),
+            ("Network.disable", serde_json::json!({})),
+        ] {
+            call(pane, browser, None, method, params);
+        }
+        return None;
+    }
+    let mut observer = GuardBuilder::new(Guarded(pane));
+    let registration = browser.add_dev_tools_message_observer(Some(&mut observer));
+    if registration.is_none() {
         eprintln!(
-            "cagents-browser: pane {} could not set whether it loads past service workers",
+            "cagents-browser: pane {} can't hold the frames and workers of its pages",
+            pane.0
+        );
+    }
+    // Attaching holds what starts until the guard lets it run, so only a
+    // guard that hears of it attaches.
+    let attach = registration.is_some();
+    guard_session(pane, browser, None, attach);
+    registration
+}
+
+/// Has the DevTools `session` of `pane`, or the pane's own, load past
+/// service workers and, with `attach`, attach to the frames and workers it
+/// starts. A session the guard attached to then runs.
+fn guard_session(pane: PaneId, browser: &BrowserHost, session: Option<&str>, attach: bool) {
+    let ask = |method, params| call(pane, browser, session, method, params);
+    ask(
+        "Network.enable",
+        serde_json::json!({"maxTotalBufferSize": 0, "maxResourceBufferSize": 0}),
+    );
+    ask(
+        "Network.setBypassServiceWorker",
+        serde_json::json!({"bypass": true}),
+    );
+    if attach {
+        ask(
+            "Target.setAutoAttach",
+            serde_json::json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+        );
+    }
+    // What was held runs even if a call failed: a frame left waiting never
+    // loads.
+    if session.is_some() {
+        ask("Runtime.runIfWaitingForDebugger", serde_json::json!({}));
+    }
+}
+
+/// Sends one of a guard's calls on `session` of `pane`, or the pane's own.
+fn call(
+    pane: PaneId,
+    browser: &BrowserHost,
+    session: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+) {
+    let id = NEXT_GUARD.fetch_add(1, Ordering::Relaxed);
+    let mut message = serde_json::json!({"id": id, "method": method, "params": params});
+    if let Some(session) = session {
+        message["sessionId"] = session.into();
+    }
+    if browser.send_dev_tools_message(Some(message.to_string().as_bytes())) != 1 {
+        eprintln!(
+            "cagents-browser: pane {} could not ask {method} to keep service workers from the person",
             pane.0
         );
     }
