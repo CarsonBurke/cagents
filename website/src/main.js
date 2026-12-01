@@ -85,15 +85,16 @@ currentPlatform().then((platform) => {
 });
 
 // Commands on the download page get a copy button where the browser can
-// write to the clipboard. The button says when the copy worked.
+// write to the clipboard. The button sits beside the command's box, so it
+// stays put while the command scrolls, and says when the copy worked.
 if (navigator.clipboard?.writeText) {
-  for (const pre of document.querySelectorAll(".command pre")) {
+  for (const block of document.querySelectorAll(".code-block")) {
+    const pre = block.querySelector("pre");
     const button = document.createElement("button");
     button.type = "button";
     button.className = "copy-button";
     button.textContent = "Copy";
-    const heading = pre.closest(".command")?.querySelector("h3")?.textContent;
-    if (heading) button.setAttribute("aria-label", `Copy the ${heading} command`);
+    button.setAttribute("aria-label", `Copy the ${pre.getAttribute("aria-label")}`);
     // Screen readers hear the outcome from a status line beside the command.
     const status = document.createElement("span");
     status.className = "visually-hidden";
@@ -101,7 +102,7 @@ if (navigator.clipboard?.writeText) {
     let reset;
     button.addEventListener("click", async () => {
       try {
-        await navigator.clipboard.writeText(pre.querySelector("code").textContent);
+        await navigator.clipboard.writeText(pre.textContent);
         button.textContent = status.textContent = "Copied";
       } catch {
         button.textContent = "Copy failed";
@@ -110,7 +111,6 @@ if (navigator.clipboard?.writeText) {
       clearTimeout(reset);
       reset = setTimeout(() => { button.textContent = "Copy"; status.textContent = ""; }, 2000);
     });
-    pre.prepend(button);
-    pre.after(status);
+    block.append(button, status);
   }
 }

@@ -7,10 +7,14 @@ on:
     paths:
       - ".github/workflows/pages.yml"
       - "website/**"
+      # The download page shows the installation guide's commands.
+      - "docs/installation.md"
   pull_request:
     paths:
       - ".github/workflows/pages.yml"
       - "website/**"
+      # The download page shows the installation guide's commands.
+      - "docs/installation.md"
   # The site links each download only once a release has it, so a published
   # release rebuilds the site from main.
   release:

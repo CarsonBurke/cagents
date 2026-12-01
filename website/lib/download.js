@@ -17,7 +17,7 @@ const FILES = {
     sums: "SHA256SUMS",
     files: [
       { name: () => "cagents-x86_64.AppImage", label: "AppImage", action: "Download the AppImage", detail: "Open it and it installs cagents for your account. Updates arrive in the app." },
-      { name: (v) => `cagents_${v}_amd64.deb`, label: "Debian package", detail: "For Debian and Ubuntu, installed and upgraded with apt." },
+      { name: (v) => `cagents_${v}_amd64.deb`, label: "Debian package", detail: "For Debian and Ubuntu. Install it, and each later release, with apt; it doesn't update in the app." },
       { name: (v) => `cagents-browserless_${v}_amd64.deb`, label: "Debian package without the browser", detail: "The same app without the integrated browser; links open in your default browser." },
       { name: (v) => `cagents-${v}-x86_64-unknown-linux-gnu.tar.gz`, label: "Portable archive", detail: "Unpack it and run bin/cagents, or hand it to the verified installer." },
       { name: (v) => `ceditor-${v}-x86_64-unknown-linux-gnu.tar.gz`, label: "Ceditor on its own", detail: "The editor without cagents. cagents already includes it." },
@@ -56,10 +56,16 @@ export const formatSize = (bytes) => `${Math.round(bytes / 1e6)} MB`;
 
 const longDate = new Intl.DateTimeFormat("en-US", { dateStyle: "long", timeZone: "UTC" });
 
+// The files the guide's macOS command downloads from the release it names.
+const MAC_COMMAND_FILES = [(v) => `cagents-${v}-aarch64-apple-darwin.tar.gz`, () => "install-macos.sh", () => "SHA256SUMS-macos"];
+
 // The installation guide's own commands, so the page and the guide can't
-// disagree. The macOS one names a release; the page names the latest.
-export function installCommands(root, release) {
-  const guide = readFileSync(new URL("../docs/installation.md", root), "utf8");
+// disagree. The macOS one names a release: the page names the latest when it
+// has every file the command downloads, and otherwise keeps the guide's.
+export const installCommands = (root, release) =>
+  commandsFromGuide(readFileSync(new URL("../docs/installation.md", root), "utf8"), release);
+
+export function commandsFromGuide(guide, release) {
   const block = (after) => {
     const start = guide.indexOf(after);
     const match = start < 0 ? null : /```sh\n([\s\S]*?)\n```/.exec(guide.slice(start));
@@ -71,10 +77,14 @@ export function installCommands(root, release) {
   const pinned = /^( *tag=')v\d+\.\d+\.\d+(')$/m;
   if (!pinned.test(mac)) throw new Error("the macOS install command in docs/installation.md no longer pins tag='vX.Y.Z'");
   const version = releaseVersion(release);
-  return { linux, mac: version ? mac.replace(pinned, `$1v${version}$2`) : mac };
+  const complete = version && MAC_COMMAND_FILES.every((name) => releaseAssetUrl(release, name(version)));
+  return { linux, mac: complete ? mac.replace(pinned, `$1v${version}$2`) : mac };
 }
 
-const code = (text) => `<pre><code>${escapeHtml(text)}</code></pre>`;
+// A command keeps its lines, so its box scrolls sideways; it takes keyboard
+// focus so it can, and the page's script adds a copy button beside it.
+const code = (text, label) =>
+  `<div class="code-block"><pre tabindex="0" role="region" aria-label="${escapeHtml(label)}"><code>${escapeHtml(text)}</code></pre></div>`;
 
 function fileRow(file) {
   const size = file.size === null ? "" : ` <span class="file-size">${formatSize(file.size)}</span>`;
@@ -97,7 +107,7 @@ const PLATFORMS = {
   mac: {
     id: "macos",
     name: "macOS",
-    summary: "For Apple Silicon Macs with macOS 11 or newer. A preview: links open in your default browser.",
+    summary: "For Apple Silicon Macs with macOS 11 or newer. It has no built-in browser; links open in your default browser.",
     steps: [
       "Download the disk image, open it and drag Cagents to Applications.",
       "Open Cagents from Applications. If macOS blocks it, open System Settings, go to Privacy & Security and choose Open Anyway.",
@@ -127,7 +137,7 @@ function platformCard(key, files) {
             <div class="platform-action">${button}</div>
             ${steps}
             ${more}
-            <a class="arrow-link" href="${escapeHtml(platform.guide)}">Read the ${platform.name} install guide</a>
+            ${primary ? `<a class="arrow-link" href="${escapeHtml(platform.guide)}">Read the ${platform.name} install guide</a>` : ""}
           </article>`;
 }
 
@@ -176,10 +186,10 @@ export function renderDownloadPage(html, { root, release }) {
     .replace("<!--download-about-->", () => about)
     .replace("<!--download-notes-->", () => notes)
     .replace("<!--download-platforms-->", () => `${platformCard("linux", files)}\n          ${platformCard("mac", files)}`)
-    .replace("<!--install-linux-->", () => code(commands.linux))
-    .replace("<!--install-mac-->", () => code(commands.mac))
-    .replace("<!--verify-linux-->", () => code(verify.linux))
-    .replace("<!--verify-mac-->", () => code(verify.mac))
+    .replace("<!--install-linux-->", () => code(commands.linux, "Linux install command"))
+    .replace("<!--install-mac-->", () => code(commands.mac, "macOS install command"))
+    .replace("<!--verify-linux-->", () => code(verify.linux, "Linux check command"))
+    .replace("<!--verify-mac-->", () => code(verify.mac, "macOS check command"))
     .replace("<!--download-checksums-->", () => checksumTable(files))
     .replace(/<!--(?:download|install|verify)-[a-z]+-->/, (left) => {
       throw new Error(`download/index.html has a placeholder the build doesn't know: ${left}`);

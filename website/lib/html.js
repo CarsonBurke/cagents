@@ -22,6 +22,6 @@ export const plainText = (html) =>
 // wraps between words, so a long command fits a phone. A code block keeps
 // its own lines, so it is left alone.
 export const keepFlagsWhole = (html) =>
-  String(html).replace(/(<pre>)?<code(\s[^>]*)?>([^<]*)<\/code>/g, (code, block, attributes = "", text) =>
+  String(html).replace(/(<pre(?:\s[^>]*)?>)?<code(\s[^>]*)?>([^<]*)<\/code>/g, (code, block, attributes = "", text) =>
     !block && text.includes("-") ? `<code${attributes}>${text.replace(/\S*-\S*/g, (word) => `<span class="nowrap">${word}</span>`)}</code>` : code,
   );

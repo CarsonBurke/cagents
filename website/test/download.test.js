@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { formatSize, installCommands, releaseFiles } from "../lib/download.js";
+import { commandsFromGuide, formatSize, installCommands, releaseFiles } from "../lib/download.js";
 import { SITE } from "../lib/downloads.js";
 import { renderSitePage } from "../lib/page.js";
 import { renderSitemap } from "../lib/pages.js";
@@ -21,6 +18,7 @@ const names = [
   "cagents-x86_64.AppImage", "cagents_0.2.6_amd64.deb", "cagents-browserless_0.2.6_amd64.deb",
   "cagents-0.2.6-x86_64-unknown-linux-gnu.tar.gz", "ceditor-0.2.6-x86_64-unknown-linux-gnu.tar.gz",
   "Cagents-arm64.dmg", "cagents-0.2.6-aarch64-apple-darwin.tar.gz", "SHA256SUMS", "SHA256SUMS-macos",
+  "install.sh", "install-macos.sh",
 ];
 const release = {
   tag_name: "v0.2.6",
@@ -32,13 +30,16 @@ const structured = (html) => JSON.parse(html.match(/<script type="application\/l
 
 test("each platform offers the release's own file, with its size, and the other formats", () => {
   const html = render(release);
-  assert.match(html, new RegExp(`<a class="button primary" href="${download("cagents-x86_64.AppImage").replace(/\./g, "\\.")}">Download the AppImage<span class="button-meta">154 MB</span></a>`));
+  assert.ok(html.includes(`<a class="button primary" href="${download("cagents-x86_64.AppImage")}">Download the AppImage<span class="button-meta">154 MB</span></a>`));
   assert.ok(html.includes(`href="${download("Cagents-arm64.dmg")}">Download the disk image`));
   for (const name of names.slice(1, 5)) assert.ok(html.includes(`<a class="file-link" href="${download(name)}">`), name);
   assert.match(html, /Version 0\.2\.6, released <time datetime="2026-11-29">November 29, 2026<\/time>/);
   assert.ok(html.includes('href="/releases/#v0.2.6"'), "it links the release's notes");
   assert.doesNotMatch(html, /%%|<!--(?:download|install|verify)-/);
   assert.equal(formatSize(153725432), "154 MB");
+  // A file GitHub reports no size for is still offered, without one.
+  const unsized = { ...release, assets: release.assets.map((asset) => asset.name === "Cagents-arm64.dmg" ? { ...asset, size: undefined } : asset) };
+  assert.ok(render(unsized).includes(`href="${download("Cagents-arm64.dmg")}">Download the disk image</a>`));
 });
 
 test("the checksum table lists every offered file with GitHub's SHA-256, and its manifests", () => {
@@ -67,28 +68,31 @@ test("the install commands are the installation guide's, the macOS one naming th
   assert.ok(html.includes("sha256sum --strict --check selected-checksums"));
   assert.ok(html.includes("shasum -a 256 -c selected-checksums"));
   assert.match(html, /tag='v0\.2\.6'/);
+  // Each command is its own focusable box, named for screen readers.
+  for (const label of ["Linux install", "macOS install", "Linux check", "macOS check"]) {
+    assert.ok(html.includes(`<pre tabindex="0" role="region" aria-label="${label} command">`), label);
+  }
+});
+
+test("a release still uploading its macOS files keeps the guide's macOS command", () => {
+  const guideTag = /tag='(v\d+\.\d+\.\d+)'/.exec(guide)[1];
+  const later = { ...release, tag_name: "v9.9.9", assets: release.assets.map((asset) => ({ ...asset, name: asset.name.replace("0.2.6", "9.9.9") })) };
+  assert.match(commandsFromGuide(guide, later).mac, /tag='v9\.9\.9'/);
+  const partial = { ...later, assets: later.assets.filter(({ name }) => name !== "install-macos.sh") };
+  assert.ok(commandsFromGuide(guide, partial).mac.includes(`tag='${guideTag}'`));
 });
 
 test("a guide that loses a command fails the build rather than showing none", () => {
-  const scratch = mkdtempSync(join(tmpdir(), "cagents-download-"));
-  try {
-    mkdirSync(join(scratch, "docs"));
-    mkdirSync(join(scratch, "website"));
-    const site = pathToFileURL(join(scratch, "website/"));
-    writeFileSync(join(scratch, "docs/installation.md"), guide.replace("**Install from Terminal.**", "Install from Terminal."));
-    assert.throws(() => installCommands(site, release), /no sh block after "\*\*Install from Terminal\.\*\*"/);
-    writeFileSync(join(scratch, "docs/installation.md"), guide.replace(/tag='v\d+\.\d+\.\d+'/, 'tag="$1"'));
-    assert.throws(() => installCommands(site, release), /no longer pins/);
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  assert.throws(() => commandsFromGuide(guide.replace("**Install from Terminal.**", "Install from Terminal."), release),
+    /no sh block after "\*\*Install from Terminal\.\*\*"/);
+  assert.throws(() => commandsFromGuide(guide.replace(/tag='v\d+\.\d+\.\d+'/, 'tag="$1"'), release), /no longer pins/);
 });
 
 test("without a readable release, the page links to the guides and names no version or file", () => {
   const html = render(null);
-  assert.doesNotMatch(html.replace(/<pre>[\s\S]*?<\/pre>/g, ""), /releases\/download\//);
+  assert.doesNotMatch(html.replace(/<pre[\s\S]*?<\/pre>/g, ""), /releases\/download\//);
   // The guide's macOS command names its own release; nothing else does.
-  const text = html.replace(/<pre>[\s\S]*?<\/pre>|<svg[\s\S]*?<\/svg>|<script[\s\S]*?<\/script>/g, "").replace(/<[^>]*>/g, " ");
+  const text = html.replace(/<pre[\s\S]*?<\/pre>|<svg[\s\S]*?<\/svg>|<script[\s\S]*?<\/script>/g, "").replace(/<[^>]*>/g, " ");
   assert.doesNotMatch(text, /\bv?\d+\.\d+\.\d+\b/);
   assert.match(html, /<a class="button primary" href="[^"]+installation\.md#install-with-the-verified-installer">Install steps<\/a>/);
   assert.ok(html.includes("curl -fsSLO https://github.com/CarsonBurke/cagents/releases/latest/download/SHA256SUMS\n"));

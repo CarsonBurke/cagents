@@ -2172,12 +2172,22 @@ pre {
 }
 
 /* Commands keep their lines: a wrapped shell line reads as two. */
-.command pre {
+.code-block {
   position: relative;
+  min-width: 0;
+}
+
+.code-block pre {
   overflow-x: auto;
   border: 1px solid var(--line);
   white-space: pre;
   overflow-wrap: normal;
+}
+
+/* The copy button holds the box's top-right corner; the first line starts
+   beneath it so no line scrolls under it. */
+.code-block:has(.copy-button) pre {
+  padding-top: 3rem;
 }
 
 .copy-button {
@@ -2196,10 +2206,6 @@ pre {
 
 .copy-button:hover {
   background: var(--surface-raised);
-}
-
-.command:has(.copy-button) pre {
-  padding-right: 5.5rem;
 }
 
 .checksum-table table {
