@@ -14,6 +14,13 @@ records what it saw and what each step answered.
 
 With URL "-" it only lists the targets, as the person's connection does to
 find the other agents' pages. It needs nothing beyond the standard library.
+
+It also opens a confirm() dialog in the page and records whether the
+connection hears of it, whether the page's script waits for it, and what
+answering it with Page.handleJavaScriptDialog returns to the page. With
+DIALOG_HOLD set, the dialog stays open that many seconds first, and OUT.dialog
+exists meanwhile, so a screenshot can show whether anything appeared on the
+person's desktop.
 """
 
 import base64
@@ -107,6 +114,50 @@ class Connection:
             self.events.append(message)
 
 
+def dialog(connection, session, out):
+    """Opens a confirm() dialog in the page and answers it, as an agent would."""
+    result = {"enabled": "error" not in connection.call("Page.enable", {}, session)}
+    connection.call(
+        "Runtime.evaluate",
+        {"expression": "setTimeout(() => { window.answer = confirm('Agent dialog'); }); 1"},
+        session,
+    )
+    opening = None
+    connection.socket.settimeout(5)
+    try:
+        while opening is None:
+            event = connection.receive_text()
+            if event.get("method") == "Page.javascriptDialogOpening":
+                opening = event["params"]
+            else:
+                connection.events.append(event)
+    except OSError as error:
+        result["opening_error"] = str(error)
+    result["opening"] = opening and {key: opening.get(key) for key in ("type", "message")}
+    # While a dialog is open, the page's script waits for it, so this is
+    # answered only once the dialog is.
+    connection.socket.settimeout(3)
+    try:
+        connection.call("Runtime.evaluate", {"expression": "1"}, session)
+        result["page_answered_while_open"] = True
+    except OSError:
+        result["page_answered_while_open"] = False
+    hold = float(os.environ.get("DIALOG_HOLD", "0"))
+    if hold:
+        open(f"{out}.dialog", "w").close()
+        time.sleep(hold)
+    connection.socket.settimeout(10)
+    handled = connection.call("Page.handleJavaScriptDialog", {"accept": True}, session)
+    result["handled"] = handled.get("error", {}).get("message", "handled")
+    if hold:
+        os.remove(f"{out}.dialog")
+    answer = connection.call(
+        "Runtime.evaluate", {"expression": "String(window.answer)", "returnByValue": True}, session
+    )
+    result["answer"] = answer.get("result", {}).get("result", {}).get("value")
+    return result
+
+
 def main():
     out, url, text, *foreign = sys.argv[1:]
     record = {}
@@ -155,6 +206,7 @@ def main():
         shot = connection.call("Page.captureScreenshot", {"format": "png"}, session)
         with open(f"{out}.png", "wb") as image:
             image.write(base64.b64decode(shot["result"]["data"]))
+        record["dialog"] = dialog(connection, session, out)
         record["clipboard"] = connection.call(
             "Input.dispatchKeyEvent",
             {"type": "keyDown", "key": "c", "commands": ["copy"]},
