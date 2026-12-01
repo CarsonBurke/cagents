@@ -13,6 +13,8 @@ was sent and the state of the permissions a site may be granted, links to
 form for autofill and saved passwords to fill. A page at /pane/N fills the
 pane with its number on a colour of its own and links, in a new window, to
 /pane/N+1, so a chain of panes shows at a glance which page each pane draws.
+The page at /clipboard has text fields to copy, cut and paste between: on the
+page itself and in two sandboxed frames that run no scripts.
 It serves nothing but these invented pages.
 """
 
@@ -41,6 +43,39 @@ box-sizing: border-box; background: {colour}; border: 6px solid #333">
 """
 
 
+# A field that pastes, and one to copy or cut from, inside a frame.
+FRAME_FIELDS = """<textarea style='font: 22px sans-serif; width: 92%; height: 44px'
+placeholder='Paste here'></textarea>
+<textarea style='font: 22px sans-serif; width: 92%; height: 44px'>{text}</textarea>"""
+
+# Text fields on the page, in a frame that runs no scripts, and in a frame
+# that runs none either although its parent reached into it, which gives
+# that frame's document a script context of its own. Tab moves through them
+# in that order, each frame's paste field before its copy field.
+CLIPBOARD_PAGE = f"""<!doctype html>
+<html><head><title>Clipboard</title></head>
+<body style="font: 22px sans-serif; margin: 16px">
+<p style="margin: 0 0 8px">The page</p>
+<textarea id="page-copy" autofocus style="font: 22px sans-serif; width: 92%; height: 44px"
+>Copied from the page</textarea>
+<textarea style="font: 22px sans-serif; width: 92%; height: 44px"
+placeholder="Paste here"></textarea>
+<textarea style="font: 22px sans-serif; width: 92%; height: 44px"
+placeholder="Paste here"></textarea>
+<p style="margin: 12px 0 8px">A sandboxed frame that runs no scripts</p>
+<iframe sandbox style="width: 92%; height: 130px; border: 3px solid #b55"
+srcdoc="{html.escape(FRAME_FIELDS.format(text="Cut from the sandboxed frame"))}"></iframe>
+<p style="margin: 12px 0 8px">A frame its parent reached into, which runs no scripts</p>
+<iframe id="reached" sandbox="allow-same-origin" style="width: 92%; height: 130px; border: 3px solid #55b"
+srcdoc="{html.escape(FRAME_FIELDS.format(text="Copied from the reached frame"))}"></iframe>
+<script>
+const reached = document.getElementById("reached");
+reached.addEventListener("load", () => reached.contentDocument.body.dataset.reached = "yes");
+</script>
+</body></html>
+"""
+
+
 class Pages(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         cookie = self.headers.get("Cookie", "")
@@ -49,6 +84,9 @@ class Pages(http.server.BaseHTTPRequestHandler):
         number = self.path.removeprefix("/pane/")
         if number != self.path and number.isdigit() and 0 < int(number) < 1000:
             self.respond(numbered_pane(int(number)).encode())
+            return
+        if self.path == "/clipboard":
+            self.respond(CLIPBOARD_PAGE.encode())
             return
         path = html.escape(self.path)
         body = f"""<!doctype html>

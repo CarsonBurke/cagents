@@ -6,7 +6,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     os::fd::{AsFd, OwnedFd},
     sync::{
         Arc, Mutex, OnceLock,
@@ -69,10 +69,16 @@ struct Pane {
     /// When the person last pressed a button or key in the pane. A click
     /// reaches the page before the UI says the pane has focus.
     last_press: Option<Instant>,
+    /// When the person last pressed a button, or a key other than a
+    /// modifier or clipboard key, which may have moved the page's focus.
+    last_focus_input: Option<Instant>,
     /// The text field each frame reports focused, by frame identifier.
     fields: HashMap<String, Field>,
     /// The frame whose field has the page's focus.
     field_frame: Option<String>,
+    /// The frames running the clipboard script, by identifier. Those that
+    /// run no scripts have their copies and pastes done here instead.
+    guarded: HashSet<String>,
     /// The agent profile it runs in; `None` for the person's.
     profile: Option<Profile>,
     /// An agent drives it: see [`Request::SetDriven`]. An agent's pane
@@ -92,6 +98,9 @@ struct Held {
     /// The hold's last extension: a release posted for an earlier one is
     /// stale.
     generation: u64,
+    /// Until when it waits for the page's focus to settle, which a paste
+    /// finishing meanwhile doesn't cut short.
+    settles: Option<Instant>,
 }
 
 /// How long keys wait for the page to start pasting after the paste key,
@@ -107,10 +116,20 @@ const PASTE_KEY_VALID: Duration = Duration::from_secs(2);
 /// UI's focus is on its way.
 const PRESS_FOCUSES: Duration = Duration::from_secs(1);
 
-/// A paste a frame started, which its renderer finishes with the text.
+/// How long the page takes to say which frame a key or click focused. A
+/// clipboard key waits that long after one, so it is done for the frame
+/// that has the focus rather than for the one that had it. This is a
+/// time, not a confirmation: a renderer slower than this to report the
+/// focus, or a page's script moving it without a key or click, leaves the
+/// key decided by the focus the browser last heard of.
+const FOCUS_SETTLES_MS: i64 = 150;
+const FOCUS_SETTLES: Duration = Duration::from_millis(FOCUS_SETTLES_MS as u64);
+
+/// A paste a frame started, which its renderer finishes with the text, or,
+/// without a token, one done here for a frame without the clipboard script.
 struct PendingPaste {
     frame: String,
-    token: i32,
+    token: Option<i32>,
 }
 
 /// The text field that has a page's focus.
@@ -485,7 +504,53 @@ pub fn handle(request: Option<Request>) {
             let Some(browser) = browser_host(pane) else {
                 return;
             };
-            let paste_key = pressed && pastes(&translated.events, modifiers);
+            let clipboard_key = pressed
+                .then(|| clipboard_key(&translated.events, modifiers))
+                .flatten();
+            let settling = pressed
+                && with_host(|host| {
+                    let state = host.panes.get_mut(&pane)?;
+                    let settling = state
+                        .last_focus_input
+                        .is_some_and(|at| at.elapsed() < FOCUS_SETTLES);
+                    if clipboard_key.is_none() && !modifier(&translated.events) {
+                        state.last_focus_input = Some(Instant::now());
+                    }
+                    Some(settling)
+                })
+                .unwrap_or(false);
+            if clipboard_key.is_some() && settling {
+                hold(pane, FOCUS_SETTLES_MS, false);
+                with_host(|host| {
+                    if let Some(held) = host
+                        .panes
+                        .get_mut(&pane)
+                        .and_then(|state| state.held.as_mut())
+                    {
+                        held.settles = Some(Instant::now() + FOCUS_SETTLES);
+                    }
+                });
+                handle(Some(Request::Key {
+                    pane,
+                    pressed,
+                    key,
+                    code,
+                    location,
+                    modifiers,
+                    repeat,
+                }));
+                return;
+            }
+            // A frame without the clipboard script would copy into, and paste
+            // from, Chromium's own clipboard, which every page shares.
+            if let Some((key, _)) = clipboard_key
+                && let Some(frame) = unguarded_focus(pane)
+            {
+                unguarded_clipboard(pane, &frame, key);
+                return;
+            }
+            // Chromium pastes on the chords alone, not on the Paste key.
+            let paste_key = clipboard_key == Some((ClipboardKey::Paste, false));
             for event in translated.events {
                 browser.send_keyboard_event(Some(&keyboard_event(event)));
             }
@@ -524,12 +589,28 @@ pub fn target_known(pane: PaneId) {
     drop(registration);
 }
 
-/// Whether a key press is one Chromium pastes with on Linux: Ctrl+V, with
-/// Shift for plain text, or Shift+Insert. Chromium decides by the key code
-/// it is sent, which follows the layout, not the key's place.
-fn pastes(events: &[keys::KeyboardEvent], modifiers: wire::Modifiers) -> bool {
+/// What a key press asks of the clipboard, on Linux as Chromium reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardKey {
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// The clipboard command a key press is to Chromium on Linux: Ctrl+C or
+/// Ctrl+Insert copies, Ctrl+X or Shift+Delete cuts, Ctrl+V (with Shift for
+/// plain text) or Shift+Insert pastes, and so, named `true`, do the Copy,
+/// Cut and Paste keys. Chromium decides by the key code it is sent, which
+/// follows the layout, not the key's place.
+fn clipboard_key(
+    events: &[keys::KeyboardEvent],
+    modifiers: wire::Modifiers,
+) -> Option<(ClipboardKey, bool)> {
+    const VKEY_C: i32 = 0x43;
     const VKEY_V: i32 = 0x56;
+    const VKEY_X: i32 = 0x58;
     const VKEY_INSERT: i32 = 0x2D;
+    const VKEY_DELETE: i32 = 0x2E;
     let wire::Modifiers {
         shift,
         control,
@@ -537,15 +618,128 @@ fn pastes(events: &[keys::KeyboardEvent], modifiers: wire::Modifiers) -> bool {
         meta,
         ..
     } = modifiers;
-    let Some(down) = events
+    let down = events
+        .iter()
+        .find(|event| event.kind == KeyKind::RawKeyDown)?;
+    let named = |key: sys::cef_dom_key_t| down.dom_key == key as u32;
+    for (key, command) in [
+        (sys::cef_dom_key_t::CEF_DOM_KEY_COPY, ClipboardKey::Copy),
+        (sys::cef_dom_key_t::CEF_DOM_KEY_CUT, ClipboardKey::Cut),
+        (sys::cef_dom_key_t::CEF_DOM_KEY_PASTE, ClipboardKey::Paste),
+    ] {
+        if named(key) {
+            return Some((command, true));
+        }
+    }
+    if alt || meta {
+        return None;
+    }
+    let command = match (control, shift, down.windows_key_code) {
+        (true, _, VKEY_V) | (false, true, VKEY_INSERT) => ClipboardKey::Paste,
+        (true, false, VKEY_C) | (true, false, VKEY_INSERT) => ClipboardKey::Copy,
+        (true, false, VKEY_X) | (false, true, VKEY_DELETE) => ClipboardKey::Cut,
+        _ => return None,
+    };
+    Some((command, false))
+}
+
+/// Whether a key press is a modifier's, which moves no focus.
+fn modifier(events: &[keys::KeyboardEvent]) -> bool {
+    const SHIFT: i32 = 0x10;
+    const CONTROL: i32 = 0x11;
+    const ALT: i32 = 0x12;
+    const CAPS_LOCK: i32 = 0x14;
+    const LEFT_META: i32 = 0x5B;
+    const RIGHT_META: i32 = 0x5C;
+    const LEFT_SHIFT: i32 = 0xA0;
+    const RIGHT_ALT: i32 = 0xA5;
+    const NUM_LOCK: i32 = 0x90;
+    const SCROLL_LOCK: i32 = 0x91;
+    const ALT_GRAPH: i32 = 0xE1;
+    events
         .iter()
         .find(|event| event.kind == KeyKind::RawKeyDown)
-    else {
-        return false;
-    };
-    !alt && !meta
-        && ((control && down.windows_key_code == VKEY_V)
-            || (shift && !control && down.windows_key_code == VKEY_INSERT))
+        .is_some_and(|down| {
+            matches!(
+                down.windows_key_code,
+                SHIFT | CONTROL | ALT | CAPS_LOCK | LEFT_META | RIGHT_META | LEFT_SHIFT
+                    ..=RIGHT_ALT | NUM_LOCK | SCROLL_LOCK | ALT_GRAPH
+            )
+        })
+}
+
+/// The focused frame of `pane`, if it runs no clipboard script.
+fn unguarded_focus(pane: PaneId) -> Option<Frame> {
+    // Without a focused frame, keys go to the main frame, as copies are
+    // judged by in `frame_focused`.
+    let browser = browser(pane)?;
+    let frame = browser.focused_frame().or_else(|| browser.main_frame())?;
+    let identifier = CefString::from(&frame.identifier()).to_string();
+    let guarded = with_host(|host| {
+        host.panes
+            .get(&pane)
+            .is_none_or(|state| state.guarded.contains(&identifier))
+    });
+    (!guarded).then_some(frame)
+}
+
+/// Does a clipboard key's work for a frame without the clipboard script: its
+/// renderer copies the selection to the system clipboard, and a paste
+/// types the system clipboard's text into its focused field. Chromium's own
+/// clipboard is never read or written.
+fn unguarded_clipboard(pane: PaneId, frame: &Frame, key: ClipboardKey) {
+    // An agent's pane is no place for the person's clipboard.
+    if driven(pane) {
+        return;
+    }
+    let identifier = CefString::from(&frame.identifier()).to_string();
+    match key {
+        ClipboardKey::Copy | ClipboardKey::Cut => {
+            let Some(mut message) = process_message_create(Some(&CefString::from(
+                crate::render::COPY_SELECTION_MESSAGE,
+            ))) else {
+                return;
+            };
+            if let Some(arguments) = message.argument_list() {
+                arguments.set_bool(0, (key == ClipboardKey::Cut).into());
+            }
+            frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
+        }
+        ClipboardKey::Paste => {
+            // Typed into what has the focus, which takes it only if it is
+            // a field.
+            let id = with_host(|host| {
+                let id = next_request(host);
+                let state = host.panes.get_mut(&pane)?;
+                state.pastes.insert(
+                    id,
+                    PendingPaste {
+                        frame: identifier,
+                        token: None,
+                    },
+                );
+                Some(id)
+            });
+            if let Some(id) = id {
+                hold(pane, PASTE_FINISH_WAIT_MS, false);
+                send(Event::ClipboardRead { pane, id }, Vec::new());
+            }
+        }
+    }
+}
+
+/// Whether a frame of `pane` runs the clipboard script, as its renderer
+/// says.
+pub fn guarded(pane: PaneId, frame: String, guarded: bool) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            if guarded {
+                state.guarded.insert(frame);
+            } else {
+                state.guarded.remove(&frame);
+            }
+        }
+    });
 }
 
 fn forget_old_paste_keys(keys: &mut VecDeque<Instant>) {
@@ -596,6 +790,7 @@ fn hold(pane: PaneId, wait_ms: i64, extend: bool) {
                 state.held = Some(Held {
                     keys: Vec::new(),
                     generation,
+                    settles: None,
                 });
             }
         }
@@ -614,6 +809,14 @@ pub fn release_held(pane: PaneId, generation: Option<u64>) {
         let state = host.panes.get_mut(&pane)?;
         match (&state.held, generation) {
             (Some(held), Some(generation)) if held.generation != generation => None,
+            // A paste finished while a key waits for the focus to settle:
+            // the rest waits that out.
+            (Some(held), None) if held.settles.is_some_and(|settles| Instant::now() < settles) => {
+                let left = held.settles?.saturating_duration_since(Instant::now());
+                let mut task = client::release_task(pane, held.generation);
+                post_delayed_task(ThreadId::UI, Some(&mut task), left.as_millis() as i64 + 1);
+                None
+            }
             _ => state.held.take(),
         }
     });
@@ -696,6 +899,7 @@ fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
         let state = host.panes.get_mut(&pane)?;
         if matches!(action, Pointer::Press { .. }) {
             state.last_press = Some(Instant::now());
+            state.last_focus_input = state.last_press;
         }
         let (x, y) = view_point(state, x, y);
         let input = &mut state.input;
@@ -942,8 +1146,10 @@ fn open(
                 held: None,
                 paste_keys: VecDeque::new(),
                 last_press: None,
+                last_focus_input: None,
                 fields: HashMap::new(),
                 field_frame: None,
+                guarded: HashSet::new(),
                 driven: profile.is_some(),
                 profile: profile.clone(),
                 devtools: None,
@@ -1259,6 +1465,8 @@ fn frame_focused(pane: PaneId, frame: &Frame) -> bool {
 pub fn frame_detached(pane: PaneId, frame: &Frame) {
     let identifier = CefString::from(&frame.identifier()).to_string();
     let had_field = with_host(|host| {
+        // A frame kept for going back keeps its script, so it stays
+        // guarded: its context, released when it goes for good, says so.
         host.panes
             .get(&pane)
             .is_some_and(|state| state.fields.contains_key(&identifier))
@@ -1326,7 +1534,13 @@ pub fn paste_requested(pane: PaneId, frame: String, token: i32) {
             eprintln!("cagents-browser: ignored a paste without a paste key");
             return None;
         }
-        state.pastes.insert(id, PendingPaste { frame, token });
+        state.pastes.insert(
+            id,
+            PendingPaste {
+                frame,
+                token: Some(token),
+            },
+        );
         Some(id)
     });
     if let Some(id) = id {
@@ -1343,6 +1557,19 @@ fn paste(pane: PaneId, id: u64, text: Option<String>) {
     let Some(pending) = with_host(|host| host.panes.get_mut(&pane)?.pastes.remove(&id)) else {
         return;
     };
+    // An agent took the pane back while the text was on its way.
+    let text = text.filter(|_| !driven(pane));
+    let Some(token) = pending.token else {
+        // Typed where the paste began, if the focus is still there.
+        let focused = browser(pane)
+            .and_then(|browser| browser.focused_frame())
+            .is_some_and(|frame| CefString::from(&frame.identifier()).to_string() == pending.frame);
+        if let (true, Some(text), Some(host)) = (focused, text, browser_host(pane)) {
+            host.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&NO_RANGE), 0);
+        }
+        pasted(pane);
+        return;
+    };
     let frame = browser(pane).and_then(|browser| {
         browser.frame_by_identifier(Some(&CefString::from(pending.frame.as_str())))
     });
@@ -1353,7 +1580,7 @@ fn paste(pane: PaneId, id: u64, text: Option<String>) {
         return;
     };
     if let Some(arguments) = message.argument_list() {
-        arguments.set_int(0, pending.token);
+        arguments.set_int(0, token);
         match text {
             Some(text) => arguments.set_string(1, Some(&CefString::from(text.as_str()))),
             None => arguments.set_null(1),

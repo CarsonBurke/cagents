@@ -11,17 +11,17 @@
 #   export CAGENTS_EVIDENCE_REMOTE=fw16          # from a cagents session
 #   scripts/native-evidence build after . --cef
 #   scripts/native-evidence start after --width 1600 --height 900
-#   tests/fixtures/agent-browser-scene.sh live
+#   tests/fixtures/agent-browser-scene.sh live          # or live /clipboard
 #   tests/fixtures/agent-browser-scene.sh agent cy /check 8
 #   tests/fixtures/agent-browser-scene.sh drive dee /pane/1 "Typed by dee"
 #   tests/fixtures/agent-browser-scene.sh requests
 #   tests/fixtures/agent-browser-scene.sh stop
 #   scripts/native-evidence stop
 #
-# `live` starts the page server, opens the fixture's project, starts a channel
-# named "Agent pages", shows it and, in it, the terminal agent bea, whose first
-# turn opens /set: a page that signs bea's profile in with a cookie. It waits for
-# the page to load. `agent NAME PATH [COUNT]` starts another agent in the
+# `live [PATH]` starts the page server, opens the fixture's project, starts a
+# channel named "Agent pages", shows it and, in it, the terminal agent bea,
+# whose first turn opens PATH, by default /set: a page that signs bea's profile
+# in with a cookie. It waits for the page to load. `agent NAME PATH [COUNT]` starts another agent in the
 # channel that opens PATH COUNT times (default 1); 8 is all an agent may have
 # open, so a popup from its pages is refused. `requests` prints what the
 # server saw, `url PATH` the address of a page, for opening one as the person.
@@ -30,7 +30,15 @@
 # PATH with Target.createTarget, types TEXT into the page and screenshots it,
 # and tries to attach to every page the person's endpoint lists, which are
 # the other agents'. It prints what the agent saw and was answered, and copies
-# the page's own screenshot to drive-NAME.png here.
+# the page's own screenshot to drive-NAME.png here. It also has the page open
+# a confirm() dialog, which the agent answers; with DIALOG_HOLD=SECONDS the
+# dialog stays open that long and is shot as dialog-NAME meanwhile.
+# `clipboard [X,Y]`, after `live /clipboard`, takes the page over from bea,
+# clicks the page's first field (at X,Y in the window if given) and, as
+# the person, with the keyboard, cuts the text of the frame that runs no
+# scripts and pastes it on the page, copies the page's text and pastes it in
+# that frame, then copies the text of the frame its parent reached into and
+# pastes it on the page. Each paste should show what was copied last.
 # `serve` only starts the server and prints its address, for pages the
 # person opens. `stop` stops the server, which stops itself after 30 minutes
 # anyway.
@@ -137,17 +145,25 @@ drive_agent() {
     in_fixture 'out=$pages/drive-$1
         {
             printf "BU_CDP_WS=\$(%q browser endpoint) || exit\n" "$2"
-            printf "export BU_CDP_WS\n"
+            printf "export BU_CDP_WS DIALOG_HOLD=%q\n" "$5"
             printf "exec python3 -I %q %q %q %q" "$pages/drive.py" "$out" "$3" "$4"
-            shift 4
+            shift 5
             printf " %q" "$@"
             printf "\n"
         } >"$out.sh"
         printf "bash %q\n" "$out.sh" >"$CLAUDE_CONFIG_DIR/fixture-run-once"' \
-        "$name" "$cagents" "$url" "$3" $foreign
+        "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" $foreign
     evidence cli --json agent spawn --provider claude --surface terminal \
         --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
         --channel "$channel" --name "$name" "Drive $2" >/dev/null
+    if [ "${DIALOG_HOLD:-0}" != 0 ]; then
+        dialog_open() { in_fixture '[ -e "$pages/drive-$1.dialog" ]' "$name" >/dev/null 2>&1; }
+        if await dialog_open; then
+            evidence shot "dialog-$name" >/dev/null
+        else
+            echo "agent-browser-scene: $name's page opened no dialog" >&2
+        fi
+    fi
     driven() { in_fixture '[ -s "$pages/drive-$1.json" ]' "$name" >/dev/null 2>&1; }
     await driven || {
         echo "agent-browser-scene: $name did not finish driving its pane" >&2
@@ -195,11 +211,40 @@ live)
         sleep 2
     done
     [ "$shown" = true ] || { echo "agent-browser-scene: could not show the channel" >&2; exit 1; }
-    start_agent bea /set
-    # bea's page sits beside its pane, in view: wait for it to sign in.
-    signed_in() { [ "$(requests_for /set)" -ge 1 ]; }
-    await signed_in || { echo "agent-browser-scene: bea's page did not load" >&2; exit 1; }
+    path=${2:-/set}
+    start_agent bea "$path"
+    # bea's page sits beside its pane, in view: wait for it to load.
+    loaded() { [ "$(requests_for "$path")" -ge 1 ]; }
+    await loaded || { echo "agent-browser-scene: bea's page did not load" >&2; exit 1; }
     echo "$channel"
+    ;;
+clipboard)
+    taken=false
+    for _ in $(seq 10); do
+        # The reader may split the button's label into words.
+        for label in 'Take over this page from bea' 'Take over' 'Take'; do
+            clicked=$(evidence drive click "$label" 2>&1) && { taken=true; break 2; }
+        done
+        sleep 2
+    done
+    [ "$taken" = true ] || {
+        echo "agent-browser-scene: could not take the page over: $clicked" >&2
+        exit 1
+    }
+    sleep 1
+    # Tab order: the page's copy field and two paste fields, then each
+    # frame's paste field and copy field.
+    keys() { evidence drive key "$@" >/dev/null && sleep 0.5; }
+    # The screen reader may not see into the page: a point can be given.
+    evidence drive click "${2:-Copied from the page}" >/dev/null
+    sleep 0.5
+    keys Tab Tab Tab Tab ctrl+a ctrl+x
+    keys shift+Tab shift+Tab ctrl+v
+    keys shift+Tab shift+Tab ctrl+a ctrl+c
+    keys Tab Tab Tab ctrl+v
+    keys Tab Tab Tab ctrl+a ctrl+c
+    keys shift+Tab shift+Tab shift+Tab shift+Tab shift+Tab ctrl+v
+    sleep 1
     ;;
 agent)
     [ "$#" -ge 3 ] || { echo "usage: $0 agent NAME PATH [COUNT]" >&2; exit 2; }
@@ -219,7 +264,7 @@ stop)
     stop_server
     ;;
 *)
-    echo "usage: $0 serve | live | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
+    echo "usage: $0 serve | live [PATH] | clipboard [X,Y] | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
     exit 2
     ;;
 esac

@@ -122,6 +122,7 @@ pub(super) fn inspects(method: &str) -> bool {
         "Input.dispatchKeyEvent"
             | "Input.dispatchMouseEvent"
             | "Input.emulateTouchFromMouseEvent"
+            | "Page.navigate"
             | "DOM.setFileInputFiles"
             | "Page.handleFileChooser"
             | "Input.dispatchDragEvent"
@@ -168,6 +169,22 @@ pub(super) fn page_command(method: &str, params: &Value, directory: Option<&Path
             return refuse(format!(
                 "{method} sets a mode for the whole browser; it is not available to agents"
             ));
+        }
+        // An agent's pane opens what `cagents browser open` opens. Chromium
+        // shows the window's navigation check only the address inside
+        // `view-source:`, so the source view is refused here. A `blob:`
+        // address is the window's to judge, by the page it replaces.
+        "Page.navigate" => {
+            if let Some(url) = params.get("url").and_then(Value::as_str) {
+                let Ok(url) = url::Url::parse(url) else {
+                    return refuse(format!("{url:?} is not an address"));
+                };
+                if url.scheme() != "blob"
+                    && let Some(refusal) = crate::browser_agent::refused_url(&url)
+                {
+                    return refuse(refusal);
+                }
+            }
         }
         "Page.setDownloadBehavior" => {
             return refuse("Downloads are not available in agent browser panes yet");
@@ -339,6 +356,37 @@ mod tests {
 
     fn decide(method: &str, params: Value) -> Verdict {
         page_command(method, &params, None)
+    }
+
+    #[test]
+    fn a_page_navigates_only_to_the_web() {
+        for url in [
+            "https://example.com/",
+            "data:text/html,x",
+            "about:blank",
+            "blob:https://example.com/0f1e",
+        ] {
+            assert_eq!(
+                decide("Page.navigate", json!({"url": url})),
+                Verdict::Forward,
+                "{url}"
+            );
+        }
+        for url in [
+            "view-source:https://example.com/",
+            "file:///etc/passwd",
+            "chrome://settings",
+            "devtools://devtools/bundled/inspector.html",
+            "not an address",
+        ] {
+            assert!(
+                matches!(
+                    decide("Page.navigate", json!({"url": url})),
+                    Verdict::Refuse(_)
+                ),
+                "{url}"
+            );
+        }
     }
 
     #[test]

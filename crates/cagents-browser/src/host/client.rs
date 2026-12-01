@@ -628,6 +628,9 @@ wrap_client! {
                     host::focused_field(pane, CefString::from(&frame.identifier()).to_string(), field);
                 }
                 render::PASTED_MESSAGE => host::pasted(pane),
+                render::GUARDED_MESSAGE => {
+                    host::guarded(pane, CefString::from(&frame.identifier()).to_string(), arguments.bool(0) == 1);
+                }
                 render::COPY_MESSAGE if arguments.get_type(0) == ValueType::STRING => {
                     host::copied(pane, frame, CefString::from(&arguments.string(0)).to_string());
                 }

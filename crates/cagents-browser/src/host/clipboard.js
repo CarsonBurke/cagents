@@ -255,8 +255,30 @@
     });
   }
 
+  // Whether this window's document runs listeners, these included. One that
+  // may not run scripts, such as a sandboxed frame without allow-scripts
+  // that its parent reached into, or a document that replaced such a
+  // frame's first one in the same window, runs none; the browser then does
+  // its copies and pastes instead. The renderer asks again as the document
+  // or its focus changes.
+  const EventTargetClass = EventTarget;
+  const EventClass = Event;
+  const live = () => {
+    let ran = false;
+    const probe = new EventTargetClass();
+    apply(addListener, probe, [
+      'probe',
+      () => {
+        ran = true;
+      },
+    ]);
+    apply(dispatch, probe, [new EventClass('probe')]);
+    return ran;
+  };
+  if (!live()) return null;
+
   // Finishes a paste with the system clipboard's text, or null for none.
-  return function finishPaste(token, text) {
+  const finishPaste = function (token, text) {
     const paste = pastes[token];
     delete pastes[token];
     if (!paste || typeof text !== 'string' || !get(paste.target, isConnected)) return;
@@ -273,4 +295,6 @@
       apply(execCommand, currentDocument(), ['insertText', false, text]);
     }
   };
+  defineProperty(finishPaste, 'live', { value: live });
+  return finishPaste;
 })
