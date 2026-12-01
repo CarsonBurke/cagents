@@ -246,10 +246,11 @@ exit {0 if window else 1}''')
         self.assertEqual((self.home / "upgrade").read_text(), f"daemon upgrade --version {VERSION}\n")
         self.assertEqual(self.opens.read_text(), f"{self.app}\n")
         # Only a window of this installation's releases keeps Cagents from opening.
-        windows = re.compile(self.windows.read_text())
-        self.assertTrue(windows.search(f"{self.prefix}/versions/{VERSION}/bin/cagents-ui --window main"))
-        self.assertTrue(windows.search(f"{self.prefix}/versions/9.9.8/bin/cagents-ui"))
-        self.assertFalse(windows.search(f"{self.prefix}/versions/{VERSION}/bin/cagentsd"))
+        # The launcher runs a window from its real path.
+        windows, prefix = re.compile(self.windows.read_text()), self.prefix.resolve()
+        self.assertTrue(windows.search(f"{prefix}/versions/{VERSION}/bin/cagents-ui --window main"))
+        self.assertTrue(windows.search(f"{prefix}/versions/9.9.8/bin/cagents-ui"))
+        self.assertFalse(windows.search(f"{prefix}/versions/{VERSION}/bin/cagentsd"))
         self.assertFalse(windows.search(f"{self.home}/src/target/dev-runtime/cagents-ui"))
 
     def test_update_that_reopened_its_windows_opens_no_other(self):
@@ -313,6 +314,7 @@ printf '%s\\n' "$*" "$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" > "$HOME/installed"'
                 else:
                     self.assertEqual(command.returncode, 1)
                     self.assertIn("The daemon is still running, so nothing was changed.", command.stdout)
+                    self.assertIn("open Cagents again; it runs the installer for you.", command.stdout)
                     self.assertFalse(self.opens.exists())
                 self.launched.unlink(missing_ok=True)
                 (self.home / "stops").unlink()
