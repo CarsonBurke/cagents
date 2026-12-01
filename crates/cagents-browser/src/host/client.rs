@@ -138,31 +138,6 @@ pub fn quit_task() -> Task {
     })
 }
 
-/// A dialog callback the loop lets go of when it runs the task.
-#[derive(Clone)]
-struct Release(Arc<Mutex<Option<JsdialogCallback>>>);
-
-wrap_task! {
-    struct ReleaseBuilder {
-        release: Release,
-    }
-
-    impl Task {
-        fn execute(&self) {
-            let callback = self.release.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            drop(callback);
-        }
-    }
-}
-
-/// Lets go of a dialog callback from the message loop rather than from
-/// inside a dialog handler's call: releasing one CEF hasn't run runs it,
-/// which calls back into that handler.
-pub fn drop_later(callback: JsdialogCallback) {
-    let mut task = ReleaseBuilder::new(Release(Arc::new(Mutex::new(Some(callback)))));
-    post_task(ThreadId::UI, Some(&mut task));
-}
-
 /// Which pane a handler serves, and whether it runs in an agent's profile.
 #[derive(Clone, Copy)]
 struct Pane(PaneId, bool);

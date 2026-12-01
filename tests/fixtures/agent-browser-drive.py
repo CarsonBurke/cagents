@@ -150,11 +150,12 @@ def open_dialog(connection, session, call, name):
     """Has the page run `call`, a dialog, after a frame shows that it is
     about to, keeping its answer as window[name]. It answers the
     Page.javascriptDialogOpening the connection heard, or an error."""
+    opened, returned = json.dumps(f"{call} is open"), json.dumps(f"{call} returned ")
     connection.call(
         "Runtime.evaluate",
         {
-            "expression": f"{SHOW} show('{call} is open'); setTimeout(() => {{"
-            f" window.{name} = {call}; show('{call} returned ' + window.{name}); }}, 300); 1"
+            "expression": f"{SHOW} show({opened}); setTimeout(() => {{"
+            f" window.{name} = {call}; show({returned} + window.{name}); }}, 300); 1"
         },
         session,
     )
@@ -177,19 +178,23 @@ def read(connection, session, name):
     return answer.get("result", {}).get("result", {}).get("value")
 
 
+def answers(connection, session):
+    """Whether the page answers while a dialog is open. Its script waits for
+    a dialog that is, so it is answered only once the dialog is."""
+    connection.socket.settimeout(3)
+    try:
+        connection.call("Runtime.evaluate", {"expression": "1"}, session)
+        return True
+    except OSError:
+        return False
+
+
 def dialog(connection, session, out):
     """Opens a confirm() and then a prompt() dialog in the page and answers
     them, as an agent would."""
     result = {"enabled": "error" not in connection.call("Page.enable", {}, session)}
     result["opening"] = open_dialog(connection, session, "confirm('Agent dialog')", "answer")
-    # While a dialog is open, the page's script waits for it, so this is
-    # answered only once the dialog is.
-    connection.socket.settimeout(3)
-    try:
-        connection.call("Runtime.evaluate", {"expression": "1"}, session)
-        result["page_answered_while_open"] = True
-    except OSError:
-        result["page_answered_while_open"] = False
+    result["page_answered_while_open"] = answers(connection, session)
     hold = float(os.environ.get("DIALOG_HOLD", "0"))
     if hold:
         open(f"{out}.dialog", "w").close()
@@ -217,6 +222,8 @@ def dropped_dialog(connection, session, target):
     waiting is dismissed once it goes. It answers the new connection, and
     what it read."""
     opening = open_dialog(connection, session, "confirm('Left waiting')", "dropped")
+    # Unanswered, the dialog keeps the page waiting while the agent is here.
+    waited = not answers(connection, session)
     connection.socket.close()
     time.sleep(3)
     connection = Connection(os.environ["BU_CDP_WS"])
@@ -227,7 +234,7 @@ def dropped_dialog(connection, session, target):
         answer = read(connection, session, "dropped")
     except OSError as error:
         answer = f"no answer: {error}"
-    return connection, {"opening": opening, "answer": answer}
+    return connection, session, {"opening": opening, "waited": waited, "answer": answer}
 
 
 def plant(connection, session):
@@ -476,6 +483,7 @@ def main():
         with open(f"{out}.png", "wb") as image:
             image.write(base64.b64decode(shot["result"]["data"]))
         record["dialog"] = dialog(connection, session, out)
+        connection, session, record["dropped_dialog"] = dropped_dialog(connection, session, target)
         if os.environ.get("PLANT"):
             record["planted"] = plant(connection, session)
         if os.environ.get("WATCH_SECONDS"):
@@ -487,8 +495,6 @@ def main():
             {"type": "keyDown", "key": "c", "commands": ["copy"]},
             session,
         ).get("error", {}).get("message")
-    if url != "-":
-        connection, record["dropped_dialog"] = dropped_dialog(connection, session, target)
     record["foreign"] = {
         target: connection.call("Target.attachToTarget", {"targetId": target, "flatten": True})
         .get("error", {})
