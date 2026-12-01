@@ -325,6 +325,11 @@ else
     # An idle agent's conversation took it as "Started a run for them".
     prompted='are idle|when they|Arrives'
 fi
+# The stopped case compares revisions that both steer, so either side's row
+# may say any of these.
+case $cases in
+    *' stopped '*) steered='into the|the turn|working on|next step|Handed to|arrives at' ;;
+esac
 # A synthetic Claude's first turn otherwise stays open after its answer.
 printf '%s\n' 3 >"$config/fixture-first-turn-seconds"
 
