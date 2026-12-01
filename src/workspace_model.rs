@@ -1127,13 +1127,8 @@ fn gitdir_line(file: &Path) -> Option<PathBuf> {
 /// the name, so a window opening the same repository replaces a CLI-supplied
 /// name with the one it derived itself.
 pub fn repository_display_name(repository: &Path) -> String {
-    let component = repository.file_name();
-    let checkout = if component.is_some_and(|name| name == ".git") {
-        repository.parent().and_then(Path::file_name)
-    } else {
-        component
-    };
-    checkout
+    primary_checkout(repository)
+        .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| repository.display().to_string())
 }
@@ -1143,7 +1138,10 @@ pub fn repository_display_name(repository: &Path) -> String {
 /// `.git`, and otherwise the key itself, which is a folder project's own
 /// directory. A repository whose Git directory is elsewhere, such as a
 /// submodule's, is named by that directory, since only Git can say where its
-/// checkout is.
+/// checkout is. A bare repository has no checkout, so its key is the folder.
+///
+/// This is how a project is shown wherever a person reads its location; the
+/// key itself is identity, not a label.
 pub fn primary_checkout(repository: &Path) -> &Path {
     match repository.parent() {
         Some(parent) if repository.file_name().is_some_and(|name| name == ".git") => parent,

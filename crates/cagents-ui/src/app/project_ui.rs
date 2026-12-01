@@ -1327,15 +1327,19 @@ impl Cagents {
             .find(|row| row.id == project)?;
         let selected = match worktree {
             Some(id) => Some(row.worktrees.iter().find(|worktree| worktree.id == id)?),
-            None => row.worktrees.first(),
+            None => None,
         };
         Some(Target {
             project,
             worktree,
             repository: row.repository.clone(),
-            path: selected.map_or_else(|| row.repository.clone(), |worktree| worktree.path.clone()),
+            // The project's own commands act on the folder its menu names,
+            // even before its rows are read.
+            path: selected.map_or_else(
+                || row.folder().to_path_buf(),
+                |worktree| worktree.path.clone(),
+            ),
             label: selected
-                .filter(|_| worktree.is_some())
                 .map_or_else(|| row.name.clone(), |worktree| worktree.label().to_owned()),
         })
     }
@@ -2517,7 +2521,11 @@ impl Cagents {
                 widget::column::with_children(vec![
                     design::title("Remove project from cagents?").into(),
                     super::notice_body(&removal.name),
-                    super::notice_detail(removal.repository.display().to_string()),
+                    super::notice_detail(
+                        crate::workspace_model::primary_checkout(&removal.repository)
+                            .display()
+                            .to_string(),
+                    ),
                     super::notice_body(detail),
                     super::notice_detail(match removal.kind {
                         ProjectKind::Folder => format!("Terminals and chats in this folder, including detached sessions, will close. The folder and its files stay {}.", files_stay()),

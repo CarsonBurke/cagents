@@ -554,7 +554,7 @@ fn unowned_operation_notice(report: &WorktreeOperationReport) -> String {
             format!(
                 "Worktree {} in {}",
                 request.branch.as_str(),
-                request.repository.display()
+                crate::workspace_model::primary_checkout(&request.repository).display()
             )
         },
     );

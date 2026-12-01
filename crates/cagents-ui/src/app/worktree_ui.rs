@@ -585,31 +585,9 @@ pub(super) fn card_directory(card: &CardState) -> Option<&Path> {
 }
 
 /// A project's main checkout: its primary worktree, or the folder itself.
-///
-/// A submodule's or a `--separate-git-dir` checkout's repository is a Git
-/// directory kept elsewhere, which names none of its rows. `git worktree
-/// list` names the main checkout first, so the first row is that checkout;
-/// the Git directory itself is never a place to work.
+/// See [`SidebarProject::folder`].
 pub(super) fn project_main_checkout(project: &SidebarProject) -> PathBuf {
-    let separate = project.kind != ProjectKind::Folder
-        && project
-            .repository
-            .file_name()
-            .is_some_and(|name| name != ".git");
-    project
-        .worktrees
-        .iter()
-        .find(|worktree| sidebar::is_primary_worktree(&project.repository, &worktree.path))
-        .or_else(|| separate.then(|| project.worktrees.first()).flatten())
-        .map(|worktree| worktree.path.clone())
-        .unwrap_or_else(|| {
-            project
-                .repository
-                .parent()
-                .filter(|parent| sidebar::is_primary_worktree(&project.repository, parent))
-                .unwrap_or(&project.repository)
-                .to_path_buf()
-        })
+    project.folder().to_path_buf()
 }
 
 /// Whether `path` is still one of `project`'s worktrees. A channel's checkout
@@ -1829,11 +1807,7 @@ impl Cagents {
             .projects
             .iter()
             .filter_map(|project| {
-                let root = project
-                    .repository
-                    .parent()
-                    .filter(|parent| sidebar::is_primary_worktree(&project.repository, parent))
-                    .unwrap_or(&project.repository);
+                let root = crate::workspace_model::primary_checkout(&project.repository);
                 if !removed.starts_with(root)
                     && !project
                         .worktrees

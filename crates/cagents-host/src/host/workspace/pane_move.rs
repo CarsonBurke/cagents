@@ -695,11 +695,38 @@ fn same_project(
     };
     Err(refused(format!(
         "Channel \"{title}\" is in {}, and this pane works in {}. A pane moves only between channels of its own project{instead}",
-        channel.repository.display(),
-        pane.display()
+        crate::workspace_model::primary_checkout(&channel.repository).display(),
+        crate::workspace_model::primary_checkout(pane).display()
     )))
 }
 
 fn refused(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #5703: both projects are keyed by their common Git directory, and the
+    /// refusal names each by its folder.
+    #[test]
+    fn a_refusal_names_both_projects_by_their_folders() {
+        let channel = ModelChannel {
+            id: ChannelId::new(),
+            repository: "/src/elsewhere/.git".into(),
+            title: "Foreign".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            checkout: None,
+        };
+        let message = same_project(&channel, Path::new("/src/project/.git"), false)
+            .unwrap_err()
+            .message;
+        assert!(
+            message.contains("is in /src/elsewhere, and this pane works in /src/project."),
+            "{message}"
+        );
+        assert!(!message.contains(".git"), "{message}");
+    }
 }
