@@ -258,19 +258,35 @@ fn run(pane: PaneId, mut steps: Vec<Step>, then: Then) {
 
 /// Has the pages of `pane` load past any service worker, or no longer. The
 /// pane's own DevTools session holds the setting, for its page's requests
-/// and the first load of each frame in it.
+/// and the first load of each frame in it. The setting takes effect only
+/// while that session's network domain is on, which keeps nothing of what
+/// it sees: none of its events has an observer.
 pub fn bypass_workers(pane: PaneId, browser: &BrowserHost, bypass: bool) {
-    let Some(mut params) = dictionary_value_create() else {
-        return;
+    let call = |method: &str, params: &[(&str, Option<bool>)]| {
+        let Some(mut dictionary) = dictionary_value_create() else {
+            return false;
+        };
+        for (key, value) in params {
+            let key = CefString::from(*key);
+            match value {
+                Some(value) => dictionary.set_bool(Some(&key), (*value).into()),
+                None => dictionary.set_int(Some(&key), 0),
+            };
+        }
+        let id = NEXT_FORGET.fetch_add(1, Ordering::Relaxed);
+        browser.execute_dev_tools_method(id, Some(&CefString::from(method)), Some(&mut dictionary))
+            == id
     };
-    params.set_bool(Some(&CefString::from("bypass")), bypass.into());
-    let id = NEXT_FORGET.fetch_add(1, Ordering::Relaxed);
-    let sent = browser.execute_dev_tools_method(
-        id,
-        Some(&CefString::from("Network.setBypassServiceWorker")),
-        Some(&mut params),
-    );
-    if sent != id {
+    let sent = if bypass {
+        call(
+            "Network.enable",
+            &[("maxTotalBufferSize", None), ("maxResourceBufferSize", None)],
+        ) && call("Network.setBypassServiceWorker", &[("bypass", Some(true))])
+    } else {
+        call("Network.setBypassServiceWorker", &[("bypass", Some(false))])
+            && call("Network.disable", &[])
+    };
+    if !sent {
         eprintln!(
             "cagents-browser: pane {} could not set whether it loads past service workers",
             pane.0
