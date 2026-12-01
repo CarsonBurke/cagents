@@ -1879,8 +1879,22 @@ impl Runtime {
                 agent.and_then(|agent| agent.prompt.inline()),
             )
         });
+        // An agent started without a name goes by its task, which can run
+        // far longer than a name; it is cut as a native agent's task is, so
+        // its destination still shows beside it.
+        let named_by_task = reading.cli
+            && spawn
+                .agents
+                .first()
+                .and_then(|agent| crate::names::normalize_card_name(&agent.name))
+                .is_none();
         let (label, (shown, tag)) = if let Some((label, _)) = &cli_label {
-            (label.clone(), (label.clone(), String::new()))
+            let shown = if named_by_task {
+                Self::short_description(label, LABEL_CHARS)
+            } else {
+                label.clone()
+            };
+            (label.clone(), (shown, String::new()))
         } else {
             match listed {
                 Some(agent) => (
@@ -1899,11 +1913,13 @@ impl Runtime {
             .then_some(reading.outcome.run.as_ref())
             .flatten()
             .and_then(|run| run.placed_in.as_ref());
-        let destination = placed.map(|placed| {
-            placed.title.as_ref().map_or_else(
-                || "in another channel".to_owned(),
-                |title| format!("in channel “{title}”"),
-            )
+        // A channel titled for the task the row already names the agent by
+        // is only another channel; naming it would repeat the task.
+        let destination = placed.map(|placed| match &placed.title {
+            Some(title) if !(named_by_task && *title == label) => {
+                format!("in channel “{title}”")
+            }
+            _ => "in another channel".to_owned(),
         });
         let mut agent_type = None;
         let mut preview = if let Some((_, task)) = &cli_label {
@@ -2642,51 +2658,84 @@ mod identity_tests {
         let long_destination = format!("in channel “{}”", long_task.trim());
         let oversized_task = "x".repeat(TIP_CHARS + 100);
         let oversized_preview = format!("in channel “Release” · {}…", "x".repeat(160));
-        for (placed, title, task, expected) in [
+        for (name, placed, title, task, expected) in [
             (
+                name,
                 true,
                 Some("Release"),
                 "Review deployment",
                 "in channel “Release” · Review deployment",
             ),
             (
+                name,
                 true,
                 Some("Review the cards"),
                 "Review the cards",
                 "in channel “Review the cards”",
             ),
             (
+                name,
                 true,
                 Some("Review the cards"),
                 "Review  the cards",
                 "in channel “Review the cards”",
             ),
             (
+                name,
                 true,
                 Some("Review the cards"),
                 "\n Review the cards \nKeep the details",
                 "in channel “Review the cards”",
             ),
-            (true, Some("Release"), "", "in channel “Release”"),
+            (name, true, Some("Release"), "", "in channel “Release”"),
             (
+                name,
                 true,
                 None,
                 "Review deployment",
                 "in another channel · Review deployment",
             ),
-            (false, None, "Review deployment", "Review deployment"),
+            (name, false, None, "Review deployment", "Review deployment"),
             (
+                name,
                 true,
                 Some(long_task.trim()),
                 long_task.as_str(),
                 long_destination.as_str(),
             ),
             (
+                name,
                 true,
                 Some("Release"),
                 oversized_task.as_str(),
                 oversized_preview.as_str(),
             ),
+            // An agent started without a name goes by its task, so a
+            // channel titled for that task is only another channel.
+            (
+                "",
+                true,
+                Some("Review the cards"),
+                "Review the cards\nKeep the details",
+                "in another channel",
+            ),
+            (
+                "",
+                true,
+                Some("Release"),
+                "Review deployment",
+                "in channel “Release”",
+            ),
+            ("", true, None, "Review deployment", "in another channel"),
+            // A long task is cut as the name, so the destination still shows.
+            (
+                "",
+                true,
+                Some("Release"),
+                long_task.as_str(),
+                "in channel “Release”",
+            ),
+            ("", false, None, "Review deployment", ""),
         ] {
             let spawn = Spawn {
                 agents: vec![crate::chat::coordination::Delegate {
@@ -2715,52 +2764,22 @@ mod identity_tests {
             });
             let row = runtime.spawn_row(&reading, &spawn, ToolStatus::Succeeded, "");
             assert_eq!(row.verb, "Started");
-            assert_eq!(row.shown, name, "the name stays whole in either layout");
+            if name.is_empty() {
+                let task = task.trim().lines().next().unwrap();
+                assert_eq!(row.shown, Runtime::short_description(task, LABEL_CHARS));
+            } else {
+                assert_eq!(row.shown, name, "the name stays whole in either layout");
+            }
             assert_eq!(row.preview, expected);
             assert_eq!(row.state.text, "Launch accepted");
             let (tip, accessible) = row.described();
             let tip = tip.plain();
             assert!(accessible.contains(expected));
             if placed {
-                let destination = title.map_or_else(
-                    || "in another channel".to_owned(),
-                    |title| format!("in channel “{title}”"),
-                );
-                assert!(tip.contains(&destination));
+                let destination = expected.split(" · ").next().unwrap();
+                assert!(tip.contains(destination), "{tip}");
             }
         }
-    }
-
-    /// `cagents agent spawn` without `--name` starts an agent its tab names
-    /// by its task, so the row does too, rather than "an agent" with the
-    /// task after it.
-    #[test]
-    fn an_unnamed_cli_spawn_is_named_by_its_task() {
-        let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
-        let spawn = Spawn {
-            agents: vec![crate::chat::coordination::Delegate {
-                name: String::new(),
-                kind: String::new(),
-                description: String::new(),
-                prompt: Text::Inline("Add a regression test for the refresh race.\nRun it".into()),
-            }],
-            ..Default::default()
-        };
-        let reading = Coordinated::new(Coordination {
-            kind: Kind::Spawn(spawn.clone()),
-            outcome: crate::chat::coordination::Outcome {
-                run: Some(Run {
-                    agent: "1a2b3c4d".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            subagents: Vec::new(),
-            cli: true,
-        });
-        let row = runtime.spawn_row(&reading, &spawn, ToolStatus::Succeeded, "");
-        assert_eq!(row.shown, "Add a regression test for the refresh race.");
-        assert_eq!(row.preview, "");
     }
 
     fn running_command(id: &str, command: &str) -> chat::Item {
