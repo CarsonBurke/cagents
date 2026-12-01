@@ -2137,6 +2137,14 @@ impl TerminalHandle {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn shutdown_requested_for_test(&self) -> bool {
+        self.inner
+            .published
+            .shutdown_requested
+            .load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn worker_joined_for_test(&self) -> bool {
         self.inner.worker.joined()
     }
