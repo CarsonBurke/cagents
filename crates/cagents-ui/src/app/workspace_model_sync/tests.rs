@@ -5832,6 +5832,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         !app.sidebar_state
             .has_agent_update(nested_key.project_id, nested_key.worktree_id)
     );
+    assert!(!app.durable.card_scopes.contains_key(&card));
     assert_eq!(app.active_workspace.as_ref(), Some(&control));
     assert_eq!(app.workspace.focused(), focused);
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);

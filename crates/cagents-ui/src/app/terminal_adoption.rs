@@ -525,8 +525,10 @@ impl Cagents {
         //
         // When no worktree owns the directory, discovery cannot re-derive the
         // filing, so it is recorded, or the user finds the card somewhere else
-        // after a restart. An owning worktree's filing stays derived: a folder
-        // later opened inside it, where the terminal runs, is its owner then.
+        // after a restart. An owning worktree's filing stays derived, as any
+        // terminal's is, so a user's filing alone is explicit; with a
+        // registry, strip adoption soon moves the card into that worktree's
+        // channel, and only a card in no channel is filed by discovery.
         if matched.is_none()
             && let Some(scope) = &scope
         {
