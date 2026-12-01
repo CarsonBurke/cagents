@@ -1603,6 +1603,10 @@ fn capture_diagnostics(
     let mut observed_start = false;
     let mut cancelled_bytes = 0usize;
     loop {
+        // A WouldBlock can precede the child's final write and exit. Sample
+        // cancellation before reading so that a concurrent shutdown cannot
+        // make us treat that earlier WouldBlock as a completed drain.
+        let cancelled_before_read = stop.is_cancelled();
         match stderr.read(&mut chunk) {
             Ok(0) => break,
             Ok(count) => {
@@ -1635,7 +1639,7 @@ fn capture_diagnostics(
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if stop.is_cancelled() {
+                if cancelled_before_read {
                     break;
                 }
                 if wait_transport_io(stderr.as_fd(), libc::POLLIN, Some(stop), None, None).is_err()
@@ -2662,6 +2666,56 @@ mod tests {
                 "{diagnostic}"
             );
         }
+    }
+
+    #[test]
+    fn stderr_written_between_an_empty_read_and_cancellation_is_kept() {
+        use std::io::{Read, Write};
+
+        struct LateStderr<'a> {
+            reader: UnixStream,
+            writer: UnixStream,
+            stop: &'a Cancellation,
+        }
+
+        impl Read for LateStderr<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let result = self.reader.read(buffer);
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                    && !self.stop.is_cancelled()
+                {
+                    // The child writes its last diagnostic and exits before
+                    // the consumer can act on the empty read.
+                    self.writer
+                        .write_all(b"me@fixture: Permission denied (publickey).\n")?;
+                    self.stop.cancel();
+                }
+                result
+            }
+        }
+
+        impl AsFd for LateStderr<'_> {
+            fn as_fd(&self) -> BorrowedFd<'_> {
+                self.reader.as_fd()
+            }
+        }
+
+        let (reader, writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let stop = Cancellation::new().unwrap();
+        let stderr = LateStderr {
+            reader,
+            writer,
+            stop: &stop,
+        };
+        let status = StreamStatus::new(None, false);
+        let detail = capture_diagnostics(stderr, &stop, &status);
+        assert_eq!(
+            ssh_reason(&detail.tail).as_deref(),
+            Some("me@fixture: Permission denied (publickey)")
+        );
     }
 
     #[test]
