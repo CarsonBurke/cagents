@@ -11609,24 +11609,6 @@ impl Cagents {
         {
             return (task, Projection::Full);
         }
-        // Status bar popovers answer Escape on their own surfaces; these
-        // answer it while the surface is not drawn.
-        if is_escape_press(&event) && self.phone_ui.open && !self.modal_is_open() {
-            return (
-                self.update_phone(phone_ui::Action::Dismiss(widget::Id::new(
-                    phone_ui::CONTROL_ID,
-                ))),
-                Projection::Full,
-            );
-        }
-        if is_escape_press(&event) && self.device_ui.menu_open && !self.modal_is_open() {
-            return (
-                self.update_device(device_ui::Action::DismissMenu(widget::Id::new(
-                    device_ui::MENU_CONTROL_ID,
-                ))),
-                Projection::Full,
-            );
-        }
         // The pickers answer Escape on their own surfaces, back where they
         // opened from; this answers it while a surface is not drawn. The
         // composer's menus return to the composer.
@@ -17368,8 +17350,8 @@ impl Cagents {
         }
         if previous.show_status_bar != self.settings.show_status_bar {
             self.account_ui.set_turned_off(&self.settings);
-            self.device_ui.menu_open = false;
-            self.phone_ui.open = false;
+            self.chrome_ui.close_popup(chrome_ui::Popup::Device);
+            self.chrome_ui.close_popup(chrome_ui::Popup::Phone);
             tasks.push(self.accounts_surface_changed());
         } else if self.account_ui.set_turned_off(&self.settings) {
             // A provider turned back on is read again at once, rather than
@@ -20544,8 +20526,9 @@ impl Cagents {
                         // The pointer leaving the menu over the next pane
                         // must not take the focus, and the menu, from it.
                         || self.terminal_context.is_some()
-                        || self.device_ui.menu_open
-                        || self.phone_ui.open)
+                        // A popup that opened by itself, which leaves the
+                        // panes their keys, all the same.
+                        || self.chrome_ui.popup_opened_itself())
                 {
                     return Task::none();
                 }
@@ -21860,6 +21843,7 @@ impl Cagents {
         if model_update && matches!(projection, Projection::Full | Projection::Chrome) {
             projection_stage!("replica_snapshot", self.materialize_replica_snapshot());
         }
+        self.reconcile_phone_popover();
         self.sync_popup_keyboard_nav();
         self.report_status_notice();
         self.resolve_card_notices();

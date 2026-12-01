@@ -10709,15 +10709,23 @@ mod app_tests {
         app.account_ui.accounts.clear();
         assert!(app.status_bar().is_some());
         drop(app.update_device(super::super::device_ui::Action::Menu(true)));
-        assert!(app.device_ui.menu_open);
+        assert!(app.device_menu_open());
+        // Settings change once a press beyond the chooser has closed it; the
+        // phone's popover, open by itself, leaves them the reader's.
+        drop(app.update(Message::ChromeUi(super::super::chrome_ui::Action::Close)));
+        assert!(app.open_chrome_popup_by_itself(super::super::chrome_ui::Popup::Phone));
         drop(app.update(Message::SettingsChanged {
             field: SettingsField::ShowStatusBar,
             value: "false".into(),
         }));
         assert!(app.status_bar().is_none());
-        assert!(!app.device_ui.menu_open);
+        assert_eq!(
+            app.chrome_ui.open_popup(),
+            None,
+            "hiding the bar closes its popover"
+        );
         drop(app.update_device(super::super::device_ui::Action::Menu(true)));
-        assert!(!app.device_ui.menu_open);
+        assert!(!app.device_menu_open());
     }
 
     #[test]

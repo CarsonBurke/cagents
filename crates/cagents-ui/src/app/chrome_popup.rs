@@ -141,8 +141,9 @@ const FLIP_Y: u32 = 8;
 
 /// Where what `shows` goes, from `anchor`, in the window's coordinates, in
 /// the window's surface pixels, which the interface scale `scale` enlarges
-/// its coordinates to: a popup centred below its opener, an overlay centred
-/// on its place with its top at the place's. `size`, when given, is the
+/// its coordinates to: a popup centred below its opener, or above one in
+/// the status bar, flipped to the other side where there is no room; an
+/// overlay centred on its place with its top at the place's. `size`, when given, is the
 /// size it opens at; moved, it keeps the size it took.
 fn positioner(
     shows: Shows,
@@ -152,10 +153,13 @@ fn positioner(
 ) -> SctkPositioner {
     let px = |length: f32| (length * scale).round() as i32;
     let (x, y) = (px(anchor.x), px(anchor.y));
-    let (anchor_edge, constraint_adjustment) = match shows {
-        Shows::Popup(_) => (Anchor::Bottom, SLIDE_X | SLIDE_Y | FLIP_Y),
+    let (anchor_edge, gravity, constraint_adjustment) = match shows {
+        Shows::Popup(popup) if popup.opens_above() => {
+            (Anchor::Top, Gravity::Top, SLIDE_X | SLIDE_Y | FLIP_Y)
+        }
+        Shows::Popup(_) => (Anchor::Bottom, Gravity::Bottom, SLIDE_X | SLIDE_Y | FLIP_Y),
         // An overlay has no opener to flip around.
-        Shows::Overlay => (Anchor::Top, SLIDE_X | SLIDE_Y),
+        Shows::Overlay => (Anchor::Top, Gravity::Bottom, SLIDE_X | SLIDE_Y),
         Shows::Modal => return modal_positioner(size),
     };
     SctkPositioner {
@@ -167,7 +171,7 @@ fn positioner(
             height: (px(anchor.y + anchor.height) - y).max(1),
         },
         anchor: anchor_edge,
-        gravity: Gravity::Bottom,
+        gravity,
         constraint_adjustment,
         offset: (0, 0),
         reactive: true,
@@ -523,11 +527,7 @@ impl Cagents {
         let destroyed = self.destroy_chrome_popup();
         match shows {
             Shows::Popup(popup) => {
-                self.chrome_ui.close();
-                Task::batch([
-                    destroyed,
-                    crate::ui_controls::return_focus(popup.opener()).map(cosmic::Action::App),
-                ])
+                Task::batch([destroyed, self.close_chrome_popup_to_opener(popup)])
             }
             Shows::Overlay => {
                 tracing::debug!("the palette's surface isn't shown; drawing it in the window");
@@ -554,6 +554,18 @@ impl Cagents {
                 ])
             }
         }
+    }
+
+    /// Closes chrome popup `popup`, whose surface is gone, and puts the
+    /// keyboard that was in it back on its opener; one that opened by
+    /// itself had none.
+    fn close_chrome_popup_to_opener(&mut self, popup: Popup) -> Task<Message> {
+        let opened_itself = self.chrome_ui.popup_opened_itself();
+        self.chrome_ui.close();
+        if opened_itself {
+            return Task::none();
+        }
+        crate::ui_controls::return_focus(popup.opener()).map(cosmic::Action::App)
     }
 
     /// Opens what `shows` as a surface at `anchor`.
@@ -590,9 +602,15 @@ impl Cagents {
             Shows::Popup(Popup::Attention) => {
                 (self.window_width - 16.0).clamp(160.0, 420.0) + 2.0 * space::XS
             }
+            Shows::Popup(Popup::Device) => super::device_ui::POPOVER_WIDTH + 2.0 * space::XS,
+            Shows::Popup(Popup::Phone) => {
+                super::phone_ui::phone_popover_width() + 2.0 * crate::ui_controls::SCROLLING_FRAME
+            }
             Shows::Overlay => self.window_overlay_width(),
             Shows::Modal => 0.0,
         };
+        // One that opened by itself leaves the keys with the reader.
+        let takes_keyboard = shows != Shows::Modal && !self.chrome_ui.popup_opened_itself();
         let size = modal_size.unwrap_or((
             (width * ui_scale).ceil() as u32,
             (240.0 * ui_scale).ceil() as u32,
@@ -607,7 +625,7 @@ impl Cagents {
                 grab: false,
                 // A dialog's surface takes the window's keys once its
                 // focus has moved to it: see `Action::ModalFocused`.
-                takes_keyboard: shows != Shows::Modal,
+                takes_keyboard,
                 close_with_children: true,
                 input_zone: None,
             },
@@ -646,9 +664,18 @@ impl Cagents {
                 shows: Shows::Popup(popup),
                 ui_scale,
                 ..
+            }) if *popup == Popup::Phone => crate::ui_controls::scrolling_popover_surface(
+                self.chrome_popup_content(*popup),
+                self.popup_close(*popup),
+                *ui_scale,
+            ),
+            Some(Shown {
+                shows: Shows::Popup(popup),
+                ui_scale,
+                ..
             }) => crate::ui_controls::popover_surface(
                 self.chrome_popup_content(*popup),
-                popup.close(),
+                self.popup_close(*popup),
                 *ui_scale,
             ),
             Some(Shown {
@@ -785,10 +812,7 @@ impl Cagents {
     pub(super) fn chrome_popup_surface_closed(&mut self, window: window::Id) -> Task<Message> {
         match self.chrome_popup.shown.take() {
             Some(shown) if shown.surface == window => match shown.shows {
-                Shows::Popup(popup) => {
-                    self.chrome_ui.close();
-                    crate::ui_controls::return_focus(popup.opener()).map(cosmic::Action::App)
-                }
+                Shows::Popup(popup) => self.close_chrome_popup_to_opener(popup),
                 // The reader may be typing into it: it goes on in the window.
                 Shows::Overlay | Shows::Modal => {
                     let shows = shown.shows;
@@ -1707,6 +1731,81 @@ mod tests {
             focus_moved: false,
             focused: None,
         }
+    }
+
+    /// The status bar's popovers open above their controls, flipping below
+    /// only where there is no room.
+    #[test]
+    fn a_status_bar_popover_opens_above_its_control() {
+        let control =
+            iced::Rectangle::new(iced::Point::new(1500.0, 978.0), iced::Size::new(60.0, 20.0));
+        for popup in [Popup::Device, Popup::Phone] {
+            let positioner = positioner(Shows::Popup(popup), control, 1.0, Some((320, 240)));
+            assert_eq!(positioner.anchor, Anchor::Top, "{popup:?}");
+            assert_eq!(positioner.gravity, Gravity::Top, "{popup:?}");
+            assert_eq!(
+                positioner.constraint_adjustment,
+                SLIDE_X | SLIDE_Y | FLIP_Y,
+                "{popup:?}"
+            );
+        }
+    }
+
+    /// The device chooser is a chrome popup like the title bar's: it takes
+    /// the one popup surface from the one open before it, and once its
+    /// surface opens, the keyboard goes to its first control there.
+    #[test]
+    fn the_device_chooser_takes_the_popup_surface() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = sized_app();
+        app.settings.show_status_bar = true;
+        drop(app.update_chrome(chrome_ui::Action::ToggleNewTab));
+        let opener = shown().anchor;
+        drop(app.update_chrome_popup(Action::Placed(Shows::Popup(Popup::NewTab), opener)));
+        drop(app.update_device(super::super::device_ui::Action::Menu(true)));
+        assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Device));
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(
+            app.chrome_popup.shown.is_none(),
+            "the title bar's surface went"
+        );
+        drop(app.update_chrome_popup(Action::Placed(Shows::Popup(Popup::Device), opener)));
+        let (shows, surface) = shown_surface(&app).expect("the chooser's surface");
+        assert_eq!(shows, Shows::Popup(Popup::Device));
+        assert!(app.chrome_ui.is_open(), "it holds the keyboard");
+        drop(app.chrome_popup_surface_opened(surface));
+        assert!(
+            app.chrome_popup
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.opened)
+        );
+    }
+
+    /// The phone's popover, opened by itself for a pairing, never had the
+    /// keyboard: its surface opening moves no focus, and its surface going
+    /// gives none back to its control.
+    #[test]
+    fn a_popover_that_opened_itself_moves_no_focus() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = sized_app();
+        app.settings.show_status_bar = true;
+        assert!(app.open_chrome_popup_by_itself(Popup::Phone));
+        let opener = shown().anchor;
+        drop(app.update_chrome_popup(Action::Placed(Shows::Popup(Popup::Phone), opener)));
+        let (_, surface) = shown_surface(&app).expect("the popover's surface");
+        let control = Popup::Phone.opener();
+        let task = app.chrome_popup_surface_opened(surface);
+        assert_eq!(
+            crate::app::tests::task_focuses(task, &control),
+            (false, true)
+        );
+        let task = app.chrome_popup_surface_closed(surface);
+        assert_eq!(app.chrome_ui.open_popup(), None);
+        assert_eq!(
+            crate::app::tests::task_focuses(task, &control),
+            (false, true)
+        );
     }
 
     #[test]

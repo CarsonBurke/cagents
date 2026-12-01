@@ -65,6 +65,10 @@ pub(super) struct State {
     pub(super) workspace_switcher_preview: Option<CardId>,
     pub(super) projects_collapsed: bool,
     popup: Option<Popup>,
+    /// The open popup opened by itself, such as the phone's for a pairing
+    /// that arrived, and so never took the keyboard from wherever the
+    /// reader is: their keys, Escape and Tab included, still go there.
+    popup_opened_itself: bool,
     /// The pane the notices popup was opened for, rather than from its
     /// control, where dismissing it returns the keyboard.
     notices_for: Option<CardId>,
@@ -2239,8 +2243,15 @@ impl State {
         self.projects_collapsed = collapsed;
         self
     }
+    /// Whether a popup or a rename holds the keyboard. A popup that opened
+    /// by itself doesn't.
     pub(super) fn is_open(&self) -> bool {
-        self.popup.is_some() || self.rename.is_some()
+        (self.popup.is_some() && !self.popup_opened_itself) || self.rename.is_some()
+    }
+
+    /// Whether the open popup opened by itself and never took the keyboard.
+    pub(super) fn popup_opened_itself(&self) -> bool {
+        self.popup.is_some() && self.popup_opened_itself
     }
 
     /// The rename open now and its draft, if one is.
@@ -2250,7 +2261,6 @@ impl State {
     }
 
     /// The chrome popup open now, if one is.
-    #[cfg(feature = "integrated-browser")]
     pub(super) fn open_popup(&self) -> Option<Popup> {
         self.popup
     }
@@ -2263,7 +2273,15 @@ impl State {
 
     pub(super) fn close(&mut self) {
         self.popup = None;
+        self.popup_opened_itself = false;
         self.notices_for = None;
+    }
+
+    /// Closes `popup` if it is the one open.
+    pub(super) fn close_popup(&mut self, popup: Popup) {
+        if self.popup == Some(popup) {
+            self.close();
+        }
     }
 
     /// Whether something other than pane `card` is being renamed: another
@@ -2287,6 +2305,10 @@ pub enum Popup {
     Attention,
     /// The waiting update's list of who it waits for.
     Update,
+    /// The status bar's device chooser.
+    Device,
+    /// The status bar's phone pairing and connections.
+    Phone,
 }
 
 impl Popup {
@@ -2297,7 +2319,25 @@ impl Popup {
             Self::Notices => NOTICES_CONTROL_ID,
             Self::Attention => ATTENTION_CONTROL_ID,
             Self::Update => super::update_ui::WAITING_CONTROL_ID,
+            Self::Device => super::device_ui::MENU_CONTROL_ID,
+            Self::Phone => super::phone_ui::CONTROL_ID,
         })
+    }
+
+    /// The container the popup's controls are in, for a popup whose Tab
+    /// walks whatever it draws rather than a ring of named controls.
+    pub(super) fn focus_scope(self) -> Option<widget::Id> {
+        match self {
+            Self::NewTab | Self::Notices | Self::Attention | Self::Update => None,
+            Self::Device => Some(widget::Id::new("device.menu.popover")),
+            Self::Phone => Some(widget::Id::new("phone.popover")),
+        }
+    }
+
+    /// Which side of its opener the popup opens on: above the status bar's
+    /// controls, below the title bar's.
+    pub(super) fn opens_above(self) -> bool {
+        matches!(self, Self::Device | Self::Phone)
     }
 
     /// How the popup closes: see [`crate::ui_controls::Close`].
@@ -2677,6 +2717,10 @@ impl Cagents {
             self.chrome_ui.close();
             return None;
         }
+        // Its keys are still the reader's, wherever they were.
+        if self.chrome_ui.popup_opened_itself {
+            return None;
+        }
         if is_escape_press(event) {
             return Some((
                 self.update_chrome(Action::Dismiss(popup.opener())),
@@ -2696,6 +2740,17 @@ impl Cagents {
             _ => None,
         });
         if let Some(backwards) = backwards {
+            if let Some(scope) = popup.focus_scope() {
+                let step = if backwards {
+                    crate::ui_controls::FocusStep::Previous
+                } else {
+                    crate::ui_controls::FocusStep::Next
+                };
+                return Some((
+                    crate::ui_controls::focus_within(scope, step),
+                    Projection::Unchanged,
+                ));
+            }
             let ring = self.popup_focus_ring(popup);
             let count = ring.len();
             self.chrome_ui.focus_index = if backwards {
@@ -2777,6 +2832,8 @@ impl Cagents {
                 ring
             }
             Popup::Update => self.waiting_focus_ring(),
+            // Their Tab walks what they draw: see `Popup::focus_scope`.
+            Popup::Device | Popup::Phone => Vec::new(),
         }
     }
 
@@ -2806,6 +2863,19 @@ impl Cagents {
     /// its surface has opened.
     #[cfg(feature = "integrated-browser")]
     pub(super) fn refocus_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
+        self.focus_chrome_popup(popup)
+    }
+
+    /// Puts the keyboard on the control popup `popup` is on, or opens on:
+    /// the first one, for a popup whose Tab walks what it draws. A popup
+    /// that opened by itself leaves the keyboard where it is.
+    fn focus_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
+        if self.chrome_ui.popup_opened_itself {
+            return Task::none();
+        }
+        if let Some(scope) = popup.focus_scope() {
+            return crate::ui_controls::focus_within(scope, crate::ui_controls::FocusStep::First);
+        }
         let ring = self.popup_focus_ring(popup);
         self.focus_popup_control(ring)
     }
@@ -2826,7 +2896,7 @@ impl Cagents {
     pub(super) fn sync_popup_keyboard_nav(&mut self) {
         // Recording a shortcut owns every key, Tab included: the recorder
         // moves focus itself, or the key is the chord being recorded.
-        let owned = (self.chrome_ui.popup.is_some()
+        let owned = (self.chrome_ui.is_open()
             || self.chat_picker_owns_keyboard()
             || self.palette_records_keys())
             && !self.modal_is_open();
@@ -3180,44 +3250,29 @@ impl Cagents {
                 }
                 // Notices shown for a pane return to the pane, where the
                 // keyboard was.
-                self.chrome_ui.notices_for = match action {
+                let notices_for = match action {
                     Action::ShowNoticesFor(card) => Some(card),
                     _ => None,
                 };
-                // The palette or a rename in a surface of its own holds the
-                // one popup surface and the keyboard, which stays in it.
-                #[cfg(feature = "integrated-browser")]
-                if self.window_overlay_holds_surface() {
-                    return self.refocus_window_overlay();
+                let task = self.open_chrome_popup(popup);
+                if self.chrome_ui.popup == Some(popup) {
+                    self.chrome_ui.notices_for = notices_for;
                 }
-                if popup == Popup::Attention {
-                    self.chrome_ui.attention_page = 0;
-                }
-                self.chrome_ui.popup = Some(popup);
-                // The notices popup opens on its close control, which is not
-                // the first stop when "Dismiss all" precedes it.
-                let ring = self.popup_focus_ring(popup);
-                self.chrome_ui.focus_index = match popup {
-                    Popup::NewTab | Popup::Attention => 0,
-                    Popup::Notices => ring
-                        .iter()
-                        .position(|id| id == NOTICES_CLOSE_ID)
-                        .unwrap_or_default(),
-                    // Opens on its way forward; Enter would only review it.
-                    Popup::Update => ring
-                        .iter()
-                        .position(|id| id == super::update_ui::WAITING_NOW_ID)
-                        .unwrap_or_default(),
-                };
-                self.focus_popup_control(ring)
+                task
             }
             Action::Close => {
                 self.chrome_ui.close();
                 Task::none()
             }
             Action::Dismiss(opener) => {
-                let popup = self.chrome_ui.popup.take();
-                let notices_for = self.chrome_ui.notices_for.take();
+                let opened_itself = self.chrome_ui.popup_opened_itself();
+                let popup = self.chrome_ui.popup;
+                let notices_for = self.chrome_ui.notices_for;
+                self.chrome_ui.close();
+                // It never took the keyboard, so has none to give back.
+                if opened_itself {
+                    return Task::none();
+                }
                 if popup.is_none()
                     || (popup == Some(Popup::Attention)
                         && (self.modal_is_open() || self.focused_repository_is_saving()))
@@ -3324,12 +3379,88 @@ impl Cagents {
                 popup.close(),
             );
         }
-        crate::ui_controls::popover(
-            anchor,
-            open.then(|| self.chrome_popup_content(popup)),
-            widget::popover::Position::Bottom,
-            popup.close(),
-        )
+        let position = if popup.opens_above() {
+            widget::popover::Position::Top
+        } else {
+            widget::popover::Position::Bottom
+        };
+        let content = open.then(|| self.chrome_popup_content(popup));
+        if popup == Popup::Phone {
+            crate::ui_controls::scrolling_popover(
+                anchor,
+                content,
+                position,
+                self.popup_close(popup),
+            )
+        } else {
+            crate::ui_controls::popover(anchor, content, position, self.popup_close(popup))
+        }
+    }
+
+    /// How popup `popup` closes: see [`Popup::close`]. One that opened by
+    /// itself answers Escape only from inside, as it never took the
+    /// keyboard: the key is still for wherever the reader is, such as a
+    /// terminal.
+    pub(super) fn popup_close(&self, popup: Popup) -> crate::ui_controls::Close<Message> {
+        let close = popup.close();
+        if self.chrome_ui.popup == Some(popup) && self.chrome_ui.popup_opened_itself {
+            close.only_from_inside()
+        } else {
+            close
+        }
+    }
+
+    /// Opens chrome popup `popup` in place of any other, with the keyboard
+    /// on the control it opens on.
+    pub(super) fn open_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
+        // The palette or a rename in a surface of its own holds the one
+        // popup surface and the keyboard, which stays in it.
+        #[cfg(feature = "integrated-browser")]
+        if self.window_overlay_holds_surface() {
+            return self.refocus_window_overlay();
+        }
+        self.chrome_ui.close();
+        if popup == Popup::Attention {
+            self.chrome_ui.attention_page = 0;
+        }
+        self.chrome_ui.popup = Some(popup);
+        // The notices popup opens on its close control, which is not the
+        // first stop when "Dismiss all" precedes it.
+        let ring = self.popup_focus_ring(popup);
+        self.chrome_ui.focus_index = match popup {
+            Popup::NewTab | Popup::Attention | Popup::Device | Popup::Phone => 0,
+            Popup::Notices => ring
+                .iter()
+                .position(|id| id == NOTICES_CLOSE_ID)
+                .unwrap_or_default(),
+            // Opens on its way forward; Enter would only review it.
+            Popup::Update => ring
+                .iter()
+                .position(|id| id == super::update_ui::WAITING_NOW_ID)
+                .unwrap_or_default(),
+        };
+        self.focus_chrome_popup(popup)
+    }
+
+    /// Opens chrome popup `popup` by itself, for something that arrived
+    /// rather than for the reader's asking, leaving the keyboard where it
+    /// is: only while no other popup, overlay or dialog is open, which the
+    /// reader is in.
+    pub(super) fn open_chrome_popup_by_itself(&mut self, popup: Popup) -> bool {
+        if self.chrome_ui.popup.is_some() || self.chrome_ui.is_open() || self.modal_is_open() {
+            return false;
+        }
+        #[cfg(feature = "integrated-browser")]
+        if self.window_overlay_holds_surface() {
+            return false;
+        }
+        if self.palette.is_open() {
+            return false;
+        }
+        self.chrome_ui.popup = Some(popup);
+        self.chrome_ui.popup_opened_itself = true;
+        self.chrome_ui.focus_index = 0;
+        true
     }
 
     /// What chrome popup `popup` shows.
@@ -3342,6 +3473,16 @@ impl Cagents {
                 || iced::widget::Space::new().into(),
                 |wait| self.waiting_popover(&wait),
             ),
+            Popup::Device => widget::container(self.device_popover())
+                .id(Popup::Device
+                    .focus_scope()
+                    .expect("the device chooser has a scope"))
+                .into(),
+            Popup::Phone => widget::container(self.phone_popover_body())
+                .id(Popup::Phone
+                    .focus_scope()
+                    .expect("the phone popover has a scope"))
+                .into(),
         }
     }
 

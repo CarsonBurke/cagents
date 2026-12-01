@@ -301,6 +301,25 @@ pub fn popover_surface<'a, Message: Clone + 'static>(
     close: Close<Message>,
     scale: f32,
 ) -> Element<'a, Message> {
+    framed_surface(content, close, scale, iced::Padding::new(space::XS))
+}
+
+/// A [`surface_popover`]'s content framed as [`scrolling_popover`] frames
+/// its own, for a [`popover_scroll`] body: see [`popover_surface`].
+pub fn scrolling_popover_surface<'a, Message: Clone + 'static>(
+    content: impl Into<Element<'a, Message>>,
+    close: Close<Message>,
+    scale: f32,
+) -> Element<'a, Message> {
+    framed_surface(content, close, scale, SCROLLING_PADDING)
+}
+
+fn framed_surface<'a, Message: Clone + 'static>(
+    content: impl Into<Element<'a, Message>>,
+    close: Close<Message>,
+    scale: f32,
+    padding: iced::Padding,
+) -> Element<'a, Message> {
     static AUTOSIZE: std::sync::LazyLock<widget::Id> =
         std::sync::LazyLock::new(|| widget::Id::new("cagents-popover-surface"));
     let Close {
@@ -309,7 +328,7 @@ pub fn popover_surface<'a, Message: Clone + 'static>(
         ..
     } = close;
     let frame = widget::container(content)
-        .padding(space::XS)
+        .padding(padding)
         .class(cosmic::theme::Container::custom(popover_surface_style));
     let frame = if from_anywhere {
         escape_dismisses(frame, dismiss)
@@ -422,6 +441,151 @@ pub fn focused_control() -> iced::Task<Option<widget::Id>> {
         }
     }
     iced::advanced::widget::operate(Focused(None))
+}
+
+/// Where [`focus_within`] moves the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusStep {
+    /// To the first stop, as a popover opens.
+    First,
+    /// As Tab does: on from the focused stop, round to the first.
+    Next,
+    /// As Shift+Tab does: back from the focused stop, round to the last.
+    Previous,
+}
+
+/// Moves the keyboard to a stop inside the container `scope`, as Tab
+/// would within it alone, and off every other control in any of the
+/// application's surfaces: for a popover drawn as a surface of its own,
+/// whose controls the window's own traversal would run on from.
+///
+/// With no stop inside `scope`, the focus stays where it is; from outside
+/// it, `Next` goes to its first stop and `Previous` to its last.
+pub fn focus_within<T: Send + 'static>(scope: widget::Id, step: FocusStep) -> iced::Task<T> {
+    use iced::advanced::widget::{Operation, operation};
+
+    /// Whether an operation's walk is inside `scope`: a container calls
+    /// `container` with its identity, then `traverse` for its children.
+    struct Scope {
+        scope: widget::Id,
+        entering: bool,
+        inside: bool,
+    }
+    impl Scope {
+        fn new(scope: widget::Id) -> Self {
+            Self {
+                scope,
+                entering: false,
+                inside: false,
+            }
+        }
+        fn container(&mut self, id: Option<&widget::Id>) {
+            self.entering = !self.inside && id == Some(&self.scope);
+        }
+        /// Before a container's children are walked: whether the walk
+        /// enters the scope with them.
+        fn enter(&mut self) -> bool {
+            let entered = std::mem::take(&mut self.entering);
+            self.inside |= entered;
+            entered
+        }
+        /// After they were, `entered` as [`Self::enter`] answered.
+        fn leave(&mut self, entered: bool) {
+            if entered {
+                self.inside = false;
+            }
+        }
+    }
+    fn is_stop(state: &dyn operation::Focusable) -> bool {
+        state.is_focus_stop() || state.is_focused()
+    }
+
+    struct Count {
+        scope: Scope,
+        step: FocusStep,
+        total: usize,
+        focused: Option<usize>,
+    }
+    impl<T: 'static> Operation<T> for Count {
+        fn container(&mut self, id: Option<&widget::Id>, _bounds: iced::Rectangle) {
+            self.scope.container(id);
+        }
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            let entered = self.scope.enter();
+            visit(self);
+            self.scope.leave(entered);
+        }
+        fn focusable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if !self.scope.inside || !is_stop(state) {
+                return;
+            }
+            if state.is_focused() {
+                self.focused = Some(self.total);
+            }
+            self.total += 1;
+        }
+        fn finish(&self) -> operation::Outcome<T> {
+            let Some(last) = self.total.checked_sub(1) else {
+                return operation::Outcome::None;
+            };
+            let target = match (self.step, self.focused) {
+                (FocusStep::First, _) | (FocusStep::Next, None) => 0,
+                (FocusStep::Previous, None) => last,
+                (FocusStep::Next, Some(focused)) => (focused + 1) % self.total,
+                (FocusStep::Previous, Some(focused)) => (focused + last) % self.total,
+            };
+            operation::Outcome::Chain(Box::new(Focus {
+                scope: Scope::new(self.scope.scope.clone()),
+                target,
+                current: 0,
+            }))
+        }
+    }
+
+    struct Focus {
+        scope: Scope,
+        target: usize,
+        current: usize,
+    }
+    impl<T: 'static> Operation<T> for Focus {
+        fn container(&mut self, id: Option<&widget::Id>, _bounds: iced::Rectangle) {
+            self.scope.container(id);
+        }
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            let entered = self.scope.enter();
+            visit(self);
+            self.scope.leave(entered);
+        }
+        fn focusable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if self.scope.inside && is_stop(state) {
+                if self.current == self.target {
+                    state.focus();
+                } else {
+                    state.unfocus();
+                }
+                self.current += 1;
+            } else {
+                state.unfocus();
+            }
+        }
+    }
+
+    iced::advanced::widget::operate(Count {
+        scope: Scope::new(scope),
+        step,
+        total: 0,
+        focused: None,
+    })
 }
 
 struct WindowDialog<'a, Message> {
@@ -1388,15 +1552,19 @@ pub fn scrolling_popover<'a, Message: Clone + 'static>(
         content,
         position,
         close,
-        iced::Padding {
-            top: design::BORDER_WIDTH,
-            bottom: design::BORDER_WIDTH,
-            left: SCROLLING_FRAME,
-            right: SCROLLING_FRAME,
-        },
+        SCROLLING_PADDING,
         design::elevated(),
     )
 }
+
+/// A [`scrolling_popover`]'s frame padding: its scroll region runs to the
+/// border above and below, and keeps [`SCROLLING_FRAME`] at the sides.
+const SCROLLING_PADDING: iced::Padding = iced::Padding {
+    top: design::BORDER_WIDTH,
+    bottom: design::BORDER_WIDTH,
+    left: SCROLLING_FRAME,
+    right: SCROLLING_FRAME,
+};
 
 /// The scrolling body of a [`scrolling_popover`], at most `max_height` tall,
 /// with its content `inset` from every side of the popover's frame and the
@@ -1655,6 +1823,108 @@ pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id
 mod tests {
     use super::*;
     use crate::ui_controls::accessibility_probe::headless_renderer;
+
+    /// Tab in a popover drawn as a surface of its own walks its controls
+    /// alone, round from the last to the first and back, and takes the
+    /// keyboard off the control outside it that had it.
+    #[test]
+    fn focus_within_walks_the_scope_alone() {
+        use cosmic::iced::advanced::widget::{Tree, operation::Outcome};
+        use cosmic::iced::advanced::{Layout, layout, widget::Operation};
+        use cosmic::iced::futures::{FutureExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+
+        let renderer = headless_renderer();
+        let scope = widget::Id::new("popover");
+        let [outside, first, second] = ["outside", "first", "second"].map(widget::Id::new);
+        let button = |id: &widget::Id| -> Element<'static, ()> {
+            widget::button::custom(design::caption("Action"))
+                .id(id.clone())
+                .on_press(())
+                .into()
+        };
+        let mut element: Element<'static, ()> = widget::row::with_children(vec![
+            button(&outside),
+            widget::container(widget::row::with_children(vec![
+                button(&first),
+                button(&second),
+            ]))
+            .id(scope.clone())
+            .into(),
+        ])
+        .into();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 100.0)),
+        );
+        let mut run = |mut operation: Box<dyn Operation>| loop {
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                operation.as_mut(),
+            );
+            match operation.finish() {
+                Outcome::Chain(next) => operation = next,
+                _ => break,
+            }
+        };
+        let step = |run: &mut dyn FnMut(Box<dyn Operation>), task: iced::Task<()>| {
+            let mut stream = cosmic::iced::runtime::task::into_stream(task).expect("an operation");
+            while let Some(Some(action)) = stream.next().now_or_never() {
+                if let cosmic::iced::runtime::Action::Widget(operation) = action {
+                    run(operation);
+                }
+            }
+        };
+        let focused = |run: &mut dyn FnMut(Box<dyn Operation>)| {
+            let found: Arc<Mutex<Vec<widget::Id>>> = Arc::default();
+            struct Find(Arc<Mutex<Vec<widget::Id>>>);
+            impl Operation for Find {
+                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                    visit(self);
+                }
+                fn focusable(
+                    &mut self,
+                    id: Option<&widget::Id>,
+                    _bounds: iced::Rectangle,
+                    state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+                ) {
+                    if state.is_focused() {
+                        self.0.lock().unwrap().extend(id.cloned());
+                    }
+                }
+            }
+            run(Box::new(Find(Arc::clone(&found))));
+            Arc::try_unwrap(found).unwrap().into_inner().unwrap()
+        };
+
+        step(&mut run, iced::widget::operation::focus(outside.clone()));
+        assert_eq!(focused(&mut run), [outside.clone()]);
+        step(&mut run, focus_within(scope.clone(), FocusStep::First));
+        assert_eq!(
+            focused(&mut run),
+            [first.clone()],
+            "off the control outside"
+        );
+        step(&mut run, focus_within(scope.clone(), FocusStep::Next));
+        assert_eq!(focused(&mut run), [second.clone()]);
+        step(&mut run, focus_within(scope.clone(), FocusStep::Next));
+        assert_eq!(focused(&mut run), [first.clone()], "round to the first");
+        step(&mut run, focus_within(scope.clone(), FocusStep::Previous));
+        assert_eq!(
+            focused(&mut run),
+            [second.clone()],
+            "back round to the last"
+        );
+        step(
+            &mut run,
+            focus_within(widget::Id::new("nowhere"), FocusStep::Next),
+        );
+        assert_eq!(focused(&mut run), [second], "no stops leave the focus");
+    }
 
     /// A Work card's actions menu is a popover inside the card's
     /// `button::custom`; it must open beneath its anchor, not displaced by

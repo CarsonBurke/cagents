@@ -10014,7 +10014,9 @@ impl Cagents {
                 .or_else(|| permission_controls.first().cloned()),
             _ => None,
         };
-        self.device_ui.menu_open = false;
+        // The picker takes the place of a status bar popover.
+        self.chrome_ui.close_popup(chrome_ui::Popup::Device);
+        self.chrome_ui.close_popup(chrome_ui::Popup::Phone);
         let keyboard = self.card_keyboard_focus(card);
         let task = self.handle_chat_ui(action);
         if let Some(runtime) = self.chat_runtime_mut(target) {

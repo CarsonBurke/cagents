@@ -222,12 +222,13 @@ const PULL_REQUESTS_UNAVAILABLE: &str =
 
 /// The status bar's device chooser control.
 pub(super) const MENU_CONTROL_ID: &str = "device.menu";
+/// The device chooser's width.
+pub(super) const POPOVER_WIDTH: f32 = 304.0;
 
 #[derive(Debug, Clone)]
 pub enum Action {
+    /// Opens or closes the device chooser, a chrome popup.
     Menu(bool),
-    /// Escape closed the device chooser: focus goes back to `opener`.
-    DismissMenu(widget::Id),
     Open,
     OpenAt(PathBuf),
     OpenIn {
@@ -319,7 +320,6 @@ impl Panel {
 
 pub(super) struct State {
     pub open: bool,
-    pub menu_open: bool,
     configure: bool,
     config_name: String,
     config_host: String,
@@ -539,7 +539,6 @@ impl Default for State {
         let devices = crate::device::list().unwrap_or_default();
         Self {
             open: false,
-            menu_open: false,
             configure: false,
             config_name: String::new(),
             config_host: String::new(),
@@ -1056,28 +1055,21 @@ impl Cagents {
     }
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
-        if let Action::DismissMenu(opener) = action {
-            if !std::mem::take(&mut self.device_ui.menu_open) {
+        if let Action::Menu(open) = action {
+            if !(open && self.settings.show_status_bar && !self.modal_is_open()) {
+                self.chrome_ui.close_popup(chrome_ui::Popup::Device);
                 return Task::none();
             }
-            return crate::ui_controls::return_focus(opener).map(cosmic::Action::App);
-        }
-        if let Action::Menu(open) = action {
-            self.device_ui.menu_open =
-                open && self.settings.show_status_bar && !self.modal_is_open();
-            if self.device_ui.menu_open {
-                self.dismiss_chat_picker();
-                self.phone_ui.open = false;
-                match crate::device::list() {
-                    Ok(devices) => {
-                        self.device_ui.set_devices(devices);
-                    }
-                    Err(error) => self.status = Some(TransientNotice::warning(error.to_string())),
+            self.dismiss_chat_picker();
+            match crate::device::list() {
+                Ok(devices) => {
+                    self.device_ui.set_devices(devices);
                 }
+                Err(error) => self.status = Some(TransientNotice::warning(error.to_string())),
             }
-            return Task::none();
+            return self.open_chrome_popup(chrome_ui::Popup::Device);
         }
-        self.device_ui.menu_open = false;
+        self.chrome_ui.close_popup(chrome_ui::Popup::Device);
         if self.device_ui.busy
             && !matches!(
                 &action,
@@ -1127,9 +1119,7 @@ impl Cagents {
             self.device_ui.diff = None;
         }
         let operation = match action {
-            Action::Menu(_) | Action::DismissMenu(_) => {
-                unreachable!("device menu handled above")
-            }
+            Action::Menu(_) => unreachable!("device menu handled above"),
             Action::Diff(action) => return self.update_device_diff(action),
             Action::Configure => {
                 self.device_ui.open = true;
@@ -1806,7 +1796,7 @@ impl Cagents {
             .map(|device| device.name.as_str())
             .unwrap_or("local");
         let label = device_label(selected);
-        let open = self.device_ui.menu_open && !self.modal_is_open();
+        let open = self.device_menu_open() && !self.modal_is_open();
         // While this window moves to another device, the control says where
         // it is going: the menu has closed, and nothing else shows the wait.
         let (leading, label): (Option<Element<'_, Message>>, String) =
@@ -1846,22 +1836,21 @@ impl Cagents {
             crate::interaction::hover(control),
             "Choose the device this window works on",
         );
-        crate::ui_controls::popover(
-            anchor,
-            open.then(|| self.device_popover(selected)),
-            widget::popover::Position::Top,
-            crate::ui_controls::Close::new(
-                Message::Device(Action::Menu(false)),
-                widget::Id::new(MENU_CONTROL_ID),
-                |opener| Message::Device(Action::DismissMenu(opener)),
-            ),
-        )
+        self.chrome_popover(chrome_ui::Popup::Device, anchor, open)
+    }
+
+    /// Whether the status bar's device chooser is open.
+    pub(super) fn device_menu_open(&self) -> bool {
+        self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Device)
     }
 
     /// The device chooser: every saved device as a row that switches this
     /// window to it, with the open one checked, and the device actions
     /// beneath the list.
-    fn device_popover(&self, selected: &str) -> Element<'_, Message> {
+    pub(super) fn device_popover(&self) -> Element<'_, Message> {
+        let selected = crate::device::selected()
+            .map(|device| device.name.as_str())
+            .unwrap_or("local");
         let enabled = !self.device_ui.busy;
         let choices: Vec<Element<'_, Message>> = self
             .device_ui
@@ -1950,7 +1939,7 @@ impl Cagents {
             );
         }
         widget::container(widget::column::with_children(rows).spacing(space::XS))
-            .width(304)
+            .width(POPOVER_WIDTH)
             .into()
     }
 
@@ -2949,16 +2938,24 @@ mod tests {
         assert!(app.chat_picker_owns_keyboard());
         assert!(!app.core.keyboard_nav());
         drop(app.update(Message::Device(Action::Menu(true))));
-        assert!(app.device_ui.menu_open);
+        assert!(app.device_menu_open());
         assert!(!app.chat_picker_owns_keyboard());
-        assert!(
-            app.core.keyboard_nav(),
-            "Devices retains ordinary Tab traversal"
-        );
+        // Its Tab walks the chooser alone, which may be a surface of its
+        // own that the window's traversal would run on from.
+        assert!(!app.core.keyboard_nav(), "Devices owns Tab");
+        // Its keyboard is its own: a shortcut waits for it to close, as a
+        // press in the window beyond it closes it.
         drop(app.update(Message::RunCommand(
             workspace_widget::GlobalShortcut::ChatPermissions,
         )));
-        assert!(!app.device_ui.menu_open);
+        assert!(app.device_menu_open());
+        assert!(!app.chat_picker_owns_keyboard());
+        drop(app.update(Message::ChromeUi(chrome_ui::Action::Close)));
+        assert!(!app.device_menu_open());
+        assert!(app.core.keyboard_nav(), "the reader's traversal is back");
+        drop(app.update(Message::RunCommand(
+            workspace_widget::GlobalShortcut::ChatPermissions,
+        )));
         assert!(app.chat_picker_owns_keyboard());
         assert!(!app.core.keyboard_nav());
     }
@@ -4640,12 +4637,18 @@ mod tests {
         use crate::app::tests::task_focuses;
         let mut app = super::super::tests::context_inspector_test_app(false);
         let control = widget::Id::new(MENU_CONTROL_ID);
+        let dismiss = || {
+            let Message::ChromeUi(dismiss) = chrome_ui::Popup::Device.close().dismiss() else {
+                unreachable!("a chrome popup dismisses through the chrome");
+            };
+            dismiss
+        };
         drop(app.update_device(Action::Menu(true)));
-        assert!(app.device_ui.menu_open);
-        let task = app.update_device(Action::DismissMenu(control.clone()));
-        assert!(!app.device_ui.menu_open);
+        assert!(app.device_menu_open());
+        let task = app.update_chrome(dismiss());
+        assert!(!app.device_menu_open());
         assert_eq!(task_focuses(task, &control), (true, false));
-        let task = app.update_device(Action::DismissMenu(control.clone()));
+        let task = app.update_chrome(dismiss());
         assert_eq!(
             task_focuses(task, &control),
             (false, true),
