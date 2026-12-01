@@ -837,7 +837,15 @@ while time.monotonic() < deadline and not pathlib.Path("finish").exists():
             intentional: false
         }]
     );
-    assert!(holder.0.exited().unwrap());
+    // Closed proves the family's cleanup. The released holder then writes its
+    // receipt and exits; a busy host can take longer than the release grace,
+    // and the daemon then keeps the holder rather than killing it.
+    assert!(
+        holder
+            .0
+            .wait_for_exit(crate::test_timing::EVENTUALLY)
+            .unwrap()
+    );
     assert!(receipt.is_file());
     assert!(!socket.exists());
     assert!(!unrelated.0.exited().unwrap());
