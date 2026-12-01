@@ -142,13 +142,19 @@ pub enum ActivityState {
     Approval,
     /// Waiting for the user to answer a question.
     Question,
+    /// Waiting for the user to review the plan it made, and approve it or
+    /// keep it planning.
+    Plan,
 }
 
 impl ActivityState {
     /// Whether the agent is held up until the user does something, whatever
     /// the provider says it waits for.
     pub const fn waits_on_user(self) -> bool {
-        matches!(self, Self::Waiting | Self::Approval | Self::Question)
+        matches!(
+            self,
+            Self::Waiting | Self::Approval | Self::Question | Self::Plan
+        )
     }
 
     /// The state in a sentence's words, as the CLI lists it.
@@ -159,21 +165,22 @@ impl ActivityState {
             Self::Working => "working",
             // One word for every wait, as listings have always read it; what
             // a wait is for is the request's to say (`cagents agent requests`).
-            Self::Waiting | Self::Approval | Self::Question => "waiting",
+            Self::Waiting | Self::Approval | Self::Question | Self::Plan => "waiting",
         }
     }
 }
 
 /// As derived, except that a client from before the kinds of wait were named
-/// is sent `Waiting`, which is what it was told before.
+/// is sent `Waiting`, which is what it was told before, and one from before
+/// plan waits is sent one as `Approval`, the permission it was told of.
 impl Serialize for ActivityState {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use crate::terminal_ipc::{PLAN_WAITS, WAIT_KINDS, encoding_before};
         let state = match self {
-            Self::Approval | Self::Question
-                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::WAIT_KINDS) =>
-            {
+            Self::Approval | Self::Question | Self::Plan if encoding_before(WAIT_KINDS) => {
                 Self::Waiting
             }
+            Self::Plan if encoding_before(PLAN_WAITS) => Self::Approval,
             state => *state,
         };
         let name = match state {
@@ -183,6 +190,7 @@ impl Serialize for ActivityState {
             Self::Waiting => "Waiting",
             Self::Approval => "Approval",
             Self::Question => "Question",
+            Self::Plan => "Plan",
         };
         serializer.serialize_unit_variant("ActivityState", state as u32, name)
     }

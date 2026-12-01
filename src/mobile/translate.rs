@@ -101,9 +101,10 @@ pub fn activity(state: ActivityState) -> api::Activity {
         ActivityState::Idle => api::Activity::Idle,
         ActivityState::Working => api::Activity::Working,
         // The mobile API names no kind of wait; the request itself says.
-        ActivityState::Waiting | ActivityState::Approval | ActivityState::Question => {
-            api::Activity::Waiting
-        }
+        ActivityState::Waiting
+        | ActivityState::Approval
+        | ActivityState::Question
+        | ActivityState::Plan => api::Activity::Waiting,
     }
 }
 
@@ -429,7 +430,11 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
         request: content
             .and_then(|content| content.request)
             .map(|request| match request {
-                notifications::RequestType::Approval => api::RequestKind::Approval,
+                // The mobile API sends a plan as the approval it is, as it
+                // does the request.
+                notifications::RequestType::Approval | notifications::RequestType::Plan => {
+                    api::RequestKind::Approval
+                }
                 notifications::RequestType::Question => api::RequestKind::Question,
                 notifications::RequestType::Consent => api::RequestKind::Consent,
             }),

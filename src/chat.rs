@@ -2577,10 +2577,12 @@ impl Snapshot {
             ActivityState::Unknown
         } else if let Some(state) = self.requests.iter().map(Request::wait).max_by_key(|state| {
             // A permission holds the agent up mid-action, so it outranks a
-            // question asked between them, which says more than a wait
+            // plan, which holds it up before it acts; either outranks a
+            // question asked between actions, which says more than a wait
             // that is neither.
             match state {
-                ActivityState::Approval => 2,
+                ActivityState::Approval => 3,
+                ActivityState::Plan => 2,
                 ActivityState::Question => 1,
                 _ => 0,
             }
@@ -4079,8 +4081,8 @@ impl Request {
     /// What the agent waits on the user for while this request is open.
     pub fn wait(&self) -> ActivityState {
         match self.kind {
-            // A plan waits on the person's go-ahead as a permission does.
-            RequestKind::Approval | RequestKind::Plan => ActivityState::Approval,
+            RequestKind::Approval => ActivityState::Approval,
+            RequestKind::Plan => ActivityState::Plan,
             RequestKind::Question => ActivityState::Question,
             // Mostly a server's form to fill in (an MCP elicitation): input,
             // not a permission, so it is not named as either.
@@ -5358,6 +5360,15 @@ mod tests {
             ),
             (
                 vec![RequestKind::Approval, RequestKind::Question],
+                ActivityState::Approval,
+            ),
+            (vec![RequestKind::Plan], ActivityState::Plan),
+            (
+                vec![RequestKind::Question, RequestKind::Plan],
+                ActivityState::Plan,
+            ),
+            (
+                vec![RequestKind::Plan, RequestKind::Approval],
                 ActivityState::Approval,
             ),
         ] {

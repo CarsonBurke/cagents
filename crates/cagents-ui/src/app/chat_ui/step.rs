@@ -252,6 +252,13 @@ fn change_view(change: &FileChange) -> Element<'static, Message> {
         .into()
 }
 
+/// Claude's call that starts planning, which Claude Code allows unasked.
+const ENTER_PLAN_MODE: &str = "EnterPlanMode";
+/// What entering plan mode means for the person, in place of the model's
+/// instructions its call returns.
+const ENTERED_PLAN_MODE: &str =
+    "Claude explores and designs without changing files, then asks you to review its plan.";
+
 impl Runtime {
     /// Group indices refer to the selected transcript, including child streams.
     pub(super) fn step_items(&self) -> &[Arc<chat::Item>] {
@@ -923,7 +930,14 @@ impl Runtime {
                             _ => None,
                         }
                     });
-                if let Some(plan) = plan {
+                // Entering plan mode is said by the row; its result is the
+                // model's instructions for planning, which say nothing the
+                // person needs beyond what plan mode is.
+                let entered =
+                    name == ENTER_PLAN_MODE && item.content.status() == Some(ToolStatus::Succeeded);
+                if entered {
+                    rows.push(design::body(ENTERED_PLAN_MODE).into());
+                } else if let Some(plan) = plan {
                     if plan.answer.is_none()
                         && item.content.status() != Some(ToolStatus::Succeeded)
                         && !output.is_empty()
@@ -946,7 +960,8 @@ impl Runtime {
                     ));
                     rows.extend(self.excerpt_note(item, CopyPart::Input));
                 }
-                if plan.is_some()
+                if entered
+                    || plan.is_some()
                     || cached
                         .coordination
                         .as_deref()

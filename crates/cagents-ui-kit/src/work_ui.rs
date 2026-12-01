@@ -1973,6 +1973,7 @@ fn session_state(state: ActivityState) -> &'static str {
         ActivityState::Idle | ActivityState::Unknown => "Idle",
         ActivityState::Waiting => "Waiting for your input",
         ActivityState::Approval => "Waiting for your permission",
+        ActivityState::Plan => "Waiting for you to review a plan",
         ActivityState::Question => "Waiting for your answer",
         ActivityState::Working => "Working",
     }
@@ -2013,6 +2014,9 @@ fn status_words(item: &Item) -> String {
     let glyph = match Leading::of(item) {
         Leading::Working => "An agent is working".to_owned(),
         Leading::Waiting(AttentionState::Approval) => "An agent needs your permission".to_owned(),
+        Leading::Waiting(AttentionState::Plan) => {
+            "An agent has a plan for you to review".to_owned()
+        }
         Leading::Waiting(AttentionState::Question) => "An agent asked you a question".to_owned(),
         Leading::Waiting(_) => "An agent is waiting for you".to_owned(),
         Leading::PullRequest(pull_request) => format!(

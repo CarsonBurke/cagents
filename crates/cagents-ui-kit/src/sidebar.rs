@@ -683,6 +683,7 @@ impl SidebarChannel {
             working: self.members.agents_in(ChannelMemberState::Working),
             waiting: [
                 ChannelMemberState::Approval,
+                ChannelMemberState::Plan,
                 ChannelMemberState::Question,
                 ChannelMemberState::Waiting,
             ]
@@ -690,6 +691,7 @@ impl SidebarChannel {
             .iter()
             .sum(),
             approval: self.members.agents_in(ChannelMemberState::Approval),
+            plan: self.members.agents_in(ChannelMemberState::Plan),
             question: self.members.agents_in(ChannelMemberState::Question),
             limited: self.members.agents_in(ChannelMemberState::Limited),
             ..AttentionSummary::default()
@@ -8609,6 +8611,7 @@ fn compact_project_identity(
         description.push_str("\nAn agent is ");
         description.push_str(match state {
             crate::agent::ActivityState::Approval => "waiting for your permission",
+            crate::agent::ActivityState::Plan => "waiting for you to review a plan",
             crate::agent::ActivityState::Question => "waiting for your answer",
             _ => "waiting for input",
         });
@@ -9118,6 +9121,7 @@ pub fn status_glyph<'a, Message: Clone + 'a>(glyph: Icon, size: u16) -> Element<
 fn agent_wait_name(state: crate::agent::ActivityState) -> &'static str {
     match state {
         crate::agent::ActivityState::Approval => "needs your permission",
+        crate::agent::ActivityState::Plan => "has a plan for you to review",
         crate::agent::ActivityState::Question => "has a question for you",
         _ => "needs input",
     }
@@ -9934,6 +9938,7 @@ fn worktree_accessible_name(
         working: 0,
         waiting: 0,
         approval: 0,
+        plan: 0,
         question: 0,
         ..attention
     }

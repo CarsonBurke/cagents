@@ -27,8 +27,6 @@ struct State {
     exited: bool,
     owns_listener: bool,
     wait: Option<ActivityState>,
-    /// Whether the go-ahead waited for is on a plan, not a permission.
-    plan: bool,
     busy: bool,
     activity: &'static str,
     finished: Option<&'static str>,
@@ -70,7 +68,6 @@ pub(super) struct Children {
 #[derive(Default)]
 struct SnapshotFacts {
     wait: Option<ActivityState>,
-    plan: bool,
     children: Children,
     first_failed: Option<usize>,
 }
@@ -79,14 +76,6 @@ impl SnapshotFacts {
     fn read(snapshot: &Snapshot) -> Self {
         let mut facts = Self {
             wait: (snapshot.waiting || !snapshot.requests.is_empty()).then(|| snapshot.activity()),
-            plan: snapshot
-                .requests
-                .iter()
-                .any(|request| request.kind == chat::RequestKind::Plan)
-                && !snapshot
-                    .requests
-                    .iter()
-                    .any(|request| request.kind == chat::RequestKind::Approval),
             ..Self::default()
         };
         for (index, agent) in snapshot.subagents.iter().enumerate() {
@@ -121,7 +110,7 @@ impl Memo {
     fn snapshot_facts(
         &mut self,
         snapshot: &Arc<Snapshot>,
-    ) -> (Option<ActivityState>, bool, Children, Option<usize>) {
+    ) -> (Option<ActivityState>, Children, Option<usize>) {
         // A weak reference pins the identity without owning the transcript.
         // Arc::make_mut dissociates it even if the runtime is the sole owner.
         if self.source.as_ptr() != Arc::as_ptr(snapshot) {
@@ -130,7 +119,6 @@ impl Memo {
         }
         (
             self.facts.wait,
-            self.facts.plan,
             self.facts.children,
             self.facts.first_failed,
         )
@@ -169,7 +157,7 @@ impl Memo {
 
 impl Runtime {
     pub(super) fn status_children(&self) -> Children {
-        self.status.borrow_mut().snapshot_facts(&self.snapshot).2
+        self.status.borrow_mut().snapshot_facts(&self.snapshot).1
     }
 
     pub(super) fn status_is_working(&self) -> bool {
@@ -218,7 +206,7 @@ impl Runtime {
 
     fn status_inputs(&self, memo: &mut Memo) -> (State, Text<&str>) {
         let snapshot = &self.snapshot;
-        let (wait, plan, children, first_failed) = memo.snapshot_facts(snapshot);
+        let (wait, children, first_failed) = memo.snapshot_facts(snapshot);
         let working = snapshot.busy || children.working + children.waiting > 0;
         let choosing_attachments = self.attachment_chooser_pending.is_some();
         let state = State {
@@ -234,7 +222,6 @@ impl Runtime {
             exited: snapshot.exited,
             owns_listener: snapshot.exited && self.session.owns_codex_listener(),
             wait,
-            plan,
             busy: snapshot.busy,
             activity: view::activity_label(snapshot),
             finished: snapshot.finished_at.map(|at| {
@@ -308,9 +295,7 @@ impl State {
             (Some(Icon::Warning), "Exited")
         } else if let Some(wait) = self.wait {
             match wait {
-                ActivityState::Approval if self.plan => {
-                    (Some(Icon::Permission), "Waiting for you to review a plan")
-                }
+                ActivityState::Plan => (Some(Icon::Plan), "Waiting for you to review a plan"),
                 ActivityState::Approval => (Some(Icon::Permission), "Waiting for your permission"),
                 ActivityState::Question => (Some(Icon::Question), "Waiting for your answer"),
                 _ => (Some(Icon::AgentWaiting), "Waiting for you"),

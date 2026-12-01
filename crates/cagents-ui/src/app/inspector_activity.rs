@@ -122,7 +122,8 @@ impl Cagents {
                 },
                 waiting @ (ActivityState::Waiting
                 | ActivityState::Approval
-                | ActivityState::Question) => {
+                | ActivityState::Question
+                | ActivityState::Plan) => {
                     let state = sidebar::AttentionState::of_activity(waiting)
                         .expect("a wait is an attention state");
                     Status {
