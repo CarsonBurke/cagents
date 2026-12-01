@@ -5606,7 +5606,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_filed_under
                 (node.node().role() == iced_accessibility::accesskit::Role::Button
                     && !node.node().is_hidden()
                     && !node.node().is_disabled()
-                    && label.starts_with("Open project "))
+                    && (label.starts_with("Open project ") || label.starts_with("Open channel ")))
                 .then(|| {
                     (
                         label.to_owned(),
@@ -5812,6 +5812,12 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_filed_under
             channel.project_id == parent_key.project_id && channel.cards.contains(&card)
         }),
         "the pane joins its own Folder's channel, not the nested Folder's"
+    );
+    assert!(
+        after_rows.iter().any(
+            |(label, _)| label.starts_with("Open channel parent,") && label.contains("working")
+        ),
+        "the agent's activity follows it to that channel's row: {after_rows:?}"
     );
     assert_eq!(
         app.sidebar_state
