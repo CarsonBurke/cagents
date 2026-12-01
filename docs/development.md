@@ -2997,7 +2997,7 @@ harness, it provides:
 - **Desktop notifications.** Nothing on a session's private bus draws
   notifications, so before the app starts, a recorder from the tool owns
   `org.freedesktop.Notifications` there. The recorder,
-  `scripts/native-evidence-notifications.py`, is the same on both sides. The
+  `tests/fixtures/notification-server.py`, is the same on both sides. The
   daemon's notices travel through the notification portal, so start with
   `--portal gtk` to have them reach it. `notification wait [--timeout
   SECONDS]` waits up to 30 seconds by default for the next notification no

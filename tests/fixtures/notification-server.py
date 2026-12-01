@@ -1,32 +1,41 @@
 #!/usr/bin/python3
-"""A desktop notification server for native evidence.
+"""Desktop notifications for native evidence: a recording server, and their capture.
 
-A nested evidence session has no notification server, so the alerts the
-daemon sends through the notification portal are never drawn. In a session
-started with `--portal gtk`, run this on the app's bus, which `evidence nested`
-joins, and each notification opens as a window showing its source, summary,
-body and action labels in a bubble at the top right, as a desktop would draw
-it, so a shot can capture it. Each one is also appended to LOG as a JSON line.
+  notification-server.py serve RECORD
+  notification-server.py wait RECORD CURSOR [--timeout SECONDS]
+  notification-server.py list RECORD
+  notification-server.py draw RECORD CURSOR IMAGE --window-width PX
 
-    evidence nested sh -c 'setsid python3 /ABS/notification-server.py /ABS/log \
-        </dev/null >/ABS/err 2>&1 & echo $! >/ABS/pid'
+A nested evidence session has its own D-Bus session bus, where nothing draws
+notifications: the daemon's notices go through the notification portal to
+`org.freedesktop.Notifications`, which no one owns there. scripts/native-evidence
+starts `serve` on the app's bus before the app, so a session needs no setup
+beyond `--portal gtk`; use its `notification` command and `shot --notification`
+rather than this directly.
 
-Pass absolute paths: `nested` does not expand `{fixture}`. The portal's bus
-lasts only as long as the session's first app window, so start the server
-after `start` and don't `relaunch` before the shot. Close a bubble with
-`gdbus call --session --dest org.freedesktop.Notifications --object-path
-/org/freedesktop/Notifications --method
-org.freedesktop.Notifications.CloseNotification ID`.
+`serve` owns that name on the bus it is started on and appends each
+notification, and each withdrawal, to RECORD as a JSON line, exactly as the
+sender gave them. It opens no window, which would take the app's focus and
+place in the compositor's layout, and it never expires a notification, as a
+desktop that keeps them until they are read would not. `RECORD` alone, without
+`serve`, does the same.
+
+`wait` prints the next notification that no earlier `wait` printed, counting
+them in CURSOR, or exits 1 after SECONDS (default 30). `list` prints every
+record. `draw` adds the notification the last `wait` printed, or the newest one
+when none was waited for, to IMAGE, a capture of the app window WINDOW-WIDTH
+logical pixels wide, as a card in its top right corner the way a desktop draws
+a notification over the app. The card shows the summary, body, application and
+buttons the sender gave, in this tool's style rather than any desktop's.
 """
 
+import argparse
 import json
+import os
+from pathlib import Path
 import sys
+import time
 import warnings
-
-import gi
-
-gi.require_version("Gtk", "4.0")
-from gi.repository import Gio, GLib, Gtk  # noqa: E402
 
 NAME = "org.freedesktop.Notifications"
 PATH = "/org/freedesktop/Notifications"
@@ -34,114 +43,368 @@ INTERFACE = """
 <node>
   <interface name="org.freedesktop.Notifications">
     <method name="Notify">
-      <arg type="s" direction="in"/><arg type="u" direction="in"/>
-      <arg type="s" direction="in"/><arg type="s" direction="in"/>
-      <arg type="s" direction="in"/><arg type="as" direction="in"/>
-      <arg type="a{sv}" direction="in"/><arg type="i" direction="in"/>
-      <arg type="u" direction="out"/>
+      <arg name="app_name" type="s" direction="in"/>
+      <arg name="replaces_id" type="u" direction="in"/>
+      <arg name="app_icon" type="s" direction="in"/>
+      <arg name="summary" type="s" direction="in"/>
+      <arg name="body" type="s" direction="in"/>
+      <arg name="actions" type="as" direction="in"/>
+      <arg name="hints" type="a{sv}" direction="in"/>
+      <arg name="expire_timeout" type="i" direction="in"/>
+      <arg name="id" type="u" direction="out"/>
     </method>
-    <method name="CloseNotification"><arg type="u" direction="in"/></method>
-    <method name="GetCapabilities"><arg type="as" direction="out"/></method>
+    <method name="CloseNotification">
+      <arg name="id" type="u" direction="in"/>
+    </method>
+    <method name="GetCapabilities">
+      <arg name="capabilities" type="as" direction="out"/>
+    </method>
     <method name="GetServerInformation">
-      <arg type="s" direction="out"/><arg type="s" direction="out"/>
-      <arg type="s" direction="out"/><arg type="s" direction="out"/>
+      <arg name="name" type="s" direction="out"/>
+      <arg name="vendor" type="s" direction="out"/>
+      <arg name="version" type="s" direction="out"/>
+      <arg name="spec_version" type="s" direction="out"/>
     </method>
-    <signal name="NotificationClosed"><arg type="u"/><arg type="u"/></signal>
-    <signal name="ActionInvoked"><arg type="u"/><arg type="s"/></signal>
+    <signal name="NotificationClosed">
+      <arg name="id" type="u"/>
+      <arg name="reason" type="u"/>
+    </signal>
+    <signal name="ActionInvoked">
+      <arg name="id" type="u"/>
+      <arg name="action_key" type="s"/>
+    </signal>
   </interface>
 </node>
 """
+SERVER_NAME = "evidence-notifications"
+# Hints worth reading back; image data and the like would only bloat the record.
+KEPT_HINTS = ("desktop-entry", "category", "urgency", "resident", "transient", "sender-pid")
+# NotificationClosed reason 3: closed by a call to CloseNotification.
+CLOSED_BY_SENDER = 3
 
 
-class Server:
-    def __init__(self, app: Gtk.Application, log: str | None) -> None:
-        self.app = app
-        self.log = log
-        self.windows: dict[int, Gtk.Window] = {}
-        self.next = 1
+def fail(message: str, status: int = 1) -> None:
+    print(f"native-evidence: {message}", file=sys.stderr)
+    sys.exit(status)
 
-    def notify(self, app_name, replaces, summary, body, actions) -> int:
-        number = replaces or self.next
-        if not replaces:
-            self.next += 1
-        if self.log:
-            with open(self.log, "a", encoding="utf-8") as log:
-                record = {"id": number, "app": app_name, "summary": summary, "body": body, "actions": actions}
-                log.write(json.dumps(record) + "\n")
-        window = self.windows.pop(number, None)
-        if window is not None:
-            window.destroy()
-        window = Gtk.Window(application=self.app, title=f"Notification: {summary}")
-        # The compositor may give the window the whole screen; the bubble
-        # keeps a notification's size in its corner, as a desktop draws it.
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        box.set_size_request(380, -1)
-        box.set_halign(Gtk.Align.END)
-        box.set_valign(Gtk.Align.START)
-        for margin in ("top", "bottom", "start", "end"):
-            getattr(box, f"set_margin_{margin}")(16)
-        bubble = Gtk.Frame(child=box, halign=Gtk.Align.END, valign=Gtk.Align.START)
-        for margin in ("top", "end"):
-            getattr(bubble, f"set_margin_{margin}")(24)
-        source = Gtk.Label(label=app_name or "Notification", xalign=0)
-        source.add_css_class("dim-label")
-        heading = Gtk.Label(label=summary, xalign=0, wrap=True)
-        heading.add_css_class("heading")
-        text = Gtk.Label(label=body, xalign=0, wrap=True)
-        for label in (source, heading, text):
-            label.set_max_width_chars(46)
-            box.append(label)
-        # Only a labelled action is a button: the default action, often
-        # unlabelled, is what clicking the bubble does.
-        labels = [label for label in actions[1::2] if label]
-        if labels:
-            row = Gtk.Box(spacing=6)
-            for label in labels:
-                row.append(Gtk.Button(label=label))
-            box.append(row)
-        window.set_child(bubble)
-        window.present()
-        self.windows[number] = window
-        return number
 
-    def close(self, number: int) -> None:
-        window = self.windows.pop(number, None)
-        if window is not None:
-            window.destroy()
+def read_records(record: Path) -> list[dict]:
+    try:
+        lines = record.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    records = []
+    for line in lines:
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            # Only a line still being written can be incomplete.
+            break
+    return records
 
-    def call(self, _connection, _sender, _path, _interface, method, parameters, invocation) -> None:
+
+def notifications(record: Path) -> list[dict]:
+    return [entry for entry in read_records(record) if entry.get("event") == "notify"]
+
+
+def read_cursor(cursor: Path) -> int:
+    try:
+        return int(cursor.read_text().strip() or 0)
+    except FileNotFoundError:
+        return 0
+
+
+def withdrawn(record: Path, notification: dict) -> bool:
+    """Whether the sender withdrew or replaced this notification since."""
+    later = False
+    for entry in read_records(record):
+        if entry.get("sequence") == notification["sequence"]:
+            later = True
+        elif later and entry.get("id") == notification["id"]:
+            return True
+    return False
+
+
+# --------------------------------------------------------------------------
+# serve
+
+
+def serve(record: Path) -> None:
+    import gi
+
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+
+    loop = GLib.MainLoop()
+    try:
+        connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except GLib.Error as error:
+        fail(f"could not join the session's bus, so nothing is recorded: {error.message}")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    output = record.open("a", encoding="utf-8")
+    state = {"next": 1, "sequence": len(read_records(record)), "acquired": False}
+    info = Gio.DBusNodeInfo.new_for_xml(INTERFACE).interfaces[0]
+
+    def append(entry: dict) -> None:
+        state["sequence"] += 1
+        entry = {"sequence": state["sequence"], "time": round(time.time(), 3), **entry}
+        output.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        output.flush()
+
+    def call(_connection, sender, _path, _interface, method, parameters, invocation) -> None:
         if method == "Notify":
-            app_name, replaces, _icon, summary, body, actions, _hints, _timeout = parameters.unpack()
-            number = self.notify(app_name, replaces, summary, body, actions)
+            app_name, replaces, icon, summary, body, actions, hints, timeout = parameters.unpack()
+            number = replaces or state["next"]
+            if not replaces:
+                state["next"] += 1
+            append({
+                "event": "notify",
+                "id": number,
+                "replaces": replaces,
+                "app": app_name,
+                "icon": icon,
+                "summary": summary,
+                "body": body,
+                "actions": [list(pair) for pair in zip(actions[0::2], actions[1::2])],
+                "hints": {key: hints[key] for key in KEPT_HINTS if key in hints},
+                "expire_timeout": timeout,
+                "sender": sender,
+            })
             invocation.return_value(GLib.Variant("(u)", (number,)))
         elif method == "CloseNotification":
-            self.close(parameters.unpack()[0])
+            (number,) = parameters.unpack()
+            append({"event": "close", "id": number, "reason": CLOSED_BY_SENDER})
             invocation.return_value(None)
+            connection.emit_signal(None, PATH, NAME, "NotificationClosed",
+                                   GLib.Variant("(uu)", (number, CLOSED_BY_SENDER)))
         elif method == "GetCapabilities":
-            invocation.return_value(GLib.Variant("(as)", (["body", "actions"],)))
+            invocation.return_value(GLib.Variant("(as)", (["actions", "body", "persistence"],)))
         elif method == "GetServerInformation":
-            invocation.return_value(GLib.Variant("(ssss)", ("evidence-notifications", "cagents", "1", "1.2")))
+            invocation.return_value(GLib.Variant("(ssss)", (SERVER_NAME, "cagents", "1", "1.2")))
+
+    def acquired(_connection, _name) -> None:
+        state["acquired"] = True
+        print(f"recording notifications to {record}", file=sys.stderr, flush=True)
+
+    def lost(_connection, _name) -> None:
+        if not state["acquired"]:
+            # A relaunched app starts another recorder on the same bus: the
+            # first one keeps recording.
+            owner = server_name(connection)
+            if owner == SERVER_NAME:
+                print("notifications are already being recorded on this bus", file=sys.stderr, flush=True)
+                loop.quit()
+                return
+            print(f"{NAME} belongs to {owner or 'someone else'} on this bus; nothing is recorded",
+                  file=sys.stderr, flush=True)
+            state["failed"] = True
+        # Losing the name, or the bus, ends the recording.
+        loop.quit()
+
+    with warnings.catch_warnings():
+        # PyGObject's replacement takes the same closures under a new name
+        # only in recent releases.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        connection.register_object(PATH, info, call, None, None)
+    Gio.bus_own_name_on_connection(connection, NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE, acquired, lost)
+    # The bus going away with its session ends the recorder too.
+    connection.connect("closed", lambda *_: loop.quit())
+    loop.run()
+    output.close()
+    sys.exit(1 if state.get("failed") else 0)
+
+
+def server_name(connection) -> str | None:
+    from gi.repository import Gio, GLib
+
+    try:
+        reply = connection.call_sync(NAME, PATH, NAME, "GetServerInformation", None,
+                                     GLib.VariantType("(ssss)"), Gio.DBusCallFlags.NO_AUTO_START, 2000, None)
+    except GLib.Error:
+        return None
+    return reply.unpack()[0]
+
+
+# --------------------------------------------------------------------------
+# wait and list
+
+
+def describe(notification: dict) -> str:
+    lines = [f"title: {notification['summary']}", f"body: {notification['body']}"]
+    source = notification.get("app") or notification.get("hints", {}).get("desktop-entry")
+    if source:
+        lines.append(f"from: {source}")
+    buttons = [label for key, label in notification.get("actions", []) if key != "default" and label]
+    if buttons:
+        lines.append("buttons: " + ", ".join(buttons))
+    return "\n".join(lines)
+
+
+def wait(record: Path, cursor: Path, timeout: float) -> None:
+    seen = read_cursor(cursor)
+    deadline = time.monotonic() + timeout
+    while True:
+        arrived = notifications(record)
+        if len(arrived) > seen:
+            notification = arrived[seen]
+            cursor.write_text(f"{seen + 1}\n")
+            print(describe(notification))
+            return
+        if time.monotonic() >= deadline:
+            fail(f"no new notification within {timeout:g} seconds ({seen} arrived before); "
+                 "the daemon sends them through the notification portal, so start the session with --portal gtk, "
+                 f"and see {record.with_suffix('.log')}")
+        time.sleep(0.1)
+
+
+def list_records(record: Path) -> None:
+    for entry in read_records(record):
+        print(json.dumps(entry, ensure_ascii=False))
+
+
+# --------------------------------------------------------------------------
+# draw
+
+
+def chosen(record: Path, cursor: Path) -> dict:
+    arrived = notifications(record)
+    if not arrived:
+        fail("no notification has arrived in this session")
+    seen = read_cursor(cursor)
+    return arrived[seen - 1] if 0 < seen <= len(arrived) else arrived[-1]
+
+
+def draw(record: Path, cursor: Path, image: Path, window_width: int) -> None:
+    import cairo
+    import gi
+
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Pango, PangoCairo
+
+    notification = chosen(record, cursor)
+    if withdrawn(record, notification):
+        print(f"native-evidence: notification {notification['id']} was withdrawn or replaced since; "
+              "drawing it as it was sent", file=sys.stderr)
+    surface = cairo.ImageSurface.create_from_png(str(image))
+    # The capture is in device pixels; the card is laid out in logical ones.
+    scale = surface.get_width() / window_width if window_width > 0 else 1.0
+    context = cairo.Context(surface)
+    context.scale(scale, scale)
+    logical_width = surface.get_width() / scale
+    margin, padding, radius = 12.0, 16.0, 12.0
+    width = min(380.0, logical_width - 2 * margin)
+    text_width = width - 2 * padding
+
+    def layout(text: str, size: float, weight=Pango.Weight.NORMAL, lines: int = 0):
+        result = PangoCairo.create_layout(context)
+        font = Pango.FontDescription.from_string("Sans")
+        font.set_absolute_size(size * Pango.SCALE)
+        font.set_weight(weight)
+        result.set_font_description(font)
+        result.set_width(int(text_width * Pango.SCALE))
+        result.set_wrap(Pango.WrapMode.WORD_CHAR)
+        if lines:
+            result.set_height(-lines)
+            result.set_ellipsize(Pango.EllipsizeMode.END)
+        # The recorder offers no body-markup capability, so text is plain.
+        result.set_text(text, -1)
+        return result
+
+    source = notification.get("app") or notification.get("hints", {}).get("desktop-entry") or "Notification"
+    blocks = [(layout(source, 11.5), (1, 1, 1, 0.6), 6.0)]
+    if notification["summary"]:
+        blocks.append((layout(notification["summary"], 14, Pango.Weight.BOLD, 2), (1, 1, 1, 0.95), 4.0))
+    if notification["body"]:
+        blocks.append((layout(notification["body"], 13, lines=6), (1, 1, 1, 0.82), 0.0))
+    buttons = [label for key, label in notification.get("actions", []) if key != "default" and label]
+    button_layouts = [layout(label, 12.5, Pango.Weight.BOLD) for label in buttons]
+    for button in button_layouts:
+        button.set_width(-1)
+    button_height = 30.0
+    height = padding * 2 + sum(block.get_pixel_extents()[1].height + gap for block, _, gap in blocks)
+    if button_layouts:
+        height += 12.0 + button_height
+
+    left, top = logical_width - margin - width, margin
+
+    def rounded(x: float, y: float, w: float, h: float, r: float) -> None:
+        context.new_sub_path()
+        context.arc(x + w - r, y + r, r, -1.5708, 0)
+        context.arc(x + w - r, y + h - r, r, 0, 1.5708)
+        context.arc(x + r, y + h - r, r, 1.5708, 3.1416)
+        context.arc(x + r, y + r, r, 3.1416, 4.7124)
+        context.close_path()
+
+    # A soft shadow lifts the card off the app, as a desktop's popup would be.
+    for spread, alpha in ((6, 0.05), (4, 0.07), (2, 0.1)):
+        rounded(left - spread, top - spread + 2, width + 2 * spread, height + 2 * spread, radius + spread)
+        context.set_source_rgba(0, 0, 0, alpha)
+        context.fill()
+    rounded(left, top, width, height, radius)
+    context.set_source_rgba(0.15, 0.15, 0.16, 0.98)
+    context.fill_preserve()
+    context.set_source_rgba(1, 1, 1, 0.12)
+    context.set_line_width(1)
+    context.stroke()
+
+    y = top + padding
+    for block, color, gap in blocks:
+        context.move_to(left + padding, y)
+        context.set_source_rgba(*color)
+        PangoCairo.show_layout(context, block)
+        y += block.get_pixel_extents()[1].height + gap
+    if button_layouts:
+        y += 12.0
+        x = left + padding
+        for button in button_layouts:
+            extents = button.get_pixel_extents()[1]
+            button_width = extents.width + 28.0
+            rounded(x, y, button_width, button_height, 8)
+            context.set_source_rgba(1, 1, 1, 0.1)
+            context.fill()
+            context.move_to(x + 14.0, y + (button_height - extents.height) / 2)
+            context.set_source_rgba(1, 1, 1, 0.92)
+            PangoCairo.show_layout(context, button)
+            x += button_width + 8.0
+    surface.flush()
+    partial = image.with_name(f".{image.name}.drawn")
+    surface.write_to_png(str(partial))
+    os.replace(partial, image)
+    print(describe(notification), file=sys.stderr)
 
 
 def main() -> None:
-    log = sys.argv[1] if len(sys.argv) > 1 else None
-    app = Gtk.Application(application_id="dev.cagents.EvidenceNotifications", flags=Gio.ApplicationFlags.NON_UNIQUE)
-    server = Server(app, log)
-    info = Gio.DBusNodeInfo.new_for_xml(INTERFACE).interfaces[0]
-
-    def acquired(connection, _name) -> None:
-        with warnings.catch_warnings():
-            # PyGObject's replacement takes the same closures under a new name
-            # only in recent releases.
-            warnings.simplefilter("ignore", DeprecationWarning)
-            connection.register_object(PATH, info, server.call, None, None)
-
-    def activate(_app) -> None:
-        app.hold()
-        Gio.bus_own_name(Gio.BusType.SESSION, NAME, Gio.BusNameOwnerFlags.REPLACE, acquired, None, None)
-
-    app.connect("activate", activate)
-    app.run([])
+    parser = argparse.ArgumentParser(prog="notification-server.py")
+    commands = parser.add_subparsers(dest="command", required=True)
+    serving = commands.add_parser("serve")
+    serving.add_argument("record", type=Path)
+    waiting = commands.add_parser("wait")
+    waiting.add_argument("record", type=Path)
+    waiting.add_argument("cursor", type=Path)
+    waiting.add_argument("--timeout", type=float, default=30.0)
+    listing = commands.add_parser("list")
+    listing.add_argument("record", type=Path)
+    drawing = commands.add_parser("draw")
+    drawing.add_argument("record", type=Path)
+    drawing.add_argument("cursor", type=Path)
+    drawing.add_argument("image", type=Path)
+    drawing.add_argument("--window-width", type=int, required=True)
+    argv = sys.argv[1:]
+    # The original form: a record path alone serves.
+    if len(argv) == 1 and argv[0] not in ("serve", "wait", "list", "draw", "-h", "--help"):
+        argv = ["serve", *argv]
+    arguments = parser.parse_args(argv)
+    if arguments.command == "serve":
+        serve(arguments.record)
+    elif arguments.command == "wait":
+        if not 0 < arguments.timeout <= 600:
+            fail("notification wait --timeout must be from 0 to 600 seconds", 2)
+        wait(arguments.record, arguments.cursor, arguments.timeout)
+    elif arguments.command == "list":
+        list_records(arguments.record)
+    else:
+        draw(arguments.record, arguments.cursor, arguments.image, arguments.window_width)
 
 
 if __name__ == "__main__":

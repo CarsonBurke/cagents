@@ -106,7 +106,7 @@ NOT_APPLICABLE = {
     "usage-reset-scene.sh": "all writes go through native-evidence env/cli",
     "model-picker-scene.sh": "all writes go through native-evidence env/cli",
     "composer-attachments-scene.sh": "all writes go through native-evidence env/nested",
-    "notification-server.py": "notification server on the session bus; writes only the log path native-evidence nested gives it",
+    "notification-server.py": "notification recorder on the session bus; writes only the record, cursor and shot paths native-evidence gives it",
     "many-subagents-frames.py": "generates a static JSONL asset from an explicit output path",
     "codex-transcript-benchmark.py": "creates JSONL assets in an explicit output directory",
     "check-claude-resume-history.py": "unittest harness creates invented fixture roots",

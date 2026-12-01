@@ -1615,6 +1615,39 @@ class Evidence(unittest.TestCase):
                     failed.unlink()
         self.run_tool("stop")
 
+    def test_the_sessions_bus_outlives_its_first_window(self) -> None:
+        self.built()
+        self.run_tool("start", "after", "--portal", "gtk")
+
+        def first_app() -> list[int]:
+            found = []
+            for entry in Path("/proc").iterdir():
+                try:
+                    arguments = (entry / "cmdline").read_bytes().split(b"\0")
+                except (OSError, ValueError):
+                    continue
+                if b"__app" in arguments and os.fsencode(self.task) in arguments:
+                    found.append(int(entry.name))
+            return found
+
+        os.kill(int((self.logs / "ui-pid").read_text()), 15)
+        (self.logs / "ui-absent").touch()
+        self.wait_for((self.task / "session/app-exited").exists, "the first app to report its exit")
+        # The harness's program, which its private bus lasts as long as,
+        # still runs, and relaunch needs no word from the harness.
+        self.assertTrue(first_app())
+        self.assertFalse((self.task / "niri" / "session.rc").exists())
+        relaunched = subprocess.Popen([str(SCRIPT), "relaunch"], env=self.env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.wait_for(lambda: not (self.logs / "ui-absent").exists(), "the relaunched app")
+            self.assertEqual(self.run_tool("nested", "sh", "-c", 'printf %s "$DBUS_SESSION_BUS_ADDRESS"').stdout,
+                             "stub-portal-bus")
+        finally:
+            self.run_tool("stop")
+            relaunched.wait(timeout=HANG_GUARD)
+        self.assertEqual(first_app(), [])
+
     def test_relaunch_keeps_the_session_and_replays_only_the_built_products(self) -> None:
         self.assert_relaunch_keeps_built_products()
 
@@ -3818,7 +3851,7 @@ class RemoteEvidence(unittest.TestCase):
         self.assertFalse((self.logs / "ssh").exists())
 
 
-NOTIFIER = REPOSITORY / "scripts" / "native-evidence-notifications.py"
+NOTIFIER = REPOSITORY / "tests" / "fixtures" / "notification-server.py"
 
 
 def notification_drawing_unavailable() -> str | None:
@@ -3879,7 +3912,7 @@ class NotificationRecorder(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("second: 0", result.stdout)
         self.assertIn("(uint32 1,)", result.stdout)
-        self.assertIn("native-evidence-notifications", result.stdout)
+        self.assertIn("evidence-notifications", result.stdout)
         self.assertIn("already being recorded", (self.root / "second.log").read_text())
         notify, close = [json.loads(line) for line in record.read_text().splitlines()]
         self.assertEqual((notify["event"], notify["summary"], notify["body"]),

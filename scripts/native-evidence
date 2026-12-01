@@ -1478,6 +1478,20 @@ run_app() {
     return "$status"
 }
 
+# The harness keeps the session's private bus for as long as its program, this,
+# runs. The daemon, the portal and the notification recorder are on that bus,
+# and a relaunched app joins it again, so the first window closing must not end
+# it: this says the app exited and stays until the session stops.
+run_first_app() {
+    local side=$1 status=0
+    run_app "$side" "" "$(cat -- "$state/start-restore-existing-only" 2>/dev/null)" || status=$?
+    printf '%s\n' "$status" >"$state/app-exited"
+    if [ -e "$state/ready" ] && [ ! -e "$state/failed" ]; then
+        while [ ! -e "$state/stop" ] && live_session; do sleep 0.2; done
+    fi
+    return "$status"
+}
+
 # Query the isolated compositor, which represents a closed window as [].
 app_window_is_open() {
     local ids
@@ -1584,7 +1598,7 @@ cmd_relaunch() {
         esac
         shift
     done
-    [ -f "$harness_root/session.rc" ] || die 'close the app window before relaunching it'
+    [ -f "$state/app-exited" ] || [ -f "$harness_root/session.rc" ] || die 'close the app window before relaunching it'
     exec 7>"$state/relaunch.lock"
     flock -n 7 || die 'a relaunched app is already running'
     nested_session_env
@@ -1691,7 +1705,7 @@ cmd_start() {
     fi
     rm -f -- "$state/codex-executable-installed.json"
     rm -f -- "$state/ready" "$state/failed" "$state/stop" "$state/env" "$state/app-env" "$state/over-limit" "$state/notice" \
-        "$state/notifications-seen"
+        "$state/notifications-seen" "$state/app-exited"
     # Readiness belongs to one live session and one additional-window command.
     # A previous side must not satisfy a caller waiting for this side to map.
     rm -f -- "$state"/window-* "$state/replaying"
@@ -1826,7 +1840,7 @@ join_app_env() {
 record_notifications() {
     local side=$1
     [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 0
-    /usr/bin/python3 -I "$tool_root/scripts/native-evidence-notifications.py" serve "$logs/notifications-$side.jsonl" \
+    /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" serve "$logs/notifications-$side.jsonl" \
         >>"$logs/notifications-$side.log" 2>&1 </dev/null 7>&- 8<&- 9>&- &
 }
 
@@ -1843,7 +1857,7 @@ cmd_notification() {
             timeout=$2 ;;
         *) die 'notification wait takes --timeout SECONDS, 1 to 600' 2 ;;
         esac
-        /usr/bin/python3 -I "$tool_root/scripts/native-evidence-notifications.py" wait \
+        /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" wait \
             "$logs/notifications-$side.jsonl" "$state/notifications-seen" --timeout "$timeout"
         ;;
     list)
@@ -1854,7 +1868,7 @@ cmd_notification() {
         else
             side=$(cat "$state/side")
         fi
-        /usr/bin/python3 -I "$tool_root/scripts/native-evidence-notifications.py" list "$logs/notifications-$side.jsonl"
+        /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" list "$logs/notifications-$side.jsonl"
         ;;
     *) die 'notification needs wait [--timeout SECONDS] or list' 2 ;;
     esac
@@ -1925,7 +1939,7 @@ print(w)
         # Beside incoming/, whose every file is delivered as a shot.
         cp -- "$capture" "$incoming.png"
         capture=$incoming.png
-        if ! /usr/bin/python3 -I "$tool_root/scripts/native-evidence-notifications.py" draw \
+        if ! /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" draw \
             "$logs/notifications-$side.jsonl" "$state/notifications-seen" "$capture" --window-width "$window_width"; then
             rm -rf -- "$incoming" "$incoming.png"
             die "could not draw the notification on the shot $side-$name"
@@ -2077,7 +2091,7 @@ case $command in
     __session) run_session "$@" ;;
     __inner) run_inner "$@" ;;
     # Only the session's first window takes start's --restore-existing-only.
-    __app) run_app "$1" "" "$(cat -- "$state/start-restore-existing-only" 2>/dev/null)" ;;
+    __app) run_first_app "$1" ;;
     *) usage >&2; exit 2 ;;
 esac
 exit
