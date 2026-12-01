@@ -790,6 +790,79 @@ fn an_update_stopped_turn_carries_on_after_its_daemon_is_killed() {
     );
 }
 
+/// A confirmed update stops an agent's turns after its dispatcher claimed a
+/// prompt but before the prompt was sent, and the daemon is killed. The next
+/// daemon sends that prompt once the update ends, as the same run, once,
+/// rather than end it unsent (#5760).
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_prompt_an_update_stopped_before_it_was_sent_goes_after_its_daemon_is_killed() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let mut fixture = Fixture::with_claude();
+    let root = fixture.root.path().to_owned();
+    let project = root.join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    let accepted = fixture.cli(&[
+        "agent",
+        "spawn",
+        "--provider",
+        "claude",
+        "--repository",
+        project,
+        "--surface",
+        "chat",
+        "--prompt",
+        "QUEUE_ORDER_0",
+    ]);
+    let agent = accepted["agent"]["id"].as_str().unwrap();
+    let first = accepted["run"]["id"].as_str().unwrap();
+    fixture.wait(&["agent", "wait", first, "--timeout", "20"], 0);
+
+    // The update holds new turns, so the next prompt waits unsent.
+    let drain = cagents::instance::UpdateDrain::acquire_in(&root.join("run")).unwrap();
+    let sent = fixture.cli(&["agent", "send", agent, "QUEUE_ORDER_1"]);
+    let run = sent["run"]["id"].as_str().unwrap().to_owned();
+
+    // The daemon is killed after a dispatcher claimed the prompt and the
+    // update recorded that it stopped the agent's turns, before the prompt
+    // went to the provider.
+    fixture.kill_daemon();
+    let database = root
+        .join("data")
+        .join(cagents::instance::STORAGE_NAME)
+        .join("workspace-model.sqlite3");
+    let connection = rusqlite::Connection::open(database).unwrap();
+    for statement in [
+        "INSERT INTO agent_dispatches(run, claimed_at) VALUES (?1, 1)",
+        "INSERT INTO agent_run_update_suspensions(run, marked_ms, stopped) VALUES (?1, 1, 1)",
+    ] {
+        assert_eq!(connection.execute(statement, [&run]).unwrap(), 1);
+    }
+    drop(connection);
+    drop(drain);
+    fixture.start_daemon();
+
+    let delivered = fixture.wait(&["agent", "wait", &run, "--timeout", "20"], 0);
+    assert_eq!(delivered["run"]["id"], run.as_str(), "{delivered}");
+    assert_eq!(delivered["run"]["state"], "Succeeded", "{delivered}");
+    assert_eq!(
+        fs::read_to_string(root.join("order")).unwrap(),
+        "0\n1\n",
+        "the prompt reached the provider once, after the one before it"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("spawns")).unwrap(),
+        "spawn\n",
+        "the retained provider served throughout"
+    );
+}
+
 #[test]
 #[cfg_attr(
     target_os = "macos",

@@ -8903,24 +8903,17 @@ fn a_daemon_lost_before_an_update_suspended_run_ends_still_sends_the_queue() {
     );
 }
 
-/// The daemon is lost after the update's stop ended the run, while the
-/// conversation already holds the next prompt, unsent, for the update. The
-/// daemon that serves next must not take that prompt for lost work.
 /// The update stops an agent whose dispatcher claimed a message's run but
 /// had not sent it yet, and the daemon is lost before anything says whether
-/// the provider got it. The next daemon settles the run as the update's, and
-/// the message waits for the conversation again rather than go unanswered:
-/// it arrives once the update ends (#5760).
+/// the provider got it. The next daemon puts the run back in its place in
+/// the queue, and the message arrives, once, when the update ends (#5760).
 #[test]
-fn a_message_an_update_stopped_before_its_provider_started_it_arrives_after_a_restart() {
+fn a_message_an_update_stopped_before_it_was_sent_arrives_after_a_restart() {
     use crate::agent_execution::{
         Start,
         mailbox::{Handoff, State as Delivery},
     };
-    if isolated(
-        "a_message_an_update_stopped_before_its_provider_started_it_arrives_after_a_restart",
-    )
-    .is_some()
+    if isolated("a_message_an_update_stopped_before_it_was_sent_arrives_after_a_restart").is_some()
     {
         return;
     }
@@ -8967,6 +8960,12 @@ fn a_message_an_update_stopped_before_its_provider_started_it_arrives_after_a_re
         .unwrap()
         .interrupt_unproven_agent_runs(now())
         .unwrap();
+    let requeued = store.lock().unwrap().agent_run(run).unwrap();
+    assert_eq!(requeued.state, State::Accepted, "{requeued:?}");
+    assert!(
+        store.lock().unwrap().agent_run_is_queued(run).unwrap(),
+        "the run waits in its place, unsent"
+    );
     assert_eq!(
         store
             .lock()
@@ -8975,15 +8974,8 @@ fn a_message_an_update_stopped_before_its_provider_started_it_arrives_after_a_re
             .unwrap()
             .unwrap()
             .state,
-        Delivery::Pending,
-        "the message waits for the conversation again"
-    );
-    let stopped = store.lock().unwrap().agent_run(run).unwrap();
-    assert_eq!(stopped.state, State::Cancelled, "{stopped:?}");
-    assert_eq!(
-        stopped.result.diagnostic.as_deref(),
-        Some(crate::host::model::STOPPED_FOR_UPDATE_MESSAGE_RETURNED),
-        "{stopped:?}"
+        Delivery::Delivered,
+        "the message stays with its run"
     );
     assert!(
         !store
@@ -9001,11 +8993,15 @@ fn a_message_an_update_stopped_before_its_provider_started_it_arrives_after_a_re
         || provider_order(root) == [7],
         "the message never reached the conversation after the update",
     );
+    assert_eq!(settled(&host, run).state, State::Succeeded);
     courier.wake_and_wait_for_scan();
     assert_eq!(provider_order(root), [7], "it arrived once");
     drop(courier);
 }
 
+/// The daemon is lost after the update's stop ended the run, while the
+/// conversation already holds the next prompt, unsent, for the update. The
+/// daemon that serves next must not take that prompt for lost work.
 #[test]
 fn a_daemon_lost_while_the_update_holds_the_next_prompt_keeps_the_queue() {
     if isolated("a_daemon_lost_while_the_update_holds_the_next_prompt_keeps_the_queue").is_some() {

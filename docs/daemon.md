@@ -350,13 +350,11 @@ the same way. A run of an automation, or of an agent a person took over, ends
 as stopped for the update instead, as does one whose conversation cannot be
 reopened; the run says why, and the queue behind it still goes. A run whose
 turn goes on through the update without a way to record its end is settled as
-the update's, and its queue goes too. A run the update stopped after its
-dispatcher claimed it but before its provider started it, when the daemon is
-lost before anything says whether the provider got it, ends as stopped and says
-it may not have been sent; a message's run gives its message back, so the
-conversation gets it after the update, perhaps twice but never not at all. An
-interrupt from the agent's owner, from
-a person at its console, or from a prompt sent with `--interrupt` still stops
+the update's, and its queue goes too. A prompt or message the daemon had begun
+to send when the update stopped the agent's turns, but which its provider had
+not started, goes back to its place in the queue when the daemon is lost before
+the provider says whether it got it, and is sent after the update as the same
+run. An interrupt from the agent's owner, from a person at its console, or from a prompt sent with `--interrupt` still stops
 the turn for good, whether it comes as the update stops the turn or while the
 run waits to carry it on: the run ends as stopped by the update, and an owner's
 interrupt withdraws the prompts they queued, as it always does. An
