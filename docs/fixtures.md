@@ -301,7 +301,9 @@ width×height+left+top in its pixels:
 
 Take both themes of a scene in the same session, one shot straight after the
 other, and move the pointer off every control first, so neither frame has a
-hover the other lacks. To change theme, close the window, set `app_theme` in
+hover the other lacks. Park it with `evidence drive hover 1,1`. A pointer left
+over a pane body focuses that pane, because focus follows the mouse, and the
+tab highlight then marks it rather than the pane you clicked. To change theme, close the window, set `app_theme` in
 the fixture's `config/cagents-development/settings.toml`, and run
 `scripts/native-evidence relaunch`: the window comes back with the same panes.
 Check that it did, since a relaunch can also open the selected sidebar item

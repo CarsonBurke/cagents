@@ -3123,7 +3123,13 @@ stops the session even when a step fails, and brings back the shots.
 
 `drive` passes its arguments to the host's `niri-harness`, so a steps file
 uses that harness's commands: `drive hover X,Y` moves the pointer (there is no
-`move`). `drive wait TEXT` and `drive click TEXT` match one target that
+`move`). Focus follows the mouse by default, and the harness moves the pointer
+by way of the screen's origin, so a hover can cross panes on the way and
+focuses the pane it ends over. To park the pointer before a shot, use
+`drive hover 1,1`: it ends on the title bar, over no pane. Parking it over a
+pane focuses that pane and moves the tab highlight there, but new panes still
+open beside the one you clicked, so it can look as if a click didn't focus
+anything. `drive wait TEXT` and `drive click TEXT` match one target that
 `drive observe` reads off the screen. When the harness reads the screen by
 OCR, as it does when the app's accessibility tree is unreachable, a title of
 several words, such as a chat's in the sidebar, can read as one target per
