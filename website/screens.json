@@ -43,5 +43,8 @@
   },
   "pr-review": {
     "alt": "Reviewing pull request #57, Key the response cache by locale: a file tree with two of four files marked viewed, the diff of src/cache.rs, and a review comment being written on line 23."
+  },
+  "worktrees-pane": {
+    "alt": "The Worktrees pane listing the checkouts of acme-api and web-dashboard by folder, each with its branch, pull request and checks, and the chats and terminals working in it."
   }
 }
