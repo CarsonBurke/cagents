@@ -29,6 +29,12 @@ pub fn stopped_reason(error: &(dyn std::error::Error + 'static)) -> String {
     }
 }
 
+/// Whether the compositor lets a popup already shown be moved: one that
+/// can't must be closed instead, as moving it would end the connection.
+pub fn popups_reposition() -> bool {
+    iced_winit::platform_specific::popups_reposition()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

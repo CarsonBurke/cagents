@@ -8,6 +8,21 @@ pub mod sctk_event;
 pub mod subsurface_widget;
 pub mod winit_window;
 
+/// The xdg_wm_base version the shell bound, 0 until it binds one.
+static XDG_WM_BASE_VERSION: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn bound_xdg_wm_base(version: u32) {
+    XDG_WM_BASE_VERSION.store(version, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the compositor lets a mapped popup be moved or resized:
+/// `xdg_popup.reposition` came with version 3 of xdg_wm_base, and sending it
+/// to an older one is a protocol error, which ends the connection.
+pub fn popups_reposition() -> bool {
+    XDG_WM_BASE_VERSION.load(std::sync::atomic::Ordering::Relaxed) >= 3
+}
+
 use super::{PlatformSpecific, SurfaceIdWrapper};
 use crate::{Control, CreateCompositor, Program, WindowManager};
 

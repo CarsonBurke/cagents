@@ -195,7 +195,31 @@ pub(super) struct Open {
     placed_at: (f32, f32),
 }
 
+/// What the strip scrolling does to an open menu.
+#[derive(Debug, PartialEq)]
+enum Follow {
+    Stays,
+    Moves((f32, f32)),
+    /// The compositor can't move a popup it shows, so the menu closes
+    /// rather than stay where its page no longer is.
+    Closes,
+}
+
 impl Open {
+    /// Where the menu goes with the strip scrolled to `camera`, on a
+    /// compositor that `repositions` popups or not.
+    fn follow(&mut self, camera: f32, repositions: bool) -> Follow {
+        let at = self.anchor(camera);
+        if at == self.placed_at {
+            Follow::Stays
+        } else if repositions {
+            self.placed_at = at;
+            Follow::Moves(at)
+        } else {
+            Follow::Closes
+        }
+    }
+
     /// Where the menu belongs with the strip scrolled to `camera`: the
     /// point the page was opened at, moved by the scroll since the page was
     /// shown where it was opened, which a reveal may still be animating.
@@ -386,7 +410,8 @@ impl Cagents {
     /// the person's to act on: its pane closed, a dialog or inspector
     /// covered it, a document replaced it or its agent took it back; or once
     /// the interface scale changed what the menu was placed in. The strip
-    /// scrolling moves the menu with its page.
+    /// scrolling moves the menu with its page, or closes it where the
+    /// compositor can't move a popup.
     pub(super) fn reconcile_browser_menu(&mut self, task: Task<Message>) -> Task<Message> {
         let Some(open) = self.browser_menu.open.as_ref() else {
             return task;
@@ -404,11 +429,13 @@ impl Cagents {
         let Some(open) = self.browser_menu.open.as_mut() else {
             return task;
         };
-        let at = open.anchor(camera);
-        if at == open.placed_at {
-            return task;
-        }
-        open.placed_at = at;
+        let at = match open.follow(camera, crate::window_system::popups_reposition()) {
+            Follow::Stays => return task,
+            Follow::Closes => {
+                return Task::batch([task, self.close_browser_menu(ContextMenuCommand::Dismiss)]);
+            }
+            Follow::Moves(at) => at,
+        };
         let reposition = wayland_popup::Action::Reposition {
             id: open.popup,
             positioner: positioner(at, None),
@@ -807,6 +834,31 @@ mod tests {
         assert_eq!(open.anchor(40.0), (300.0, 20.0));
         assert_eq!(open.anchor(48.0), (290.0, 20.0));
         assert_eq!(open.anchor(0.0), (350.0, 20.0));
+    }
+
+    #[test]
+    fn a_menu_the_compositor_cant_move_closes_when_its_page_scrolls() {
+        let (_, card) = app_with_page();
+        let mut open = Open {
+            card,
+            popup: window::Id::unique(),
+            menu: ContextMenu {
+                at: (300.0, 20.0),
+                ..menu()
+            },
+            rows: Vec::new(),
+            highlight: None,
+            ui_scale: 1.0,
+            placed_at: (300.0, 20.0),
+        };
+        // Unscrolled, it stays either way.
+        assert_eq!(open.follow(0.0, false), Follow::Stays);
+        assert_eq!(open.follow(0.0, true), Follow::Stays);
+        // Scrolled, it moves where popups can move, and closes elsewhere.
+        assert_eq!(open.follow(10.0, false), Follow::Closes);
+        assert_eq!(open.placed_at, (300.0, 20.0));
+        assert_eq!(open.follow(10.0, true), Follow::Moves((290.0, 20.0)));
+        assert_eq!(open.follow(10.0, true), Follow::Stays);
     }
 
     #[test]

@@ -293,7 +293,9 @@ impl SctkPopup {
         self.update_viewport(w, h);
         // update positioner
         self.data.positioner.set_size(w as i32, h as i32);
-        self.popup.reposition(&self.data.positioner, token);
+        if crate::platform_specific::wayland::popups_reposition() {
+            self.popup.reposition(&self.data.positioner, token);
+        }
     }
 
     pub(crate) fn update_viewport(&mut self, w: u32, h: u32) {
@@ -1378,7 +1380,9 @@ impl SctkState {
                         positioner.set_gravity(settings.positioner.gravity);
                         positioner
                             .set_offset(settings.positioner.offset.0, settings.positioner.offset.1);
-                        if settings.positioner.reactive {
+                        if settings.positioner.reactive
+                            && crate::platform_specific::wayland::popups_reposition()
+                        {
                             positioner.set_reactive();
                         }
                         positioner.set_size(size.0 as i32, size.1 as i32);
@@ -1571,7 +1575,14 @@ impl SctkState {
                     }
                 }
                 platform_specific::wayland::popup::Action::Reposition { id, positioner } => {
-                    if let Some(sctk_popup) = self.popups.iter_mut().find(|s| s.data.id == id) {
+                    // Before xdg_wm_base 3 a shown popup can't be moved, and
+                    // its positioner takes no reactive flag.
+                    if let Some(sctk_popup) = self
+                        .popups
+                        .iter_mut()
+                        .find(|s| s.data.id == id)
+                        .filter(|_| crate::platform_specific::wayland::popups_reposition())
+                    {
                         sctk_popup.data.positioner.set_anchor(positioner.anchor);
                         sctk_popup.data.positioner.set_anchor_rect(
                             positioner.anchor_rect.x,
@@ -1607,10 +1618,12 @@ impl SctkState {
                         sctk_popup.update_viewport(w, h);
                         // update positioner
                         sctk_popup.data.positioner.set_size(w as i32, h as i32);
-                        sctk_popup.popup.reposition(
-                            &sctk_popup.data.positioner,
-                            TOKEN_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                        );
+                        if crate::platform_specific::wayland::popups_reposition() {
+                            sctk_popup.popup.reposition(
+                                &sctk_popup.data.positioner,
+                                TOKEN_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                            );
+                        }
                         let surface = sctk_popup.popup.wl_surface().clone();
                         _ = send_event(
                             &self.events_sender,
