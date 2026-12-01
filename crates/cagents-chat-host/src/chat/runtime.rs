@@ -3731,8 +3731,11 @@ impl Actor {
                 if closing.is_none() {
                     closing = Some(Instant::now());
                 }
+                // A provider that holds only a courier message, for a turn
+                // it has yet to start, is closed as it is: no turn to stop.
+                let courier_only = self.adapter.busy_only_for_courier();
                 let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-                if busy && !interrupt_sent && self.pending.is_empty() {
+                if busy && !courier_only && !interrupt_sent && self.pending.is_empty() {
                     match self.adapter.command(Command::Interrupt) {
                         Ok(step) => {
                             // A provider that names a turn only once it has
@@ -3751,7 +3754,7 @@ impl Actor {
                 // settles the turn, but only that acknowledgement says whether
                 // it was cancelled. Returning before it drops the outcome.
                 let settled = self.pending.is_empty()
-                    && !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+                    && (courier_only || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy);
                 if settled && !self.adapter.outcome_pending() {
                     return Ok(());
                 }
