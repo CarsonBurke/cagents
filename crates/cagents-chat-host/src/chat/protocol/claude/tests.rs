@@ -11862,7 +11862,7 @@ fn correlated_run_keeps_its_identity_when_interrupt_ack_follows_the_next_prompt(
         let mut adapter = Claude {
             ready: true,
             session_id: Some(SESSION.into()),
-            stop_marker_root: Some(private.path().into()),
+            saved_root: Some(private.path().into()),
             ..Claude::default()
         };
         let first = crate::model::RunId::new();
@@ -16602,7 +16602,7 @@ fn a_confirmed_stop_survives_reopening_without_a_provider_record() {
     let mut adapter = Claude {
         ready: true,
         session_id: Some(SESSION.into()),
-        stop_marker_root: Some(root.clone()),
+        saved_root: Some(root.clone()),
         ..Claude::default()
     };
     let prompt = adapter
@@ -17084,7 +17084,7 @@ fn a_late_interrupt_reply_cannot_change_a_definitive_turn_outcome() {
         let mut adapter = Claude {
             ready: true,
             session_id: Some(SESSION.into()),
-            stop_marker_root: Some(private.path().into()),
+            saved_root: Some(private.path().into()),
             ..Claude::default()
         };
         let run = crate::model::RunId::new();
@@ -19014,4 +19014,144 @@ fn a_full_spill_replays_skill_output_and_status_in_saved_pages() {
                 if name == "Skill" && output == &instructions
         )));
     }
+}
+
+/// A block known only from Claude Code's advisory, whose result is just the
+/// reason, still reads as blocked once the conversation is read back from its
+/// transcript, which never records the advisory.
+#[test]
+fn a_block_known_only_from_its_advisory_survives_reading_the_transcript_back() {
+    const SESSION: &str = "0f6c1a52-3b7e-4c1d-9a55-6d2f0e8b7c41";
+    let private = tempfile::tempdir().unwrap();
+    let call = json!({"type":"assistant","uuid":"call","message":{"id":"m","role":"assistant","content":[
+        {"type":"tool_use","id":"push","name":"Bash","input":{"command":"git push"}},
+        {"type":"tool_use","id":"test","name":"Bash","input":{"command":"cargo test"}}
+    ]}});
+    let result = |id: &str, text: &str| {
+        json!({"type":"user","uuid":format!("result-{id}"),"message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":id,"is_error":true,"content":text}]}})
+    };
+    let results = [
+        result("push", "Pushing needs your approval"),
+        result("test", "Exit code 101\ntest failed"),
+    ];
+    let mut live = Claude {
+        session_id: Some(SESSION.into()),
+        saved_root: Some(private.path().into()),
+        ..Claude::default()
+    };
+    live.receive(call.clone()).unwrap();
+    // Twice, as a replayed advisory may be: it is kept once.
+    for _ in 0..2 {
+        live.receive(
+            json!({"type":"system","subtype":"permission_denied","uuid":"advisory",
+            "tool_use_id":"push","tool_name":"Bash","decision_reason_type":"classifier",
+            "decision_reason":"Pushing needs your approval"}),
+        )
+        .unwrap();
+    }
+    let saved = blocked_calls::load(private.path(), SESSION).unwrap();
+    assert_eq!(saved, [ScopedId::new(None, "push")]);
+    // Another conversation has none.
+    assert!(
+        blocked_calls::load(private.path(), "8d1e5f3a-7c2b-4e9d-b6a0-1f4c3e2d5b67")
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut transcript = tempfile::tempfile().unwrap();
+    for frame in std::iter::once(&call).chain(&results) {
+        writeln!(transcript, "{frame}").unwrap();
+    }
+    transcript.rewind().unwrap();
+    let mut history = History::index_for_start(transcript, SESSION, 4096, 16, Vec::new()).unwrap();
+    history.blocked_calls = saved.into_iter().collect();
+    let mut adapter = Claude {
+        history: Some(history),
+        history_only: true,
+        ..Claude::default()
+    };
+    let step = adapter.initialize_for_start().unwrap();
+    let items = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::History { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap();
+    let status = |id| {
+        items
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.content.status())
+    };
+    assert_eq!(status("push"), Some(ToolStatus::Denied));
+    assert_eq!(status("test"), Some(ToolStatus::Failed));
+}
+
+/// Opening a saved conversation reads back the calls cagents kept as blocked
+/// for it, each in the scope it was made in, including a subagent's.
+#[test]
+fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
+    const SESSION: &str = "5c7a2e19-8d4b-4f60-a1e3-9b2d7c4f6a18";
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let config = root.path().join("config");
+    let project = config.join("projects").join(
+        cwd.to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>(),
+    );
+    std::fs::create_dir_all(&project).unwrap();
+    let mut transcript = std::fs::File::create(project.join(format!("{SESSION}.jsonl"))).unwrap();
+    for frame in [
+        json!({"type":"assistant","uuid":"call","message":{"id":"m","role":"assistant","content":[
+            {"type":"tool_use","id":"push","name":"Bash","input":{"command":"git push"}}]}}),
+        json!({"type":"user","uuid":"result","parentUuid":"call","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"push","is_error":true,"content":"Pushing needs your approval"}]}}),
+    ] {
+        writeln!(transcript, "{frame}").unwrap();
+    }
+    let saved = root.path().join("data");
+    let calls = [
+        ScopedId::new(None, "push"),
+        ScopedId::new(Some("agent-call"), "push"),
+    ];
+    for call in &calls {
+        blocked_calls::save(&saved, SESSION, call).unwrap();
+        // Saving one already kept changes nothing.
+        blocked_calls::save(&saved, SESSION, call).unwrap();
+    }
+    // The same call made elsewhere is not one of them.
+    assert!(
+        blocked_calls::load(&saved, SESSION)
+            .unwrap()
+            .iter()
+            .all(|call| call.parent.as_deref() != Some("other"))
+    );
+
+    let history = History::open(&config, &cwd, SESSION, Some(&saved)).unwrap();
+    assert_eq!(history.blocked_calls, calls.iter().cloned().collect());
+    let mut adapter = Claude {
+        history: Some(history),
+        history_only: true,
+        ..Claude::default()
+    };
+    let step = adapter.initialize_for_start().unwrap();
+    let status = step.events.iter().find_map(|event| match event {
+        Event::History { items, .. } => items
+            .iter()
+            .find(|item| item.id == "push")
+            .and_then(|item| item.content.status()),
+        _ => None,
+    });
+    assert_eq!(status, Some(ToolStatus::Denied));
+    // Without its saved root, the same conversation has nothing to read back.
+    let history = History::open(&config, &cwd, SESSION, None).unwrap();
+    assert!(history.blocked_calls.is_empty());
 }

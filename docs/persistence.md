@@ -109,6 +109,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Worktree operations journal (`pending_operations`) | window host | no | window store |
 | Review cache | window host | no | review cache store |
 | Retained actor receipts, transcript caches | runtime | n/a | `$XDG_RUNTIME_DIR/cagents` |
+| What a Claude transcript omits: confirmed stops, calls the permission check blocked | chat adapter | n/a | local data directory, `claude-stop-markers/` and `claude-blocked-calls/` by session |
 
 Rules:
 
@@ -411,6 +412,9 @@ opened from a provider CLI or another installation. Cagents applies no
 automatic expiry or deletion to provider history or saved conversation
 descriptors, including records of closed panes. Closing a pane ends its
 presentation and any work covered by that action. The saved history remains.
+The same holds for what a Claude transcript omits and cagents keeps in its own
+local data directory instead: one small file per confirmed stop or blocked
+call, read back with that conversation so it ends as it did live.
 
 The shared store's `panes` and `agents` records and the window stores' `cards`
 records carry session descriptors. Retained actor ownership and retirement
