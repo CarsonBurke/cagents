@@ -2828,7 +2828,18 @@ impl FocusTracker {
                 self.key_at = None;
                 let modifier = matches!(
                     key,
-                    Key::Named(Named::Shift | Named::Control | Named::Alt | Named::Super)
+                    Key::Named(
+                        Named::Shift
+                            | Named::Control
+                            | Named::Alt
+                            | Named::AltGraph
+                            | Named::Super
+                            | Named::Meta
+                            | Named::Hyper
+                            | Named::Fn
+                            | Named::CapsLock
+                            | Named::NumLock
+                    )
                 );
                 if !modifier && matches!(self.tip, FocusTip::Since(_)) {
                     self.tip = FocusTip::Dismissed;
@@ -3247,6 +3258,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 focus_changed |= focus.observe(focused, now, cursor.position());
             }
             focus_changed |= focus.key(event, now);
+            if focus.key_at == Some(now) {
+                // Frames that find where the key moved focus: the next one,
+                // and one later in case the key's task finishes after it.
+                shell.request_redraw();
+                shell.request_redraw_at(now + FOCUS_SETTLE / 2);
+            }
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -3370,11 +3387,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if matches!(self.kind, Kind::Fade(_)) {
             return;
         }
-        // A navigation key moves focus itself, or through the task its
-        // message starts, which runs after the key's events: a press and
-        // release delivered together both come before it. So frames shortly
-        // after the key ask again, and find focus where it went.
+        // A navigation key moves focus through the task its message starts,
+        // which runs after the key's events: a press and release delivered
+        // together both come before it. So frames shortly after the key ask
+        // where focus went; a key itself asked before it acted.
         let focused = (matches!(self.kind, Kind::Tooltip)
+            && !matches!(event, Event::Keyboard(_))
             && tree.state.downcast_ref::<State>().focus.asks(event))
         .then(|| self.child_focused(tree, layout, renderer));
         let state = tree.state.downcast_mut::<State>();
@@ -3391,10 +3409,6 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if matches!(self.kind, Kind::Tooltip) {
             if let Some(focused) = focused {
                 focus_changed |= state.focus.observe(focused, now, cursor.position());
-                if matches!(event, Event::Keyboard(_)) {
-                    // The frame that finds where the key moved focus.
-                    shell.request_redraw();
-                }
             }
             if matches!(event, Event::Window(window::Event::Focused)) {
                 state.focus.window_focused(now);
@@ -3485,10 +3499,15 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                         shell.request_redraw_at(deadline);
                     }
                 }
-                // A control that has focus is enabled: disabled controls
-                // take none.
+                // Disabled controls leave the Tab order, so focus a key
+                // brings is on an enabled one. A tip whose control scrolled
+                // out of view waits until it is back.
                 let mut focused = false;
-                if let Some(deadline) = state.focus.opens_at().filter(|_| state.focused) {
+                if let Some(deadline) = state
+                    .focus
+                    .opens_at()
+                    .filter(|_| state.focused && layout.bounds().intersects(viewport))
+                {
                     focused = now >= deadline;
                     if !focused {
                         shell.request_redraw_at(deadline);
@@ -4334,6 +4353,8 @@ mod tests {
         Pointer(f32),
         /// The window gains or loses focus.
         Window(bool),
+        /// The view scrolls the control out of sight, or back.
+        Scrolled(bool),
         /// The pointer presses the control.
         Press,
         /// A frame this long after the test started.
@@ -4355,7 +4376,7 @@ mod tests {
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(300.0, 100.0)),
         );
-        let bounds = Rectangle::with_size(Size::new(300.0, 100.0));
+        let mut bounds = Rectangle::with_size(Size::new(300.0, 100.0));
         let start = Instant::now();
         let mut messages = Vec::new();
         // The pointer is elsewhere in the window throughout.
@@ -4422,6 +4443,12 @@ mod tests {
                 Step::Pointer(distance) => vec![Event::Mouse(mouse::Event::CursorMoved {
                     position: Point::new(600.0 + distance, 600.0),
                 })],
+                Step::Scrolled(away) => {
+                    bounds.y = if *away { 500.0 } else { 0.0 };
+                    vec![Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+                    })]
+                }
                 Step::Window(focused) => vec![Event::Window(if *focused {
                     window::Event::Focused
                 } else {
@@ -4523,6 +4550,20 @@ mod tests {
                 Frame(5 * FOCUS_TIP_DELAY)
             ]),
             "focus a task moves away closes the tip, on the frames that follow"
+        );
+        assert!(
+            !after_tab(vec![late(), Step::Scrolled(true), later()]),
+            "a control scrolled out of sight hides its tip"
+        );
+        assert!(
+            after_tab(vec![
+                late(),
+                Step::Scrolled(true),
+                later(),
+                Step::Scrolled(false),
+                later()
+            ]),
+            "the tip returns with its control"
         );
         assert!(
             !after_tab(vec![late(), Window(false), later()]),
