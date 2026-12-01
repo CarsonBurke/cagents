@@ -226,7 +226,14 @@ fn edit_then_guarded<T, G>(
     if !replay {
         super::account_lifecycle::admit_pane_edit(host, admission)?;
     }
-    if !replay && super::chat::pane_start::requires_edit_check(admission) {
+    // A stale source edit is checked by applying it, which refuses it as a
+    // conflict. A transfer's synthesized admission is not what applies, so it
+    // is always checked.
+    if !replay
+        && super::chat::pane_start::requires_edit_check(admission)
+        && (update.is_some()
+            || !super::chat::pane_start::stale_source_update(&registry, admission)?)
+    {
         super::chat::pane_start::validate_edit(host, &registry, admission)?;
     }
     let applied = if matches!(&edit, ModelEdit::SuggestConversationTitle { .. }) {
