@@ -4922,6 +4922,12 @@ fn require_same_resume_account(
     Ok(())
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    pub(super) static BEFORE_RETAINED_UPGRADE_CONFIRMATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// A named retained start has published an exact cleanup owner, but has
 /// not yet proved that it opened the saved conversation. Keep its startup
 /// record until confirmation or normal semantic close commits.
@@ -4946,6 +4952,13 @@ impl RetainedStart {
     }
 
     fn wait(&mut self, host: &SharedHost) -> Result<ServerResponse, ProtocolError> {
+        #[cfg(all(test, target_os = "linux"))]
+        if self.upgrade_restart
+            && let Some(action) =
+                BEFORE_RETAINED_UPGRADE_CONFIRMATION.with(|hook| hook.borrow_mut().take())
+        {
+            action();
+        }
         let ready = confirm_saved_conversation(
             &self.handle,
             &self.expected,
