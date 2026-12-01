@@ -448,6 +448,15 @@ impl<'a, P: Procfs> Walk<'a, P> {
         deadline: Instant,
         mut member: impl FnMut(&CloseProcess) -> Result<Member, String>,
     ) -> Result<Pass, String> {
+        // A dead holder's tree proves nothing, however long its zombie
+        // stays.
+        if self
+            .procfs
+            .holder_exited()
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(Pass::Fallback("the terminal holder exited"));
+        }
         let holder = match self.procfs.stat(self.holder) {
             Ok(holder) if holder.start == self.holder_start => holder,
             _ => return Ok(Pass::Fallback("the terminal holder exited")),
@@ -667,6 +676,8 @@ impl<'a, P: Procfs> Walk<'a, P> {
         // Whether the main thread was seen exiting, after which every
         // thread's exit has to be read around the lists. A zombie's has.
         let mut exited_main = running && zombie;
+        // The thread the last read found partway through its exit.
+        let mut exiting = None;
         'read: for _ in 0..NODE_READS {
             check_deadline(deadline)?;
             let mut threads = match self.procfs.threads(pid) {
@@ -687,12 +698,18 @@ impl<'a, P: Procfs> Walk<'a, P> {
             let before = if exited_main {
                 match self.exits(pid, &threads)? {
                     Some(exits) => {
-                        let exiting = threads
+                        exiting = threads
                             .iter()
                             .zip(&exits)
-                            .find(|&(_, &exit)| exit == Exit::Exiting);
-                        if let Some((&thread, _)) = exiting {
-                            return Ok(Node::Exiting(thread));
+                            .find(|&(_, &exit)| exit == Exit::Exiting)
+                            .map(|(&thread, _)| thread);
+                        if exiting.is_some() {
+                            // An exit usually finishes within moments.
+                            std::thread::sleep(
+                                Duration::from_millis(1)
+                                    .min(deadline.saturating_duration_since(Instant::now())),
+                            );
+                            continue;
                         }
                         Some(exits)
                     }
@@ -761,7 +778,7 @@ impl<'a, P: Procfs> Walk<'a, P> {
             }
             return Ok(Node::Children(children));
         }
-        Ok(Node::Changed)
+        Ok(exiting.map_or(Node::Changed, Node::Exiting))
     }
 
     /// How far each thread is through its exit, or `None` when one is gone.
@@ -785,8 +802,8 @@ impl<'a, P: Procfs> Walk<'a, P> {
 enum Node {
     Children(Vec<CloseProcess>),
     Changed,
-    /// A thread is partway through its exit, and may yet hand its children
-    /// to a thread already read.
+    /// A thread stayed partway through its exit across the node's reads, and
+    /// may yet hand its children to a thread already read.
     Exiting(libc::pid_t),
     Fallback(&'static str),
 }
@@ -1710,6 +1727,31 @@ mod tests {
             capture(&fake).pass(deadline(), stopping(&stopped)),
             Ok(Pass::Fallback(_))
         ));
+    }
+
+    #[test]
+    fn a_dead_holders_lingering_zombie_is_not_walked() {
+        // Its tree proves nothing, and walking other namespaces, whose
+        // processes keep exiting, would only repeat the pass.
+        let fake = Fake::terminal();
+        container(&fake);
+        fake.processes.borrow_mut().get_mut(&800).unwrap().threads[0].exiting = true;
+        fake.processes
+            .borrow_mut()
+            .get_mut(&HOLDER)
+            .unwrap()
+            .stat
+            .state = b'Z';
+        let stopped = RefCell::new(Vec::new());
+        let mut walk = capture(&fake);
+        fake.holder_exited.set(true);
+
+        assert_eq!(
+            walk.pass(deadline(), stopping(&stopped)),
+            Ok(Pass::Fallback("the terminal holder exited"))
+        );
+        assert_eq!(fake.count(&format!("threads {HOLDER}")), 0);
+        assert_eq!(fake.count("inits"), 0);
     }
 
     #[test]
