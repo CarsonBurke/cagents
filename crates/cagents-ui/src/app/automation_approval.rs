@@ -182,19 +182,23 @@ fn closed(error: &ControlError) -> bool {
 /// no internal revision, enum names or ID beside a name. `account` is the
 /// saved account's label; the account is named by its ID only when no saved
 /// account answers to it.
-fn approval_summary(proposal: &Proposal, account: Option<String>) -> String {
+fn approval_summary(
+    proposal: &Proposal,
+    account: Option<String>,
+    calendar: &crate::ui_controls::Calendar,
+) -> String {
     let definition = &proposal.definition;
     let account = account.unwrap_or_else(|| match &definition.agent.account {
         Some(id) => format!("Saved account unavailable ({id})"),
         None => "Saved account unavailable".into(),
     });
     format!(
-        "{}\nProvider: {}\nAccount: {}\nProject: {}\nDirectory: {}\nView: {}\nModel: {}\nReasoning effort: {}\nPermissions: {}\nRuns in: {}\nEach run: {}\nSchedule: {} ({})",
+        "{}\nProvider: {}\nAccount: {}\nProject: {}\nDirectory: {}\nView: {}\nModel: {}\nReasoning effort: {}\nPermissions: {}\nRuns in: {}\nEach run: {}\nSchedule: {}",
         definition.name,
         definition.agent.provider.label(),
         account,
-        definition.agent.target.repository.display(),
-        definition.agent.target.directory.display(),
+        display_path(&definition.agent.target.repository),
+        display_path(&definition.agent.target.directory),
         placement_description(proposal),
         definition
             .agent
@@ -219,15 +223,21 @@ fn approval_summary(proposal: &Proposal, account: Option<String>) -> String {
             crate::automations::SessionMode::Fresh => "Starts a new conversation",
             crate::automations::SessionMode::Reuse => "Continues the same conversation",
         },
-        definition.schedule.pattern.expression().unwrap_or_default(),
-        definition.schedule.timezone,
+        crate::automation_ui::schedule_description(
+            &definition.schedule,
+            jiff::tz::db()
+                .get(&definition.schedule.timezone)
+                .ok()
+                .as_ref(),
+            calendar,
+        ),
     )
 }
 
 fn placement_description(proposal: &Proposal) -> String {
     match &proposal.definition.agent.target.placement {
         Some(crate::agent_execution::Placement::Worktree { path, .. }) => {
-            format!("Worktree {}", path.display())
+            format!("Worktree {}", display_path(path))
         }
         Some(crate::agent_execution::Placement::Channel(_)) => format!(
             "Channel {}",
@@ -708,7 +718,7 @@ impl Cagents {
             .into_iter()
             .find(|account| Some(&account.id) == definition.agent.account.as_ref())
             .map(|account| account.label);
-        let description = approval_summary(proposal, account);
+        let description = approval_summary(proposal, account, &crate::ui_controls::Calendar::now());
         let mut content = widget::column::with_children(vec![design::title("Approve scheduled work?").into(),
             notice_body("A hosted conversation requests recurring work. Approval enables only this saved configuration, including its unattended tools and account."),
             notice_body(description), notice_body(&definition.prompt)]).spacing(space::M);
@@ -844,14 +854,31 @@ mod tests {
     fn approval_summary_says_what_runs_without_internal_identifiers() {
         let mut proposal = proposal();
         proposal.revision = 4242;
+        let home = directories::UserDirs::new().unwrap().home_dir().to_owned();
+        let project = home.join("projects/acme-api");
+        proposal.definition.agent.target.repository = project.clone();
+        proposal.definition.agent.target.directory = project;
+        // Read from New York, whose clock differs from the schedule's.
+        let calendar = crate::ui_controls::Calendar::new(
+            "2026-12-01T12:00:00Z".parse().unwrap(),
+            jiff::tz::db().get("America/New_York").unwrap(),
+        );
         let channel = crate::model::ChannelId::new();
         proposal.definition.agent.target.placement =
             Some(crate::agent_execution::Placement::Channel(channel));
         proposal.channel_title = Some("Releases".into());
-        let summary = approval_summary(&proposal, Some("Work account".into()));
+        let summary = approval_summary(&proposal, Some("Work account".into()), &calendar);
         assert!(summary.contains("Account: Work account\n"), "{summary}");
         assert!(summary.contains("View: Channel Releases\n"), "{summary}");
         assert!(summary.contains("Runs in: A chat\n"), "{summary}");
+        assert!(
+            summary.contains("Project: ~/projects/acme-api\nDirectory: ~/projects/acme-api\n"),
+            "{summary}"
+        );
+        assert!(
+            summary.ends_with("Schedule: Weekdays at 09:30 America/Vancouver"),
+            "{summary}"
+        );
         assert!(
             summary.contains("Each run: Starts a new conversation\n"),
             "{summary}"
@@ -862,12 +889,15 @@ mod tests {
             "codex/system",
             "Fresh",
             "Surface",
+            "30 9 * * 1-5",
+            home.to_str().unwrap(),
             &channel.to_string(),
         ] {
             assert!(!summary.contains(internal), "{internal}: {summary}");
         }
         assert!(
-            approval_summary(&proposal, None).contains("Saved account unavailable (codex/system)")
+            approval_summary(&proposal, None, &calendar)
+                .contains("Saved account unavailable (codex/system)")
         );
     }
 
