@@ -186,6 +186,82 @@ pub fn popover_menu<'a, Message: Clone + 'static>(
     )
 }
 
+/// The surface a menu drawn as its own window, such as an xdg popup, was
+/// opened on. While the menu is open, `close` is set, and it closes the menu
+/// as [`popover_menu`] closes its own: a press anywhere in this window, which
+/// on `anchor` does nothing more unless it is a right press, which goes on
+/// to ask `anchor` for a menu at its point; the wheel over `anchor`; the
+/// window losing focus; or `anchor` moving, laid out anywhere other than
+/// where it was when the menu opened. Key presses stop here meanwhile, so the
+/// application's keyboard subscription can steer the menu without `anchor`
+/// also taking them; their releases stop with them, and every other release
+/// goes on to `anchor`.
+///
+/// The widget tree is the same open or closed, so `anchor` keeps its state.
+pub fn menu_anchor<'a, Message: Clone + 'a>(
+    anchor: impl Into<Element<'a, Message>>,
+    close: Option<Message>,
+) -> Element<'a, Message> {
+    Element::new(Dismissal {
+        content: anchor.into(),
+        outside: close,
+        closes: Outside::Menu,
+        holds_keys: true,
+    })
+}
+
+/// A menu's rows framed as [`popover_menu`] frames them, for a menu drawn as
+/// its own surface, which the interface scale `scale` enlarges: see
+/// [`menu_anchor`]. The surface takes the size the rows lay out at, whatever
+/// the theme's density and fonts make them; the surface is opened at
+/// [`menu_frame_size`]'s estimate of it.
+pub fn menu_frame<'a, Message: 'static>(
+    items: Vec<MenuItem<'a, Message>>,
+    scale: f32,
+) -> Element<'a, Message> {
+    static AUTOSIZE: std::sync::LazyLock<widget::Id> =
+        std::sync::LazyLock::new(|| widget::Id::new("cagents-menu-surface"));
+    let width = menu_frame_width(&items, scale) - 2.0 * design::BORDER_WIDTH;
+    cosmic::widget::autosize::autosize(
+        widget::container(menu_column(items, width))
+            .padding(design::BORDER_WIDTH)
+            .class(cosmic::theme::Container::custom(menu_surface)),
+        AUTOSIZE.clone(),
+    )
+    .into()
+}
+
+/// The width [`menu_frame`] draws `items` at: its rows' and border's, made
+/// a whole number of the surface's pixels at `scale`, so the frame's edge
+/// is the surface's rather than a blend of the frame and what is under it.
+fn menu_frame_width<Message>(items: &[MenuItem<'_, Message>], scale: f32) -> f32 {
+    let width = menu_rows_width(items) + 2.0 * design::BORDER_WIDTH;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    // A hair under a whole pixel is that pixel, not the next; and the
+    // frame stops a hair short of it, so the surface the shell rounds up
+    // to the frame's width is that pixel too.
+    ((width * scale - 1e-3).ceil() - 1e-3) / scale
+}
+
+/// The size [`menu_frame`] is likely to draw `items` at, at interface scale
+/// `scale`, in the surface's pixels, to open it at: rows the native menu's
+/// height, each divider a pixel, and the frame's border.
+pub fn menu_frame_size<Message>(items: &[MenuItem<'_, Message>], scale: f32) -> (u32, u32) {
+    let height: f32 = items
+        .iter()
+        .map(|item| if item.divider { 1.0 } else { MENU_ROW_HEIGHT })
+        .sum::<f32>()
+        + 2.0 * design::BORDER_WIDTH;
+    (
+        (menu_frame_width(items, scale) * scale).round() as u32,
+        (height * scale).ceil() as u32,
+    )
+}
+
 /// Closes an open popover from outside its surface, including from its
 /// anchor, as [`Outside::Menu`] and [`Outside::BesideToggles`] ask.
 ///
@@ -199,6 +275,59 @@ struct Dismissal<'a, Message> {
     /// The message that closes the open popover; `None` while it is closed.
     outside: Option<Message>,
     closes: Outside,
+    /// While it is open, key presses stop here, short of the content: a
+    /// menu drawn as its own surface takes no keyboard focus, and the
+    /// application's keyboard subscription steers it. So do the releases of
+    /// the presses held back, even once it has closed; every other release
+    /// goes on, so a key held down when the menu opened, such as a modifier,
+    /// is let go of in the content too.
+    holds_keys: bool,
+}
+
+/// What a [`Dismissal`] holding keys keeps: the keys it held the presses of
+/// and hasn't seen let go, and where its anchor was laid out while the menu
+/// was open.
+#[derive(Default)]
+struct HeldKeys(Vec<iced::keyboard::key::Physical>, Option<iced::Rectangle>);
+
+impl HeldKeys {
+    /// Whether the anchor of a menu `open` has moved from where it was laid
+    /// out at `bounds`, so a menu placed beside it no longer is.
+    fn moved(&mut self, bounds: iced::Rectangle, open: bool) -> bool {
+        let before = std::mem::replace(&mut self.1, open.then_some(bounds));
+        open && before.is_some_and(|before| before != bounds)
+    }
+
+    /// Whether `event`, a key press or release, stops at the dismissal:
+    /// every press while it is `open`, and the release of a press it held.
+    /// A held key whose release went to another window is forgotten when
+    /// this one loses focus, and a key pressed while the menu is closed is
+    /// the anchor's, release and all.
+    fn hold(&mut self, event: &iced::Event, open: bool) -> bool {
+        use iced::keyboard::Event;
+        match event {
+            iced::Event::Keyboard(Event::KeyPressed { physical_key, .. }) => {
+                if !open {
+                    self.0.retain(|key| key != physical_key);
+                    return false;
+                }
+                if !self.0.contains(physical_key) {
+                    self.0.push(*physical_key);
+                }
+                true
+            }
+            iced::Event::Window(iced::window::Event::Unfocused) => {
+                self.0.clear();
+                false
+            }
+            iced::Event::Keyboard(Event::KeyReleased { physical_key, .. }) => {
+                let held = self.0.len();
+                self.0.retain(|key| key != physical_key);
+                self.0.len() != held
+            }
+            _ => false,
+        }
+    }
 }
 
 impl<Message> Dismissal<'_, Message> {
@@ -217,6 +346,15 @@ impl<Message> Dismissal<'_, Message> {
             }) => over_anchor && (*x != 0.0 || *y != 0.0),
             _ => false,
         }
+    }
+
+    fn is_right_press(event: &iced::Event) -> bool {
+        matches!(
+            event,
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Right
+            ))
+        )
     }
 
     fn is_press(event: &iced::Event) -> bool {
@@ -275,6 +413,14 @@ fn on_toggle<Message>(
 impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
     for Dismissal<'_, Message>
 {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<HeldKeys>()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(HeldKeys::default())
+    }
+
     fn children(&self) -> Vec<iced::advanced::widget::Tree> {
         vec![iced::advanced::widget::Tree::new(&self.content)]
     }
@@ -326,13 +472,31 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         viewport: &iced::Rectangle,
     ) {
         let over_anchor = cursor.is_over(layout.bounds());
+        if self.holds_keys {
+            let held = tree.state.downcast_mut::<HeldKeys>();
+            // A menu drawn as its own surface stays where it was placed:
+            // once what it was opened on moves, it closes.
+            if held.moved(layout.bounds(), self.outside.is_some())
+                && let Some(outside) = &self.outside
+            {
+                shell.publish(outside.clone());
+            }
+            if held.hold(event, self.outside.is_some()) {
+                shell.capture_event();
+                return;
+            }
+        }
         if let Some(outside) = &self.outside {
             match &self.closes {
                 Outside::Menu if Self::closes_menu(event, over_anchor) => {
                     shell.publish(outside.clone());
                     // The press on the surface the menu was opened on only
                     // closes it, as a native menu's dismissing click does.
-                    if over_anchor && Self::is_press(event) {
+                    // Over a surface that asks for its own menu, a right
+                    // press goes on to ask for one at its point, as a
+                    // native menu's does.
+                    let asks_again = self.holds_keys && Self::is_right_press(event);
+                    if over_anchor && Self::is_press(event) && !asks_again {
                         shell.capture_event();
                         return;
                     }
@@ -454,11 +618,22 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
 
 /// A [`popover_menu`]'s rows, sized as the native menu sizes them.
 pub fn menu_rows<'a, Message: 'a>(items: Vec<MenuItem<'a, Message>>) -> Element<'a, Message> {
-    // As wide as the native menu sizes itself for its longest row.
-    let width = items
+    let width = menu_rows_width(&items);
+    menu_column(items, width)
+}
+
+/// As wide as the native menu sizes itself for its longest row.
+fn menu_rows_width<Message>(items: &[MenuItem<'_, Message>]) -> f32 {
+    items
         .iter()
         .map(|item| item.width)
-        .fold(MENU_MIN_WIDTH, f32::max);
+        .fold(MENU_MIN_WIDTH, f32::max)
+}
+
+fn menu_column<'a, Message: 'a>(
+    items: Vec<MenuItem<'a, Message>>,
+    width: f32,
+) -> Element<'a, Message> {
     // The native menu's column, which rounds the first and last rows'
     // highlight into the surface's corners.
     widget::menu::menu_column::MenuColumn::from_vec(
@@ -473,10 +648,14 @@ pub fn menu_rows<'a, Message: 'a>(items: Vec<MenuItem<'a, Message>>) -> Element<
 const MENU_MIN_WIDTH: f32 = 240.0;
 const MENU_MAX_WIDTH: f32 = 480.0;
 
+/// The height of the native menu's rows at the default density.
+const MENU_ROW_HEIGHT: f32 = 36.0;
+
 /// A row of a [`popover_menu`].
 pub struct MenuItem<'a, Message> {
     element: Element<'a, Message>,
     width: f32,
+    divider: bool,
 }
 
 /// A [`popover_menu`] row: `label`, with `hint` (such as the gesture or chord
@@ -486,6 +665,31 @@ pub fn menu_item<'a, Message: Clone + 'a>(
     label: impl Into<Cow<'a, str>>,
     hint: Option<&'a str>,
     on_press: Option<Message>,
+) -> MenuItem<'a, Message> {
+    menu_choice(label, hint, on_press, None)
+}
+
+/// How the application steers a [`menu_choice`]'s highlight: for a menu
+/// whose keys it steers, such as one beside a [`menu_anchor`], the pointer
+/// and the keyboard share one highlight.
+pub struct Steer<Message> {
+    /// Whether the row is the one highlighted.
+    pub highlighted: bool,
+    /// Sent when the pointer comes over the row.
+    pub on_enter: Message,
+    /// Sent when the pointer leaves it.
+    pub on_exit: Message,
+}
+
+/// A [`menu_item`], highlighted as `steer` says rather than wherever the
+/// pointer is, when it is given: drawn as the pointer's hover draws a row
+/// while it is the highlighted one, and plain otherwise, even under the
+/// pointer, so a row the keyboard moved on from no longer looks chosen.
+pub fn menu_choice<'a, Message: Clone + 'a>(
+    label: impl Into<Cow<'a, str>>,
+    hint: Option<&'a str>,
+    on_press: Option<Message>,
+    steer: Option<Steer<Message>>,
 ) -> MenuItem<'a, Message> {
     let label = label.into();
     let hint = hint.unwrap_or_default();
@@ -505,9 +709,37 @@ pub fn menu_item<'a, Message: Clone + 'a>(
     ])
     .name(label)
     .on_press_maybe(on_press);
+    let element: Element<'a, Message> = match steer {
+        Some(steer) => widget::mouse_area(row.class(steered_row(steer.highlighted)))
+            .on_enter(steer.on_enter)
+            .on_exit(steer.on_exit)
+            .into(),
+        None => row.into(),
+    };
     MenuItem {
-        element: row.into(),
+        element,
         width,
+        divider: false,
+    }
+}
+
+/// A native menu row drawn as the pointer's hover draws it when it is
+/// `highlighted`, and as it rests otherwise, wherever the pointer is.
+fn steered_row(highlighted: bool) -> cosmic::theme::Button {
+    use cosmic::theme::Button;
+    use cosmic::widget::button::Catalog;
+    let shown = move |focused, theme: &cosmic::Theme| {
+        if highlighted {
+            theme.hovered(focused, false, &Button::MenuItem)
+        } else {
+            theme.active(focused, false, &Button::MenuItem)
+        }
+    };
+    Button::Custom {
+        active: Box::new(shown),
+        disabled: Box::new(|theme| theme.disabled(&Button::MenuItem)),
+        hovered: Box::new(shown),
+        pressed: Box::new(|focused, theme| theme.pressed(focused, false, &Button::MenuItem)),
     }
 }
 
@@ -517,6 +749,7 @@ pub fn menu_divider<'a, Message: 'a>() -> MenuItem<'a, Message> {
     MenuItem {
         element: widget::divider::horizontal::light().into(),
         width: 0.0,
+        divider: true,
     }
 }
 
@@ -664,6 +897,7 @@ fn framed<'a, Message: Clone + 'static>(
             content: popup.into(),
             outside: open.then_some(outside),
             closes,
+            holds_keys: false,
         }),
         None => popup.into(),
     }
@@ -1438,5 +1672,240 @@ mod tests {
         let opener = widget::Id::new("opener");
         assert!(focuses(return_focus::<()>(opener.clone()), &opener));
         assert!(!focuses(iced::Task::<()>::none(), &opener));
+    }
+
+    /// A page beneath a menu drawn as its own surface: what reaches it.
+    mod menu_anchor_page {
+        use super::*;
+        use cosmic::iced::advanced::{Shell, layout, renderer, widget::Tree};
+        use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
+
+        #[derive(Clone, Debug, PartialEq)]
+        pub(super) enum Seen {
+            Close,
+            Pressed(keyboard::key::Code),
+            Released(keyboard::key::Code),
+            Button(mouse::Button),
+        }
+
+        /// Answers every key and press it is given with what it saw.
+        pub(super) struct Page;
+
+        impl iced::advanced::Widget<Seen, cosmic::Theme, cosmic::Renderer> for Page {
+            fn size(&self) -> Size<Length> {
+                Size::new(Length::Fixed(200.0), Length::Fixed(200.0))
+            }
+
+            fn layout(
+                &mut self,
+                _tree: &mut Tree,
+                _renderer: &cosmic::Renderer,
+                _limits: &layout::Limits,
+            ) -> layout::Node {
+                layout::Node::new(Size::new(200.0, 200.0))
+            }
+
+            fn draw(
+                &self,
+                _tree: &Tree,
+                _renderer: &mut cosmic::Renderer,
+                _theme: &cosmic::Theme,
+                _style: &renderer::Style,
+                _layout: layout::Layout<'_>,
+                _cursor: mouse::Cursor,
+                _viewport: &Rectangle,
+            ) {
+            }
+
+            fn update(
+                &mut self,
+                _tree: &mut Tree,
+                event: &Event,
+                _layout: layout::Layout<'_>,
+                _cursor: mouse::Cursor,
+                _renderer: &cosmic::Renderer,
+                _clipboard: &mut dyn iced::advanced::Clipboard,
+                shell: &mut Shell<'_, Seen>,
+                _viewport: &Rectangle,
+            ) {
+                let code = |key: &keyboard::key::Physical| match key {
+                    keyboard::key::Physical::Code(code) => Some(*code),
+                    keyboard::key::Physical::Unidentified(_) => None,
+                };
+                let seen = match event {
+                    Event::Keyboard(keyboard::Event::KeyPressed { physical_key, .. }) => {
+                        code(physical_key).map(Seen::Pressed)
+                    }
+                    Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
+                        code(physical_key).map(Seen::Released)
+                    }
+                    Event::Mouse(mouse::Event::ButtonPressed(button)) => {
+                        Some(Seen::Button(*button))
+                    }
+                    _ => None,
+                };
+                if let Some(seen) = seen {
+                    shell.publish(seen);
+                }
+            }
+        }
+    }
+
+    /// Keys reach a page beneath a surface menu as they would with no menu,
+    /// except those steering the menu: a key held down as the menu opened,
+    /// such as the Shift of Shift+F10, is let go of in the page too, so it
+    /// isn't left held there.
+    #[test]
+    fn a_surface_menus_frame_is_a_whole_number_of_its_surfaces_pixels() {
+        let items = vec![
+            menu_item::<()>("Open link in system browser", None, Some(())),
+            menu_divider(),
+            menu_item("Copy", Some("Ctrl+C"), Some(())),
+        ];
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let width = menu_frame_width(&items, scale);
+            // The shell sizes the surface as the frame's width rounded up.
+            let pixels = (f64::from(width) * f64::from(scale)).ceil();
+            assert!(pixels - f64::from(width * scale) < 1e-2, "{scale}: {width}");
+            assert!(width > menu_rows_width(&items) + 2.0 * design::BORDER_WIDTH - 1e-2);
+            assert_eq!(f64::from(menu_frame_size(&items, scale).0), pixels);
+        }
+    }
+
+    #[test]
+    fn a_surface_menu_keeps_the_keys_that_steer_it_and_only_those() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Point, Size, keyboard, mouse};
+        use keyboard::key::Code;
+        use menu_anchor_page::{Page, Seen};
+
+        fn key(code: Code, pressed: bool) -> Event {
+            let (key, physical_key) = (
+                keyboard::Key::Unidentified,
+                keyboard::key::Physical::Code(code),
+            );
+            Event::Keyboard(if pressed {
+                keyboard::Event::KeyPressed {
+                    modified_key: key.clone(),
+                    key,
+                    physical_key,
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }
+            } else {
+                keyboard::Event::KeyReleased {
+                    modified_key: key.clone(),
+                    key,
+                    physical_key,
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                }
+            })
+        }
+
+        let mut renderer = headless_renderer();
+        let mut cache = Cache::new();
+        let at = Point::new(100.0, 100.0);
+        let mut send_at = |left: f32, open: bool, events: &[Event]| {
+            let anchor =
+                widget::container(menu_anchor(Element::new(Page), open.then_some(Seen::Close)))
+                    .padding(iced::Padding {
+                        left,
+                        ..iced::Padding::ZERO
+                    });
+            let mut ui = UserInterface::build(
+                anchor,
+                Size::new(400.0, 200.0),
+                std::mem::take(&mut cache),
+                &mut renderer,
+            );
+            let mut seen = Vec::new();
+            let _ = ui.update(
+                events,
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut seen,
+            );
+            cache = ui.into_cache();
+            seen
+        };
+
+        // Shift+F10 reaches the page, which asks for its menu.
+        assert_eq!(
+            send_at(
+                0.0,
+                false,
+                &[key(Code::ShiftLeft, true), key(Code::F10, true)]
+            ),
+            [Seen::Pressed(Code::ShiftLeft), Seen::Pressed(Code::F10)]
+        );
+        // With the menu open, the arrows steer it, but Shift and F10 are
+        // let go of in the page.
+        assert_eq!(
+            send_at(
+                0.0,
+                true,
+                &[
+                    key(Code::ArrowDown, true),
+                    key(Code::F10, false),
+                    key(Code::ArrowDown, false),
+                    key(Code::ShiftLeft, false),
+                ]
+            ),
+            [Seen::Released(Code::F10), Seen::Released(Code::ShiftLeft)]
+        );
+        // Enter chooses, closing the menu: its release, after, is the
+        // menu's still, and the next key is the page's.
+        assert!(send_at(0.0, true, &[key(Code::Enter, true)]).is_empty());
+        assert_eq!(
+            send_at(
+                0.0,
+                false,
+                &[key(Code::Enter, false), key(Code::KeyA, true)]
+            ),
+            [Seen::Pressed(Code::KeyA)]
+        );
+        // A left press on the page only closes the menu; a right press also
+        // asks the page for one at its point.
+        let left = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let right = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
+        assert_eq!(send_at(0.0, true, &[left]), [Seen::Close]);
+        assert_eq!(
+            send_at(0.0, true, &[right]),
+            [Seen::Close, Seen::Button(mouse::Button::Right)]
+        );
+        // Alt pressed with the menu open and let go of in another window,
+        // after Alt+Tab, is the page's again the next time it is pressed.
+        assert!(send_at(0.0, true, &[key(Code::AltLeft, true)]).is_empty());
+        assert_eq!(
+            send_at(
+                0.0,
+                false,
+                &[key(Code::AltLeft, true), key(Code::AltLeft, false)]
+            ),
+            [Seen::Pressed(Code::AltLeft), Seen::Released(Code::AltLeft)]
+        );
+        // The window losing focus forgets the keys held for the menu.
+        let unfocused = Event::Window(iced::window::Event::Unfocused);
+        assert_eq!(
+            send_at(0.0, true, &[key(Code::AltLeft, true), unfocused]),
+            [Seen::Close]
+        );
+        assert_eq!(
+            send_at(0.0, false, &[key(Code::AltLeft, false)]),
+            [Seen::Released(Code::AltLeft)]
+        );
+        // The page moving, as a pane does when the panes beside it change,
+        // closes the menu once, and nothing else does.
+        let redraw = Event::Window(iced::window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        ));
+        assert!(send_at(0.0, true, std::slice::from_ref(&redraw)).is_empty());
+        assert_eq!(send_at(40.0, true, &[redraw.clone()]), [Seen::Close]);
+        assert!(send_at(40.0, true, &[redraw]).is_empty());
     }
 }

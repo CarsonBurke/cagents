@@ -130,3 +130,13 @@ logs the error and stops. A failed Wayland connection fails every later
 dispatch immediately, so retrying would spin and flood the log while the app
 shuts down. A queue error on a healthy connection still allows dispatch to
 continue. Surfaces can still be dropped after the action channel closes.
+
+A surface that sizes itself to its widgets, as libcosmic's `autosize` asks,
+is now asked for its size in physical pixels, rounded up from the widgets'
+own, on every update as on the Wayland surface paths. The pinned shell asked
+in logical pixels truncated to whole ones there, which a popup takes as the
+compositor's logical pixels and so without the application's scale factor.
+At an interface scale other than 1 the two requests disagreed, and the
+surface was resized back and forth on every event, which held the UI thread
+reconfiguring it. Remove this backport when the pinned dependency sizes the
+surface the same way on both paths.

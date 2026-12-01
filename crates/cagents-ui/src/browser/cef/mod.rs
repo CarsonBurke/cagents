@@ -37,8 +37,8 @@ use crate::{browser_agent::devtools::Notice, model::BrowserId};
 
 use super::{
     AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
-    BrowserRestoreState, DelegateRequest, DelegateRequestId, DocumentArrival, InputMethodState,
-    PhysicalViewport, SurfacePlacement,
+    BrowserRestoreState, ContextMenuCommand, DelegateRequest, DelegateRequestId, DocumentArrival,
+    InputMethodState, PhysicalViewport, SurfacePlacement,
     fallback::WaylandSubsurfaceFactory,
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
@@ -567,6 +567,16 @@ impl Client {
             }
             // Chromium shows a page's file dialogs itself.
             Command::FilePickerResult { .. } => {}
+            Command::ContextMenu { id, command } => {
+                let command = match command {
+                    ContextMenuCommand::Copy => wire::MenuCommand::Copy,
+                    ContextMenuCommand::Cut => wire::MenuCommand::Cut,
+                    ContextMenuCommand::Paste => wire::MenuCommand::Paste,
+                    ContextMenuCommand::SelectAll => wire::MenuCommand::SelectAll,
+                    ContextMenuCommand::Dismiss => wire::MenuCommand::Dismiss,
+                };
+                self.send(index, |pane| Request::ContextMenu { pane, id, command });
+            }
         }
     }
 
@@ -1037,6 +1047,35 @@ impl Client {
                     paste = Some(id);
                 }
             }
+            // An agent's pane offers the person nothing to choose; its
+            // host asks for no menu either.
+            Event::ContextMenu { .. } if card.driven => {}
+            Event::ContextMenu {
+                id,
+                x,
+                y,
+                link,
+                image,
+                selection,
+                editable,
+                edit,
+                ..
+            } => {
+                let address = |url| menu_address(url, &card.restore.url);
+                card.events
+                    .semantic(BrowserEvent::ContextMenu(super::ContextMenu {
+                        id,
+                        at: menu_point(&card.placement, x, y),
+                        scrolled_by: card.placement.scrolled_by as f32,
+                        link: address(link),
+                        image: address(image),
+                        selection,
+                        editable,
+                        can_copy: edit.copy,
+                        can_cut: edit.cut,
+                        can_select_all: edit.select_all,
+                    }));
+            }
             Event::Popup { url, .. } => {
                 let url = url.and_then(|url| Url::parse(&url).ok());
                 card.events
@@ -1291,6 +1330,52 @@ fn attach(text: String) -> std::io::Result<(String, Vec<OwnedFd>)> {
     Ok((String::new(), vec![fd]))
 }
 
+/// Where a point `x`, `y` of a pane's view, in physical pixels, is in the
+/// window's surface, in its logical pixels, which are what an xdg popup is
+/// placed in: within the part of the view shown, so a menu asked for at its
+/// edge opens beside what the person sees.
+///
+/// The placement itself relates the view's physical pixels to the surface's
+/// logical ones. The view's scale factor would not: it also carries the
+/// interface scale, which the surface's logical pixels already include.
+fn menu_point(placement: &SurfacePlacement, x: u32, y: u32) -> (f32, f32) {
+    let along = |point: u32, source: u32, source_extent: u32, logical: i32, extent: i32| {
+        let extent = extent.max(0) as f32;
+        let per_pixel = if source_extent > 0 {
+            extent / source_extent as f32
+        } else {
+            1.0
+        };
+        let offset = (point as f32 - source as f32) * per_pixel;
+        logical as f32 + offset.clamp(0.0, extent)
+    };
+    (
+        along(
+            x,
+            placement.source_x,
+            placement.source_width,
+            placement.logical_x,
+            placement.logical_width,
+        ),
+        along(
+            y,
+            placement.source_y,
+            placement.source_height,
+            placement.logical_y,
+            placement.logical_height,
+        ),
+    )
+}
+
+/// The address a menu asked for over `page` offers to open or copy: none
+/// for one cut short, and none for a file's unless `page` is itself a file,
+/// as Chromium lets only such a page follow it.
+fn menu_address(url: Option<String>, page: &Url) -> Option<Url> {
+    url.filter(|url| !wire::clipped(url, wire::MAX_MENU_URL))
+        .and_then(|url| Url::parse(&url).ok())
+        .filter(|url| url.scheme() != "file" || page.scheme() == "file")
+}
+
 fn size(viewport: PhysicalViewport) -> wire::Size {
     wire::Size::new(viewport.width, viewport.height)
 }
@@ -1320,6 +1405,60 @@ fn released_profiles<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_menu_opens_where_the_page_was_clicked_in_the_window() {
+        let placement = super::SurfacePlacement {
+            logical_x: 300,
+            logical_y: 80,
+            logical_width: 800,
+            logical_height: 600,
+            source_x: 0,
+            source_y: 150,
+            source_width: 1600,
+            source_height: 1200,
+            scrolled_by: 0,
+        };
+        assert_eq!(super::menu_point(&placement, 200, 350), (400.0, 180.0));
+        // A point scrolled out of what is shown opens at its edge.
+        assert_eq!(super::menu_point(&placement, 4000, 0), (1100.0, 80.0));
+    }
+
+    #[test]
+    fn only_a_file_page_offers_a_files_address_from_its_menu() {
+        let web = url::Url::parse("https://example.test/").unwrap();
+        let local = url::Url::parse("file:///home/page.html").unwrap();
+        let file = || Some("file:///etc/passwd".to_owned());
+        let link = || Some("https://example.test/next".to_owned());
+        assert_eq!(super::menu_address(file(), &web), None);
+        assert_eq!(
+            super::menu_address(file(), &local).map(String::from),
+            file()
+        );
+        assert_eq!(super::menu_address(link(), &web).map(String::from), link());
+        assert_eq!(super::menu_address(None, &local), None);
+    }
+
+    #[test]
+    fn a_menu_opens_where_the_page_was_clicked_at_an_interface_scale() {
+        // A display at scale 1 with the interface at 1.5: the view's scale
+        // factor is 1.5, but its physical pixels are the surface's logical
+        // pixels, which the interface scale already enlarged the pane to.
+        let interface_scale = 1.5_f32;
+        let (left, top, width, height) = (200.0, 40.0, 600.0, 400.0);
+        let placement = super::SurfacePlacement {
+            logical_x: (left * interface_scale) as i32,
+            logical_y: (top * interface_scale) as i32,
+            logical_width: (width * interface_scale) as i32,
+            logical_height: (height * interface_scale) as i32,
+            source_x: 0,
+            source_y: 0,
+            source_width: (width * interface_scale) as u32,
+            source_height: (height * interface_scale) as u32,
+            scrolled_by: 0,
+        };
+        assert_eq!(super::menu_point(&placement, 300, 150), (600.0, 210.0));
+    }
+
     use super::*;
 
     #[test]

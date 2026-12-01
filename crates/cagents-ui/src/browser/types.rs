@@ -78,6 +78,10 @@ pub struct SurfacePlacement {
     /// Physical size of the presented region inside Servo's buffer.
     pub source_width: u32,
     pub source_height: u32,
+    /// How far the strip's scroll moved the presented region left, in
+    /// logical pixels of the parent surface: where it would be unscrolled,
+    /// less `logical_x`.
+    pub scrolled_by: i32,
 }
 
 impl SurfacePlacement {
@@ -98,6 +102,7 @@ impl SurfacePlacement {
             source_y: 0,
             source_width: buffer.width,
             source_height: buffer.height,
+            scrolled_by: 0,
         }
     }
 }
@@ -309,6 +314,41 @@ pub struct InputMethodState {
     pub secure: bool,
 }
 
+/// What the person right-clicked in a page that left its context menu to
+/// the browser. Only CEF reports one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextMenu {
+    /// The engine's name for it, which [`ContextMenuCommand`]s answer.
+    pub id: u64,
+    /// Where it was opened, in logical pixels of the window.
+    pub at: (f32, f32),
+    /// The strip's scroll the page was shown at as it was opened: see
+    /// [`SurfacePlacement::scrolled_by`].
+    pub scrolled_by: f32,
+    pub link: Option<Url>,
+    /// An image's address, when it was opened on one.
+    pub image: Option<Url>,
+    /// Text is selected where it was opened.
+    pub selection: bool,
+    /// It was opened in a field the person can type in.
+    pub editable: bool,
+    pub can_copy: bool,
+    pub can_cut: bool,
+    pub can_select_all: bool,
+}
+
+/// What a page's context menu asks of the page itself. The menu does the
+/// rest, such as copying a link's address, without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuCommand {
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    /// The menu closed without a choice the page does.
+    Dismiss,
+}
+
 /// How a new document came to a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentArrival {
@@ -340,6 +380,9 @@ pub enum BrowserEvent {
     InputMethod(Option<InputMethodState>),
     /// The pointer's shape over the page changed.
     CursorChanged(cosmic::iced::mouse::Interaction),
+    /// The person right-clicked the page, which left the menu to the
+    /// browser. It waits for a [`ContextMenuCommand`].
+    ContextMenu(ContextMenu),
     Delegate(DelegateRequest),
     LifecycleChanged(BrowserLifecycle),
     ClosedByContent,

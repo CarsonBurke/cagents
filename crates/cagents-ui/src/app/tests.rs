@@ -11981,6 +11981,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         browser_teardowns: Vec::new(),
         #[cfg(feature = "integrated-browser")]
         browser_import: browser_import_ui::State::default(),
+        #[cfg(feature = "integrated-browser")]
+        browser_menu: browser_menu::State::default(),
         terminal_teardowns: Vec::new(),
         terminal_review_card: None,
         terminal_review_revision: 0,

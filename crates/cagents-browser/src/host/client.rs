@@ -366,6 +366,7 @@ wrap_load_handler! {
             transition_type: TransitionType,
         ) {
             if frame.is_some_and(|frame| frame.is_main() == 1) {
+                host::forget_menu(self.pane.0);
                 let arrival = arrival(transition_type);
                 host::send(Event::Document { pane: self.pane.0, arrival }, Vec::new());
             }
@@ -659,6 +660,33 @@ wrap_permission_handler! {
     }
 }
 
+wrap_context_menu_handler! {
+    struct ContextMenuBuilder {
+        pane: Pane,
+    }
+
+    impl ContextMenuHandler {
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> ::std::os::raw::c_int {
+            // The UI shows its own menu. Chromium's is never run: its
+            // commands would use its own clipboard, not the system's.
+            if let (Some(frame), Some(params)) = (frame, params) {
+                host::context_menu(self.pane.0, frame, params);
+            }
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            1
+        }
+    }
+}
+
 /// A field's bounds from a focus message: four integers after its two flags.
 fn field_bounds(arguments: &ListValue) -> Option<Rect> {
     (arguments.size() >= 6 && (2..6).all(|index| arguments.get_type(index) == ValueType::INT)).then(
@@ -683,6 +711,7 @@ wrap_client! {
         dialog: DialogHandler,
         jsdialog: JsdialogHandler,
         permission: PermissionHandler,
+        context_menu: ContextMenuHandler,
     }
 
     impl Client {
@@ -695,6 +724,7 @@ wrap_client! {
         fn dialog_handler(&self) -> Option<DialogHandler> { Some(self.dialog.clone()) }
         fn jsdialog_handler(&self) -> Option<JsdialogHandler> { Some(self.jsdialog.clone()) }
         fn permission_handler(&self) -> Option<PermissionHandler> { Some(self.permission.clone()) }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(self.context_menu.clone()) }
 
         fn on_process_message_received(
             &self,
@@ -750,5 +780,6 @@ pub fn client(pane: PaneId, agent: bool) -> Client {
         DialogBuilder::new(pane),
         JsdialogBuilder::new(pane),
         PermissionBuilder::new(pane),
+        ContextMenuBuilder::new(pane),
     )
 }

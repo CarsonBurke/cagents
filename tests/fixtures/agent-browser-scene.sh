@@ -47,12 +47,22 @@
 # its first item onto its last, and drags the new first item out of the
 # pane onto bea's terminal, shooting reordered: the first should move and
 # the second should drop nowhere. It right-clicks the page's text, shooting
-# context-menu, where no menu should open. Then the agent cy opens
+# context-menu, where cagents' own menu should open. Then the agent cy opens
 # /selection too, and with cy's terminal closed, which leaves its page to the
 # person beside bea's, the person drags a list item and a selected word from each
 # page into the other's list and field, shooting across: neither page should
 # take anything from the other. Last it opens the PDF in cy's page, shooting
 # pdf.
+# `menus`, after `live /selection` in a 1600x1000 window, takes the page over
+# and, as the person, opens the page's context menu over the page, selected
+# text, the field, the link, the image and the area that cancels its menu,
+# shooting menu-page, menu-selection, menu-field, menu-link, menu-image and
+# menu-cancelled. From the menus, by the keyboard, it copies the selected
+# word and pastes it into the field (shot menu-pasted), then copies the
+# link's address and pastes it over the field's text with the keys (shot
+# link-pasted). It closes one menu with a click on the page (shot
+# menu-dismissed). The points are overridable: PAGE_POINT, TEXT_POINT,
+# FIELD_POINT, LINK_POINT, IMAGE_POINT, CANCEL_POINT and DISMISS_POINT.
 # `watch NAME X,Y` starts agent NAME, whose first turn opens /clipboard over
 # CDP and watches it (see `drive`, with WATCH_SECONDS, default 25) while the
 # person takes the page over, types a secret into the field at X,Y and copies
@@ -461,8 +471,7 @@ selection)
     evidence drive drag 1005,534 300,534 --steps 30 >/dev/null
     sleep 1
     evidence shot reordered >/dev/null
-    # A right click on the page's text, for a menu that would copy or paste
-    # past the clipboard script.
+    # A right click on the page's text, which opens cagents' own menu.
     evidence drive click 985,152 --button right >/dev/null
     sleep 1
     evidence shot context-menu >/dev/null
@@ -493,6 +502,50 @@ selection)
     sleep 5
     evidence shot pdf >/dev/null
     ;;
+menus)
+    page_point=${PAGE_POINT:-1350,780}
+    text_point=${TEXT_POINT:-985,152}
+    field_point=${FIELD_POINT:-1200,198}
+    link_point=${LINK_POINT:-1010,452}
+    image_point=${IMAGE_POINT:-1380,518}
+    cancel_point=${CANCEL_POINT:-1415,600}
+    # Clear of the menu that opens at the page point.
+    dismiss_point=${DISMISS_POINT:-1200,700}
+    menu() {
+        evidence drive click "$1" --button right >/dev/null
+        sleep 1
+        evidence shot "$2" >/dev/null
+    }
+    take_over
+    menu "$page_point" menu-page
+    keys Escape
+    # The word, copied from its menu: Copy is its first row.
+    evidence drive click "$text_point" --double >/dev/null
+    menu "$text_point" menu-selection
+    keys Down Return
+    # Pasted into the empty field from its menu, where Cut and Copy are
+    # dimmed and Paste is the first row to choose.
+    evidence drive click "$field_point" >/dev/null
+    menu "$field_point" menu-field
+    keys Down Return
+    sleep 1
+    evidence shot menu-pasted >/dev/null
+    # The link's address, its third row, pasted over the field's text.
+    menu "$link_point" menu-link
+    keys Down Down Down Return
+    evidence drive click "$field_point" >/dev/null
+    keys ctrl+a ctrl+v
+    sleep 1
+    evidence shot link-pasted >/dev/null
+    menu "$image_point" menu-image
+    keys Escape
+    menu "$cancel_point" menu-cancelled
+    # A press on the page beside the menu closes it and does nothing more.
+    menu "$page_point" menu-reopened
+    evidence drive click "$dismiss_point" >/dev/null
+    sleep 1
+    evidence shot menu-dismissed >/dev/null
+    ;;
 watch)
     [ "$#" -eq 3 ] || { echo "usage: $0 watch NAME X,Y" >&2; exit 2; }
     open_channel >/dev/null
@@ -522,7 +575,7 @@ stop)
     stop_server
     ;;
 *)
-    echo "usage: $0 serve | live [PATH] | clipboard [X,Y] | selection | watch NAME X,Y | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
+    echo "usage: $0 serve | live [PATH] | clipboard [X,Y] | selection | menus | watch NAME X,Y | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
     exit 2
     ;;
 esac

@@ -1599,10 +1599,18 @@ async fn run_instance<P>(
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
+                        // As the Wayland surface paths do: rounded up from
+                        // the widget's own size, and asked for in physical
+                        // pixels, which the window's scale factor, the
+                        // application's included, relates it to.
                         let requested_physical_size: PhysicalSize<u32> =
-                            winit::dpi::PhysicalSize::from_logical(
-                                requested_size.cast::<u32>(),
-                                window.state.scale_factor(),
+                            winit::dpi::PhysicalSize::new(
+                                (requested_size.width as f64
+                                    * window.state.scale_factor())
+                                .ceil() as u32,
+                                (requested_size.height as f64
+                                    * window.state.scale_factor())
+                                .ceil() as u32,
                             );
 
                         let physical_size = window.state.physical_size();
@@ -1615,8 +1623,8 @@ async fn run_instance<P>(
                             window.resize_enabled = true;
                             resized = true;
                             needs_redraw = true;
-                            let s = winit::dpi::Size::Logical(
-                                requested_size.cast(),
+                            let s = winit::dpi::Size::Physical(
+                                requested_physical_size,
                             );
                             _ = window.raw.request_surface_size(s);
                             window.raw.set_min_surface_size(Some(s));

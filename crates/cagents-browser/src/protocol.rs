@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -39,6 +39,10 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 /// megabytes long, with a `data:` URL or `history.pushState`; a longer one is
 /// cut short, so the address bar still shows how it starts.
 pub const MAX_URL: usize = 16 * 1024;
+
+/// The longest link or image address an [`Event::ContextMenu`] carries, so
+/// that both fit one message.
+pub const MAX_MENU_URL: usize = MAX_URL / 2;
 
 /// The longest address a request carries in an attached memfd: Chromium's
 /// own limit, beyond which it opens nothing.
@@ -370,6 +374,38 @@ pub enum Request {
         id: u64,
         text: Option<String>,
     },
+    /// What the person chose from the menu [`Event::ContextMenu`] `id`
+    /// asked for. A command for a menu the pane has since forgotten, after
+    /// a newer menu or a navigation, does nothing.
+    ContextMenu {
+        pane: PaneId,
+        id: u64,
+        command: MenuCommand,
+    },
+}
+
+/// What the person chose from a page's context menu that the page itself
+/// does. The rest of the menu, such as going back or copying a link's
+/// address, the UI does alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuCommand {
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    /// The menu closed with nothing chosen.
+    Dismiss,
+}
+
+/// Which editing commands a context menu's target allows, as Chromium
+/// judges them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditFlags {
+    pub cut: bool,
+    pub copy: bool,
+    pub paste: bool,
+    pub select_all: bool,
 }
 
 /// How a new document came to a pane's main frame.
@@ -470,6 +506,25 @@ pub enum Event {
     ClipboardRead {
         pane: PaneId,
         id: u64,
+    },
+    /// The person asked for a context menu over the page, which the page
+    /// did not cancel: the UI shows its own and answers with
+    /// [`Request::ContextMenu`]. `x` and `y` are where, in physical pixels
+    /// from the view's origin; `link` and `image` are the addresses under
+    /// it, if any, clipped to [`MAX_MENU_URL`]. An agent's driven pane asks for
+    /// none.
+    ContextMenu {
+        pane: PaneId,
+        id: u64,
+        x: u32,
+        y: u32,
+        link: Option<String>,
+        image: Option<String>,
+        /// The page has a selection there.
+        selection: bool,
+        /// It is in a text field.
+        editable: bool,
+        edit: EditFlags,
     },
     /// The page asked to open a window, which the host did not open.
     Popup {
@@ -617,6 +672,11 @@ impl Event {
             | Self::Terminated { reason: text, .. }
             | Self::Failed { message: text, .. } => clip(text, MAX_TEXT),
             Self::Address { url, .. } | Self::Popup { url: Some(url), .. } => clip(url, MAX_URL),
+            Self::ContextMenu { link, image, .. } => {
+                for url in [link, image].into_iter().flatten() {
+                    clip(url, MAX_MENU_URL);
+                }
+            }
             Self::History {
                 entries, current, ..
             } => bound_history(entries, current),
@@ -640,6 +700,7 @@ impl Event {
             | Self::Document { pane, .. }
             | Self::History { pane, .. }
             | Self::Popup { pane, .. }
+            | Self::ContextMenu { pane, .. }
             | Self::Refused { pane, .. }
             | Self::Cursor { pane, .. }
             | Self::TextInput { pane, .. }
@@ -738,6 +799,39 @@ mod tests {
     }
 
     #[test]
+    fn context_menus_round_trip_through_json() {
+        let event = Event::ContextMenu {
+            pane: PaneId(3),
+            id: 9,
+            x: 120,
+            y: 48,
+            link: Some("https://example.test/a".into()),
+            image: None,
+            selection: false,
+            editable: true,
+            edit: EditFlags {
+                cut: false,
+                copy: false,
+                paste: true,
+                select_all: true,
+            },
+        };
+        let text = serde_json::to_string(&event).unwrap();
+        assert!(text.starts_with(r#"{"type":"context_menu""#), "{text}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+        assert_eq!(event.pane(), Some(PaneId(3)));
+
+        let request = Request::ContextMenu {
+            pane: PaneId(3),
+            id: 9,
+            command: MenuCommand::SelectAll,
+        };
+        let text = serde_json::to_string(&request).unwrap();
+        assert!(text.contains(r#""command":"select_all""#), "{text}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+    }
+
+    #[test]
     fn long_text_is_cut_on_a_character_boundary() {
         let mut text = "é".repeat(10);
         clip(&mut text, 7);
@@ -801,6 +895,17 @@ mod tests {
                 pane: PaneId(1),
                 entries: vec![huge.clone(); 50],
                 current: 49,
+            },
+            Event::ContextMenu {
+                pane: PaneId(1),
+                id: 1,
+                x: 0,
+                y: 0,
+                link: Some(huge.clone()),
+                image: Some(huge.clone()),
+                selection: true,
+                editable: false,
+                edit: EditFlags::default(),
             },
         ];
         for event in events {
