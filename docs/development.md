@@ -354,14 +354,14 @@ of about 3 minutes. `test:lib` is the edit-and-test loop, and runs only its
 tests: the lane's check, or its tests with every target, catches the same
 before review. Linting on every iteration took about 17 s of a 39 s CLI loop,
 and 35 s of 70 s when the check waited 24 s for a build memory share on a busy
-host. `mise run test:lib -- LANE --clippy ...` adds the check. It then builds its tests and checks the
-lane under one `exec --hold` of a build host slot, so it waits for a slot there
-once and the check finds the slot the tests built in; building here, each still
-waits for its own shares, as the hold would keep them through the tests.
-Without `--clippy`, it is one `scripts/cargo-gate test` command, which leases
-its slot as any other does. Neither checks the
-test targets the narrowed run skipped, so before review still run the lane's
-check, or its tests with every target. `scripts/cargo-gate check -p cagents --features ui`
+host. `mise run test:lib -- LANE --clippy ...` adds the check. It then builds
+its tests and checks the lane under one `exec --hold` of a build host slot, so
+it waits for a slot there once and the check finds the slot the tests built in;
+building here, each still waits for its own shares, as the hold would keep them
+through the tests. Without `--clippy`, it is one `scripts/cargo-gate test`
+command, which leases its slot as any other does. Even with `--clippy`, it does
+not check the test targets the narrowed run skipped, so before review still run
+the lane's check, or its tests with every target. `scripts/cargo-gate check -p cagents --features ui`
 without `--package cagents-ui` checks only the shared library, not the
 application; `mise run check:ui` checks the shared library, the kit and the
 application.
@@ -2205,8 +2205,8 @@ switch builds that second set, and alternating rebuilds the shared library
 both ways. The same holds between `test:ui` and `scripts/test-lib shared-ui`,
 which builds the shared library's harness without `test-support`. Keep to one
 while iterating.
-`test-lib` runs Cargo without the lane tasks' warnings check, so finish with the
-lane task.
+`test-lib`'s test build does not deny warnings, and it lints only with
+`--clippy`, so finish with the lane task.
 
 Use actual full test names, or repeat `--prefix MODULE::` for literal module
 groups. Prefixes expand to ordinary full names and overlapping selections run
