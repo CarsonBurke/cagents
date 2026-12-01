@@ -264,11 +264,13 @@ test("every platform the page shows content for is one the visitor can have", ()
     assert.ok(css.includes(`:root[data-platform="${platform}"] [data-for]:not([data-for~="${platform}"])`), `styles.css never hides other platforms' content from ${platform} visitors`);
   }
   for (const [, platform] of page.matchAll(/data-download-item="(\w+)"/g)) assert.ok(VISITOR_PLATFORMS.includes(platform));
-  // The hero offers each visitor exactly one primary action.
-  const hero = /<section class="hero"[\s\S]*?<\/section>/.exec(page)[0];
-  for (const platform of VISITOR_PLATFORMS) {
-    const shown = [...hero.matchAll(/<a class="button primary" data-for="([^"]+)"/g)].filter(([, list]) => list.split(" ").includes(platform));
-    assert.equal(shown.length, platform === "mobile" ? 0 : 1, platform);
+  // The hero and the closing band each offer a visitor exactly one primary
+  // action, and a phone or tablet none: it reads that cagents runs on a computer.
+  for (const section of [/<section class="hero"[\s\S]*?<\/section>/.exec(page)[0], /<section class="closing"[\s\S]*?<\/section>/.exec(page)[0]]) {
+    for (const platform of VISITOR_PLATFORMS) {
+      const shown = [...section.matchAll(/<a class="button primary" data-for="([^"]+)"/g)].filter(([, list]) => list.split(" ").includes(platform));
+      assert.equal(shown.length, platform === "mobile" ? 0 : 1, platform);
+    }
   }
   assert.match(page, /<head>[\s\S]*<script>\(\(\) => \{\n  const detectPlatform = function detectPlatform[\s\S]*<\/head>/);
 });

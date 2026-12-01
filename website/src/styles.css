@@ -1883,6 +1883,7 @@ pre {
   margin-top: 1rem;
 }
 
+/* A section heading's supporting sentence. */
 .section-lede {
   color: var(--muted);
   font-size: clamp(1.0625rem, 0.4vw + 1rem, 1.25rem);

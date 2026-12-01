@@ -53,7 +53,7 @@ test("the build sends a token only when it has one", async () => {
   assert.deepEqual(seen, ["Bearer secret", undefined]);
 });
 
-test("every platform's asset link directly once released", () => {
+test("every platform's asset links directly once released", () => {
   const links = downloadLinks(releaseWith(...Object.values(PLATFORMS).map(({ asset }) => asset)));
   for (const [platform, { asset }] of Object.entries(PLATFORMS)) {
     assert.deepEqual(links[platform], { href: `${download}${asset}`, direct: true });
