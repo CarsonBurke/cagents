@@ -859,12 +859,12 @@ fn context(
 /// How many columns of a title a row shows; the whole title is in `--json`.
 const TITLE_WIDTH: usize = 60;
 
-/// How many columns of an account's label a listing shows, with the key
-/// beside it when it has one; `--json` and `cagents account info` give the
+/// How many columns of an account's label a listing or an account phrase
+/// shows, with the key beside it when it has one; `--json` and `cagents account info` give the
 /// whole label.
 const LABEL_WIDTH: usize = 24;
 
-/// An account's label as the CLI shows it, uncut: without the characters
+/// An account's label as listings and account phrases show it, uncut: without the characters
 /// that show nothing, such as zero-width spaces and direction overrides,
 /// which would let two labels look alike yet differ, and with each run of
 /// whitespace or control characters as one space, which could otherwise
