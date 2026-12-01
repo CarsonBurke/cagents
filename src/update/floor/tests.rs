@@ -3718,3 +3718,36 @@ fn fates_follow_what_was_prepared_and_restored() {
         ])
     );
 }
+
+/// Interrupting turns moves the source's inventory generation, so a census
+/// listing that straddles a move is read again rather than refusing the
+/// update after its turns were stopped (#5767).
+#[test]
+fn a_census_listing_that_straddles_an_inventory_change_is_read_again() {
+    let mut generation = 0;
+    let mut reads = 0;
+    let listed = super::within_one_generation(|| {
+        reads += 1;
+        let before = generation;
+        if reads < 3 {
+            generation += 1;
+        }
+        Ok((before, reads, generation))
+    })
+    .unwrap();
+    assert_eq!((listed, reads), (3, 3));
+}
+
+/// A source whose inventory keeps changing is read a bounded number of
+/// times, then the update says so.
+#[test]
+fn a_census_gives_up_on_an_inventory_that_keeps_changing() {
+    let mut reads = 0;
+    let error = super::within_one_generation(|| {
+        reads += 1;
+        Ok((reads, (), reads + 1))
+    })
+    .unwrap_err();
+    assert_eq!(reads, u64::from(super::CENSUS_ATTEMPTS));
+    assert!(error.to_string().contains("kept changing"), "{error}");
+}

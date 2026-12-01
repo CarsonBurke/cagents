@@ -1551,6 +1551,43 @@ fn settle_interrupts(
     }
 }
 
+/// How many times the census reads the source's conversations and
+/// terminals before it gives up on reading them within one generation.
+const CENSUS_ATTEMPTS: u32 = 5;
+
+/// What `read` lists between two reads of the source's inventory
+/// generation, once both are the same. Interrupting turns and settling
+/// their providers moves the generation, so a listing that straddles a move
+/// is read again, after a short pause, rather than refusing the update after
+/// its turns were stopped. A listing that holds still is as good as one
+/// read the first time. Neither is compared with the confirmation here: the
+/// source's own preparation refuses work the person did not review.
+fn within_one_generation<T>(
+    mut read: impl FnMut() -> Result<(u64, T, u64), UpdateError>,
+) -> Result<T, UpdateError> {
+    for attempt in 1..=CENSUS_ATTEMPTS {
+        let (before, listed, after) = read()?;
+        if before == after {
+            return Ok(listed);
+        }
+        if attempt < CENSUS_ATTEMPTS {
+            thread::sleep(census_retry_pause() * attempt);
+        }
+    }
+    Err(invalid(
+        "The source's conversations and terminals kept changing while the update read them. Update again once they settle.",
+    ))
+}
+
+/// The pause before the census reads again, growing with each attempt.
+fn census_retry_pause() -> Duration {
+    if crate::test_binary::is_test_binary() {
+        Duration::from_millis(1)
+    } else {
+        Duration::from_millis(50)
+    }
+}
+
 /// The source's census as preparation retains it: every chat's snapshot,
 /// the saved panes' exact aliases and the pages fitted to their bounds,
 /// refusing only identity evidence that no page can make room for. It reads
@@ -1566,18 +1603,20 @@ fn take_census(
     let mut client = source_client_for(daemon)?;
     // Released daemons may serve unfenced terminal pages. Keep chat and
     // terminal ownership inside the same census generation even there.
-    let generation = client.inventory_generation()?;
-    let chats = client.list_chats()?;
-    let terminals: Vec<_> = client
-        .list()?
-        .into_iter()
-        .map(|item| item.session)
-        .collect();
-    if client.inventory_generation()? != generation {
-        return Err(invalid(
-            "The source inventory changed while capturing the update floor",
-        ));
-    }
+    let (chats, terminals) = within_one_generation(|| {
+        let generation = client.inventory_generation()?;
+        let chats = client.list_chats()?;
+        let terminals: Vec<_> = client
+            .list()?
+            .into_iter()
+            .map(|item| item.session)
+            .collect();
+        Ok((
+            generation,
+            (chats, terminals),
+            client.inventory_generation()?,
+        ))
+    })?;
     let mut snapshots = crate::upgrade::recovery::SnapshotCapture::default();
     let mut in_flight = Vec::new();
     for chat in &chats {
