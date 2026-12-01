@@ -3473,8 +3473,53 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             assert!(adapter.busy_only_for_courier(), "{case}");
             assert!(!shown(&events), "{case}");
         } else {
-            // The stopped turn took it in, so the conversation shows it.
+            // The stopped turn took it in, so the conversation shows it, ahead
+            // of the notice that the turn stopped.
             assert!(shown(&events), "{case}: {events:?}");
+            let items: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Item(item) => Some(item),
+                    _ => None,
+                })
+                .collect();
+            let position =
+                |wanted: &dyn Fn(&Item) -> bool| items.iter().position(|item| wanted(item));
+            let message = position(
+                &|item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes")),
+            );
+            let notice = position(
+                &|item| matches!(&item.content, ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE),
+            );
+            assert!(
+                message
+                    .zip(notice)
+                    .is_some_and(|(message, notice)| message < notice),
+                "{case}: {items:?}"
+            );
+            // Claude Code's replay of it updates the item shown, rather than
+            // adding a second.
+            let shown_ids: Vec<_> = items
+                .iter()
+                .filter(|item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes")))
+                .map(|item| item.id.clone())
+                .collect();
+            let replayed = adapter
+                .receive(json!({"type":"user","uuid":id,"isReplay":true,
+                    "message":{"role":"user","content":"[Message from Release notes]"}}))
+                .unwrap();
+            let replayed_ids: Vec<_> = replayed
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Item(item) => Some(item.id.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                replayed_ids.iter().all(|id| shown_ids.contains(id)),
+                "{case}: shown {shown_ids:?}, replayed {replayed_ids:?}"
+            );
             assert!(
                 matches!(
                     adapter.take_courier_steer(),

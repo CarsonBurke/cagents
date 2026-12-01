@@ -1766,7 +1766,6 @@ impl Claude {
                 )));
             }
         }
-        self.settle_awaiting_courier(step);
     }
     fn accept_user_prompt(&mut self, id: &str, step: &mut Step) {
         if self.accepted_user_prompts.iter().any(|known| known == id) {
@@ -1898,6 +1897,9 @@ impl Claude {
                 step.events
                     .push(Event::Item(chat::stopped_notice(ended.stop.id)));
                 self.ended_interrupted = true;
+                // A courier message the stopped turn took in no longer holds
+                // the conversation.
+                self.awaiting_courier &= self.courier_held();
                 let busy = !self.pending.is_empty() || self.awaiting_courier;
                 self.status(
                     busy,
@@ -5710,6 +5712,7 @@ impl Claude {
                             &response["response"]["still_queued"],
                             &mut step,
                         );
+                        self.settle_awaiting_courier(&mut step);
                     }
                     return Ok(step);
                 };
@@ -5718,11 +5721,15 @@ impl Claude {
                         "success" => {
                             self.controls
                                 .retain(|_, other| interrupt_generation(other) != Some(generation));
-                            self.interrupt_accepted(generation, &mut step);
+                            // What the stopped turn took in shows ahead of
+                            // the notice that it stopped, whichever of the
+                            // answer and the turn's end came first.
                             self.release_courier_steers(
                                 &response["response"]["still_queued"],
                                 &mut step,
                             );
+                            self.interrupt_accepted(generation, &mut step);
+                            self.settle_awaiting_courier(&mut step);
                             return Ok(step);
                         }
                         "error" => {
