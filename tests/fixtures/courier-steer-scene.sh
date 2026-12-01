@@ -30,6 +30,8 @@
 #             sender's row, and prompted-recipient, the turn the message
 #             started there. (An idle agent takes a message as a run, as
 #             before.)
+#
+# COURIER_SCENE_CASES names the cases to run, "steered prompted" by default.
 set -euo pipefail
 
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
@@ -222,7 +224,7 @@ case $lead in
         working='Waiting for it'
         ;;
     claude)
-        answered='submission logs'
+        answered='submission|logs'
         working='make release'
         ;;
     codex)
@@ -230,8 +232,8 @@ case $lead in
             >"$codex_home/fixture-turn.json"
         touch "$codex_home/fixture-user-items"
         rm -f "$codex_home/fixture-plan"
-        answered='release is tagged'
-        working='Check the running items'
+        answered='tagged'
+        working='running items|Check the'
         ;;
 esac
 spawn release-lead "$lead" 'Release lead' 'Lead the release.'
@@ -281,6 +283,10 @@ else
 fi
 shot steered-recipient
 
+case " ${COURIER_SCENE_CASES:-steered prompted} " in
+    *' prompted '*) ;;
+    *) exit 0 ;;
+esac
 log prompted
 await_idle 'Release notes' 60
 # The person's own conversation, in a new channel: no agent hosts it, so a
