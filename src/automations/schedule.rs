@@ -44,6 +44,12 @@ impl Compiled {
         Ok(Self { cron, timezone })
     }
 
+    #[cfg(feature = "ui")]
+    /// The zone the schedule's civil times are read in.
+    pub fn timezone(&self) -> &TimeZone {
+        &self.timezone
+    }
+
     /// Strictly after `after_ms`. Nonexistent civil minutes are skipped;
     /// repeated minutes use only their first instant for every pattern.
     pub fn next_after(&self, after_ms: u64) -> Result<Occurrence, String> {
@@ -195,6 +201,18 @@ mod tests {
     #[test]
     fn the_editor_offers_every_zone_the_database_names() {
         assert!(timezones().iter().any(|name| name == "America/Vancouver"));
+    }
+
+    #[test]
+    fn an_unknown_zone_is_named_in_the_refusal() {
+        let unknown = Schedule {
+            pattern: SchedulePattern::Weekdays { hour: 9, minute: 0 },
+            timezone: "Mars/Olympus".into(),
+        };
+        let Err(error) = Compiled::new(&unknown) else {
+            panic!("an unknown zone compiled");
+        };
+        assert!(error.contains("Mars/Olympus"), "{error}");
     }
 
     #[cfg(feature = "host")]

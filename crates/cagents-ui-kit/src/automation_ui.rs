@@ -12,6 +12,7 @@ use crate::{
     },
     chat::Model,
     design::space,
+    ui_controls::Calendar,
 };
 use cosmic::{
     Element,
@@ -787,6 +788,10 @@ struct LifecycleNotice {
 
 #[derive(Default)]
 pub struct State {
+    /// The clock and zone a test reads the pane against, in place of the
+    /// computer's.
+    #[cfg(test)]
+    calendar: Option<Calendar>,
     lifecycle_notice: Option<LifecycleNotice>,
     manual_requests: std::collections::BTreeMap<Uuid, (u64, Uuid)>,
     sequence: u64,
@@ -2351,6 +2356,16 @@ impl State {
     }
 
     fn view_layout(&self, size: cosmic::iced::Size) -> Element<'_, Action> {
+        // One reading of the clock and zones per frame, shared by every row.
+        #[cfg(test)]
+        let calendar = &self.calendar.clone().unwrap_or_else(Calendar::now);
+        #[cfg(not(test))]
+        let calendar = &Calendar::now();
+        let selected_zone = self.selected.as_ref().and_then(|selected| {
+            jiff::tz::db()
+                .get(&selected.definition.schedule.timezone)
+                .ok()
+        });
         if let Some(receipt) = &self.lifecycle_notice {
             let mut content = widget::column::with_children(vec![
                 button("Back to automations", Action::Browse, true),
@@ -2367,7 +2382,7 @@ impl State {
                 content = content
                     .push(crate::design::heading(event.cause.label()))
                     .push(crate::design::body(format!("{} · {} · Revision {}",
-                        moment(event.occurred_ms), event.actor.label(), event.revision)))
+                        moment(calendar, event.occurred_ms), event.actor.label(), event.revision)))
                     .push(crate::design::body("This records a past system event. It does not describe the automation's current status."));
             } else {
                 content = content
@@ -2526,7 +2541,7 @@ impl State {
                         let next = row
                             .next
                             .as_ref()
-                            .map_or_else(|| "—".to_owned(), |next| moment(next.due_ms));
+                            .map_or_else(|| "—".to_owned(), |next| moment(calendar, next.due_ms));
                         let selected = self
                             .selected
                             .as_ref()
@@ -2645,10 +2660,7 @@ impl State {
                                 },
                                 selected.next.as_ref().map_or_else(
                                     || "—".to_owned(),
-                                    |next| next_moment(
-                                        next,
-                                        &selected.definition.schedule.timezone
-                                    )
+                                    |next| next_moment(calendar, next, selected_zone.as_ref())
                                 ),
                             )));
                         if let Some(blocked) = &selected.blocked {
@@ -2703,7 +2715,11 @@ impl State {
                         content = content
                             .push(crate::design::caption(format!(
                                 "{} · {}",
-                                schedule_phrase(&selected.definition.schedule.pattern),
+                                schedule_description(
+                                    &selected.definition.schedule,
+                                    selected_zone.as_ref(),
+                                    calendar
+                                ),
                                 crate::ui_controls::display_path(
                                     &selected.definition.agent.target.directory
                                 )
@@ -2803,12 +2819,12 @@ impl State {
                                 "Scheduled".to_owned()
                             }
                             crate::automations::Trigger::Manual { .. } => {
-                                format!("{} · Manual", moment(firing.created_ms))
+                                format!("{} · Manual", moment(calendar, firing.created_ms))
                             }
                             // The run is known by the time it was due, which a
                             // late start would otherwise shift.
                             crate::automations::Trigger::Scheduled { occurrence } => {
-                                format!("{} · Scheduled", moment(occurrence.due_ms))
+                                format!("{} · Scheduled", moment(calendar, occurrence.due_ms))
                             }
                         };
                         content = content.push(crate::ui_controls::owned(
@@ -2824,7 +2840,7 @@ impl State {
                                         String::new()
                                     },
                                     origin,
-                                    firing_state_label(firing),
+                                    firing_state_label(firing, calendar),
                                     if firing.release_pending {
                                         " · Session release pending"
                                     } else {
@@ -2855,7 +2871,7 @@ impl State {
                             let actor = event.actor.label();
                             content = content.push(crate::design::body(format!(
                                 "{} · {} · {} · Revision {}",
-                                moment(event.occurred_ms),
+                                moment(calendar, event.occurred_ms),
                                 event.cause.label(),
                                 actor,
                                 event.revision,
@@ -2895,7 +2911,7 @@ impl State {
                     .push(crate::design::title(format!(
                         "{} · {}",
                         run.definition.name,
-                        firing_state_label(&run.firing)
+                        firing_state_label(&run.firing, calendar)
                     )))
                     .push(crate::design::body(
                         if run.firing.skipped_occurrences.is_some() {
@@ -2908,7 +2924,7 @@ impl State {
                         } else {
                             format!(
                                 "Started: {}\nTarget: {}",
-                                moment(run.firing.created_ms),
+                                moment(calendar, run.firing.created_ms),
                                 crate::ui_controls::display_path(
                                     &run.definition.agent.target.directory
                                 )
@@ -2918,7 +2934,7 @@ impl State {
                 if let Some(finished) = run.firing.finished_ms {
                     content = content.push(crate::design::body(format!(
                         "Finished: {}",
-                        moment(finished)
+                        moment(calendar, finished)
                     )));
                 }
                 if run.firing.release_pending {
@@ -3308,15 +3324,16 @@ impl Draft {
 
     /// When the schedule as entered runs next, or why it cannot run.
     fn next_run(&self) -> Element<'_, Action> {
+        let calendar = Calendar::now();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
         let text = self
             .schedule()
             .and_then(|schedule| {
-                let next =
-                    crate::automations::schedule::Compiled::new(&schedule)?.next_after(now)?;
-                Ok(next_moment(&next, &schedule.timezone))
+                let compiled = crate::automations::schedule::Compiled::new(&schedule)?;
+                let next = compiled.next_after(now)?;
+                Ok(next_moment(&calendar, &next, Some(compiled.timezone())))
             })
             .map_or_else(|error| error, |next| format!("Next run: {next}"));
         crate::design::caption(text).into()
@@ -3683,60 +3700,69 @@ fn input<'a>(label: &'static str, value: &'a str, field: Field) -> Element<'a, A
         .into()
 }
 /// When `milliseconds` falls on the reader's calendar, as `Today at 08:30`.
-fn moment(milliseconds: u64) -> String {
-    crate::ui_controls::timestamp_ms(milliseconds).map_or_else(
-        || "Unavailable time".into(),
-        |at| {
-            crate::ui_controls::display_moment(
-                at,
-                jiff::Timestamp::now(),
-                &jiff::tz::TimeZone::system(),
-            )
-        },
-    )
+fn moment(calendar: &Calendar, milliseconds: u64) -> String {
+    crate::ui_controls::timestamp_ms(milliseconds)
+        .map_or_else(|| "Unavailable time".into(), |at| calendar.moment(at))
 }
 
-/// When a schedule saved in `timezone` next runs, in the reader's time and,
-/// when its zone keeps another clock, in the schedule's own.
-fn next_moment(next: &crate::automations::Occurrence, timezone: &str) -> String {
-    let Some(at) = crate::ui_controls::timestamp_ms(next.due_ms) else {
-        return "Unavailable time".into();
-    };
-    let now = jiff::Timestamp::now();
-    let reader = jiff::tz::TimeZone::system();
-    match jiff::tz::db().get(timezone) {
-        Ok(zone) => crate::ui_controls::display_moment_beside(at, now, &reader, &zone),
-        Err(_) => crate::ui_controls::display_moment(at, now, &reader),
+/// When a schedule next runs, in the reader's time and, when the schedule's
+/// zone keeps another clock then, in its own. A zone this computer doesn't
+/// know leaves only the reader's time, which the daemon computed.
+fn next_moment(
+    calendar: &Calendar,
+    next: &crate::automations::Occurrence,
+    zone: Option<&jiff::tz::TimeZone>,
+) -> String {
+    match (crate::ui_controls::timestamp_ms(next.due_ms), zone) {
+        (Some(at), Some(zone)) => calendar.moment_beside(at, zone),
+        (Some(at), None) => calendar.moment(at),
+        (None, _) => "Unavailable time".into(),
     }
 }
 
 /// The moments from `first` to `last` on the reader's calendar.
-fn span(first: u64, last: u64) -> String {
+fn span(calendar: &Calendar, first: u64, last: u64) -> String {
     match (
         crate::ui_controls::timestamp_ms(first),
         crate::ui_controls::timestamp_ms(last),
     ) {
-        (Some(first), Some(last)) => crate::ui_controls::display_span(
-            first,
-            last,
-            jiff::Timestamp::now(),
-            &jiff::tz::TimeZone::system(),
-        ),
+        (Some(first), Some(last)) => calendar.span(first, last),
         _ => "Unavailable time".into(),
     }
 }
 
-fn firing_state_label(firing: &Firing) -> String {
+/// A schedule in words, as `Weekdays at 08:30`, naming its zone when that
+/// zone's clock differs from the reader's, or when the zone is unknown here:
+/// `Weekdays at 08:30 America/New_York`. `zone` is the schedule's, already
+/// looked up.
+pub fn schedule_description(
+    schedule: &crate::automations::Schedule,
+    zone: Option<&jiff::tz::TimeZone>,
+    calendar: &Calendar,
+) -> String {
+    let phrase = schedule_phrase(&schedule.pattern);
+    if zone.is_some_and(|zone| !calendar.differs_now(zone)) {
+        phrase
+    } else {
+        format!("{phrase} {}", schedule.timezone)
+    }
+}
+
+fn firing_state_label(firing: &Firing, calendar: &Calendar) -> String {
     let state = state_label(firing.state);
     match &firing.skipped_occurrences {
         Some(skipped) if skipped.count == 1 => format!(
             "{state} · 1 occurrence · {}",
-            moment(skipped.last_occurrence_ms),
+            moment(calendar, skipped.last_occurrence_ms),
         ),
         Some(skipped) => format!(
             "{state} · {} occurrences · {}",
             skipped.count,
-            span(skipped.first_occurrence_ms, skipped.last_occurrence_ms),
+            span(
+                calendar,
+                skipped.first_occurrence_ms,
+                skipped.last_occurrence_ms
+            ),
         ),
         None => state.to_owned(),
     }
@@ -4125,12 +4151,15 @@ mod tests {
             let mut firing = history_firing(60_000, FiringState::Skipped);
             firing.automation = owner.id;
             firing.name = owner.definition.name.clone();
+            // Created a minute after it was due, so the row's time is the
+            // due time rather than the creation time.
             firing.trigger = crate::automations::Trigger::Scheduled {
                 occurrence: Occurrence {
-                    due_ms: 60_000,
+                    due_ms: 120_000,
                     local: "fixture-first".into(),
                 },
             };
+            firing.created_ms = 180_000;
             firing.skip = Some(SkipReason::Capacity);
             firing.diagnostic = Some("At capacity; try later".into());
             firing.skipped_occurrences = count.map(|count| SkippedOccurrences {
@@ -4142,7 +4171,13 @@ mod tests {
                 created_ms: firing.created_ms,
                 id: firing.id,
             };
-            let mut state = State::default();
+            let mut state = State {
+                calendar: Some(Calendar::new(
+                    "1970-01-02T00:00:00Z".parse().unwrap(),
+                    jiff::tz::TimeZone::UTC,
+                )),
+                ..State::default()
+            };
             let Some(Effect::Request {
                 sequence,
                 request: Request::History { id: None, .. },
@@ -4161,16 +4196,13 @@ mod tests {
             assert_eq!(state.history[0].id, firing.id);
             assert_eq!(state.history_next, Some(cursor.clone()));
             let expected_state = match count {
-                Some(1) => format!("Skipped · 1 occurrence · {}", moment(last)),
-                Some(count) => format!("Skipped · {count} occurrences · {}", span(60_000, last),),
-                None => "Skipped".to_owned(),
+                Some(1) => "Skipped · 1 occurrence · Yesterday at 00:01",
+                Some(_) => "Skipped · 3 occurrences · Yesterday, 00:01 – 00:03",
+                None => "Skipped",
             };
             let row = match count {
                 Some(_) => format!("Daily review · Scheduled · {expected_state}"),
-                None => format!(
-                    "Daily review · {} · Scheduled · {expected_state}",
-                    moment(60_000),
-                ),
+                None => format!("Daily review · Yesterday at 00:02 · Scheduled · {expected_state}"),
             };
             for width in [300.0, 900.0] {
                 let history = Outline::of(&state, width, 700.0);
@@ -5987,25 +6019,26 @@ mod tests {
             timezone: "America/New_York".into(),
         };
         let raw = "2026-12-01T08:30";
-        let next = crate::automations::Occurrence {
-            due_ms: jiff::Timestamp::now().as_millisecond() as u64 + 86_400_000,
+        let due: jiff::Timestamp = "2026-12-01T13:30:00Z".parse().unwrap();
+        selected.next = Some(crate::automations::Occurrence {
+            due_ms: due.as_millisecond() as u64,
             local: raw.into(),
-        };
-        selected.next = Some(next.clone());
+        });
         selected.enabled = true;
-        let state = State {
+        // Late on Monday evening in Vancouver, already Tuesday in New York.
+        let now = "2026-12-01T07:40:00Z".parse().unwrap();
+        let read_in = |zone: &str| State {
+            calendar: Some(Calendar::new(now, jiff::tz::db().get(zone).unwrap())),
             rows: vec![selected.summary(None)],
-            selected: Some(selected),
+            selected: Some(selected.clone()),
             ..Default::default()
         };
-        let outline = Outline::of(&state, 900.0, 700.0);
+        let vancouver = read_in("America/Vancouver");
+        let outline = Outline::of(&vancouver, 900.0, 700.0);
         outline.text("~/projects/acme-api");
-        outline.text(&format!("Next: {}", moment(next.due_ms)));
-        outline.text(&format!(
-            "Enabled · Next: {}",
-            next_moment(&next, "America/New_York")
-        ));
-        outline.text("Weekdays at 08:30 · ~/projects/acme-api");
+        outline.text("Next: Tomorrow at 05:30");
+        outline.text("Enabled · Next: Tomorrow at 05:30 (08:30 America/New_York)");
+        outline.text("Weekdays at 08:30 America/New_York · ~/projects/acme-api");
         let home = home.to_string_lossy();
         assert!(
             !outline
@@ -6015,6 +6048,11 @@ mod tests {
             "{:?}",
             outline.texts
         );
+        // In the schedule's own zone, neither line names it.
+        let new_york = Outline::of(&read_in("America/New_York"), 900.0, 700.0);
+        new_york.text("Next: Today at 08:30");
+        new_york.text("Enabled · Next: Today at 08:30");
+        new_york.text("Weekdays at 08:30 · ~/projects/acme-api");
     }
 
     #[test]
@@ -8803,8 +8841,8 @@ mod tests {
             format!(
                 "{} · {} · Manual · {}",
                 firing.name,
-                moment(firing.created_ms),
-                firing_state_label(firing),
+                moment(&Calendar::now(), firing.created_ms),
+                firing_state_label(firing, &Calendar::now()),
             )
         }
         fn bounds(ui: &Ui<'_>, label: &str) -> Rectangle {

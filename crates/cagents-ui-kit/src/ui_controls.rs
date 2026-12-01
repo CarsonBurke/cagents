@@ -39,7 +39,7 @@ pub use trailing::trailing;
 mod yielding;
 pub use yielding::yielding;
 mod moment;
-pub use moment::{display_moment, display_moment_beside, display_span, timestamp_ms};
+pub use moment::{Calendar, timestamp_ms};
 
 pub use display::{
     COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
