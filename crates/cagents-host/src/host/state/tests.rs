@@ -13,6 +13,32 @@ fn test_host() -> HostState {
     test_host_with_incarnation("test-incarnation")
 }
 
+/// An update's review refuses for a checkpoint preparing would refuse to
+/// overwrite, before the update interrupts anything: another daemon's, or one
+/// past Prepared. This daemon's own Prepared checkpoint is prepared again.
+#[test]
+fn an_unresolved_checkpoint_refuses_before_preparing() {
+    use crate::upgrade::handoff::{Checkpoint, Phase, Store};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let own = test_host_with_incarnation("own").proof().clone();
+    assert_eq!(unresolved_checkpoint(&store, &own), Ok(()));
+    let mut checkpoint = Checkpoint::new(own.clone(), Vec::new(), Vec::new(), Vec::new());
+    checkpoint.phase = Phase::Prepared;
+    store.save(&checkpoint).unwrap();
+    assert_eq!(unresolved_checkpoint(&store, &own), Ok(()));
+    let other = test_host_with_incarnation("other").proof().clone();
+    let refusal = unresolved_checkpoint(&store, &other).unwrap_err();
+    assert!(
+        refusal.contains("unresolved upgrade checkpoint"),
+        "{refusal}"
+    );
+    checkpoint.phase = Phase::Ready;
+    store.save(&checkpoint).unwrap();
+    assert!(unresolved_checkpoint(&store, &own).is_err());
+}
+
 #[test]
 fn restore_keeps_the_checkpoint_until_ready_publication_is_finalized() {
     use crate::upgrade::handoff::{Checkpoint, Phase, Store};

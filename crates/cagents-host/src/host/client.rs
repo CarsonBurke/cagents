@@ -1619,7 +1619,11 @@ fn process_wire_request(
     let shutdown_admission = matches!(&request, ClientRequest::Shutdown)
         || matches!(&request, ClientRequest::ShutdownV1 { version, .. }
             if *version == SHUTDOWN_VERSION);
-    if shutdown_admission && crate::daemon::child_reaper::has_retained_ownership() {
+    // An update's review refuses too: preparing the update it confirms
+    // would, after the update interrupted every running turn.
+    if (shutdown_admission || matches!(&request, ClientRequest::UpgradeImpact { .. }))
+        && crate::daemon::child_reaper::has_retained_ownership()
+    {
         return Err(ProtocolError::new(
             ProtocolErrorCode::TerminalUnavailable,
             super::state::RETAINED_CHILD_CLEANUP_MESSAGE,
@@ -2368,6 +2372,12 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::UpgradeImpact { policy } => {
+            let proof = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .proof()
+                .clone();
+            super::state::update_preparation_refusal(&proof)?;
             let impact = super::state::update::inspect(host, policy, false)?;
             Ok((ServerResponse::UpgradeImpact(impact), Vec::new(), false))
         }

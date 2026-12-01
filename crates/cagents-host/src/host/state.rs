@@ -3452,7 +3452,7 @@ fn prepare_upgrade_with_carry_policy(
     require_continuity: bool,
     discover: impl FnOnce() -> Result<crate::upgrade::handoff::Store, String>,
 ) -> Result<(u64, u64), ProtocolError> {
-    use crate::upgrade::handoff::{Carried, Chat, Checkpoint, Phase, Terminal};
+    use crate::upgrade::handoff::{Carried, Chat, Checkpoint, Terminal};
     // What can stop a carry is checked now, while the upgrade can still be
     // refused: past this point a terminal that fails to carry is lost if a
     // restart cannot stand in for its running job.
@@ -3718,14 +3718,7 @@ fn prepare_upgrade_with_carry_policy(
         })?);
     }
     let store = discover().map_err(upgrade_error)?;
-    if let Some(previous) = store.load().map_err(upgrade_error)?
-        && (previous.proof != proof || previous.phase != Phase::Prepared)
-    {
-        return Err(upgrade_error(format!(
-            "An unresolved upgrade checkpoint exists at {}; it will not be overwritten",
-            store.path.display()
-        )));
-    }
+    unresolved_checkpoint(&store, &proof).map_err(upgrade_error)?;
     store
         .preflight_recovered(&mut chats)
         .map_err(upgrade_error)?;
@@ -3918,6 +3911,45 @@ fn upgrade_recipe(
         });
     }
     crate::upgrade::checkpoint_recipe(source, relaunches).map(Some)
+}
+
+/// Refuses `store` holding a checkpoint an earlier update left unresolved,
+/// which preparing would overwrite: another daemon's, or one past Prepared.
+fn unresolved_checkpoint(
+    store: &crate::upgrade::handoff::Store,
+    proof: &HostSessionProof,
+) -> Result<(), String> {
+    match store.load()? {
+        Some(previous)
+            if previous.proof != *proof
+                || previous.phase != crate::upgrade::handoff::Phase::Prepared =>
+        {
+            Err(format!(
+                "An unresolved upgrade checkpoint exists at {}; it will not be overwritten",
+                store.path.display()
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What keeps this daemon from preparing any update it is asked to confirm,
+/// whatever the update carries: an earlier update's unresolved checkpoint, or
+/// no private directory for carried terminals' holders. The review refuses for
+/// it, as preparing would, so the update stops before it interrupts anything
+/// rather than after. It changes nothing, apart from making sure the
+/// directories exist privately, as preparing would.
+pub(super) fn update_preparation_refusal(proof: &HostSessionProof) -> Result<(), ProtocolError> {
+    if let Some(store) = crate::upgrade::handoff::Store::existing().map_err(upgrade_error)? {
+        unresolved_checkpoint(&store, proof).map_err(upgrade_error)?;
+    }
+    holder_directory()
+        .and_then(|holders| {
+            crate::secure_file::prepare_private_directory(&holders).map_err(|error| {
+                format!("Cannot prepare terminal preservation: {error}; update was not committed")
+            })
+        })
+        .map_err(upgrade_error)
 }
 
 /// Where carried terminals' holders wait for the next daemon: this daemon's
