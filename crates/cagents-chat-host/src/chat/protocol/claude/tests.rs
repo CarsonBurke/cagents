@@ -3566,7 +3566,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
             .events,
     );
     let items = transcript_order(&events);
-    let at = |wanted: &dyn Fn(&Item) -> bool| items.iter().position(|item| wanted(item));
+    let at = |wanted: &dyn Fn(&Item) -> bool| items.iter().position(wanted);
     assert!(
         at(&message)
             .zip(at(&notice))
@@ -3659,8 +3659,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             // The stopped turn took it in, so the conversation shows it, ahead
             // of the notice that the turn stopped.
             assert!(shown(&events), "{case}: {events:?}");
-            let position =
-                |wanted: &dyn Fn(&Item) -> bool| items.iter().position(|item| wanted(item));
+            let position = |wanted: &dyn Fn(&Item) -> bool| items.iter().position(wanted);
             let message = position(
                 &|item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes")),
             );
