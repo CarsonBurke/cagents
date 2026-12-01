@@ -2,9 +2,9 @@
 //! hub and writes it what the hub queued, never waiting on either side.
 
 use std::{
-    io,
+    io::{self, Read, Write},
     net::TcpStream,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::{fd::AsRawFd, unix::net::UnixStream},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -193,7 +193,7 @@ fn wait(socket: &TcpStream, wake: &Wake, flushing: bool) {
             revents: 0,
         },
         libc::pollfd {
-            fd: wake.0.as_raw_fd(),
+            fd: wake.reader.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -214,29 +214,30 @@ fn close(socket: &mut WebSocket<TcpStream>, code: CloseCode, reason: &str) {
     let _ = socket.flush();
 }
 
-/// An eventfd the hub signals when it queued a message.
-struct Wake(OwnedFd);
+/// A socket pair the hub signals when it queued a message: a byte waits on
+/// `reader` until the connection's thread reads what's queued. A socket pair
+/// rather than an eventfd, which macOS has none of.
+struct Wake {
+    reader: UnixStream,
+    writer: UnixStream,
+}
 
 impl Wake {
     fn new() -> io::Result<Self> {
-        // SAFETY: eventfd returns a new descriptor or -1.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: just created, owned by nothing else.
-        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+        let (reader, writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        writer.set_nonblocking(true)?;
+        Ok(Self { reader, writer })
     }
 
+    /// A full buffer already holds a wake, so a write that would block
+    /// isn't needed.
     fn wake(&self) {
-        let one = 1u64;
-        // SAFETY: an eight-byte write to an eventfd this owns.
-        unsafe { libc::write(self.0.as_raw_fd(), (&raw const one).cast(), 8) };
+        let _ = (&self.writer).write(&[1]);
     }
 
     fn clear(&self) {
-        let mut count = 0u64;
-        // SAFETY: an eight-byte read from a nonblocking eventfd this owns.
-        unsafe { libc::read(self.0.as_raw_fd(), (&raw mut count).cast(), 8) };
+        let mut drained = [0u8; 64];
+        while matches!((&self.reader).read(&mut drained), Ok(read) if read > 0) {}
     }
 }
