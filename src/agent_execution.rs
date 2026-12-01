@@ -43,8 +43,8 @@ pub fn agent_label(name: &str, task: Option<&str>) -> String {
     }
 }
 
-/// The name and first task line shared by pane titles and coordination rows.
-/// An agent without a name is named by its task's first line, with no task
+/// The name and task line shared by pane titles and coordination rows.
+/// An agent without a name is named by its task line ([`task_line`]), with no task
 /// after it; "an agent" names only an agent with neither.
 pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<String>) {
     fn preview(text: &str, limit: usize) -> Option<String> {
@@ -57,15 +57,40 @@ pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<Stri
         Some(preview)
     }
 
-    let task = task
-        .and_then(|task| task.trim().lines().next())
-        .and_then(|task| preview(task, 160));
+    // A conversation title, already normalized and bounded.
+    let task = task.and_then(task_line);
     match (preview(name, 60), task) {
         (Some(name), task) => (name, task),
         (None, Some(task)) => (task, None),
         (None, None) => ("an agent".into(), None),
     }
 }
+
+/// The line of a task that names it: its first line that could title a
+/// conversation, shaped as that title would be. It passes over headings of one
+/// word such as "# Task", fences, greetings and commands. A task with no such
+/// line, such as a single word or a title in a script written without spaces,
+/// is named by its first line with words, less any heading marker.
+pub fn task_line(task: &str) -> Option<String> {
+    crate::workspace_model::first_title_line(task).or_else(|| {
+        task.lines().take(32).find_map(|line| {
+            let line = line.trim();
+            let unmarked = line.trim_start_matches('#');
+            let line = if line.len() - unmarked.len() <= 6
+                && (unmarked.is_empty() || unmarked.starts_with(char::is_whitespace))
+            {
+                unmarked
+            } else {
+                line
+            };
+            line.chars()
+                .any(char::is_alphanumeric)
+                .then(|| crate::workspace_model::channel_title(line))
+                .flatten()
+        })
+    })
+}
+
 /// How the daemon begins refusing a follow-up run for an agent that a usage
 /// limit stops until a known reset; the CLI reports it as `agent_limited`.
 pub const LIMITED_REFUSAL: &str = "This agent is stopped by a usage limit";
@@ -957,15 +982,73 @@ mod tests {
                 "",
                 Some("Add a regression test for the refresh race.\nThen run it")
             ),
-            "Add a regression test for the refresh race."
+            "Add a regression test for the refresh race"
         );
         assert_eq!(
             agent_label_parts("\u{202e}", Some("Review the cards")),
             ("Review the cards".into(), None)
         );
+        // A task that opens on a heading is named by what follows it.
+        assert_eq!(
+            agent_label(
+                "",
+                Some("# Task\n\nFix the token refresh race.\nThen run it")
+            ),
+            "Fix the token refresh race"
+        );
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
-        assert_eq!(label.chars().count(), 60 + 1 + 3 + 160 + 1);
+        assert_eq!(label.chars().count(), 60 + 1 + 3 + 80);
         assert!(!label.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn a_task_is_named_by_the_line_a_conversation_title_would_take() {
+        for (task, line) in [
+            ("Fix the race\nThen test", Some("Fix the race")),
+            (
+                "## Fix the refresh race\nDetails",
+                Some("Fix the refresh race"),
+            ),
+            (
+                "# Task\n\nFix the token refresh race.",
+                Some("Fix the token refresh race"),
+            ),
+            (
+                "**Instructions:**\n- **Fix the race**",
+                Some("Fix the race"),
+            ),
+            ("Steps:\n1. Fix the race\n2. Test it", Some("Fix the race")),
+            ("Task: fix the race", Some("fix the race")),
+            ("```\nlet x = 1;\n```\nFix the race", Some("Fix the race")),
+            (
+                "---\n# Context\n## Goal\nShip it today",
+                Some("Ship it today"),
+            ),
+            ("# Port the parser to C#", Some("Port the parser to C#")),
+            // With no line a title would take, the first line with words.
+            ("# Task\n", Some("Task")),
+            ("Refactor", Some("Refactor")),
+            (
+                "# 修复登录刷新竞态问题\n请运行测试",
+                Some("修复登录刷新竞态问题"),
+            ),
+            ("#5838", Some("#5838")),
+            ("", None),
+            ("#\n\n```\n**\n", None),
+        ] {
+            assert_eq!(task_line(task).as_deref(), line, "{task:?}");
+        }
+        // The first line that could title the task, not the best one.
+        assert_eq!(
+            task_line("Review the one-row cards\nCheck the narrow layout too").as_deref(),
+            Some("Review the one-row cards")
+        );
+        // Shaped as a conversation title, so one named for it matches.
+        let task = "# Task\n\nPlease fix the token refresh race.";
+        assert_eq!(
+            task_line(task),
+            crate::workspace_model::channel_title_from_prompt(task)
+        );
     }
 
     #[test]

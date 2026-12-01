@@ -26,48 +26,8 @@ pub fn channel_title(text: &str) -> Option<String> {
 /// Prefer a task-bearing instruction to greetings, quoted context, commands
 /// and pasted scaffolding. Equal candidates retain their original order.
 pub fn channel_title_from_prompt(prompt: &str) -> Option<String> {
-    let limit = prompt.floor_char_boundary(prompt.len().min(INPUT_BYTES));
-    let mut fence = None;
-    let mut context_depth = 0usize;
     let mut best: Option<(usize, String)> = None;
-    for line in prompt[..limit].lines().take(INPUT_LINES) {
-        let text = without_image_placeholders(line);
-        let text = without_markdown_links(&text);
-        let line = text.trim();
-        let quoted = line.starts_with('>');
-        let line = line.trim_start_matches(['>', ' ']);
-        if line.starts_with("```") || line.starts_with("~~~") {
-            let marker = line.as_bytes()[0];
-            if fence == Some(marker) {
-                fence = None;
-            } else if fence.is_none() {
-                fence = Some(marker);
-            }
-            continue;
-        }
-        if fence.is_some() {
-            continue;
-        }
-        if matches!(
-            line,
-            "<INSTRUCTIONS>" | "<environment_context>" | "<system-reminder>"
-        ) {
-            context_depth += 1;
-            continue;
-        }
-        if matches!(
-            line,
-            "</INSTRUCTIONS>" | "</environment_context>" | "</system-reminder>"
-        ) {
-            context_depth = context_depth.saturating_sub(1);
-            continue;
-        }
-        if context_depth != 0 || line.starts_with("# AGENTS.md") || line.starts_with('<') {
-            continue;
-        }
-        let Some((score, title)) = candidate(line, quoted) else {
-            continue;
-        };
+    for (score, title) in candidates(prompt) {
         if best.as_ref().is_none_or(|(previous, _)| score > *previous) {
             best = Some((score, title));
         }
@@ -75,12 +35,66 @@ pub fn channel_title_from_prompt(prompt: &str) -> Option<String> {
     best.map(|(_, title)| title)
 }
 
+/// The first line of a prompt that could title it, passing over what
+/// [`channel_title_from_prompt`] passes over, such as headings of one word,
+/// greetings, commands and fenced or attached context.
+pub fn first_title_line(prompt: &str) -> Option<String> {
+    candidates(prompt).next().map(|(_, title)| title)
+}
+
+/// Each line that could title the prompt, scored, in order.
+fn candidates(prompt: &str) -> impl Iterator<Item = (usize, String)> + '_ {
+    let limit = prompt.floor_char_boundary(prompt.len().min(INPUT_BYTES));
+    let mut fence = None;
+    let mut context_depth = 0usize;
+    prompt[..limit]
+        .lines()
+        .take(INPUT_LINES)
+        .filter_map(move |line| {
+            let text = without_image_placeholders(line);
+            let text = without_markdown_links(&text);
+            let line = text.trim();
+            let quoted = line.starts_with('>');
+            let line = line.trim_start_matches(['>', ' ']);
+            if line.starts_with("```") || line.starts_with("~~~") {
+                let marker = line.as_bytes()[0];
+                if fence == Some(marker) {
+                    fence = None;
+                } else if fence.is_none() {
+                    fence = Some(marker);
+                }
+                return None;
+            }
+            if fence.is_some() {
+                return None;
+            }
+            if matches!(
+                line,
+                "<INSTRUCTIONS>" | "<environment_context>" | "<system-reminder>"
+            ) {
+                context_depth += 1;
+                return None;
+            }
+            if matches!(
+                line,
+                "</INSTRUCTIONS>" | "</environment_context>" | "</system-reminder>"
+            ) {
+                context_depth = context_depth.saturating_sub(1);
+                return None;
+            }
+            if context_depth != 0 || line.starts_with("# AGENTS.md") || line.starts_with('<') {
+                return None;
+            }
+            candidate(line, quoted)
+        })
+}
+
 fn candidate(line: &str, quoted: bool) -> Option<(usize, String)> {
     let line = line.trim_start_matches(['#', '*', '-', ' ', '"', '“', '”']);
     let line = line
         .split_once(". ")
         .filter(|(prefix, _)| !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()))
-        .map_or(line, |(_, rest)| rest);
+        .map_or(line, |(_, rest)| rest.trim_start_matches(['*', ' ']));
     let line = strip_prefix(
         line,
         &[
@@ -131,7 +145,7 @@ fn candidate(line: &str, quoted: bool) -> Option<(usize, String)> {
     if reference(line) {
         return None;
     }
-    let line = line.trim_end_matches(['"', '“', '”', '.', '?', '!']);
+    let line = line.trim_end_matches(['"', '“', '”', '.', '?', '!', '*']);
     let words: Vec<_> = line.split_whitespace().take(48).collect();
     if words.len() < 2 {
         return None;
