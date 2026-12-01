@@ -225,7 +225,7 @@ case $lead in
         ;;
     claude)
         answered='submission|logs'
-        working='make release'
+        working='make release|make|Build the'
         ;;
     codex)
         jq -n '{name: "Release lead", items: [], answer: "The release is tagged."}' \
