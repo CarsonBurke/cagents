@@ -28,6 +28,17 @@
 //! be an issue. A reference in code, or in a link's own words, is the
 //! author's literal text. Copy gives back the reference as written.
 //!
+//! A bare `#20` means the chat's repository's only while nothing the agent
+//! wrote points elsewhere. Providers say nothing about which repository a
+//! number is in, so the evidence is the message's own text (see [`Scope`])
+//! and the pull requests the inspector's list says the conversation's tool
+//! calls and their output named. Where that points to one other repository,
+//! the reference reads as that repository's pull request, named in full; where
+//! it points to several, or to one whose pull request the window does not
+//! know, it stays as written. Another pull request's title would be worse
+//! than none. A message with no such evidence still reads its numbers in the
+//! chat's repository, even when the agent meant another.
+//!
 //! The labels are an input to a chat's Markdown, like the syntax theme. Each
 //! prepared message keeps the pull requests it links to and the numbers it
 //! mentions, known or not, so a change to the labels prepares again only the
