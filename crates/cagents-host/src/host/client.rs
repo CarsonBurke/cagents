@@ -2372,12 +2372,6 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::UpgradeImpact { policy } => {
-            let proof = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .proof()
-                .clone();
-            super::state::update_preparation_refusal(&proof)?;
             let impact = super::state::update::inspect(host, policy, false)?;
             Ok((ServerResponse::UpgradeImpact(impact), Vec::new(), false))
         }

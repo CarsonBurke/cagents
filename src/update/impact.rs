@@ -20,6 +20,11 @@ pub enum SessionKind {
     NativeChat,
 }
 
+/// A source's blockers for what keeps it from preparing any update, whatever
+/// the update carries. Each sends the update to a service stop.
+pub const UNRESOLVED_CHECKPOINT: &str = "An earlier update's checkpoint is unresolved.";
+pub const PRESERVATION_UNAVAILABLE: &str = "Terminal preservation is unavailable.";
+
 /// A conversation has a delivery in flight: a run its dispatcher claimed but
 /// the provider hasn't started, which is never redispatched after a restart,
 /// so it waits under either policy. Daemons before the line that carries
@@ -479,6 +484,12 @@ impl DaemonImpact {
                 }
                 "Additional automation prechecks must settle before updating" => {
                     "Scheduled work is still being checked. Wait for it to finish before updating."
+                }
+                UNRESOLVED_CHECKPOINT => {
+                    "An earlier update did not finish, so this one stops the terminal service instead of carrying running work through."
+                }
+                PRESERVATION_UNAVAILABLE => {
+                    "Running terminals cannot be preserved through this update, so it stops the terminal service instead."
                 }
                 _ => {
                     "The update could not confirm that running work can be preserved. Let pending work finish, check that conversations and terminals respond, then try the update again."
@@ -1559,6 +1570,26 @@ pub(super) mod tests {
         changed = preview.clone();
         changed.stopped[0].label = "Renamed".into();
         assert!(!preview.preserves_consent(&changed));
+    }
+
+    /// A source that cannot prepare any update says so in the words the
+    /// review shows, rather than asking the person to retry what retrying
+    /// never clears.
+    #[test]
+    fn a_source_that_cannot_prepare_any_update_says_it_stops_the_service() {
+        let mut daemon = blocked();
+        daemon.blockers = vec![
+            UNRESOLVED_CHECKPOINT.into(),
+            PRESERVATION_UNAVAILABLE.into(),
+        ];
+        let notices = daemon.review_notices();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices
+                .iter()
+                .all(|notice| notice.contains("stops the terminal service")),
+            "{notices:?}"
+        );
     }
 
     /// A waiting conversation, one that needs attention, one the update

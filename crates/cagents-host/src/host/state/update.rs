@@ -137,12 +137,29 @@ pub(in crate::host) fn inspect_fenced(
                 .map_err(upgrade_error)?,
         );
     }
-    if let Some(store) = crate::upgrade::handoff::Store::existing().map_err(upgrade_error)?
-        && let Err(reason) = store.preflight_recovered(&mut migrations)
-    {
-        blockers.push(format!(
-            "Upgrade recovery evidence cannot be retained: {reason}"
-        ));
+    if let Some(store) = crate::upgrade::handoff::Store::existing().map_err(upgrade_error)? {
+        // Preparing refuses to overwrite an earlier update's unresolved
+        // checkpoint. Reporting it here sends the update to a service stop,
+        // which archives it, before the update interrupts anything.
+        let proof = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .proof()
+            .clone();
+        if let Err(reason) = super::unresolved_checkpoint(&store, &proof) {
+            tracing::warn!(%reason, "an update must stop the service");
+            blockers.push(crate::update::impact::UNRESOLVED_CHECKPOINT.into());
+        }
+        if let Err(reason) = store.preflight_recovered(&mut migrations) {
+            blockers.push(format!(
+                "Upgrade recovery evidence cannot be retained: {reason}"
+            ));
+        }
+    }
+    // A preserving update needs this as well; a service stop does not.
+    if let Err(reason) = super::preservation_directory_refusal() {
+        tracing::warn!(%reason, "an update must stop the service");
+        blockers.push(crate::update::impact::PRESERVATION_UNAVAILABLE.into());
     }
     let mut unsettled = Vec::new();
     if fence_actors {

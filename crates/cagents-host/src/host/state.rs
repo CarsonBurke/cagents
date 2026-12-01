@@ -3915,7 +3915,7 @@ fn upgrade_recipe(
 
 /// Refuses `store` holding a checkpoint an earlier update left unresolved,
 /// which preparing would overwrite: another daemon's, or one past Prepared.
-fn unresolved_checkpoint(
+pub(super) fn unresolved_checkpoint(
     store: &crate::upgrade::handoff::Store,
     proof: &HostSessionProof,
 ) -> Result<(), String> {
@@ -3933,23 +3933,13 @@ fn unresolved_checkpoint(
     }
 }
 
-/// What keeps this daemon from preparing any update it is asked to confirm,
-/// whatever the update carries: an earlier update's unresolved checkpoint, or
-/// no private directory for carried terminals' holders. The review refuses for
-/// it, as preparing would, so the update stops before it interrupts anything
-/// rather than after. It changes nothing, apart from making sure the
-/// directories exist privately, as preparing would.
-pub(super) fn update_preparation_refusal(proof: &HostSessionProof) -> Result<(), ProtocolError> {
-    if let Some(store) = crate::upgrade::handoff::Store::existing().map_err(upgrade_error)? {
-        unresolved_checkpoint(&store, proof).map_err(upgrade_error)?;
-    }
-    holder_directory()
-        .and_then(|holders| {
-            crate::secure_file::prepare_private_directory(&holders).map_err(|error| {
-                format!("Cannot prepare terminal preservation: {error}; update was not committed")
-            })
-        })
-        .map_err(upgrade_error)
+/// Refuses an update that keeps its terminals running when their holders
+/// have no private directory to wait in for the next daemon.
+pub(super) fn preservation_directory_refusal() -> Result<(), String> {
+    let holders = holder_directory()?;
+    crate::secure_file::prepare_private_directory(&holders).map_err(|error| {
+        format!("Cannot prepare terminal preservation: {error}; update was not committed")
+    })
 }
 
 /// Where carried terminals' holders wait for the next daemon: this daemon's
