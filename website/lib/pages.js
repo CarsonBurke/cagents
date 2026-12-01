@@ -5,9 +5,11 @@ import { SITE } from "./downloads.js";
 import { features } from "./features.js";
 import { escapeHtml } from "./html.js";
 import { RELEASES_PATH } from "./releases.js";
+import { DOWNLOAD_PATH } from "./download.js";
 
 export const pages = {
   home: { source: "index.html", path: "" },
+  download: { source: `${DOWNLOAD_PATH}index.html`, path: DOWNLOAD_PATH },
   features: { source: "features/index.html", path: "features/" },
   releases: { source: `${RELEASES_PATH}index.html`, path: RELEASES_PATH },
   ...Object.fromEntries(Object.entries(features).map(([name, { path }]) => [name, { source: `${path}index.html`, path }])),

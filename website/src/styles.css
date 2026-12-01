@@ -2015,6 +2015,248 @@ pre {
 }
 
 
+/* Download page */
+
+.platform-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  padding-top: clamp(2.5rem, 5vw, 3.5rem);
+}
+
+@media (min-width: 960px) {
+  .platform-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.platform-card {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 1rem;
+  padding: clamp(1.5rem, 3vw, 2.25rem);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.platform-card h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: clamp(1.5rem, 1vw + 1.25rem, 1.875rem);
+}
+
+.platform-card h2 svg {
+  width: 1.75rem;
+  height: 1.75rem;
+}
+
+.platform-card > p,
+.file-list p,
+.command p {
+  color: var(--muted);
+}
+
+.platform-action {
+  margin-block: 0.25rem;
+}
+
+.button-meta {
+  flex: none;
+  margin-left: 0.75rem;
+  padding-left: 0.75rem;
+  border-left: 1px solid color-mix(in srgb, var(--on-coral) 30%, transparent);
+  font-weight: 400;
+}
+
+/* On a phone the button spans the card and the size moves beneath its label,
+   rather than the label wrapping word by word. */
+@media (max-width: 30rem) {
+  .platform-action .button:has(.button-meta) {
+    display: grid;
+    justify-items: center;
+    width: 100%;
+    padding-block: 0.625rem;
+    white-space: normal;
+    line-height: 1.3;
+  }
+
+  .platform-action .button-meta {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    font-size: 0.8125rem;
+  }
+}
+
+/* Numbered steps, each number in the accent's tinted disc. */
+.steps {
+  display: grid;
+  gap: 0.625rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+
+.steps li {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr);
+  gap: 0.75rem;
+  counter-increment: step;
+}
+
+.steps li::before {
+  content: counter(step);
+  display: grid;
+  place-items: center;
+  height: 1.5rem;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--coral) 16%, transparent);
+  color: var(--link);
+  font-size: 0.8125rem;
+  font-weight: 700;
+}
+
+.platform-card h3 {
+  margin-top: 0.5rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.file-list {
+  display: grid;
+  border-top: 1px solid var(--line);
+}
+
+.file-list li {
+  padding-block: 0.75rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.file-link {
+  font-weight: 600;
+}
+
+.file-link:hover {
+  text-decoration: underline;
+}
+
+.file-size {
+  margin-left: 0.5rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.file-list p {
+  margin-top: 0.125rem;
+  font-size: 0.9375rem;
+}
+
+.commands {
+  display: grid;
+  gap: 1.75rem;
+  min-width: 0;
+}
+
+.command {
+  display: grid;
+  gap: 0.625rem;
+  min-width: 0;
+}
+
+/* Commands keep their lines: a wrapped shell line reads as two. */
+.code-block {
+  position: relative;
+  min-width: 0;
+}
+
+.code-block pre {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+/* The copy button holds the box's top-right corner; the first line starts
+   beneath it so no line scrolls under it. */
+.code-block:has(.copy-button) pre {
+  padding-top: 3rem;
+}
+
+.copy-button {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
+  min-height: 2rem;
+  padding: 0.2rem 0.75rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: 600 0.8125rem var(--sans);
+  cursor: pointer;
+}
+
+.copy-button:hover {
+  background: var(--surface-raised);
+}
+
+.checksum-table table {
+  min-width: 0;
+}
+
+.checksum-table tbody th {
+  width: auto;
+  font-family: var(--mono);
+  font-size: 0.8125rem;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+
+.file-platform {
+  display: block;
+  margin-top: 0.125rem;
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: 0.75rem;
+}
+
+code.digest {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.manifest-links,
+.doc-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.75rem;
+}
+
+.doc-links {
+  display: grid;
+  gap: 1rem;
+}
+
+.requirements-table table {
+  min-width: 0;
+}
+
+.requirements-table tbody th {
+  width: 24%;
+}
+
 /* Footer */
 
 .footer {

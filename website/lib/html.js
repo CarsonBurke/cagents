@@ -19,8 +19,9 @@ export const plainText = (html) =>
 
 // Browsers may break a line after any hyphen, which splits a command's flag
 // as `--` and `model`. Inline code keeps each hyphenated word whole, and still
-// wraps between words, so a long command fits a phone.
+// wraps between words, so a long command fits a phone. A code block keeps
+// its own lines, so it is left alone.
 export const keepFlagsWhole = (html) =>
-  String(html).replace(/<code(\s[^>]*)?>([^<]*)<\/code>/g, (code, attributes = "", text) =>
-    text.includes("-") ? `<code${attributes}>${text.replace(/\S*-\S*/g, (word) => `<span class="nowrap">${word}</span>`)}</code>` : code,
+  String(html).replace(/(<pre(?:\s[^>]*)?>)?<code(\s[^>]*)?>([^<]*)<\/code>/g, (code, block, attributes = "", text) =>
+    !block && text.includes("-") ? `<code${attributes}>${text.replace(/\S*-\S*/g, (word) => `<span class="nowrap">${word}</span>`)}</code>` : code,
   );

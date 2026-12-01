@@ -1,5 +1,6 @@
 // Turns one page's source into the HTML the site serves. The build and the
 // tests both render pages through this, so they check what visitors get.
+import { renderDownloadPage } from "./download.js";
 import { renderDownloads } from "./downloads.js";
 import { featureCard, features, renderFeature, renderHub } from "./features.js";
 import { keepFlagsWhole } from "./html.js";
@@ -7,11 +8,14 @@ import { renderLayout } from "./layout.js";
 import { renderArrowLinks } from "./links.js";
 import { renderReleasesPage } from "./releases.js";
 import { renderPage } from "./screens.js";
-import { renderHomeSeo, renderNotFoundSeo } from "./seo.js";
+import { renderDownloadSeo, renderHomeSeo, renderNotFoundSeo } from "./seo.js";
+import { renderLogos } from "./icons.js";
 
 const renderers = {
   home: (html, { screens, release }) =>
     renderHomeSeo(renderPage(html, { screens }), release, Object.values(features).map(({ summary }) => summary)),
+  download: (html, { root, release }) =>
+    renderDownloadSeo(renderDownloadPage(html, { root, release }), release, Object.values(features).map(({ summary }) => summary)),
   features: (html) => renderHub(html),
   releases: (html, { releases }) => renderReleasesPage(html, releases),
   "not-found": (html) => renderNotFoundSeo(html)
@@ -22,7 +26,7 @@ const renderers = {
 // notes page's entries (see releases.js).
 export function renderSitePage(html, { root, screens, release, releases, page = "home" }) {
   const feature = features[page] ? page : undefined;
-  const layout = renderLayout(html, root, { feature, home: page === "home" });
-  const rendered = feature ? renderFeature(layout, feature, screens) : renderers[page](layout, { screens, release, releases });
-  return keepFlagsWhole(renderArrowLinks(renderDownloads(rendered, { release })));
+  const layout = renderLayout(html, root, { feature, page, home: page === "home" });
+  const rendered = feature ? renderFeature(layout, feature, screens) : renderers[page](layout, { root, screens, release, releases });
+  return keepFlagsWhole(renderArrowLinks(renderLogos(renderDownloads(rendered, { release }))));
 }
