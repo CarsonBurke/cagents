@@ -179,7 +179,7 @@ fn prepare_reply(reply: Result<(u64, u64), ControlError>) -> Result<(u64, u64), 
             PrepareError::Busy(invalid(match error.reason() {
                 // A carried terminal's input, which the daemon names.
                 reason if reason != crate::terminal_ipc::DAEMON_BUSY => format!(
-                    "{reason}, so the source daemon did not checkpoint and stopped nothing. Update again once that program has read its input."
+                    "{reason}, so the source daemon did not checkpoint and stopped nothing. Update again once that input has been read."
                 ),
                 _ => "The source daemon stayed busy finishing another operation, so it did not checkpoint and nothing was stopped. Retry the update.".to_owned(),
             }))
@@ -1474,7 +1474,7 @@ mod prepare_receipt_tests {
         };
         assert_eq!(
             error.to_string(),
-            "Build cannot be checkpointed: input it was sent is still pending, unread by the program in it, so the source daemon did not checkpoint and stopped nothing. Update again once that program has read its input."
+            "Build cannot be checkpointed: input it was sent is still pending, unread by the program in it, so the source daemon did not checkpoint and stopped nothing. Update again once that input has been read."
         );
         let Err(PrepareError::Busy(error)) = busy(crate::terminal_ipc::DAEMON_BUSY) else {
             panic!("busy stays busy");

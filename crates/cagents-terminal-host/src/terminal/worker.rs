@@ -4975,13 +4975,11 @@ impl Worker {
                     self.input_drained_but_holds()
                         .map_err(InputHandoffRefusal::settling)
                         .and_then(|()| {
-                            // A reply, or output read before the reader
-                            // stopped, settles by itself; a reader that will
-                            // not stop may not.
+                            // A reply owed to the program settles once it
+                            // reads; a reader that will not stop, or output
+                            // nothing is reading, may not.
                             self.stop_reading().map_err(|error| {
-                                if self.reply_pending()
-                                    || (self.reader.is_none() && !self.pty_rx.is_empty())
-                                {
+                                if self.reply_pending() {
                                     InputHandoffRefusal::settling(error)
                                 } else {
                                     InputHandoffRefusal::refused(error)

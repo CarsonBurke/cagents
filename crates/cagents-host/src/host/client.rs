@@ -2390,10 +2390,15 @@ fn process_admitted_request(
                             == Some(crate::update::impact::WaitReason::TerminalInput)
                     })
                     .map(|session| session.title.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .collect::<Vec<_>>();
+                let programs = if terminals.len() == 1 {
+                    "its program"
+                } else {
+                    "their programs"
+                };
                 return Err(super::state::terminal_input_busy(format!(
-                    "{terminals} cannot be checkpointed: input it was sent is still pending, unread by the program in it"
+                    "Input sent to {} has not reached {programs} yet",
+                    terminals.join(", ")
                 )));
             }
             if !impact.preserves_consent(&current) || !current.ready() {
