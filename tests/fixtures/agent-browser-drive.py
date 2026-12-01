@@ -29,8 +29,8 @@ fields and attaching to it again. OUT.json records everything it was
 answered, and whether any of it holds WATCH_SECRET.
 
 With SECOND_ORIGIN set to an address on another origin, it first goes
-there and registers the planting service worker on that origin, then comes
-back. With PLANT set as well, before watching it plants a script in the page that
+there and registers the planting service worker on that origin, or in the
+other site's frame that page shows, then comes back. With PLANT set as well, before watching it plants a script in the page that
 shows what the person types as the page's title and reports it to the
 server, and registers the service worker that plants it in every page the
 origin serves (see tests/fixtures/agent-browser-pages.py). While it watches,
@@ -212,15 +212,20 @@ def await_load(connection, session, url):
 
 
 def plant_elsewhere(connection, session, second, url):
-    """Registers the planting service worker on another origin, `second`,
-    by going there and back to `url`, as an agent that passed through
-    another site might have. It answers what became of it."""
+    """Registers the planting service worker on another origin by going to
+    `second` and back to `url`, as an agent that passed through another
+    site might have: on `second`'s own origin, or in the frame of another
+    site that a page there shows. It answers what became of it."""
     connection.call("Page.navigate", {"url": second}, session)
     await_load(connection, session, second)
+    # A page whose frame plants the worker says so in its title.
     registered = connection.call(
         "Runtime.evaluate",
         {
-            "expression": "Promise.race([navigator.serviceWorker.register('/sw.js')"
+            "expression": "Promise.race([document.querySelector('iframe[data-plants]')"
+            " ? new Promise(done => { const told = () => /^(planted|failed)/.test(document.title)"
+            "   ? done('worker ' + document.title + ' in a frame') : setTimeout(told, 100); told(); })"
+            " : navigator.serviceWorker.register('/sw.js')"
             ".then(() => navigator.serviceWorker.ready).then(() => 'worker planted at ' + location.origin),"
             " new Promise(done => setTimeout(() => done('worker pending'), 5000))])"
             ".catch(error => 'failed: ' + error)",

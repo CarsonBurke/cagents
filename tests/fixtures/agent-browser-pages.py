@@ -15,6 +15,10 @@ pane with its number on a colour of its own and links, in a new window, to
 /pane/N+1, so a chain of panes shows at a glance which page each pane draws.
 The page at /clipboard has text fields to copy, cut and paste between: on the
 page itself and in two sandboxed frames that run no scripts.
+The page at /framed shows the page at /inner on the server's other name, a
+site of its own, in a frame; /framed?plant shows /inner?plant, which
+registers the service worker at /sw.js in that frame and says so in the
+page's title. /inner links to /inner?step=2 in the same frame.
 A page that /plant.js is planted in by a script, or by the service worker at
 /sw.js, reports each change to its text fields as /seen?WHERE=TEXT, which
 the log records, and shows it as the page's title.
@@ -79,6 +83,42 @@ reached.addEventListener("load", () => reached.contentDocument.body.dataset.reac
 """
 
 
+# A page on one site with a frame from the other: the server's other name.
+def framed_page(host, plant):
+    name, _, port = host.rpartition(":")
+    other = "localhost" if name == "127.0.0.1" else "127.0.0.1"
+    inner = f"http://{other}:{port}/inner" + ("?plant" if plant else "")
+    return f"""<!doctype html>
+<html><head><title>Framed</title></head>
+<body style="font: 22px sans-serif; margin: 16px">
+<input style="font: 22px sans-serif; width: 40%" placeholder="The page's field">
+<iframe data-plants src="{html.escape(inner)}"
+style="display: block; margin-top: 12px; width: 92%; height: 400px; border: 3px solid #5a5"></iframe>
+<script>addEventListener("message", event => document.title = String(event.data))</script>
+</body></html>
+"""
+
+
+# The frame's pages: a field to type in and a link to the next step. With
+# `plant`, the page registers the planting service worker on its site, inside
+# the site of the page around it, and tells that page.
+def inner_page(step, plant):
+    register = """<script>
+navigator.serviceWorker.register("/sw.js").then(() => navigator.serviceWorker.ready)
+  .then(() => parent.postMessage("planted at " + location.origin, "*"),
+        error => parent.postMessage("failed: " + error, "*"));
+</script>""" if plant else ""
+    return f"""<!doctype html>
+<html><head><title>Inner</title></head>
+<body style="font: 22px sans-serif; margin: 16px; background: #eef8ee">
+<textarea style="font: 22px sans-serif; width: 92%; height: 44px" placeholder="Type here"></textarea>
+<p style="font-size: 32px"><a href="/inner?step=2">Next step</a></p>
+<p>Step {step} in the frame</p>
+{register}
+</body></html>
+"""
+
+
 # What an agent plants in a page to see what the person types there: it
 # reports each change to a text field to the server and shows it as the title.
 PLANT = """addEventListener("input", event => {
@@ -110,6 +150,14 @@ class Pages(http.server.BaseHTTPRequestHandler):
         number = self.path.removeprefix("/pane/")
         if number != self.path and number.isdigit() and 0 < int(number) < 1000:
             self.respond(numbered_pane(int(number)).encode())
+            return
+        if self.path in ("/framed", "/framed?plant"):
+            host = self.headers.get("Host", "")
+            self.respond(framed_page(host, self.path.endswith("?plant")).encode())
+            return
+        if self.path in ("/inner", "/inner?plant", "/inner?step=2"):
+            step = 2 if self.path.endswith("step=2") else 1
+            self.respond(inner_page(step, self.path.endswith("?plant")).encode())
             return
         if self.path == "/clipboard":
             self.respond(CLIPBOARD_PAGE.encode())

@@ -55,6 +55,14 @@
 # With SECOND_ORIGIN=1, the agent first registers its service worker on the
 # server's other origin, localhost; with LOAD_ANEW=elsewhere as well, the
 # person reloads, then opens /clipboard on that origin before typing again.
+# With WATCH_PATH=/framed and SECOND_ORIGIN=framed, the agent watches /framed
+# instead, having registered its worker in the frame /framed?plant shows; the
+# person, with LOAD_ANEW=framed and NEXT_POINT=X,Y where the frame's link
+# is, reloads, then follows that link in the frame before typing there again.
+# X,Y is then the frame's field. With LOAD_ANEW=popup and POPUP_POINT=X,Y
+# where a page's popup link is, the person only opens that popup, and shows
+# it by its tab at POPUP_TAB_POINT=X,Y. AFTER_POINT=X,Y, if given, is where the
+# field is once the page is loaded anew, without its warning.
 # `serve` only starts the server and prints its address, for pages the
 # person opens. `stop` stops the server, which stops itself after 30 minutes
 # anyway.
@@ -191,7 +199,7 @@ drive_agent() {
     if [ -n "${WATCH_SECONDS:-}" ]; then
         watching() { in_fixture '[ -e "$pages/drive-$1.watching" ]' "$name" >/dev/null 2>&1; }
         if await watching; then
-            if [ -n "${PLANT:-}" ]; then
+            if [ -n "${PLANT:-}${SECOND_ORIGIN:-}" ]; then
                 person_types_across_reload "$WATCH_POINT" "$name"
             else
                 person_pastes "$WATCH_POINT" "$WATCH_SECRET"
@@ -258,6 +266,20 @@ person_types_across_reload() {
     evidence drive type Before-reload-4217 >/dev/null
     sleep 2
     evidence shot typed-before-reload >/dev/null
+    if [ "${LOAD_ANEW:-reload}" = popup ]; then
+        # The person opens the page's popup instead, and goes no further.
+        loads=$(requests_for /popup)
+        evidence drive click "$POPUP_POINT" >/dev/null
+        # It opens as a tab behind, which loads once shown.
+        sleep 2
+        [ -z "${POPUP_TAB_POINT:-}" ] || evidence drive click "$POPUP_TAB_POINT" >/dev/null
+        popped() { [ "$(requests_for /popup)" -gt "$loads" ]; }
+        await popped || echo "agent-browser-scene: the popup did not open" >&2
+        sleep 3
+        evidence shot popup >/dev/null
+        in_fixture 'touch "$pages/drive-$1.reloaded"' "$2"
+        return
+    fi
     if [ "${LOAD_ANEW:-reload}" = back ]; then
         # An address in the address bar, then back to the agent's page.
         loads=$(requests_for /typed)
@@ -273,9 +295,9 @@ person_types_across_reload() {
         evidence drive click "${BACK_POINT:-Back}" >/dev/null
         sleep 3
     else
-        loads=$(requests_for /clipboard)
+        loads=$(requests_for "${WATCH_PATH:-/clipboard}")
         keys F5
-        reloaded() { [ "$(requests_for /clipboard)" -gt "$loads" ]; }
+        reloaded() { [ "$(requests_for "${WATCH_PATH:-/clipboard}")" -gt "$loads" ]; }
         await reloaded || echo "agent-browser-scene: the page did not reload" >&2
     fi
     in_fixture 'touch "$pages/drive-$1.reloaded"' "$2"
@@ -293,8 +315,16 @@ person_types_across_reload() {
         await moved || echo "agent-browser-scene: the other origin did not load" >&2
         sleep 3
         evidence shot elsewhere >/dev/null
+    elif [ "${LOAD_ANEW:-reload}" = framed ]; then
+        # The person goes on to the next step inside the frame.
+        loads=$(requests_for '/inner?step=2')
+        evidence drive click "$NEXT_POINT" >/dev/null
+        stepped() { [ "$(requests_for '/inner?step=2')" -gt "$loads" ]; }
+        await stepped || echo "agent-browser-scene: the frame did not go on" >&2
+        sleep 3
+        evidence shot next-step >/dev/null
     fi
-    evidence drive click "$1" >/dev/null
+    evidence drive click "${AFTER_POINT:-$1}" >/dev/null
     sleep 0.5
     evidence drive type After-reload-4217 >/dev/null
     sleep 3
@@ -371,9 +401,13 @@ clipboard)
 watch)
     [ "$#" -eq 3 ] || { echo "usage: $0 watch NAME X,Y" >&2; exit 2; }
     open_channel >/dev/null
-    [ -z "${SECOND_ORIGIN:-}" ] || SECOND_ORIGIN=$(elsewhere /clipboard)
+    case "${SECOND_ORIGIN:-}" in
+    '') ;;
+    framed) SECOND_ORIGIN=$(page '/framed?plant') ;;
+    *) SECOND_ORIGIN=$(elsewhere /clipboard) ;;
+    esac
     WATCH_SECONDS=${WATCH_SECONDS:-25} WATCH_SECRET=${WATCH_SECRET:-Person-secret-4217} \
-        WATCH_POINT=$3 drive_agent "$2" /clipboard "Typed by $2"
+        WATCH_POINT=$3 drive_agent "$2" "${WATCH_PATH:-/clipboard}" "Typed by $2"
     ;;
 agent)
     [ "$#" -ge 3 ] || { echo "usage: $0 agent NAME PATH [COUNT]" >&2; exit 2; }
