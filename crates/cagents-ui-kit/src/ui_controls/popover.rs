@@ -21,8 +21,8 @@ use crate::design::{self, space};
 /// A press outside *closes* it with `outside`, and focus stays wherever that
 /// press put it: moving it to the opener would take the keyboard from a
 /// field the press had just focused. A press on the popover's anchor is not
-/// outside, since the anchor is the control that toggles it; a
-/// [`popover_menu`] is the exception.
+/// outside, since the anchor is usually the control that toggles it; a
+/// [`popover_menu`] and [`Close::placed_by_anchor`] are the exceptions.
 #[derive(Clone, Debug)]
 pub struct Close<Message> {
     outside: Message,
@@ -34,10 +34,13 @@ pub struct Close<Message> {
 }
 
 /// What closes a popover from outside its surface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Outside {
     /// A press beyond the anchor too, which toggles it: COSMIC's own test.
     BeyondAnchor,
+    /// A press anywhere outside it but on this control in its anchor,
+    /// which toggles it, so a press there must not close it first.
+    BesideToggle(widget::Id),
     /// As a native menu closes: any press outside it, the wheel over the
     /// surface it was opened on, and the window losing focus.
     Menu,
@@ -57,6 +60,16 @@ impl<Message> Close<Message> {
             from_anywhere: true,
             closes: Outside::BeyondAnchor,
         }
+    }
+
+    /// Closes on a press on the anchor too, but for one on `toggle`, the
+    /// control in it that opens and closes the popover: for an anchor that
+    /// only places it, such as a composer footer that a picker opens above.
+    /// A press elsewhere on the anchor still does what it would.
+    #[must_use]
+    pub fn placed_by_anchor(mut self, toggle: widget::Id) -> Self {
+        self.closes = Outside::BesideToggle(toggle);
+        self
     }
 
     /// Answers Escape only while the keyboard is inside the popover, as
@@ -173,8 +186,8 @@ pub fn popover_menu<'a, Message: Clone + 'static>(
     )
 }
 
-/// Closes an open [`popover_menu`] from outside its surface, including from
-/// its anchor, as [`Outside::Menu`] asks.
+/// Closes an open popover from outside its surface, including from its
+/// anchor, as [`Outside::Menu`] and [`Outside::BesideToggle`] ask.
 ///
 /// It sits in the window's own widget tree, beneath the popover's overlay,
 /// so it sees a press only once the surface, which is opaque to presses, has
@@ -183,12 +196,14 @@ pub fn popover_menu<'a, Message: Clone + 'static>(
 /// terminal is the whole terminal, so a click beside the menu left it open.
 struct Dismissal<'a, Message> {
     content: Element<'a, Message>,
-    /// The message that closes the open menu; `None` while it is closed.
+    /// The message that closes the open popover; `None` while it is closed.
     outside: Option<Message>,
+    closes: Outside,
 }
 
 impl<Message> Dismissal<'_, Message> {
-    fn closes(event: &iced::Event, over_anchor: bool) -> bool {
+    /// Whether `event` closes a menu.
+    fn closes_menu(event: &iced::Event, over_anchor: bool) -> bool {
         use iced::{Event, mouse, touch, window};
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(_))
@@ -212,6 +227,44 @@ impl<Message> Dismissal<'_, Message> {
                 | Event::Touch(touch::Event::FingerPressed { .. })
         )
     }
+}
+
+/// Where `toggle` lies in `content`, as it reports itself to the keyboard.
+fn toggle_bounds<Message>(
+    content: &mut Element<'_, Message>,
+    tree: &mut iced::advanced::widget::Tree,
+    layout: iced::advanced::Layout<'_>,
+    renderer: &cosmic::Renderer,
+    toggle: &widget::Id,
+) -> Option<iced::Rectangle> {
+    use iced::advanced::widget::{Operation, operation};
+    struct Find<'a> {
+        toggle: &'a widget::Id,
+        bounds: Option<iced::Rectangle>,
+    }
+    impl Operation for Find<'_> {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _state: &mut dyn operation::Focusable,
+        ) {
+            if id == Some(self.toggle) {
+                self.bounds = Some(bounds);
+            }
+        }
+    }
+    let mut find = Find {
+        toggle,
+        bounds: None,
+    };
+    content
+        .as_widget_mut()
+        .operate(tree, layout, renderer, &mut find);
+    find.bounds
 }
 
 impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
@@ -268,15 +321,33 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         viewport: &iced::Rectangle,
     ) {
         let over_anchor = cursor.is_over(layout.bounds());
-        if let Some(outside) = &self.outside
-            && Self::closes(event, over_anchor)
-        {
-            shell.publish(outside.clone());
-            // The press on the surface the menu was opened on only closes
-            // it, as a native menu's dismissing click does.
-            if over_anchor && Self::is_press(event) {
-                shell.capture_event();
-                return;
+        if let Some(outside) = &self.outside {
+            match &self.closes {
+                Outside::Menu if Self::closes_menu(event, over_anchor) => {
+                    shell.publish(outside.clone());
+                    // The press on the surface the menu was opened on only
+                    // closes it, as a native menu's dismissing click does.
+                    if over_anchor && Self::is_press(event) {
+                        shell.capture_event();
+                        return;
+                    }
+                }
+                Outside::BesideToggle(toggle) if Self::is_press(event) => {
+                    // The toggle's own press closes it as it releases.
+                    let on_toggle = over_anchor
+                        && toggle_bounds(
+                            &mut self.content,
+                            &mut tree.children[0],
+                            layout,
+                            renderer,
+                            toggle,
+                        )
+                        .is_some_and(|bounds| cursor.is_over(bounds));
+                    if !on_toggle {
+                        shell.publish(outside.clone());
+                    }
+                }
+                _ => {}
             }
         }
         self.content.as_widget_mut().update(
@@ -563,7 +634,7 @@ fn framed<'a, Message: Clone + 'static>(
     let mut popup = widget::popover(anchor).position(position);
     // COSMIC answers presses beyond the anchor itself; a `Dismissal` around
     // it answers the rest.
-    let outside = if closes == Outside::BeyondAnchor {
+    let outside = if matches!(closes, Outside::BeyondAnchor) {
         popup = popup.on_close(outside);
         None
     } else {
@@ -585,6 +656,7 @@ fn framed<'a, Message: Clone + 'static>(
         Some(outside) => Element::new(Dismissal {
             content: popup.into(),
             outside: open.then_some(outside),
+            closes,
         }),
         None => popup.into(),
     }
@@ -1126,6 +1198,91 @@ mod tests {
             &mut messages,
         );
         assert_eq!(messages, [Menu::Chosen]);
+    }
+
+    /// A popover its anchor only places closes on a press anywhere outside
+    /// it, the anchor included, but for its toggle, whose press and release
+    /// close it once; the press still does what it does on the anchor.
+    #[test]
+    fn a_popover_placed_by_its_anchor_closes_on_a_press_beside_its_toggle() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Point, Size, mouse};
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Picker {
+            Footer,
+            Toggled,
+            Chosen,
+            Closed,
+        }
+
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        // The footer is 400 by 40 at the foot of a 400 by 300 window, with
+        // the 80 wide toggle at its start; the picker opens above its middle.
+        let on_toggle = Point::new(40.0, 280.0);
+        let on_footer = Point::new(300.0, 280.0);
+        let above = Point::new(300.0, 40.0);
+        let in_picker = Point::new(200.0, 245.0);
+        let cases: [(&str, Point, &[Picker]); 4] = [
+            (
+                "empty footer space",
+                on_footer,
+                &[Picker::Closed, Picker::Footer],
+            ),
+            ("the toggle", on_toggle, &[Picker::Toggled]),
+            ("above the footer", above, &[Picker::Closed]),
+            ("a row in the picker", in_picker, &[Picker::Chosen]),
+        ];
+        let mut renderer = headless_renderer();
+        for (case, point, expected) in cases {
+            let toggle = widget::Id::new("toggle");
+            let footer = widget::row::with_children(vec![
+                widget::button::custom(iced::widget::Space::new().width(80).height(40))
+                    .id(toggle.clone())
+                    .on_press(Picker::Toggled)
+                    .into(),
+                iced::widget::mouse_area(iced::widget::Space::new().width(320).height(40))
+                    .on_press(Picker::Footer)
+                    .into(),
+            ]);
+            let element = widget::column::with_children(vec![
+                iced::widget::Space::new().width(400).height(260).into(),
+                scrolling_popover(
+                    footer,
+                    Some(
+                        widget::button::custom(iced::widget::Space::new().width(200).height(30))
+                            .on_press(Picker::Chosen)
+                            .into(),
+                    ),
+                    widget::popover::Position::Top,
+                    Close::new(Picker::Closed, widget::Id::new("opener"), |_| {
+                        Picker::Closed
+                    })
+                    .placed_by_anchor(toggle),
+                ),
+            ]);
+            let mut ui = UserInterface::build(
+                element,
+                Size::new(400.0, 300.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                    press.clone(),
+                    release.clone(),
+                ],
+                mouse::Cursor::Available(point),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(messages, expected, "{case}");
+        }
     }
 
     #[derive(Clone, Debug, PartialEq)]
