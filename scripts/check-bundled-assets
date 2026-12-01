@@ -12,6 +12,7 @@ same list without compiling.
 
 import argparse
 import hashlib
+import os
 import re
 import sys
 from pathlib import Path
@@ -23,7 +24,10 @@ BUNDLES = (
 )
 # Assets under here are installed outside cagents and need a recorded history.
 INSTALLED = "assets/skills/"
-INCLUDE = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)')
+INCLUDE = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"\s*,?\s*\)')
+# Any Rust source naming an installed asset, however it includes it.
+NAMED = re.compile(r"assets/skills/[^\s\"')]+")
+UNSCANNED = {".git", ".worktrees", "target"}
 HASH = re.compile(r"[0-9a-f]{64}")
 
 
@@ -36,6 +40,12 @@ def recorded(text: str, name: str) -> list[str] | None:
     if found is None:
         return None
     return re.findall(r'"([^"]*)"', without_comments(found.group(1)))
+
+
+def rust_sources(root: Path):
+    for directory, subdirectories, files in os.walk(root):
+        subdirectories[:] = [name for name in subdirectories if name not in UNSCANNED]
+        yield from (Path(directory) / name for name in files if name.endswith(".rs"))
 
 
 def problems(root: Path) -> list[str]:
@@ -53,10 +63,13 @@ def problems(root: Path) -> list[str]:
             found.append(f"{source}: {content} = include_str!(...) not found")
             continue
         asset = (path.parent / included.group(1)).resolve()
-        if not asset.is_file():
-            found.append(f"{source}: {content} includes {included.group(1)}, which does not exist")
+        try:
+            relative = asset.relative_to(root.resolve())
+        except ValueError:
+            relative = None
+        if relative is None or not asset.is_file():
+            found.append(f"{source}: {content} includes {included.group(1)}, which is not a file here")
             continue
-        relative = asset.relative_to(root.resolve())
         checked.add(relative)
         history = recorded(text, hashes)
         if history is None:
@@ -74,17 +87,12 @@ def problems(root: Path) -> list[str]:
                 "earlier entry, so installed copies of them upgrade"
             )
     # A newly installed asset is bundled with a history this check reads.
-    sources = [*(root / "src").rglob("*.rs"), *(root / "crates").glob("*/src/**/*.rs")]
-    for path in sorted(sources):
-        for included in INCLUDE.findall(path.read_text()):
-            asset = (path.parent / included).resolve()
-            try:
-                relative = asset.relative_to(root.resolve())
-            except ValueError:
-                continue
-            if relative.as_posix().startswith(INSTALLED) and relative not in checked:
+    listed = {path.as_posix() for path in checked}
+    for path in sorted(rust_sources(root)):
+        for named in sorted(set(NAMED.findall(path.read_text(errors="replace")))):
+            if named not in listed:
                 found.append(
-                    f"{path.relative_to(root)} bundles {relative} with no recorded hashes: "
+                    f"{path.relative_to(root)} names {named}, which has no recorded hashes: "
                     "list it in BUNDLES in scripts/check-bundled-assets"
                 )
     return found

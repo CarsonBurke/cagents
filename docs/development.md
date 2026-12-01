@@ -2334,12 +2334,6 @@ python3 -I -B tests/protocol_contract.py -v
 `check:protocol` also runs `scripts/check-older-clients` and
 `scripts/check-update-sources`, as CI does.
 
-`mise run check:bundled` reads the append-only hash list of each bundled asset,
-such as `BUNDLED` for `assets/skills/cagents/SKILL.md` in
-`src/agent_execution/bundled.rs`, and fails unless the current file's SHA-256
-is its last entry; the message names the hash to append. A Rust test checks
-the same, but CI compiles no Rust, so CI runs this instead.
-
 It covers `ClientRequest`, `ServerMessage` and `ServerResponse` in
 `src/terminal/ipc.rs`, `Provider` in `src/agent.rs`, and `Run`, `Summary` and
 `Reply` in `src/agent_execution.rs`. Ordered fields, variants, types, relevant
@@ -2372,6 +2366,12 @@ still need protocol review and, where applicable, a version bump. Two divergent
 branches cannot detect one another before comparison or merge. Which
 protocols live updates start from is a separate decision, recorded in
 `RELEASED_SOURCES` and enforced by `scripts/check-update-sources`.
+
+`mise run check:bundled` reads the append-only hash list of each bundled asset,
+such as `BUNDLED` for `assets/skills/cagents/SKILL.md` in
+`src/agent_execution/bundled.rs`, and fails unless the current file's SHA-256
+is its last entry; the message names the hash to append. A Rust test checks
+the same, but CI compiles no Rust, so CI runs this instead.
 
 The four named-tree reconciliation contracts share their cases between the root
 UI target and a focused workspace package. For edits confined to vendored

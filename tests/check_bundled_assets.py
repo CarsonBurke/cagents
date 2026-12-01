@@ -81,7 +81,25 @@ class BundledAssetHashes(unittest.TestCase):
             'const OTHER: &str = include_str!("../../../assets/skills/other/SKILL.md");\n'
         )
         (problem,) = checker.problems(root)
-        self.assertIn("bundles assets/skills/other/SKILL.md with no recorded hashes", problem)
+        self.assertIn("names assets/skills/other/SKILL.md, which has no recorded hashes", problem)
+
+    def test_an_installed_asset_named_any_other_way_needs_a_history(self):
+        for source in (
+            'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/skills/other/SKILL.md"));\n',
+            'include_str!("../../assets/skills/other/SKILL.md",);\n',
+        ):
+            with self.subTest(source=source):
+                root = self.tree("new", [sha256("new")])
+                (root / "crates/cagents-host/tests").mkdir(parents=True)
+                (root / "crates/cagents-host/tests/other.rs").write_text(f"const OTHER: &str = {source}")
+                (problem,) = checker.problems(root)
+                self.assertIn("names assets/skills/other/SKILL.md", problem)
+
+    def test_build_output_is_not_scanned(self):
+        root = self.tree("new", [sha256("new")])
+        (root / "target/debug").mkdir(parents=True)
+        (root / "target/debug/copy.rs").write_text('"assets/skills/other/SKILL.md"\n')
+        self.assertEqual(checker.problems(root), [])
 
 
 if __name__ == "__main__":
