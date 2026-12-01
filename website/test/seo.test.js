@@ -11,7 +11,7 @@ import { escapeHtml } from "../lib/html.js";
 import { PLATFORMS, RELEASE_API } from "../lib/release.js";
 import { RELEASES_API } from "../lib/releases.js";
 import { features, HUB, renderFeature } from "../lib/features.js";
-import { DIGESTS, previewCard } from "../lib/og.js";
+import { DIGESTS, PREVIEWS, previewCard } from "../lib/og.js";
 import { pages } from "../lib/pages.js";
 import { loadScreens } from "../lib/screens.js";
 import { renderHomeSeo } from "../lib/seo.js";
@@ -206,10 +206,10 @@ test("the built home page has a canonical preview and structured data matching i
   assert.deepEqual(ids.filter((id, at) => ids.indexOf(id) !== at), [], "ids are unique");
 });
 
-test("each feature page's preview image was drawn from its current name, summary and screenshot", () => {
+test("each feature page's and the download page's preview image was drawn from its current name, summary and screenshot", () => {
   const digests = JSON.parse(readFileSync(new URL(`../${DIGESTS}`, import.meta.url), "utf8"));
-  assert.deepEqual(Object.keys(digests), Object.keys(features));
-  for (const key of Object.keys(features)) {
+  assert.deepEqual(Object.keys(digests), Object.keys(PREVIEWS));
+  for (const key of Object.keys(PREVIEWS)) {
     assert.equal(digests[key], previewCard(new URL("../", import.meta.url), key).digest,
       `public/og/${key}.png is out of date: run npm run og-images`);
   }

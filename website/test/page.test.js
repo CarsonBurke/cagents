@@ -102,17 +102,18 @@ test("in-page links and repository links lead somewhere", () => {
 
 test("install actions lead to project guides or release downloads", () => {
   const guide = "https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md";
+  const downloads = "/download/";
   for (const html of [page, released]) {
     const installs = [...html.matchAll(/<a class="button primary[^"]*"(?: data-for="([^"]+)")? href="([^"]+)"/g)];
     const generic = installs.filter(([, platforms]) => !platforms || platforms.split(" ").includes("other"));
-    assert.ok(generic.length >= 3, "the navigation, hero and closing band each offer Install");
-    for (const [, , href] of generic) assert.equal(href, guide);
+    assert.ok(generic.length >= 3, "the navigation, hero and closing band each offer the download page");
+    for (const [, , href] of generic) assert.equal(href, downloads);
     for (const [, , href] of installs) {
-      assert.match(href, /^(?:https:\/\/github\.com\/CarsonBurke\/cagents\/(?:blob\/main\/docs\/installation\.md|releases\/download\/v\d+\.\d+\.\d+\/))/, href);
+      assert.match(href, /^(?:\/download\/$|https:\/\/github\.com\/CarsonBurke\/cagents\/(?:blob\/main\/docs\/installation\.md|releases\/download\/v\d+\.\d+\.\d+\/))/, href);
     }
   }
-  for (const platform of ["#install-with-the-verified-installer", "#install-on-apple-silicon-macos"]) {
-    assert.ok(page.includes(`href="${guide}${platform}"`), `no platform link to ${platform}`);
+  for (const platform of ["#linux", "#macos"]) {
+    assert.ok(page.includes(`href="${downloads}${platform}"`), `no platform link to ${platform}`);
   }
   assert.doesNotMatch(
     page,
@@ -325,11 +326,13 @@ test("the Features menu lists every feature page with its icon and summary, on e
     const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => id);
     assert.deepEqual(ids.filter((id, at) => ids.indexOf(id) !== at), [], "ids are unique");
     for (const [, target] of html.matchAll(/aria-labelledby="([^"]+)"/g)) assert.ok(ids.includes(target), target);
-    // Every page's header offers the visitor's download, or the guide.
+    // Every page's header and phone menu lead to the download page, marked
+    // as current on that page.
     const header = html.slice(html.indexOf('<header class="nav"'), html.indexOf("</header>"));
-    assert.deepEqual([...header.matchAll(/class="button primary compact" data-for="([^"]+)"/g)].map(([, platforms]) => platforms),
-      ["linux", "mac", "other"]);
-    assert.match(header, /data-for="linux" href="[^"]+" aria-label="Install on Linux">Install</);
+    const here = current === "download" ? ' aria-current="page"' : "";
+    assert.deepEqual([...header.matchAll(/<a class="button primary compact"[^>]*>[^<]*</g)].map(([anchor]) => anchor),
+      [`<a class="button primary compact" href="/download/"${here}>Download<`]);
+    assert.ok(sheet.includes(`<a class="button primary compact" href="/download/"${here}>Download cagents</a>`));
   }
   for (const [, feature] of listed) assert.ok(GROUPS.includes(feature.group), `${feature.name} is in no menu group`);
 });

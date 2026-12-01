@@ -1,6 +1,7 @@
 import { SITE } from "./downloads.js";
 import { escapeHtml } from "./html.js";
-import { downloadLinks, INSTALL_GUIDE, releaseAssetUrl, releaseVersion } from "./release.js";
+import { DOWNLOAD_PATH } from "./download.js";
+import { downloadLinks, releaseAssetUrl, releaseVersion } from "./release.js";
 
 const home = {
   path: "",
@@ -147,7 +148,7 @@ function softwareApplication(release, links, featureList) {
     operatingSystem: ["Linux", "macOS"],
     applicationCategory: "DeveloperApplication",
     offers: { "@type": "Offer", price: 0, priceCurrency: "USD" },
-    installUrl: INSTALL_GUIDE,
+    installUrl: new URL(DOWNLOAD_PATH, SITE).href,
     screenshot: { "@type": "ImageObject", url: socialImage.url, caption: socialImage.alt },
     featureList,
     // JSON leaves out the undefined fields of an unread release.
@@ -198,4 +199,29 @@ export function renderHomeSeo(html, release, featureList = []) {
     .replace("<!--faq-answers-->", () => faq.map(([question, answer]) =>
       `<details><summary>${escapeHtml(question)}</summary><p>${escapeHtml(answer)}</p></details>`,
     ).join("\n          "));
+}
+
+// The download page: a page of the site whose subject is the app, with the
+// app's download, version, requirements and release notes.
+export function renderDownloadSeo(html, release, featureList = []) {
+  const version = releaseVersion(release);
+  const page = {
+    path: DOWNLOAD_PATH,
+    title: "Download cagents for Linux and macOS",
+    description: `Download ${version ? `cagents ${version}` : "cagents"} for x86_64 Linux as an AppImage or Debian package, or for Apple Silicon Macs as a disk image. With install commands, SHA-256 checksums and system requirements.`,
+    image: featureImage("download", "Download cagents for x86_64 Linux and Apple Silicon Macs."),
+  };
+  const url = new URL(DOWNLOAD_PATH, SITE).href;
+  const trail = breadcrumbs(url, [["cagents", SITE], ["Download", url]]);
+  const links = downloadLinks(release);
+  const app = {
+    ...softwareApplication(release, links, featureList),
+    softwareRequirements: "x86_64 Linux with glibc 2.35 or newer and Wayland, or an Apple Silicon Mac with macOS 11 or newer; Git 2.36 or newer",
+    releaseNotes: version ? new URL(`releases/#v${version}`, SITE).href : new URL("releases/", SITE).href,
+  };
+  const downloads = [links.linux, links.mac].filter(({ direct }) => direct).map(({ href }) => href);
+  if (downloads.length) app.downloadUrl = downloads.length === 1 ? downloads[0] : downloads;
+  const graph = [website, webPage(page, { breadcrumb: { "@id": trail["@id"] }, mainEntity: { "@id": APP_ID } }), trail, app];
+  return html.replace("<!--page-metadata-->", () => `${pageMetadata(page)}
+    ${jsonLd(graph)}`);
 }

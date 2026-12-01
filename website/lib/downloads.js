@@ -12,7 +12,7 @@ export const SITE = "https://cagents.carsonburke.com/";
 // cagents has no build for.
 export const VISITOR_PLATFORMS = ["linux", "mac", "mobile", "other"];
 
-const macGuide = "https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md#install-on-apple-silicon-macos";
+const macSteps = "/download/#macos";
 
 // The words for each platform, depending on whether its file is released yet.
 // `note` is trusted HTML shown under the hero button; empty hides it.
@@ -20,14 +20,12 @@ const WORDING = {
   linux: {
     direct: {
       button: "Download for Linux",
-      nav: "Download",
       action: "Download the AppImage",
       detail: "One AppImage for x86_64. It installs cagents the first time it runs.",
       note: "",
     },
     guide: {
       button: "Install on Linux",
-      nav: "Install",
       action: "Install steps",
       detail: "For x86_64, with a verified installer and Debian packages.",
       note: "",
@@ -36,14 +34,12 @@ const WORDING = {
   mac: {
     direct: {
       button: "Download for macOS",
-      nav: "Download",
       action: "Download the disk image",
       detail: "For Apple Silicon Macs with macOS 11 or newer and Git 2.36 or newer. On first launch, choose Open Anyway in Privacy & Security.",
-      note: `On first launch, choose Open Anyway in Privacy &amp; Security. ${arrowLink(macGuide, "Install steps")}`,
+      note: `On first launch, choose Open Anyway in Privacy &amp; Security. ${arrowLink(macSteps, "Install steps")}`,
     },
     guide: {
       button: "Install on macOS",
-      nav: "Install",
       action: "Install steps",
       detail: "For Apple Silicon Macs with macOS 11 or newer and Git 2.36 or newer.",
       note: "Installed from Terminal.",
@@ -77,7 +73,7 @@ export function platformScript() {
 })();</script>`;
 }
 
-const FIELDS = /%%(linux|mac)\.(href|button|nav|action|detail|note)%%/g;
+const FIELDS = /%%(linux|mac)\.(href|button|action|detail|note)%%/g;
 
 // Replaces `%%PLATFORM.FIELD%%` and `<!--platform-script-->` in the page.
 export function renderDownloads(html, { release }) {

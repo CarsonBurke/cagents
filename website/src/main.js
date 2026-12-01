@@ -83,3 +83,34 @@ currentPlatform().then((platform) => {
   root.dataset.platform = platform;
   showKeys();
 });
+
+// Commands on the download page get a copy button where the browser can
+// write to the clipboard. The button says when the copy worked.
+if (navigator.clipboard?.writeText) {
+  for (const pre of document.querySelectorAll(".command pre")) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "copy-button";
+    button.textContent = "Copy";
+    const heading = pre.closest(".command")?.querySelector("h3")?.textContent;
+    if (heading) button.setAttribute("aria-label", `Copy the ${heading} command`);
+    // Screen readers hear the outcome from a status line beside the command.
+    const status = document.createElement("span");
+    status.className = "visually-hidden";
+    status.setAttribute("role", "status");
+    let reset;
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(pre.querySelector("code").textContent);
+        button.textContent = status.textContent = "Copied";
+      } catch {
+        button.textContent = "Copy failed";
+        status.textContent = "Couldn't copy; select the command instead";
+      }
+      clearTimeout(reset);
+      reset = setTimeout(() => { button.textContent = "Copy"; status.textContent = ""; }, 2000);
+    });
+    pre.prepend(button);
+    pre.after(status);
+  }
+}
