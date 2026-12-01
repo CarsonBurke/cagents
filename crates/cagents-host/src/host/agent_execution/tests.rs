@@ -3137,25 +3137,28 @@ fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
     std::fs::create_dir(&processes).unwrap();
     let cancelled = matches!(outcome, ClaudeUpgradeRelaunch::Cancel);
     let id = saved.source.id;
-    let unattached = std::thread::scope(|scope| {
-        if cancelled {
-            crate::daemon::install_signal_handlers().unwrap();
-            scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !host.lock().unwrap().chats.contains_key(&id) {
-                    assert!(
-                        Instant::now() < deadline,
-                        "replacement helper did not install"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                // SAFETY: SIGTERM is valid and the handler is installed on
-                // this isolated successor process before the thread starts.
-                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    if cancelled {
+        crate::daemon::install_signal_handlers().unwrap();
+        let spawns = root.join("spawns");
+        crate::host::chat::BEFORE_RETAINED_UPGRADE_CONFIRMATION.set(Some(Box::new(move || {
+            crate::test_timing::eventually("the replacement Claude provider starting", || {
+                std::fs::read_to_string(&spawns).is_ok_and(|log| log == "spawn\nspawn\n")
             });
-        }
-        crate::host::state::restore_upgrade_with_process_fixture(&host, &processes).unwrap()
-    });
+            // SAFETY: the handler is installed on this isolated successor
+            // process. The replacement is published and confirmation has
+            // not started, so it can observe the signal before any failure.
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            assert!(crate::daemon::termination_requested());
+        })));
+    }
+    let unattached =
+        crate::host::state::restore_upgrade_with_process_fixture(&host, &processes).unwrap();
+    if cancelled {
+        assert!(
+            crate::daemon::termination_requested(),
+            "the replacement did not reach retained upgrade confirmation"
+        );
+    }
     assert_eq!(
         std::fs::read_to_string(root.join("spawns")).unwrap(),
         "spawn\nspawn\n"
