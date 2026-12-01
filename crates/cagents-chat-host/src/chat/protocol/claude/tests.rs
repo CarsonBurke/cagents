@@ -3578,6 +3578,122 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
 }
 
 #[test]
+fn a_turn_reads_as_stopping_from_the_stop_until_it_ends() {
+    // From the person's Stop until the turn ends, the conversation reads as
+    // stopping, whatever Claude Code reports meanwhile, so nothing is
+    // steered into a turn being stopped. A refused Stop lets it go on.
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        async_input: true,
+        ..Default::default()
+    };
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.started_generation = Some(adapter.attention_generation);
+    let progress = json!({"type":"tool_progress","tool_name":"Bash","elapsed_time_seconds":3});
+    let answer = |request: &Value, subtype: &str| {
+        json!({"type":"control_response","response":{"subtype":subtype,"request_id":request,
+            "response":{"still_queued":[]},"error":"Not now"}})
+    };
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    assert_eq!(last_status(&stop), Some((true, chat::TURN_STOPPING)));
+    let request = stop.writes[0]["request_id"].clone();
+    assert_eq!(
+        last_status(&adapter.receive(progress.clone()).unwrap()),
+        Some((true, chat::TURN_STOPPING))
+    );
+    // What Claude Code said meanwhile is what the turn goes back to.
+    assert_eq!(
+        last_status(&adapter.receive(answer(&request, "error")).unwrap()),
+        Some((true, "Bash running (3 seconds)"))
+    );
+    assert_eq!(
+        last_status(&adapter.receive(progress.clone()).unwrap()),
+        Some((true, "Bash running (3 seconds)"))
+    );
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    let request = stop.writes[0]["request_id"].clone();
+    assert_eq!(
+        last_status(&adapter.receive(answer(&request, "success")).unwrap()),
+        Some((true, chat::TURN_STOPPING))
+    );
+    assert_eq!(
+        last_status(&adapter.receive(progress).unwrap()),
+        Some((true, chat::TURN_STOPPING))
+    );
+    let ended = adapter
+        .receive(
+            json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "terminal_reason":"aborted_streaming"}),
+        )
+        .unwrap();
+    assert_eq!(last_status(&ended), Some((false, chat::TURN_INTERRUPTED)));
+}
+
+#[test]
+fn a_stop_between_turns_never_stops_the_next_one() {
+    // A turn ended while Claude Code held a peer message for the next. A Stop
+    // then, which Claude Code answers by letting the message go, stops no
+    // turn: the next one the person starts works, steers and stops as usual.
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        async_input: true,
+        ..Default::default()
+    };
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.started_generation = Some(adapter.attention_generation);
+    let id = adapter
+        .courier_steer(Command::Prompt {
+            text: "[Message from Release notes]".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Steer,
+        })
+        .unwrap()
+        .writes[0]["uuid"]
+        .clone();
+    adapter.receive(lifecycle(&id, "queued")).unwrap();
+    let ended = adapter
+        .receive(json!({"type":"result","uuid":"done","subtype":"success","is_error":false}))
+        .unwrap();
+    assert_eq!(
+        last_status(&ended),
+        Some((true, "Claude is starting a message from another session"))
+    );
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    assert_ne!(
+        last_status(&stop).map(|(_, detail)| detail),
+        Some(chat::TURN_STOPPING)
+    );
+    let request = stop.writes[0]["request_id"].clone();
+    let settled = adapter
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"success",
+            "request_id":request,"response":{"still_queued":[]}}}),
+        )
+        .unwrap();
+    assert_eq!(last_status(&settled).map(|(busy, _)| busy), Some(false));
+    let sent = adapter
+        .command(Command::Prompt {
+            text: "Tag the release.".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    assert_eq!(last_status(&sent), Some((true, "Claude is working")));
+    let progress = json!({"type":"tool_progress","tool_name":"Bash","elapsed_time_seconds":3});
+    assert_eq!(
+        last_status(&adapter.receive(progress).unwrap()),
+        Some((true, "Bash running (3 seconds)"))
+    );
+    // Its own Stop still goes to Claude Code.
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
+    assert_eq!(last_status(&stop), Some((true, chat::TURN_STOPPING)));
+}
+
+#[test]
 fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone() {
     // A stop recorded while a message waits on Claude Code's answer is held;
     // should the conversation be cleared, or Claude Code take its record back,

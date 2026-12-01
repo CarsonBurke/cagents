@@ -1078,6 +1078,9 @@ struct Claude {
     /// no further one, which the courier delivers after it instead.
     courier_refused_turn: Option<u64>,
     interruption: Option<bool>,
+    /// What Claude Code last reported of a turn being stopped, which it
+    /// goes back to should Claude Code refuse the Stop.
+    stopped_detail: String,
     /// The last turn ended because the reader stopped it, which neither the
     /// idle state Claude reports after its result nor the last decision it
     /// left being answered may turn back into a finished turn. Cleared when
@@ -1879,11 +1882,37 @@ impl Claude {
         self.busy = busy;
         if !busy {
             step.events.push(Event::Waiting(false));
+            // A Stop pressed while no turn ran stops nothing that is left,
+            // and must not stop the next turn.
+            self.interruption = None;
         }
-        step.events.push(Event::Status {
-            busy,
-            detail: detail.into(),
-        });
+        let event = self.progress(detail);
+        step.events.push(event);
+    }
+    /// Whether a running turn is being stopped: the person pressed Stop, and
+    /// the turn has not ended.
+    fn stopping(&self) -> bool {
+        self.busy
+            && self.interruption.is_some()
+            && self.started_generation == Some(self.attention_generation)
+    }
+    /// The status of the running turn, which reads as stopping from the
+    /// person's Stop until the turn ends, whatever Claude Code reports
+    /// meanwhile. What it reported is kept for a Stop Claude Code refuses.
+    fn progress(&mut self, detail: impl Into<String>) -> Event {
+        let detail = detail.into();
+        let detail = if self.stopping() {
+            if detail != chat::TURN_STOPPING {
+                self.stopped_detail = detail;
+            }
+            chat::TURN_STOPPING.into()
+        } else {
+            detail
+        };
+        Event::Status {
+            busy: self.busy,
+            detail,
+        }
     }
     fn retire(&mut self, id: String, step: &mut Step) {
         self.pending.remove(&id);
@@ -1930,10 +1959,8 @@ impl Claude {
             self.finish_deferred(generation, ended, true, step);
         } else if generation == self.attention_generation && self.interruption.is_some() {
             self.interruption = Some(true);
-            step.events.push(Event::Status {
-                busy: self.busy,
-                detail: "Claude acknowledged interruption; waiting for turn settlement".into(),
-            });
+            // Claude Code has stopped the turn, which still has to end.
+            self.status(self.busy, chat::TURN_STOPPING, step);
         }
     }
 
@@ -5317,9 +5344,15 @@ impl Adapter for Claude {
                 {
                     return Ok(Step::default());
                 }
-                let step =
+                let mut step =
                     self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
                 self.interruption = self.busy.then_some(false);
+                // Until the turn ends it takes nothing more: what is written
+                // meanwhile waits rather than steer into a turn being stopped.
+                if self.stopping() {
+                    self.stopped_detail = "Claude is working".into();
+                    self.status(true, chat::TURN_STOPPING, &mut step);
+                }
                 Ok(step)
             }
             Command::SetModel { model, reasoning } => {
@@ -5873,7 +5906,13 @@ impl Claude {
                                     return Ok(step);
                                 }
                             } else if generation == self.attention_generation {
+                                // The turn goes on, as Claude Code last said.
+                                let stopping = self.stopping();
                                 self.interruption = None;
+                                if stopping {
+                                    let detail = std::mem::take(&mut self.stopped_detail);
+                                    self.status(true, detail, &mut step);
+                                }
                             }
                         }
                         _ => return Err("Unsupported Claude control response subtype".into()),
@@ -6603,20 +6642,15 @@ impl Claude {
                     step.events.push(Event::QueueChanged(self.queued.clone()));
                     self.settle_send_now(&mut step);
                 }
-                step.events.push(Event::Status {
-                    busy: self.busy,
-                    detail: format!("Claude command {}", required(&frame, "state")?),
-                });
+                step.events
+                    .push(self.progress(format!("Claude command {}", required(&frame, "state")?)));
             }
             "tool_progress" => {
-                step.events.push(Event::Status {
-                    busy: self.busy,
-                    detail: format!(
-                        "{} running ({} seconds)",
-                        string(&frame, "tool_name"),
-                        frame["elapsed_time_seconds"]
-                    ),
-                });
+                step.events.push(self.progress(format!(
+                    "{} running ({} seconds)",
+                    string(&frame, "tool_name"),
+                    frame["elapsed_time_seconds"]
+                )));
             }
             "tool_use_summary" => {
                 step.events.push(Event::Item(text_item(
@@ -9517,10 +9551,9 @@ impl Claude {
                     }
                 }
             }
-            "status" => step.events.push(Event::Status {
-                busy: self.busy,
-                detail: format!("Claude: {}", string(frame, "status")),
-            }),
+            "status" => step
+                .events
+                .push(self.progress(format!("Claude: {}", string(frame, "status")))),
             "local_command_output" => step.events.push(Event::Item(text_item(
                 required(frame, "uuid")?.into(),
                 Role::System,

@@ -533,6 +533,47 @@ class Provider(unittest.TestCase):
         self.assertEqual([frame["uuid"] for frame in output if frame.get("isReplay")],
                          ["steer-a", "later-a"])
 
+    def test_a_stop_can_take_a_steer_into_its_turn_and_answer_after_its_record(self):
+        (self.config / "fixture-stop-takes-steers").touch()
+        (self.config / "fixture-stop-answer-seconds").write_text("1.5\n")
+        self.frames({"_sleep": 30})
+        steer = dict(prompt(2), uuid="steer-a", priority="next")
+        later = dict(prompt(3), uuid="later-a", priority="later")
+        interrupt = {"type": "control_request", "request_id": "stop",
+                     "request": {"subtype": "interrupt"}}
+        started = time.monotonic()
+        result, output, _ = self.run_provider(frames=(prompt(1), steer, later, interrupt))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The record, then the answer, which lists neither message, then the
+        # result; nothing says the steer started.
+        record = next(index for index, frame in enumerate(output) if frame.get("uuid") == "fixture-stop-1")
+        self.assertEqual(output[record]["message"]["content"][0]["text"], "[Request interrupted by user]")
+        answer = next(index for index, frame in enumerate(output)
+                      if frame.get("type") == "control_response")
+        settled = next(index for index, frame in enumerate(output) if frame.get("type") == "result")
+        self.assertLess(record, answer)
+        self.assertLess(answer, settled)
+        self.assertEqual(output[answer]["response"]["response"], {"still_queued": []})
+        self.assertGreaterEqual(time.monotonic() - started, 1.5)
+        self.assertFalse(any(frame.get("isReplay") for frame in output))
+        self.assertEqual([(frame["command_uuid"], frame["state"]) for frame in output
+                          if frame.get("type") == "command_lifecycle" and frame["command_uuid"] != "prompt-1"],
+                         [("steer-a", "queued"), ("later-a", "queued")])
+        # The steer is recorded in the stopped turn, ahead of its stop; the
+        # later message is dropped.
+        history = next((self.config / "projects").glob("*/*.jsonl"))
+        records = [json.loads(line) for line in history.read_text().splitlines()]
+        self.assertEqual([record.get("uuid") for record in records[-2:]], ["steer-a", "fixture-stop-1"])
+        self.assertNotIn("later-a", [record.get("uuid") for record in records])
+
+    def test_a_stop_answer_delay_that_is_not_seconds_is_refused(self):
+        (self.config / "fixture-stop-answer-seconds").write_text("soon\n")
+        interrupt = {"type": "control_request", "request_id": "stop",
+                     "request": {"subtype": "interrupt"}}
+        result, _, _ = self.run_provider(frames=(prompt(1), interrupt))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("fixture-stop-answer-seconds must hold seconds", result.stderr)
+
     def test_send_now_is_advertised_only_with_its_switch(self):
         _, output, _ = self.run_provider()
         init = next(frame for frame in output if frame.get("subtype") == "init")

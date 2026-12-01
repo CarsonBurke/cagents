@@ -223,6 +223,19 @@ file is removed first, so pressing it resumes normally.
 With `fixture-stop-without-record`, the fixture acknowledges Stop and ends the
 turn with a success result. Its saved transcript contains no stop record.
 
+Claude Code 2.1.325 can fold a message steered into a turn (priority `next`)
+into that turn as it is stopped, without saying the message started; only its
+answer to the Stop, which no longer lists the message as queued, says so. To
+reproduce this, create `fixture-stop-takes-steers`: a Stop that cuts a turn
+short records each `next` message it holds in the history, ahead of the stop
+record. To have the answer come late, write seconds, such as `4`, to
+`fixture-stop-answer-seconds`: the stop record comes first, the answer that
+long after it, then the turn's result. Nothing else is read meanwhile. The
+file is read when a Stop cuts a turn short, and anything but seconds then
+makes the provider exit with status 2. The courier
+scene's `stopped` case uses both to show a peer message going in above the
+"You stopped this turn" notice after the notice has appeared.
+
 Claude Code 2.1 reports `session_state_changed` `idle` once a turn has
 settled. Create `fixture-session-idle` to send that frame after a main
 turn's reply or stop settles it. A turn stopped with **Stop** must

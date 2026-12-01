@@ -31,6 +31,21 @@
 #             started there. (An idle agent takes a message as a run, as
 #             before.)
 #
+#   stopped   With COURIER_SCENE_LEAD=claude, in place of steered: the
+#             person stops the lead's turn while Claude Code holds the
+#             message, and the stopped turn takes it in. Claude Code
+#             records the stop first and answers the Stop
+#             COURIER_SCENE_STOP_ANSWER_SECONDS (12 by default) later, past
+#             the moment the notice waits for. Shoots stopped-working, the
+#             turn before the Stop; stopped-notice, the notice shown while
+#             the answer is still out; and stopped-message, the message gone
+#             in above it. A reading of the transcript about every two
+#             seconds, the notices and the message in order, is logged and kept in the task's
+#             logs/stopped-timeline-SIDE.txt. The scene fails if a notice is
+#             ever shown twice, and on the after side unless the notice
+#             showed alone while the answer was out and the message ended up
+#             above it.
+#
 # COURIER_SCENE_CASES names the cases to run, "steered prompted" by default.
 # COURIER_SCENE_QUEUE_SECONDS has the synthetic Claude lead say it queued the
 # steered message only that many seconds after it arrives, as a provider slow
@@ -61,6 +76,17 @@ require_fixture_home CODEX_HOME "$codex_home/fixture-plan"
 case $lead in
     agy | claude | codex) ;;
     *) printf '%s\n' "courier-steer-scene: no lead agent $lead" >&2; exit 2 ;;
+esac
+cases=" ${COURIER_SCENE_CASES:-steered prompted} "
+case $cases in
+    *' stopped '*)
+        [ "$lead" = claude ] || {
+            printf '%s\n' 'courier-steer-scene: the stopped case needs COURIER_SCENE_LEAD=claude' >&2
+            exit 2
+        }
+        require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-stop-takes-steers"
+        require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-stop-answer-seconds"
+        ;;
 esac
 [ -d "$fixture/bin" ] && [ -d "$fixture/project/.git" ] && [ -d "$config" ] || {
     printf '%s\n' 'courier-steer-scene: start native-evidence first' >&2
@@ -195,10 +221,98 @@ spawn() {
         --repository "$fixture/project" --channel "$id" --prompt "$4" >/dev/null
 }
 
+# The transcript's notices ("N") and peer-message rows ("M"), top to
+# bottom, as the window reads now. Only the transcript's runs count, right
+# of the sidebar.
+transcript_order() {
+    evidence drive --json observe 2>/dev/null | /usr/bin/python3 -c '
+import json, sys
+runs = [r for r in json.load(sys.stdin)["runs"] if r["x"] > 260]
+marks = []
+for r in runs:
+    text = r["text"].lower()
+    if "stopped this" in text or "you stopped" in text:
+        marks.append((r["y"], "N"))
+    elif "message from" in text or "release notes" in text or "from release" in text:
+        marks.append((r["y"], "M"))
+# A row the reader splits in two reads once.
+order, last = [], None
+for y, mark in sorted(marks):
+    if last and last[1] == mark and y - last[0] < 12:
+        continue
+    order.append(mark)
+    last = (y, mark)
+print("".join(order))
+'
+}
+
+# The person stops the lead's turn while Claude Code holds the message
+# steered into it, and the stopped turn takes it in. The notice may wait a
+# moment for Claude Code to say so, then shows; the message, once the late
+# answer says the turn took it, goes in above it, and the notice still shows
+# once.
+stopped_case() {
+    local seconds=${COURIER_SCENE_STOP_ANSWER_SECONDS:-12} timeline started now order final= alone=false
+    timeline=$CAGENTS_EVIDENCE_TASK/logs/stopped-timeline-$SIDE.txt
+    mkdir -p "${timeline%/*}"
+    : >"$config/fixture-stop-takes-steers"
+    printf '%s\n' "$seconds" >"$config/fixture-stop-answer-seconds"
+    show 'Release lead'
+    await "$working" 30
+    shot stopped-working
+    log stopped
+    # The Stop control, or Escape in the composer where it cannot be read.
+    if ! evidence drive click 'Cancel active turn' >/dev/null 2>&1; then
+        evidence drive click "$composer" >/dev/null
+        evidence drive key Escape >/dev/null
+    fi
+    started=${EPOCHREALTIME/./}
+    # The notice shows within its wait of 1.5 s, well before the answer.
+    await 'stopped this|You stopped' 6
+    shot stopped-notice
+    : >"$timeline"
+    # About every two seconds, as each reading takes its own time, until the
+    # answer has come and gone. "?" is a reading that failed.
+    while :; do
+        now=$(( (${EPOCHREALTIME/./} - started) / 1000 ))
+        order=$(transcript_order) || order='?'
+        printf '%sms: %s\n' "$now" "$order" >>"$timeline"
+        # The notice shown alone while the answer is still out.
+        if [ "$order" = N ] && [ "$now" -lt $(( seconds * 1000 )) ]; then alone=true; fi
+        case $order in
+            *N*N*)
+                log "the notice shows twice: $order"
+                evidence shot debug-duplicate || :
+                exit 1
+                ;;
+        esac
+        if [ "$now" -ge $(( seconds * 1000 + 4000 )) ]; then
+            final=$order
+            break
+        fi
+        sleep 1
+    done
+    await 'Message from|from Release|Release notes' 10
+    shot stopped-message
+    log "timeline: $(tr '\n' ' ' <"$timeline")"
+    if [ "$SIDE" = after ] && [ "$alone" = false ]; then
+        log 'the notice never showed alone while the answer was out'
+        exit 1
+    fi
+    case $SIDE:$final in
+        after:*M*N*) ;;
+        after:*)
+            log "the message is not above the notice: $final"
+            exit 1
+            ;;
+    esac
+}
+
 evidence cli project open "$fixture/project" >/dev/null
 sleep 2
 rm -f "$config/fixture-frames.jsonl" "$config/fixture-run-once" "$config/fixture-reply.md" \
-    "$config/fixture-queue-seconds" "$config"/fixture-release.*
+    "$config/fixture-queue-seconds" "$config"/fixture-release.* \
+    "$config/fixture-stop-takes-steers" "$config/fixture-stop-answer-seconds"
 # A send left for a later turn would run there, and a held Claude lead goes
 # on.
 trap 'rm -f "$config/fixture-run-once"; touch "$config/fixture-release.steered" "$config/fixture-release.done"' EXIT
@@ -217,6 +331,11 @@ else
     # An idle agent's conversation took it as "Started a run for them".
     prompted='are idle|when they|Arrives'
 fi
+# The stopped case compares revisions that both steer, so either side's row
+# may say any of these.
+case $cases in
+    *' stopped '*) steered='into the|the turn|working on|next step|Handed to|arrives at' ;;
+esac
 # A synthetic Claude's first turn otherwise stays open after its answer.
 printf '%s\n' 3 >"$config/fixture-first-turn-seconds"
 
@@ -283,6 +402,12 @@ show 'Release notes'
 await 'checks passed\.$|Told the release' 90
 row_shot steered-sender "$steered"
 rm -f "$config/fixture-queue-seconds"
+case $cases in
+    *' stopped '*)
+        stopped_case
+        exit 0
+        ;;
+esac
 touch "$config/fixture-release.steered"
 show 'Release lead'
 if [ "$SIDE" = after ]; then
@@ -294,7 +419,7 @@ else
 fi
 shot steered-recipient
 
-case " ${COURIER_SCENE_CASES:-steered prompted} " in
+case $cases in
     *' prompted '*) ;;
     *) exit 0 ;;
 esac
