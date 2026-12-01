@@ -610,18 +610,20 @@ impl DaemonImpact {
                 .collect()
         }
         if self.policy != observed.policy {
-            return Some(format!(
-                "the source answered for {:?} rather than {:?}",
-                observed.policy, self.policy
-            ));
+            return Some("the source answered for a different way of updating".into());
         }
         if self.capability.proof != observed.capability.proof {
             return Some("the source daemon is a different one".into());
         }
         if self.blockers != observed.blockers {
+            let list = |blockers: &[String]| match blockers {
+                [] => "nothing".to_owned(),
+                blockers => blockers.join("; "),
+            };
             return Some(format!(
-                "what blocks the update changed from {:?} to {:?}",
-                self.blockers, observed.blockers
+                "what blocks the update changed from {} to {}",
+                list(&self.blockers),
+                list(&observed.blockers)
             ));
         }
         let previous = keyed(&self.sessions);
