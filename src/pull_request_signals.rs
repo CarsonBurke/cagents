@@ -21,6 +21,19 @@ pub enum Reference {
     /// `#N` or a bare number: the conversation's own repository, and only if
     /// the forge says it is a pull request rather than an issue.
     Number(u64),
+    /// `#N` written in prose, where it means the conversation's own
+    /// repository's only if what was written points nowhere else: the
+    /// message, which names these repositories, and the rest of the
+    /// conversation, which may name number `N` in another. A command's bare
+    /// number runs in the conversation's own repository, so it is a
+    /// [`Self::Number`].
+    Bare {
+        number: u64,
+        /// Each repository the message names a pull request or issue in, as
+        /// `owner/repo#N` or an address does, or runs `gh` against with
+        /// `-R owner/repo`, in order and without repeats.
+        message: Box<[RepoKeyOrd]>,
+    },
     /// The pull request whose head is this branch.
     Branch {
         /// The repository the branch was pushed to, when the output said.
@@ -252,7 +265,67 @@ pub fn prose(text: &str) -> Vec<Signal> {
     for line in outside_code(text) {
         hash_references(&line, &mut signals);
     }
+    let mut message = signals
+        .iter()
+        .filter_map(|signal| match &signal.reference {
+            Reference::PullRequest(key) => Some(key.repository.clone()),
+            _ => None,
+        })
+        .chain(gh_repositories(text))
+        .collect::<Vec<_>>();
+    if signals
+        .iter()
+        .any(|signal| matches!(signal.reference, Reference::Number(_)))
+    {
+        message.sort();
+        message.dedup();
+        let message: Box<[RepoKeyOrd]> = message.into();
+        for signal in &mut signals {
+            if let Reference::Number(number) = signal.reference {
+                signal.reference = Reference::Bare {
+                    number,
+                    message: message.clone(),
+                };
+            }
+        }
+    }
     dedupe(signals)
+}
+
+/// The repositories `text` runs `gh` against with `-R owner/repo` or
+/// `--repo owner/repo`, in a command in prose or code, which ends at a line,
+/// a backtick or a shell operator. Only `gh`'s flag counts: `ls -R src/app`
+/// names a directory.
+fn gh_repositories(text: &str) -> impl Iterator<Item = RepoKeyOrd> + '_ {
+    text.split(['\n', '`', ';', '|', '&'])
+        .filter(|command| command.contains("-R") || command.contains("--repo"))
+        .flat_map(|command| {
+            let words = command
+                .split_whitespace()
+                .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'')))
+                .collect::<Vec<_>>();
+            let mut runs_gh = false;
+            let mut found = Vec::new();
+            for (index, word) in words.iter().enumerate() {
+                if program_name(word) == "gh" {
+                    runs_gh = true;
+                    continue;
+                }
+                if !runs_gh {
+                    continue;
+                }
+                let value = match *word {
+                    "-R" | "--repo" => words.get(index + 1).copied(),
+                    word => word
+                        .strip_prefix("--repo=")
+                        .or_else(|| word.strip_prefix("-R").filter(|rest| !rest.is_empty())),
+                };
+                if let Some(repository) = value.and_then(repository_selector) {
+                    found.push(RepoKeyOrd::from(&repository));
+                }
+            }
+            found
+        })
 }
 
 fn dedupe(mut signals: Vec<Signal>) -> Vec<Signal> {

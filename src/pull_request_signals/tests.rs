@@ -24,6 +24,22 @@ fn branch(repository: Option<(&str, &str)>, name: &str) -> Reference {
     }
 }
 
+/// A bare `#number` in prose whose message names `message`.
+fn bare(number: u64, message: &[(&str, &str)]) -> Reference {
+    Reference::Bare {
+        number,
+        message: message
+            .iter()
+            .map(|(owner, name)| RepoKeyOrd {
+                host: "github.com".into(),
+                port: None,
+                owner: (*owner).into(),
+                name: (*name).into(),
+            })
+            .collect(),
+    }
+}
+
 fn of(signals: &[Signal]) -> Vec<(Reference, Relation)> {
     signals
         .iter()
@@ -358,9 +374,33 @@ fn prose_mentions_urls_and_hash_numbers_outside_code() {
         vec![
             (key("o", "r", 5), Relation::Mentioned),
             (key("up", "r", 6), Relation::Mentioned),
-            (Reference::Number(4), Relation::Mentioned),
-            (Reference::Number(10), Relation::Mentioned),
+            (bare(4, &[("o", "r"), ("up", "r")]), Relation::Mentioned),
+            (bare(10, &[("o", "r"), ("up", "r")]), Relation::Mentioned),
         ]
+    );
+}
+
+#[test]
+fn a_bare_number_in_prose_carries_the_repositories_its_message_names() {
+    // The repositories a message names a number in, or runs `gh` against,
+    // say which repository its bare numbers mean.
+    let text = "Ran `gh pr view 339 -R Octo/Stats` and `gh api --repo=a/b x`; \
+        as #339 says, see c/d#1. `ls -R src/app` and `-R e/f` name no repository.";
+    assert_eq!(
+        of(&prose(text)),
+        vec![
+            (key("c", "d", 1), Relation::Mentioned),
+            (
+                bare(339, &[("a", "b"), ("c", "d"), ("octo", "stats")]),
+                Relation::Mentioned
+            ),
+        ]
+    );
+    // A message naming no repository leaves its bare numbers to the rest of
+    // the conversation.
+    assert_eq!(
+        of(&prose("Fixed by #20.")),
+        vec![(bare(20, &[]), Relation::Mentioned)]
     );
 }
 
@@ -373,8 +413,8 @@ fn a_hash_number_after_a_multibyte_character_is_read_without_panicking() {
         of(&prose(text)),
         vec![
             (key("up", "r", 14), Relation::Mentioned),
-            (Reference::Number(15), Relation::Mentioned),
-            (Reference::Number(1084), Relation::Mentioned),
+            (bare(15, &[("up", "r")]), Relation::Mentioned),
+            (bare(1084, &[("up", "r")]), Relation::Mentioned),
         ]
     );
 }

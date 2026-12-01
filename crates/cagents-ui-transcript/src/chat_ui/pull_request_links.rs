@@ -144,8 +144,9 @@ impl Numbered {
         let mut numbered = HashMap::<u64, Vec<Repository>>::new();
         for row in &list.pull_requests {
             let repository = Repository::of(&row.repository);
-            // The daemon reads every bare `#N` in prose as the chat's own, so
-            // one it only mentions there says nothing of what `#N` means.
+            // The daemon lists a bare `#N` in prose as the chat's own where
+            // nothing points elsewhere, so one only mentioned there is what
+            // `#N` means by default and says nothing more about it.
             if own.as_ref() == Some(&repository) && !row.relation.worked_on() {
                 continue;
             }
@@ -345,7 +346,9 @@ impl Tooled {
                         changed |= worked && self.worked_own.insert(number);
                         continue;
                     }
-                    Reference::Branch { .. } | Reference::CurrentBranch { .. } => continue,
+                    Reference::Branch { .. }
+                    | Reference::CurrentBranch { .. }
+                    | Reference::Bare { .. } => continue,
                 };
                 if worked && !self.worked.get(number).contains(&repository) {
                     // Work counts in the chat's own repository, where a
@@ -371,11 +374,10 @@ impl Tooled {
         self.revision
     }
 
-    /// What the calls name for a chat of `own` repository. As the daemon
-    /// reads every bare `#N` in prose as the chat's own, a pull request of
-    /// its own the calls only mentioned says nothing of what `#N` means, as
-    /// one the inspector lists only as mentioned does not; one they worked
-    /// on by number alone is its own.
+    /// What the calls name for a chat of `own` repository. A pull request
+    /// of its own the calls only mentioned says nothing of what `#N` means,
+    /// which is the chat's own by default, as one the inspector lists only
+    /// as mentioned does not; one they worked on by number alone is its own.
     fn numbered(&self, own: Option<&Repository>) -> Arc<Numbered> {
         let Some(own) = own else {
             return self.numbered.clone();
