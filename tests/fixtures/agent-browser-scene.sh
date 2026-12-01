@@ -507,8 +507,8 @@ menus)
     text_point=${TEXT_POINT:-985,152}
     field_point=${FIELD_POINT:-1200,198}
     link_point=${LINK_POINT:-1010,452}
-    image_point=${IMAGE_POINT:-1020,518}
-    cancel_point=${CANCEL_POINT:-1100,600}
+    image_point=${IMAGE_POINT:-1380,518}
+    cancel_point=${CANCEL_POINT:-1415,600}
     # Clear of the menu that opens at the page point.
     dismiss_point=${DISMISS_POINT:-1200,700}
     menu() {

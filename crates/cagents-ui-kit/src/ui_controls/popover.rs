@@ -241,8 +241,10 @@ fn menu_frame_width<Message>(items: &[MenuItem<'_, Message>], scale: f32) -> f32
     } else {
         1.0
     };
-    // A hair under a whole pixel is that pixel, not the next.
-    (width * scale - 1e-3).ceil() / scale
+    // A hair under a whole pixel is that pixel, not the next; and the
+    // frame stops a hair short of it, so the surface the shell rounds up
+    // to the frame's width is that pixel too.
+    ((width * scale - 1e-3).ceil() - 1e-3) / scale
 }
 
 /// The size [`menu_frame`] is likely to draw `items` at, at interface scale
@@ -1762,10 +1764,11 @@ mod tests {
         ];
         for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
             let width = menu_frame_width(&items, scale);
-            let pixels = width * scale;
-            assert!((pixels - pixels.round()).abs() < 1e-3, "{scale}: {pixels}");
-            assert!(width >= menu_rows_width(&items) + 2.0 * design::BORDER_WIDTH);
-            assert_eq!(menu_frame_size(&items, scale).0, pixels.round() as u32);
+            // The shell sizes the surface as the frame's width rounded up.
+            let pixels = (f64::from(width) * f64::from(scale)).ceil();
+            assert!(pixels - f64::from(width * scale) < 1e-2, "{scale}: {width}");
+            assert!(width > menu_rows_width(&items) + 2.0 * design::BORDER_WIDTH - 1e-2);
+            assert_eq!(f64::from(menu_frame_size(&items, scale).0), pixels);
         }
     }
 
