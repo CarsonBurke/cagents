@@ -128,12 +128,26 @@ both use the same fixture data and selected providers.
   nested CMD...   Run a command in the nested compositor's environment, on the
                   app's bus, so with --portal, gsettings set changes what the
                   session's portal reports to the app.
-  shot NAME [--lossless]
+  notification wait [--timeout SECONDS]
+                  Wait for the next desktop notification no earlier wait
+                  printed, up to SECONDS (default 30, at most 600), and print
+                  its title, body, sender and buttons. A recorder owns the
+                  notification server name on the session's bus; start with
+                  --portal gtk so the daemon's notices reach it through the
+                  portal. Exits 1 when none arrives in time.
+  notification list
+                  Print every notification and withdrawal the session's
+                  recorder received, as JSON lines; after stop, the last
+                  session's.
+  shot NAME [--lossless] [--notification]
                   Capture shots/SIDE-NAME.webp and record its source revision.
                   The capture also goes to raw/; a shot edited since the last
                   capture is kept, the new one waits in raw/, and shot exits 4.
                   --lossless keeps every pixel, for comparing edges, borders
                   and fades pixel by pixel; the default is smaller and lossy.
+                  --notification draws the notification the last wait printed,
+                  or the newest, over the app's top right corner as a desktop
+                  would, from exactly the title and body it was sent with.
   open-window SLOT
                   Open a saved secondary window in this session through the
                   matched development runner. Waits for a new mapped window,
@@ -1176,7 +1190,7 @@ run_session() {
     fi
     local clear_status=0
     timeout -k 5 "$clear_seconds" rm -rf -- "$runtime" "$harness_root" "$compositor_home" "$logs/ui-$side.log" "$logs/daemon-$side.log" \
-        2>"$logs/clear-$side.log" 9>&- || clear_status=$?
+        "$logs/notifications-$side.jsonl" "$logs/notifications-$side.log" 2>"$logs/clear-$side.log" 9>&- || clear_status=$?
     if [ "$clear_status" -eq 124 ] || [ "$clear_status" -eq 137 ]; then
         printf 'could not clear the last session: it was still going after %s seconds, so a mount in %s may be stuck\n' \
             "$clear_seconds" "$runtime" >"$state/failed"
@@ -1463,6 +1477,28 @@ run_app() {
     return "$status"
 }
 
+# The harness keeps the session's private bus for as long as its program, this,
+# runs. The daemon, the portal and the notification recorder are on that bus,
+# and a relaunched app joins it again, so the first window closing must not end
+# it: this says the app exited and stays until the session stops.
+run_first_app() {
+    local side=$1 status supervisor
+    record_notifications "$side"
+    # run_app relies on errexit, which || would suspend for all of it.
+    set +e
+    (
+        set -e
+        run_app "$side" "" "$(cat -- "$state/start-restore-existing-only" 2>/dev/null)"
+    )
+    status=$?
+    set -e
+    printf '%s\n' "$status" >"$state/app-exited"
+    if [ -e "$state/ready" ] && [ ! -e "$state/failed" ] && supervisor=$(cat "$state/pid" 2>/dev/null); then
+        while [ ! -e "$state/stop" ] && [ -d "/proc/$supervisor" ]; do sleep 0.5; done
+    fi
+    return "$status"
+}
+
 # Query the isolated compositor, which represents a closed window as [].
 app_window_is_open() {
     local ids
@@ -1508,6 +1544,8 @@ cmd_open_window() {
     local session_environment
     session_environment=$(timeout -k 5 30 niri-harness --session "$session_name" env)
     eval "$session_environment"
+    # The app's own bus, which the harness's environment does not name.
+    join_app_env
     original=$(app_window_ids) || die 'could not observe the current native windows'
     # Only an exclusive lease names an existing window. Other observers
     # use shared locks and can inspect this slot alongside us.
@@ -1569,7 +1607,7 @@ cmd_relaunch() {
         esac
         shift
     done
-    [ -f "$harness_root/session.rc" ] || die 'close the app window before relaunching it'
+    [ -f "$state/app-exited" ] || die 'close the app window before relaunching it'
     exec 7>"$state/relaunch.lock"
     flock -n 7 || die 'a relaunched app is already running'
     nested_session_env
@@ -1675,7 +1713,8 @@ cmd_start() {
         rm -f -- "$state/codex-executable" "$state/codex-executable.json"
     fi
     rm -f -- "$state/codex-executable-installed.json"
-    rm -f -- "$state/ready" "$state/failed" "$state/stop" "$state/env" "$state/app-env" "$state/over-limit" "$state/notice"
+    rm -f -- "$state/ready" "$state/failed" "$state/stop" "$state/env" "$state/app-env" "$state/over-limit" "$state/notice" \
+        "$state/notifications-seen" "$state/app-exited"
     # Readiness belongs to one live session and one additional-window command.
     # A previous side must not satisfy a caller waiting for this side to map.
     rm -f -- "$state"/window-* "$state/replaying"
@@ -1803,6 +1842,56 @@ join_app_env() {
     done <"$state/app-env"
 }
 
+# Nothing on the session's private bus draws notifications, so the daemon's
+# notices would go nowhere. A recorder from this tool, the same on both sides,
+# owns org.freedesktop.Notifications there for the whole session, starting
+# before the app, which must not activate the host's notification service
+# there first.
+record_notifications() {
+    local side=$1 diagnostics=$logs/notifications-$1.log
+    [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 0
+    /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" serve "$logs/notifications-$side.jsonl" \
+        >>"$diagnostics" 2>&1 </dev/null 7>&- 8<&- 9>&- &
+    local recorder=$! _
+    for _ in {1..50}; do
+        grep -qs '^recording notifications' "$diagnostics" && return 0
+        kill -0 "$recorder" 2>/dev/null || break
+        sleep 0.1
+    done
+    # start reports it with the session.
+    printf 'notifications will not be recorded this session; see %s\n' "$diagnostics" >>"$state/notice"
+}
+
+cmd_notification() {
+    local action=${1:-} side timeout=30
+    [ "$#" -eq 0 ] || shift
+    case $action in
+    wait)
+        side=$(current_side)
+        case $# in
+        0) ;;
+        2) [ "$1" = --timeout ] && [[ $2 =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le 600 ] ||
+            die 'notification wait takes --timeout SECONDS, 1 to 600' 2
+            timeout=$2 ;;
+        *) die 'notification wait takes --timeout SECONDS, 1 to 600' 2 ;;
+        esac
+        /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" wait \
+            "$logs/notifications-$side.jsonl" "$state/notifications-seen" --timeout "$timeout"
+        ;;
+    list)
+        [ "$#" -eq 0 ] || die 'notification list takes no options' 2
+        # Like env, it reads the last session's side once that has stopped.
+        if live_session || [ ! -f "$state/side" ]; then
+            side=$(current_side)
+        else
+            side=$(cat "$state/side")
+        fi
+        /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" list "$logs/notifications-$side.jsonl"
+        ;;
+    *) die 'notification needs wait [--timeout SECONDS] or list' 2 ;;
+    esac
+}
+
 cmd_drive() {
     current_side >/dev/null
     nested_session_env
@@ -1821,18 +1910,22 @@ cmd_nested() {
 }
 
 cmd_shot() {
-    local name=${1:-} side encoding=(-quality 92)
+    local name=${1:-} side encoding=(-quality 92) notification= output_width
     [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die 'shot name must use letters, digits and hyphens' 2
     shift
-    [ "$#" -le 1 ] || die 'shot takes a name and at most one option' 2
-    case ${1:-} in
-    '') ;;
-    --lossless) encoding=(-define webp:lossless=true) ;;
-    *) die "unknown shot option: $1" 2 ;;
-    esac
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+        --lossless) encoding=(-define webp:lossless=true) ;;
+        --notification) notification=1 ;;
+        *) die "unknown shot option: $1" 2 ;;
+        esac
+        shift
+    done
     side=$(current_side)
     load_side "$side" "$state/source"
-    (
+    output_width=$(
+        # A command substitution does not inherit errexit.
+        set -e
         nested_session_env
         local observed
         observed=$(timeout -k 5 30 niri-harness --no-heal --session "$session_name" --json observe --no-text) ||
@@ -1848,20 +1941,35 @@ width, height = viewport["width"], viewport["height"]
 w, h = window["size"]
 if w > width + 2 or h > height + 2:
     sys.exit(f"native-evidence: app window {w}x{h} exceeds viewport {width}x{height}; restart with a larger --width/--height")
+# niri-harness captures the whole output.
+print(width)
 ' <<<"$observed"
         timeout -k 5 60 niri-harness --no-heal --session "$session_name" shot "$side-$name" >/dev/null
     )
-    local webp="$shots/$side-$name.webp" manifest="$shots/manifest.tsv" incoming
+    local webp="$shots/$side-$name.webp" manifest="$shots/manifest.tsv" incoming capture
     # The capture lands in raw/ and replaces the shot only while that is
     # missing or still the last capture, so a retake never overwrites a shot
     # edited since, such as one with an address masked out.
     incoming=$(mktemp -d -- "$task/.incoming.XXXXXXXX")
-    if ! magick "$harness_root/shots/$side-$name.png" "${encoding[@]}" "$incoming/$side-$name.webp" ||
+    capture=$harness_root/shots/$side-$name.png
+    # The notification the last wait printed, drawn over the app as a
+    # desktop would show it, from exactly what the daemon sent.
+    if [ -n "$notification" ]; then
+        # Beside incoming/, whose every file is delivered as a shot.
+        cp -- "$capture" "$incoming.png"
+        capture=$incoming.png
+        if ! /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" draw \
+            "$logs/notifications-$side.jsonl" "$state/notifications-seen" "$capture" --output-width "$output_width"; then
+            rm -rf -- "$incoming" "$incoming.png"
+            die "could not draw the notification on the shot $side-$name"
+        fi
+    fi
+    if ! magick "$capture" "${encoding[@]}" "$incoming/$side-$name.webp" ||
         ! /usr/bin/python3 -I "$tool_root/scripts/native-evidence-shots.py" deliver "$task" "$incoming"; then
-        rm -rf -- "$incoming"
+        rm -rf -- "$incoming" "$incoming.png"
         die "could not save the shot $side-$name"
     fi
-    rm -rf -- "$incoming"
+    rm -rf -- "$incoming" "$incoming.png"
     # A retake replaces its row, so each image has one record of its source.
     {
         grep -vF -- "$side-$name.webp"$'\t' "$manifest" 2>/dev/null || true
@@ -1987,6 +2095,7 @@ case $command in
         ;;
     drive) cmd_drive "$@" ;;
     nested) cmd_nested "$@" ;;
+    notification) cmd_notification "$@" ;;
     shot) cmd_shot "$@" ;;
     stop) cmd_stop ;;
     save-seed)
@@ -2001,7 +2110,7 @@ case $command in
     __session) run_session "$@" ;;
     __inner) run_inner "$@" ;;
     # Only the session's first window takes start's --restore-existing-only.
-    __app) run_app "$1" "" "$(cat -- "$state/start-restore-existing-only" 2>/dev/null)" ;;
+    __app) run_first_app "$1" ;;
     *) usage >&2; exit 2 ;;
 esac
 exit
