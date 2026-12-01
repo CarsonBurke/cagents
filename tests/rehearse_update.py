@@ -4070,6 +4070,22 @@ class CarriedWork(unittest.TestCase):
         self.assertIn("never named", "\n".join(self.carried.background_review("", [started])[1]))
         self.assertIn("case-invalid", "\n".join(self.carried.background_review(carried_on, [])[1]))
 
+    def test_a_carried_chat_may_be_counted_rather_than_named(self):
+        started = {"event": "started", "pid": 4, "prompts": ["Seeded subagents chat"], "time": 1}
+        counted = "  Keep running (9)        4 terminals, 5 agents; work continues\nUpdate now? [Y/n]\n"
+        evidence, errors = self.carried.background_review(counted, [started], ("run", "Running"), ("run", "Running"))
+        self.assertEqual(errors, [])
+        self.assertTrue(evidence["carried_on"])
+        for after in (("run", "Cancelled"), ("other", "Running"), None):
+            _, errors = self.carried.background_review(counted, [started], ("run", "Running"), after)
+            self.assertIn("did not carry its run on", "\n".join(errors))
+        _, errors = self.carried.background_review("Update now? [Y/n]\n", [started], ("run", "Running"),
+                                                   ("run", "Running"))
+        self.assertIn("never named", "\n".join(errors))
+        interrupted = [started, {"event": "interrupted", "pid": 4, "time": 9}]
+        _, errors = self.carried.background_review(counted, interrupted, ("run", "Running"), ("run", "Running"))
+        self.assertIn("did not say it would stop", "\n".join(errors))
+
     def test_vi_is_told_by_its_tilde_lines(self):
         screen = {"data": {"snapshot": {"text": "\n~\n~\n~\n\"x\" [New]"}}}
         self.assertTrue(self.carried.held_tui_running(self.carried.strings(screen)))

@@ -2148,8 +2148,7 @@ class Rehearsal:
             evidence['continued_run'], errors = carried.verify_continued_run(self, confirmed)
             self.errors += errors
         if args.background_agents:
-            evidence['background_agents'], errors = carried.background_review(carried.update_text(logs),
-                                                                              queued.turn_log(self.root))
+            evidence['background_agents'], errors = carried.verify_background_agents(self, logs)
             self.errors += errors
         if args.held_tui:
             held = json.loads((self.root/'held-modifier.json').read_text())['opened'][0]['terminal_id']

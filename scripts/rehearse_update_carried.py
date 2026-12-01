@@ -8,9 +8,10 @@
   before it was confirmed.
 - A Claude chat with background subagents (#5571 part 3): `--background-agents`
   seeds `chat-subagents`, whose first turn starts two background agents and
-  stays busy. The update's review must name the chat, and nothing may refuse
-  after the confirmation. If the update interrupts the chat's turn, the review
-  must have said its turn stops.
+  stays busy. Nothing may refuse after the confirmation. The review either
+  names the chat, saying its turn stops or why the update waits for it, or
+  carries it on: a carried chat is counted under Keep running, its turn is not
+  interrupted and the same run is still running after the update.
 - An idle, unviewed TUI holding a modifier (#5564): `--held-tui` starts `vi`
   in the terminal `--hold-modifier` leaves holding one. The update must not
   refuse for it, and the terminal must still be running `vi` afterwards.
@@ -34,6 +35,9 @@ LATE_REFUSALS = re.compile(r'cannot safely interrupt this conversation|finish it
 # A review line saying the update stops a conversation's turn.
 STOPS_TURN = re.compile(r'current turn[^;]*\bstops?\b|stops this agent.s current turn', re.IGNORECASE)
 HELD_TUI = 'exec vi -n\r'
+# The review's count of the agents the update carries, which it lists only
+# where one needs explaining.
+KEPT_AGENTS = re.compile(r'^\s*Keep running \(\d+\).*\b\d+ agents?\b', re.MULTILINE)
 
 
 def update_text(update_logs):
@@ -86,25 +90,51 @@ def verify_continued_run(rehearsal, confirmed_at, *, timeout=300):
     return evidence, errors
 
 
-def background_review(transcript, turns):
-    """Judge what the update did with chat-subagents. Returns (evidence, errors)."""
+def background_review(transcript, turns, before=None, after=None):
+    """Judge what the update did with chat-subagents. BEFORE and AFTER are its
+    (run, state) when the update began and once it ended. Returns (evidence,
+    errors)."""
     errors = []
     lines = [line.strip() for line in transcript.splitlines() if SUBAGENT_CHAT in line]
     started = queued.starts(turns, SUBAGENT_PROMPT)
     pids = {row['pid'] for row in started}
     interrupted = [row for row in turns if row.get('event') == 'interrupted' and row.get('pid') in pids]
+    def running(record):
+        return bool(record and record[0]) and str(record[1]).lower() == 'running'
+    carried_on = (not interrupted and running(before) and running(after) and before[0] == after[0]
+                  and bool(KEPT_AGENTS.search(transcript)))
     evidence = {'review_lines': lines, 'tasks_named': [task for task in SUBAGENT_TASKS if task in transcript],
-                'interrupted_turns': len(interrupted), 'late_refusals': LATE_REFUSALS.findall(transcript)}
+                'interrupted_turns': len(interrupted), 'late_refusals': LATE_REFUSALS.findall(transcript),
+                'before': before, 'after': after, 'carried_on': carried_on}
     if not started:
         errors.append(f'background agents: case-invalid: {SUBAGENT_CHAT} never started its turn')
-    if not lines:
-        errors.append(f'background agents: the update review never named {SUBAGENT_CHAT}')
     if interrupted and not any(STOPS_TURN.search(line) for line in lines):
         errors.append(f'background agents: the update interrupted {SUBAGENT_CHAT}\'s turn, which its review did '
                       'not say it would stop')
+    elif not interrupted and not lines and not carried_on:
+        errors.append(f'background agents: the update review never named {SUBAGENT_CHAT}, and did not carry '
+                      f'its run on (before {before}, after {after})')
     if evidence['late_refusals']:
         errors.append(f'the update refused: {", ".join(sorted(set(evidence["late_refusals"])))}')
     return evidence, errors
+
+
+def agent_run(rehearsal, snapshot, name):
+    """NAME's (run, state) now, by its agent ID in SNAPSHOT."""
+    key, _ = agent_record(snapshot, name)
+    if not key:
+        return None
+    _, response = rehearsal.cli('--no-start', 'agent', 'status', key, check=False)
+    run = ((response.get('data') or {}).get('run') or {}) if isinstance(response, dict) else {}
+    return run.get('id'), run.get('state')
+
+
+def verify_background_agents(rehearsal, update_logs):
+    before_snapshot = json.loads((rehearsal.root/'records/before/snapshot.json').read_text())
+    _, record = agent_record(before_snapshot, SUBAGENT_CHAT)
+    before = (record.get('run'), record.get('state')) if record else None
+    after = agent_run(rehearsal, before_snapshot, SUBAGENT_CHAT)
+    return background_review(update_text(update_logs), queued.turn_log(rehearsal.root), before, after)
 
 
 def strings(value):
