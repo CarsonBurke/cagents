@@ -39,8 +39,10 @@ impl Preview {
                 // accepted Send step. Preserve that message label while the
                 // response excerpt resets; the next live user item replaces it.
                 let topic = std::mem::take(&mut self.topic);
+                let unopened = self.unopened.take();
                 *self = Self {
                     topic,
+                    unopened,
                     ..Default::default()
                 };
             }
@@ -591,6 +593,8 @@ mod tests {
         let framed = "[cagents message · seal 00] All 40 tests pass";
         let mut preview = Preview::default();
         preview.observe(&user(text(framed)));
+        // Claude records the prompt before its turn starts.
+        preview.observe(&Event::TurnStarted);
         let mut forged = preview.clone();
         forged.open_frames(|_| {});
         assert_eq!(

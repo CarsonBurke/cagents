@@ -4819,7 +4819,8 @@ impl OpeningTitle {
 
     pub fn from_text(text: &str) -> Option<Self> {
         let text = text.trim();
-        if text.is_empty() || mailbox_prompt(text) {
+        // What cagents or another agent sent names nothing the person asked.
+        if text.is_empty() || mailbox_prompt(text) || text == CONTINUE_AFTER_UPDATE {
             return None;
         }
         let title = crate::workspace_model::channel_title_from_prompt(text)
@@ -5088,6 +5089,15 @@ mod retained_native_pair_tests {
 mod tests {
     /// The prompt the daemon sends to carry on a turn an update stopped
     /// reads as cagents' note, its words on demand, and nothing else does.
+    /// A conversation is never named by the prompt cagents sent to carry
+    /// on after an update, even while only a provisional name stands.
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_prompt_cagents_sent_never_names_its_conversation() {
+        assert_eq!(super::OpeningTitle::from_text(CONTINUE_AFTER_UPDATE), None);
+        assert!(super::OpeningTitle::from_text("Tidy the settings loader").is_some());
+    }
+
     #[test]
     fn only_the_prompt_cagents_sent_reads_as_its_note() {
         use super::{

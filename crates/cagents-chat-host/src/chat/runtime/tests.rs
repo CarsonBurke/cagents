@@ -3814,21 +3814,34 @@ fn notification_names_a_turn_another_agent_or_cagents_began_as_the_transcript_do
     ]));
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
-    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    let (updates, receiver) = crossbeam_channel::unbounded();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, move |update| {
+        let _ = updates.send(update);
+    })
+    .unwrap();
     until(&handle, |snapshot| snapshot.ready);
+    // What each finished turn sent: the desktop, phone and attention journal
+    // all take this content.
+    let sent = |receiver: &crossbeam_channel::Receiver<Update>| {
+        receiver
+            .try_iter()
+            .filter_map(|update| match update {
+                Update::AttentionContext { content, .. } => content,
+                _ => None,
+            })
+            .map(|content| content.conversation)
+            .collect::<Vec<_>>()
+    };
 
     handle.command(Command::Refresh).unwrap();
-    let message = handle.notification_content(crate::notifications::Kind::Succeeded);
-    assert!(
-        message.conversation.starts_with("Message from tester"),
-        "{message:?}"
-    );
-    assert!(!message.conversation.contains("[cagents"), "{message:?}");
+    let message = sent(&receiver);
+    assert_eq!(message.len(), 1, "{message:?}");
+    assert!(message[0].starts_with("Message from tester"), "{message:?}");
+    assert!(!message[0].contains("[cagents"), "{message:?}");
 
     // Cagents carrying on keeps that name rather than quoting its prompt.
     handle.command(Command::Refresh).unwrap();
-    let carried_on = handle.notification_content(crate::notifications::Kind::Succeeded);
-    assert_eq!(carried_on.conversation, message.conversation);
+    assert_eq!(sent(&receiver), message);
     handle.close().unwrap();
 }
 

@@ -4760,7 +4760,25 @@ impl Actor {
 
     /// Applies one frame. `confirmed` is the conversation identity the
     /// provider left the frame with, when the frame changed it.
-    fn apply_step(&mut self, step: Step, confirmed: Option<Option<String>>) -> Result<(), String> {
+    fn apply_step(
+        &mut self,
+        mut step: Step,
+        confirmed: Option<Option<String>>,
+    ) -> Result<(), String> {
+        // Everything that names a turn by what began it, from the live
+        // preview to the notifications this frame sends, reads it as the
+        // transcript shows it: a prompt cagents or another agent sent is
+        // theirs, never the person's words.
+        let mut user_items = step.events.iter_mut().filter_map(|event| match event {
+            Event::Item(item) if item.role == super::Role::User => Some(item),
+            _ => None,
+        });
+        if let Some(first) = user_items.next() {
+            let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            std::iter::once(first)
+                .chain(user_items)
+                .for_each(|item| store.recognize(item));
+        }
         if let Some(outcome) = step.compaction {
             self.settle_compaction(outcome);
         }
@@ -4843,7 +4861,7 @@ impl Actor {
         // Stop further Store writes, then report the original error after
         // this bounded frame's semantic proof has been published.
         let mut frame_error = None;
-        for mut event in step.events {
+        for event in step.events {
             if matches!(event, Event::TurnStartConfirmed) {
                 if !suppress_current_notification {
                     self.resident_dirty = true;
@@ -4932,17 +4950,6 @@ impl Actor {
                         | Event::Reset { .. }
                 )
             {
-                // A notification names its turn by what began it, so that
-                // reads as the transcript shows it: a prompt cagents or
-                // another agent sent is theirs, never the person's words.
-                if let Event::Item(item) = &mut event
-                    && item.role == super::Role::User
-                {
-                    self.store
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .recognize(item);
-                }
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 Arc::make_mut(&mut state.notification_preview).observe(&event);
             }
