@@ -1417,9 +1417,8 @@ HOST
         [[ $answer == "$VERSION" ]] || fail 'not published'
     fi
     summaries_arguments
-    "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --promote "$digest" "${SUMMARIES_ARGS[@]}" \
-        || { rm -f -- "$SUMMARIES_FILE"; fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION --actions again"; }
-    rm -f -- "$SUMMARIES_FILE"
+    "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --promote "$digest" --summaries "$SUMMARIES_FILE" \
+        || fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION --actions again"
 }
 
 # TAG's release on GitHub: published, draft or none. A failure to read it
@@ -1459,28 +1458,26 @@ draft_not_ready() {
     fi
 }
 
-# Main's curated release summaries, in a file the publisher reads: the site's
+# Main's curated release summaries, in a file for the publisher: the site's
 # release notes rebuild from main when a release is published, so the release
-# body takes its summary from the same place. Prints nothing when main has
-# none.
-main_summaries() {
-    local file
+# body takes its summary from the same place. Main without the file has no
+# summaries, whatever this checkout holds. The file goes when release exits.
+SUMMARIES_FILE=
+summaries_arguments() {
+    local listing
     repository_git fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main \
         || fail 'cannot fetch main from origin to read its release summaries'
-    file=$(mktemp "${TMPDIR:-/tmp}/cagents-summaries.XXXXXX") || fail 'cannot make a temporary file'
-    if repository_git cat-file -e refs/remotes/origin/main:website/releases.json 2>/dev/null; then
-        repository_git show refs/remotes/origin/main:website/releases.json > "$file" \
-            || { rm -f -- "$file"; fail "cannot read main's release summaries"; }
-        printf '%s' "$file"
+    listing=$(repository_git ls-tree --full-tree refs/remotes/origin/main -- website/releases.json) \
+        || fail "cannot list main's website/releases.json"
+    SUMMARIES_FILE=$(mktemp "${TMPDIR:-/tmp}/cagents-summaries.XXXXXX") || fail 'cannot make a temporary file'
+    trap 'rm -f -- "$SUMMARIES_FILE"' EXIT
+    trap 'exit 1' HUP INT TERM
+    if [[ -z $listing ]]; then
+        printf '[]\n' > "$SUMMARIES_FILE"
     else
-        rm -f -- "$file"
+        repository_git show refs/remotes/origin/main:website/releases.json > "$SUMMARIES_FILE" \
+            || fail "cannot read main's release summaries"
     fi
-}
-
-summaries_arguments() {
-    SUMMARIES_FILE=$(main_summaries) || exit 1
-    SUMMARIES_ARGS=()
-    if [[ -n $SUMMARIES_FILE ]]; then SUMMARIES_ARGS=(--summaries "$SUMMARIES_FILE"); fi
 }
 
 signed_bundle() {
@@ -1518,9 +1515,8 @@ case $COMMAND in
             # It verifies the signature, checksums, archives and a smoke
             # install, and only then pushes the tag and uploads.
             summaries_arguments
-            "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --dist "$bundle" --push-tag "${SUMMARIES_ARGS[@]}" \
-                || { rm -f -- "$SUMMARIES_FILE"; fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION again"; }
-            rm -f -- "$SUMMARIES_FILE"
+            "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --dist "$bundle" --push-tag --summaries "$SUMMARIES_FILE" \
+                || fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION again"
         fi
         start_next_version
         ;;

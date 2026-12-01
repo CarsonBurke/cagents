@@ -46,6 +46,7 @@ import json
 import os
 import re
 import shutil
+import string
 import subprocess
 import sys
 import tempfile
@@ -449,8 +450,21 @@ def notes(repository: Path, start: str | None, end: str) -> str:
 SITE_RELEASES = "https://cagents.carsonburke.com/releases/"
 STABLE_TAG = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 SUMMARY_LISTS = (("new", "New", 1, 5), ("fixed", "Fixed", 0, 4), ("install", "Install", 0, 3))
-# Characters Markdown would read as formatting or HTML in a plain sentence.
-MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]<>#|~])")
+# Every ASCII punctuation character but @, which Markdown could read as
+# formatting, a list, an entity, HTML or math in a plain sentence.
+MARKDOWN_SPECIAL = re.compile("([" + re.escape(string.punctuation.replace("@", "")) + "])")
+# A mention, as publish-release quotes them so that no one is notified.
+MENTION = re.compile(r"(?:^|(?<=[\s(]))@[A-Za-z0-9][-\w]*")
+
+
+def markdown_text(value: str) -> str:
+    """A curated sentence as literal Markdown text, its mentions quoted."""
+    value = " ".join(value.split())
+    parts, start = [], 0
+    for mention in MENTION.finditer(value):
+        parts += [MARKDOWN_SPECIAL.sub(r"\\\1", value[start:mention.start()]), f"`{mention.group()}`"]
+        start = mention.end()
+    return "".join(parts) + MARKDOWN_SPECIAL.sub(r"\\\1", value[start:])
 
 
 def valid_date(value: object) -> bool:
@@ -469,7 +483,7 @@ def sentences(value: object) -> bool:
 def curated_summaries(path: Path) -> list[dict]:
     """The curated list, refused on the first entry the website would refuse."""
     try:
-        entries = json.loads(path.read_text())
+        entries = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise Refused(f"cannot read the release summaries in {path}: {error}") from error
     if not isinstance(entries, list):
@@ -500,14 +514,13 @@ def summary(path: Path, version: str) -> str:
     if version_key(version) is None:
         raise Refused("version must be a stable semantic version")
     tag = f"v{version}"
-    entry = next((entry for entry in curated_summaries(path) if entry["tag"] == tag), None)
-    if entry is None:
+    release = next((entry for entry in curated_summaries(path) if entry["tag"] == tag), None)
+    if release is None:
         return ""
-    text = lambda value: MARKDOWN_SPECIAL.sub(r"\\\1", " ".join(value.split()))
-    lines = [text(entry["headline"]), ""]
+    lines = [markdown_text(release["headline"]), ""]
     for key, title, _, _ in SUMMARY_LISTS:
-        if entry.get(key):
-            lines += [f"### {title}", *(f"- {text(item)}" for item in entry[key]), ""]
+        if release.get(key):
+            lines += [f"### {title}", *(f"- {markdown_text(item)}" for item in release[key]), ""]
     lines.append(f"[Release notes for {tag} on the website]({SITE_RELEASES}#{tag})")
     return "\n".join(lines) + "\n"
 

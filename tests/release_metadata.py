@@ -380,11 +380,22 @@ class ReleaseMetadata(unittest.TestCase):
             {"tag": "v1.2.2", "date": "2026-01-01", "headline": "Older.", "new": ["Old."], "fixed": ["Fixed."]},
         ])
         printed = run("summary", "--releases", str(path), "--version", "1.2.3").stdout
-        self.assertEqual(printed, "Share \\*chats\\* \\<now\\>.\n\n### New\n- Share a chat.\n- Ask @someone to look.\n\n"
-                         "### Install\n- Linux: an AppImage.\n\n"
+        self.assertEqual(printed, "Share \\*chats\\* \\<now\\>\\.\n\n### New\n- Share a chat\\.\n- Ask `@someone` to look\\.\n\n"
+                         "### Install\n- Linux\\: an AppImage\\.\n\n"
                          "[Release notes for v1.2.3 on the website](https://cagents.carsonburke.com/releases/#v1.2.3)\n")
-        self.assertIn("### Fixed\n- Fixed.\n", run("summary", "--releases", str(path), "--version", "1.2.2").stdout)
+        self.assertIn("### Fixed\n- Fixed\\.\n", run("summary", "--releases", str(path), "--version", "1.2.2").stdout)
         self.assertEqual(run("summary", "--releases", str(path), "--version", "1.2.4").stdout, "")
+
+    def test_summary_sentences_render_as_written(self):
+        for sentence, rendered in (
+            ("1. Not a list", "1\\. Not a list"), ("- Not nested", "\\- Not nested"),
+            ("Tom &amp; Jerry", "Tom \\&amp\\; Jerry"), ("Set $HOME/$USER", "Set \\$HOME\\/\\$USER"),
+            ("Thanks @foo_bar (@x-y) a@b", "Thanks `@foo_bar` \\(`@x-y`\\) a@b"), ("# Not a heading", "\\# Not a heading"),
+        ):
+            with self.subTest(sentence=sentence):
+                path = self.summaries([{"tag": "v1.0.0", "date": "2026-01-02", "headline": sentence, "new": [sentence]}])
+                printed = run("summary", "--releases", str(path), "--version", "1.0.0").stdout
+                self.assertTrue(printed.startswith(f"{rendered}\n\n### New\n- {rendered}\n"), printed)
 
     def test_summary_refuses_what_the_website_would_refuse(self):
         good = {"tag": "v1.0.0", "date": "2026-01-02", "headline": "A release.", "new": ["A thing."]}

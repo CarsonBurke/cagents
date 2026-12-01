@@ -114,13 +114,19 @@ fi
 TAG=v$VERSION
 # The website's curated summary of this release, which the release body leads
 # with so that it and the site's release notes say the same. Read and checked
-# now, so a malformed list stops before anything is uploaded.
+# now, so a malformed list stops publication before anything is uploaded. A
+# draft goes without it instead: publication sets the body again, and a tag's
+# draft must not be held up by a list that main can still correct.
 if [[ -z $SUMMARIES && -f $ROOT_DIR/website/releases.json ]]; then SUMMARIES=$ROOT_DIR/website/releases.json; fi
 SUMMARY=
 if [[ -n $SUMMARIES ]]; then
     [[ -f $SUMMARIES ]] || fail "release summaries not found: $SUMMARIES"
-    SUMMARY=$("$ROOT_DIR/scripts/release-metadata" summary --releases "$SUMMARIES" --version "$VERSION") \
-        || fail "cannot read the summary of $TAG from $SUMMARIES"
+    if ! SUMMARY=$("$ROOT_DIR/scripts/release-metadata" summary --releases "$SUMMARIES" --version "$VERSION"); then
+        "$DRAFT" || fail "cannot read the summary of $TAG from $SUMMARIES"
+        warning="the draft of $TAG leaves out its summary, which $SUMMARIES cannot give; publication adds it from main"
+        if [[ ${GITHUB_ACTIONS:-} == true ]]; then printf '::warning::%s\n' "$warning" >&2; else printf '%s: %s\n' "$PROGRAM" "$warning" >&2; fi
+        SUMMARY=
+    fi
 fi
 SOURCE_COMMIT=$(checkout_git rev-parse --verify "refs/tags/$TAG^{commit}") \
     || fail "missing local commit tag: $TAG"
@@ -791,7 +797,8 @@ if [[ -n $PROMOTE ]]; then
     # where the release was built.
     built=$(jq -r --arg commit "\`$SOURCE_COMMIT\`." \
         '(.body // "") | split("\n") | map(select(startswith("Built") and endswith($commit))) | last // empty' <<< "$draft")
-    BUILT_BY=${built:-$BUILT_BY}
+    [[ -n $built ]] || fail "the draft of $TAG does not say where it was built from $SOURCE_COMMIT"
+    BUILT_BY=$built
 fi
 BUNDLE_HASH=$(sha256sum "$DIST_DIR/release-metadata.json")
 BUNDLE_HASH=${BUNDLE_HASH%% *}
