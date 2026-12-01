@@ -423,7 +423,9 @@ plan_answered() {
 # {"_exit": STATUS} ends the provider there, as a crash does, mid-turn and
 # without a result; with "_once": true each such line does so only once,
 # which fixture-frames.exited records by line number, so the resumed
-# provider goes on.
+# provider goes on. Input sent with priority "next" while a pause runs joins
+# the turn at its next line, as Claude Code takes it at the turn's next step;
+# "later" input waits for the turn's end.
 frames_file=$config/fixture-frames.jsonl
 frames_ended=0
 frames_turn() {
@@ -433,6 +435,7 @@ frames_turn() {
     busy=true
     while IFS= read -r spec; do
         frame_line=$((frame_line + 1))
+        take_steers
         [ -n "$spec" ] || continue
         delay=$(printf '%s' "$spec" | jq -r '._sleep // empty')
         if [ -n "$delay" ]; then
@@ -807,6 +810,10 @@ handle_control() {
         if [ "$busy" = false ] || [ "${#queued_frames[@]}" -eq 0 ]; then answer=nothing_waiting; fi
         metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "$answer" \
             '{still_queued: map(select(type == "object") | .uuid), send_now: $answer}')
+    elif [ "$subtype" = interrupt ]; then
+        # A plain Stop drops what this fixture holds (below), and its answer
+        # says so as Claude Code's does.
+        metadata='{"still_queued":[]}'
     elif [ "$subtype" = initialize ]; then
         metadata=$(jq -cn --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,models:[{value:"haiku",displayName:"Claude Haiku"}]}')
         if [ "$fast_fixture" = 1 ]; then
@@ -901,6 +908,34 @@ handle_control() {
             deliver_queued
             ;;
     esac
+}
+
+# Claude Code takes "next" input into the running turn at its next step: each
+# message is replayed and started there, and the turn answers it before it
+# goes on.
+take_steers() {
+    local queued uuid kept=() taken=()
+    for queued in "${queued_frames[@]}"; do
+        if [ "$(printf '%s' "$queued" | jq -r '.priority // empty')" = next ]; then
+            taken+=("$queued")
+        else
+            kept+=("$queued")
+        fi
+    done
+    [ "${#taken[@]}" -gt 0 ] || return 0
+    queued_frames=("${kept[@]}")
+    for queued in "${taken[@]}"; do
+        uuid=$(printf '%s' "$queued" | jq -r '.uuid')
+        persist_record "$queued"
+        printf '%s' "$queued" | jq -c '. + {isReplay: true}'
+        jq -cn --arg uuid "$uuid" '{type:"command_lifecycle",command_uuid:$uuid,state:"started"}'
+    done
+    emit_record "$(jq -cn --arg id "fixture-steered-$turn-$frame_line" \
+        '{type:"assistant",uuid:$id,message:{id:$id,role:"assistant",content:[{type:"text",text:"Thanks, that changes what I do next. I\u2019ll take it into account before going on."}]}}')"
+    for queued in "${taken[@]}"; do
+        jq -cn --arg uuid "$(printf '%s' "$queued" | jq -r '.uuid')" \
+            '{type:"command_lifecycle",command_uuid:$uuid,state:"completed"}'
+    done
 }
 
 forget_queued() {
