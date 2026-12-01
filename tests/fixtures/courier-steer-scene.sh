@@ -21,8 +21,11 @@
 #   steered   "Release notes" tells the busy lead the checks passed. Shoots
 #             steered-sender, the sender's row, and steered-recipient, the
 #             lead's turn, which answers a message steered into it.
-#   prompted  "Changelog" asks the now idle "Release notes" a question. Shoots
-#             prompted-sender, the sender's row.
+#   prompted  "Changelog" asks an idle conversation the person started, which
+#             no agent run takes, for its summary. Shoots prompted-sender, the
+#             sender's row, and prompted-recipient, the turn the message
+#             started there. (An idle agent takes a message as a run, as
+#             before.)
 set -euo pipefail
 
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
@@ -124,15 +127,34 @@ channel() {
         jq -er '.data.channel.id'
 }
 
+# The centre of the sidebar row titled $1, matched on its last word, which
+# the reader keeps whole. The transcript can name the same channel, as a
+# peer message's "Message from Release notes" does, so only the sidebar's
+# runs count.
+sidebar_row() {
+    evidence drive --json observe 2>/dev/null | /usr/bin/python3 -c '
+import json, sys
+word = sys.argv[1].split()[-1].lower()
+runs = [r for r in json.load(sys.stdin)["runs"]
+        if r["x"] + r["width"] / 2 < 260 and r["y"] > 90 and word in r["text"].lower()]
+if not runs:
+    raise SystemExit(1)
+r = min(runs, key=lambda r: r["y"])
+print("{},{}".format(round(r["x"] + r["width"] / 2), round(r["y"] + r["height"] / 2)))
+' "$1"
+}
+
 # Show the channel titled $1, by its sidebar row or else the command palette.
 show() {
-    local tries=0
-    until evidence drive click "$1" >/dev/null 2>&1; do
+    local tries=0 point
+    until point=$(sidebar_row "$1"); do
         tries=$((tries + 1))
         [ "$tries" -lt 10 ] || break
         sleep 2
     done
-    if [ "$tries" -ge 10 ]; then
+    if [ "$tries" -lt 10 ]; then
+        evidence drive click "$point" >/dev/null
+    else
         evidence drive key ctrl+shift+p >/dev/null
         evidence drive wait 'Search commands' --timeout 5 >/dev/null
         evidence drive type "# $1" >/dev/null
@@ -164,7 +186,7 @@ if [ "$SIDE" = after ]; then
 else
     steered='are idle|when they|Arrives'
     # An idle agent's conversation took it as "Started a run for them".
-    prompted='are idle|when they|Arrives|run for|for them'
+    prompted='are idle|when they|Arrives'
 fi
 # A synthetic Claude's first turn otherwise stays open after its answer.
 printf '%s\n' 3 >"$config/fixture-first-turn-seconds"
@@ -195,7 +217,9 @@ await 'checks passed\.$|Told the release' 90
 row_shot steered-sender "$steered"
 show 'Release lead'
 if [ "$SIDE" = after ]; then
-    await 'Message from' 60
+    # The peer-message row's title or the lead's answer to it; the reader
+    # splits "Message from" where it likes.
+    await 'Message|cagents message' 60
 else
     sleep 5
 fi
@@ -203,11 +227,48 @@ shot steered-recipient
 
 log prompted
 await_idle 'Release notes' 60
-printf '%s\n' 'Asked Release notes for the summary.' >"$config/fixture-reply.md"
-printf '%q send release-notes %q\n' "$cli" 'Send me the summary for the changelog.' \
+# The person's own conversation, in a new channel: no agent hosts it, so a
+# message reaches it as a prompt rather than as an agent's run.
+sessions() {
+    evidence cli --json sessions --all |
+        jq -r '[.. | objects | select(.state? != null and .id? != null and .agent? == null) | .id] | sort | .[]'
+}
+known=$(sessions)
+printf '%s\n' 'The summary is drafted.' >"$config/fixture-reply.md"
+# A new channel opens selected, on a Claude chat.
+evidence drive key ctrl+shift+g >/dev/null
+await 'Your conversation|appears here' 30
+evidence drive click "$composer" >/dev/null
+evidence drive type 'Draft the changelog summary.' >/dev/null
+evidence drive key Return >/dev/null
+await 'drafted' 90
+desk=
+for _ in $(seq 30); do
+    desk=$(comm -13 <(printf '%s\n' "$known") <(sessions) | head -n 1)
+    [ -z "$desk" ] || break
+    sleep 2
+done
+[ -n "$desk" ] || { log 'the person'"'"'s conversation is not listed'; exit 1; }
+for _ in $(seq 30); do
+    evidence cli --json sessions --all |
+        jq -e --arg id "$desk" 'any(.. | objects | select(.id? == $id); .state == "idle")' >/dev/null &&
+        break
+    sleep 2
+done
+# Both the sender's turn and the one its message starts answer with it.
+printf '%s\n' 'The changelog summary is on its way.' >"$config/fixture-reply.md"
+printf '%q send %q %q\n' "$cli" "$desk" 'Send me the summary for the changelog.' \
     >"$config/fixture-run-once"
-spawn changelog claude 'Changelog' 'Ask Release notes for its summary.'
+spawn changelog claude 'Changelog' 'Ask for the changelog summary.'
 show 'Changelog'
-await 'Asked Release' 90
+await 'its way|way\.$' 90
 row_shot prompted-sender "$prompted"
 rm -f "$config/fixture-run-once"
+# The person's conversation, whose channel its first prompt named.
+show 'Draft the changelog summary'
+if [ "$SIDE" = after ]; then
+    await 'Message|cagents message' 60
+else
+    sleep 5
+fi
+shot prompted-recipient
