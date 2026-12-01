@@ -1061,6 +1061,75 @@ mod tests {
         assert!(app.chrome_popup.shown.is_none());
     }
 
+    /// Letting go of Alt while the switcher's surface has the keyboard opens
+    /// the selection and takes the surface down.
+    #[test]
+    fn releasing_the_hold_over_the_switchers_surface_opens_its_selection() {
+        let _surfaces = WithSurfaces::on();
+        let (mut app, _) = crate::app::tests::alt_tab_test_app();
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.window_width = 1600.0;
+        app.window_height = 1000.0;
+        let destinations = sidebar::workspace_cycle(&app.sidebar_model, &app.sidebar_state);
+        for destination in &destinations {
+            drop(app.update(Message::Sidebar(destination.clone())));
+        }
+        let previous = app.active_workspace_destination();
+        app.cycle_right();
+        let selected = app.workspace_switcher_selection();
+        assert_ne!(selected, previous);
+        drop(app.reconcile_chrome_popup(Task::none()));
+        let (_, surface) = shown_surface(&app).expect("the switcher's surface");
+        drop(app.chrome_popup_surface_opened(surface));
+        drop(app.update_chrome_popup(Action::ModalFocused(surface, None)));
+        let since = app.chrome_ui.workspace_preview_since.unwrap();
+        drop(app.update(Message::KeyEvent {
+            event: keyboard::Event::ModifiersChanged(keyboard::Modifiers::empty()),
+            captured: false,
+        }));
+        drop(app.update(Message::WorkspaceSwitcherReleased(since)));
+        assert_eq!(app.active_workspace_destination(), selected);
+        assert!(!app.workspace_switcher_open());
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(
+            app.chrome_popup.shown.is_none(),
+            "the surface is taken down"
+        );
+    }
+
+    /// A switcher whose surface doesn't open in time is drawn in the
+    /// window, over the pages, for the rest of the hold; the next hold
+    /// tries a surface again.
+    #[test]
+    fn a_switcher_slow_to_open_is_drawn_in_the_window_for_the_hold() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = crate::app::tests::workspace_switcher_test_app(3);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.window_width = 1600.0;
+        app.window_height = 1000.0;
+        app.cycle_right();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        let (_, surface) = shown_surface(&app).expect("the switcher's surface");
+        drop(app.update_chrome_popup(Action::Due(surface)));
+        assert!(app.chrome_popup.shown.is_none());
+        assert!(!app.modal_is_surface());
+        assert!(app.window_switcher().is_some(), "the window draws it");
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(
+            app.chrome_popup.shown.is_none(),
+            "not tried again during the hold"
+        );
+        app.cancel_workspace_preview();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(app.modal_is_surface());
+        app.cycle_right();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert_eq!(
+            shown_surface(&app).map(|(shows, _)| shows),
+            Some(Shows::Modal)
+        );
+    }
+
     /// The switcher's surface opens on its selection, even when the list's
     /// first frame there reported its top as the scroll before the opening
     /// was handled.
