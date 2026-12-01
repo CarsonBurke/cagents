@@ -399,17 +399,23 @@ pub(super) fn indicator(
         },
         BrowserControl::Agent => Indicator {
             chip,
+            // The agent connected may be one that controls the agents
+            // which opened it, so it goes unnamed.
             tip: format!(
-                "{name} opened this page and {}. It runs signed out, apart from your sign-ins. Use the page or choose Take over to use it yourself.",
+                "{name} opened this page and controls it.{} It runs signed out, apart from your sign-ins. Use the page or choose Take over to use it yourself.",
                 if connected {
-                    "is connected to it now"
+                    " An agent is connected to it now."
                 } else {
-                    "controls it"
+                    ""
                 }
             ),
             action: Some(HandOver {
                 label: "Take over",
-                name: format!("Take over this page from {name}"),
+                name: if connected {
+                    format!("Take over this page from {name}; an agent is connected to it now")
+                } else {
+                    format!("Take over this page from {name}")
+                },
                 control: BrowserControl::Person,
             }),
             live: connected,
@@ -435,13 +441,14 @@ pub(super) fn indicator(
     }
 }
 
-/// The dot an agent's chip shows while the agent is connected to its page.
-fn live_dot<'a>(tone: design::Tone) -> Element<'a, Message> {
+/// The dot an agent's chip shows while an agent is connected to its page,
+/// and the room for it while none is.
+fn live_dot<'a>(tone: design::Tone, live: bool) -> Element<'a, Message> {
     const SIZE: f32 = 6.0;
     widget::container(widget::Space::new().width(SIZE).height(SIZE))
         .class(cosmic::theme::Container::custom(move |theme| {
             widget::container::Style {
-                background: Some(cosmic::iced::Background::Color(tone.resolve(theme))),
+                background: live.then(|| cosmic::iced::Background::Color(tone.resolve(theme))),
                 border: cosmic::iced::Border {
                     radius: (SIZE / 2.0).into(),
                     ..Default::default()
@@ -1614,8 +1621,10 @@ impl Cagents {
                 .class(cosmic::theme::Text::Default)
                 .into(),
         ];
-        if live {
-            parts.push(live_dot(tone));
+        // Room for the dot stays while the agent controls the page, so the
+        // chip and the address bar beside it don't move as agents connect.
+        if agent.control == BrowserControl::Agent && agent_pages() == AgentPages::Run {
+            parts.push(live_dot(tone, live));
         }
         let chip = widget::container(
             widget::row::with_children(parts)

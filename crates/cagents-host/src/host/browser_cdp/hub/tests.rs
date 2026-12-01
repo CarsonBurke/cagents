@@ -18,6 +18,8 @@ struct World {
     hub: Hub,
     relay: RelayId,
     browser: Receiver<ToWindow>,
+    /// The report the window is to be sent next.
+    pending: Arc<std::sync::Mutex<Option<Report>>>,
     /// The reports the window was sent, as the calls are read.
     reports: RefCell<Vec<Report>>,
     /// The relay's count of messages waiting, which its writer gives back.
@@ -51,11 +53,12 @@ impl World {
     /// `ended` set if the hub ends the relay.
     fn with_relay(capacity: usize, ended: Arc<AtomicBool>) -> Self {
         let mut hub = Hub::default();
-        let (relay, browser, waiting) = Self::relay(&mut hub, capacity, ended);
+        let (relay, browser, waiting, pending) = Self::relay(&mut hub, capacity, ended);
         let mut world = Self {
             hub,
             relay,
             browser,
+            pending,
             reports: RefCell::default(),
             waiting,
             own: Lineage(TerminalId::new()),
@@ -72,22 +75,29 @@ impl World {
         hub: &mut Hub,
         capacity: usize,
         ended: Arc<AtomicBool>,
-    ) -> (RelayId, Receiver<ToWindow>, Budget) {
+    ) -> (
+        RelayId,
+        Receiver<ToWindow>,
+        Budget,
+        Arc<std::sync::Mutex<Option<Report>>>,
+    ) {
         let (sender, browser) = sync_channel(capacity);
         let waiting = Budget::default();
+        let pending = Arc::default();
         let relay = hub.add_relay(RelayLink {
             sender,
             end: Box::new(move || ended.store(true, Ordering::Release)),
             queued: Budget::default(),
             waiting: waiting.clone(),
+            report: Arc::clone(&pending),
         });
-        (relay, browser, waiting)
+        (relay, browser, waiting, pending)
     }
 
     /// The window relays its browser again, as after its socket ended.
     fn relay_again(&mut self) {
-        let (relay, browser, waiting) = Self::relay(&mut self.hub, 1024, Arc::default());
-        (self.relay, self.browser, self.waiting) = (relay, browser, waiting);
+        let (relay, browser, waiting, pending) = Self::relay(&mut self.hub, 1024, Arc::default());
+        (self.relay, self.browser, self.waiting, self.pending) = (relay, browser, waiting, pending);
         self.show_targets();
     }
 
@@ -189,8 +199,11 @@ impl World {
             .try_iter()
             .filter_map(|message| match message {
                 ToWindow::Cdp(message) => Some(serde_json::from_slice(&message).unwrap()),
-                ToWindow::Report(report) => {
-                    self.reports.borrow_mut().push(report);
+                ToWindow::Report => {
+                    self.waiting.give(1);
+                    if let Some(report) = self.pending.lock().unwrap().take() {
+                        self.reports.borrow_mut().push(report);
+                    }
                     None
                 }
             })
@@ -569,13 +582,14 @@ fn sessions_a_previous_daemon_left_are_detached_before_any_target_shows() {
         end: Box::new(|| {}),
         queued: Budget::default(),
         waiting: Budget::default(),
+        report: Arc::default(),
     });
     let calls = |browser: &Receiver<ToWindow>| -> Vec<Value> {
         browser
             .try_iter()
             .filter_map(|message| match message {
                 ToWindow::Cdp(message) => Some(serde_json::from_slice(&message).unwrap()),
-                ToWindow::Report(_) => None,
+                ToWindow::Report => None,
             })
             .collect()
     };
@@ -1237,5 +1251,45 @@ fn a_window_that_asks_is_told_which_panes_agents_are_connected_to() {
     assert!(
         world.reported().is_empty(),
         "the person's own connection is no agent"
+    );
+}
+
+#[test]
+fn a_window_behind_is_sent_one_report_the_latest_and_a_full_queue_waits() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut world = World::with_relay(1024, ended.clone());
+    world.hub.notice(world.relay, Notice::Reports);
+    assert!(
+        world.reported().is_empty(),
+        "a window starts with no agent connected"
+    );
+    let agent = world.agent(world.own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    world.hub.report();
+    // The window reads nothing meanwhile, and the agent lets go.
+    world.browser_sends(json!({"method": "Target.detachedFromTarget", "params": {
+        "sessionId": "S1", "targetId": OWN_PAGE,
+    }}));
+    world.hub.report();
+    assert_eq!(
+        world.reported(),
+        [Vec::<BrowserId>::new()],
+        "one report waited, replaced by the latest"
+    );
+
+    world.attach(&agent, 2, OWN_PAGE, "S2");
+    // The window's queue is full of the hub's own messages.
+    let mut held = 0;
+    while world.waiting.take(1, RELAY_QUEUE) {
+        held += 1;
+    }
+    world.hub.report();
+    assert!(world.reported().is_empty(), "no room, so no report yet");
+    assert!(!ended.load(Ordering::Acquire), "and the relay goes on");
+    world.waiting.give(held);
+    assert_eq!(
+        world.reported(),
+        [vec![world.own_pane]],
+        "sent once there is room"
     );
 }

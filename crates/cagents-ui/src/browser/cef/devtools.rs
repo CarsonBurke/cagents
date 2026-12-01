@@ -552,6 +552,71 @@ fn write(fd: &OwnedFd, bytes: &[u8]) -> io::Result<Option<usize>> {
 mod tests {
     use super::*;
 
+    /// A relay thread with a pipe for a browser and a socket for a daemon,
+    /// and what it said of the panes agents are connected to.
+    fn connected_relay() -> (Thread, UnixStream, Arc<Mutex<Vec<Vec<BrowserId>>>>) {
+        let pipe = || {
+            let mut fds = [0; 2];
+            // SAFETY: pipe2 fills both descriptors or fails.
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            // SAFETY: just created, owned by nothing else.
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        };
+        let ((from_browser, _), (_, to_browser)) = (pipe(), pipe());
+        // SAFETY: eventfd returns a new descriptor or -1.
+        let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(wake >= 0);
+        let shared = Arc::new(Shared {
+            notices: Mutex::new(Vec::new()),
+            stopped: AtomicBool::new(false),
+            // SAFETY: just created, owned by nothing else.
+            wake: unsafe { OwnedFd::from_raw_fd(wake) },
+        });
+        let said = Arc::<Mutex<Vec<Vec<BrowserId>>>>::default();
+        let heard = said.clone();
+        let mut thread = Thread::new(
+            DevtoolsPipe {
+                from_browser,
+                to_browser,
+            },
+            shared,
+            Box::new(move |browsers| heard.lock().unwrap().push(browsers)),
+        );
+        let (ours, daemon) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        thread.link = Some(Link {
+            socket: ours,
+            inbound: Vec::new(),
+            outbound: Vec::new(),
+            sent: 0,
+        });
+        (thread, daemon, said)
+    }
+
+    #[test]
+    fn panes_an_agent_is_connected_to_clear_when_the_daemon_goes() {
+        let (mut thread, mut daemon, said) = connected_relay();
+        let browser = BrowserId::new();
+        devtools::write_report(
+            &mut daemon,
+            &Report::Connected {
+                browsers: vec![browser],
+            },
+        )
+        .unwrap();
+        let mut buffer = vec![0; 4096];
+        thread.read_daemon(&mut buffer);
+        assert_eq!(*said.lock().unwrap(), [vec![browser]]);
+        drop(daemon);
+        thread.read_daemon(&mut buffer);
+        assert!(thread.link.is_none());
+        assert_eq!(
+            *said.lock().unwrap(),
+            [vec![browser], vec![]],
+            "no agent reaches a pane through a daemon that is gone"
+        );
+    }
+
     #[test]
     fn compacting_keeps_what_is_unsent() {
         let mut buffer = b"abcdef".to_vec();

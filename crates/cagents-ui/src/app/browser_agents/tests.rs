@@ -204,9 +204,14 @@ fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
     assert!(
         connected
             .tip
-            .starts_with("Ada opened this page and is connected to it now.")
+            .starts_with("Ada opened this page and controls it. An agent is connected to it now.")
     );
-    assert_eq!(connected.action, agent.action, "Take over stays the action");
+    let take_over = connected.action.expect("Take over stays the action");
+    assert_eq!(take_over.label, "Take over");
+    assert_eq!(
+        take_over.name,
+        "Take over this page from Ada; an agent is connected to it now"
+    );
     for control in [BrowserControl::Person, BrowserControl::Ended] {
         assert!(
             !indicator("Ada", control, AgentPages::Run, true).live,

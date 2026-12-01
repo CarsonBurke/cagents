@@ -161,8 +161,9 @@ impl ClientLink {
 pub(super) enum ToWindow {
     /// A DevTools message for its browser.
     Cdp(Vec<u8>),
-    /// Which of its panes agents are connected to.
-    Report(Report),
+    /// Write the report in [`RelayLink::report`]: whichever is latest when
+    /// the writer gets to it.
+    Report,
 }
 
 /// The hub's end of a window's relay.
@@ -175,6 +176,10 @@ pub(super) struct RelayLink {
     /// The messages queued for the window, given back as its writer takes
     /// each.
     pub(super) waiting: Budget,
+    /// The report the window is to be sent next, while a
+    /// [`ToWindow::Report`] for it is queued. A newer one replaces it, so
+    /// the queue holds one at most.
+    pub(super) report: Arc<std::sync::Mutex<Option<Report>>>,
 }
 
 /// Work the caller runs outside the hub's lock, then reports with
@@ -836,7 +841,25 @@ impl Hub {
             let report = Report::Connected {
                 browsers: connected.clone(),
             };
-            if relay.link.sender.try_send(ToWindow::Report(report)).is_ok() {
+            let mut pending = relay
+                .link
+                .report
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Queued as one of the hub's own messages, which the window must
+            // keep up with or lose its relay; one waiting is replaced.
+            let queued = pending.is_some()
+                || (relay.link.waiting.take(1, RELAY_QUEUE)
+                    && match relay.link.sender.try_send(ToWindow::Report) {
+                        Ok(()) => true,
+                        Err(_) => {
+                            relay.link.waiting.give(1);
+                            false
+                        }
+                    });
+            if queued {
+                *pending = Some(report);
+                drop(pending);
                 relay.reported = connected;
                 relay.report_stale = false;
             }

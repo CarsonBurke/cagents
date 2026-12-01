@@ -255,8 +255,9 @@ struct Client {
     host: Option<host::Host>,
     /// The host's DevTools relay to the daemon, while the host runs.
     relay: Option<devtools::Relay>,
-    /// The panes an agent is connected to, as the relay last said, until
-    /// this thread takes them.
+    /// The panes an agent is connected to, as the running host's relay last
+    /// said, until this thread takes them. Each host's relay gets its own,
+    /// so one that is ending can't speak for the next.
     reported: Arc<std::sync::Mutex<Option<Vec<BrowserId>>>>,
     /// The panes an agent is connected to.
     connected: HashSet<BrowserId>,
@@ -389,6 +390,7 @@ impl Client {
             let devtools = !crate::device::is_remote();
             let (host, pipe) = host::Host::spawn(presenter.formats()?, devtools)?;
             self.host = Some(host);
+            self.reported = Arc::default();
             let (reported, wake) = (self.reported.clone(), self.wake.clone());
             self.relay = pipe.and_then(|pipe| {
                 devtools::Relay::start(
@@ -789,7 +791,11 @@ impl Client {
         else {
             return;
         };
-        self.connected = browsers.into_iter().collect();
+        self.set_connected(browsers.into_iter().collect());
+    }
+
+    fn set_connected(&mut self, connected: HashSet<BrowserId>) {
+        self.connected = connected;
         for card in &mut self.cards {
             card.set_connected(&self.connected);
         }
@@ -802,10 +808,8 @@ impl Client {
         }
         // The daemon sees the relay end, and every target with it.
         self.relay = None;
-        *self
-            .reported
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+        self.reported = Arc::default();
+        self.set_connected(HashSet::new());
         for card in &mut self.cards {
             if card.pane.take().is_some() {
                 card.surface = None;
