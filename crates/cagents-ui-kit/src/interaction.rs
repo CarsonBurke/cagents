@@ -2747,6 +2747,8 @@ struct State {
     tip_suppressed: Option<PressSuppression>,
     /// Whether keyboard focus, rather than the pointer, has the control.
     focus_tip: FocusTip,
+    /// Whether the next frame asks where focus went, after a key.
+    focus_probe: bool,
     inspect_control: bool,
     disabled: bool,
     focused: bool,
@@ -2764,6 +2766,7 @@ impl Default for State {
             tip_pointer: None,
             tip_suppressed: None,
             focus_tip: FocusTip::Off,
+            focus_probe: false,
             inspect_control: true,
             disabled: false,
             focused: true,
@@ -3195,37 +3198,52 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if matches!(self.kind, Kind::Fade(_)) {
             return;
         }
-        // Focus moves on a key, or on the task a key's message starts, so a
-        // key's release finds it where it went. Only a tooltip asks, and only
-        // then: a pointer event never moves focus by keyboard. Typed text
-        // moves no focus, so it costs a view's many tooltips nothing, unless
-        // this one is already following focus.
-        let keyboard_focus = match event {
+        // Focus moves on a key, or on the task a key's message starts, which
+        // runs after the key's events: a press and release delivered together
+        // both come before it. So a key asks again on the next frame, which
+        // finds focus where it went. Only a tooltip asks, and only then: a
+        // pointer event never moves focus by keyboard. Typed text moves no
+        // focus, so it costs a view's many tooltips nothing, unless this one
+        // is already following focus.
+        let key_event = match event {
             Event::Keyboard(
                 cosmic::iced::keyboard::Event::KeyPressed { key, .. }
                 | cosmic::iced::keyboard::Event::KeyReleased { key, .. },
-            ) if matches!(self.kind, Kind::Tooltip)
-                && (matches!(key, cosmic::iced::keyboard::Key::Named(_))
-                    || tree.state.downcast_ref::<State>().focus_tip != FocusTip::Off) =>
-            {
-                let mut focus = ChildFocus::default();
-                self.content.as_widget_mut().operate(
-                    &mut tree.children[0],
-                    layout,
-                    renderer,
-                    &mut focus,
-                );
-                let escape = matches!(
-                    event,
-                    Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. })
-                ) && *key
-                    == cosmic::iced::keyboard::Key::Named(
-                        cosmic::iced::keyboard::key::Named::Escape,
-                    );
-                Some((focus.0, escape))
-            }
+            ) if matches!(self.kind, Kind::Tooltip) => Some(key),
             _ => None,
         };
+        let probes = matches!(self.kind, Kind::Tooltip) && {
+            let state = tree.state.downcast_ref::<State>();
+            match key_event {
+                Some(key) => {
+                    matches!(key, cosmic::iced::keyboard::Key::Named(_))
+                        || state.focus_tip != FocusTip::Off
+                }
+                None => {
+                    state.focus_probe
+                        && matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+                }
+            }
+        };
+        let keyboard_focus = probes.then(|| {
+            let mut focus = ChildFocus::default();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut focus,
+            );
+            let escape = matches!(
+                event,
+                Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
+                    key: cosmic::iced::keyboard::Key::Named(
+                        cosmic::iced::keyboard::key::Named::Escape
+                    ),
+                    ..
+                })
+            );
+            (focus.0, escape)
+        });
         let state = tree.state.downcast_mut::<State>();
         let now = match event {
             Event::Window(window::Event::RedrawRequested(at)) => *at,
@@ -3243,6 +3261,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             if before != state.focus_tip {
                 // A control focus reached may be one that is disabled.
                 state.inspect_control = true;
+                shell.request_redraw();
+            }
+            // A key's frame asks once more; that frame's answer is final.
+            state.focus_probe = key_event.is_some();
+            if state.focus_probe {
                 shell.request_redraw();
             }
         }
@@ -4314,6 +4337,15 @@ mod tests {
             focus_tip(&[focus, tab, late]),
             (true, None),
             "a tip focus opens sits beside its control"
+        );
+        assert!(
+            shown(&[
+                Step::Key(Named::Tab),
+                Step::Focus(true),
+                Step::Frame(Duration::ZERO),
+                Step::Frame(4 * TOOLTIP_DELAY),
+            ]),
+            "focus that moves after both of a key's events shows the tip"
         );
         let [focus, tab] = tabbed();
         assert!(
