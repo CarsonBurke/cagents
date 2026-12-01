@@ -293,7 +293,9 @@ impl SctkPopup {
         self.update_viewport(w, h);
         // update positioner
         self.data.positioner.set_size(w as i32, h as i32);
-        self.popup.reposition(&self.data.positioner, token);
+        if crate::platform_specific::wayland::popups_reposition() {
+            self.popup.reposition(&self.data.positioner, token);
+        }
     }
 
     pub(crate) fn update_viewport(&mut self, w: u32, h: u32) {
@@ -1607,10 +1609,12 @@ impl SctkState {
                         sctk_popup.update_viewport(w, h);
                         // update positioner
                         sctk_popup.data.positioner.set_size(w as i32, h as i32);
-                        sctk_popup.popup.reposition(
-                            &sctk_popup.data.positioner,
-                            TOKEN_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                        );
+                        if crate::platform_specific::wayland::popups_reposition() {
+                            sctk_popup.popup.reposition(
+                                &sctk_popup.data.positioner,
+                                TOKEN_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                            );
+                        }
                         let surface = sctk_popup.popup.wl_surface().clone();
                         _ = send_event(
                             &self.events_sender,

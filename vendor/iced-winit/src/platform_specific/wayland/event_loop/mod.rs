@@ -334,8 +334,16 @@ impl SctkEventLoop {
                             .expect("wl_compositor is not available"),
                         shm_state: Shm::bind(&globals, &qh)
                             .expect("wl_shm is not available"),
-                        xdg_shell_state: XdgShell::bind(&globals, &qh)
-                            .expect("xdg shell is not available"),
+                        xdg_shell_state: {
+                            let shell = XdgShell::bind(&globals, &qh)
+                                .expect("xdg shell is not available");
+                            super::bound_xdg_wm_base(
+                                cctk::sctk::reexports::client::Proxy::version(
+                                    shell.xdg_wm_base(),
+                                ),
+                            );
+                            shell
+                        },
                         layer_shell: LayerShell::bind(&globals, &qh).ok(),
                         activation_state: ActivationState::bind(&globals, &qh)
                             .ok(),

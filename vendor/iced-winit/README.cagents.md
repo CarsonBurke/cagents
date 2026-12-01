@@ -140,3 +140,12 @@ At an interface scale other than 1 the two requests disagreed, and the
 surface was resized back and forth on every event, which held the UI thread
 reconfiguring it. Remove this backport when the pinned dependency sizes the
 surface the same way on both paths.
+
+The shell moved and resized popups with `xdg_popup.reposition`, which came with
+version 3 of xdg_wm_base, whatever version it had bound. On an older
+compositor that request is a protocol error, which ends the connection. The
+shell now records the bound version and sends `reposition` only when it is 3
+or later. Elsewhere a popup keeps its first placement, and
+`platform_specific::popups_reposition` tells the application so, so it can
+close a popup it would have moved. Remove this backport when the pinned
+dependency checks the version itself.
