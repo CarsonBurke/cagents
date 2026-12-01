@@ -47,6 +47,10 @@
 
 use crate::github_identity::{GitHubRepoKey, PullRequestKey};
 use crate::model::ProjectId;
+use crate::pull_request_signals::scope::{
+    QUALIFIER_BYTES, Qualifier, qualifier, qualifier_floor, references_within,
+};
+pub use crate::pull_request_signals::scope::{Reference, Scope};
 use crate::sidebar::SidebarProject;
 use crate::ui_controls::WorktreePullRequestState;
 use crate::work::ConversationPullRequests;
@@ -144,8 +148,9 @@ impl Numbered {
         let mut numbered = HashMap::<u64, Vec<Repository>>::new();
         for row in &list.pull_requests {
             let repository = Repository::of(&row.repository);
-            // The daemon reads every bare `#N` in prose as the chat's own, so
-            // one it only mentions there says nothing of what `#N` means.
+            // The daemon lists a bare `#N` in prose as the chat's own where
+            // nothing points elsewhere, so one only mentioned there is what
+            // `#N` means by default and says nothing more about it.
             if own.as_ref() == Some(&repository) && !row.relation.worked_on() {
                 continue;
             }
@@ -345,7 +350,9 @@ impl Tooled {
                         changed |= worked && self.worked_own.insert(number);
                         continue;
                     }
-                    Reference::Branch { .. } | Reference::CurrentBranch { .. } => continue,
+                    Reference::Branch { .. }
+                    | Reference::CurrentBranch { .. }
+                    | Reference::Bare { .. } => continue,
                 };
                 if worked && !self.worked.get(number).contains(&repository) {
                     // Work counts in the chat's own repository, where a
@@ -371,11 +378,10 @@ impl Tooled {
         self.revision
     }
 
-    /// What the calls name for a chat of `own` repository. As the daemon
-    /// reads every bare `#N` in prose as the chat's own, a pull request of
-    /// its own the calls only mentioned says nothing of what `#N` means, as
-    /// one the inspector lists only as mentioned does not; one they worked
-    /// on by number alone is its own.
+    /// What the calls name for a chat of `own` repository. A pull request
+    /// of its own the calls only mentioned says nothing of what `#N` means,
+    /// which is the chat's own by default, as one the inspector lists only
+    /// as mentioned does not; one they worked on by number alone is its own.
     fn numbered(&self, own: Option<&Repository>) -> Arc<Numbered> {
         let Some(own) = own else {
             return self.numbered.clone();
@@ -1152,14 +1158,6 @@ pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
     relabelled.then_some(read)
 }
 
-/// A pull request named by number, as `#20` or `acme/tools#20`: the
-/// repository it names, in lower case as GitHub compares them, if any.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Reference {
-    repository: Option<(Box<str>, Box<str>)>,
-    number: u64,
-}
-
 /// What a message names that its labels can change: a pull request by its
 /// address, or by number.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1172,365 +1170,6 @@ impl From<PullRequestKey> for Named {
     fn from(key: PullRequestKey) -> Self {
         Self::Link(key)
     }
-}
-
-/// A repository as a message names it, by owner and name in lower case, on
-/// the chat's repository's host.
-type Qualifier = (Box<str>, Box<str>);
-
-/// The most repositories, and numbered pull requests or issues, a message's
-/// scope keeps. A message naming more repositories than this is ambiguous
-/// already, and the bound keeps a pasted log from costing more.
-const SCOPE_ENTRIES: usize = 64;
-
-/// What one message says about which repository its bare `#N` means: the
-/// pull requests and issues it names in a repository, as `owner/repo#N`, an
-/// address such as `https://github.com/owner/repo/pull/N` or an API path
-/// `repos/owner/repo/issues/N`, and the repositories it runs `gh` against
-/// with `-R owner/repo`. It is read once from the message's whole source,
-/// code included, as a command or an address in code names its repository
-/// as plainly as prose does.
-///
-/// Providers say nothing about which repository an agent means, so this,
-/// and the pull requests the conversation's tool calls name (see
-/// [`Labels`]), is all there is to go on. A message that names none reads
-/// its bare numbers in the chat's repository, as GitHub does. A link to a
-/// repository's page, such as a file in it, names no number and says
-/// nothing about what the message's numbers are.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Scope {
-    /// Each repository named, in first-mention order, without repeats.
-    repositories: Vec<Qualifier>,
-    /// Each pull request or issue named, as an index into `repositories`
-    /// and its number, without repeats.
-    numbered: Vec<(usize, u64)>,
-}
-
-impl Scope {
-    /// The scope of `text`, a message's whole source. While it is `growing`,
-    /// a name or number that ends the text so far may still grow, so it does
-    /// not count until something follows it.
-    pub fn of(text: &str, growing: bool) -> Self {
-        let mut scope = Self::default();
-        // Only a reference by number reads by its scope.
-        if !text.contains('#') {
-            return scope;
-        }
-        let settled = |end: usize| !growing || end < text.len();
-        for (range, reference) in references_within(text, 0..text.len(), &['*', '_', '~']) {
-            if let Some(repository) = reference.repository
-                && settled(range.end)
-            {
-                scope.add(repository, Some(reference.number));
-            }
-        }
-        for (at, _) in text.match_indices("github.com/") {
-            let host_start = text[..at]
-                .char_indices()
-                .rfind(|&(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-')))
-                .map_or(0, |(start, ch)| start + ch.len_utf8());
-            let path = &text[at + "github.com/".len()..];
-            let path = match &text[host_start..at] {
-                "" | "www." => Some(path),
-                // The REST API's address of the same pull request or issue.
-                "api." => path.strip_prefix("repos/"),
-                _ => None,
-            };
-            if text[..host_start].ends_with("://")
-                && let Some(path) = path
-                && let Some((repository, number, end)) = repository_path(path)
-                && number.is_some()
-                && settled(text.len() - path.len() + end)
-            {
-                scope.add(repository, number);
-            }
-        }
-        // `gh api repos/owner/repo/...` names its repository without a host;
-        // without a number, only `gh`'s does, not a directory of that name.
-        for (at, _) in text.match_indices("repos/") {
-            let path = &text[at + "repos/".len()..];
-            if text[..at]
-                .chars()
-                .next_back()
-                .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '('))
-                && let Some((repository, number, end)) = repository_path(path)
-                && (number.is_some() || runs_gh(text, at))
-                && settled(text.len() - path.len() + end)
-            {
-                scope.add(repository, number);
-            }
-        }
-        for flag in ["-R", "--repo"] {
-            for (at, _) in text.match_indices(flag) {
-                let after = &text[at + flag.len()..];
-                let value = match after.chars().next() {
-                    Some(' ' | '=') => after[1..].trim_start_matches(' '),
-                    // `-Rowner/repo`, as `gh` also reads it.
-                    Some(_) if flag == "-R" => after,
-                    _ => continue,
-                };
-                // Only `gh`'s flag: `ls -R src/app` names a directory.
-                if text[..at]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '`' | '"' | '\''))
-                    && let Some((repository, end)) = selector(value)
-                    && runs_gh(text, at)
-                    && settled(text.len() - value.len() + end)
-                {
-                    scope.add(repository, None);
-                }
-            }
-        }
-        scope
-    }
-
-    fn add(&mut self, repository: Qualifier, number: Option<u64>) {
-        let index = match self
-            .repositories
-            .iter()
-            .position(|named| *named == repository)
-        {
-            Some(index) => index,
-            None if self.repositories.len() < SCOPE_ENTRIES => {
-                self.repositories.push(repository);
-                self.repositories.len() - 1
-            }
-            None => return,
-        };
-        if let Some(number) = number
-            && self.numbered.len() < SCOPE_ENTRIES
-            && !self.numbered.contains(&(index, number))
-        {
-            self.numbered.push((index, number));
-        }
-    }
-
-    /// Each repository the message names pull request or issue `number` in.
-    fn numbering(&self, number: u64) -> impl Iterator<Item = &Qualifier> {
-        self.numbered
-            .iter()
-            .filter(move |(_, named)| *named == number)
-            .map(|(index, _)| &self.repositories[*index])
-    }
-
-    /// The references by which what a bare `#number` may mean under this
-    /// scope is known: its number in each repository that names it.
-    fn qualified(&self, number: u64) -> impl Iterator<Item = Reference> + '_ {
-        self.numbering(number).map(move |repository| Reference {
-            repository: Some(repository.clone()),
-            number,
-        })
-    }
-}
-
-/// Whether the line of `text` before `at` runs `gh`, looking back no
-/// further than a command takes, so a long line of flags is never read
-/// whole for each.
-fn runs_gh(text: &str, at: usize) -> bool {
-    let mut start = at.saturating_sub(GH_COMMAND_BYTES);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    let before = &text[start..at];
-    before[before.rfind('\n').map_or(0, |start| start + 1)..]
-        .split_whitespace()
-        .any(|word| word.trim_start_matches(['`', '$', '(']) == "gh")
-}
-
-/// How far before a `-R` or an API path its `gh` is looked for.
-const GH_COMMAND_BYTES: usize = 200;
-
-/// The `owner/repo` that `path` starts with, as an address names it, the
-/// number of the pull request or issue it goes on to name, if any, and where
-/// what it names ends.
-fn repository_path(path: &str) -> Option<(Qualifier, Option<u64>, usize)> {
-    let owner_end = path.find('/')?;
-    let owner = &path[..owner_end];
-    let rest = &path[owner_end + 1..];
-    let name_end = rest
-        .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_')))
-        .unwrap_or(rest.len());
-    let name = rest[..name_end].trim_end_matches(".git");
-    let repository = qualified_name(owner, name)?;
-    let mut end = owner_end + 1 + name_end;
-    let mut number = None;
-    for kind in ["/pull/", "/pulls/", "/issues/"] {
-        if let Some(digits) = rest[name_end..].strip_prefix(kind) {
-            let count = digits.bytes().take_while(u8::is_ascii_digit).count();
-            if (1..=NUMBER_DIGITS).contains(&count)
-                && !digits[count..]
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
-            {
-                number = digits[..count].parse().ok().filter(|number| *number > 0);
-                end += kind.len() + count;
-            }
-            break;
-        }
-    }
-    Some((repository, number, end))
-}
-
-/// The repository a `gh -R` value names, `owner/repo` or `host/owner/repo`,
-/// and where it ends.
-fn selector(value: &str) -> Option<(Qualifier, usize)> {
-    let end = value
-        .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '/')))
-        .unwrap_or(value.len());
-    let parts = value[..end].split('/').collect::<Vec<_>>();
-    let (owner, name) = match parts[..] {
-        [owner, name] | [_, owner, name] => (owner, name),
-        _ => return None,
-    };
-    Some((qualified_name(owner, name.trim_end_matches(".git"))?, end))
-}
-
-/// `owner/name` in lower case, as GitHub compares them, when GitHub allows
-/// them: an owner of letters, digits and inner hyphens, and a name of
-/// letters, digits, `.`, `-` and `_`.
-fn qualified_name(owner: &str, name: &str) -> Option<Qualifier> {
-    let owner_valid = (1..=39).contains(&owner.len())
-        && owner
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        && !owner.starts_with('-')
-        && !owner.ends_with('-');
-    let name_valid = (1..=100).contains(&name.len())
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-        && !matches!(name, "." | "..");
-    (owner_valid && name_valid).then(|| (owner.to_lowercase().into(), name.to_lowercase().into()))
-}
-
-/// The longest number a reference is read with; GitHub's are far shorter,
-/// and a longer run of digits is something else.
-const NUMBER_DIGITS: usize = 12;
-
-/// The most of the text before a `#` that an `owner/repo` takes, with room
-/// for the character before it: an owner of up to 39 characters, a slash and
-/// a name of up to 100.
-const QUALIFIER_BYTES: usize = 39 + 1 + 100 + 4;
-
-/// Where, at most [`QUALIFIER_BYTES`] before `hash`, the `owner/repo` of a
-/// reference could start, so a long run of name characters before each `#`
-/// is never read whole.
-fn qualifier_floor(text: &str, hash: usize) -> usize {
-    let mut floor = hash.saturating_sub(QUALIFIER_BYTES);
-    while !text.is_char_boundary(floor) {
-        floor += 1;
-    }
-    floor
-}
-
-/// Whether `ch`, beside a reference, would make it part of a longer word,
-/// path, address or entity, as GitHub's autolinker reads one. Scripts
-/// written without spaces between words, such as Chinese and Japanese, set a
-/// reference straight after a word.
-fn joins(ch: char) -> bool {
-    (ch.is_alphanumeric()
-        && !matches!(ch, '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}'))
-        || matches!(
-            ch,
-            '_' | '#' | '/' | '&' | '@' | '\\' | '$' | '%' | '=' | '+'
-        )
-}
-
-/// The whole-token references in `text[range]`: `#N` or `owner/repo#N`, not
-/// joined to the text around them, so `#20,` and `(#20)` are references and
-/// `#20abc`, `abc#20`, `##20`, `#20.5` and an address's `/#20` are not.
-/// Characters in `transparent`, such as Markdown's emphasis delimiters in a
-/// source, are skipped when looking at what is beside a reference.
-fn references_within<'a>(
-    text: &'a str,
-    range: Range<usize>,
-    transparent: &'a [char],
-) -> impl Iterator<Item = (Range<usize>, Reference)> + 'a {
-    let mut from = range.start;
-    std::iter::from_fn(move || {
-        while let Some(hash) = text[from..range.end].find('#').map(|at| from + at) {
-            from = hash + 1;
-            let digits = text[hash + 1..range.end]
-                .bytes()
-                .take_while(u8::is_ascii_digit)
-                .count();
-            if digits == 0 || digits > NUMBER_DIGITS || text.as_bytes()[hash + 1] == b'0' {
-                continue;
-            }
-            let end = hash + 1 + digits;
-            from = end;
-            let after = text[end..].trim_start_matches(transparent);
-            let mut following = after.chars();
-            let ended = match following.next() {
-                None => true,
-                // A sentence's punctuation ends it; a version's or a file's
-                // dot, or a range's dash, continues it.
-                Some('.' | ':' | '-') => following
-                    .next()
-                    .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_'),
-                Some(ch) => !joins(ch),
-            };
-            if !ended {
-                continue;
-            }
-            let Ok(number) = text[hash + 1..end].parse() else {
-                continue;
-            };
-            // An `owner/repo` never follows a hyphen: one before it would be
-            // its owner's, cut off where reading it began.
-            let begins = |start: usize, qualified: bool| {
-                text[..start]
-                    .trim_end_matches(transparent)
-                    .chars()
-                    .next_back()
-                    .is_none_or(|ch| !joins(ch) && ch != '.' && !(qualified && ch == '-'))
-            };
-            let floor = qualifier_floor(text, hash).max(range.start);
-            if let Some((start, owner, name)) =
-                qualifier(&text[floor..hash]).map(|(at, owner, name)| (floor + at, owner, name))
-            {
-                if begins(start, true) {
-                    let repository =
-                        Some((owner.to_lowercase().into(), name.to_lowercase().into()));
-                    return Some((start..end, Reference { repository, number }));
-                }
-                continue;
-            }
-            if begins(hash, false) {
-                return Some((
-                    hash..end,
-                    Reference {
-                        repository: None,
-                        number,
-                    },
-                ));
-            }
-        }
-        None
-    })
-}
-
-/// The `owner/repo` that `before` ends with, where it starts in `before`,
-/// with the owner and name: a name of letters, digits, `.`, `-` and `_`, and
-/// an owner of letters, digits and inner hyphens, as GitHub allows them.
-fn qualifier(before: &str) -> Option<(usize, &str, &str)> {
-    let head = before
-        .trim_end_matches(|ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'));
-    let name = &before[head.len()..];
-    let rest = head.strip_suffix('/')?;
-    let owner_start = rest
-        .trim_end_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '-')
-        .len();
-    let owner = &rest[owner_start..];
-    (!name.is_empty()
-        && name.len() <= 100
-        && !owner.is_empty()
-        && owner.len() <= 39
-        && !owner.starts_with('-')
-        && !owner.ends_with('-'))
-    .then_some((owner_start, owner, name))
 }
 
 /// The references that `text`, a paragraph as shown, makes in its

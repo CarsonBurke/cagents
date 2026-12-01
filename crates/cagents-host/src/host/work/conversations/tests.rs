@@ -372,6 +372,82 @@ fn numbers_appear_only_once_github_says_they_are_pull_requests() {
 }
 
 #[test]
+fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere() {
+    let facts = facts("/w/app");
+    let numbered_bare = |number, message: &[&str], numbered| Reference::Bare {
+        number,
+        message: message
+            .iter()
+            .map(|owner| RepoKeyOrd::from(&repo(owner)))
+            .collect(),
+        numbered,
+    };
+    let bare = |number, message: &[&str]| numbered_bare(number, message, false);
+    let watched = watched(&[
+        // A tool call named octo's #339, so the report's bare #339 is it.
+        (
+            Reference::PullRequest(key("octo", 339)),
+            Relation::Mentioned,
+            false,
+        ),
+        (bare(339, &[]), Relation::Mentioned, false),
+        // A message about octo's pull requests leaves its #40 ambiguous.
+        (bare(40, &["octo"]), Relation::Mentioned, false),
+        // One naming only the chat's own repository, or none, means its own.
+        (bare(41, &["me"]), Relation::Mentioned, false),
+        (bare(42, &[]), Relation::Mentioned, false),
+        // GitHub says gone's #50 is no pull request, so #50 is the chat's.
+        (
+            Reference::PullRequest(key("gone", 50)),
+            Relation::Mentioned,
+            false,
+        ),
+        (bare(50, &[]), Relation::Mentioned, false),
+        // A message naming the chat's own #60 means it, though octo's #60
+        // was named elsewhere.
+        (
+            Reference::PullRequest(key("octo", 60)),
+            Relation::Mentioned,
+            false,
+        ),
+        (numbered_bare(60, &["me"], true), Relation::Mentioned, false),
+    ]);
+    let mut observed = BTreeMap::new();
+    for number in [339, 40, 41, 42, 50, 60] {
+        observed.insert(
+            key("me", number),
+            observed_now(&listed(number, "x", "OPEN")),
+        );
+    }
+    observed.insert(
+        key("gone", 50),
+        Observed {
+            missing: true,
+            checked: Some(Instant::now()),
+            ..Observed::default()
+        },
+    );
+    let list = assemble(&watched, Some(&facts), &observed, &BTreeMap::new(), None);
+    let mut listed = list
+        .pull_requests
+        .iter()
+        .map(|row| (row.repository.owner.as_str(), row.number))
+        .collect::<Vec<_>>();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![
+            ("me", 41),
+            ("me", 42),
+            ("me", 50),
+            ("me", 60),
+            ("octo", 60),
+            ("octo", 339)
+        ]
+    );
+}
+
+#[test]
 fn a_pull_request_is_by_a_subagent_only_when_every_signal_was() {
     let facts = facts("/w/app");
     let watched = watched(&[

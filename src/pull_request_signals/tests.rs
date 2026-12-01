@@ -24,6 +24,30 @@ fn branch(repository: Option<(&str, &str)>, name: &str) -> Reference {
     }
 }
 
+/// A bare `#number` in prose whose message names `message`, none of them
+/// with this number.
+fn bare(number: u64, message: &[(&str, &str)]) -> Reference {
+    numbered_bare(number, message, false)
+}
+
+/// A bare `#number` in prose whose message names `message`, which name this
+/// number when `numbered`.
+fn numbered_bare(number: u64, message: &[(&str, &str)], numbered: bool) -> Reference {
+    Reference::Bare {
+        number,
+        numbered,
+        message: message
+            .iter()
+            .map(|(owner, name)| RepoKeyOrd {
+                host: "github.com".into(),
+                port: None,
+                owner: (*owner).into(),
+                name: (*name).into(),
+            })
+            .collect(),
+    }
+}
+
 fn of(signals: &[Signal]) -> Vec<(Reference, Relation)> {
     signals
         .iter()
@@ -358,10 +382,59 @@ fn prose_mentions_urls_and_hash_numbers_outside_code() {
         vec![
             (key("o", "r", 5), Relation::Mentioned),
             (key("up", "r", 6), Relation::Mentioned),
-            (Reference::Number(4), Relation::Mentioned),
-            (Reference::Number(10), Relation::Mentioned),
+            (bare(4, &[("up", "r"), ("o", "r")]), Relation::Mentioned),
+            (bare(10, &[("up", "r"), ("o", "r")]), Relation::Mentioned),
         ]
     );
+}
+
+#[test]
+fn a_bare_number_in_prose_carries_the_repositories_its_message_names() {
+    // The repositories a message names a number in, code included, or runs
+    // `gh` against, say which repository its bare numbers mean; the first
+    // two say whether any is another than the chat's.
+    for (text, number, message, numbered) in [
+        (
+            "Merged `octo/stats#339`; #339 fixed it.",
+            339,
+            &[("octo", "stats")][..],
+            true,
+        ),
+        (
+            "Ran `gh pr list -R me/app,` and #12 is open.",
+            12,
+            &[("me", "app")],
+            false,
+        ),
+        (
+            "See https://github.com/other/x/issues/12 (#12).",
+            12,
+            &[("other", "x")],
+            true,
+        ),
+        (
+            "c/d#1 and a/b#2, then e/f#3; #4 is ours.",
+            4,
+            &[("c", "d"), ("a", "b")],
+            false,
+        ),
+        (
+            "c/d#4 and a/b#2, then e/f#4; #4 is theirs.",
+            4,
+            &[("c", "d"), ("e", "f")],
+            true,
+        ),
+        ("`ls -R src/app` lists #5.", 5, &[], false),
+    ] {
+        let found = of(&prose(text));
+        assert!(
+            found.contains(&(
+                numbered_bare(number, message, numbered),
+                Relation::Mentioned
+            )),
+            "{text}: {found:?}"
+        );
+    }
 }
 
 #[test]
@@ -373,8 +446,8 @@ fn a_hash_number_after_a_multibyte_character_is_read_without_panicking() {
         of(&prose(text)),
         vec![
             (key("up", "r", 14), Relation::Mentioned),
-            (Reference::Number(15), Relation::Mentioned),
-            (Reference::Number(1084), Relation::Mentioned),
+            (bare(15, &[("up", "r")]), Relation::Mentioned),
+            (bare(1084, &[("up", "r")]), Relation::Mentioned),
         ]
     );
 }

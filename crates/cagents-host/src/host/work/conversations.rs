@@ -1277,7 +1277,23 @@ impl Handle {
                     continue;
                 };
                 let mut mentions = 0;
+                let elsewhere = numbered_elsewhere(
+                    watched,
+                    facts.project.as_ref().and_then(ProjectFacts::repository),
+                    &state.observed,
+                );
                 for (reference, aggregate) in ranked(watched) {
+                    // A bare number that means another repository's pull
+                    // request, or none, asks nothing and spends no lookup.
+                    if bare_elsewhere(reference, &elsewhere)
+                        || matches!(reference, Reference::Bare { .. })
+                            && !matches!(
+                                resolve(reference, facts, &state.branches),
+                                Resolved::Key(_)
+                            )
+                    {
+                        continue;
+                    }
                     let worked_on = aggregate.relation.worked_on();
                     if !worked_on {
                         mentions += 1;
@@ -1632,6 +1648,23 @@ fn resolve(
             }),
             None => Resolved::Nothing,
         },
+        // A message pointing at another repository leaves its bare number
+        // ambiguous, or means that repository's, which it names already.
+        Reference::Bare {
+            number, message, ..
+        } => match repository {
+            Some(repository)
+                if message
+                    .iter()
+                    .all(|named| same_repository(named, repository)) =>
+            {
+                Resolved::Key(PullRequestKeyOrd {
+                    repository: repository.into(),
+                    number: *number,
+                })
+            }
+            _ => Resolved::Nothing,
+        },
         Reference::Branch { repository, name } => {
             let head = repository.as_ref().map(GitHubRepoKey::from);
             branch_in(head.as_ref(), name)
@@ -1653,6 +1686,48 @@ fn resolve(
             }
         }
     }
+}
+
+/// The numbers the conversation named pull requests by in repositories
+/// other than `own`, by `owner/repo#N`, an address or `gh -R`, leaving out
+/// those GitHub says are no pull request. A bare `#N` in prose then means
+/// that pull request, listed already, rather than the chat's own, as the
+/// chat reads it.
+fn numbered_elsewhere(
+    watched: &Watched,
+    own: Option<&GitHubRepoKey>,
+    observed: &BTreeMap<PullRequestKeyOrd, Observed>,
+) -> BTreeSet<u64> {
+    let Some(own) = own else {
+        return BTreeSet::new();
+    };
+    watched
+        .references
+        .keys()
+        .filter_map(|reference| match reference {
+            Reference::PullRequest(key)
+                if !same_repository(&key.repository, own)
+                    && !observed.get(key).is_some_and(|read| read.missing) =>
+            {
+                Some(key.number)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `reference` is a bare number in prose that means another
+/// repository's pull request, given what [`numbered_elsewhere`] found. One
+/// whose own message names it in a repository means that one.
+fn bare_elsewhere(reference: &Reference, elsewhere: &BTreeSet<u64>) -> bool {
+    matches!(reference, Reference::Bare { number, numbered: false, .. } if elsewhere.contains(number))
+}
+
+/// Whether `named`, as a message or command names a repository, is `own`.
+/// A message names one by owner and name, which it reads on github.com, so
+/// the host is not compared.
+fn same_repository(named: &RepoKeyOrd, own: &GitHubRepoKey) -> bool {
+    named.owner.eq_ignore_ascii_case(&own.owner) && named.name.eq_ignore_ascii_case(&own.name)
 }
 
 /// `..` and `.` removed lexically: the directory may no longer exist.
@@ -1705,10 +1780,14 @@ fn assemble(
             ),
         );
     }
+    let elsewhere = numbered_elsewhere(watched, repository.as_ref(), observed);
     for (reference, aggregate) in &watched.references {
         let Some(facts) = facts else {
             break;
         };
+        if bare_elsewhere(reference, &elsewhere) {
+            continue;
+        }
         let Resolved::Key(key) = resolve(reference, facts, branches) else {
             continue;
         };
@@ -1751,7 +1830,11 @@ fn assemble(
             // A bare number is shown only once GitHub says it names a pull
             // request; a URL or a branch names one already.
             let named_by_number = watched.references.iter().any(|(reference, _)| {
-                matches!(reference, Reference::Number(number) if *number == key.number)
+                matches!(
+                    reference,
+                    Reference::Number(number) | Reference::Bare { number, .. }
+                        if *number == key.number
+                )
             }) && !watched.references.iter().any(|(reference, _)| {
                 matches!(reference, Reference::PullRequest(other) if *other == key)
             });
