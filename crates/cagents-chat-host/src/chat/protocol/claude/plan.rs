@@ -97,7 +97,7 @@ pub(super) fn request(
         fields: vec![Field {
             id: FEEDBACK.into(),
             label: "What should change?".into(),
-            description: "Optional. Claude reads this when you keep planning.".into(),
+            description: "Optional. Anything written here goes back to Claude with Keep planning; clear it to approve.".into(),
             choices: vec![],
             multiple: false,
             secret: false,
@@ -195,7 +195,15 @@ fn read(plans: &Path, path: &Path) -> Option<Vec<u8>> {
     if !path.is_absolute() || !markdown(path) {
         return None;
     }
+    let named = plans;
     let plans = plans.canonicalize().ok()?;
+    // Nothing is opened unless its path, as written, names a place in the
+    // plans directory: opening a device, or a path on a mount that hangs,
+    // can do harm before the file's real location can be checked.
+    let written = lexical(path);
+    if !written.starts_with(named) && !written.starts_with(&plans) {
+        return None;
+    }
     // Opened without blocking, so a FIFO waiting for a writer can't hold
     // the conversation, and without following a link it ends in.
     let file = std::fs::OpenOptions::new()
@@ -212,6 +220,23 @@ fn read(plans: &Path, path: &Path) -> Option<Vec<u8>> {
     let mut plan = Vec::new();
     file.take(MAX_PLAN as u64 + 1).read_to_end(&mut plan).ok()?;
     Some(plan)
+}
+
+/// `path` with its `.` and `..` components resolved as written, without
+/// asking the file system what they lead to.
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            component => resolved.push(component),
+        }
+    }
+    resolved
 }
 
 #[cfg(test)]

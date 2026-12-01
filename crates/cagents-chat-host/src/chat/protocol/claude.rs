@@ -2195,12 +2195,20 @@ impl Claude {
                 let call = request["tool_use_id"].as_str().map(str::to_owned);
                 self.answered_not_refused(call);
             }
+            // The session continues in the mode the approval names, which
+            // Claude takes from it as it does from a mode set directly.
+            let approved = response["updatedPermissions"][0]["mode"]
+                .as_str()
+                .map(str::to_owned);
             let mut step = Step {
                 writes: vec![
                     json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":response}}),
                 ],
                 ..Step::default()
             };
+            if let Some(mode) = approved {
+                self.permission_mode(&mode, &mut step);
+            }
             self.retire(id, &mut step);
             return Ok(step);
         }

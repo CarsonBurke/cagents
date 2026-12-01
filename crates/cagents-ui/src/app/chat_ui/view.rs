@@ -9412,6 +9412,9 @@ fn field_view<'a>(
             crate::ui_controls::field::text(
                 if !field.choices.is_empty() {
                     "Or type an answer"
+                } else if request.kind == chat::RequestKind::Plan {
+                    // The plan's field is already named above it.
+                    "Write what Claude should revise"
                 } else if field.label.is_empty() {
                     "Your answer"
                 } else {

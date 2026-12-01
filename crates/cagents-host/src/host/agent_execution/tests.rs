@@ -4566,7 +4566,7 @@ fn an_agent_gives_its_children_no_more_permission_than_its_own() {
     };
     assert_eq!(
         answer_plan("approve:acceptEdits").unwrap_err(),
-        "This agent runs in default mode, so it can't approve its child's plan in acceptEdits mode. It can approve with `approve:manual`, or keep the child planning (`deny`). Or ask the person to answer it in the child's pane in cagents; the child stays yours."
+        "This agent runs in default mode, so it can't approve its child's plan with `approve:acceptEdits`. It can approve with `approve:manual`, or keep the child planning (`deny`). Or ask the person to answer it in the child's pane in cagents; the child stays yours."
     );
     answer_plan("approve:manual").unwrap();
     assert_eq!(settled(&host, planning.run.id).state, State::Succeeded);

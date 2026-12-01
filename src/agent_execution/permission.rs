@@ -477,9 +477,10 @@ impl Ceiling {
             ),
         };
         format!(
-            "{}, {} it can't approve its child's plan in {mode} mode. {instead} Or ask the person to answer it in the child's pane in cagents; the child stays yours.",
+            "{}, {} it can't approve its child's plan with `{}{mode}`. {instead} Or ask the person to answer it in the child's pane in cagents; the child stays yours.",
             self.describe(),
             if self.mode.is_some() { "so" } else { "and" },
+            crate::chat::PLAN_APPROVAL,
         )
     }
 
@@ -1687,11 +1688,11 @@ mod tests {
         );
         assert_eq!(
             manual.plan_approval_refusal("acceptEdits", &["approve:manual"]),
-            "This agent runs in default mode, so it can't approve its child's plan in acceptEdits mode. It can approve with `approve:manual`, or keep the child planning (`deny`). Or ask the person to answer it in the child's pane in cagents; the child stays yours."
+            "This agent runs in default mode, so it can't approve its child's plan with `approve:acceptEdits`. It can approve with `approve:manual`, or keep the child planning (`deny`). Or ask the person to answer it in the child's pane in cagents; the child stays yours."
         );
         assert_eq!(
             planning.plan_approval_refusal("manual", &[]),
-            "This agent runs in plan mode, so it can't approve its child's plan in manual mode. It can only keep the child planning (`deny`). Or ask the person to answer it in the child's pane in cagents; the child stays yours."
+            "This agent runs in plan mode, so it can't approve its child's plan with `approve:manual`. It can only keep the child planning (`deny`). Or ask the person to answer it in the child's pane in cagents; the child stays yours."
         );
     }
 

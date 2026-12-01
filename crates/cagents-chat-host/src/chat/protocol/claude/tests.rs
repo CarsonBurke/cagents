@@ -3692,6 +3692,13 @@ fn a_proposed_plan_is_approved_into_a_chosen_mode_or_kept_in_planning() {
             .contains(&Event::RequestResolved { id: "plan".into() })
     );
     assert!(
+        approved
+            .events
+            .contains(&Event::PermissionMode(Some("manual".into()))),
+        "the chat leaves plan mode for the mode approved: {:?}",
+        approved.events
+    );
+    assert!(
         adapter
             .answer("plan".into(), "deny".into(), vec![])
             .is_err()
@@ -3707,6 +3714,11 @@ fn a_proposed_plan_is_approved_into_a_chosen_mode_or_kept_in_planning() {
         approved.writes,
         vec![reply("again", approve("acceptEdits"))]
     );
+    assert!(
+        approved
+            .events
+            .contains(&Event::PermissionMode(Some("acceptEdits".into())))
+    );
 
     // Keeping it planning tells Claude what should change, and is no
     // refused permission.
@@ -3718,6 +3730,13 @@ fn a_proposed_plan_is_approved_into_a_chosen_mode_or_kept_in_planning() {
         .unwrap();
     let response = &kept.writes[0]["response"]["response"];
     assert_eq!(response["behavior"], "deny");
+    assert!(
+        !kept
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::PermissionMode(_))),
+        "keeping it planning stays in plan mode"
+    );
     let message = response["message"].as_str().unwrap();
     assert!(message.contains("keep planning"), "{message}");
     assert!(
