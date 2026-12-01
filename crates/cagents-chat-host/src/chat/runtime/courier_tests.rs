@@ -48,6 +48,9 @@ struct GatedAdapter {
     /// it refuses it.
     held_answer: Option<bool>,
     steer_outcome: Option<Result<(), String>>,
+    /// Whether the provider, like Claude Code, drops at close a steer it has
+    /// yet to answer, having never started it.
+    unrun_at_close: bool,
 }
 
 impl Adapter for GatedAdapter {
@@ -264,8 +267,14 @@ impl Adapter for GatedAdapter {
         self.steer_pending
     }
 
-    fn take_courier_steer(&mut self) -> Option<Result<(), String>> {
-        self.steer_outcome.take()
+    fn take_courier_steer(&mut self) -> Option<Result<(), Rejection>> {
+        self.steer_outcome
+            .take()
+            .map(|outcome| outcome.map_err(Rejection::Refused))
+    }
+
+    fn courier_steer_unrun_at_close(&self) -> bool {
+        self.unrun_at_close && self.steer_pending
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
@@ -343,7 +352,55 @@ impl RequestRaceFixture {
         Self::start(false, false, false)
     }
 
+    /// A provider that, like Claude Code, drops at close a steer it has not
+    /// started, and exits on reading the courier's steer: having started it
+    /// first when `starts_it`, as a close that races the start does.
+    pub fn closing_at_steer(starts_it: bool) -> Self {
+        let script = r#"while IFS= read -r line; do
+            case $line in *courier_fixture_steer*)
+                [ "$1" = start ] && printf '%s\n' "$line"
+                exit 0
+            esac
+            printf '%s\n' "$line"
+        done"#;
+        let arguments = ["-c", script, "sh", if starts_it { "start" } else { "hold" }];
+        Self::launch(
+            false,
+            true,
+            "/bin/sh",
+            arguments.map(Into::into).into(),
+            true,
+        )
+    }
+
     fn start(fail_after_input: bool, compact_supported: bool, exit_on_input: bool) -> Self {
+        if exit_on_input {
+            let arguments = vec!["-c".into(), "IFS= read -r command; exit 7".into()];
+            Self::launch(
+                fail_after_input,
+                compact_supported,
+                "/bin/sh",
+                arguments,
+                false,
+            )
+        } else {
+            Self::launch(
+                fail_after_input,
+                compact_supported,
+                "/bin/cat",
+                Vec::new(),
+                false,
+            )
+        }
+    }
+
+    fn launch(
+        fail_after_input: bool,
+        compact_supported: bool,
+        program: &str,
+        arguments: Vec<String>,
+        unrun_at_close: bool,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("home");
         let cache = directory.path().join("cache");
@@ -356,12 +413,8 @@ impl RequestRaceFixture {
             messages: None,
             unset_environment: Default::default(),
             transport: TransportSpec::JsonLines,
-            program: if exit_on_input { "/bin/sh" } else { "/bin/cat" }.into(),
-            arguments: if exit_on_input {
-                vec!["-c".into(), "IFS= read -r command; exit 7".into()]
-            } else {
-                Vec::new()
-            },
+            program: program.into(),
+            arguments,
             working_directory: directory.path().into(),
             environment: BTreeMap::from([
                 ("HOME".into(), home.to_string_lossy().into_owned()),
@@ -389,6 +442,7 @@ impl RequestRaceFixture {
             held_steer: None,
             held_answer: None,
             steer_outcome: None,
+            unrun_at_close,
         };
         let mut initial = adapter.initialize().unwrap();
         // Follow real preflight. Its cfg(test) Store owns a unique private
@@ -1022,4 +1076,36 @@ fn a_steer_the_provider_exits_without_answering_is_unacknowledged_not_refused() 
         "{result:?}"
     );
     assert!(fixture.steered_texts().is_empty());
+}
+
+#[test]
+fn a_steer_the_provider_closes_without_starting_is_refused_to_the_courier() {
+    // Its output read to the end, the provider never said it started the
+    // steer, which it drops as it closes: the courier delivers it again.
+    let fixture = RequestRaceFixture::closing_at_steer(false);
+    fixture.set_state("busy");
+    fixture.set_state("steer-deferred");
+    let result = fixture
+        .handle
+        .try_courier_prompt("into the turn".into(), CourierEntry::Steer);
+    assert!(
+        matches!(&result, Err(Rejection::Refused(error)) if error.contains("before it started")),
+        "{result:?}"
+    );
+    assert!(fixture.steered_texts().is_empty());
+    let state = fixture.handle.snapshot(None).unwrap();
+    assert!(state.error.is_none(), "{:?}", state.error);
+}
+
+#[test]
+fn a_steer_the_provider_starts_as_it_closes_is_taken_once() {
+    // The start reaches the actor ahead of the close: taken, not refused.
+    let fixture = RequestRaceFixture::closing_at_steer(true);
+    fixture.set_state("busy");
+    fixture.set_state("steer-deferred");
+    fixture
+        .handle
+        .try_courier_prompt("into the turn".into(), CourierEntry::Steer)
+        .unwrap();
+    assert_eq!(fixture.steered_texts(), ["into the turn"]);
 }

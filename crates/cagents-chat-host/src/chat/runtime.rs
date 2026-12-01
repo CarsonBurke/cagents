@@ -1070,6 +1070,7 @@ impl LocalHandle {
                     pending: VecDeque::new(),
                     first_model_reply: None,
                     courier_reply: None,
+                    output_read: false,
                     offset: 0,
                     queued: 0,
                     stderr: VecDeque::new(),
@@ -1305,11 +1306,34 @@ impl LocalHandle {
                         actor.adapter.recovery_queue().map(Arc::from);
                 }
                 if let Some(reply) = actor.courier_reply.take() {
-                    // The steer was written, so the provider may have taken
-                    // it: a message reaches a conversation at most once.
-                    let _ = reply.send(Err(Rejection::Unacknowledged(
-                        "The provider closed before it said whether it took the message".into(),
-                    )));
+                    let closed = had_provider
+                        && direct_closed
+                        && native_closed
+                        && !preserve_holder
+                        && !shared_websocket;
+                    let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
+                        Err(
+                            if closed
+                                && actor.output_read
+                                && actor.adapter.courier_steer_unrun_at_close()
+                            {
+                                // The provider is gone and said everything
+                                // it did: it never started the message.
+                                Rejection::Refused(
+                                    "The provider closed before it started the message".into(),
+                                )
+                            } else {
+                                // The steer was written, so the provider may
+                                // have taken it: a message reaches a
+                                // conversation at most once.
+                                Rejection::Unacknowledged(
+                                    "The provider closed before it said whether it took the message"
+                                        .into(),
+                                )
+                            },
+                        )
+                    });
+                    let _ = reply.send(outcome);
                 }
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
@@ -3243,6 +3267,9 @@ struct Actor {
     first_model_reply: Option<CommandReply>,
     /// The courier waiting to hear whether the provider took its steer.
     courier_reply: Option<CommandReply>,
+    /// The provider's output ended and every frame of it was read, so it
+    /// said all it will.
+    output_read: bool,
     offset: usize,
     queued: usize,
     stderr: VecDeque<u8>,
@@ -3836,6 +3863,7 @@ impl Actor {
                         &last_ignored,
                     ));
                 }
+                self.output_read = true;
                 if let Some(status) = self
                     .child
                     .as_mut()
@@ -5265,13 +5293,13 @@ impl Actor {
             // The courier stopped waiting, so it counts the message delivered.
             if let Err(error) = outcome {
                 tracing::warn!(
-                    %error,
+                    ?error,
                     "the provider refused a courier steer after the courier stopped waiting"
                 );
             }
             return None;
         };
-        Some((reply, outcome.map_err(Rejection::Refused)))
+        Some((reply, outcome))
     }
     /// Whether the courier may steer messages into the running turn: the
     /// snapshot allows it, the provider takes them into this turn, the turn
