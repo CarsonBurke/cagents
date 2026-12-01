@@ -153,7 +153,8 @@
 
   // Paste: Chromium's own paste event carries Chromium's clipboard, not the
   // system's, so it stops here and a paste with the system's text follows.
-  // A middle click pastes the primary selection, which Chromium keeps.
+  // A middle click pastes Chromium's selection buffer, which the whole
+  // browser would share, so that paste is refused outright.
   const pastes = create(null);
   let middleClick = false;
   listen(
@@ -174,9 +175,10 @@
   listen(
     'paste',
     (event) => {
-      if (!event.isTrusted || middleClick) return;
+      if (!event.isTrusted) return;
       apply(stopImmediatePropagation, event, []);
       apply(preventDefault, event, []);
+      if (middleClick) return;
       const token = bridge('paste');
       if (typeof token === 'number') {
         const path = apply(composedPath, event, []);

@@ -15,6 +15,9 @@ pane with its number on a colour of its own and links, in a new window, to
 /pane/N+1, so a chain of panes shows at a glance which page each pane draws.
 The page at /clipboard has text fields to copy, cut and paste between: on the
 page itself and in two sandboxed frames that run no scripts.
+The page at /selection has text to select and a field to middle-click or
+drop it into, on the page and in a sandboxed frame, and links to /doc.pdf,
+a PDF with a line of text to copy.
 The page at /framed shows the page at /inner on the server's other name, a
 site of its own, in a frame; /framed?plant shows /inner?plant, which
 registers the service worker at /sw.js in that frame and says so in the
@@ -82,6 +85,47 @@ reached.addEventListener("load", () => reached.contentDocument.body.dataset.reac
 </script>
 </body></html>
 """
+
+
+# Text to select and fields to paste or drop it into: on the page, and in a
+# sandboxed frame that runs no scripts. The PDF at /doc.pdf has a line of its
+# own to select and copy.
+SELECTION_PAGE = f"""<!doctype html>
+<html><head><title>Selection</title></head>
+<body style="font: 22px sans-serif; margin: 16px">
+<p id="page-text" style="margin: 0 0 8px">Selected on the page</p>
+<textarea style="font: 22px sans-serif; width: 92%; height: 44px"
+placeholder="Middle-click or drop here"></textarea>
+<p style="margin: 12px 0 8px">A sandboxed frame that runs no scripts</p>
+<iframe sandbox style="width: 92%; height: 130px; border: 3px solid #b55"
+srcdoc="{html.escape(FRAME_FIELDS.format(text="Selected in the sandboxed frame"))}"></iframe>
+<p><a href="/doc.pdf">Open the PDF</a></p>
+</body></html>
+"""
+
+
+def pdf_document(line):
+    """A one-page PDF that shows `line` in Helvetica."""
+    stream = f"BT /F1 28 Tf 72 700 Td ({line}) Tj ET".encode()
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    document = b"%PDF-1.4\n"
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(document))
+        document += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    table = len(document)
+    document += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    document += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    document += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objects) + 1, table)
+    return document
 
 
 # A page on one site with a frame from the other: the server's other name.
@@ -162,6 +206,12 @@ class Pages(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/clipboard":
             self.respond(CLIPBOARD_PAGE.encode())
+            return
+        if self.path == "/selection":
+            self.respond(SELECTION_PAGE.encode())
+            return
+        if self.path == "/doc.pdf":
+            self.respond(pdf_document("Copied from the PDF"), "application/pdf")
             return
         if self.path == "/worker.js":
             self.respond(b'postMessage("worker ran at " + location.origin);\n', "text/javascript")
