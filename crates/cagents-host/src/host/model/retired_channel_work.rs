@@ -327,6 +327,7 @@ mod tests {
             "browser_closes",
             "agent_run_update_suspensions",
             "agent_run_update_resumptions",
+            "agent_run_update_forgone",
         ] {
             assert_eq!(rows.remove(table), Some(Vec::new()), "{table}");
         }

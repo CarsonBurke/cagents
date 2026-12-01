@@ -8693,6 +8693,144 @@ fn an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next() {
     drop(courier);
 }
 
+/// A person takes the agent over while its run waits to carry on the turn
+/// an update stopped. Carrying it on is then theirs to decide, so the run
+/// ends as the update stopped it, saying why, and the turn stays stopped.
+#[test]
+fn a_takeover_ends_a_run_waiting_to_carry_on_an_update_stopped_turn() {
+    if isolated("a_takeover_ends_a_run_waiting_to_carry_on_an_update_stopped_turn").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let queued = queue_in_order(&host, &request, agent, &[1]);
+    let chat = chat_of(&host, agent);
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+    let store = registry(&host).unwrap();
+    eventually(
+        || {
+            store
+                .lock()
+                .unwrap()
+                .agent_run_resumes_after_update(first.run.id)
+                .unwrap()
+        },
+        "the stopped run did not go back to carry on",
+    );
+    store
+        .lock()
+        .unwrap()
+        .claim_agent_interaction(agent, None)
+        .unwrap();
+    let courier = mailbox::Courier::start(&host).unwrap();
+    drop(drain);
+    let ended = settled(&host, first.run.id);
+    assert_eq!(ended.state, State::Cancelled, "{ended:?}");
+    assert_eq!(
+        ended.result.diagnostic.as_deref(),
+        Some(
+            "Stopped by a cagents update, which could not continue it: a person took this agent over. Prompts queued behind it are sent after the update, in order"
+        ),
+        "{ended:?}"
+    );
+    settled(&host, queued[0]);
+    courier.wake_and_wait_for_scan();
+    assert_eq!(
+        provider_order(root),
+        [1],
+        "nothing carried the stopped turn on"
+    );
+    drop(courier);
+}
+
+/// A prompt that interrupts, sent while the agent's run waits to carry on
+/// the turn an update stopped, takes over from that turn: the run ends as
+/// the update stopped it, and the new prompt goes once the update ends, with
+/// nothing carrying the old turn on.
+#[test]
+fn an_interrupting_prompt_takes_over_from_a_run_waiting_to_carry_on() {
+    if isolated("an_interrupting_prompt_takes_over_from_a_run_waiting_to_carry_on").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let chat = chat_of(&host, agent);
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+    let store = registry(&host).unwrap();
+    eventually(
+        || {
+            store
+                .lock()
+                .unwrap()
+                .agent_run_resumes_after_update(first.run.id)
+                .unwrap()
+        },
+        "the stopped run did not go back to carry on",
+    );
+    let (next, start) = super::prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(agent),
+            prompt: "QUEUE_ORDER_5".into(),
+            idempotency_key: "takes-over".into(),
+            ..request.clone()
+        },
+        true,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            start,
+            crate::agent_execution::Start::Queued { behind: None }
+        ),
+        "{start:?}"
+    );
+    let ended = settled(&host, first.run.id);
+    assert_eq!(ended.state, State::Cancelled, "{ended:?}");
+    assert_eq!(
+        ended.result.diagnostic.as_deref(),
+        Some("Stopped by a cagents update"),
+        "{ended:?}"
+    );
+    let courier = mailbox::Courier::start(&host).unwrap();
+    drop(drain);
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    courier.wake_and_wait_for_scan();
+    assert_eq!(
+        provider_order(root),
+        [5],
+        "nothing carried the stopped turn on"
+    );
+    drop(courier);
+}
+
 /// The daemon is lost after the update stopped the run but before anything
 /// recorded how the run ended. The daemon that serves next settles that run
 /// as the update's, so the queue behind it goes on in order, each once,

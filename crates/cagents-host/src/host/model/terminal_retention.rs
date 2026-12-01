@@ -811,6 +811,7 @@ mod tests {
                 "browser_closes",
                 "agent_run_update_suspensions",
                 "agent_run_update_resumptions",
+                "agent_run_update_forgone",
             ] {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
             }

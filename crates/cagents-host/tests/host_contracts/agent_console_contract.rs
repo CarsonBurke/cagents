@@ -795,6 +795,139 @@ fn an_update_stopped_turn_carries_on_after_its_daemon_is_killed() {
     target_os = "macos",
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
+fn an_interrupt_ends_a_turn_waiting_to_carry_on_after_an_update() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    // Its owner's interrupt, and a person's at the agent's console.
+    for console in [false, true] {
+        interrupt_a_turn_waiting_to_carry_on(console);
+    }
+}
+
+/// The update stopped the agent's turn, which waits, while the update holds
+/// new turns, to carry on. An interrupt then ends it as the update stopped
+/// it, and nothing carries it on once the update ends.
+fn interrupt_a_turn_waiting_to_carry_on(console: bool) {
+    use cagents::agent_execution::{Authority, Operation, Reply};
+
+    let fixture = Fixture::with_claude();
+    let root = fixture.root.path().to_owned();
+    let appears = |name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !root.join(name).exists() {
+            assert!(Instant::now() < deadline, "the provider never wrote {name}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let project = root.join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    let accepted = fixture.cli(&[
+        "agent",
+        "spawn",
+        "--provider",
+        "claude",
+        "--repository",
+        project,
+        "--directory",
+        project,
+        "--surface",
+        if console { "terminal" } else { "chat" },
+        "--prompt",
+        "HOLD_FOR_UPDATE",
+        "--idempotency-key",
+        "update-continuation",
+    ]);
+    let agent = accepted["agent"]["id"].as_str().unwrap();
+    let run = accepted["run"]["id"].as_str().unwrap();
+    appears("turn-open");
+    let queued = fixture.cli(&["agent", "send", agent, "QUEUE_ORDER_1"]);
+    let queued = queued["run"]["id"].as_str().unwrap();
+
+    // The provider answers the update's interrupt at once, so the run goes
+    // back to carry on its turn while the update still holds it.
+    fs::write(root.join("interrupt-release"), "").unwrap();
+    let drain = cagents::instance::UpdateDrain::acquire_in(&root.join("run")).unwrap();
+    let mut wire = ChatWire::connect(&fixture.socket_path());
+    let ServerResponse::ChatListed { sessions } = wire.request(ClientRequest::ChatList) else {
+        panic!("expected the private daemon's chat inventory");
+    };
+    let [session] = sessions.as_slice() else {
+        panic!("expected one conversation: {sessions:?}");
+    };
+    let response = wire.request(ClientRequest::Agent {
+        authority: Authority::default(),
+        operation: Operation::SuspendForUpdate { chat: session.id },
+    });
+    assert!(
+        matches!(&response, ServerResponse::Agent(Reply::Requests(requests)) if requests.is_empty()),
+        "{response:?}"
+    );
+    drop(wire);
+    appears("interrupt-received");
+    let state = |run: &str| {
+        let output = fixture.output(&["agent", "wait", run, "--timeout", "1"]);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        value["data"]["results"][0]["run"]["state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while state(run) != "Accepted" {
+        assert!(
+            Instant::now() < deadline,
+            "the stopped run did not go back to carry on"
+        );
+    }
+
+    if console {
+        let status = fixture.cli(&["agent", "status", agent]);
+        let terminal = status["agent"]["console"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        fixture.cli(&["terminal", "write", &terminal, "/interrupt\n"]);
+    } else {
+        fixture.cli(&["agent", "interrupt", agent]);
+    }
+    let ended = fixture.wait(&["agent", "wait", run, "--timeout", "20"], 4);
+    assert_eq!(ended["run"]["state"], "Cancelled", "{ended}");
+    assert_eq!(
+        ended["run"]["result"]["diagnostic"], "Stopped by a cagents update",
+        "{ended}"
+    );
+
+    // The update ends; the interrupted turn stays stopped. An owner's
+    // interrupt withdrew the prompt they queued, as any of their interrupts
+    // does; a person's left it to run.
+    drop(drain);
+    let next = fixture.wait(
+        &["agent", "wait", queued, "--timeout", "20"],
+        if console { 0 } else { 4 },
+    );
+    assert_eq!(
+        next["run"]["state"],
+        if console { "Succeeded" } else { "Cancelled" },
+        "{next}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("order")).unwrap(),
+        if console {
+            "original\n1\n"
+        } else {
+            "original\n"
+        },
+        "nothing carries the interrupted turn on"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn terminal_console_answers_requests_and_submits_durable_followups() {
     if retained_fixture::run_isolated() {
         return;

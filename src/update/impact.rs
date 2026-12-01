@@ -58,7 +58,9 @@ const AGENT_RUN_UNCONFIRMED: &str = "Updating now ends this agent's run with an 
 const AGENT_RUN_UNCONFIRMED_WITH_QUEUE: &str =
     "Updating now ends this agent's run with an unknown outcome and leaves queued prompts unsent.";
 const AGENT_RUN_SUSPENDED_WITH_QUEUE: &str = "Updating now ends this agent's run with an unknown outcome; its queued prompts are kept for after the update.";
-const AGENT_RUN_CONTINUES: &str = "Updating now stops this agent's turn; it carries on after the update, ahead of its queued prompts.";
+const AGENT_RUN_CONTINUES: &str =
+    "Updating now stops this agent's turn; it carries on after the update where it can.";
+const AGENT_RUN_CONTINUES_WITH_QUEUE: &str = "Updating now stops this agent's turn; it carries on after the update where it can, ahead of its queued prompts.";
 
 /// The reason for an update disposition. The existing wire and on-disk review
 /// records store text, so their fixed messages are decoded at this boundary.
@@ -92,9 +94,11 @@ pub enum QueuedPrompts {
     /// whichever daemon serves next sends in order.
     Kept,
     /// The source suspends the run for the update, and whichever daemon
-    /// serves next carries on its turn as the same run, then sends the
-    /// prompts queued behind it in order.
+    /// serves next carries on its turn as the same run where it can.
     Continues,
+    /// [`Self::Continues`], then sends the prompts queued behind the run, in
+    /// order.
+    ContinuesWithQueue,
 }
 
 impl SessionCause {
@@ -115,6 +119,7 @@ impl SessionCause {
                 QueuedPrompts::Withdrawable => AGENT_RUN_UNCONFIRMED_WITH_QUEUE,
                 QueuedPrompts::Kept => AGENT_RUN_SUSPENDED_WITH_QUEUE,
                 QueuedPrompts::Continues => AGENT_RUN_CONTINUES,
+                QueuedPrompts::ContinuesWithQueue => AGENT_RUN_CONTINUES_WITH_QUEUE,
             },
             Self::Detail(text) => text,
         }
@@ -128,9 +133,10 @@ impl SessionCause {
         // A warning about a queue covers a gentler one, never a harsher one.
         let severity = |queue: QueuedPrompts| match queue {
             QueuedPrompts::Continues => 0,
-            QueuedPrompts::None => 1,
-            QueuedPrompts::Kept => 2,
-            QueuedPrompts::Withdrawable => 3,
+            QueuedPrompts::ContinuesWithQueue => 1,
+            QueuedPrompts::None => 2,
+            QueuedPrompts::Kept => 3,
+            QueuedPrompts::Withdrawable => 4,
         };
         match (self, observed) {
             (
@@ -169,6 +175,9 @@ impl From<String> for SessionCause {
             },
             AGENT_RUN_CONTINUES => Self::AgentRunUnconfirmed {
                 queued_prompts: QueuedPrompts::Continues,
+            },
+            AGENT_RUN_CONTINUES_WITH_QUEUE => Self::AgentRunUnconfirmed {
+                queued_prompts: QueuedPrompts::ContinuesWithQueue,
             },
             _ => Self::Detail(text),
         }
@@ -341,7 +350,8 @@ impl SessionImpact {
                 QueuedPrompts::None => " ends this agent’s current run as stopped; the agent takes new prompts after the update.",
                 QueuedPrompts::Withdrawable => " ends this agent’s current run as stopped and can withdraw the prompts queued behind it, unsent; messages from other agents are still sent after the update.",
                 QueuedPrompts::Kept => " ends this agent’s current run as stopped; the prompts queued behind it are kept and sent after the update, in order.",
-                QueuedPrompts::Continues => " stops this agent’s current turn; it carries on from where it stopped after the update, then takes the prompts queued behind it, in order.",
+                QueuedPrompts::Continues => " stops this agent’s current turn; after the update it carries on from where it stopped, where its conversation can.",
+                QueuedPrompts::ContinuesWithQueue => " stops this agent’s current turn; after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order.",
             });
         }
         SessionReview {
@@ -651,6 +661,12 @@ pub(super) mod tests {
                 },
             ),
             (
+                AGENT_RUN_CONTINUES_WITH_QUEUE,
+                SessionCause::AgentRunUnconfirmed {
+                    queued_prompts: QueuedPrompts::ContinuesWithQueue,
+                },
+            ),
+            (
                 "an old diagnostic",
                 SessionCause::Detail("an old diagnostic".into()),
             ),
@@ -819,12 +835,21 @@ pub(super) mod tests {
         let run = preview_with_daemon(run);
         let kept = preview_with_daemon(kept);
         let continues = preview_with_daemon(continues);
+        let mut continues_with_queue = continues.clone();
+        continues_with_queue.daemon.as_mut().unwrap().sessions[0].reason =
+            SessionCause::AgentRunUnconfirmed {
+                queued_prompts: QueuedPrompts::ContinuesWithQueue,
+            };
         // A run that carries on after the update still had its turn stopped,
-        // and is no cover for one that ends as stopped.
+        // and is no cover for one that ends as stopped, nor, without a queue,
+        // for a queue.
         assert!(!ordinary.preserves_consent(&continues));
         assert!(!continues.preserves_consent(&run));
         assert!(run.preserves_consent(&continues));
         assert!(kept.preserves_consent(&continues));
+        assert!(!continues.preserves_consent(&continues_with_queue));
+        assert!(continues_with_queue.preserves_consent(&continues));
+        assert!(!continues_with_queue.preserves_consent(&run));
         let mut queued = preview_with_daemon(queued);
         assert!(!ordinary.preserves_consent(&run));
         assert!(!run.preserves_consent(&queued));

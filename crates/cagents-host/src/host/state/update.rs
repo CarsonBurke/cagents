@@ -412,7 +412,11 @@ impl HostState {
                 // the update carries goes on, its end unrecorded.
                 Some(SessionCause::AgentRunUnconfirmed {
                     queued_prompts: if stops && risk.continues {
-                        QueuedPrompts::Continues
+                        if risk.queued_prompts {
+                            QueuedPrompts::ContinuesWithQueue
+                        } else {
+                            QueuedPrompts::Continues
+                        }
                     } else if risk.queued_prompts {
                         QueuedPrompts::Kept
                     } else {

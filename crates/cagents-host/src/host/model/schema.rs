@@ -238,11 +238,11 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
-            // An older daemon reads an update's suspension of a run as the
-            // run it left running, and recovery settles it as interrupted.
             // An older daemon would send a run waiting to carry on an
             // update's stopped turn as its prompt again.
             41 => super::execution::downgrade_update_resumptions(&tx)?,
+            // An older daemon reads an update's suspension of a run as the
+            // run it left running, and recovery settles it as interrupted.
             40 => super::execution::downgrade_update_suspensions(&tx)?,
             // An older daemon has no agent browser panes; their panes stay,
             // the person's.
@@ -1462,6 +1462,8 @@ mod tests {
                 "agent_run_update_suspension_ends",
                 "agent_run_update_resumptions",
                 "agent_run_update_resumption_ends",
+                "agent_run_update_forgone",
+                "agent_run_update_forgone_ends",
                 "automation_attention_resolution",
                 "session_lineage_predecessors",
                 "project_order",
@@ -1500,6 +1502,7 @@ mod tests {
                 "browser_closes",
                 "agent_run_update_suspensions",
                 "agent_run_update_resumptions",
+                "agent_run_update_forgone",
             ] {
                 assert_eq!(
                     registry

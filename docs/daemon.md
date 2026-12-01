@@ -350,8 +350,11 @@ the same way. A run of an automation, or of an agent a person took over, ends
 as stopped for the update instead, as does one whose conversation cannot be
 reopened; the run says why, and the queue behind it still goes. A run whose
 turn goes on through the update without a way to record its end is settled as
-the update's, and its queue goes too. An owner's own interrupt still stops the
-turn for good. An
+the update's, and its queue goes too. An interrupt from the agent's owner, from
+a person at its console, or from a prompt sent with `--interrupt` still stops
+the turn for good, whether it comes as the update stops the turn or while the
+run waits to carry it on: the run ends as stopped by the update, and an owner's
+interrupt withdraws the prompts they queued, as it always does. An
 interruption the update did not record still needs acknowledgment. Updating
 from a daemon before protocol 257 instead interrupts the run as its owner
 would; where the provider's interrupt also stops its background agents, as
