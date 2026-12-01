@@ -445,7 +445,7 @@ impl Handle {
     ) -> Result<super::CourierAnswer, Rejection> {
         match &self.0 {
             Owner::Local(local) => local.begin_courier_prompt(text, entry, wait),
-            Owner::Remote(remote) => remote.begin_courier_prompt(text, entry, evidence),
+            Owner::Remote(remote) => remote.begin_courier_prompt(text, entry, evidence, wait),
         }
     }
     pub fn accepts_mailbox_evidence(&self) -> bool {

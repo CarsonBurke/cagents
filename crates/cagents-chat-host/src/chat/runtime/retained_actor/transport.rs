@@ -2717,13 +2717,16 @@ impl RemoteActor {
             steer: entry == super::super::CourierEntry::Steer,
         })
     }
-    /// Gives the courier's prompt to the helper, returning once it has
-    /// admitted it; its outcome follows when the helper's actor gives one.
+    /// Has the helper admit the courier's prompt, waiting for that at most
+    /// `wait`: the call to the helper can take up to [`TIMEOUT`], and the
+    /// courier must not hold its caller that long. Admission still under way
+    /// then is answered as the prompt is, later.
     pub(in crate::chat::runtime) fn begin_courier_prompt(
         &self,
         text: String,
         entry: super::super::CourierEntry,
         evidence: Option<crate::agent_execution::mailbox::FrameEvidence>,
+        wait: Duration,
     ) -> Result<super::super::CourierAnswer, Rejection> {
         let steer = entry == super::super::CourierEntry::Steer;
         let payload = match evidence {
@@ -2735,8 +2738,35 @@ impl RemoteActor {
             },
             None => InputPayload::IdlePrompt { text, steer },
         };
+        let (admit, admission) = crossbeam_channel::bounded(1);
+        let actor = self.clone();
+        let spawned = thread::Builder::new()
+            .name("cagents-courier-admission".into())
+            .spawn(move || {
+                let _ = admit.send(actor.enqueue_payload_within(payload, Duration::ZERO));
+            });
+        if let Err(error) = spawned {
+            return Err(Rejection::Refused(format!(
+                "Cannot hand the message to the conversation's helper: {error}"
+            )));
+        }
+        let admitted = match admission.recv_timeout(wait) {
+            Ok(admitted) => admitted,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                return Ok(super::super::CourierAnswer::pending(
+                    later_admission(admission),
+                    false,
+                ));
+            }
+            // The admission ended without a word: the helper may have it.
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                return Err(Rejection::Unacknowledged(
+                    "The message's admission to the conversation's helper ended unanswered".into(),
+                ));
+            }
+        };
         // The helper admitted it, for its actor to give the provider.
-        self.enqueue_payload_within(payload, Duration::ZERO)
+        admitted
             .map(|reply| super::super::CourierAnswer::pending(reply, true))
             .map_err(Rejection::Refused)
     }
@@ -3127,6 +3157,34 @@ fn validate_presentation_codec(version: u16) -> Result<(), String> {
         return Err("Retained binary presentation requires a matching wire version".into());
     }
     Ok(())
+}
+
+/// The answer to a courier prompt whose admission is still under way: a
+/// refusal to admit it, or once admitted, the answer to it. Should the
+/// admission go unanswered, so does the prompt.
+fn later_admission(
+    admission: crossbeam_channel::Receiver<
+        Result<crossbeam_channel::Receiver<Result<(), Rejection>>, String>,
+    >,
+) -> crossbeam_channel::Receiver<Result<(), Rejection>> {
+    let (answer, answered) = crossbeam_channel::bounded(1);
+    let forwarded = thread::Builder::new()
+        .name("cagents-courier-admission".into())
+        .spawn(move || {
+            let outcome = match admission.recv() {
+                Ok(Ok(reply)) => match reply.recv() {
+                    Ok(outcome) => outcome,
+                    Err(_) => return,
+                },
+                Ok(Err(refusal)) => Err(Rejection::Refused(refusal)),
+                Err(_) => return,
+            };
+            let _ = answer.send(outcome);
+        });
+    if let Err(error) = forwarded {
+        tracing::warn!(%error, "cannot wait for a retained conversation to admit a message");
+    }
+    answered
 }
 
 fn close_only_refusal() -> String {
