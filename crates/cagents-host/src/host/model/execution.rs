@@ -2842,9 +2842,65 @@ impl Registry {
         }
         require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
         agent.console = Some(console);
+        Self::save_agent_console(&tx, &agent)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(agent)
+    }
+
+    /// Publish the CLI view of a live managed chat. Both continue to address
+    /// the same server thread and the chat remains the execution owner.
+    pub(in crate::host) fn bind_handoff_console(
+        &mut self,
+        source: &crate::chat::Session,
+        previous: Option<&crate::model::TerminalSession>,
+        console: &crate::model::TerminalSession,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let expected = HostedSession::Chat(source.clone());
+        let Some(mut agent) = process_agent(&tx, &expected)? else {
+            return Ok(false);
+        };
+        if !agent
+            .session
+            .as_ref()
+            .is_some_and(|current| current.same_process(&expected))
+        {
+            // A resume can open the console before it rebinds the stopped
+            // agent. That path owns both changes and this does not precede it.
+            return Ok(false);
+        }
+        if agent
+            .console
+            .as_ref()
+            .is_some_and(|current| crate::agent_execution::same_terminal_process(current, console))
+        {
+            return Ok(false);
+        }
+        if agent.console.as_ref().is_some_and(|current| {
+            previous.is_none_or(|old| !crate::agent_execution::same_terminal_process(current, old))
+        }) {
+            return Err("The managed chat already has another console".into());
+        }
+        if source.launch.provider != Provider::Codex
+            || source.id != console.id
+            || source.proof != console.continuity.live_proof()
+            || !expected.has_complete_proof()
+        {
+            return Err("The console does not match the chat's exact server owner".into());
+        }
+        agent.console = Some(console.clone());
+        Self::save_agent_console(&tx, &agent)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    fn save_agent_console(tx: &Transaction<'_>, agent: &Agent) -> Result<(), String> {
         tx.execute(
             "UPDATE agents SET record = ?2 WHERE id = ?1",
-            params![id.to_string(), encode(&agent)?],
+            params![agent.id.to_string(), encode(agent)?],
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
@@ -2852,8 +2908,7 @@ impl Registry {
             [],
         )
         .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(agent)
+        Ok(())
     }
 
     pub(crate) fn retained_agent_authority_source(
@@ -2934,6 +2989,96 @@ impl Registry {
         now_ms: u64,
     ) -> Result<bool, String> {
         self.end_agent_process(source, now_ms, ProcessEnd::Stopped, None)
+    }
+
+    /// Publish a replacement proved by a completed daemon view handoff.
+    /// Keep the agent ID and run history while its canonical pane and process
+    /// advance together. A pane differing from the authenticated source has
+    /// its own custody and cannot be overwritten by this transition.
+    pub(in crate::host) fn handoff_agent_session(
+        &mut self,
+        source: &HostedSession,
+        successor: &HostedSession,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some(mut agent) = process_agent(&tx, source)? else {
+            return Ok(false);
+        };
+        let exact = match (source, successor) {
+            (HostedSession::Chat(chat), HostedSession::Terminal(terminal)) => {
+                chat.id != terminal.id
+                    && chat.proof == terminal.continuity.live_proof()
+                    && chat.launch.resumes_in_terminal(&terminal.launch)
+            }
+            (HostedSession::Terminal(terminal), HostedSession::Chat(chat)) => {
+                terminal.id == chat.id
+                    && chat.proof == terminal.continuity.live_proof()
+                    && chat.launch.session_id.is_some()
+            }
+            _ => false,
+        };
+        if !exact || !source.has_complete_proof() || !successor.has_complete_proof() {
+            return Err("The view handoff lacks an exact source and replacement".into());
+        }
+        if agent
+            .session
+            .as_ref()
+            .is_some_and(|current| current.same_process(successor))
+        {
+            return Ok(false);
+        }
+        if !agent
+            .session
+            .as_ref()
+            .is_some_and(|current| current.same_process(source))
+            || !process_ended(&tx, agent.id)?
+            || unsettled(&tx, agent.id)?
+        {
+            return Err("The agent's original process has not settled for the view switch".into());
+        }
+        if source.id() != successor.id() && process_agent(&tx, successor)?.is_some() {
+            return Err("The replacement already belongs to another agent".into());
+        }
+        if let Some(issued) = tx
+            .query_row(
+                "SELECT source FROM agent_authorities WHERE session_id = ?1",
+                [successor.id().to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+        {
+            if !decode::<HostedSession>(&issued)?.same_process(successor) {
+                return Err("The replacement capability belongs to another process".into());
+            }
+            tx.execute(
+                "UPDATE agent_authorities SET source = ?2 WHERE session_id = ?1",
+                params![successor.id().to_string(), encode(successor)?],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        super::views::rebind_agent_pane(&tx, agent.id, source, successor, true)?;
+        agent.session = Some(successor.clone());
+        agent.console = None;
+        tx.execute(
+            "UPDATE agents SET record = ?2, session_id = ?3 WHERE id = ?1",
+            params![
+                agent.id.to_string(),
+                encode(&agent)?,
+                successor.id().to_string()
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     fn end_agent_process(
@@ -3248,7 +3393,7 @@ impl Registry {
             return Err("The stopped agent still has unsettled work; it cannot be rebound".into());
         }
         let next = HostedSession::Chat(successor.clone());
-        super::views::rebind_agent_pane(&tx, agent.id, &previous, &next)?;
+        super::views::rebind_agent_pane(&tx, agent.id, &previous, &next, false)?;
         agent.session = Some(next);
         agent.console = successor.terminal.as_deref().cloned();
         tx.execute(
@@ -4815,6 +4960,188 @@ mod tests {
             effects.agents[0].session,
             Some(HostedSession::Chat(successor))
         );
+    }
+
+    #[test]
+    fn a_managed_view_handoff_requires_exact_proof_in_both_directions() {
+        use crate::model::{TerminalContinuity, TerminalSession};
+        use crate::workspace_model::views::ManagedDisplayIndex;
+
+        let (mut registry, _, accepted, source, scope) = delta_pane_fixture();
+        let HostedSession::Chat(chat) = &source else {
+            unreachable!()
+        };
+        let proof = chat.proof.clone().unwrap();
+        let terminal = TerminalSession {
+            id: TerminalId::new(),
+            launch: chat.launch.terminal_recipe().unwrap(),
+            continuity: TerminalContinuity::Live {
+                host_session_id: proof.host_session_id,
+                boot_id: proof.boot_id,
+                host_incarnation: proof.host_incarnation,
+            },
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            resume_hint: None,
+            transcript_path: None,
+        };
+        let cli = HostedSession::Terminal(terminal.clone());
+        let original_pane = registry
+            .view_snapshot(&scope)
+            .unwrap()
+            .0
+            .unwrap()
+            .panes
+            .remove(0);
+        assert!(registry.handoff_agent_session(&source, &cli).is_err());
+        registry.stop_agent_process(&source, 2).unwrap();
+
+        let mut wrong = terminal.clone();
+        wrong.launch.arguments.push("--another-launch".into());
+        assert!(
+            registry
+                .handoff_agent_session(&source, &HostedSession::Terminal(wrong))
+                .is_err()
+        );
+        assert!(registry.handoff_agent_session(&source, &cli).unwrap());
+
+        let assert_projection = |registry: &Registry, expected: &HostedSession| {
+            let model = registry.model().unwrap();
+            let agent = registry.agent(accepted.agent.id).unwrap();
+            let display = ManagedDisplayIndex::new(&model);
+            let pane = display.resolve(&agent).unwrap().pane.unwrap();
+            assert_eq!(pane.id, original_pane.id);
+            assert_eq!(pane.width_fraction, original_pane.width_fraction);
+            assert_eq!(agent.placement, scope);
+            assert_eq!(agent.session.as_ref(), Some(expected));
+            assert!(display.permits_projection(&agent, &pane));
+            assert_eq!(registry.agent_run(accepted.run.id).unwrap(), accepted.run);
+        };
+        assert_projection(&registry, &cli);
+
+        let mut resumed = chat.clone();
+        resumed.id = terminal.id;
+        let mut wrong = resumed.clone();
+        wrong.proof.as_mut().unwrap().host_incarnation =
+            crate::model::HostIncarnation::new("other-daemon");
+        registry.stop_agent_process(&cli, 3).unwrap();
+        assert!(
+            registry
+                .handoff_agent_session(&cli, &HostedSession::Chat(wrong))
+                .is_err()
+        );
+        assert_projection(&registry, &cli);
+        let resumed = HostedSession::Chat(resumed);
+        assert!(registry.handoff_agent_session(&cli, &resumed).unwrap());
+        assert_projection(&registry, &resumed);
+        assert!(!registry.handoff_agent_session(&cli, &resumed).unwrap());
+        assert!(!registry.agent_process_ended(accepted.agent.id).unwrap());
+    }
+
+    #[test]
+    fn a_shared_codex_console_keeps_its_native_agent_and_requires_the_current_pair() {
+        use crate::model::{CardId, CardKind, TerminalContinuity, TerminalSession};
+        use crate::workspace_model::views::{ManagedDisplayIndex, Pane, Scope};
+
+        let (mut registry, _directory, mut request) = fixture();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.provider = Provider::Codex;
+        let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+        let HostedSession::Chat(mut chat) = source() else {
+            unreachable!()
+        };
+        chat.launch.provider = Provider::Codex;
+        chat.launch.recipe.program = "codex".into();
+        let native = HostedSession::Chat(chat.clone());
+        registry
+            .bind_agent(accepted.agent.id, None, native.clone())
+            .unwrap();
+        let scope = Scope::Channel(accepted.agent.channel().unwrap());
+        let pane = Pane {
+            id: CardId::from_uuid(accepted.agent.id.as_uuid()),
+            title: "Codex fixture".into(),
+            user_title: None,
+            width_fraction: 1.0,
+            pending_terminal_start: false,
+            kind: CardKind::Chat(chat.clone()),
+            scope: None,
+        };
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope,
+                panes: vec![pane.clone()],
+                closed: vec![],
+            })
+            .unwrap();
+        let proof = chat.proof.clone().unwrap();
+        let console = TerminalSession {
+            id: chat.id,
+            launch: chat.launch.terminal_recipe().unwrap(),
+            continuity: TerminalContinuity::Live {
+                host_session_id: proof.host_session_id,
+                boot_id: proof.boot_id,
+                host_incarnation: proof.host_incarnation,
+            },
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            resume_hint: None,
+            transcript_path: None,
+        };
+        let mut unproved = console.clone();
+        unproved.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: unproved.launch.clone(),
+            last_exit: None,
+        };
+        assert!(
+            registry
+                .bind_handoff_console(&chat, None, &unproved)
+                .is_err()
+        );
+        assert!(
+            registry
+                .bind_handoff_console(&chat, None, &console)
+                .unwrap()
+        );
+        assert!(
+            !registry
+                .bind_handoff_console(&chat, None, &console)
+                .unwrap()
+        );
+        let mut replacement = console.clone();
+        replacement
+            .launch
+            .arguments
+            .push("--fixture-replacement".into());
+        assert!(
+            registry
+                .bind_handoff_console(&chat, None, &replacement)
+                .is_err()
+        );
+        assert!(
+            registry
+                .bind_handoff_console(&chat, Some(&console), &replacement)
+                .unwrap()
+        );
+        let model = registry.model().unwrap();
+        let agent = registry.agent(accepted.agent.id).unwrap();
+        assert_eq!(agent.session, Some(native));
+        assert_eq!(agent.console, Some(replacement.clone()));
+        let display = ManagedDisplayIndex::new(&model);
+        assert!(display.permits_projection(&agent, &pane));
+        let replaced = Pane {
+            kind: CardKind::Terminal(console),
+            ..pane.clone()
+        };
+        assert!(!display.permits_projection(&agent, &replaced));
+        let terminal = Pane {
+            kind: CardKind::Terminal(replacement),
+            ..pane
+        };
+        assert!(display.permits_projection(&agent, &terminal));
     }
 
     #[test]

@@ -100,6 +100,7 @@ NOT_APPLICABLE = {
     "agent-browser-pages.py": "loopback page server; writes only in the directory the guarded scene gives it",
     "agent-browser-drive.py": "CDP client an agent runs; writes only the output path the guarded scene gives it",
     "chat-footer-scene.sh": "all writes go through native-evidence env/cli",
+    "chat-terminal-roundtrip.sh": "all writes go through native-evidence env/cli",
     "declined-send-scene.sh": "all writes go through native-evidence env/cli",
     "delivery-notices-scene.sh": "all writes go through native-evidence env/cli",
     "pending-terminal-save-scene.sh": "all writes go through native-evidence env/cli",
@@ -1273,6 +1274,29 @@ class NewWriterContracts(Home):
         result = self.run_command(command)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr.strip(), "claude-terminal fixture: needs a terminal")
+
+    def test_claude_wrapper_lists_the_interactive_session_without_a_tty(self):
+        self.marked()
+        self.node()
+        wrapper = self.install(Case("chat-composer-claude.sh", "CLAUDE_CONFIG_DIR", installed="claude"))
+        terminal = self.home / "libexec/claude-terminal"
+        terminal.mkdir(parents=True)
+        shutil.copyfile(FIXTURES / "claude-terminal.js", terminal / "claude")
+        shutil.copyfile(JS_HELPER, terminal / "fixture-home.js")
+        sessions = self.home / "home/.claude/sessions"
+        sessions.mkdir()
+        session = {
+            "pid": os.getpid(),
+            "sessionId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "cwd": str(self.home / "project"),
+            "kind": "interactive",
+            "status": "idle",
+            "startedAt": 1000,
+        }
+        (sessions / f"{os.getpid()}.json").write_text(json.dumps(session))
+        result = self.run_command([str(wrapper), "agents", "--json"], cwd=self.home / "project")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [session])
 
     def test_terminal_codex_checks_its_effective_home_before_starting(self):
         self.marked()

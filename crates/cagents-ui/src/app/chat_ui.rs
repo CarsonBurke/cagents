@@ -13019,6 +13019,36 @@ impl Cagents {
     pub(super) fn chat_resume_in_flight(&self, card: CardId, session: &chat::Session) -> bool {
         matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(attempt)) if chat::is_retained_resume_commit(&attempt.session, session))
     }
+
+    /// The daemon may publish a managed pane's new surface before replying.
+    /// Let the window that requested the switch finish its own attachment and
+    /// move the draft. Other windows can project the committed surface now.
+    pub(super) fn chat_handoff_in_flight(&self, card: CardId, incoming: &CardKind) -> bool {
+        let current = self.card_state(card).map(|state| &state.kind);
+        match (self.chat_ui.phases.get(&card), current, incoming) {
+            (
+                Some(Phase::Returning { local: None, .. }),
+                Some(CardKind::Chat(source)),
+                CardKind::Terminal(terminal),
+            ) => {
+                source.proof.is_some()
+                    && source.proof == terminal.continuity.live_proof()
+                    && source.launch.resumes_in_terminal(&terminal.launch)
+            }
+            (
+                Some(Phase::Starting(attempt)),
+                Some(CardKind::Terminal(terminal)),
+                CardKind::Chat(successor),
+            ) => {
+                attempt.session.terminal.as_deref().is_some_and(|source| {
+                    crate::agent_execution::same_terminal_process(source, terminal)
+                }) && successor.id == terminal.id
+                    && successor.proof == terminal.continuity.live_proof()
+                    && successor.launch.provider == attempt.session.launch.provider
+            }
+            _ => false,
+        }
+    }
     /// Whether a card that could not put its saved conversation back on screen
     /// should offer to start a new one in the same place.
     ///

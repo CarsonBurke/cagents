@@ -290,7 +290,7 @@ width×height+left+top in its pixels:
 | `compare-claude-chat` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1330x1856+522+90 |
 | `compare-claude-terminal` | The same chat switched to its terminal, cropped like the chat so the frame keeps its height | 1330x1856+522+90 |
 | `compare-claude-chat-mobile` | The chat, scrolled to its prompt, with the sidebar collapsed to its rail and the window narrowed by `scripts/native-evidence nested niri msg action set-column-width 534` | 840x1850+100+90 |
-| `compare-claude-terminal-mobile` | Its terminal in the same narrowed window. Capture each chat before its terminal: a pane switched to its terminal can't switch back in the fixture | 840x1850+100+90 |
+| `compare-claude-terminal-mobile` | Its terminal in the same narrowed window | 840x1850+100+90 |
 | `worktrees-pane` | The Worktrees pane (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) beside feat-webhook-retries' source control | 1530x1858+1652+90 |
 | `cli` | After `tests/fixtures/website-scene.sh cli`, a terminal in acme-api after `cagents ls` and `cagents agent spawn --provider claude --worktree . --wait "Fix the token refresh race, then run the auth tests"`, run in `env PS1='$ ' bash --norc` | 2310x1420+104+142 |
 | `devices` | The status bar's device menu open, listing the scene's build-server | 780x390+2420+1610 |
@@ -305,9 +305,7 @@ hover the other lacks. To change theme, close the window, set `app_theme` in
 the fixture's `config/cagents-development/settings.toml`, and run
 `scripts/native-evidence relaunch`: the window comes back with the same panes.
 Check that it did, since a relaunch can also open the selected sidebar item
-beside them. The resumed terminal can't come back that way, because a relaunch
-can't confirm its saved session, so switch **App theme** in Settings for that
-scene instead. A few things only settle after a step of their own:
+beside them. A few things only settle after a step of their own:
 
 - The accounts linked by `live` appear after the first relaunch.
 - For `terminals`, run `tests/fixtures/website-scene.sh terminals` instead of
@@ -329,6 +327,16 @@ scene instead. A few things only settle after a step of their own:
   button, wait for the pull requests to load, focus the board and press
   <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window, so all five lanes
   show.
+
+To verify that a Claude Code pane keeps its conversation when switched to
+the terminal and back, compare the two revisions with the
+[`chat-terminal-roundtrip.sh`](../tests/fixtures/chat-terminal-roundtrip.sh)
+steps. Use a fresh native-evidence task at the default 1500×900 size.
+
+```sh
+scripts/native-evidence --remote fw16 --task /var/tmp/cev/chat-roundtrip pair \
+    --before BEFORE_REVISION --after . --steps tests/fixtures/chat-terminal-roundtrip.sh
+```
 
 ## Many projects on the Work board
 
