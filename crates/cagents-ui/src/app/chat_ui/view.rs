@@ -5330,9 +5330,19 @@ impl Runtime {
             self.permission_picker
                 .then(|| self.permissions_view(available, content_width - 32.0)),
             widget::popover::Position::Top,
+            // The footer only places the picker above itself: a press on it,
+            // such as on its spend or status, is outside the picker, but for
+            // one on the chip or the blocked notice, which toggle it.
             self.picker_close(
                 super::PERMISSION_PICKER_CONTROL,
                 Action::PermissionPicker(target, false),
+            )
+            .placed_by_anchor(
+                [
+                    super::PERMISSION_PICKER_CONTROL,
+                    super::PERMISSION_RESOLVE_CONTROL,
+                ]
+                .map(|control| card_control_id(target.card, control)),
             ),
         );
         let pane = widget::container(super::layout::pane(
