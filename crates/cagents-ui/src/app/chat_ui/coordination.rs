@@ -1954,14 +1954,24 @@ impl Runtime {
             let duplicate_task = placed
                 .and_then(|placed| placed.title.as_deref())
                 .is_some_and(|title| {
+                    // The channel was named for the task, as a new one is, or
+                    // given the line the agent goes by or its whole first line.
                     spawn
                         .agents
                         .first()
                         .and_then(|agent| agent.prompt.inline())
-                        .and_then(|task| task.trim().lines().next())
-                        .and_then(crate::names::normalize_card_name)
-                        .as_deref()
-                        == Some(title)
+                        .is_some_and(|task| {
+                            crate::workspace_model::channel_title_from_prompt(task).as_deref()
+                                == Some(title)
+                                || crate::agent_execution::task_line(task).as_deref() == Some(title)
+                                || task
+                                    .trim()
+                                    .lines()
+                                    .next()
+                                    .and_then(crate::names::normalize_card_name)
+                                    .as_deref()
+                                    == Some(title)
+                        })
                 });
             preview = if preview.is_empty() || duplicate_task {
                 destination.clone()
@@ -2659,7 +2669,8 @@ mod identity_tests {
         let long_task = "Review the deployment carefully. ".repeat(7);
         let long_destination = format!("in channel “{}”", long_task.trim());
         let oversized_task = "x".repeat(TIP_CHARS + 100);
-        let oversized_preview = format!("in channel “Release” · {}…", "x".repeat(160));
+        // A task is previewed as a conversation title would be.
+        let oversized_preview = format!("in channel “Release” · {}…", "x".repeat(79));
         for (name, placed, title, task, expected) in [
             (
                 name,
@@ -2767,8 +2778,8 @@ mod identity_tests {
             let row = runtime.spawn_row(&reading, &spawn, ToolStatus::Succeeded, "");
             assert_eq!(row.verb, "Started");
             if name.is_empty() {
-                let task = task.trim().lines().next().unwrap();
-                assert_eq!(row.shown, Runtime::short_description(task, LABEL_CHARS));
+                let task = crate::agent_execution::task_line(task).unwrap();
+                assert_eq!(row.shown, Runtime::short_description(&task, LABEL_CHARS));
             } else {
                 assert_eq!(row.shown, name, "the name stays whole in either layout");
             }

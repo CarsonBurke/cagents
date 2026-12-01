@@ -9019,7 +9019,7 @@ mod tests {
             registry.agent_labels().unwrap(),
             vec![(
                 accepted.agent.id,
-                "Add a regression test for the refresh race.".into()
+                "Add a regression test for the refresh race".into()
             )]
         );
     }
