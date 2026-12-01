@@ -6048,7 +6048,6 @@ fn retained_claude_replaces_terminal(
         || !session.has_valid_native_continuity()
         || continuity.live_proof() != session.proof
         || Provider::from_program(&recipe.program) != Some(provider)
-        || provider.resume_id(&recipe.arguments) != session.launch.session_id.as_deref()
     {
         return false;
     }
@@ -6057,6 +6056,9 @@ fn retained_claude_replaces_terminal(
     else {
         return false;
     };
+    if provider.resume_id(&expected.arguments) != session.launch.session_id.as_deref() {
+        return false;
+    }
     // The daemon captures the foreground CLI's runtime search path and shell.
     // Provider selection, permissions and account configuration must agree.
     for recipe in [&mut expected, &mut actual] {
@@ -13474,7 +13476,8 @@ mod tests {
             );
         }
         workspace.cards[0].kind = CardKind::Chat(chat.clone());
-        lane.save(&store, &workspace).unwrap();
+        let commit = lane.save(&store, &workspace).unwrap();
+        assert!(commit.refused.is_empty(), "{:?}", commit.refused);
         assert_eq!(
             store
                 .load_card(workspace.cards[0].id, Some(&proof))
