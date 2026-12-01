@@ -8573,6 +8573,63 @@ fn queue_in_order(
         .collect()
 }
 
+/// Before it suspends an agent's turn, an update stops the turn's background
+/// subagents on their own, through a plain chat command (#5793). That stop is
+/// the update's, not a person taking the agent over, so the run still carries
+/// on after the update. Without an update holding new turns, the same stop
+/// is a person's.
+#[test]
+fn an_updates_own_subagent_stop_takes_no_agent_over() {
+    if isolated("an_updates_own_subagent_stop_takes_no_agent_over").is_some() {
+        return;
+    }
+    use crate::terminal_ipc::{ClientRequest, ServerResponse};
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let (status, _) = status(&host, &Authority::default(), agent).unwrap();
+    let Some(HostedSession::Chat(session)) = status.session else {
+        panic!("expected the agent's chat");
+    };
+    let chat = session.id;
+    super::super::chat::process(&host, 17, ClientRequest::ChatAttach { session }).unwrap();
+    let stop_subagent = || {
+        super::interactive(
+            &host,
+            17,
+            ClientRequest::ChatCommand {
+                chat_id: chat,
+                command: chat::Command::StopSubagent {
+                    id: "background-child".into(),
+                },
+            },
+            |_| Ok(ServerResponse::Accepted),
+        )
+        .unwrap()
+    };
+    let interactive = || {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent)
+            .unwrap()
+    };
+
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    stop_subagent();
+    assert!(!interactive(), "the update's stop took the agent over");
+    drop(drain);
+    stop_subagent();
+    assert!(interactive());
+}
+
 /// The conversation `agent` runs in.
 fn chat_of(host: &SharedHost, agent: AgentId) -> TerminalId {
     let (agent, _) = status(host, &Authority::default(), agent).unwrap();

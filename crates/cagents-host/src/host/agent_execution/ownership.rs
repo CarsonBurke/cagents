@@ -35,7 +35,7 @@ pub(in crate::host) fn interactive(
             !matches!(
                 command,
                 Command::Refresh | Command::LoadEarlier | Command::SideQuestion(_)
-            ),
+            ) && !stops_for_update(host, command),
         ),
         ClientRequest::ChatReturnTerminal { chat_id } => (*chat_id, true),
         ClientRequest::ChatCommitTerminal { terminal_id } => (*terminal_id, false),
@@ -133,6 +133,17 @@ pub(in crate::host) fn interactive(
         }
     }
     apply(request)
+}
+
+/// Whether `command` stops a background subagent while a confirmed update
+/// holds new turns. The update stops a turn's background subagents this way
+/// before it suspends the turn, and the person who confirmed it expects the
+/// agent's run to carry on after the update. Taking the agent over would end
+/// that run instead, and change the scope they confirmed under the update.
+/// Stopping a subagent issues no work, so it takes the agent over from no
+/// one while an update is stopping everything anyway.
+fn stops_for_update(host: &SharedHost, command: &Command) -> bool {
+    matches!(command, Command::StopSubagent { .. }) && mailbox::defers_for_update(host)
 }
 
 /// The process this daemon runs as conversation `id` for `client`, attached
