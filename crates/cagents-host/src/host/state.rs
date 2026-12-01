@@ -2880,7 +2880,7 @@ impl HostState {
                 capability.background_identity.clone(),
             ) != self.background_impact()
         {
-            return Err("Daemon inventory changed; obtain a new upgrade preflight".into());
+            return Err(INVENTORY_CHANGED.into());
         }
         if !self.spawning.is_empty() || !self.chat_spawning.is_empty() {
             return Err(
@@ -3248,6 +3248,24 @@ impl HostState {
 /// Busy, retried by the update, because a carried terminal's input has yet
 /// to reach its program; `refusal` says which terminal, should the update
 /// stop retrying.
+/// What [`HostState::validate_upgrade_capability`] answers once the inventory
+/// moved since the capability was minted.
+const INVENTORY_CHANGED: &str = "Daemon inventory changed; obtain a new upgrade preflight";
+
+/// A confirmed preparation's refusal, as the update should take it. Its
+/// capability is minted by the same request, so an inventory that moved
+/// since, as when a turn the update interrupted ends its background tasks, is
+/// busy: nothing is saved yet, and the update asks again with a fresh
+/// capability, which is checked against what the person confirmed.
+pub(super) fn confirmed_preparation_refusal(error: ProtocolError) -> ProtocolError {
+    if error.message == INVENTORY_CHANGED {
+        tracing::info!("update preparation retries after the inventory moved");
+        ProtocolError::daemon_busy()
+    } else {
+        error
+    }
+}
+
 pub(super) fn terminal_input_busy(refusal: String) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::DaemonBusy, refusal, true)
 }

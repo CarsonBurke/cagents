@@ -803,6 +803,65 @@ fn real_retained_update_readiness_settles_once_the_actor_applies_recorded_output
     );
 }
 
+/// A provider still taking in output it accepted, as the last output of a
+/// turn an update just interrupted, makes the confirmed preparation busy
+/// rather than refused: nothing is prepared, and the update asks again once
+/// it settles (#5767).
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_confirmed_preparation_is_busy_while_a_provider_settles_accepted_output() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated() else { return };
+    let fixture = Fixture::with_provider(root, Some(SPLIT_THIRD_FRAME));
+    let reviewed = super::super::state::update::inspect(
+        &fixture.host,
+        crate::update::impact::Policy::WhenIdle,
+        false,
+    )
+    .unwrap();
+    assert!(reviewed.ready(), "{reviewed:?}");
+    fixture.prompt_held_turn();
+    wait(
+        || {
+            fixture.provider_recorded_third_frame()
+                && fixture.handle().check_update_readiness()
+                    == Ok(chat::runtime::UpdateReadiness::Unready)
+        },
+        "the actor never held the provider's partial third frame",
+    );
+    let confirmed = super::super::state::update::inspect(
+        &fixture.host,
+        crate::update::impact::Policy::WhenIdle,
+        false,
+    )
+    .unwrap();
+    let error = super::super::client::process_request(
+        &fixture.host,
+        0,
+        ClientRequest::PrepareConfirmedUpgrade {
+            impact: confirmed,
+            relaunch_agents: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        ProtocolError::daemon_busy(),
+        "a settling provider refused the preparation"
+    );
+    fs::write(fixture.root.join("third-frame-rest"), b"rest").unwrap();
+    fs::write(fixture.root.join("lease-third-frame-release"), b"finish").unwrap();
+    wait(
+        || fixture.root.join("provider-done").exists(),
+        "the held turn did not finish",
+    );
+}
+
 #[test]
 fn real_helper_resolution_grant_is_single_use_and_connection_scoped() {
     #[cfg(target_os = "linux")]

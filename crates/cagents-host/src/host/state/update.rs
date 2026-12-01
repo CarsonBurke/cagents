@@ -12,6 +12,21 @@ pub(in crate::host) fn inspect(
     policy: Policy,
     fence_actors: bool,
 ) -> Result<DaemonImpact, ProtocolError> {
+    let (mut impact, unsettled) = inspect_fenced(host, policy, fence_actors)?;
+    impact.blockers.extend(unsettled);
+    Ok(impact)
+}
+
+/// The impact, apart from what fencing the conversations' providers finds
+/// still settling, which it returns beside it. Under the confirmed
+/// preparation, a provider still taking in an interrupted turn's last output
+/// settles in moments, so the caller can ask the update to try again rather
+/// than refuse after it interrupted that turn.
+pub(in crate::host) fn inspect_fenced(
+    host: &SharedHost,
+    policy: Policy,
+    fence_actors: bool,
+) -> Result<(DaemonImpact, Vec<String>), ProtocolError> {
     // A refused close can leave an authenticated cleanup-only attachment.
     // Reinstall its actual running owner before previewing checkpointability;
     // never waive a pending handoff or pretend a failed close completed.
@@ -128,6 +143,7 @@ pub(in crate::host) fn inspect(
             "Upgrade recovery evidence cannot be retained: {reason}"
         ));
     }
+    let mut unsettled = Vec::new();
     if fence_actors {
         for (id, handle) in handles {
             let readiness = match handle.check_update_readiness() {
@@ -138,13 +154,13 @@ pub(in crate::host) fn inspect(
                 Err(error) => return Err(upgrade_error(error)),
             };
             match readiness {
-                crate::chat::runtime::UpdateReadiness::Unready => blockers.push(format!(
+                crate::chat::runtime::UpdateReadiness::Unready => unsettled.push(format!(
                     "Conversation {id} is still processing accepted provider work; retry after it settles."
                 )),
                 crate::chat::runtime::UpdateReadiness::Busy
                     if policy == Policy::WhenIdle
                         && !handle.native_continuity().retains_provider() => {
-                    blockers.push(format!("Conversation {id} has accepted work; wait for it to finish."));
+                    unsettled.push(format!("Conversation {id} has accepted work; wait for it to finish."));
                 }
                 _ => {}
             }
@@ -175,7 +191,7 @@ pub(in crate::host) fn inspect(
         }
     }
     impact.blockers.extend(blockers);
-    Ok(impact)
+    Ok((impact, unsettled))
 }
 
 /// How long input has to stay unsettled in a terminal before the update

@@ -4516,3 +4516,18 @@ fn terminal_lineage_does_not_fill_an_inventory_frame() {
     assert_eq!(evidence.source, Some(oldest));
     assert!(evidence.relaunch.is_none());
 }
+
+/// The confirmed preparation mints its capability in the same request, so an
+/// inventory that moved since is busy, and the update asks again with a fresh
+/// one; any other refusal stays as it was (#5767).
+#[test]
+fn a_confirmed_preparation_retries_an_inventory_that_moved() {
+    let moved =
+        super::confirmed_preparation_refusal(super::upgrade_error(super::INVENTORY_CHANGED));
+    assert_eq!(moved, ProtocolError::daemon_busy());
+    let refused = super::upgrade_error("Daemon is already shutting down");
+    assert_eq!(
+        super::confirmed_preparation_refusal(refused.clone()),
+        refused
+    );
+}
