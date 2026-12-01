@@ -20,6 +20,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use stop_markers::Receipt as StopReceipt;
 use streamed_input::StreamedInput;
@@ -1089,7 +1090,7 @@ struct Claude {
     /// person's Stop, while it held a courier message: its answer says
     /// whether the stopped turn took the message in, which then shows ahead
     /// of the marker.
-    held_stop_notice: Option<Item>,
+    held_stop_notice: Option<HeldStopNotice>,
     /// The calls the last tool results refused, in the conversation they
     /// ran in. Claude Code words a call cut short by a stop as the person
     /// declining it, and only the stop's record, which follows, tells the
@@ -1755,10 +1756,33 @@ impl Claude {
                 .values()
                 .any(|submission| submission.courier && submission.admitted && !submission.released)
     }
-    fn publish_held_stop_notice(&mut self, step: &mut Step) {
-        if let Some(marker) = self.held_stop_notice.take() {
-            step.events.push(Event::Item(marker));
+    /// Shows a held stop's marker without waiting longer for the answer, as
+    /// the turn goes idle or the wait runs out. It stays held, so a message
+    /// the answer says the stopped turn took in still goes ahead of it.
+    fn show_held_stop_notice(&mut self, step: &mut Step) {
+        if let Some(held) = &mut self.held_stop_notice
+            && !held.shown
+        {
+            held.shown = true;
+            step.events.push(Event::Item(held.marker.clone()));
         }
+    }
+    /// Settles a held stop's marker once there is nothing more to wait for:
+    /// it follows what the stopped turn took in, `moved` saying whether this
+    /// step showed some.
+    fn publish_held_stop_notice(&mut self, step: &mut Step, moved: bool) {
+        let Some(held) = self.held_stop_notice.take() else {
+            return;
+        };
+        if held.shown {
+            if !moved {
+                return;
+            }
+            step.events.push(Event::ItemsRemoved {
+                ids: vec![held.marker.id.clone()],
+            });
+        }
+        step.events.push(Event::Item(held.marker));
     }
     /// Claude Code answers a Stop with the commands it still holds. A courier
     /// message it took but no longer lists left its queue for the turn being
@@ -1811,7 +1835,7 @@ impl Claude {
     fn start_turn(&mut self, step: &mut Step) {
         // A stop's marker still held for an answer that never came belongs
         // to the turn before.
-        self.publish_held_stop_notice(step);
+        self.publish_held_stop_notice(step, false);
         self.ended_interrupted = false;
         if self.started_generation != Some(self.attention_generation) {
             self.suggestion_turn = None;
@@ -2930,7 +2954,11 @@ impl Claude {
                 self.settle_stopped_calls(child, step);
             }
             if child.is_none() && !history && self.stop_awaits_courier_answer() {
-                self.held_stop_notice = Some(marker);
+                self.held_stop_notice = Some(HeldStopNotice {
+                    marker,
+                    since: Instant::now(),
+                    shown: false,
+                });
                 self.stop_marked = true;
                 return;
             }
@@ -4926,6 +4954,15 @@ impl Adapter for Claude {
     }
 
     fn metadata_wake(&self) -> Option<super::MetadataWake<'_>> {
+        // A stop held for Claude Code's answer shows within a moment, should
+        // the answer be slow to come.
+        if let Some(held) = &self.held_stop_notice
+            && !held.shown
+        {
+            return Some(super::MetadataWake::RetryAt(
+                held.since + HELD_STOP_NOTICE_WAIT,
+            ));
+        }
         // Result frames account for ordinary writes during a turn. While
         // idle a title can change without any provider frame to wake us.
         if self.busy {
@@ -4934,6 +4971,15 @@ impl Adapter for Claude {
         self.titles.as_ref()?.metadata_wake()
     }
     fn refresh_metadata(&mut self) -> Option<Step> {
+        if self
+            .held_stop_notice
+            .as_ref()
+            .is_some_and(|held| !held.shown && held.since.elapsed() >= HELD_STOP_NOTICE_WAIT)
+        {
+            let mut step = Step::default();
+            self.show_held_stop_notice(&mut step);
+            return Some(step);
+        }
         let id = self.session_id.as_ref()?;
         let title = self.titles.as_mut()?.refresh(id)?;
         Some(Step {
@@ -5744,14 +5790,16 @@ impl Claude {
                     // The turn's end can settle a Stop and forget its
                     // requests first; the answer still says what Claude Code
                     // holds.
+                    let shown = step.events.len();
                     if self.awaiting_courier {
                         self.release_courier_steers(
                             &response["response"]["still_queued"],
                             &mut step,
                         );
-                        self.settle_awaiting_courier(&mut step);
                     }
-                    self.publish_held_stop_notice(&mut step);
+                    let moved = step.events.len() > shown;
+                    self.publish_held_stop_notice(&mut step, moved);
+                    self.settle_awaiting_courier(&mut step);
                     return Ok(step);
                 };
                 if let Some(generation) = interrupt_generation(&request) {
@@ -5762,11 +5810,13 @@ impl Claude {
                             // What the stopped turn took in shows ahead of
                             // the notice that it stopped, whichever of the
                             // answer and the turn's end came first.
+                            let shown = step.events.len();
                             self.release_courier_steers(
                                 &response["response"]["still_queued"],
                                 &mut step,
                             );
-                            self.publish_held_stop_notice(&mut step);
+                            let moved = step.events.len() > shown;
+                            self.publish_held_stop_notice(&mut step, moved);
                             self.interrupt_accepted(generation, &mut step);
                             self.settle_awaiting_courier(&mut step);
                             return Ok(step);
@@ -5774,7 +5824,7 @@ impl Claude {
                         "error" => {
                             // A refused Stop says nothing of the message: the
                             // stop Claude Code recorded is drawn where it is.
-                            self.publish_held_stop_notice(&mut step);
+                            self.publish_held_stop_notice(&mut step, false);
                             // Either attempt can establish that Stop took. A
                             // refused retry cannot overrule an outstanding one.
                             if self
@@ -6331,6 +6381,9 @@ impl Claude {
                 let busy = !self.pending.is_empty() || handing_over || courier_held;
                 self.awaiting_courier = courier_held && !handing_over;
                 self.ended_interrupted = stopped;
+                // The turn is over: its stop shows now, whatever the answer
+                // to the Stop says later.
+                self.show_held_stop_notice(&mut step);
                 self.status(
                     busy,
                     if handing_over {
@@ -8611,6 +8664,20 @@ fn harness_error(text: String) -> String {
     } else {
         format!("{said}\n{hint}")
     }
+}
+
+/// How long a stop Claude Code recorded waits for its answer to the
+/// person's Stop before it shows all the same.
+const HELD_STOP_NOTICE_WAIT: Duration = Duration::from_millis(1500);
+
+/// A stop's marker held for Claude Code's answer to the person's Stop.
+#[derive(Debug)]
+struct HeldStopNotice {
+    marker: Item,
+    since: Instant,
+    /// Shown already, as the turn went idle or the wait ran out: a message
+    /// the answer says the stopped turn took in then moves it below that.
+    shown: bool,
 }
 
 fn interrupt_generation(request: &Value) -> Option<u64> {

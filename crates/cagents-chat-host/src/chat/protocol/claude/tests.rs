@@ -3431,6 +3431,23 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
     assert!(adapter.courier_steers());
 }
 
+/// The items `events` leave in a conversation, in order, as its store keeps
+/// them: an item is placed where it first appears, unless removed since.
+fn transcript_order(events: &[Event]) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    for event in events {
+        match event {
+            Event::Item(item) => match items.iter_mut().find(|known| known.id == item.id) {
+                Some(known) => *known = item.clone(),
+                None => items.push(item.clone()),
+            },
+            Event::ItemsRemoved { ids } => items.retain(|item| !ids.contains(&item.id)),
+            _ => {}
+        }
+    }
+    items
+}
+
 #[test]
 fn a_held_courier_message_keeps_the_conversation_busy_past_its_last_decision() {
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
@@ -3481,11 +3498,16 @@ fn a_held_courier_message_keeps_the_conversation_busy_past_its_last_decision() {
 }
 
 #[test]
-fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_is_shown_once_the_next_turn_starts()
-{
-    // Should Claude Code never answer the Stop, the stop it recorded is
-    // still shown, ahead of the turn that follows.
+fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_moment() {
+    // Should Claude Code be slow to answer the Stop, the stop it recorded
+    // still shows within a moment, and a message the answer then says the
+    // stopped turn took in goes ahead of it.
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let notice = |item: &Item| {
+        matches!(&item.content,
+            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE)
+    };
+    let message = |item: &Item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes"));
     let mut adapter = Claude {
         ready: true,
         busy: true,
@@ -3503,35 +3525,56 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_is_shown_once_the
         .writes[0]["uuid"]
         .clone();
     adapter.receive(lifecycle(&id, "queued")).unwrap();
-    adapter.command(Command::Interrupt).unwrap();
-    let recorded = adapter
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    let request = stop.writes[0]["request_id"].clone();
+    let mut events = adapter
         .receive(stop_record_frame(
             "stop-record",
             "[Request interrupted by user]",
         ))
-        .unwrap();
-    let notice = |events: &[Event]| {
-        events.iter().position(|event| {
-            matches!(event, Event::Item(item) if matches!(&item.content,
-            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE))
-        })
+        .unwrap()
+        .events;
+    assert!(!transcript_order(&events).iter().any(notice));
+    // The adapter asks to be woken when the wait runs out, and not before.
+    let Some(crate::chat::protocol::MetadataWake::RetryAt(at)) = adapter.metadata_wake() else {
+        panic!("a held stop must ask to be woken");
     };
-    assert_eq!(notice(&recorded.events), None);
-    adapter
-        .receive(json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"}))
-        .unwrap();
-    let started = adapter.receive(lifecycle(&id, "started")).unwrap();
-    let turn = started
-        .events
-        .iter()
-        .position(|event| matches!(event, Event::TurnStarted));
-    assert!(
-        notice(&started.events)
-            .zip(turn)
-            .is_some_and(|(notice, turn)| notice < turn),
-        "{:?}",
-        started.events
+    assert!(at > Instant::now() && at <= Instant::now() + HELD_STOP_NOTICE_WAIT);
+    assert!(adapter.refresh_metadata().is_none());
+    adapter.held_stop_notice.as_mut().unwrap().since -= HELD_STOP_NOTICE_WAIT;
+    events.extend(adapter.refresh_metadata().unwrap().events);
+    assert_eq!(
+        transcript_order(&events)
+            .iter()
+            .filter(|item| notice(item))
+            .count(),
+        1
     );
+    assert!(
+        adapter
+            .metadata_wake()
+            .is_none_or(|wake| !matches!(wake, crate::chat::protocol::MetadataWake::RetryAt(_)))
+    );
+    // The answer comes late, saying the stopped turn took the message in.
+    events.extend(
+        adapter
+            .receive(
+                json!({"type":"control_response","response":{"subtype":"success",
+                "request_id":request,"response":{"still_queued":[]}}}),
+            )
+            .unwrap()
+            .events,
+    );
+    let items = transcript_order(&events);
+    let at = |wanted: &dyn Fn(&Item) -> bool| items.iter().position(|item| wanted(item));
+    assert!(
+        at(&message)
+            .zip(at(&notice))
+            .is_some_and(|(message, notice)| message < notice),
+        "{items:?}"
+    );
+    assert_eq!(items.iter().filter(|item| notice(item)).count(), 1);
+    assert!(adapter.held_stop_notice.is_none());
 }
 
 #[test]
@@ -3586,12 +3629,13 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             };
             events.extend(adapter.receive(frame).unwrap().events);
         }
-        // The stop is shown once.
-        let notices = events
+        // The stop is shown once, in the conversation as the frames leave it.
+        let items = transcript_order(&events);
+        let notices = items
             .iter()
-            .filter(|event| {
-                matches!(event, Event::Item(item) if matches!(&item.content,
-                ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE))
+            .filter(|item| {
+                matches!(&item.content,
+                ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE)
             })
             .count();
         assert_eq!(notices, 1, "{case}: {events:?}");
@@ -3615,13 +3659,6 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             // The stopped turn took it in, so the conversation shows it, ahead
             // of the notice that the turn stopped.
             assert!(shown(&events), "{case}: {events:?}");
-            let items: Vec<_> = events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Item(item) => Some(item),
-                    _ => None,
-                })
-                .collect();
             let position =
                 |wanted: &dyn Fn(&Item) -> bool| items.iter().position(|item| wanted(item));
             let message = position(
