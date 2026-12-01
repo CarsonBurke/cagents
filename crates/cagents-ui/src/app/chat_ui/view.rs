@@ -898,9 +898,11 @@ fn history_key(
 
 /// The lines of a waiting message its row shows.
 const QUEUE_PREVIEW_LINES: usize = 2;
-/// How much of a selected agent's task its summary shows: a task can be a
-/// whole prompt.
+/// How much of a child's task its tab's tooltip says: a task can be a whole
+/// prompt.
 const TASK_CHARS: usize = 160;
+/// How much of a child's name its tab's tooltip says.
+pub(super) const CHILD_LABEL_CHARS: usize = 80;
 
 /// How much of a waiting message is handed to its row to be laid out. Two
 /// lines never show more, and a hundred entries of sixteen kibibytes each
@@ -2563,8 +2565,8 @@ impl Runtime {
             .unwrap_or("Subagent")
     }
 
-    /// Whether `agent` goes by the task it was given, which its tab and
-    /// heading then already say.
+    /// Whether `agent` goes by the task it was given, which its tab then
+    /// already says.
     pub(super) fn named_by_task(agent: &chat::Subagent) -> bool {
         Self::native_child_task(agent) == Some(Self::native_child_name(agent))
     }
@@ -2620,57 +2622,42 @@ impl Runtime {
         .then_some(detail)
     }
 
-    /// The task a selected child's heading shows: its first line, unless
-    /// the child goes by it and its tab already shows it whole.
-    pub(super) fn selected_task(agent: &chat::Subagent) -> Option<&str> {
-        Self::native_child_task(agent).filter(|task| {
-            !Self::named_by_task(agent) || task.chars().nth(child_navigation::TAB_CHARS).is_some()
-        })
+    /// How a child that is no longer going ended, for the stamp closing its
+    /// transcript: `Finished after 3m 12s`, or its state alone where its
+    /// transcript carries no times.
+    pub(super) fn child_outcome(&self, agent: &chat::Subagent) -> String {
+        let status = self.native_child_status(agent);
+        match agent_elapsed_ms(agent, None).and_then(disclosure::shown_duration) {
+            Some(time) => format!("{status} after {time}"),
+            None => status.to_owned(),
+        }
     }
 
-    /// Where a child runs and on which model, as its heading says it:
-    /// `Claude subagent · haiku`. An unreported model is left out rather
-    /// than said to be missing.
-    pub(super) fn child_runtime(&self, agent: &chat::Subagent) -> String {
-        let provider = Self::provider_name(self.session.launch.provider);
-        match agent
+    /// The model a child runs on, as its provider reports it. An unreported
+    /// model is left out rather than said to be missing; the provider is the
+    /// conversation's own, so it goes unsaid.
+    fn child_model(agent: &chat::Subagent) -> Option<String> {
+        agent
             .model
             .as_deref()
             .map(str::trim)
             .filter(|model| !model.is_empty())
-        {
-            Some(model) => format!(
-                "{provider} subagent · {}",
-                Self::short_description(model, 80)
-            ),
-            None => format!("{provider} subagent"),
-        }
+            .map(|model| format!("Model: {}", Self::short_description(model, 80)))
     }
 
-    fn provider_name(provider: Provider) -> &'static str {
-        match provider {
-            Provider::Codex => "Codex",
-            Provider::Claude => "Claude",
-            Provider::Omp => "OMP",
-            Provider::Antigravity => "Antigravity",
-            Provider::Muse => "Muse",
-        }
-    }
-
-    pub(super) fn native_child_identity(&self, agent: &chat::Subagent) -> String {
-        self.child_description(agent, &self.child_label(agent, 80))
-    }
-
-    /// What a child's tab and rows say beyond its name: its state, where it
-    /// runs and the task it was given. `label` is its name as listed.
+    /// What a child's tab says beyond its name, as its tooltip and its
+    /// accessible name: its state, its model and the task it was given.
+    /// `label` is its name as listed.
     pub(super) fn child_description(&self, agent: &chat::Subagent, label: &str) -> String {
-        // As the selected child's heading words where it runs.
         let mut identity = format!(
-            "{} · {} · {}",
-            Self::short_description(label, 80),
+            "{} · {}",
+            Self::short_description(label, CHILD_LABEL_CHARS),
             self.native_child_status(agent),
-            self.child_runtime(agent),
         );
+        if let Some(model) = Self::child_model(agent) {
+            identity.push_str(" · ");
+            identity.push_str(&model);
+        }
         // A blocked or failed child's provider error keeps its raw diagnostic
         // for copying; the tab says what it means. A finished child's detail
         // is its own report, whose prose may merely mention such words.
@@ -2687,9 +2674,13 @@ impl Runtime {
                 None => identity.push_str(&Self::short_description(detail, 120)),
             }
         }
-        if let Some(task) = Self::native_child_task(agent).filter(|_| !Self::named_by_task(agent)) {
+        // A child named by its task says it whole here only where its name
+        // was cut.
+        if let Some(task) = Self::native_child_task(agent).filter(|task| {
+            !Self::named_by_task(agent) || task.chars().nth(CHILD_LABEL_CHARS).is_some()
+        }) {
             identity.push_str(" · Task: ");
-            identity.push_str(&Self::short_description(task, 120));
+            identity.push_str(&Self::short_description(task, TASK_CHARS));
         }
         identity
     }
@@ -3749,83 +3740,6 @@ impl Runtime {
         let mut transcript = VirtualRows::new();
         let child_has_activity = selected
             .is_some_and(|agent| self.closing_activity(transitioning, Some(agent)).is_some());
-        let selected_identity: Option<Element<'_, Message>> = selected.map(|agent| {
-            // The selected tab already names the agent and marks how it
-            // stands, and while it works the line closing its transcript
-            // says what it is doing, so that is not said again here. Without
-            // that line, as once it has finished, stopped or failed, the
-            // heading says how it stands in words. Beyond that is only what
-            // the tab cannot hold: the task it was given, unless the tab
-            // already shows it whole, and where it runs on which model.
-            let mut summary = Vec::with_capacity(3);
-            if !child_has_activity {
-                summary.push(
-                    design::caption(self.native_child_status(agent).to_owned())
-                        .class(cosmic::theme::Text::Default)
-                        .wrapping(iced::widget::text::Wrapping::None)
-                        .into(),
-                );
-            }
-            let task = Self::selected_task(agent);
-            if let Some(task) = task {
-                summary.push(
-                    // Only what the budget can show, and a character past
-                    // it to say there is more, is copied on each frame.
-                    crate::ui_controls::FadeText::caption(
-                        task.char_indices()
-                            .nth(TASK_CHARS + 1)
-                            .map_or(task, |(end, _)| &task[..end]),
-                    )
-                    .class(cosmic::theme::Text::Default)
-                    .limit(TASK_CHARS)
-                    .width(Length::Fill)
-                    .into(),
-                );
-            }
-            summary.push(
-                crate::ui_controls::FadeText::caption(self.child_runtime(agent))
-                    .width(if task.is_none() {
-                        Length::Fill
-                    } else {
-                        Length::Shrink
-                    })
-                    .into(),
-            );
-            let summary = crate::interaction::tooltip(
-                widget::row::with_children(summary)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-                self.native_child_identity(agent),
-            );
-            let mut identity = vec![summary];
-            // One waiting on its own background work is still going, and
-            // stopping it is how that work ends. The same square as the
-            // composer's own Stop, which cancels the conversation's turn.
-            if agent.is_live() && snapshot.capabilities.stop_subagent {
-                identity.push(
-                    crate::ui_controls::icon_button(
-                        Icon::Stop,
-                        "Stop this subagent; the conversation and other subagents carry on",
-                    )
-                    .id(card_control_id(target.card, "chat-subagent-stop"))
-                    .on_press_maybe(available.then(|| {
-                        action(Action::Command(
-                            target,
-                            Command::StopSubagent {
-                                id: agent.id.clone(),
-                            },
-                        ))
-                    }))
-                    .into(),
-                );
-            }
-            widget::row::with_children(identity)
-                .spacing(space::XS)
-                .align_y(Alignment::Center)
-                .width(Length::Fill)
-                .into()
-        });
         if let Some(agent) = selected.filter(|_| show_transcript) {
             if let Some(placeholder) = child_placeholder(agent, child_has_activity) {
                 transcript.push(transcript_body(placeholder, target));
@@ -4023,6 +3937,16 @@ impl Runtime {
                 if !has_item {
                     self.push_notice(&mut transcript, incident, reset_controls.as_ref());
                 }
+            }
+            // While it works, the closing line says what it is doing; once it
+            // has ended, its transcript closes with how, as the lead's closes
+            // with its finished stamp, rather than leaving that to its tab.
+            if !child_has_activity && !agent.is_live() {
+                transcript.push(
+                    design::caption(self.child_outcome(agent))
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                );
             }
         } else if show_transcript {
             // History the transcript cache holds is space the scrollbar
@@ -4607,14 +4531,7 @@ impl Runtime {
             );
         }
         if !snapshot.subagents.is_empty() {
-            content.push(self.child_navigation(content_width));
-        }
-        if let Some(identity) = selected_identity {
-            content.push(
-                widget::container(identity)
-                    .padding([space::XS, space::M])
-                    .into(),
-            );
+            content.push(self.child_navigation(content_width, available));
         }
         // The draft is copied out only where its text is shown or searched:
         // `text()` allocates the whole draft, and this runs on every frame.

@@ -100,6 +100,21 @@ pub struct QuietTab<'a, Message> {
 /// How thick the accent line under a selected [`quiet_tab`] is.
 pub const QUIET_TAB_UNDERLINE: f32 = 2.0;
 
+/// What a [`quiet_tab_with_end`] draws after its label, inside the tab.
+pub enum TabEnd<'a, Message> {
+    /// A control of the tab's own, such as Stop, [`TAB_END`] square: a
+    /// target of its own that the keyboard reaches after the tab, as a
+    /// browser tab's close button.
+    Control(Element<'a, Message>),
+    /// The room such a control took, left empty, so a tab whose control has
+    /// just gone keeps its width while the pointer is on its strip.
+    Room,
+}
+
+/// The side of the square a [`TabEnd`] takes: the tab's height above its
+/// accent line, so a control at its end never makes the strip taller.
+pub const TAB_END: f32 = design::COMPACT_CONTROL_SIZE - QUIET_TAB_UNDERLINE;
+
 /// A quiet tab, with an optional leading status mark: plain caption text
 /// with no surface of its own, so a strip of them reads as words rather than
 /// as a row of buttons. The selected tab is marked by an accent line along
@@ -108,6 +123,16 @@ pub const QUIET_TAB_UNDERLINE: f32 = 2.0;
 pub fn quiet_tab<'a, Message: Clone + 'a>(
     tab: QuietTab<'a, Message>,
     leading: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    quiet_tab_with_end(tab, leading, None)
+}
+
+/// A [`quiet_tab`] with a control, or the room one took, at its end. The
+/// accent line runs under both, so the control reads as part of the tab.
+pub fn quiet_tab_with_end<'a, Message: Clone + 'a>(
+    tab: QuietTab<'a, Message>,
+    leading: Option<Element<'a, Message>>,
+    end: Option<TabEnd<'a, Message>>,
 ) -> Element<'a, Message> {
     let QuietTab {
         label,
@@ -129,24 +154,47 @@ pub fn quiet_tab<'a, Message: Clone + 'a>(
         content =
             content.push(design::caption(suffix).wrapping(iced::widget::text::Wrapping::None));
     }
-    let underline = widget::container(widget::Space::new())
-        .width(Length::Fill)
-        .height(QUIET_TAB_UNDERLINE)
-        .class(if selected {
-            cosmic::theme::Container::custom(|theme| widget::container::Style {
-                background: Some(iced::Background::Color(design::accent_color(theme))),
-                ..Default::default()
+    // The accent line runs under the tab and under its end control alike.
+    let underline = move |width: Length| {
+        widget::container(widget::Space::new())
+            .width(width)
+            .height(QUIET_TAB_UNDERLINE)
+            .class(if selected {
+                cosmic::theme::Container::custom(|theme| widget::container::Style {
+                    background: Some(iced::Background::Color(design::accent_color(theme))),
+                    ..Default::default()
+                })
+            } else {
+                design::transparent()
             })
-        } else {
-            design::transparent()
-        });
-    let body = widget::column::with_children(vec![
-        widget::container(content)
-            .padding([0.0, space::S])
-            .center_y(Length::Fill)
-            .into(),
-        underline.into(),
-    ]);
+    };
+    let mut content: Element<'a, Message> = widget::container(content)
+        .padding([0.0, space::S])
+        .center_y(Length::Fill)
+        .into();
+    let mut control = None;
+    match end {
+        None => {}
+        // The empty room is the tab's own, so hovering it lifts the tab.
+        Some(TabEnd::Room) => {
+            content = widget::row::with_children(vec![
+                content,
+                widget::Space::new().width(TAB_END).into(),
+            ])
+            .height(Length::Fill)
+            .into();
+        }
+        Some(TabEnd::Control(end)) => {
+            control = Some(
+                widget::column::with_children(vec![
+                    widget::container(end).width(TAB_END).height(TAB_END).into(),
+                    underline(Length::Fixed(TAB_END)).into(),
+                ])
+                .into(),
+            );
+        }
+    }
+    let body = widget::column::with_children(vec![content, underline(Length::Fill).into()]);
     let mut button = widget::button::custom(body)
         .class(quiet_tab_style(selected))
         .name(description.clone())
@@ -157,7 +205,15 @@ pub fn quiet_tab<'a, Message: Clone + 'a>(
     if let Some(id) = id {
         button = button.id(id);
     }
-    tooltip(crate::interaction::hover(button), description)
+    let tab = tooltip(crate::interaction::hover(button), description);
+    match control {
+        None => tab,
+        // Beside the tab's button rather than inside it, so each is a
+        // target, a focus stop and an accessible control of its own.
+        Some(control) => widget::row::with_children(vec![tab, control])
+            .align_y(iced::Alignment::Start)
+            .into(),
+    }
 }
 
 /// A quiet tab has no surface until it is hovered, and the selected one none
@@ -388,6 +444,52 @@ mod tests {
             .collect();
         assert_eq!(sizes[0], sizes[1]);
         assert_eq!(sizes[0].height, design::COMPACT_CONTROL_SIZE);
+    }
+
+    /// A control at a tab's end never makes the strip taller, and the room
+    /// it leaves when it goes is as wide as it was, so a strip held still
+    /// under the pointer keeps every tab after it in place.
+    #[test]
+    fn a_tab_end_keeps_the_tabs_height_and_its_room_keeps_its_width() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout, widget::Tree};
+        let renderer = headless_renderer();
+        let size = |end: Option<TabEnd<'static, ()>>| {
+            let mut tab: Element<'_, ()> = quiet_tab_with_end(
+                QuietTab {
+                    label: "Worker".into(),
+                    limit: Some(24),
+                    suffix: None,
+                    description: "Worker · Working".into(),
+                    selected: true,
+                    id: None,
+                    on_press: Some(()),
+                },
+                None,
+                end,
+            );
+            let mut tree = Tree::new(tab.as_widget());
+            tab.as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(400.0, 80.0)),
+                )
+                .size()
+        };
+        let plain = size(None);
+        let control = size(Some(TabEnd::Control(
+            crate::ui_controls::icon_button(crate::ui_controls::Icon::Stop, "Stop Worker")
+                .in_tab()
+                .on_press(())
+                .into(),
+        )));
+        let room = size(Some(TabEnd::Room));
+        assert_eq!(plain.height, design::COMPACT_CONTROL_SIZE);
+        assert_eq!(control.height, plain.height);
+        assert_eq!(room.height, plain.height);
+        assert_eq!(control.width, plain.width + TAB_END);
+        assert_eq!(room.width, control.width);
     }
 
     #[test]

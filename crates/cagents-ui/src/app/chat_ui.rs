@@ -19748,6 +19748,17 @@ impl Cagents {
                         runtime.find_matches.clear();
                         runtime.find_index = 0;
                         runtime.selected_subagent = selected;
+                        // Chosen under the pointer, the tab widens where it
+                        // is and keeps that width until the pointer leaves,
+                        // as the tab it leaves does; see `Hold`.
+                        if let Some(child) = runtime.selected_child()
+                            && runtime.child_strip_hold.is_some()
+                        {
+                            let (id, stops) = (child.id.clone(), runtime.stoppable(child));
+                            if let Some(hold) = runtime.child_strip_hold.as_mut() {
+                                hold.widen(&id, stops);
+                            }
+                        }
                         runtime.row_owners.clear();
                         runtime.child_cache.clear();
                         runtime.child_cache_context = None;

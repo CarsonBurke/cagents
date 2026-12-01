@@ -1210,7 +1210,7 @@ fn narrow_child_navigation_stays_bounded_with_a_thousand_long_names() {
                 let mut element = if open {
                     runtime.child_picker_view().expect("open chooser")
                 } else {
-                    runtime.child_navigation(width)
+                    runtime.child_navigation(width, true)
                 };
                 let (tree, node) =
                     laid_out(&mut element, &renderer, iced::Size::new(width, height));

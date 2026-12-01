@@ -1,5 +1,8 @@
 //! Keep an explicitly selected or moving focused tab inside its native viewport.
 //! Manual scroll changes are not reveal triggers, even while a tab has focus.
+//! While the pointer holds the strip, a tab chosen there that is already in
+//! view is not scrolled further into it, which would slide the tabs under
+//! the pointer; it is revealed whole once the pointer leaves.
 use crate::app::Message;
 use cosmic::iced::{
     self, Event, Length, Rectangle, Size, Vector,
@@ -14,11 +17,13 @@ use cosmic::{Element, Renderer, Theme};
 pub(super) fn view<'a>(
     content: impl Into<Element<'a, Message>>,
     scroll: Id,
+    held: bool,
     selected: Option<Id>,
 ) -> Element<'a, Message> {
     Element::new(Reveal {
         content: content.into(),
         scroll,
+        held,
         selected,
     })
 }
@@ -26,6 +31,7 @@ pub(super) fn view<'a>(
 struct Reveal<'a> {
     content: Element<'a, Message>,
     scroll: Id,
+    held: bool,
     selected: Option<Id>,
 }
 
@@ -35,6 +41,9 @@ struct Memory {
     selected_at: Option<f32>,
     focused: Option<(Id, f32, f32)>,
     width: Option<f32>,
+    /// A tab chosen while the pointer held the strip, which is revealed
+    /// once the pointer leaves.
+    deferred: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -136,7 +145,18 @@ impl Reveal<'_> {
         // the strip back to its start, so it reads from its first tab rather
         // than from wherever the last one left it.
         let home = self.selected.is_none() && memory.selected.is_some() && scroll.offset > 0.0;
+        // A tab chosen under the pointer shows at least in part, since it
+        // was pressed; one chosen from elsewhere, as from the chooser, may not.
+        let in_view = |bounds: &Rectangle| {
+            let left = bounds.x - scroll.content.x;
+            left < scroll.offset + scroll.viewport.width && left + bounds.width > scroll.offset
+        };
         let target = if self.selected != memory.selected {
+            let defer = self.held && measure.selected.as_ref().is_some_and(in_view);
+            memory.deferred = defer;
+            measure.selected.filter(|_| !defer)
+        } else if memory.deferred && !self.held {
+            memory.deferred = false;
             measure.selected
         } else if focused
             .as_ref()
@@ -442,7 +462,7 @@ mod tests {
         let mut renderer = crate::app::tests::headless_renderer();
         let viewport = Size::new(360.0, 100.0);
         let mut ui = UserInterface::build(
-            chat(&app, target).child_navigation(360.0),
+            chat(&app, target).child_navigation(360.0, true),
             viewport,
             Cache::new(),
             &mut renderer,
@@ -487,7 +507,7 @@ mod tests {
             Some("child-999")
         );
         let mut ui = UserInterface::build(
-            chat(&app, target).child_navigation(360.0),
+            chat(&app, target).child_navigation(360.0, true),
             viewport,
             cache,
             &mut renderer,
@@ -509,7 +529,7 @@ mod tests {
             "manual browsing must not snap back to the selected tail"
         );
         let mut ui = UserInterface::build(
-            chat(&app, target).child_navigation(360.0),
+            chat(&app, target).child_navigation(360.0, true),
             viewport,
             ui.into_cache(),
             &mut renderer,
@@ -529,7 +549,7 @@ mod tests {
         let cache = ui.into_cache();
         drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
         let mut ui = UserInterface::build(
-            chat(&app, target).child_navigation(360.0),
+            chat(&app, target).child_navigation(360.0, true),
             viewport,
             cache,
             &mut renderer,
@@ -546,7 +566,7 @@ mod tests {
         let mut renderer = crate::app::tests::headless_renderer();
         let viewport = Size::new(360.0, 100.0);
         let mut ui = UserInterface::build(
-            runtime.child_navigation(360.0),
+            runtime.child_navigation(360.0, true),
             viewport,
             Cache::new(),
             &mut renderer,
@@ -569,7 +589,7 @@ mod tests {
             "manual scrolling alone must not reveal an unchanged focused tab"
         );
         let mut ui = UserInterface::build(
-            runtime.child_navigation(360.0),
+            runtime.child_navigation(360.0, true),
             viewport,
             ui.into_cache(),
             &mut renderer,
@@ -583,7 +603,7 @@ mod tests {
         Arc::make_mut(&mut runtime.snapshot).subagents[20].status =
             crate::chat::ToolStatus::Succeeded;
         let mut ui = UserInterface::build(
-            runtime.child_navigation(360.0),
+            runtime.child_navigation(360.0, true),
             viewport,
             cache,
             &mut renderer,
@@ -633,7 +653,7 @@ mod tests {
         let mut renderer = crate::app::tests::headless_renderer();
         let viewport = Size::new(360.0, 100.0);
         let mut ui = UserInterface::build(
-            runtime.child_navigation(360.0),
+            runtime.child_navigation(360.0, true),
             viewport,
             Cache::new(),
             &mut renderer,
@@ -641,7 +661,7 @@ mod tests {
         let before = measure(&mut ui, &renderer, target);
         assert_visible(&ui, before, &selected);
         let mut ui = UserInterface::build(
-            runtime.child_navigation(360.0),
+            runtime.child_navigation(360.0, true),
             viewport,
             ui.into_cache(),
             &mut renderer,
@@ -657,7 +677,7 @@ mod tests {
         Arc::make_mut(&mut runtime.snapshot).subagents[0].status =
             crate::chat::ToolStatus::Succeeded;
         let mut ui = UserInterface::build(
-            runtime.child_navigation(360.0),
+            runtime.child_navigation(360.0, true),
             viewport,
             cache,
             &mut renderer,
@@ -667,7 +687,7 @@ mod tests {
         assert_visible(&ui, after, &selected);
         ui.operate(&renderer, &mut Offset(&scroll_id, 0.0));
         let mut ui = UserInterface::build(
-            runtime.child_navigation(360.0),
+            runtime.child_navigation(360.0, true),
             viewport,
             ui.into_cache(),
             &mut renderer,
