@@ -280,7 +280,10 @@ pub fn bypass_workers(pane: PaneId, browser: &BrowserHost, bypass: bool) {
     let sent = if bypass {
         call(
             "Network.enable",
-            &[("maxTotalBufferSize", None), ("maxResourceBufferSize", None)],
+            &[
+                ("maxTotalBufferSize", None),
+                ("maxResourceBufferSize", None),
+            ],
         ) && call("Network.setBypassServiceWorker", &[("bypass", Some(true))])
     } else {
         call("Network.setBypassServiceWorker", &[("bypass", Some(false))])

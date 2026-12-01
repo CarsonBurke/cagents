@@ -407,7 +407,10 @@ and bypassing or emptying the profile's cache. A link click keeps the
 warning, as does a reload the browser never starts. Going back or forward
 to a page from before that load warns again, since the browser can bring it
 back with the agent's code still running, and a popup opened beside a page
-that warns warns too. When the lineage
+that warns warns too. While the person has a pane, its pages load past
+every service worker in the agent's profile, so none the agent
+registered, on any origin or later from another of its panes, serves
+the person's pages. When the lineage
 ends, its unused endpoint URLs stop working and its connections close, as do
 a session's within a second of the person limiting its approvals.
 
