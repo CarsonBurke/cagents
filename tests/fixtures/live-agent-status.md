@@ -8,7 +8,8 @@ It contains no user conversation, credentials, or provider calls.
 `live-agent-status-history.jsonl` is a saved transcript. It has twelve async
 launch receipts without completion receipts, four completed agents, and a failed
 Retry task. `live-agent-status-live.jsonl` resumes Retry with the same provider
-agent ID through a new Agent tool call and completes it. It then starts three
+agent ID through a new Agent tool call and completes it, reporting progress four
+seconds apart so its transcript closes with how long it took. It then starts three
 workers, a Planner paused on a rate limit, a Soak agent waiting on background
 work, a fresh failed rollback check, and an agent explicitly killed by its lead.
 Worker 1 launches a nested helper in its own transcript.

@@ -2370,33 +2370,39 @@ fn an_agent_on_its_background_work_is_reported_without_asking_for_the_user() {
 }
 
 #[test]
-fn native_child_identity_uses_its_reported_model_and_waiting_state() {
+fn a_child_tab_describes_its_reported_model_and_waiting_state() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     Arc::make_mut(&mut runtime.snapshot).selected_model = Some("parent-model".into());
     let mut child = native_child_fixture();
-    let unknown = runtime.native_child_identity(&child);
-    // An unreported model is left out, not said to be missing.
-    assert!(unknown.contains(" · Claude subagent · Task: "), "{unknown}");
+    let describe = |runtime: &Runtime, child: &chat::Subagent| {
+        runtime.child_description(child, &runtime.child_label(child, 80))
+    };
+    let unknown = describe(&runtime, &child);
+    // An unreported model is left out, not said to be missing, and every
+    // subagent of a Claude chat is Claude's, so that goes unsaid.
+    assert!(!unknown.contains("Model"), "{unknown}");
+    assert!(!unknown.contains("Claude"), "{unknown}");
+    assert!(unknown.contains(" · Task: "), "{unknown}");
     assert!(!unknown.contains("native"), "{unknown}");
     assert!(!unknown.contains("parent-model"));
     child.model = Some("child-model".into());
     child.waiting = true;
     child.detail = "Waiting for your approval".into();
-    let known = runtime.native_child_identity(&child);
-    assert!(known.contains("child-model"));
+    let known = describe(&runtime, &child);
+    assert!(known.contains(" · Model: child-model"), "{known}");
     assert!(known.contains("Waiting for you"));
     assert!(known.contains("Waiting for your approval"));
     // A provider's raw error payload is summarized, not quoted.
     child.detail =
         r#"{"message":"You've hit your limit · resets 1:30pm","type":"rate_limit_error"}"#.into();
-    let limited = runtime.native_child_identity(&child);
+    let limited = describe(&runtime, &child);
     assert!(limited.contains("Claude usage limit reached · resets 1:30pm"));
     assert!(!limited.contains("rate_limit_error"));
     // A finished child's own report is quoted, never read as a failure.
     child.waiting = false;
     child.status = chat::ToolStatus::Succeeded;
     child.detail = "psql gave connection refused until postgres started".into();
-    let report = runtime.native_child_identity(&child);
+    let report = describe(&runtime, &child);
     assert!(report.contains("psql gave connection refused"));
     assert!(!report.contains("connection was interrupted"));
     child.status = chat::ToolStatus::Succeeded;
@@ -2426,7 +2432,11 @@ fn a_child_on_a_usage_limit_says_so_without_the_conversation_waiting_on_the_read
         runtime.timeline_activity(false, Some(&child)),
         Some((Icon::AgentWorking, summary.clone()))
     );
-    assert!(runtime.native_child_identity(&child).contains(&summary));
+    assert!(
+        runtime
+            .child_description(&child, &runtime.child_label(&child, 80))
+            .contains(&summary)
+    );
     assert_eq!(
         runtime.snapshot.activity(),
         crate::agent::ActivityState::Working
@@ -3512,9 +3522,9 @@ fn selected_native_child_renders_identity_and_bounded_selector() {
         .filter_map(|node| node.node().label().map(str::to_owned))
         .collect();
     assert!(
-        labels.iter().any(|label| label.contains("Claude subagent")
-            && label.contains("child-model")
-            && label.contains("Waiting for you")),
+        labels
+            .iter()
+            .any(|label| label.contains("Model: child-model") && label.contains("Waiting for you")),
         "{labels:?}"
     );
     assert!(
@@ -13868,12 +13878,17 @@ fn the_jump_never_covers_the_end_it_points_to() {
     assert!(!Scroll::new(0.0, 300.0, window).leaves_room_for_jump());
 }
 
-/// #3592: the tab names a selected subagent and marks how it stands, and
-/// the line closing its transcript says what it is doing. The heading below
-/// the tabs repeats neither, and nothing waits above a spinning "Working".
+/// #3592, #5712: the tab is a selected subagent's whole heading. It names
+/// the agent and marks how it stands, the line closing its transcript says
+/// what it is doing, and its Stop control sits at the tab's end. Nothing
+/// below the tabs repeats them, and nothing waits above a spinning
+/// "Working".
 #[test]
-fn a_selected_subagent_says_its_state_once() {
+fn a_selected_subagent_is_headed_by_its_tab_alone() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    Arc::make_mut(&mut runtime.snapshot)
+        .capabilities
+        .stop_subagent = true;
     let mut child = native_child_fixture();
     child.model = Some("child-model".into());
     runtime.selected_subagent = Some(child.id.clone());
@@ -13890,39 +13905,82 @@ fn a_selected_subagent_says_its_state_once() {
             .any(|text| text.contains("Waiting for subagent activity")),
         "{texts:?}"
     );
-    // What the tab cannot hold: the task, and where it runs on what.
+    // The task and the model are the tab's tooltip, not a row of their own,
+    // and no row says the subagent is Claude's in a Claude chat.
     assert!(
-        texts.iter().any(|text| text == "Inspect repository"),
+        !texts.iter().any(|text| text.contains("Inspect repository")
+            || text.contains("child-model")
+            || text.contains("Claude")),
         "{texts:?}"
     );
-    assert!(
-        texts
-            .iter()
-            .any(|text| text == "Claude subagent · child-model"),
-        "{texts:?}"
-    );
-    // The tab, whose accessible name carries the state for those who
-    // cannot see its mark.
-    assert!(
-        control(&controls, "Scout · Working · ").is_some(),
-        "{controls:?}"
-    );
+    let tab = control(
+        &controls,
+        "Scout · Working · Model: child-model · Task: Inspect repository",
+    )
+    .unwrap_or_else(|| panic!("the tab says the rest: {controls:?}"));
     assert!(texts.iter().any(|text| text == "Scout"), "{texts:?}");
     assert!(texts.iter().any(|text| text == "Main"), "{texts:?}");
+    // Stop is the tab's own, named for what it stops, at the tab's end and
+    // no taller than it.
+    let stop =
+        control(&controls, "Stop Scout").unwrap_or_else(|| panic!("the tab's Stop: {controls:?}"));
+    assert!(
+        stop.y >= tab.y && stop.y + stop.height <= tab.y + tab.height + 2.0,
+        "{stop:?} in {tab:?}"
+    );
+    assert!(
+        (stop.x - (tab.x + tab.width)).abs() < 1.0,
+        "{stop:?} after {tab:?}"
+    );
+    // The composer follows the strip directly.
+    let composer = control(&controls, "Message")
+        .or_else(|| {
+            controls
+                .iter()
+                .filter(|(_, bounds)| bounds.y > tab.y + tab.height)
+                .map(|(_, bounds)| *bounds)
+                .min_by(|a, b| a.y.total_cmp(&b.y))
+        })
+        .expect("something follows the strip");
+    assert!(
+        composer.y - (tab.y + tab.height) < design::COMPACT_CONTROL_SIZE,
+        "{composer:?} below {tab:?}"
+    );
 
-    // Settled, no line closes its transcript, so its heading says how it
-    // stands, once, in words rather than only by the tab's mark.
+    // Settled, no line closes its transcript, so it closes with how the
+    // subagent ended, once, in words rather than only by the tab's mark, and
+    // there is nothing left to stop.
     for status in [chat::ToolStatus::Succeeded, chat::ToolStatus::Stopped] {
         Arc::make_mut(&mut runtime.snapshot).subagents[0].status = status;
         let child = runtime.snapshot.subagents[0].clone();
         let state = runtime.native_child_status(&child).to_owned();
-        let (_, texts) = strip_scene(&runtime);
+        let (controls, texts) = strip_scene(&runtime);
         assert_eq!(
             texts.iter().filter(|text| **text == state).count(),
             1,
             "{status:?}: {texts:?}"
         );
+        assert_eq!(control(&controls, "Stop Scout"), None, "{status:?}");
     }
+    // With the times of its work, the stamp says how long it took.
+    let mut step = said("scout-step", chat::Role::Assistant, "Looked around");
+    step.started_at = Some(1_000);
+    step.at = Some(1_000);
+    let mut last = said("scout-last", chat::Role::Assistant, "Done");
+    last.at = Some(193_000);
+    let agent = &mut Arc::make_mut(&mut runtime.snapshot).subagents[0];
+    agent.status = chat::ToolStatus::Succeeded;
+    agent.items = vec![Arc::new(step), Arc::new(last)];
+    let child = runtime.snapshot.subagents[0].clone();
+    assert_eq!(runtime.child_outcome(&child), "Finished after 3m 12s");
+    // Stopped, its last step is not when it ended, so no time is guessed
+    // from it.
+    Arc::make_mut(&mut runtime.snapshot).subagents[0].status = chat::ToolStatus::Stopped;
+    let child = runtime.snapshot.subagents[0].clone();
+    assert_eq!(
+        runtime.child_outcome(&child),
+        runtime.native_child_status(&child)
+    );
 }
 
 /// Unloaded history is space the scrollbar spans. Pages are fetched ahead of
