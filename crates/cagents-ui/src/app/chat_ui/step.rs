@@ -256,7 +256,7 @@ fn change_view(change: &FileChange) -> Element<'static, Message> {
 const ENTER_PLAN_MODE: &str = "EnterPlanMode";
 /// What entering plan mode means for the person, in place of the model's
 /// instructions its call returns.
-const ENTERED_PLAN_MODE: &str =
+pub(super) const ENTERED_PLAN_MODE: &str =
     "Claude explores and designs without changing files, then asks you to review its plan.";
 
 impl Runtime {

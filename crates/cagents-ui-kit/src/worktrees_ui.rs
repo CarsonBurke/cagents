@@ -53,7 +53,8 @@ const ROW_ESTIMATE: f32 = 58.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
     Working,
-    /// Waiting on the user, for permission, for an answer, or unnamed.
+    /// Waiting on the user, for permission, an answer, a plan's review, or
+    /// unnamed.
     Waiting(AttentionState),
     Idle,
     /// An agent launched in a terminal that has yet to report.
@@ -68,6 +69,7 @@ impl AgentState {
             Self::Working => "working",
             Self::Waiting(AttentionState::Approval) => "waiting for your permission",
             Self::Waiting(AttentionState::Question) => "waiting for your answer",
+            Self::Waiting(AttentionState::Plan) => "waiting for you to review a plan",
             Self::Waiting(_) => "waiting for you",
             Self::Idle => "idle",
             Self::Starting => "starting",
@@ -1542,6 +1544,22 @@ fn editor_icon(editor: &SidebarEditor) -> widget::icon::Handle {
 mod tests {
     use super::*;
     use crate::repository::RepositoryId;
+
+    /// Each kind of wait the sidebar names is named in a checkout's row too,
+    /// rather than reading as an unnamed wait.
+    #[test]
+    fn each_named_wait_has_its_own_words() {
+        let unnamed = AgentState::Waiting(AttentionState::Waiting).label();
+        let mut said = std::collections::HashSet::new();
+        for state in AttentionState::ALL
+            .into_iter()
+            .filter(|state| state.waits_on_user() && *state != AttentionState::Waiting)
+        {
+            let label = AgentState::Waiting(state).label();
+            assert_ne!(label, unnamed, "{state:?}");
+            assert!(said.insert(label), "{state:?}: {label}");
+        }
+    }
 
     fn worktree(path: &str, branch: &str, created: i64) -> SidebarWorktree {
         let mut row =

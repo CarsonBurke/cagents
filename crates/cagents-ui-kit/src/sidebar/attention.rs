@@ -319,7 +319,10 @@ impl Summary {
             parts.push(format!("{} waiting for permission", self.approval));
         }
         if self.plan != 0 {
-            parts.push(format!("{} waiting for you to review a plan", self.plan));
+            parts.push(match self.plan {
+                1 => "1 with a plan to review".to_owned(),
+                plans => format!("{plans} with plans to review"),
+            });
         }
         if self.question != 0 {
             parts.push(format!("{} waiting for an answer", self.question));
@@ -503,7 +506,7 @@ mod tests {
         assert_eq!(worktree.state(), Some(State::Approval));
         assert_eq!(
             worktree.description(),
-            "1 waiting for permission, 1 waiting for you to review a plan, \
+            "1 waiting for permission, 1 with a plan to review, \
              1 waiting for an answer, 1 waiting for input"
         );
         worktree.remove(approval);
@@ -546,10 +549,15 @@ mod tests {
         assert_eq!(planning.without(unnamed).description(), "");
         assert_eq!(
             planning.without(named).description(),
-            "1 waiting for you to review a plan"
+            "1 with a plan to review"
         );
         let mut both = planning;
         both.union(Summary::card(Some(ActivityState::Plan), false, false));
         assert_eq!(both, planning, "one agent's plan is counted once");
+        both.add(Summary::card(Some(ActivityState::Plan), false, false));
+        assert_eq!(
+            both.description(),
+            "2 with plans to review, 1 waiting for an answer"
+        );
     }
 }

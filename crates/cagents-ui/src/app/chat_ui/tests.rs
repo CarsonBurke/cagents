@@ -28898,6 +28898,58 @@ fn an_unanswered_question_s_row_still_shows_what_it_asked() {
     }
 }
 
+/// Opening the row where Claude entered plan mode says what plan mode means
+/// for the person, not the instructions its call returned to the model,
+/// and not the call's input. A call that failed keeps its output in sight.
+#[test]
+fn entering_plan_mode_s_row_says_what_plan_mode_is() {
+    for (status, says_plan_mode) in [
+        (chat::ToolStatus::Succeeded, true),
+        (chat::ToolStatus::Failed, false),
+    ] {
+        let (mut app, card, target) = live_app(Some("entered-plan-mode"));
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.items = vec![
+            item("prompt", chat::Role::User, text("Plan the retry")),
+            item(
+                "enter",
+                chat::Role::Assistant,
+                ItemContent::Tool {
+                    name: "EnterPlanMode".into(),
+                    input: "{}".into(),
+                    output: "Entered plan mode. You should now focus on exploring the codebase."
+                        .into(),
+                    status,
+                },
+            ),
+        ];
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        drop(app.handle_chat_ui(Action::Toggle(target, "enter".into())));
+        let shown = texts(
+            chat_runtime(&app, card).find_turn_view_for_test(),
+            iced::Size::new(640.0, 4000.0),
+        );
+        assert_eq!(
+            shown
+                .iter()
+                .any(|text| text == super::step::ENTERED_PLAN_MODE),
+            says_plan_mode,
+            "{status:?}: {shown:?}"
+        );
+        // The model's instructions are the call's output, which a failed
+        // call keeps in sight.
+        assert_eq!(
+            shown.iter().any(|text| text == "Output"),
+            !says_plan_mode,
+            "{status:?}: {shown:?}"
+        );
+        if says_plan_mode {
+            assert!(!shown.iter().any(|text| text == "Input"), "{shown:?}");
+        }
+    }
+}
+
 /// What is sent to a conversation a confirmed update replaces waits in
 /// its queue, is saved to go after the window reopens, and goes, in the
 /// order it was written, as soon as an update given up stops holding it.
