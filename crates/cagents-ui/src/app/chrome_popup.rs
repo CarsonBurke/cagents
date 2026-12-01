@@ -1040,15 +1040,17 @@ mod tests {
     #[test]
     fn the_workspace_switcher_is_a_surface_over_the_window() {
         let _surfaces = WithSurfaces::on();
-        let mut app = crate::app::tests::workspace_switcher_test_app(3);
+        let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.window_width = 1600.0;
         app.window_height = 1000.0;
+        let card = app.workspace.focused().expect("a pane");
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         let (shows, surface) = shown_surface(&app).expect("the switcher's surface");
         assert_eq!(shows, Shows::Modal);
         assert!(app.window_layer_open() && !app.modal_is_open());
+        assert!(!app.pane_page_covered(card), "the page stays in view");
         drop(app.chrome_popup_surface_opened(surface));
         drop(app.update_chrome_popup(Action::ModalFocused(surface, None)));
         assert!(app.chrome_popup.shown.as_ref().unwrap().focus_moved);
@@ -1061,10 +1063,10 @@ mod tests {
         assert!(app.chrome_popup.shown.is_none());
     }
 
-    /// Letting go of Alt while the switcher's surface has the keyboard opens
-    /// the selection and takes the surface down.
+    /// Letting go of Alt while the switcher's surface is up opens the
+    /// selection, and the surface goes with the switcher.
     #[test]
-    fn releasing_the_hold_over_the_switchers_surface_opens_its_selection() {
+    fn the_switchers_surface_goes_once_a_release_opens_its_choice() {
         let _surfaces = WithSurfaces::on();
         let (mut app, _) = crate::app::tests::alt_tab_test_app();
         app.core.set_main_window_id(Some(window::Id::unique()));
@@ -1103,10 +1105,11 @@ mod tests {
     #[test]
     fn a_switcher_slow_to_open_is_drawn_in_the_window_for_the_hold() {
         let _surfaces = WithSurfaces::on();
-        let mut app = crate::app::tests::workspace_switcher_test_app(3);
+        let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.window_width = 1600.0;
         app.window_height = 1000.0;
+        let card = app.workspace.focused().expect("a pane");
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
         let (_, surface) = shown_surface(&app).expect("the switcher's surface");
@@ -1114,6 +1117,7 @@ mod tests {
         assert!(app.chrome_popup.shown.is_none());
         assert!(!app.modal_is_surface());
         assert!(app.window_switcher().is_some(), "the window draws it");
+        assert!(app.pane_page_covered(card), "over the pages, which hide");
         drop(app.reconcile_chrome_popup(Task::none()));
         assert!(
             app.chrome_popup.shown.is_none(),
@@ -1128,6 +1132,23 @@ mod tests {
             shown_surface(&app).map(|(shows, _)| shows),
             Some(Shows::Modal)
         );
+    }
+
+    /// Without popups, the window draws the switcher, and pages hide while
+    /// it is held, as they do for a dialog drawn in the window.
+    #[test]
+    fn without_popups_pages_hide_while_the_switcher_is_held() {
+        let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        let card = app.workspace.focused().expect("a pane");
+        assert!(!app.pane_page_covered(card));
+        app.cycle_right();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(app.chrome_popup.shown.is_none(), "no surface");
+        assert!(app.window_switcher().is_some());
+        assert!(app.pane_page_covered(card));
+        app.cancel_workspace_preview();
+        assert!(!app.pane_page_covered(card));
     }
 
     /// The switcher's surface opens on its selection, even when the list's
