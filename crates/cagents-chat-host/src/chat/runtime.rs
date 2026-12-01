@@ -1159,6 +1159,15 @@ impl LocalHandle {
                 let cancelled = actor.stop.load(Ordering::Acquire);
                 draining.store(true, Ordering::Release);
                 let unexpected_loss = result.is_err() && !cancelled;
+                // Only a run that ended in order left its output consistent,
+                // and only a courier still waiting needs what followed it.
+                // Anything else lets go of the pipe, so a provider that keeps
+                // writing as it closes is not held up by an unread reader.
+                let read_late_output =
+                    result.is_ok() && actor.courier_reply.is_some() && !actor.output_read;
+                if !read_late_output {
+                    actor.stdout_reserve = None;
+                }
                 let preserve_holder = actor
                     .native_holder
                     .as_ref()
@@ -1261,6 +1270,19 @@ impl LocalHandle {
                 } else {
                     true
                 };
+                let closed = had_provider
+                    && direct_closed
+                    && native_closed
+                    && !preserve_holder
+                    && !shared_websocket;
+                // A provider cagents closed may have started the courier's
+                // message just before it went: what it wrote last says, and
+                // applying it answers the courier as any frame would. Applied
+                // before the exit's cleanup, which then covers it too.
+                if read_late_output && closed {
+                    actor.read_remaining_output();
+                }
+                actor.stdout_reserve = None;
                 #[cfg(target_os = "linux")]
                 let deferred_native_exit = (preserve_holder || !native_closed)
                     && !actor.stop.load(Ordering::Acquire)
@@ -1306,17 +1328,6 @@ impl LocalHandle {
                         .unwrap_or_else(|p| p.into_inner()) =
                         actor.adapter.recovery_queue().map(Arc::from);
                 }
-                let closed = had_provider
-                    && direct_closed
-                    && native_closed
-                    && !preserve_holder
-                    && !shared_websocket;
-                // A provider cagents closed may have started the courier's
-                // message just before it went: what it wrote last says, and
-                // applying it answers the courier as any frame would.
-                if actor.courier_reply.is_some() && closed && !actor.output_read {
-                    actor.read_remaining_output();
-                }
                 if let Some(reply) = actor.courier_reply.take() {
                     let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
                         Err(
@@ -1342,7 +1353,6 @@ impl LocalHandle {
                     });
                     let _ = reply.send(outcome);
                 }
-                actor.stdout_reserve = None;
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
                 });

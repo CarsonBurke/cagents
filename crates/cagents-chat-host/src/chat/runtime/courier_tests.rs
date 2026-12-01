@@ -323,6 +323,15 @@ impl GatedAdapter {
     }
 }
 
+/// What [`RequestRaceFixture::holding_steer`] writes of the steer it holds
+/// as cagents closes it.
+#[derive(Clone, Copy, Debug)]
+pub enum AtClose {
+    Holds,
+    Starts,
+    Cut,
+}
+
 /// Reusable by the HOST mailbox fixture. The fixture owns only its own
 /// request/idle-command workers; callers must retain their mailbox worker.
 pub struct RequestRaceFixture {
@@ -375,12 +384,20 @@ impl RequestRaceFixture {
 
     /// A provider that, like Claude Code, holds the courier's steer for
     /// its turn's next step, and drops it unstarted when cagents closes the
-    /// conversation: having started it as the close reached it when
-    /// `starts_it`.
-    pub fn holding_steer(starts_it: bool) -> Self {
+    /// conversation. As the close reaches it, it says it started the steer
+    /// for [`AtClose::Starts`], or only begins to for [`AtClose::Cut`].
+    pub fn holding_steer(at_close: AtClose) -> Self {
         // Closing ends its input, then signals it.
         let script = r#"held=
-            close() { [ "$1" = start ] && [ -n "$held" ] && printf '%s\n' "$held"; exit 0; }
+            close() {
+                if [ -n "$held" ]; then
+                    case $1 in
+                        start) printf '%s\n' "$held" ;;
+                        cut) printf '%s' "$held" ;;
+                    esac
+                fi
+                exit 0
+            }
             trap 'close "$1"' TERM
             while IFS= read -r line; do
                 case $line in
@@ -393,7 +410,11 @@ impl RequestRaceFixture {
             "-c",
             script,
             "bash",
-            if starts_it { "start" } else { "hold" },
+            match at_close {
+                AtClose::Holds => "hold",
+                AtClose::Starts => "start",
+                AtClose::Cut => "cut",
+            },
         ];
         Self::launch(
             false,
@@ -1129,11 +1150,12 @@ fn a_steer_the_provider_closes_without_starting_is_refused_to_the_courier() {
 }
 
 /// cagents closing the conversation reads what its provider wrote last
-/// before it answers a held steer.
+/// before it answers a held steer, and redelivers only one it knows never
+/// started.
 #[test]
 fn a_held_steer_is_refused_to_the_courier_when_cagents_closes_the_conversation_first() {
-    for starts_it in [false, true] {
-        let mut fixture = RequestRaceFixture::holding_steer(starts_it);
+    for at_close in [AtClose::Holds, AtClose::Starts, AtClose::Cut] {
+        let mut fixture = RequestRaceFixture::holding_steer(at_close);
         fixture.set_state("busy");
         fixture.set_state("steer-deferred");
         let answer = fixture
@@ -1148,15 +1170,23 @@ fn a_held_steer_is_refused_to_the_courier_when_cagents_closes_the_conversation_f
         assert_eq!(answer.within(Duration::from_millis(200)), None);
         fixture.close();
         let outcome = answer.within(TIMEOUT).expect("answered at close");
-        if starts_it {
-            assert_eq!(outcome, Ok(()));
-            assert_eq!(fixture.steered_texts(), ["into the turn"]);
-        } else {
-            assert!(
-                matches!(&outcome, Err(Rejection::Refused(error)) if error.contains("before it started")),
+        match at_close {
+            AtClose::Starts => {
+                assert_eq!(outcome, Ok(()));
+                assert_eq!(fixture.steered_texts(), ["into the turn"]);
+            }
+            AtClose::Holds => {
+                assert!(
+                    matches!(&outcome, Err(Rejection::Refused(error)) if error.contains("before it started")),
+                    "{outcome:?}"
+                );
+                assert!(fixture.steered_texts().is_empty());
+            }
+            // An unfinished last frame may have said it started.
+            AtClose::Cut => assert!(
+                matches!(&outcome, Err(Rejection::Unacknowledged(_))),
                 "{outcome:?}"
-            );
-            assert!(fixture.steered_texts().is_empty());
+            ),
         }
     }
 }
