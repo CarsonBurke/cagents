@@ -1,7 +1,7 @@
 use super::super::*;
 use cagents::account::{
     AccountId,
-    info::{AccountInfo, Query},
+    info::Query,
     resets::{ConsumeOutcome, ConsumeRequest, ResetScope, UsageReset},
 };
 use std::io::{BufRead, IsTerminal, Write};
@@ -53,8 +53,8 @@ pub(super) fn execute(
     let selection =
         prepare_selection(resets, scope.as_deref(), reset_id.as_deref(), recovery, now)?;
     require_verified_hosted_scope(&selection, authority.token().is_some())?;
-    let name = account_name(info);
-    let prompt = confirmation(&account, &name, &selection, recovery);
+    let name = super::display_name(info);
+    let prompt = confirmation(&account, name.as_deref(), &selection, recovery);
     if !yes {
         let mut stderr = std::io::stderr().lock();
         write!(stderr, "{prompt} [y/N] ")
@@ -147,16 +147,22 @@ fn accepted(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-fn account_name(info: &AccountInfo) -> String {
-    info.label.clone().unwrap_or_else(|| info.id.to_string())
+/// The account a confirmation asks about: its whole ID, which no label can
+/// stand in for, then its name as the CLI shows it, unless that is the ID.
+fn confirmed_account(account: &AccountId, name: Option<&str>) -> String {
+    match name.filter(|name| *name != account.as_str()) {
+        Some(name) => format!("{account} ({name})"),
+        None => account.to_string(),
+    }
 }
 
-fn confirmation(account: &AccountId, name: &str, selection: &Selection, recovery: bool) -> String {
-    let account_name = if name == account.as_str() {
-        name.to_owned()
-    } else {
-        format!("{name} ({account})")
-    };
+fn confirmation(
+    account: &AccountId,
+    name: Option<&str>,
+    selection: &Selection,
+    recovery: bool,
+) -> String {
+    let account_name = confirmed_account(account, name);
     if !recovery && let Some(reset) = &selection.reset {
         return format!(
             "{} {}",
@@ -525,12 +531,17 @@ mod tests {
         assert!(select_reset(&resets, Some("session"), None, false, 100).is_err());
         assert!(select_reset(&resets, Some("fable"), None, false, 200).is_err());
         let selection = prepare_selection(&resets, Some("fable"), None, false, 100).unwrap();
-        let text = confirmation(&"claude/system".parse().unwrap(), "Work", &selection, false);
-        assert!(text.contains("Work (claude/system)"));
+        let text = confirmation(
+            &"claude/system".parse().unwrap(),
+            Some("Work"),
+            &selection,
+            false,
+        );
+        assert!(text.contains("claude/system (Work)"));
         assert!(text.contains("Fable"));
         assert_eq!(
             text,
-            "Use a Fable reset for Work (claude/system)? This clears the Fable weekly limit now. 2 available; this can’t be undone."
+            "Use a Fable reset for claude/system (Work)? This clears the Fable weekly limit now. 2 available; this can’t be undone."
         );
     }
 
@@ -578,8 +589,13 @@ mod tests {
         }
         let selection = prepare_selection(&resets, Some("weekly"), None, false, 100).unwrap();
         assert_eq!(
-            confirmation(&"claude/system".parse().unwrap(), "Plan", &selection, false),
-            "Use a Weekly + Fable reset for Plan (claude/system)? This clears the Weekly limit and the Fable weekly limit now. 1 available; this can’t be undone."
+            confirmation(
+                &"claude/system".parse().unwrap(),
+                Some("Plan"),
+                &selection,
+                false
+            ),
+            "Use a Weekly + Fable reset for claude/system (Plan)? This clears the Weekly limit and the Fable weekly limit now. 1 available; this can’t be undone."
         );
         assert_eq!(selection.scope, "Weekly + Fable", "one name everywhere");
         let mut reordered = grant(
@@ -835,9 +851,9 @@ mod tests {
         assert_eq!(selected.scope, "Account limits");
         assert_eq!(selected.count, None);
         let account: AccountId = "codex/system".parse().unwrap();
-        let prompt = confirmation(&account, "Work", &selected, true);
+        let prompt = confirmation(&account, Some("Work"), &selected, true);
         assert!(prompt.contains("Retry the same Account limits reset"));
-        assert!(prompt.contains("Work (codex/system)"));
+        assert!(prompt.contains("codex/system (Work)"));
         assert!(prompt.contains("Current available count unknown"));
         let request = ConsumeRequest {
             account,
@@ -920,10 +936,10 @@ mod tests {
         )];
         let selection = prepare_selection(&resets, None, None, false, 100).unwrap();
         let account = "claude/system".parse().unwrap();
-        let prompt = confirmation(&account, "Work", &selection, false);
+        let prompt = confirmation(&account, Some("Work"), &selection, false);
         assert_eq!(
             prompt,
-            "Use a Session + Weekly reset for Work (claude/system)? This clears the Session and Weekly limits now. 2 available; this can’t be undone."
+            "Use a Session + Weekly reset for claude/system (Work)? This clears the Session and Weekly limits now. 2 available; this can’t be undone."
         );
         assert_eq!(
             selection.scope, "Session + Weekly",
@@ -942,13 +958,87 @@ mod tests {
         ];
         let selection = prepare_selection(&resets, None, None, false, 100).unwrap();
         let account = "codex/system".parse().unwrap();
-        let prompt = confirmation(&account, "codex/system", &selection, false);
+        let prompt = confirmation(&account, Some("codex/system"), &selection, false);
         assert_eq!(
             prompt,
             "Use an account reset for codex/system? This clears the account usage limits now. 2 available; this can’t be undone."
         );
         assert!(!prompt.contains("codex/system (codex/system)"));
     }
+
+    /// A label can't stand in for the account a reset is spent on: the
+    /// whole ID comes first, and the label shows only what it reads as.
+    #[test]
+    fn a_confirmation_names_the_account_by_its_id_before_any_label() {
+        let resets = vec![grant("combined", vec![ResetScope::Account], 1)];
+        let selection = prepare_selection(&resets, None, None, false, 100).unwrap();
+        let account: AccountId = "claude/a84362d7-c93d-4130-af49-34e6fd23b531"
+            .parse()
+            .unwrap();
+        let mut info = cagents::account::info::AccountInfo {
+            id: account.clone(),
+            provider: cagents::agent::Provider::Claude,
+            label: Some("claude/system\n\u{202E}Work\u{200B}".into()),
+            registered_identity: None,
+            observed_identity: None,
+            identity_conflict: false,
+            selected_by_caller: false,
+            default_for_new_chats: false,
+            archived: false,
+            usage: None,
+            remaining: vec![],
+            credits: None,
+            credits_remaining_fraction: None,
+            credits_remaining: None,
+            age_ms: None,
+            stale: false,
+            detail: None,
+        };
+        let prompt = confirmation(
+            &account,
+            super::super::display_name(&info).as_deref(),
+            &selection,
+            false,
+        );
+        assert!(
+            prompt.starts_with(
+                "Use an account reset for claude/a84362d7-c93d-4130-af49-34e6fd23b531 (claude/system Work)?"
+            ),
+            "{prompt}"
+        );
+        // A label that shows nothing gives way to the sign-in email.
+        info.label = Some("\u{200B}".into());
+        info.registered_identity = Some(cagents::account::Identity {
+            email: Some("me@example.invalid".into()),
+            ..Default::default()
+        });
+        let prompt = confirmation(
+            &account,
+            super::super::display_name(&info).as_deref(),
+            &selection,
+            false,
+        );
+        assert!(
+            prompt.starts_with(
+                "Use an account reset for claude/a84362d7-c93d-4130-af49-34e6fd23b531 (me@example.invalid)?"
+            ),
+            "{prompt}"
+        );
+        info.registered_identity = None;
+        let prompt = confirmation(
+            &account,
+            super::super::display_name(&info).as_deref(),
+            &selection,
+            false,
+        );
+        assert!(
+            prompt.starts_with(
+                "Use an account reset for claude/a84362d7-c93d-4130-af49-34e6fd23b531?"
+            ),
+            "{prompt}"
+        );
+    }
+
     #[test]
     fn info_and_reset_result_share_grouped_scope_first_inventory() {
         use cagents::account::{

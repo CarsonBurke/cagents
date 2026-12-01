@@ -133,26 +133,11 @@ fn human(report: &Report) -> String {
         lines.push("Caller context: not running inside a live cagents session".into());
     }
     for account in &report.accounts {
-        let name = account
-            .label
-            .as_deref()
-            .or_else(|| {
-                account
-                    .registered_identity
-                    .as_ref()
-                    .and_then(|i| i.email.as_deref())
-            })
-            .or_else(|| {
-                account
-                    .observed_identity
-                    .as_ref()
-                    .and_then(|i| i.email.as_deref())
-            })
-            .unwrap_or("identity unknown");
+        let name = display_name(account);
         lines.push(format!(
             "\n{}  {}{}{}{}",
             account.id,
-            name,
+            name.as_deref().unwrap_or("identity unknown"),
             if account.selected_by_caller {
                 " (current)"
             } else {
@@ -219,6 +204,23 @@ fn human(report: &Report) -> String {
     lines.join("\n")
 }
 
+/// What the CLI calls an account beside its ID: its label, or else the email
+/// it is signed in with, as [`super::format::visible`] shows it, so neither can end
+/// a line or pass for another account's name. `--json` gives both whole.
+fn display_name(account: &cagents::account::info::AccountInfo) -> Option<String> {
+    fn email(identity: &Option<cagents::account::Identity>) -> Option<&str> {
+        identity.as_ref()?.email.as_deref()
+    }
+    [
+        account.label.as_deref(),
+        email(&account.registered_identity),
+        email(&account.observed_identity),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(super::format::shown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +276,74 @@ mod tests {
         let json = serde_json::to_value(report).unwrap();
         assert!(json["caller"]["context_limit"].is_null());
         assert!(json["caller"]["account"].is_null());
+    }
+
+    /// `account info` and `account list` name an account by its label or
+    /// email as a listing shows it, so a newline can't end its line and a
+    /// direction override can't turn what follows; `--json` keeps both
+    /// whole.
+    #[test]
+    fn an_account_is_named_by_what_its_label_or_email_reads_as() {
+        let account = |id: &str, label: Option<&str>, email: Option<&str>| {
+            cagents::account::info::AccountInfo {
+                id: id.parse().unwrap(),
+                provider: cagents::agent::Provider::Claude,
+                label: label.map(str::to_owned),
+                registered_identity: email.map(|email| cagents::account::Identity {
+                    email: Some(email.into()),
+                    ..Default::default()
+                }),
+                observed_identity: None,
+                identity_conflict: false,
+                selected_by_caller: false,
+                default_for_new_chats: false,
+                archived: false,
+                usage: None,
+                remaining: vec![],
+                credits: None,
+                credits_remaining_fraction: None,
+                credits_remaining: None,
+                age_ms: None,
+                stale: false,
+                detail: None,
+            }
+        };
+        let report = Report {
+            sampled_at: 0,
+            caller: None,
+            accounts: vec![
+                account("claude/system", Some("team\nplan\u{202E}"), None),
+                account(
+                    "claude/a84362d7-c93d-4130-af49-34e6fd23b531",
+                    Some("\u{200B}"),
+                    Some("me@exam\u{200B}ple.invalid"),
+                ),
+                account("claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11", None, None),
+            ],
+            diagnostics: vec![],
+        };
+        let info = human(&report);
+        assert!(info.contains("\nclaude/system  team plan"), "{info}");
+        assert!(
+            info.contains("\nclaude/a84362d7-c93d-4130-af49-34e6fd23b531  me@example.invalid"),
+            "{info}"
+        );
+        assert!(
+            info.contains("\nclaude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11  identity unknown"),
+            "{info}"
+        );
+        assert!(
+            !info.contains('\u{202E}') && !info.contains('\u{200B}'),
+            "{info}"
+        );
+
+        let list = list::output(&report);
+        let rows: Vec<&str> = list.human.lines().collect();
+        assert_eq!(rows.len(), 4, "{}", list.human);
+        assert!(rows[1].contains("  team plan  "), "{}", list.human);
+        assert!(rows[2].contains("  me@example.invalid  "), "{}", list.human);
+        assert!(rows[3].contains("  identity unknown  "), "{}", list.human);
+        assert_eq!(list.data["accounts"][0]["name"], "team\nplan\u{202E}");
     }
 }
 

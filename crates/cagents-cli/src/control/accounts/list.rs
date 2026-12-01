@@ -62,13 +62,16 @@ pub(super) fn output(report: &Report) -> CommandOutput {
         ],
         accounts
             .iter()
-            .map(|account| {
+            .zip(&report.accounts)
+            .map(|(account, info)| {
                 [
                     account.id.to_string(),
                     account.provider.into(),
                     format!(
                         "{}{}",
-                        account.name.unwrap_or("identity unknown"),
+                        super::display_name(info)
+                            .as_deref()
+                            .unwrap_or("identity unknown"),
                         if account.identity_conflict {
                             " (identity conflict)"
                         } else {

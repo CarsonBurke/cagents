@@ -32,6 +32,32 @@ pub(super) fn plain(text: &str) -> String {
         .collect()
 }
 
+/// `text` as the CLI shows a name someone chose or a provider gave, such as
+/// an account's label or email: without the characters that show nothing,
+/// such as zero-width spaces and direction overrides, which would let two
+/// names look alike yet differ or turn the text after them around, and with
+/// each run of whitespace or control characters as one space, which could
+/// otherwise end a line or read as a column's gap.
+pub(super) fn visible(text: &str) -> String {
+    use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
+    let visible: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|&c| {
+            // Combining marks are zero-width but change what they follow.
+            c.general_category_group() == GeneralCategoryGroup::Mark
+                || (c.general_category() != GeneralCategory::Format
+                    && (c.is_whitespace() || c.width().is_some_and(|width| width > 0)))
+        })
+        .collect();
+    visible.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// [`visible`] `text`, or None when nothing of it shows.
+pub(super) fn shown(text: &str) -> Option<String> {
+    Some(visible(text)).filter(|text| !text.is_empty())
+}
+
 pub(super) fn table<const N: usize>(
     headers: [&str; N],
     rows: Vec<[String; N]>,
@@ -404,6 +430,21 @@ pub(super) fn relative_time(at_ms: u64, now_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Characters that show nothing are left out, so two names that look
+    /// alike are told apart, and whitespace reads as one space, not a line's
+    /// end or a gap between columns.
+    #[test]
+    fn a_chosen_name_is_shown_as_it_reads() {
+        assert_eq!(visible("team\r\nplan"), "team plan");
+        assert_eq!(visible("  team \t plan  "), "team plan");
+        assert_eq!(visible("\u{202E}krow\u{2066}"), "krow");
+        assert_eq!(visible("wo\u{200B}rk\u{FEFF}"), "work");
+        // A combining accent stays on its letter.
+        assert_eq!(visible("e\u{301}quipe"), "e\u{301}quipe");
+        assert_eq!(shown("\u{200B}\u{200D} "), None);
+        assert_eq!(shown(" a "), Some("a".into()));
+    }
 
     #[test]
     fn daemon_hints_only_qualify_recognized_instructions() {
