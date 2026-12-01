@@ -213,20 +213,21 @@ wrap_render_handler! {
         }
 
         // A drag carries Chromium's own drag data, which never passes the
-        // system clipboard, and could drop what one pane's page holds into
-        // another's, an agent's included. So every drag is refused as it
-        // starts, within a page too: CEF ends it and the page gets its
-        // `dragend`. Selecting by dragging is plain mouse input and still
-        // works.
+        // system clipboard. The host plays it back into this pane alone, and
+        // only one the person's press began: see `cagents_browser::drag`.
         fn start_dragging(
             &self,
             _browser: Option<&mut Browser>,
-            _drag_data: Option<&mut DragData>,
-            _allowed_ops: DragOperationsMask,
-            _x: ::std::os::raw::c_int,
-            _y: ::std::os::raw::c_int,
+            drag_data: Option<&mut DragData>,
+            allowed_ops: DragOperationsMask,
+            x: ::std::os::raw::c_int,
+            y: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
-            0
+            drag_data.is_some_and(|data| host::start_drag(self.pane.0, data, allowed_ops, x, y)).into()
+        }
+
+        fn update_drag_cursor(&self, _browser: Option<&mut Browser>, operation: DragOperationsMask) {
+            host::drag_operation(self.pane.0, operation);
         }
     }
 }

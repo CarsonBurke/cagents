@@ -86,12 +86,19 @@ Chromium's subprocesses.
     refuses that paste. Frames that run no script rely on the buffer
     staying empty: offscreen panes never write a selection to it, and the
     host has no window that could get the desktop's primary selection.
-  - Nothing can be dragged, not even within one page: a site's
-    drag-and-drop, such as a sortable list built on `draggable`, does not
-    work, and neither does moving selected text inside a field. A drag
-    carries Chromium's own drag data, not the system clipboard's, and
-    could drop one pane's text into another, so the host refuses every
-    drag as it starts. Selecting text by dragging still works.
+  - A drag stays in the pane it started in. A site's drag-and-drop, such
+    as a sortable list built on `draggable`, works, and so does dragging
+    selected text into a field of the same page. A drag carries Chromium's
+    own drag data, not the system clipboard's, so the host plays it back
+    into that pane's browser alone: over the pane, the page hears it move
+    and drop; off the pane, over another pane or anything else in the
+    window, it is over nothing, and a release there drops nothing. The
+    host takes a drag only while the person's button is down in the pane,
+    so one a page or an agent starts without a press is refused, and
+    Escape, hiding the pane or its losing focus cancels a drag under way.
+    Nothing can be dropped into a pane from outside it, a file from the
+    desktop included; a page's file dialog still opens. The pointer shows
+    whether a drop would land, but no image of what is dragged follows it.
   - Chromium's PDF viewer runs no clipboard script. It draws a PDF in the
     person's pane but takes no clicks or keys, so nothing in it can be
     selected or copied yet; how its copy should reach the system clipboard

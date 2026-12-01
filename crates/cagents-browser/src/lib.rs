@@ -9,6 +9,8 @@
 //! protocol, which the UI depends on.
 
 pub mod agent;
+#[cfg(feature = "engine")]
+pub mod drag;
 pub mod frames;
 #[cfg(feature = "engine")]
 pub mod keys;
