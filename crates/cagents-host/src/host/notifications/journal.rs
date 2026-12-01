@@ -179,17 +179,20 @@ impl Journal {
         })?;
         let mut connection =
             SqliteConnection::establish(uri.as_str()).map_err(OpenError::retryable)?;
+        // Even the first read can contend with a WAL checkpoint on close.
+        connection
+            .batch_execute("PRAGMA busy_timeout=1000;")
+            .map_err(OpenError::retryable)?;
         let version: SchemaVersion = diesel::sql_query("PRAGMA user_version")
             .get_result(&mut connection)
-            .map_err(OpenError::retryable)?;
+            .map_err(|error| {
+                OpenError::retryable(format!("Read notification journal schema version: {error}"))
+            })?;
         if version.user_version > 3 {
             return Err(OpenError::Permanent(
                 "Notification journal was created by a newer cagents version",
             ));
         }
-        connection
-            .batch_execute("PRAGMA busy_timeout=1000;")
-            .map_err(OpenError::retryable)?;
         connection
             .batch_execute("PRAGMA journal_mode=WAL;")
             .map_err(OpenError::retryable)?;

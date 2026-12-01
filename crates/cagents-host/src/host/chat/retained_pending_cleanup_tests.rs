@@ -415,6 +415,26 @@ fn cleanup_after_publication(installed: bool, unknown_installed: bool) {
     }
     let third = proof("cleanup-successor");
     let _lease = crate::daemon::HostLease::acquire(&paths, &third).unwrap();
+    let attention_fault = (!installed).then(|| {
+        // Both old brokers have stopped. Install the fault on their journal
+        // before the successor opens it so fixture setup cannot contend with
+        // journal startup. Keep this connection open until the fault is removed.
+        let path = crate::instance::project_dirs()
+            .unwrap()
+            .data_dir()
+            .join("agent-attention.sqlite3");
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_pending_attention BEFORE INSERT ON seen
+             BEGIN SELECT RAISE(ABORT, 'fixture Pending attention commit failure'); END;",
+        )
+        .unwrap();
+        db
+    });
     let (successor, _notifications) = host(&root, third.clone());
     let refusal = super::native_recovery::restore(&successor, 0, &after_ack.source).unwrap_err();
     assert!(!refusal.is_empty());
@@ -427,22 +447,7 @@ fn cleanup_after_publication(installed: bool, unknown_installed: bool) {
         )
         .unwrap();
     } else {
-        // Fault only notification persistence. Registry must commit this actual
-        // non-run Waiting evidence before notification failure prevents helper ACK.
-        let attention_path = crate::instance::project_dirs()
-            .unwrap()
-            .data_dir()
-            .join("agent-attention.sqlite3");
-        wait(
-            || {
-                attention_path.exists() && rusqlite::Connection::open(&attention_path).is_ok_and(|db|
-            db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='seen')",
-                [], |row| row.get::<_, bool>(0)).unwrap_or(false))
-            },
-            "notification journal did not initialize",
-        );
-        let attention_fault = rusqlite::Connection::open(&attention_path).unwrap();
-        attention_fault.execute_batch("CREATE TRIGGER reject_pending_attention BEFORE INSERT ON seen BEGIN SELECT RAISE(ABORT, 'fixture Pending attention commit failure'); END;").unwrap();
+        let attention_fault = attention_fault.unwrap();
         // An actor-local failure must leave startup available for other actors.
         retained_actor::reconcile_retired_actors(&successor).unwrap();
         let registry = super::super::agent_execution::registry(&successor).unwrap();
