@@ -25,9 +25,12 @@ impl ControlClient {
             return Ok(reply);
         };
         use crate::agent_execution::mailbox::{MAX_PENDING, Receipt, State};
+        // A message already handed to the conversation is acknowledged too:
+        // the recipient has it now, so a refusal of that hand-over arriving
+        // later must not give it again.
         let ids: Vec<_> = messages
             .iter()
-            .filter(|message| message.state == State::Pending)
+            .filter(|message| matches!(message.state, State::Pending | State::Delivered))
             .map(|message| message.id)
             .collect();
         for chunk in ids.chunks(MAX_PENDING) {
