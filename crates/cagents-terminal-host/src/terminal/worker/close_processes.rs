@@ -397,55 +397,11 @@ impl FrozenFamily {
     }
 
     pub(super) fn has_jobs(&self) -> bool {
-        // Stopping the shell can delay reaping an already-finished prompt or
-        // startup helper. Such zombies are ancestry, not active work. Keep
-        // them in the census so live descendants still require confirmation.
-        self.targets
-            .iter()
-            .skip(1)
-            .any(|target| !matches!(target.identity.state, b'Z' | b'X'))
+        has_jobs(self.targets.iter().map(|target| &target.identity))
     }
 
-    /// A foreground agent cannot authorize discarding unrelated background jobs.
-    /// Permit its ancestry (shell/wrapper) and descendants, never sibling trees.
     pub(super) fn only_agent_tree(&self, agent: libc::pid_t) -> bool {
-        let parents = self
-            .targets
-            .iter()
-            .map(|target| (target.identity.pid, target.identity.parent))
-            .collect::<std::collections::HashMap<_, _>>();
-        if !parents.contains_key(&agent) {
-            return false;
-        }
-        let mut ancestors = std::collections::HashSet::new();
-        let mut current = agent;
-        while let Some(&parent) = parents.get(&current) {
-            if !ancestors.insert(current) {
-                return false;
-            }
-            current = parent;
-        }
-        let mut descendants = std::collections::HashSet::from([agent]);
-        let mut chain = Vec::new();
-        for &pid in parents.keys() {
-            if ancestors.contains(&pid) || descendants.contains(&pid) {
-                continue;
-            }
-            chain.clear();
-            current = pid;
-            while !descendants.contains(&current) {
-                if ancestors.contains(&current) || chain.len() >= parents.len() {
-                    return false;
-                }
-                chain.push(current);
-                let Some(&parent) = parents.get(&current) else {
-                    return false;
-                };
-                current = parent;
-            }
-            descendants.extend(chain.iter().copied());
-        }
-        true
+        only_agent_tree(self.targets.iter().map(|target| &target.identity), agent)
     }
 
     pub(super) fn kill(&mut self, deadline: Instant) -> Result<(), String> {
@@ -538,6 +494,95 @@ impl FrozenFamily {
         }
         failure.map_or(Ok(()), Err)
     }
+}
+
+/// A terminal's process family as one census saw it, stopping nothing. What
+/// it says can change as soon as it is read, so it can only predict what a
+/// [`FrozenFamily`] captured later will find.
+pub(super) struct ObservedFamily {
+    /// The root first, as in a captured family.
+    members: Vec<CloseProcess>,
+}
+
+impl ObservedFamily {
+    pub(super) fn observe(root: &RootIdentity, deadline: Instant) -> Result<Self, String> {
+        let current = reread_process(&root.process).map_err(|error| error.to_string())?;
+        let reparented = CloseProcess {
+            parent: current.parent,
+            ..root.process
+        };
+        if !same_identity(&current, &reparented) || current.session != current.pid {
+            return Err("Terminal child identity changed".into());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(reaper) = &root.reaper
+            && let Some(mut members) = tree::observe(&root.process, reaper, deadline)?
+        {
+            members[0] = current;
+            return Ok(Self { members });
+        }
+        let census = census(deadline)?;
+        let mut members = process_family(&root.process, &census.processes, &[], this_daemon());
+        members[0] = current;
+        Ok(Self { members })
+    }
+
+    pub(super) fn has_jobs(&self) -> bool {
+        has_jobs(self.members.iter())
+    }
+
+    pub(super) fn only_agent_tree(&self, agent: libc::pid_t) -> bool {
+        only_agent_tree(self.members.iter(), agent)
+    }
+}
+
+/// Whether anything of a family, its root first, runs besides the root.
+fn has_jobs<'a>(mut family: impl Iterator<Item = &'a CloseProcess>) -> bool {
+    family.next();
+    // Stopping the shell can delay reaping an already-finished prompt or
+    // startup helper. Such zombies are ancestry, not active work. Keep
+    // them in the census so live descendants still require confirmation.
+    family.any(|process| !matches!(process.state, b'Z' | b'X'))
+}
+
+/// A foreground agent cannot authorize discarding unrelated background jobs.
+/// Permit its ancestry (shell/wrapper) and descendants, never sibling trees.
+fn only_agent_tree<'a>(family: impl Iterator<Item = &'a CloseProcess>, agent: libc::pid_t) -> bool {
+    let parents = family
+        .map(|process| (process.pid, process.parent))
+        .collect::<std::collections::HashMap<_, _>>();
+    if !parents.contains_key(&agent) {
+        return false;
+    }
+    let mut ancestors = std::collections::HashSet::new();
+    let mut current = agent;
+    while let Some(&parent) = parents.get(&current) {
+        if !ancestors.insert(current) {
+            return false;
+        }
+        current = parent;
+    }
+    let mut descendants = std::collections::HashSet::from([agent]);
+    let mut chain = Vec::new();
+    for &pid in parents.keys() {
+        if ancestors.contains(&pid) || descendants.contains(&pid) {
+            continue;
+        }
+        chain.clear();
+        current = pid;
+        while !descendants.contains(&current) {
+            if ancestors.contains(&current) || chain.len() >= parents.len() {
+                return false;
+            }
+            chain.push(current);
+            let Some(&parent) = parents.get(&current) else {
+                return false;
+            };
+            current = parent;
+        }
+        descendants.extend(chain.iter().copied());
+    }
+    true
 }
 
 impl Drop for FrozenFamily {

@@ -1185,3 +1185,50 @@ fn a_modifier_whose_release_went_to_another_view_leaves_an_idle_shell_idle() {
         .unwrap();
     shell.assert_idle_shell_close_policy();
 }
+
+/// An update's review predicts, from running processes, what preparing finds
+/// once it stops them: a background job, and an orphan its holder adopted,
+/// are each other's unrelated jobs.
+#[test]
+fn an_upgrade_preview_finds_the_family_preparing_stops() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    shell
+        .terminal
+        .input(b"sleep 300 & echo \"J${!}J\"; (sleep 301 & echo \"O${!}O\")\r")
+        .unwrap();
+    let pid = |marker: char| {
+        let mut found = None;
+        shell.wait_for("the job's pid", || {
+            let screen = shell.screen();
+            // The echoed command line names no pid; its output does.
+            found = screen.split(marker).find_map(|pid| pid.parse::<i32>().ok());
+            found.is_some()
+        });
+        found.unwrap()
+    };
+    let (job, orphan) = (pid('J'), pid('O'));
+    let preview = shell.terminal.preview_upgrade().unwrap();
+    assert!(preview.active && preview.refusal.is_none());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let snapshot = loop {
+        match shell.terminal.prepare_upgrade() {
+            Ok(snapshot) => break snapshot,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "{error}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    assert!(snapshot.active);
+    // The shell is the job's ancestor, so only the orphan, which the shell
+    // no longer parents, makes the job's tree not the agent's alone.
+    for agent in [job, orphan] {
+        assert!(!snapshot.only_agent_tree(agent));
+        assert!(!UpgradeView::only_agent_tree(&preview, agent));
+    }
+    drop(snapshot);
+    assert_eq!(
+        shell.terminal.close_checked(true),
+        TerminalCloseResult::Closed
+    );
+}

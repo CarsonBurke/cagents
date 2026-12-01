@@ -3618,40 +3618,15 @@ fn prepare_upgrade_with_carry_policy(
                     .is_some_and(|terminal| !terminal.handle.is_completed());
             super::chat::validate_upgrade_environment(&launch, hosted_source, &record.handle)
                 .map_err(upgrade_error)?;
-            if launch.provider == crate::agent::Provider::Codex
-                && state.terminals.get(&source.id).is_some_and(|terminal| {
-                    !terminal.handle.is_completed() && !carries(&source.id, terminal)
-                })
+            let carried = state
+                .terminals
+                .get(&source.id)
+                .is_some_and(|terminal| carries(&source.id, terminal));
+            if let Some(selected) = state
+                .paired_codex_source(&source, &launch, record, carried)
+                .map_err(upgrade_error)?
             {
-                if source.proof.as_ref() != Some(state.proof())
-                    || source
-                        .terminal
-                        .as_ref()
-                        .map(|terminal| (terminal.id, terminal.continuity.live_proof()))
-                        != Some((source.id, Some(state.proof().clone())))
-                {
-                    return Err(upgrade_error("The paired Codex terminal ownership changed"));
-                }
-                paired_codex.insert(
-                    source.id,
-                    (
-                        record
-                            .source_process
-                            .clone()
-                            .or_else(|| {
-                                state
-                                    .terminals
-                                    .get(&source.id)
-                                    .and_then(|terminal| terminal.handle.observe_agent_process())
-                            })
-                            .ok_or_else(|| {
-                                upgrade_error(
-                                    "The paired Codex chat has no confirmed source process",
-                                )
-                            })?,
-                        record.handle.clone(),
-                    ),
-                );
+                paired_codex.insert(source.id, (selected, record.handle.clone()));
             }
             #[cfg(target_os = "macos")]
             if require_continuity
@@ -3738,53 +3713,32 @@ fn prepare_upgrade_with_carry_policy(
     ) in terminals
     {
         let snapshot = handle.prepare_upgrade().map_err(upgrade_error)?;
-        let recipe = if let Some((selected, native)) = paired_codex.get(&source.id) {
-            // Only the still-confirmed attachment can supply execution for
-            // the exact terminal descriptor already issued to its chat pane.
-            let current = handle.observe_agent_process().ok_or_else(|| {
-                upgrade_error("The paired Codex source disappeared before upgrade")
-            })?;
-            if !snapshot.only_agent_tree(current.pid)
-                || native.is_completed()
-                || !native.owns_work()
-            {
-                return Err(upgrade_error(
-                    "The paired Codex source has unrelated jobs or lost its native attachment",
-                ));
-            }
+        let paired = paired_codex.get(&source.id).map(|(selected, native)| {
             let chat = chats
                 .iter()
                 .find(|chat| chat.source.id == source.id)
                 .expect("paired chat collected with source");
-            let recipe = super::chat::paired_upgrade_recipe(
+            PairedCodex {
                 selected,
-                &current,
-                &chat.launch,
-                native.confirmed_session_id().as_deref(),
-            )
-            .map_err(upgrade_error)?;
-            source = super::chat::restored_terminal_source(
-                chat.source.terminal.as_ref().expect("validated pair"),
-                &source,
-            )
-            .map_err(upgrade_error)?;
-            recipe
-        } else {
-            source.resume_hint = snapshot.hint.clone();
-            let Some(recipe) = upgrade_recipe(
-                &source,
-                &handle,
-                &snapshot,
-                &mut relaunches,
-                relaunch_agents,
-            )
-            .map_err(upgrade_error)?
-            else {
-                blockers.push(describe_upgrade_blocker(&source));
-                continue;
-            };
-            recipe
+                native,
+                chat,
+            }
+        });
+        let Some((checkpointed, recipe)) = terminal_checkpoint(
+            &source,
+            &handle,
+            &snapshot,
+            || handle.observe_agent_process(),
+            paired,
+            execution_environment.as_ref(),
+            &mut relaunches,
+            relaunch_agents,
+        )?
+        else {
+            blockers.push(describe_upgrade_blocker(&source));
+            continue;
         };
+        source = checkpointed;
         if !relaunches.iter().any(|accepted| accepted.source == source) {
             tracing::info!(
                 terminal = %source.id,
@@ -3795,9 +3749,6 @@ fn prepare_upgrade_with_carry_policy(
                     .map_or("none", |(_, kind)| kind.label()),
                 "upgrade checkpoints a terminal"
             );
-        }
-        if let Some(execution) = execution_environment {
-            validate_terminal_upgrade_environment(&recipe, &execution)?;
         }
         apply_size(&mut options, snapshot.size, snapshot.theme);
         options.initially_visible = false;
@@ -3867,6 +3818,86 @@ fn prepare_upgrade_with_carry_policy(
     Ok(counts)
 }
 
+/// A Codex conversation checkpointed from its own terminal, which the update
+/// ends and restarts on the conversation's confirmed thread.
+pub(super) struct PairedCodex<'a> {
+    /// The Codex process the conversation was confirmed against.
+    pub selected: &'a crate::model::agent_recovery::AgentProcess,
+    pub native: &'a crate::chat::runtime::Handle,
+    pub chat: &'a crate::upgrade::handoff::Chat,
+}
+
+/// How the update restarts a terminal it ends, from what `view` found in it:
+/// the descriptor the successor restores and the launch that restarts it, or
+/// `None` when restarting would lose an active job. Preparing decides this on
+/// the terminal's stopped processes; an update's review predicts it on
+/// running ones, so the two refuse the same terminals. `current` observes the
+/// agent in the terminal's foreground, which only a paired Codex terminal
+/// needs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn terminal_checkpoint(
+    source: &TerminalSession,
+    handle: &TerminalHandle,
+    view: &impl crate::terminal::UpgradeView,
+    current: impl FnOnce() -> Option<crate::model::agent_recovery::AgentProcess>,
+    paired: Option<PairedCodex<'_>>,
+    execution: Option<&crate::terminal_ipc::ChatExecutionEnvironment>,
+    relaunches: &mut Vec<crate::terminal_ipc::UpgradeRelaunch>,
+    relaunch_agents: bool,
+) -> Result<Option<(TerminalSession, crate::model::LaunchRecipe)>, ProtocolError> {
+    let (source, recipe) = if let Some(PairedCodex {
+        selected,
+        native,
+        chat,
+    }) = paired
+    {
+        // Only the still-confirmed attachment can supply execution for
+        // the exact terminal descriptor already issued to its chat pane.
+        let current = current()
+            .ok_or_else(|| upgrade_error("The paired Codex source disappeared before upgrade"))?;
+        if native.is_completed() || !native.owns_work() {
+            return Err(upgrade_error(
+                "The paired Codex source lost its native attachment",
+            ));
+        }
+        // Restarting the agent alone would end whatever else its terminal
+        // runs, which nothing authorized.
+        if !view.only_agent_tree(current.pid) {
+            tracing::info!(
+                terminal = %source.id,
+                "upgrade blocked by jobs a paired Codex terminal runs beside its agent"
+            );
+            return Ok(None);
+        }
+        let recipe = super::chat::paired_upgrade_recipe(
+            selected,
+            &current,
+            &chat.launch,
+            native.confirmed_session_id().as_deref(),
+        )
+        .map_err(upgrade_error)?;
+        let source = super::chat::restored_terminal_source(
+            chat.source.terminal.as_ref().expect("validated pair"),
+            source,
+        )
+        .map_err(upgrade_error)?;
+        (source, recipe)
+    } else {
+        let mut source = source.clone();
+        source.resume_hint = view.hint().map(str::to_owned);
+        let Some(recipe) = upgrade_recipe(&source, handle, view, relaunches, relaunch_agents)
+            .map_err(upgrade_error)?
+        else {
+            return Ok(None);
+        };
+        (source, recipe)
+    };
+    if let Some(execution) = execution {
+        validate_terminal_upgrade_environment(&recipe, execution)?;
+    }
+    Ok(Some((source, recipe)))
+}
+
 /// The launch that restarts a frozen terminal in the next daemon, or `None`
 /// when that would lose an active job: a shell recipe alone cannot authorize
 /// losing an arbitrary running job, so only an agent's own relaunch, accepted
@@ -3874,7 +3905,7 @@ fn prepare_upgrade_with_carry_policy(
 fn upgrade_recipe(
     source: &TerminalSession,
     handle: &TerminalHandle,
-    snapshot: &crate::terminal::UpgradeSnapshot,
+    snapshot: &impl crate::terminal::UpgradeView,
     relaunches: &mut Vec<crate::terminal_ipc::UpgradeRelaunch>,
     relaunch_agents: bool,
 ) -> Result<Option<crate::model::LaunchRecipe>, String> {
@@ -3882,7 +3913,7 @@ fn upgrade_recipe(
         .resume_hint
         .as_deref()
         .and_then(crate::model::agent_recovery::recipe_from_hint);
-    if snapshot.active && exact.is_none() {
+    if snapshot.active() && exact.is_none() {
         let accepted = relaunch_agents
             .then(|| handle.observe_agent_process())
             .flatten()

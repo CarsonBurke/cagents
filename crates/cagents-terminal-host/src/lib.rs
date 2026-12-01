@@ -25,7 +25,6 @@ pub mod terminal {
     pub use worker::TerminalHandle;
     pub use worker::TerminalRetirement;
     pub use worker::TerminalStartError;
-    pub use worker::UpgradeSnapshot;
     pub use worker::WeakTerminalHandle;
     #[cfg(any(test, feature = "test-support"))]
     pub use worker::flush_archived_notices;
@@ -35,6 +34,7 @@ pub mod terminal {
         inspect as inspect_holder, inspect_current as inspect_current_holder,
     };
     pub use worker::{InputHandoffRefusal, InputSettling};
+    pub use worker::{UpgradePreview, UpgradeSnapshot, UpgradeView};
 }
 
 cagents::test_binary_setup!();
