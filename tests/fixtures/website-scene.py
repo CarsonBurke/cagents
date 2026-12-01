@@ -30,9 +30,9 @@ dates every file then. The board shows the pull requests within seconds.
 
     website-scene.py labels ROOT
 
-names the linked Claude Code accounts, after `cagents account link` has
-registered them, as a reader would in the Accounts page: LABELS gives each
-home's name. It edits the fixture's accounts.toml under its lock, as every
+names the Claude Code accounts, after `cagents account link` has registered
+the linked ones, as a reader would in the Accounts page: LABELS gives each
+linked home's name and SYSTEM_LABELS the provider's own login's. It edits the fixture's accounts.toml under its lock, as every
 window does, so `cagents ls` lists them by name rather than by key alone.
 
     website-scene.py automation ROOT PROJECT NAME
@@ -60,6 +60,7 @@ import re
 import os
 import subprocess
 import time
+import tomllib
 import zoneinfo
 
 DATA = Path(__file__).resolve().parent / "website-scene"
@@ -79,8 +80,10 @@ REPLIES = {
     ".claude": ("token-fix-reply.md", "token-fix-tools.jsonl"),
     "claude-work": ("empty-cart-reply.md", None),
 }
-# The names the reader gave the linked homes.
+# The names the reader gave the linked homes, and Claude Code's own login,
+# so every Claude Code account is named by its label in `cagents ls`.
 LABELS = {"claude-work": "Work", "claude-side": "Side project"}
+SYSTEM_LABELS = {"claude": "Personal"}
 CODEX = ("personal@example.test", 22, 35, 44 * 60, 3 * DAY + 22 * HOUR)
 # Long enough to see the turn arrive, short enough that it has finished, with
 # no interrupt in its history, before the scene hands it to a terminal.
@@ -245,10 +248,25 @@ def labels(root):
             named.add(home[1])
         if missing := sorted(homes.keys() - named):
             raise SystemExit(f"website-scene.py: link {', '.join(missing)} before naming it")
+        # The system accounts' names live in one table before the accounts.
+        head = tables[0]
+        section = re.search(r"(?ms)^\[system_labels\]\n(.*?)(?=^\[|\Z)", head)
+        names = {} if not section else {
+            key: value for key, value in
+            re.findall(r'(?m)^(\w+) = (".*")$', section[1])}
+        names.update({key: json.dumps(label) for key, label in SYSTEM_LABELS.items()})
+        table = "[system_labels]\n" + "".join(
+            f"{key} = {value}\n" for key, value in sorted(names.items())) + "\n"
+        if section:
+            head = head[:section.start()] + table + head[section.end():]
+        else:
+            head = head.rstrip("\n") + ("\n\n" if head.strip() else "") + table
+        tables[0] = head
         text = "".join(tables)
         revision = re.search(r"(?m)^revision = (\d+)$", text)
         text = (text[:revision.start(1)] + str(int(revision[1]) + 1) + text[revision.end(1):]
                 if revision else f"revision = 1\n{text}")
+        tomllib.loads(text)  # Refuse to write what no reader would take.
         temporary = path.with_name(f".accounts.toml.{os.getpid()}")
         try:
             descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
