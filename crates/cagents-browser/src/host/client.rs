@@ -214,8 +214,10 @@ wrap_render_handler! {
 
         // A drag carries Chromium's own drag data, which never passes the
         // system clipboard, and could drop what one pane's page holds into
-        // another's, an agent's included. So no drag leaves its page: it
-        // ends where it starts, as CEF ends a drag this refuses.
+        // another's, an agent's included. So every drag is refused as it
+        // starts, within a page too: CEF ends it and the page gets its
+        // `dragend`. Selecting by dragging is plain mouse input and still
+        // works.
         fn start_dragging(
             &self,
             _browser: Option<&mut Browser>,
