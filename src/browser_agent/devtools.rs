@@ -16,6 +16,11 @@
 //!   carries it without its NUL terminator.
 //! - [`Kind::Notice`]: from the window only, a [`Notice`] in JSON: which
 //!   DevTools target an agent's pane is.
+//! - [`Kind::Report`]: from the daemon only, a [`Report`] in JSON: which
+//!   panes an agent is connected to. The daemon sends none until the window
+//!   asks with [`Notice::Reports`], so a window that predates them, which
+//!   would end the relay at a frame of a kind it doesn't know, gets none;
+//!   a daemon that predates them ignores the notice.
 //!
 //! The daemon alone decides what an agent may reach; the window passes every
 //! message through and reports only the panes that run in an agent's profile.
@@ -35,6 +40,7 @@ pub const MAX_FRAME: usize = (64 << 20) + 1;
 pub enum Kind {
     Cdp,
     Notice,
+    Report,
 }
 
 impl Kind {
@@ -42,6 +48,7 @@ impl Kind {
         match self {
             Self::Cdp => 0,
             Self::Notice => 1,
+            Self::Report => 2,
         }
     }
 
@@ -49,6 +56,7 @@ impl Kind {
         match byte {
             0 => Some(Self::Cdp),
             1 => Some(Self::Notice),
+            2 => Some(Self::Report),
             _ => None,
         }
     }
@@ -64,6 +72,18 @@ pub enum Notice {
     Target { browser: BrowserId, target: String },
     /// Pane `browser` has no browser in the host any more.
     Gone { browser: BrowserId },
+    /// The window reads [`Report`]s: send them.
+    Reports,
+}
+
+/// What the daemon tells a window about its agents' panes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "report")]
+pub enum Report {
+    /// The window's panes on which an agent's DevTools connection has a
+    /// session now: every one, replacing what the last report said. A
+    /// window whose relay ends has none.
+    Connected { browsers: Vec<BrowserId> },
 }
 
 /// The five bytes that start a frame of `kind` whose body is `body` bytes.
@@ -89,6 +109,12 @@ pub fn write_frame(writer: &mut impl Write, kind: Kind, body: &[u8]) -> io::Resu
 pub fn write_notice(writer: &mut impl Write, notice: &Notice) -> io::Result<()> {
     let body = serde_json::to_vec(notice).map_err(io::Error::other)?;
     write_frame(writer, Kind::Notice, &body)
+}
+
+/// Writes a [`Report`] frame.
+pub fn write_report(writer: &mut impl Write, report: &Report) -> io::Result<()> {
+    let body = serde_json::to_vec(report).map_err(io::Error::other)?;
+    write_frame(writer, Kind::Report, &body)
 }
 
 /// The length and kind a frame's header gives, checked.
@@ -207,6 +233,25 @@ mod tests {
         );
         assert_eq!(serde_json::from_slice::<Notice>(&body).unwrap(), notice);
         assert_eq!(read_frame(&mut reader, &mut body).unwrap(), None);
+    }
+
+    #[test]
+    fn reports_round_trip() {
+        let report = Report::Connected {
+            browsers: vec![BrowserId::new()],
+        };
+        let mut stream = Vec::new();
+        write_report(&mut stream, &report).unwrap();
+        let mut body = Vec::new();
+        assert_eq!(
+            read_frame(&mut stream.as_slice(), &mut body).unwrap(),
+            Some(Kind::Report)
+        );
+        assert_eq!(serde_json::from_slice::<Report>(&body).unwrap(), report);
+        assert_eq!(
+            serde_json::to_string(&Notice::Reports).unwrap(),
+            r#"{"notice":"reports"}"#
+        );
     }
 
     #[test]

@@ -38,7 +38,10 @@ use serde_json::{Value, json, value::RawValue};
 use super::{endpoint::Grant, policy};
 use crate::{
     agent_execution::Lineage,
-    browser_agent::{BrowserAgent, BrowserControl, devtools::Notice},
+    browser_agent::{
+        BrowserAgent, BrowserControl,
+        devtools::{Notice, Report},
+    },
     model::{BrowserId, TerminalId},
 };
 
@@ -153,9 +156,19 @@ impl ClientLink {
     }
 }
 
+/// What the hub sends a window.
+#[derive(Debug)]
+pub(super) enum ToWindow {
+    /// A DevTools message for its browser.
+    Cdp(Vec<u8>),
+    /// Write the report in [`RelayLink::report`]: whichever is latest when
+    /// the writer gets to it.
+    Report,
+}
+
 /// The hub's end of a window's relay.
 pub(super) struct RelayLink {
-    pub(super) sender: SyncSender<Vec<u8>>,
+    pub(super) sender: SyncSender<ToWindow>,
     /// Ends the relay's socket, so both its threads stop.
     pub(super) end: Box<dyn Fn() + Send>,
     /// The bytes queued for the window.
@@ -163,6 +176,10 @@ pub(super) struct RelayLink {
     /// The messages queued for the window, given back as its writer takes
     /// each.
     pub(super) waiting: Budget,
+    /// The report the window is to be sent next, while a
+    /// [`ToWindow::Report`] for it is queued. A newer one replaces it, so
+    /// the queue holds one at most.
+    pub(super) report: Arc<std::sync::Mutex<Option<Report>>>,
 }
 
 /// Work the caller runs outside the hub's lock, then reports with
@@ -235,6 +252,12 @@ struct Relay {
     /// Its socket ended: its targets are being taken from the connections
     /// that saw them, and the browser is sent nothing more.
     gone: bool,
+    /// The window reads [`Report`]s.
+    reports: bool,
+    /// The panes agents are connected to, as last reported to the window.
+    reported: Vec<BrowserId>,
+    /// Sessions or panes changed since: the report may be out of date.
+    report_stale: bool,
 }
 
 struct Target {
@@ -420,6 +443,9 @@ impl Relay {
             ready: false,
             cleaning: 0,
             gone: false,
+            reports: false,
+            reported: Vec::new(),
+            report_stale: false,
         }
     }
 
@@ -466,7 +492,7 @@ impl Relay {
             self.link.waiting.give(1);
             return false;
         }
-        match self.link.sender.try_send(message) {
+        match self.link.sender.try_send(ToWindow::Cdp(message)) {
             Ok(()) => {
                 if let Some(asker) = asker {
                     *self.in_flight.entry(asker).or_default() += 1;
@@ -517,6 +543,7 @@ impl Relay {
             self.emulation.retain(|_, owner| *owner != id);
             removed.push((id, found));
         }
+        self.report_stale |= !removed.is_empty();
         // The browser may never answer what was waiting on them: their
         // answers, if any come, find no call and are dropped.
         self.forget_calls(|call| {
@@ -784,6 +811,61 @@ impl Hub {
             .collect()
     }
 
+    /// Tells each window that reads reports which of its panes agents are
+    /// connected to, when that changed. A person's own connection is not an
+    /// agent's. A report the window's queue can't take waits for the next
+    /// call.
+    pub(super) fn report(&mut self) {
+        for relay in self.relays.values_mut() {
+            if !relay.report_stale || !relay.reports || relay.gone {
+                continue;
+            }
+            let mut connected: Vec<BrowserId> = relay
+                .sessions
+                .values()
+                .filter(|session| {
+                    session.parent.is_none()
+                        && self
+                            .clients
+                            .get(&session.client)
+                            .is_some_and(|client| matches!(client.grant, Grant::Lineage { .. }))
+                })
+                .filter_map(|session| relay.panes.get(&session.target).copied())
+                .collect();
+            connected.sort_unstable();
+            connected.dedup();
+            if connected == relay.reported {
+                relay.report_stale = false;
+                continue;
+            }
+            let report = Report::Connected {
+                browsers: connected.clone(),
+            };
+            let mut pending = relay
+                .link
+                .report
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Queued as one of the hub's own messages, which the window must
+            // keep up with or lose its relay; one waiting is replaced.
+            let queued = pending.is_some()
+                || (relay.link.waiting.take(1, RELAY_QUEUE)
+                    && match relay.link.sender.try_send(ToWindow::Report) {
+                        Ok(()) => true,
+                        Err(_) => {
+                            relay.link.waiting.give(1);
+                            false
+                        }
+                    });
+            if queued {
+                *pending = Some(report);
+                drop(pending);
+                relay.reported = connected;
+                relay.report_stale = false;
+            }
+        }
+    }
+
     /// A [`Notice`] from relay `relay`'s window.
     pub(super) fn notice(&mut self, relay: RelayId, notice: Notice) {
         let Some(found) = self.relays.get_mut(&relay) else {
@@ -795,7 +877,9 @@ impl Hub {
                 found.panes.insert(target, browser);
             }
             Notice::Gone { browser } => found.panes.retain(|_, pane| *pane != browser),
+            Notice::Reports => found.reports = true,
         }
+        found.report_stale = true;
         self.refresh();
     }
 
@@ -1169,6 +1253,7 @@ impl Hub {
                 parent: None,
             },
         );
+        found.report_stale = true;
         if let Some(event) = event {
             self.answer(client, event);
         }
@@ -1207,7 +1292,7 @@ impl Hub {
                     return;
                 };
                 found.targets.remove(id);
-                found.panes.remove(id);
+                found.report_stale |= found.panes.remove(id).is_some();
                 found.emulation.remove(id);
                 self.refresh();
             }

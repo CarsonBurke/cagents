@@ -170,7 +170,7 @@ fn the_window_knows_owners_through_the_newest_model_or_edge() {
 
 #[test]
 fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
-    let agent = indicator("Ada", BrowserControl::Agent, AgentPages::Run);
+    let agent = indicator("Ada", BrowserControl::Agent, AgentPages::Run, false);
     assert_eq!(agent.chip, "Ada");
     assert!(
         agent
@@ -185,7 +185,7 @@ fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
             control: BrowserControl::Person,
         })
     );
-    let person = indicator("Ada", BrowserControl::Person, AgentPages::Run);
+    let person = indicator("Ada", BrowserControl::Person, AgentPages::Run, false);
     assert!(person.tip.contains("you took it over"));
     assert_eq!(
         person.action,
@@ -195,12 +195,32 @@ fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
             control: BrowserControl::Agent,
         })
     );
-    let ended = indicator("Ada", BrowserControl::Ended, AgentPages::Run);
+    let ended = indicator("Ada", BrowserControl::Ended, AgentPages::Run, false);
     assert_eq!(ended.action, None);
     assert!(ended.tip.contains("has ended"));
+    assert!(!agent.live, "an agent not connected shows no live dot");
+    let connected = indicator("Ada", BrowserControl::Agent, AgentPages::Run, true);
+    assert!(connected.live);
+    assert!(
+        connected
+            .tip
+            .starts_with("Ada opened this page and controls it. An agent is connected to it now.")
+    );
+    let take_over = connected.action.expect("Take over stays the action");
+    assert_eq!(take_over.label, "Take over");
+    assert_eq!(
+        take_over.name,
+        "Take over this page from Ada; an agent is connected to it now"
+    );
+    for control in [BrowserControl::Person, BrowserControl::Ended] {
+        assert!(
+            !indicator("Ada", control, AgentPages::Run, true).live,
+            "only a page the agent controls shows it connected"
+        );
+    }
     // The chip stays short; the tooltip keeps the whole name.
     let long = "a".repeat(INDICATOR_NAME + 5);
-    let shortened = indicator(&long, BrowserControl::Agent, AgentPages::Run);
+    let shortened = indicator(&long, BrowserControl::Agent, AgentPages::Run, false);
     assert_eq!(shortened.chip, format!("{}…", "a".repeat(INDICATOR_NAME)));
     assert!(shortened.tip.starts_with(&long));
 }
@@ -218,13 +238,13 @@ fn where_agents_pages_cannot_run_the_indicator_only_names_the_agent() {
         ),
     ] {
         for control in [BrowserControl::Agent, BrowserControl::Person] {
-            let shown = indicator("Ada", control, pages);
+            let shown = indicator("Ada", control, pages, false);
             assert_eq!(shown.chip, "Ada");
             assert_eq!(shown.action, None);
             assert_eq!(shown.tip, format!("Ada opened this page. {why}"));
         }
         assert!(
-            indicator("Ada", BrowserControl::Ended, pages)
+            indicator("Ada", BrowserControl::Ended, pages, false)
                 .tip
                 .contains("has ended")
         );
@@ -541,6 +561,7 @@ fn running_agent_page() -> (Cagents, CardId, BrowserId) {
             document: None,
             profile: profile(app.workspace_model.browser_agents[0].lineage),
             driven: true,
+            agent_connected: false,
         })),
     );
     drop(app.settle_browser_agents());
@@ -1041,4 +1062,15 @@ fn a_refused_take_over_is_asked_again_after_reconnecting() {
     assert!(app.browser_take_over_on_input(card).is_none());
     app.browser_agents.reconnected();
     assert!(app.browser_take_over_on_input(card).is_some());
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn the_chip_shows_an_agent_connected_while_its_engine_says_so() {
+    let (mut app, card, _) = running_agent_page();
+    assert!(!app.browser_agent_connected(card));
+    drop(app.handle_browser_event(card, crate::browser::BrowserEvent::AgentConnected(true)));
+    assert!(app.browser_agent_connected(card));
+    drop(app.handle_browser_event(card, crate::browser::BrowserEvent::AgentConnected(false)));
+    assert!(!app.browser_agent_connected(card));
 }

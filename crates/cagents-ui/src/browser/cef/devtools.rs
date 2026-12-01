@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::{
-    browser_agent::devtools::{self, Kind, Notice, PipeMessages},
+    browser_agent::devtools::{self, Kind, Notice, PipeMessages, Report},
     model::BrowserId,
 };
 
@@ -43,6 +43,10 @@ const RETRY_LAST: Duration = Duration::from_secs(30);
 pub(super) struct Relay {
     shared: Arc<Shared>,
 }
+
+/// Takes the panes an agent is connected to, each time the daemon says, and
+/// none once it is out of reach.
+pub(super) type OnConnected = Box<dyn Fn(Vec<BrowserId>) + Send>;
 
 struct Shared {
     /// What the client thread has to tell the daemon, in order.
@@ -68,7 +72,7 @@ impl Shared {
 impl Relay {
     /// Starts relaying `pipe`. `None`, and the pipe closed, if the thread
     /// can't start: agents then can't drive this host's panes.
-    pub(super) fn start(pipe: DevtoolsPipe) -> Option<Self> {
+    pub(super) fn start(pipe: DevtoolsPipe, connected: OnConnected) -> Option<Self> {
         let started = (|| -> io::Result<Self> {
             for fd in [&pipe.from_browser, &pipe.to_browser] {
                 nonblocking(fd)?;
@@ -87,7 +91,7 @@ impl Relay {
             let thread = shared.clone();
             std::thread::Builder::new()
                 .name("cagents-cef-devtools".into())
-                .spawn(move || Thread::new(pipe, thread).run())?;
+                .spawn(move || Thread::new(pipe, thread, connected).run())?;
             Ok(Self { shared })
         })();
         started
@@ -180,10 +184,13 @@ struct Thread {
     retry: Duration,
     /// Whether the last failure to reach the daemon was logged.
     quiet: bool,
+    connected: OnConnected,
+    /// The daemon said an agent is connected to some pane.
+    any_connected: bool,
 }
 
 impl Thread {
-    fn new(pipe: DevtoolsPipe, shared: Arc<Shared>) -> Self {
+    fn new(pipe: DevtoolsPipe, shared: Arc<Shared>, connected: OnConnected) -> Self {
         Self {
             pipe,
             shared,
@@ -195,6 +202,8 @@ impl Thread {
             retry_at: Instant::now(),
             retry: RETRY_FIRST,
             quiet: false,
+            connected,
+            any_connected: false,
         }
     }
 
@@ -246,6 +255,8 @@ impl Thread {
                         continue;
                     }
                 }
+                // Asked for once each daemon connects.
+                Notice::Reports => continue,
             }
             if let Some(link) = &mut self.link {
                 link.queue_notice(&notice);
@@ -265,6 +276,7 @@ impl Thread {
                     outbound: Vec::new(),
                     sent: 0,
                 };
+                link.queue_notice(&Notice::Reports);
                 for (browser, target) in &self.targets {
                     link.queue_notice(&Notice::Target {
                         browser: *browser,
@@ -303,6 +315,10 @@ impl Thread {
     /// browser until the daemon that connects next detaches them.
     fn disconnect(&mut self, error: Option<io::Error>) {
         if self.link.take().is_some() {
+            // No agent reaches a pane through a daemon out of reach.
+            if std::mem::take(&mut self.any_connected) {
+                (self.connected)(Vec::new());
+            }
             match error {
                 Some(error) => tracing::info!(%error, "the daemon's DevTools relay ended"),
                 None => tracing::info!("the daemon's DevTools relay ended"),
@@ -434,6 +450,18 @@ impl Thread {
                         "the daemon sent a notice",
                     )));
                 }
+                Ok(Some((Kind::Report, body, length))) => {
+                    match serde_json::from_slice::<Report>(body) {
+                        Ok(Report::Connected { browsers }) => {
+                            self.any_connected = !browsers.is_empty();
+                            (self.connected)(browsers);
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "ignored a malformed DevTools report")
+                        }
+                    }
+                    used += length;
+                }
                 Ok(None) => break,
                 Err(error) => return self.disconnect(Some(error)),
             }
@@ -523,6 +551,71 @@ fn write(fd: &OwnedFd, bytes: &[u8]) -> io::Result<Option<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A relay thread with a pipe for a browser and a socket for a daemon,
+    /// and what it said of the panes agents are connected to.
+    fn connected_relay() -> (Thread, UnixStream, Arc<Mutex<Vec<Vec<BrowserId>>>>) {
+        let pipe = || {
+            let mut fds = [0; 2];
+            // SAFETY: pipe2 fills both descriptors or fails.
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            // SAFETY: just created, owned by nothing else.
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        };
+        let ((from_browser, _), (_, to_browser)) = (pipe(), pipe());
+        // SAFETY: eventfd returns a new descriptor or -1.
+        let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(wake >= 0);
+        let shared = Arc::new(Shared {
+            notices: Mutex::new(Vec::new()),
+            stopped: AtomicBool::new(false),
+            // SAFETY: just created, owned by nothing else.
+            wake: unsafe { OwnedFd::from_raw_fd(wake) },
+        });
+        let said = Arc::<Mutex<Vec<Vec<BrowserId>>>>::default();
+        let heard = said.clone();
+        let mut thread = Thread::new(
+            DevtoolsPipe {
+                from_browser,
+                to_browser,
+            },
+            shared,
+            Box::new(move |browsers| heard.lock().unwrap().push(browsers)),
+        );
+        let (ours, daemon) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        thread.link = Some(Link {
+            socket: ours,
+            inbound: Vec::new(),
+            outbound: Vec::new(),
+            sent: 0,
+        });
+        (thread, daemon, said)
+    }
+
+    #[test]
+    fn panes_an_agent_is_connected_to_clear_when_the_daemon_goes() {
+        let (mut thread, mut daemon, said) = connected_relay();
+        let browser = BrowserId::new();
+        devtools::write_report(
+            &mut daemon,
+            &Report::Connected {
+                browsers: vec![browser],
+            },
+        )
+        .unwrap();
+        let mut buffer = vec![0; 4096];
+        thread.read_daemon(&mut buffer);
+        assert_eq!(*said.lock().unwrap(), [vec![browser]]);
+        drop(daemon);
+        thread.read_daemon(&mut buffer);
+        assert!(thread.link.is_none());
+        assert_eq!(
+            *said.lock().unwrap(),
+            [vec![browser], vec![]],
+            "no agent reaches a pane through a daemon that is gone"
+        );
+    }
 
     #[test]
     fn compacting_keeps_what_is_unsent() {

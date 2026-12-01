@@ -20,7 +20,7 @@ mod input;
 mod surface;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -182,6 +182,8 @@ struct Card {
     /// The agent's pane it is, which the daemon learns the DevTools target
     /// of; `None` for the person's.
     browser: Option<BrowserId>,
+    /// An agent's DevTools connection has a session on it.
+    connected: bool,
     /// The agent controls it. It stays open and shown to the browser while
     /// off screen, so the agent's page runs on, and opens no input method,
     /// dialog or prompt.
@@ -209,6 +211,17 @@ impl Card {
         });
         self.mailbox.mark_engine_gone();
         self.closed = true;
+    }
+
+    /// Says whether an agent is connected to it, when that changed.
+    fn set_connected(&mut self, connected: &HashSet<BrowserId>) {
+        let now = self
+            .browser
+            .is_some_and(|browser| connected.contains(&browser));
+        if now != self.connected {
+            self.connected = now;
+            self.events.semantic(BrowserEvent::AgentConnected(now));
+        }
     }
 
     fn lifecycle_changed(&self) {
@@ -242,6 +255,12 @@ struct Client {
     host: Option<host::Host>,
     /// The host's DevTools relay to the daemon, while the host runs.
     relay: Option<devtools::Relay>,
+    /// The panes an agent is connected to, as the running host's relay last
+    /// said, until this thread takes them. Each host's relay gets its own,
+    /// so one that is ending can't speak for the next.
+    reported: Arc<std::sync::Mutex<Option<Vec<BrowserId>>>>,
+    /// The panes an agent is connected to.
+    connected: HashSet<BrowserId>,
     presenter: Option<surface::Presenter>,
     panes: u64,
 }
@@ -255,12 +274,15 @@ impl Client {
             cards: Vec::new(),
             host: None,
             relay: None,
+            reported: Arc::default(),
+            connected: HashSet::new(),
             presenter: None,
             panes: 0,
         };
         loop {
             client.wake.clear();
             client.accept_registrations();
+            client.take_connected();
             client.serve_cards();
             client.read_host();
             client.read_compositor();
@@ -326,6 +348,7 @@ impl Client {
             restore,
             profile,
             browser,
+            connected: false,
             driven,
             hibernation_deferred: false,
             pane: None,
@@ -334,8 +357,10 @@ impl Client {
             _teardown: teardown,
             closed: false,
         });
-        if self.cards[self.cards.len() - 1].wants_browser() {
-            self.open(self.cards.len() - 1);
+        let last = self.cards.len() - 1;
+        self.cards[last].set_connected(&self.connected);
+        if self.cards[last].wants_browser() {
+            self.open(last);
         }
     }
 
@@ -365,7 +390,19 @@ impl Client {
             let devtools = !crate::device::is_remote();
             let (host, pipe) = host::Host::spawn(presenter.formats()?, devtools)?;
             self.host = Some(host);
-            self.relay = pipe.and_then(devtools::Relay::start);
+            self.reported = Arc::default();
+            let (reported, wake) = (self.reported.clone(), self.wake.clone());
+            self.relay = pipe.and_then(|pipe| {
+                devtools::Relay::start(
+                    pipe,
+                    Box::new(move |browsers| {
+                        *reported
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(browsers);
+                        wake.wake();
+                    }),
+                )
+            });
         }
         let surface = presenter.surface(
             shared,
@@ -737,6 +774,27 @@ impl Client {
         }
     }
 
+    /// Tells each agent's pane whether an agent is connected to it now, when
+    /// the relay said anything new.
+    fn take_connected(&mut self) {
+        let Some(browsers) = self
+            .reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        self.set_connected(browsers.into_iter().collect());
+    }
+
+    fn set_connected(&mut self, connected: HashSet<BrowserId>) {
+        self.connected = connected;
+        for card in &mut self.cards {
+            card.set_connected(&self.connected);
+        }
+    }
+
     /// Every open pane fails; the next one to open starts a new host.
     fn host_gone(&mut self, reason: String) {
         if let Some(mut host) = self.host.take() {
@@ -744,6 +802,8 @@ impl Client {
         }
         // The daemon sees the relay end, and every target with it.
         self.relay = None;
+        self.reported = Arc::default();
+        self.set_connected(HashSet::new());
         for card in &mut self.cards {
             if card.pane.take().is_some() {
                 card.surface = None;

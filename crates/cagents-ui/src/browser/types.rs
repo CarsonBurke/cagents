@@ -351,6 +351,8 @@ pub enum BrowserEvent {
         scheme: String,
         popup: bool,
     },
+    /// Whether an agent's DevTools connection is on the page now.
+    AgentConnected(bool),
     Error(BrowserError),
     Crashed {
         reason: String,

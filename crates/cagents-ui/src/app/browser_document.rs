@@ -723,6 +723,7 @@ mod tests {
                 document: None,
                 profile: None,
                 driven: false,
+                agent_connected: false,
             })),
         );
         let opened = Arc::default();

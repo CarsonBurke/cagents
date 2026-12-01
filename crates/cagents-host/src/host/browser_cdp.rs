@@ -54,9 +54,32 @@ pub(in crate::host) struct Bridge {
     authorities: Mutex<HashMap<Grant, Authority>>,
 }
 
+/// The hub, held. Letting go tells windows of any change in which of their
+/// panes agents are connected to, whatever the holder did.
+struct HubGuard<'a>(MutexGuard<'a, Hub>);
+
+impl std::ops::Deref for HubGuard<'_> {
+    type Target = Hub;
+    fn deref(&self) -> &Hub {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for HubGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Hub {
+        &mut self.0
+    }
+}
+
+impl Drop for HubGuard<'_> {
+    fn drop(&mut self) {
+        self.0.report();
+    }
+}
+
 impl Bridge {
-    fn hub(&self) -> MutexGuard<'_, Hub> {
-        self.hub.lock().unwrap_or_else(|p| p.into_inner())
+    fn hub(&self) -> HubGuard<'_> {
+        HubGuard(self.hub.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// Asks for the hub's owners to be read again, as after an edit that
