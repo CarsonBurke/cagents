@@ -388,16 +388,10 @@ impl Client {
                 hidden: card.hidden(),
                 focused: card.focused,
                 profile: card.profile.clone(),
+                driven: card.driven,
             },
             fds,
         );
-        // The host takes an agent's pane as driven until told otherwise.
-        if card.profile.is_some() && !card.driven {
-            host.send(Request::SetDriven {
-                pane,
-                driven: false,
-            });
-        }
         card.pane = Some(pane);
         // Requests from a browser the card had before can't be answered.
         card.requests.clear();

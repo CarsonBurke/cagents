@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -242,6 +242,11 @@ pub enum Request {
         /// person's. See [`crate::agent`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<crate::agent::Profile>,
+        /// Whether its agent drives it from the start, as
+        /// [`Request::SetDriven`] says later; only a pane in an agent's
+        /// profile is. Known before the browser exists, so its first page
+        /// loads as the one who has it should see it.
+        driven: bool,
     },
     Navigate {
         pane: PaneId,
@@ -654,6 +659,7 @@ mod tests {
             profile: Some(
                 crate::agent::Profile::new("0b8f3a52-5f0c-4a8e-9d7e-2c1f6a3b4d5e").unwrap(),
             ),
+            driven: false,
         };
         let text = serde_json::to_string(&request).unwrap();
         assert!(text.starts_with(r#"{"type":"open""#), "{text}");
