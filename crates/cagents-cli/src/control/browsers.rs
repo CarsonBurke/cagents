@@ -70,6 +70,18 @@ pub(super) fn execute(
                 data: json!({ "browser": pane }),
             })
         }
+        BrowserCommand::Endpoint => {
+            let url = match client.browser(Request::Endpoint).map_err(refusal)? {
+                Reply::Endpoint(url) => url,
+                reply => return Err(unexpected(reply)),
+            };
+            // Printed alone, so `BU_CDP_WS=$(cagents browser endpoint)` works.
+            Ok(CommandOutput {
+                command: "browser.endpoint",
+                human: url.clone(),
+                data: json!({ "url": url }),
+            })
+        }
     }
 }
 

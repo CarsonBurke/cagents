@@ -207,12 +207,15 @@ impl Presenter {
     }
 
     /// Creates a pane's child surface of the window `shared` belongs to, at
-    /// the place `position` keeps.
+    /// the place `position` keeps. One that isn't `visible` maps no frame
+    /// until shown: an agent's pane runs off screen, where no widget has
+    /// placed it.
     pub(super) fn surface(
         &self,
         shared: SharedWayland,
         placement: SurfacePlacement,
         position: Arc<SubsurfacePosition>,
+        visible: bool,
     ) -> Result<PaneSurface, String> {
         if shared.display != self.display {
             return Err("CEF browser panes must all be on one display".into());
@@ -249,7 +252,7 @@ impl Presenter {
             position,
             latched_destination: None,
             latched_source: None,
-            visible: true,
+            visible,
             _shared: shared,
         };
         pane.position.attach(pane.subsurface.clone());

@@ -9463,3 +9463,82 @@ fn a_codex_agent_s_launch_names_its_approval_and_sandbox() {
         ["--ask-for-approval", "on-request"]
     );
 }
+
+/// A session the person limits stops driving browser panes: its open CDP
+/// connection closes, though limiting its permission mode edits nothing the
+/// bridge would otherwise be woken by.
+#[test]
+fn limiting_a_sessions_permission_mode_closes_its_browser_connections() {
+    if isolated("limiting_a_sessions_permission_mode_closes_its_browser_connections").is_some() {
+        return;
+    }
+    use crate::{browser_agent, terminal_ipc::ClientRequest};
+    use tungstenite::{Message, client::IntoClientRequest};
+    let (host, mut request, _) = fixture();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("bypassPermissions".into());
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let authority = agent_authority(&host, accepted.agent.id);
+    let client = 77;
+    terminals::authenticate(&host, client, &authority).unwrap();
+    let endpoint = ClientRequest::Browser(browser_agent::Request::Endpoint);
+    terminals::admit(&host, client, &endpoint).unwrap();
+    let browser_agent::Reply::Endpoint(url) =
+        crate::host::workspace::browser(&host, client, browser_agent::Request::Endpoint).unwrap()
+    else {
+        panic!("no endpoint");
+    };
+    let request = url.as_str().into_client_request().unwrap();
+    let address = format!(
+        "{}:{}",
+        request.uri().host().unwrap(),
+        request.uri().port_u16().unwrap()
+    );
+    let stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let (mut socket, _) = tungstenite::client(request, stream).unwrap();
+    socket
+        .send(Message::text(r#"{"id":1,"method":"Target.getTargets"}"#))
+        .unwrap();
+    assert!(
+        socket
+            .read()
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("targetInfos")
+    );
+
+    // The person sets the session's mode as the app does.
+    let (agent, _) = status(&host, &Authority::default(), accepted.agent.id).unwrap();
+    let handle = host
+        .lock()
+        .unwrap()
+        .chats
+        .get(&agent.session.as_ref().unwrap().id())
+        .unwrap()
+        .handle
+        .clone();
+    let limited = Instant::now();
+    handle
+        .command(Command::SetPermissionMode {
+            mode: "manual".into(),
+        })
+        .unwrap();
+    let reason = loop {
+        match socket.read() {
+            Ok(Message::Close(frame)) => break frame.map(|frame| frame.reason.to_string()),
+            Ok(_) => continue,
+            Err(error) => panic!("the connection stayed open or broke: {error}"),
+        }
+    };
+    let reason = reason.unwrap_or_default();
+    assert!(reason.contains("approvals are now limited"), "{reason}");
+    assert!(limited.elapsed() < Duration::from_secs(5));
+    assert!(!terminals::may_drive_browsers(&host, &authority));
+}

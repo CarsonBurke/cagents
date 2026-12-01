@@ -1715,6 +1715,32 @@ fn validate_cleanup_source(
     Ok(())
 }
 
+/// The socket a window's browser relay sends after its request, in a
+/// descriptor frame of its own.
+fn take_relay_socket(stream: Option<&UnixStream>) -> Result<UnixStream, ProtocolError> {
+    let refused =
+        |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    let stream = stream
+        .ok_or_else(|| refused("A browser relay is handed over on a local connection".into()))?;
+    let ((), descriptors) = crate::descriptor_frame::receive_json_with_fds_until::<()>(
+        stream,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        crate::browser_agent::RELAY_FRAME,
+        1,
+        crate::descriptor_frame::FrameByteOrder::LittleEndian,
+    )
+    .map_err(|error| {
+        refused(format!(
+            "The browser relay's socket did not arrive: {error}"
+        ))
+    })?;
+    let socket = descriptors
+        .into_iter()
+        .next()
+        .ok_or_else(|| refused("The browser relay sent no socket".into()))?;
+    Ok(UnixStream::from(socket))
+}
+
 fn process_admitted_request(
     host: &SharedHost,
     client_id: ClientId,
@@ -2645,6 +2671,16 @@ fn process_admitted_request(
             let moved = super::workspace::move_pane(host, client_id, pane, destination, operation)?;
             crate::daemon::wake();
             Ok((ServerResponse::PaneMoved(moved), Vec::new(), false))
+        }
+        ClientRequest::Browser(crate::browser_agent::Request::Relay) => {
+            let socket = take_relay_socket(stream)?;
+            super::browser_cdp::relay(host, socket)
+                .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, true))?;
+            Ok((
+                ServerResponse::Browser(crate::browser_agent::Reply::Relaying),
+                Vec::new(),
+                false,
+            ))
         }
         ClientRequest::Browser(request) => {
             let reply = super::workspace::browser(host, client_id, request)?;

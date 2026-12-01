@@ -514,6 +514,58 @@ impl Cagents {
         }
     }
 
+    /// Whether agent pane `card`'s agent controls it now, rather than the
+    /// person.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn browser_driven(&self, card: CardId) -> bool {
+        self.card_browser_agent(card)
+            .is_some_and(|agent| agent.control == BrowserControl::Agent)
+    }
+
+    /// The open cards whose agents drive their pages.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn driven_browser_cards(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open())
+            .filter_map(|card| match &card.kind {
+                CardKind::Browser(session) => Some((card.id, session.id)),
+                _ => None,
+            })
+            .filter(|(_, browser)| {
+                self.browser_agent(*browser)
+                    .is_some_and(|agent| agent.control == BrowserControl::Agent)
+            })
+            .map(|(card, _)| card)
+    }
+
+    /// Tells each agent pane's engine whether its agent controls it now.
+    /// Answers whether any changed.
+    #[cfg(feature = "integrated-browser")]
+    fn settle_driven_browsers(&mut self) -> bool {
+        let driven: Vec<(CardId, bool)> = self
+            .cards
+            .iter()
+            .filter_map(|(card, runtime)| match runtime {
+                CardRuntime::Browser(browser) if browser.profile.is_some() => {
+                    let driven = self.browser_driven(*card);
+                    (driven != browser.driven).then_some((*card, driven))
+                }
+                _ => None,
+            })
+            .collect();
+        for (card, driven) in &driven {
+            if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(card) {
+                browser.driven = *driven;
+                if let Err(error) = browser.handle.set_driven(*driven) {
+                    tracing::debug!(?card, %error, "could not tell a browser pane who controls it");
+                }
+            }
+        }
+        !driven.is_empty()
+    }
+
     /// The tab title of an agent's browser pane: its agent's name with what
     /// the pane is, as a delegated agent's tab carries its name.
     pub(super) fn browser_agent_title(&self, browser: BrowserId) -> Option<&str> {
@@ -828,7 +880,7 @@ impl Cagents {
             self.remember_agents_browsers(&agents);
             self.browser_agents.seen = agents;
             #[cfg(feature = "integrated-browser")]
-            if self.reopen_agent_pages() {
+            if self.reopen_agent_pages() | self.settle_driven_browsers() {
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             tasks.push(self.sync_chrome());

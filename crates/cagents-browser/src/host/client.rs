@@ -39,10 +39,15 @@ wrap_app! {
     impl App {
         fn on_before_command_line_processing(
             &self,
-            _process_type: Option<&CefStringUtf16>,
+            process_type: Option<&CefStringUtf16>,
             command_line: Option<&mut CommandLine>,
         ) {
             let Some(command_line) = command_line else { return };
+            // Only the browser process, whose type is empty, serves DevTools.
+            let browser = process_type.is_none_or(|kind| kind.to_string().is_empty());
+            if browser && crate::devtools::take_pipe() {
+                command_line.append_switch(Some(&CefString::from(crate::devtools::SWITCH)));
+            }
             for (name, value) in SWITCHES {
                 let name = CefString::from(*name);
                 match value {
@@ -491,6 +496,81 @@ wrap_frame_handler! {
     }
 }
 
+wrap_dialog_handler! {
+    struct DialogBuilder {
+        pane: Pane,
+    }
+
+    impl DialogHandler {
+        fn on_file_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _mode: FileDialogMode,
+            _title: Option<&CefString>,
+            _default_file_path: Option<&CefString>,
+            _accept_filters: Option<&mut CefStringList>,
+            _accept_extensions: Option<&mut CefStringList>,
+            _accept_descriptions: Option<&mut CefStringList>,
+            callback: Option<&mut FileDialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            // An agent opens no dialog on the person's desktop. One that
+            // wants a page's file chooser intercepts it over DevTools, and
+            // then this is never asked.
+            if !host::driven(self.pane.0) {
+                return 0;
+            }
+            eprintln!("cagents-browser: cancelled a file dialog in a pane an agent drives");
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            1
+        }
+    }
+}
+
+wrap_permission_handler! {
+    struct PermissionBuilder {
+        pane: Pane,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _requesting_origin: Option<&CefString>,
+            _requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            if !host::driven(self.pane.0) {
+                return 0;
+            }
+            // An agent's page gets no camera, microphone or screen.
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            _requesting_origin: Option<&CefString>,
+            _requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            if !host::driven(self.pane.0) {
+                return 0;
+            }
+            if let Some(callback) = callback {
+                callback.cont(PermissionRequestResult::DENY);
+            }
+            1
+        }
+    }
+}
+
 /// A field's bounds from a focus message: four integers after its two flags.
 fn field_bounds(arguments: &ListValue) -> Option<Rect> {
     (arguments.size() >= 6 && (2..6).all(|index| arguments.get_type(index) == ValueType::INT)).then(
@@ -512,6 +592,8 @@ wrap_client! {
         display: DisplayHandler,
         request: RequestHandler,
         frame: FrameHandler,
+        dialog: DialogHandler,
+        permission: PermissionHandler,
     }
 
     impl Client {
@@ -521,6 +603,8 @@ wrap_client! {
         fn display_handler(&self) -> Option<DisplayHandler> { Some(self.display.clone()) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(self.request.clone()) }
         fn frame_handler(&self) -> Option<FrameHandler> { Some(self.frame.clone()) }
+        fn dialog_handler(&self) -> Option<DialogHandler> { Some(self.dialog.clone()) }
+        fn permission_handler(&self) -> Option<PermissionHandler> { Some(self.permission.clone()) }
 
         fn on_process_message_received(
             &self,
@@ -570,5 +654,7 @@ pub fn client(pane: PaneId, agent: bool) -> Client {
         DisplayBuilder::new(pane),
         RequestBuilder::new(pane),
         FrameBuilder::new(pane),
+        DialogBuilder::new(pane),
+        PermissionBuilder::new(pane),
     )
 }

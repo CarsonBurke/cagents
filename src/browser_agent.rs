@@ -44,8 +44,12 @@
 //!   closed says so.
 //! - An open or a popup carries a URL of at most [`MAX_URL_LENGTH`] bytes.
 //!
-//! Driving a pane over the DevTools protocol comes later; these records are
-//! what it will authorize against.
+//! Agents drive the panes they control over the DevTools protocol through
+//! `cagents browser endpoint`, which these records authorize: see
+//! [`devtools`] for how a window's browser reaches the daemon, and the
+//! daemon's `browser_cdp` for what an agent reaches.
+
+pub mod devtools;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -66,6 +70,10 @@ pub const MAX_AGENT_BROWSERS: usize = 24;
 /// is saved in the pane and sent to every window, so a page too large for
 /// this is served over http instead of packed into a `data:` URL.
 pub const MAX_URL_LENGTH: usize = 8 * 1024;
+
+/// The bound on the descriptor frame that follows a [`Request::Relay`],
+/// which carries `()` and the socket.
+pub const RELAY_FRAME: usize = 64;
 
 /// The page an agent's pane opens when it names none.
 pub const BLANK_PAGE: &str = "about:blank";
@@ -144,6 +152,16 @@ pub enum Request {
         browser: BrowserId,
         control: BrowserControl,
     },
+    /// A one-use URL of the daemon's CDP endpoint, reaching the panes the
+    /// caller controls. An agent session needs Full access, as for
+    /// [`Request::Open`]; the person's reaches every agent's pane.
+    Endpoint,
+    /// The person's window hands the daemon its end of the socket its
+    /// browser host's DevTools pipe is relayed over: see [`devtools`]. The
+    /// request frame is followed at once by a descriptor frame carrying the
+    /// socket, and answered [`Reply::Relaying`]. It replaces the window's
+    /// earlier socket, if any. Sent only by the person's window.
+    Relay,
 }
 
 /// An agent browser pane as a reply describes it.
@@ -170,6 +188,11 @@ pub enum Reply {
     Closed(BrowserPane),
     /// The pane under its new control.
     Controlled(BrowserPane),
+    /// A `ws://127.0.0.1:PORT/devtools/browser/TOKEN` URL that admits one
+    /// connection within a minute.
+    Endpoint(String),
+    /// The daemon took the socket a [`Request::Relay`] carried.
+    Relaying,
 }
 
 /// Why an agent's pane may not load `url`, if it may not. Agent panes load
@@ -311,6 +334,8 @@ mod tests {
                 browser,
                 control: BrowserControl::Person,
             },
+            Request::Endpoint,
+            Request::Relay,
         ] {
             let request = ClientRequest::Browser(request);
             let bytes = postcard::to_allocvec(&request).unwrap();

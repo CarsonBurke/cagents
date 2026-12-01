@@ -730,6 +730,12 @@ pub enum BrowserCommand {
         /// Browser ID or unique prefix, as `browser list` prints it.
         id: String,
     },
+    /// Print a one-use Chrome DevTools Protocol WebSocket URL reaching the
+    /// browser panes this session controls, for a CDP client such as
+    /// browser-harness: `BU_CDP_WS=$(cagents browser endpoint) browser-harness`.
+    /// The URL admits one connection within a minute; mint a new one for
+    /// each run rather than saving it. Needs full permissions.
+    Endpoint,
 }
 
 /// A `--project` value: a path, made absolute, or the name of an open

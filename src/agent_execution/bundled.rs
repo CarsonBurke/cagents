@@ -32,6 +32,8 @@ const BUNDLED: &[&str] = &[
     "5fd8a5c805a26f532980370eb0a42f9fa06f5faa8421c4035a10c18a2af8bb2a",
     "5480b4acaf7fdc4884abaab4bbceb3465859d5b993b8af14a3b21ab02349e2bf",
     "e05a572452f157e3addfbf78eb8333e28a1c3830638f0e566d02617e0ca23d38",
+    "ced1bf0581de6fb603c760cd32a1b3558a00268134d2e64be23118d3b591361b",
+    "b46e789d825f5b1c652340d78f3ff74611f2aa992560da82a1021a53a2f793c6",
 ];
 
 /// Recognized copies of the retired cagents-agents skill, used only for cleanup.

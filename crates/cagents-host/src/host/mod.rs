@@ -12,6 +12,7 @@ mod activity;
 mod agent_console_capacity_contract;
 mod agent_execution;
 mod automations;
+mod browser_cdp;
 mod chat;
 mod client;
 mod control_gate;

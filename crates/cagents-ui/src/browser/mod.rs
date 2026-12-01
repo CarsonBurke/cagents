@@ -44,6 +44,17 @@ pub use widget::BrowserWidget;
 /// The profile an agent's pane runs in, apart from the person's.
 pub use cagents_browser::agent::Profile;
 
+/// An agent's pane, as the engine opens it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPane {
+    /// The agent's profile, apart from the person's.
+    pub profile: Profile,
+    /// Which pane of the model it is, as the daemon names it to the agent.
+    pub browser: crate::model::BrowserId,
+    /// Whether the agent controls it now, rather than the person.
+    pub driven: bool,
+}
+
 /// Why an agent's pane doesn't load under an engine without profiles,
 /// such as Servo, which is also integrated.
 pub const AGENT_ENGINE_NEEDED: &str = "This browser engine can't open agents' pages";

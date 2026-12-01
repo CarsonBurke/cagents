@@ -23,6 +23,7 @@ use crate::{
     },
     host::{
         agent_execution::{self as execution, terminals},
+        browser_cdp,
         model::browser_owners::{Closed, Closer, Opening, Owner},
         state::{ClientId, SharedHost},
     },
@@ -106,7 +107,82 @@ pub(in crate::host) fn browser(
             }
             set_control(host, browser, control).map(Reply::Controlled)
         }
+        // The window hands its socket over with the request, which the
+        // connection's handler takes before this would see it.
+        Request::Relay => Err(refused(
+            "A browser relay is handed over with its socket, from the person's window",
+        )),
+        Request::Endpoint => {
+            let grant = match caller {
+                Some((lineage, session)) => browser_cdp::Grant::Lineage { lineage, session },
+                None => browser_cdp::Grant::Person,
+            };
+            let authority = caller.and_then(|_| {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agent_client_authorities
+                    .get(&origin)
+                    .cloned()
+            });
+            browser_cdp::mint(host, grant, authority)
+                .map(Reply::Endpoint)
+                .map_err(unavailable)
+        }
     }
+}
+
+/// Opens a pane at `url` beside `session` for `lineage`, as
+/// `Target.createTarget` asks, answering the pane's browser.
+pub(in crate::host) fn open_browser_for(
+    host: &SharedHost,
+    lineage: Lineage,
+    session: crate::model::TerminalId,
+    url: Url,
+) -> Result<BrowserId, String> {
+    // No window applied the edit, so every window learns of it.
+    let origin = super::super::agent_execution::EXECUTION_CLIENT;
+    open(
+        host,
+        origin,
+        Beside::Session(lineage, session),
+        url,
+        uuid::Uuid::new_v4(),
+    )
+    .map(|pane| pane.browser)
+    .map_err(|error| error.message)
+}
+
+/// Closes `browser` as `lineage` would, or as the person, as
+/// `Target.closeTarget` asks.
+pub(in crate::host) fn close_browser_for(
+    host: &SharedHost,
+    lineage: Option<Lineage>,
+    browser: BrowserId,
+) -> Result<(), String> {
+    let origin = super::super::agent_execution::EXECUTION_CLIENT;
+    close(host, origin, lineage, browser)
+        .map(|_| ())
+        .map_err(|error| error.message)
+}
+
+/// Every agent pane the model lists, and who controls it.
+pub(in crate::host) fn browser_agents(
+    host: &SharedHost,
+) -> Result<Vec<crate::browser_agent::BrowserAgent>, ProtocolError> {
+    with_registry(host, |registry| {
+        registry
+            .browser_owners()
+            .map(|owners| owners.into_iter().map(|owner| owner.agent).collect())
+    })
+}
+
+/// Whether a session of `lineage` still lives, as its panes' ending reads
+/// it.
+pub(in crate::host) fn lineage_live(
+    host: &SharedHost,
+    lineage: Lineage,
+) -> Result<bool, ProtocolError> {
+    with_registry(host, |registry| registry.lineage_live(lineage))
 }
 
 /// Where a new pane opens and whose it is.
@@ -466,6 +542,18 @@ fn set_control(
     after.agent.control = control;
     let pane = describe(&model, &after).ok_or_else(|| unknown(browser))?;
     if before.agent.control != control {
+        // The agents driving a pane the person took over are detached before
+        // the person is told it is theirs.
+        if control == BrowserControl::Person {
+            let bridge = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .browser_cdp
+                .clone();
+            if let Some(bridge) = bridge {
+                bridge.taken_over(browser);
+            }
+        }
         // Publishes the new control.
         execution::announce(host, &registry);
     }

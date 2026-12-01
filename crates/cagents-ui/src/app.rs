@@ -5935,6 +5935,8 @@ struct BrowserRuntime {
     document: Option<Box<browser_document::BrowserDocument>>,
     /// The agent profile the page runs in, or `None` for the person's.
     profile: Option<crate::browser::Profile>,
+    /// Its agent controls it, as the engine was last told.
+    driven: bool,
 }
 
 enum CardRuntime {
@@ -9010,6 +9012,7 @@ impl Cagents {
             match spawn_browser(
                 &session,
                 None,
+                false,
                 true,
                 effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                 Some(factory),
@@ -11013,6 +11016,7 @@ impl Cagents {
                 match spawn_browser(
                     &session,
                     profile,
+                    self.browser_driven(card),
                     exposure == Exposure::Visible,
                     effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                     Some(factory),
@@ -12330,6 +12334,13 @@ impl Cagents {
                 }
             }
         }
+        // A page its agent drives keeps running wherever the pane is, as the
+        // band beside the screen does.
+        #[cfg(feature = "integrated-browser")]
+        prefetch.extend(
+            self.driven_browser_cards()
+                .filter(|card| !visible.contains(card)),
+        );
         // The pane the workspace switcher previews is on screen there,
         // whichever workspace holds it.
         if let Some(card) = self.chrome_ui.workspace_switcher_preview {
@@ -12454,6 +12465,7 @@ impl Cagents {
                         match spawn_browser(
                             &session,
                             profile,
+                            self.browser_driven(card),
                             visible.contains(&card),
                             effective_surface_scale(
                                 self.window_scale_factor,
@@ -21881,6 +21893,7 @@ fn pull_request_dialog_focus_id() -> widget::Id {
 fn spawn_browser(
     session: &BrowserSession,
     profile: Option<crate::browser::Profile>,
+    driven: bool,
     visible: bool,
     scale_factor: f32,
     fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
@@ -21895,9 +21908,16 @@ fn spawn_browser(
         scale_factor: scale_factor.max(0.01),
         viewport: PhysicalViewport::new(1280, 800),
     };
-    BrowserHandle::spawn(restore, profile.clone(), visible, fallback)
+    let driven = driven && profile.is_some();
+    let agent = profile.clone().map(|profile| crate::browser::AgentPane {
+        profile,
+        browser: session.id,
+        driven,
+    });
+    BrowserHandle::spawn(restore, agent, visible, fallback)
         .map(|handle| BrowserRuntime {
             profile,
+            driven,
             progress_phase: 0.0,
             address_focused: false,
             address_error: false,

@@ -8,6 +8,7 @@
 //! on the loop's thread.
 
 mod client;
+mod devtools;
 mod host;
 mod profiles;
 mod render;
@@ -50,6 +51,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Before CEF starts: its command line asks for the pipe.
+    devtools::take_pipe();
     match run(&args, &mut app, &channel) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

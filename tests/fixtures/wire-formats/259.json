@@ -4686,6 +4686,16 @@
               "Container": "cagents::browser_agent::BrowserPane"
             }
           }
+        ],
+        [
+          "Endpoint",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "Relaying",
+          "Unit"
         ]
       ]
     },
@@ -4758,6 +4768,14 @@
               ]
             ]
           }
+        ],
+        [
+          "Endpoint",
+          "Unit"
+        ],
+        [
+          "Relay",
+          "Unit"
         ]
       ]
     },

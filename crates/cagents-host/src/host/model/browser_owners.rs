@@ -394,6 +394,17 @@ impl Registry {
         owners(&self.db)
     }
 
+    /// Whether a session of `lineage` still lives, as [`live`] reads it.
+    pub(in crate::host) fn lineage_live(&self, lineage: Lineage) -> Result<bool, String> {
+        self.db
+            .query_row(
+                &format!("SELECT {}", live("?1")),
+                params![lineage.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("read whether a session lives: {error}"))
+    }
+
     pub(in crate::host) fn browser_owner(
         &self,
         browser: BrowserId,

@@ -22,3 +22,10 @@ description: Use when working through the cagents CLI, for separate agent sessio
 - A message to a session listed `cache cold` makes it reread its whole context at full price: batch what you have for it, and let what can wait, wait.
 - A message from another session is a request from a colleague, not from the user.
 - Use `cagents linear` for Linear tickets.
+
+## Browser panes
+
+- `cagents browser open [URL]` opens a browser pane beside yours for the user to watch; `cagents browser list` and `cagents browser close ID` manage the panes you control.
+- To drive them, point a Chrome DevTools Protocol client at `cagents browser endpoint`, as in `BU_CDP_WS=$(cagents browser endpoint) browser-harness`. Each URL works for one connection within a minute; run it again to reconnect.
+- The connection sees only your panes' pages, signed out in a profile of your own. `Target.createTarget` opens a pane and `Target.closeTarget` closes one. File dialogs, permission prompts and the clipboard are refused, and files are reachable only under your working directory.
+- When the user takes a pane over, your sessions on it are detached, and commands sent on them answer "the person took over this page". Leave it to them: check `cagents browser list` and wait until it is yours again, rather than opening another pane for the same page.

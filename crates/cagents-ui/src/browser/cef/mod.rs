@@ -14,6 +14,7 @@
 //! Chromium opens a page's file dialogs itself. Touch, popups as panes and
 //! hibernation's restored history come in later phases of #5557.
 
+mod devtools;
 mod host;
 mod input;
 mod surface;
@@ -32,8 +33,10 @@ use cosmic::iced::mouse::Interaction;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use url::Url;
 
+use crate::{browser_agent::devtools::Notice, model::BrowserId};
+
 use super::{
-    BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
+    AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
     BrowserRestoreState, DelegateRequest, DelegateRequestId, InputMethodState, PhysicalViewport,
     SurfacePlacement,
     fallback::WaylandSubsurfaceFactory,
@@ -54,7 +57,7 @@ pub(crate) fn selected() -> bool {
 const HOST_GONE: &str = "The browser host stopped unexpectedly";
 
 struct ClientThread {
-    registrations: Sender<(Registration, Option<Profile>)>,
+    registrations: Sender<(Registration, Option<AgentPane>)>,
     wake: Arc<Wake>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -76,10 +79,10 @@ fn lock_registry() -> std::sync::MutexGuard<'static, Registry> {
 }
 
 /// Hands a pane to the client thread, starting it with the first pane. An
-/// agent's pane names its `profile`, which keeps it apart from the person's.
+/// agent's pane names its profile, which keeps it apart from the person's.
 pub(crate) fn register(
     registration: Registration,
-    profile: Option<Profile>,
+    agent: Option<AgentPane>,
 ) -> Result<(), BrowserError> {
     let mut slot = lock_registry();
     if slot.shutting_down {
@@ -105,7 +108,7 @@ pub(crate) fn register(
     }
     let live = slot.live.as_ref().ok_or(BrowserError::ThreadStopped)?;
     live.registrations
-        .send((registration, profile))
+        .send((registration, agent))
         .map_err(|_| BrowserError::ThreadStopped)?;
     live.wake.wake();
     Ok(())
@@ -176,6 +179,16 @@ struct Card {
     placement: SurfacePlacement,
     /// The agent profile its browsers run in; `None` for the person's.
     profile: Option<Profile>,
+    /// The agent's pane it is, which the daemon learns the DevTools target
+    /// of; `None` for the person's.
+    browser: Option<BrowserId>,
+    /// The agent controls it. It stays open and shown to the browser while
+    /// off screen, so the agent's page runs on, and opens no input method,
+    /// dialog or prompt.
+    driven: bool,
+    /// The window let it hibernate while it was driven; it does once the
+    /// agent lets go.
+    hibernation_deferred: bool,
     /// The pane the host has a browser for, if any. Each browser the card
     /// opens gets a new one, so events for one it closed are ignored.
     pane: Option<PaneId>,
@@ -203,6 +216,17 @@ impl Card {
             .semantic(BrowserEvent::LifecycleChanged(self.lifecycle.state()));
     }
 
+    /// Whether the browser runs as hidden: off screen, and no agent drives
+    /// it.
+    fn hidden(&self) -> bool {
+        !self.visible && !self.driven
+    }
+
+    /// Whether the card wants a browser in the host.
+    fn wants_browser(&self) -> bool {
+        self.visible || self.driven
+    }
+
     fn publish_history(&self) {
         self.events.semantic(BrowserEvent::HistoryChanged {
             entries: self.restore.history.clone(),
@@ -212,22 +236,25 @@ impl Card {
 }
 
 struct Client {
-    registrations: Option<Receiver<(Registration, Option<Profile>)>>,
+    registrations: Option<Receiver<(Registration, Option<AgentPane>)>>,
     wake: Arc<Wake>,
     cards: Vec<Card>,
     host: Option<host::Host>,
+    /// The host's DevTools relay to the daemon, while the host runs.
+    relay: Option<devtools::Relay>,
     presenter: Option<surface::Presenter>,
     panes: u64,
 }
 
 impl Client {
-    fn run(registrations: Receiver<(Registration, Option<Profile>)>, wake: Arc<Wake>) {
+    fn run(registrations: Receiver<(Registration, Option<AgentPane>)>, wake: Arc<Wake>) {
         crate::runtime_state::enter_browser_engine_thread();
         let mut client = Client {
             registrations: Some(registrations),
             wake,
             cards: Vec::new(),
             host: None,
+            relay: None,
             presenter: None,
             panes: 0,
         };
@@ -256,7 +283,7 @@ impl Client {
                 return;
             };
             match registrations.try_recv() {
-                Ok((registration, profile)) => self.register(registration, profile),
+                Ok((registration, agent)) => self.register(registration, agent),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
                     // The process is ending: every pane closes.
@@ -270,7 +297,7 @@ impl Client {
         }
     }
 
-    fn register(&mut self, registration: Registration, profile: Option<Profile>) {
+    fn register(&mut self, registration: Registration, agent: Option<AgentPane>) {
         let Registration {
             mailbox,
             events,
@@ -280,6 +307,10 @@ impl Client {
             teardown,
         } = registration;
         let restore = restore.normalized();
+        let (profile, browser, driven) = match agent {
+            Some(agent) => (Some(agent.profile), Some(agent.browser), agent.driven),
+            None => (None, None, false),
+        };
         let wake = self.wake.clone();
         mailbox.set_waker(Waker(Box::new(move || wake.wake())));
         self.cards.push(Card {
@@ -294,13 +325,16 @@ impl Client {
             placement: SurfacePlacement::unclipped(restore.viewport, restore.scale_factor),
             restore,
             profile,
+            browser,
+            driven,
+            hibernation_deferred: false,
             pane: None,
             requests: HashMap::new(),
             surface: None,
             _teardown: teardown,
             closed: false,
         });
-        if visible {
+        if self.cards[self.cards.len() - 1].wants_browser() {
             self.open(self.cards.len() - 1);
         }
     }
@@ -326,9 +360,19 @@ impl Client {
         }
         let presenter = self.presenter.as_ref().ok_or("no presenter")?;
         if self.host.is_none() {
-            self.host = Some(host::Host::spawn(presenter.formats()?)?);
+            // A window that shows another device's daemon can't hand it a
+            // socket, so its agents drive no pane of this one.
+            let devtools = !crate::device::is_remote();
+            let (host, pipe) = host::Host::spawn(presenter.formats()?, devtools)?;
+            self.host = Some(host);
+            self.relay = pipe.and_then(devtools::Relay::start);
         }
-        let surface = presenter.surface(shared, card.placement, card.mailbox.position().clone())?;
+        let surface = presenter.surface(
+            shared,
+            card.placement,
+            card.mailbox.position().clone(),
+            card.visible,
+        )?;
         self.panes += 1;
         let pane = PaneId(self.panes);
         let card = &mut self.cards[index];
@@ -341,12 +385,19 @@ impl Client {
                 url,
                 size: size(card.restore.viewport),
                 scale: card.restore.scale_factor,
-                hidden: !card.visible,
+                hidden: card.hidden(),
                 focused: card.focused,
                 profile: card.profile.clone(),
             },
             fds,
         );
+        // The host takes an agent's pane as driven until told otherwise.
+        if card.profile.is_some() && !card.driven {
+            host.send(Request::SetDriven {
+                pane,
+                driven: false,
+            });
+        }
         card.pane = Some(pane);
         // Requests from a browser the card had before can't be answered.
         card.requests.clear();
@@ -368,6 +419,7 @@ impl Client {
             if let Some(host) = &mut self.host {
                 host.send(Request::Close { pane });
             }
+            gone(self.relay.as_ref(), card);
             // A closed browser has no text field for an input method, and
             // its pointer shape goes with it.
             card.events.semantic(BrowserEvent::InputMethod(None));
@@ -574,14 +626,15 @@ impl Client {
                             index: index_in_pool,
                         });
                     }
-                    self.send(index, |pane| Request::SetHidden {
-                        pane,
-                        hidden: !visible,
-                    });
+                    let hidden = self.cards[index].hidden();
+                    self.send(index, |pane| Request::SetHidden { pane, hidden });
                 } else if visible {
                     self.restore(index);
                 }
             }
+        }
+        if let Some(driven) = commands.driven {
+            self.set_driven(index, driven);
         }
         if let Some(focused) = commands.focused {
             self.cards[index].focused = focused;
@@ -596,9 +649,41 @@ impl Client {
         }
     }
 
-    /// Closes the card's browser while keeping where it was, to reopen.
+    /// Whether the agent controls card `index`, as the window says.
+    fn set_driven(&mut self, index: usize, driven: bool) {
+        let card = &mut self.cards[index];
+        if card.browser.is_none() || card.driven == driven {
+            return;
+        }
+        card.driven = driven;
+        if driven {
+            // An input method open for the person's typing goes; the
+            // agent's focus opens none.
+            card.events.semantic(BrowserEvent::InputMethod(None));
+        }
+        if card.pane.is_none() {
+            if driven {
+                self.restore(index);
+            }
+            return;
+        }
+        let hidden = card.hidden();
+        self.send(index, |pane| Request::SetDriven { pane, driven });
+        self.send(index, |pane| Request::SetHidden { pane, hidden });
+        let card = &mut self.cards[index];
+        if !driven && std::mem::take(&mut card.hibernation_deferred) && !card.visible {
+            self.hibernate(index);
+        }
+    }
+
+    /// Closes the card's browser while keeping where it was, to reopen. One
+    /// an agent drives stays open until the agent lets go.
     fn hibernate(&mut self, index: usize) {
         if self.cards[index].pane.is_none() {
+            return;
+        }
+        if self.cards[index].driven {
+            self.cards[index].hibernation_deferred = true;
             return;
         }
         if self.cards[index].lifecycle.begin_hibernation().is_ok() {
@@ -612,7 +697,8 @@ impl Client {
 
     fn restore(&mut self, index: usize) {
         let card = &mut self.cards[index];
-        if card.pane.is_some() || !card.visible {
+        card.hibernation_deferred = false;
+        if card.pane.is_some() || !card.wants_browser() {
             return;
         }
         if card.lifecycle.state() == BrowserLifecycle::Hibernated {
@@ -657,6 +743,8 @@ impl Client {
         if let Some(mut host) = self.host.take() {
             host.kill();
         }
+        // The daemon sees the relay end, and every target with it.
+        self.relay = None;
         for card in &mut self.cards {
             if card.pane.take().is_some() {
                 card.surface = None;
@@ -810,6 +898,11 @@ impl Client {
                 card.events
                     .semantic(BrowserEvent::CursorChanged(input::interaction(cursor)));
             }
+            // The agent's focus opens no input method on the person's
+            // desktop.
+            Event::TextInput { .. } if card.driven => {
+                card.events.semantic(BrowserEvent::InputMethod(None));
+            }
             Event::TextInput { caret, secure, .. } => {
                 card.events
                     .semantic(BrowserEvent::InputMethod(caret.map(|caret| {
@@ -866,9 +959,15 @@ impl Client {
                 card.events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::NewWindow { url }));
             }
+            Event::Target { target, .. } => {
+                if let (Some(relay), Some(browser)) = (&self.relay, card.browser) {
+                    relay.notice(Notice::Target { browser, target });
+                }
+            }
             Event::Terminated { reason, .. } => {
                 // The browser outlives its page's process; close it too.
                 close = card.pane.take();
+                gone(self.relay.as_ref(), card);
                 card.surface = None;
                 card.fault(reason);
             }
@@ -876,6 +975,7 @@ impl Client {
                 // A browser the card closed is no longer its pane, so this
                 // is one the page closed itself.
                 card.pane = None;
+                gone(self.relay.as_ref(), card);
                 card.surface = None;
                 card.events.semantic(BrowserEvent::InputMethod(None));
                 card.events
@@ -941,6 +1041,7 @@ impl Client {
                     // has just turned down, so later frames would be too.
                     let card = &mut self.cards[index];
                     let close = card.pane.take();
+                    gone(self.relay.as_ref(), card);
                     card.surface = None;
                     card.fault("The desktop can't show this browser's frames.".to_owned());
                     if let (Some(pane), Some(host)) = (close, &mut self.host) {
@@ -1069,6 +1170,13 @@ impl Client {
                 tracing::debug!(%error, "reading the compositor's events");
             }
         }
+    }
+}
+
+/// Tells the daemon that agent pane `card` has no browser in the host now.
+fn gone(relay: Option<&devtools::Relay>, card: &Card) {
+    if let (Some(relay), Some(browser)) = (relay, card.browser) {
+        relay.notice(Notice::Gone { browser });
     }
 }
 

@@ -722,6 +722,7 @@ mod tests {
                 load_state: None,
                 document: None,
                 profile: None,
+                driven: false,
             })),
         );
         let opened = Arc::default();

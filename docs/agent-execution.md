@@ -363,8 +363,40 @@ project, also removes its record. For ten minutes afterwards,
 again, and an agent's close of a pane the person closed says the person
 closed it. A pane reopened from history belongs to the person.
 
-Agents cannot yet drive a pane's page, for example over the DevTools
-protocol; for now an agent opens and closes panes for the person to see.
+An agent drives its panes over the Chrome DevTools Protocol.
+`cagents browser endpoint` prints a loopback WebSocket URL for a CDP client,
+as in `BU_CDP_WS=$(cagents browser endpoint) browser-harness`. Each URL is
+good for one connection within a minute of minting, and needs Full
+permission. The daemon serves it on 127.0.0.1, takes connections only from
+its own user's processes, and refuses one that names a web origin, so
+neither a page nor another user on the machine can reach it.
+
+The connection is a browser session that sees only the pages of the panes
+its caller controls, as `cagents browser list` reports them, with their
+frames and workers; the person's own pages and other agents' panes are
+neither listed nor reachable. Run by the person, it sees every agent's
+panes. `Target.createTarget` opens a pane as `cagents browser open` does and
+answers with its target once the page starts, and `Target.closeTarget`
+closes one. Other commands to the browser itself are refused, as are page
+commands that reach past the page: the clipboard, including the Paste key,
+the paste shortcuts and the middle click; download settings; and
+files outside the working directory of the session the URL was minted for,
+which `DOM.setFileInputFiles` may otherwise give a page. One session at a
+time may set a page's emulation. Text a page copies goes only to the
+system clipboard, never to the browser's own, so a page an agent drives
+cannot paste what the person or another agent copied in theirs.
+
+While an agent controls a pane, connected or not, the pane keeps running
+off screen rather than hibernating, so its page is there to drive. It takes
+no input method, and refuses file choosers, permission prompts and clipboard
+writes. When the person takes it over, every agent session on it is
+detached at once, commands sent on those sessions answer "Session with given
+id not found: the person took over this page", and the page shows again
+once it is handed back. A pane taken over stays in the
+agent's profile, and scripts its page already runs keep running, so the
+person should not sign in to their own accounts in it. When the lineage
+ends, its unused endpoint URLs stop working and its connections close, as do
+a session's within a second of the person limiting its approvals.
 
 ## Reading your channel
 
