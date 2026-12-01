@@ -11,14 +11,16 @@ omitted, and the terminal description announces a capped view.
 Review mode lets assistive technology navigate the visible text without typing
 into the child process. Nothing is painted for it, and the grid uses the whole
 card. Assistive focus on the terminal node, an assistive text selection in it, or
-its **Review visible terminal** button, which exists only in the accessibility
-tree, enters review. Both the outgoing and incoming terminal suppress PTY
-focus-report escape sequences during that handoff. In review mode arrow keys move
-an assistive caret; Shift extends its selection. Other typing, chords, IME, paste,
-and mouse input are consumed locally. The terminal's description says that typing
-is blocked. The same button, then labelled **Return to terminal input**, or
-Escape exits review and restores ordinary focus reports; the release of Escape and other
-consumed keys is also withheld from the child.
+its **Review visible terminal** button enters review. The button's accessible
+extents are the card's top padding, so flat review finds it on its own line
+above the first row, while mouse review over the text still reads the terminal.
+Both the outgoing and incoming terminal suppress PTY focus-report escape
+sequences during that handoff. In review mode arrow keys move an assistive
+caret; Shift extends its selection. Other typing, chords, IME, paste, and mouse
+input are consumed locally. The terminal's description says that typing is
+blocked. The same button, then labelled **Return to terminal input**, or Escape
+exits review and restores ordinary focus reports; the release of Escape and
+other consumed keys is also withheld from the child.
 The app retains that barrier across card focus changes and unmounting, including
 repeats of a key still held when review ends.
 Outside review, ordinary terminal input retains its existing behavior.
@@ -47,9 +49,9 @@ scripts/probe-terminal-accessibility --pid OWNED_UI_PID --select-first-character
 The probe requires the current user's explicit PID and visits only that app's
 subtree. It never sends keyboard input. Confirm the terminal role, card name,
 focus, text interface, capped content, and cursor/selection values. Then use Orca
-on the owned fixture: navigate visible text, enter and exit review, try arrows,
-chords, and paste while the fixture records child input, and confirm no bytes
-arrive during review. Check ordinary typing afterward, resize, rapid output with
+on the owned fixture: navigate visible text, enter and exit review through the
+button with flat review, try arrows, chords, and paste while the fixture records
+child input, and confirm no bytes arrive during review. Check ordinary typing afterward, resize, rapid output with
 a final quiet frame, card migration, and unmount. Stop the owned fixture and its
 private daemon/compositor. If AT-SPI registration or Orca is unavailable, record
 that limitation; do not claim a completed native screen-reader acceptance.

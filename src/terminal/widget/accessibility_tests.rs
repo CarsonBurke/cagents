@@ -578,7 +578,7 @@ fn review_is_reached_only_through_assistive_technology_and_reserves_no_grid_spac
         false,
     );
     let mut tree = Tree::new(&widget as &dyn Widget<Message, Theme, Renderer>);
-    // The top-right corner is terminal output, never a review toggle.
+    // Where the button used to be painted, a press no longer toggles review.
     for event in [
         mouse::Event::ButtonPressed(IcedMouseButton::Left),
         mouse::Event::ButtonReleased(IcedMouseButton::Left),
@@ -603,16 +603,16 @@ fn review_is_reached_only_through_assistive_technology_and_reserves_no_grid_spac
         .and_then(|node| node.node().bounds())
         .unwrap();
     assert_eq!(first_row.y0, f64::from(DEFAULT_PADDING));
+    // The unpainted control keeps on-screen extents for flat and mouse
+    // review, confined to the padding above the first row.
     let control = published
         .children()
         .iter()
         .find(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
+        .and_then(|node| node.node().bounds())
         .unwrap();
-    assert_eq!(
-        control.node().bounds(),
-        None,
-        "the review control is not painted"
-    );
+    assert_eq!((control.y0, control.y1), (0.0, first_row.y0));
+    assert_eq!((control.x0, control.x1), (0.0, 640.0));
     assert_eq!(
         click_review(&mut widget, &mut tree, &renderer),
         vec![Message::Review(true)]
