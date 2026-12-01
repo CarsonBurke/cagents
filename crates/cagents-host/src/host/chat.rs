@@ -4811,9 +4811,10 @@ fn recover_account(
     let id = replacement.id;
     // The checks above prove the candidate replaces the source, so it joins the
     // source's lineage, unless another of its sessions runs, before its
-    // provider can delegate as anything else.
-    if let Ok(registry) = super::agent_execution::registry(host) {
-        registry
+    // provider can delegate as anything else. Its pane sees it starting until
+    // `start` below has made it resident or failed.
+    let _succession = if let Ok(registry) = super::agent_execution::registry(host) {
+        let succession = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .succeed(
@@ -4830,7 +4831,10 @@ fn recover_account(
                 },
             )
             .map_err(unavailable)?;
-    }
+        Some(succession)
+    } else {
+        None
+    };
     // Automatic requests hold the exclusive daemon control gate. Consume
     // the source reservation before starting its successor, whose exact
     // conversation ID intentionally matches it.
@@ -5548,17 +5552,21 @@ fn prepare_resume(
     session.proof = None;
     session.terminal = None;
     // The old owner's close is proved, so the reopened conversation
-    // takes over its lineage, unless another of its sessions runs.
+    // takes over its lineage, unless another of its sessions runs. The
+    // client starts it in a later request, which refuses it if its pane
+    // has moved on (`pane_start::validate_known_allocation`).
     if let Ok(registry) = super::agent_execution::registry(host) {
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .succeed(session.id, predecessor, root, |members| {
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .any_other_live(members, predecessor)
-            })
-            .map_err(retryable_unavailable)?;
+        drop(
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .succeed(session.id, predecessor, root, |members| {
+                    host.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .any_other_live(members, predecessor)
+                })
+                .map_err(retryable_unavailable)?,
+        );
     }
     Ok(session)
 }
@@ -6410,9 +6418,10 @@ fn process_inner(
             let _handing_off = HandingOff(host, terminal_id);
             // Teardown is proved, so the terminal takes over the chat's lineage
             // and whatever agents it started, unless another of its sessions runs.
+            // Its pane sees it starting until its spawn below is resident.
             owners.require_current(host, &closing)?;
-            if let Some(registry) = &registry {
-                registry
+            let _succession = if let Some(registry) = &registry {
+                let succession = registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .succeed(
@@ -6429,7 +6438,10 @@ fn process_inner(
                         },
                     )
                     .map_err(unavailable)?;
-            }
+                Some(succession)
+            } else {
+                None
+            };
             owners.require_current(host, &closing)?;
             let (descriptor, replacement_worker) = super::state::spawn_handoff_terminal(
                 host,

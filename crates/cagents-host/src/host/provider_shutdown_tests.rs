@@ -1178,11 +1178,13 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
         ..successor.clone()
     };
     let registry = agent_execution::registry(&host).unwrap();
-    registry
-        .lock()
-        .unwrap()
-        .succeed(successor.id, session.id, None, |_| false)
-        .unwrap();
+    drop(
+        registry
+            .lock()
+            .unwrap()
+            .succeed(successor.id, session.id, None, |_| false)
+            .unwrap(),
+    );
     publish_restart_fixture(&host, &unrelated);
     assert!(
         !agent_execution::follow_restart(&host, &unrelated),
@@ -1219,11 +1221,13 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
         id: TerminalId::new(),
         ..successor.clone()
     };
-    registry
-        .lock()
-        .unwrap()
-        .succeed(again.id, successor.id, None, |_| false)
-        .unwrap();
+    drop(
+        registry
+            .lock()
+            .unwrap()
+            .succeed(again.id, successor.id, None, |_| false)
+            .unwrap(),
+    );
     publish_restart_fixture(&host, &again);
     assert!(agent_execution::follow_restart(&host, &again));
 
@@ -1865,9 +1869,11 @@ fn a_stopped_chat_with_resident_history_can_adopt_a_running_successor() {
         id: TerminalId::new(),
         ..source.clone()
     };
-    registry
-        .succeed(successor.id, source.id, None, |_| false)
-        .unwrap();
+    drop(
+        registry
+            .succeed(successor.id, source.id, None, |_| false)
+            .unwrap(),
+    );
     let mut state = HostState::new(proof);
     state.install_model(registry);
     let reader = quiet_chat_transport(directory.path(), TransportSpec::History);
@@ -1936,9 +1942,11 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
     registry
         .stop_agent_process(&HostedSession::Chat(previous.clone()), 4)
         .unwrap();
-    registry
-        .succeed(successor.id, previous.id, None, |_| false)
-        .unwrap();
+    drop(
+        registry
+            .succeed(successor.id, previous.id, None, |_| false)
+            .unwrap(),
+    );
 
     let handle = fixture_chat(
         directory.path(),

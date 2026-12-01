@@ -776,12 +776,14 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         }
     };
     let follow = |current, previous| {
-        registry(&host)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .succeed(current, previous, None, |_| false)
-            .unwrap();
+        drop(
+            registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .succeed(current, previous, None, |_| false)
+                .unwrap(),
+        );
     };
     let old = TerminalId::new();
     follow(successor, old);

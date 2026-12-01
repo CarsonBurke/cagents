@@ -329,24 +329,28 @@ pub(super) fn prepare_resume(
     successor.id = TerminalId::new();
     successor.proof = None;
     successor.terminal = None;
+    // The client starts the successor in a later request, which refuses it
+    // if its pane has moved on (`pane_start::validate_known_allocation`).
     if let Ok(registry) = super::super::agent_execution::registry(host) {
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .succeed(
-                successor.id,
-                source.id,
-                source
-                    .terminal
-                    .as_ref()
-                    .and_then(|terminal| terminal.recovery_origin),
-                |members| {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .any_other_live(members, source.id)
-                },
-            )
-            .map_err(unavailable)?;
+        drop(
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .succeed(
+                    successor.id,
+                    source.id,
+                    source
+                        .terminal
+                        .as_ref()
+                        .and_then(|terminal| terminal.recovery_origin),
+                    |members| {
+                        host.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .any_other_live(members, source.id)
+                    },
+                )
+                .map_err(unavailable)?,
+        );
     }
     Ok(Some(successor))
 }

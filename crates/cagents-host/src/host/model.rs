@@ -61,7 +61,8 @@ mod native_actor_retirement;
 mod pane_chat_starts;
 pub(super) use native_actor::NativeActorEvent;
 pub(super) use native_actor_retirement::{NativeActorOwnership, NativeActorRetirement};
-pub(super) use pane_chat_starts::Binding as PaneChatBinding;
+pub(crate) use pane_chat_starts::Succession;
+pub(super) use pane_chat_starts::{Binding as PaneChatBinding, successor_starting};
 mod navigation;
 mod project_order;
 #[cfg(test)]

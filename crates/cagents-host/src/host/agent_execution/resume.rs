@@ -2046,11 +2046,13 @@ mod tests {
 
         // Another control request prepared a successor after discovery.
         let next = TerminalId::new();
-        store
-            .lock()
-            .unwrap()
-            .succeed(next, session.id, None, |_| false)
-            .unwrap();
+        drop(
+            store
+                .lock()
+                .unwrap()
+                .succeed(next, session.id, None, |_| false)
+                .unwrap(),
+        );
         assert!(
             resume_for_boot(&host, stopped, source, succession)
                 .unwrap()

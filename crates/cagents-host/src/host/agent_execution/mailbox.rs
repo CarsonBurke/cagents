@@ -2406,7 +2406,10 @@ mod tests {
         let original: TerminalId = "face0000-0000-4000-8000-000000000001".parse().unwrap();
         let other = bind(&mut store, &request, id);
         assert_eq!(
-            store.succeed(id, original, None, |_| false).unwrap(),
+            store
+                .succeed(id, original, None, |_| false)
+                .unwrap()
+                .lineage,
             Lineage(original)
         );
         request.name = Some("face0000-0000".into());
@@ -2469,7 +2472,7 @@ mod tests {
 
         {
             let mut registry = crate::host::model::Registry::at(&path).unwrap();
-            registry.succeed(next, first, None, |_| false).unwrap();
+            drop(registry.succeed(next, first, None, |_| false).unwrap());
             registry.post_message(&message).unwrap();
             assert_eq!(
                 registry.deliver_messages(&[message.id], first, 0).unwrap(),

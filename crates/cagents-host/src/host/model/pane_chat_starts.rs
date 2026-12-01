@@ -12,6 +12,71 @@ pub(in crate::host) struct Binding {
     pub current: TerminalId,
 }
 
+/// Successors that [`Registry::succeed`] has recorded, with the count of
+/// requests holding each. Typed succession makes a successor its pane's current
+/// allocation before that successor starts, and in that gap nothing else shows
+/// it starting: it is not resident and has no holder yet. A pane whose current
+/// allocation is not its first-send candidate may be replaced only when none of
+/// its allocations is listed here, resident or retained.
+///
+/// The gap is in-process: a successor's start that outlives its request, as
+/// after a prepared resume, is a separate request that checks its allocation
+/// is still current under the workspace writer (`validate_known_allocation`),
+/// so a replaced pane refuses it. A new daemon therefore starts with none.
+static STARTING_SUCCESSORS: std::sync::Mutex<std::collections::BTreeMap<TerminalId, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A successor recorded by [`Registry::succeed`] that has not started yet.
+/// Hold it until the successor is resident, or until this request will not
+/// start it; until then its pane treats it as starting.
+#[must_use = "a successor is starting until this is dropped"]
+pub(crate) struct Succession {
+    pub lineage: crate::agent_execution::Lineage,
+    successor: TerminalId,
+}
+
+impl Succession {
+    /// Listed before the succession can commit, so a reader that sees the
+    /// successor as its pane's allocation also sees it starting.
+    pub(super) fn begin(successor: TerminalId) -> Self {
+        *STARTING_SUCCESSORS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(successor)
+            .or_default() += 1;
+        Self {
+            lineage: crate::agent_execution::Lineage(successor),
+            successor,
+        }
+    }
+}
+
+impl Drop for Succession {
+    fn drop(&mut self) {
+        let mut starting = STARTING_SUCCESSORS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let std::collections::btree_map::Entry::Occupied(mut entry) =
+            starting.entry(self.successor)
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
+/// Whether a request still holds `allocation`'s [`Succession`]. Check this
+/// before residency: a successor leaves this list only once it is resident or
+/// will not start, so the reverse order could miss it between the two.
+pub(in crate::host) fn successor_starting(allocation: TerminalId) -> bool {
+    STARTING_SUCCESSORS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&allocation)
+}
+
 pub(in crate::host) struct StartView {
     pub identity: Uuid,
     pub view: Option<crate::workspace_model::views::View>,
@@ -67,6 +132,27 @@ impl Registry {
             })
         })
         .transpose()
+    }
+
+    /// Every allocation `pane` has held: its first-send candidates and each
+    /// typed successor, the current one included.
+    pub(in crate::host) fn pane_chat_allocations(
+        &self,
+        pane: CardId,
+    ) -> Result<Vec<TerminalId>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT allocation FROM pane_chat_allocations WHERE pane=?1")
+            .map_err(|error| error.to_string())?;
+        statement
+            .query_map([pane.to_string()], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?
+            .map(|raw| {
+                raw.map_err(|error| error.to_string())?
+                    .parse()
+                    .map_err(|_| "Stored pane allocation is invalid".to_owned())
+            })
+            .collect()
     }
 
     pub(in crate::host) fn pane_chat_allocation(
@@ -310,15 +396,19 @@ mod tests {
 
         let typed = TerminalId::new();
         let later = TerminalId::new();
-        registry
-            .succeed(typed, successor.id, None, |_| false)
-            .unwrap();
-        registry.succeed(later, typed, None, |_| false).unwrap();
-        registry
-            .succeed(typed, successor.id, None, |_| {
-                unreachable!("already registered")
-            })
-            .unwrap();
+        drop(
+            registry
+                .succeed(typed, successor.id, None, |_| false)
+                .unwrap(),
+        );
+        drop(registry.succeed(later, typed, None, |_| false).unwrap());
+        drop(
+            registry
+                .succeed(typed, successor.id, None, |_| {
+                    unreachable!("already registered")
+                })
+                .unwrap(),
+        );
         assert_eq!(
             registry.pane_chat_allocation(source.id).unwrap(),
             Some(later)
@@ -379,6 +469,39 @@ mod tests {
     }
 
     #[test]
+    fn a_successor_is_starting_from_before_its_pane_moves_on_until_released() {
+        let (_directory, mut registry, card, source) = fixture();
+        let successor = TerminalId::new();
+        let mut listed_before_commit = false;
+        let succession = registry
+            .succeed(successor, source.id, None, |_| {
+                listed_before_commit = successor_starting(successor);
+                false
+            })
+            .unwrap();
+        assert!(listed_before_commit);
+        assert_eq!(
+            registry.pane_chat_start(card).unwrap().unwrap().current,
+            successor
+        );
+        assert!(successor_starting(successor));
+        assert!(
+            registry
+                .succeed(TerminalId::new(), source.id, None, |_| false)
+                .is_err(),
+            "a retry cannot replace a successor that may still start"
+        );
+        drop(succession);
+        assert!(!successor_starting(successor));
+        let retry = TerminalId::new();
+        drop(registry.succeed(retry, source.id, None, |_| false).unwrap());
+        assert_eq!(
+            registry.pane_chat_start(card).unwrap().unwrap().current,
+            retry
+        );
+    }
+
+    #[test]
     fn allocation_conflict_rolls_back_the_typed_successor_and_keeps_both_panes() {
         let (_directory, mut registry, card, source) = fixture();
         let other_card = CardId::new();
@@ -395,6 +518,10 @@ mod tests {
                 .is_err()
         );
         assert!(registry.session_lineage(other.id).unwrap().is_none());
+        assert!(
+            !successor_starting(other.id),
+            "a refused succession is not starting"
+        );
         assert_eq!(
             registry.pane_chat_start(card).unwrap().unwrap().current,
             source.id
