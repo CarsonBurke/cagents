@@ -39,6 +39,11 @@
 # scripts and pastes it on the page, copies the page's text and pastes it in
 # that frame, then copies the text of the frame its parent reached into and
 # pastes it on the page. Each paste should show what was copied last.
+# `selection`, after `live /selection` in a 1600x1000 window, takes the page
+# over from bea and, as the person, middle-clicks and drags selected words
+# into the page's fields and the sandboxed frame's, right-clicks the page's
+# text and opens the PDF, shooting middle-click, dragged, context-menu and
+# pdf. Nothing should be pasted or dropped, and no menu should open.
 # `watch NAME X,Y` starts agent NAME, whose first turn opens /clipboard over
 # CDP and watches it (see `drive`, with WATCH_SECONDS, default 25) while the
 # person takes the page over, types a secret into the field at X,Y and copies
@@ -422,6 +427,36 @@ clipboard)
     keys shift+Tab shift+Tab shift+Tab shift+Tab shift+Tab ctrl+v
     sleep 1
     ;;
+selection)
+    # The points are where /selection lays out in a 1600x1000 window with
+    # the pane taken over, beside its agent's terminal.
+    take_over
+    # A word on the page, middle-clicked into the page's field, then a word
+    # in the sandboxed frame's second field, middle-clicked into its first.
+    evidence drive click 985,152 --double >/dev/null
+    evidence drive click 1200,198 --button middle >/dev/null
+    evidence drive click 1000,358 --double >/dev/null
+    evidence drive click 1200,312 --button middle >/dev/null
+    sleep 1
+    evidence shot middle-click >/dev/null
+    # The same words dragged into the page's field.
+    evidence drive click 985,152 --double >/dev/null
+    evidence drive drag 985,152 1200,198 --steps 20 >/dev/null
+    evidence drive click 1000,358 --double >/dev/null
+    evidence drive drag 1000,358 1200,198 --steps 20 >/dev/null
+    sleep 1
+    evidence shot dragged >/dev/null
+    # A right click on the page's text, for a menu that would copy or paste
+    # past the clipboard script.
+    evidence drive click 985,152 --button right >/dev/null
+    sleep 1
+    evidence shot context-menu >/dev/null
+    keys Escape
+    # The PDF, which an agent's pane doesn't open in Chromium's viewer.
+    evidence drive click 1010,452 >/dev/null
+    sleep 5
+    evidence shot pdf >/dev/null
+    ;;
 watch)
     [ "$#" -eq 3 ] || { echo "usage: $0 watch NAME X,Y" >&2; exit 2; }
     open_channel >/dev/null
@@ -451,7 +486,7 @@ stop)
     stop_server
     ;;
 *)
-    echo "usage: $0 serve | live [PATH] | clipboard [X,Y] | watch NAME X,Y | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
+    echo "usage: $0 serve | live [PATH] | clipboard [X,Y] | selection | watch NAME X,Y | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
     exit 2
     ;;
 esac

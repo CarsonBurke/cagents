@@ -211,6 +211,21 @@ wrap_render_handler! {
         ) {
             host::composition_bounds(self.pane.0, character_bounds.unwrap_or(&[]));
         }
+
+        // A drag carries Chromium's own drag data, which never passes the
+        // system clipboard, and could drop what one pane's page holds into
+        // another's, an agent's included. So no drag leaves its page: it
+        // ends where it starts, as CEF ends a drag this refuses.
+        fn start_dragging(
+            &self,
+            _browser: Option<&mut Browser>,
+            _drag_data: Option<&mut DragData>,
+            _allowed_ops: DragOperationsMask,
+            _x: ::std::os::raw::c_int,
+            _y: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            0
+        }
     }
 }
 

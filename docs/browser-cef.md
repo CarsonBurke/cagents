@@ -80,8 +80,18 @@ Chromium's subprocesses.
     text, and pastes that with a paste event and `insertText`. Input after
     the paste key, typing and clicks alike, waits for the paste, up to
     250 ms for it to start and a second more for it to finish, so it lands
-    after the pasted text. A middle click still pastes Chromium's primary
-    selection.
+    after the pasted text.
+  - A middle click pastes nothing. Chromium's own selection buffer would
+    be the whole browser's, so the script refuses that paste. Nothing fills
+    the buffer anyway: offscreen panes never write a selection to it, and
+    the host has no window that could get the desktop's primary selection.
+  - Text and links can't be dragged out of the page they are in. A drag
+    would carry Chromium's own drag data, not the system clipboard's, so
+    the host refuses every drag as it starts.
+  - Chromium's PDF viewer runs no clipboard script. Its frames are never
+    guarded, so the host handles their clipboard keys as it does any other
+    frame that runs no script. An agent's pane doesn't open the viewer at
+    all, because its pages load only web addresses.
   - Clipboard text longer than 8 KB travels in a memfd, up to 32 MB.
 - Each frame's renderer tells the host which element it focused. The
   input method is on while an editable field in the focused frame has
