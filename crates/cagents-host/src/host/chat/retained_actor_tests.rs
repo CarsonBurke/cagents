@@ -3975,7 +3975,8 @@ fn unattached_claude_cleanup_authenticates_old_alias_and_closes_original_pair() 
 /// still stopped the view ("console-closed") or was killed first and left it
 /// running ("console-alive"); the next daemon finishes that exit before any
 /// client connects, so the saved pane reopens instead of waiting on a closed
-/// owner.
+/// owner. When that finish fails ("console-alive-retry"), the pane's resume
+/// finishes it rather than attaching to the closed helper (#5841).
 #[test]
 #[cfg_attr(
     target_os = "macos",
@@ -3988,7 +3989,12 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     let _helper_executable = retained_helper_executable();
     const MODE: &str = "CAGENTS_PAIRED_INTERRUPTED_EXIT_TEST";
     if std::env::var_os(MODE).is_none() {
-        for mode in ["healthy", "console-closed", "console-alive"] {
+        for mode in [
+            "healthy",
+            "console-closed",
+            "console-alive",
+            "console-alive-retry",
+        ] {
             let directory = tempfile::tempdir_in("/var/tmp").unwrap();
             let root = directory.path();
             for path in [
@@ -4038,7 +4044,8 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
     let mode = std::env::var(MODE).unwrap();
     let interrupted = mode != "healthy";
-    let console_survives = mode == "console-alive";
+    let console_survives = mode.starts_with("console-alive");
+    let retry = mode == "console-alive-retry";
     install_provider(&root.join("bin/claude"));
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let proof = |incarnation| HostSessionProof {
@@ -4256,13 +4263,60 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     // The reconciliation a daemon runs before its listener admits a client.
     retained_actor::reconcile_previous_boot_history(&successor).unwrap();
     super::super::state::restore_orphaned_holders(&successor).unwrap();
+    if retry {
+        retained_actor::paired_close_fault::arm(id);
+    }
     super::restore_orphaned_native(&successor, &[]).unwrap();
     retained_actor::reconcile_retired_actors(&successor).unwrap();
+    // Startup's finish takes bounded waits, such as the paired console's
+    // close receipt, which a loaded computer can outlast; `retry` forces that.
+    // A failed finish may keep only a cleanup attachment of the closed helper,
+    // never a live conversation, and the pane's resume then finishes it.
+    let resume = || {
+        let ServerResponse::ChatResumePrepared { session } = process_inner(
+            &successor,
+            17,
+            ClientRequest::ChatPrepareResume {
+                source: saved.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("the saved paired pane must reopen its conversation");
+        };
+        session
+    };
+    let left_for_cleanup = {
+        let state = successor.lock().unwrap();
+        for (chat, record) in &state.chats {
+            assert!(
+                *chat == id
+                    && record.handle.is_close_only()
+                    && record.handle.is_completed()
+                    && !record.handle.owns_work(),
+                "a closed helper must not be adopted as a live conversation: \
+                 chat={chat} close_only={} completed={} owns_work={}",
+                record.handle.is_close_only(),
+                record.handle.is_completed(),
+                record.handle.owns_work(),
+            );
+        }
+        assert!(state.chat_spawning.is_empty());
+        !state.chats.is_empty()
+    };
+    if retry {
+        assert!(
+            left_for_cleanup,
+            "a failed startup finish keeps its cleanup attachment"
+        );
+    } else if left_for_cleanup {
+        eprintln!("startup's finish of the interrupted exit failed; the resume retries it");
+    }
+    let resumed = left_for_cleanup.then(resume);
     {
         let state = successor.lock().unwrap();
         assert!(
             state.chats.is_empty(),
-            "a closed helper must not be adopted as a live conversation"
+            "the finished exit must leave no attachment"
         );
         assert!(
             !state.terminals.contains_key(&id),
@@ -4290,16 +4344,7 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         confirmed_source.launch.session_id.as_deref(),
         Some(confirmed.as_str())
     );
-    let ServerResponse::ChatResumePrepared { session } = process_inner(
-        &successor,
-        17,
-        ClientRequest::ChatPrepareResume {
-            source: saved.clone(),
-        },
-    )
-    .unwrap() else {
-        panic!("the saved paired pane must reopen its conversation");
-    };
+    let session = resumed.unwrap_or_else(resume);
     assert!(chat::is_retained_resume_successor(&saved, &session));
     assert_eq!(
         session.launch.session_id.as_deref(),
