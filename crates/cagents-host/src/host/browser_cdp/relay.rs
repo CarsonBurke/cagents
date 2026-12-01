@@ -11,13 +11,9 @@ use std::{
 
 use super::{
     Bridge,
-    hub::{Budget, RelayId, RelayLink},
+    hub::{Budget, RELAY_QUEUE, RelayId, RelayLink},
 };
 use crate::browser_agent::devtools::{self, Kind, Notice};
-
-/// Messages that may wait for the window to read them before the relay is
-/// dropped as stuck.
-const QUEUE: usize = 4096;
 
 /// Serves `socket` until it ends.
 pub(super) fn attach(bridge: Arc<Bridge>, socket: UnixStream) -> Result<(), String> {
@@ -27,7 +23,7 @@ pub(super) fn attach(bridge: Arc<Bridge>, socket: UnixStream) -> Result<(), Stri
     let ending = socket
         .try_clone()
         .map_err(|error| format!("could not read the browser relay: {error}"))?;
-    let (sender, messages) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
+    let (sender, messages) = mpsc::sync_channel::<Vec<u8>>(RELAY_QUEUE);
     let queued = Budget::default();
     let relay = bridge.hub().add_relay(RelayLink {
         sender,

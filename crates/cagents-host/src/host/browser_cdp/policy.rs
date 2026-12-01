@@ -120,6 +120,7 @@ pub(super) fn inspects(method: &str) -> bool {
     matches!(
         method,
         "Input.dispatchKeyEvent"
+            | "Input.dispatchMouseEvent"
             | "DOM.setFileInputFiles"
             | "Page.handleFileChooser"
             | "Input.dispatchDragEvent"
@@ -176,6 +177,18 @@ pub(super) fn page_command(method: &str, params: &Value, directory: Option<&Path
                     "The editing command {command:?} is not available to agents; clipboard commands never are"
                 ));
             }
+            if pastes(params) {
+                return refuse(
+                    "Pasting is not available to agents: the browser's clipboard holds what the person and other agents copied. Type text with Input.insertText",
+                );
+            }
+        }
+        // A middle click pastes the selection, which the whole browser
+        // shares, whoever made it.
+        "Input.dispatchMouseEvent" if middle_button(params) => {
+            return refuse(
+                "The middle button is not available to agents: its click pastes what the person or another agent last selected",
+            );
         }
         "DOM.setFileInputFiles" | "Page.handleFileChooser" => {
             return files_verdict(params, "/files", directory);
@@ -192,6 +205,39 @@ pub(super) fn page_command(method: &str, params: &Value, directory: Option<&Path
             "The {domain} domain is not available to agents: it reaches beyond the pages you opened"
         ))
     }
+}
+
+/// Whether a key event is one of the shortcuts Chromium pastes on: Ctrl+V,
+/// with or without Shift, and Shift+Insert. The browser's clipboard holds
+/// what any of its pages copied, the person's included, and the pages'
+/// own guard against reading it is a script an agent can disable.
+fn pastes(params: &Value) -> bool {
+    const CONTROL: u64 = 2;
+    const META: u64 = 4;
+    const SHIFT: u64 = 8;
+    let modifiers = params.get("modifiers").and_then(Value::as_u64).unwrap_or(0);
+    let names = |key: &str, code: &str, virtual_key: u64| {
+        params
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|named| named.eq_ignore_ascii_case(key))
+            || params.get("code").and_then(Value::as_str) == Some(code)
+            || ["windowsVirtualKeyCode", "nativeVirtualKeyCode"]
+                .iter()
+                .any(|field| params.get(*field).and_then(Value::as_u64) == Some(virtual_key))
+    };
+    (modifiers & (CONTROL | META) != 0 && names("v", "KeyV", 0x56))
+        || (modifiers & SHIFT != 0 && names("Insert", "Insert", 0x2D))
+}
+
+/// Whether a mouse event presses, releases or holds the middle button.
+fn middle_button(params: &Value) -> bool {
+    const MIDDLE: u64 = 4;
+    params.get("button").and_then(Value::as_str) == Some("middle")
+        || params
+            .get("buttons")
+            .and_then(Value::as_u64)
+            .is_some_and(|buttons| buttons & MIDDLE != 0)
 }
 
 fn disallowed_editing_command(params: &Value) -> Option<String> {
@@ -312,6 +358,57 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    /// The browser's clipboard and selection are shared by every page, the
+    /// person's included, so no key or click an agent sends pastes them.
+    #[test]
+    fn agents_cannot_paste_what_the_browser_holds() {
+        for params in [
+            json!({"type": "keyDown", "modifiers": 2, "key": "v"}),
+            json!({"type": "rawKeyDown", "modifiers": 10, "code": "KeyV"}),
+            json!({"type": "keyDown", "modifiers": 2, "windowsVirtualKeyCode": 86}),
+            json!({"type": "keyDown", "modifiers": 4, "key": "V"}),
+            json!({"type": "keyDown", "modifiers": 8, "key": "Insert"}),
+            json!({"type": "keyDown", "modifiers": 8, "nativeVirtualKeyCode": 45}),
+        ] {
+            assert!(
+                matches!(
+                    decide("Input.dispatchKeyEvent", params.clone()),
+                    Verdict::Refuse(_)
+                ),
+                "{params}"
+            );
+        }
+        for params in [
+            json!({"type": "keyDown", "key": "v", "text": "v"}),
+            json!({"type": "keyDown", "modifiers": 8, "key": "V", "text": "V"}),
+            json!({"type": "keyDown", "modifiers": 2, "key": "a", "commands": ["selectAll"]}),
+        ] {
+            assert_eq!(
+                decide("Input.dispatchKeyEvent", params.clone()),
+                Verdict::Forward,
+                "{params}"
+            );
+        }
+        for params in [
+            json!({"type": "mousePressed", "button": "middle", "x": 1, "y": 1}),
+            json!({"type": "mouseMoved", "buttons": 4, "x": 1, "y": 1}),
+        ] {
+            assert!(
+                matches!(
+                    decide("Input.dispatchMouseEvent", params.clone()),
+                    Verdict::Refuse(_)
+                ),
+                "{params}"
+            );
+        }
+        let clicked =
+            json!({"type": "mousePressed", "button": "left", "buttons": 1, "x": 1, "y": 1});
+        assert_eq!(
+            decide("Input.dispatchMouseEvent", clicked),
+            Verdict::Forward
+        );
     }
 
     #[test]

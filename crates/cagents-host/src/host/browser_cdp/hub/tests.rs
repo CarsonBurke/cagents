@@ -37,13 +37,14 @@ impl World {
     /// A browser with the person's page and worker, an agent's page and its
     /// frame, and another agent's page, each agent in a context of its own.
     fn new() -> Self {
-        let (sender, browser) = sync_channel(1024);
+        Self::with_relay(1024, Arc::default())
+    }
+
+    /// The same browser, its relay's queue holding `capacity` messages and
+    /// `ended` set if the hub ends the relay.
+    fn with_relay(capacity: usize, ended: Arc<AtomicBool>) -> Self {
         let mut hub = Hub::default();
-        let relay = hub.add_relay(RelayLink {
-            sender,
-            end: Box::new(|| {}),
-            queued: Budget::default(),
-        });
+        let (relay, browser) = Self::relay(&mut hub, capacity, ended);
         let mut world = Self {
             hub,
             relay,
@@ -53,7 +54,36 @@ impl World {
             own_pane: BrowserId::new(),
             other_pane: BrowserId::new(),
         };
-        let calls = world.calls();
+        world.show_targets();
+        world.set_control(BrowserControl::Agent, BrowserControl::Agent);
+        world
+    }
+
+    fn relay(
+        hub: &mut Hub,
+        capacity: usize,
+        ended: Arc<AtomicBool>,
+    ) -> (RelayId, Receiver<Vec<u8>>) {
+        let (sender, browser) = sync_channel(capacity);
+        let relay = hub.add_relay(RelayLink {
+            sender,
+            end: Box::new(move || ended.store(true, Ordering::Release)),
+            queued: Budget::default(),
+        });
+        (relay, browser)
+    }
+
+    /// The window relays its browser again, as after its socket ended.
+    fn relay_again(&mut self) {
+        let (relay, browser) = Self::relay(&mut self.hub, 1024, Arc::default());
+        (self.relay, self.browser) = (relay, browser);
+        self.show_targets();
+    }
+
+    /// The relay's browser reports its targets, and the window which panes
+    /// are which.
+    fn show_targets(&mut self) {
+        let calls = self.calls();
         let methods: Vec<_> = calls
             .iter()
             .map(|call| call["method"].as_str().unwrap())
@@ -67,22 +97,20 @@ impl World {
             info(OWN_FRAME, "iframe", "OWN-CONTEXT"),
             info(OTHER_PAGE, "page", "OTHER-CONTEXT"),
         ] {
-            world.browser_sends(
+            self.browser_sends(
                 json!({"method": "Target.targetCreated", "params": {"targetInfo": target}}),
             );
         }
-        world.browser_answers(discover, json!({}));
-        for (pane, target) in [(world.own_pane, OWN_PAGE), (world.other_pane, OTHER_PAGE)] {
-            world.hub.notice(
-                relay,
+        self.browser_answers(discover, json!({}));
+        for (pane, target) in [(self.own_pane, OWN_PAGE), (self.other_pane, OTHER_PAGE)] {
+            self.hub.notice(
+                self.relay,
                 Notice::Target {
                     browser: pane,
                     target: target.into(),
                 },
             );
         }
-        world.set_control(BrowserControl::Agent, BrowserControl::Agent);
-        world
     }
 
     fn set_control(&mut self, own: BrowserControl, other: BrowserControl) {
@@ -695,4 +723,185 @@ fn failing_to_read_owners_hides_every_pane() {
     world.hub.forget_owners();
     world.send(&agent, json!({"id": 1, "method": "Target.getTargets"}));
     assert!(target_ids(&answer(&received(&agent), 1)).is_empty());
+}
+
+/// Events of `method` about `target` among `messages`.
+fn events_about(messages: &[Value], method: &str, target: &str) -> usize {
+    messages
+        .iter()
+        .filter(|message| {
+            message["method"] == method
+                && (message["params"]["targetId"] == target
+                    || message["params"]["targetInfo"]["targetId"] == target)
+        })
+        .count()
+}
+
+#[test]
+fn a_pages_frames_stay_attached_while_another_page_in_its_context_is_not_the_agents() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    world.browser_sends(json!({"method": "Target.targetCreated", "params": {
+        "targetInfo": info("OWN-SW", "service_worker", "OWN-CONTEXT"),
+    }}));
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    // The page's auto-attach reaches its frame and the context's worker.
+    for (child, target, kind) in [
+        ("F1", OWN_FRAME, "iframe"),
+        ("W1", "OWN-SW", "service_worker"),
+    ] {
+        world.browser_sends(json!({"sessionId": "S1", "method": "Target.attachedToTarget", "params": {
+            "sessionId": child, "targetInfo": info(target, kind, "OWN-CONTEXT"), "waitingForDebugger": false,
+        }}));
+    }
+    received(&agent);
+
+    // A page opens in the agent's context that no pane is yet, as
+    // Target.createTarget's does before the window names it.
+    world.browser_sends(json!({"method": "Target.targetCreated", "params": {
+        "targetInfo": info("OPENING", "page", "OWN-CONTEXT"),
+    }}));
+    let detached: Vec<Value> = world
+        .calls()
+        .into_iter()
+        .filter(|call| call["method"] == "Target.detachFromTarget")
+        .map(|call| call["params"]["sessionId"].clone())
+        .collect();
+    assert_eq!(detached, ["W1"], "only the context's worker is detached");
+    let messages = received(&agent);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["method"] == "Target.detachedFromTarget"
+                && message["params"]["sessionId"] == "W1")
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message["params"]["sessionId"] == "F1")
+    );
+
+    // The frame's session still reaches the browser.
+    world.send(
+        &agent,
+        json!({"id": 2, "sessionId": "F1", "method": "Runtime.evaluate", "params": {"expression": "1"}}),
+    );
+    let calls = world.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call["method"] == "Runtime.evaluate" && call["sessionId"] == "F1"),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn a_relay_that_ends_takes_its_targets_and_a_new_one_shows_them_once() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    world.send(
+        &agent,
+        json!({"id": 1, "method": "Target.setDiscoverTargets", "params": {"discover": true}}),
+    );
+    world.attach(&agent, 2, OWN_PAGE, "S1");
+    received(&agent);
+
+    world.hub.remove_relay(world.relay);
+    let messages = received(&agent);
+    for target in [OWN_PAGE, OWN_FRAME] {
+        assert_eq!(
+            events_about(&messages, "Target.targetDestroyed", target),
+            1,
+            "{target}: {messages:?}"
+        );
+    }
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["method"] == "Target.detachedFromTarget"
+                && message["params"]["sessionId"] == "S1")
+    );
+
+    world.relay_again();
+    let messages = received(&agent);
+    for target in [OWN_PAGE, OWN_FRAME] {
+        assert_eq!(
+            events_about(&messages, "Target.targetCreated", target),
+            1,
+            "{target}: {messages:?}"
+        );
+    }
+    // The ended relay's session is gone, without a reason that would
+    // suggest the person took the page.
+    world.send(
+        &agent,
+        json!({"id": 3, "sessionId": "S1", "method": "Runtime.evaluate", "params": {}}),
+    );
+    assert_eq!(error_message(&answer(&received(&agent), 3)), NO_SESSION);
+    let attached = world.attach(&agent, 4, OWN_PAGE, "S2");
+    assert_eq!(attached["result"]["sessionId"], "S2");
+}
+
+#[test]
+fn agents_filling_the_relay_are_refused_and_the_relay_keeps_room_for_the_hub() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut world = World::with_relay(RELAY_QUEUE, ended.clone());
+    let agents: Vec<Agent> = (0..4).map(|_| world.agent(world.own)).collect();
+    for (index, agent) in agents.iter().enumerate() {
+        world.attach(agent, 1, OWN_PAGE, &format!("S{index}"));
+    }
+    // The browser answers nothing more while three agents fill their share.
+    let mut id = 10;
+    for (index, agent) in agents[..3].iter().enumerate() {
+        for _ in 0..CALLS_PER_CLIENT {
+            id += 1;
+            world.send(
+                agent,
+                json!({"id": id, "sessionId": format!("S{index}"), "method": "Runtime.evaluate", "params": {}}),
+            );
+        }
+    }
+    world.send(
+        &agents[3],
+        json!({"id": 1, "sessionId": "S3", "method": "Runtime.evaluate", "params": {}}),
+    );
+    assert_eq!(
+        error_message(&answer(&received(&agents[3]), 1)),
+        "The browser is not keeping up"
+    );
+    assert!(!ended.load(Ordering::Acquire), "the relay goes on");
+
+    // The person takes the page over: the hub's detaches still reach it.
+    world.set_control(BrowserControl::Person, BrowserControl::Agent);
+    let detached = world
+        .calls()
+        .into_iter()
+        .filter(|call| call["method"] == "Target.detachFromTarget")
+        .count();
+    assert_eq!(detached, agents.len());
+    assert!(!ended.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_take_over_detaches_at_once_even_if_the_pane_is_returned_before_a_reconcile() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    world.hub.taken_over(world.own_pane);
+    assert!(
+        world
+            .calls()
+            .iter()
+            .any(|call| call["method"] == "Target.detachFromTarget"
+                && call["params"]["sessionId"] == "S1")
+    );
+    world.send(
+        &agent,
+        json!({"id": 2, "sessionId": "S1", "method": "Runtime.evaluate", "params": {}}),
+    );
+    assert_eq!(error_message(&answer(&received(&agent), 2)), TAKEN_OVER);
+    // The reconcile that follows reads the pane already returned.
+    world.set_control(BrowserControl::Agent, BrowserControl::Agent);
+    let attached = world.attach(&agent, 3, OWN_PAGE, "S2");
+    assert_eq!(attached["result"]["sessionId"], "S2");
 }

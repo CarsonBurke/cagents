@@ -125,10 +125,13 @@ drive_agent() {
     cagents=$(in_fixture 'printf "%s\n" "$CARGO_TARGET_DIR/dev-runtime/cagents"' | tail -n 1)
     channel=$(in_fixture 'cat "$pages/channel"' | tail -n 1)
     # Every agent page the person's connection sees, all of them another
-    # agent's to the new one.
-    foreign=$(in_fixture 'BU_CDP_WS=$1 python3 -I "$pages/drive.py" "$pages/person" - - &&
-        jq -r "[.targets[] | select(.type == \"page\") | .targetId] | join(\" \")" "$pages/person.json"' \
-        "$(evidence cli browser endpoint | tail -n 1)" | tail -n 1)
+    # agent's to the new one. The URL is minted where it is used, so it
+    # never appears in a command line.
+    foreign=$(in_fixture 'BU_CDP_WS=$("$CARGO_TARGET_DIR/dev-runtime/cagents" browser endpoint | tail -n 1)
+        export BU_CDP_WS
+        python3 -I "$pages/drive.py" "$pages/person" - - &&
+        jq -r "[.targets[] | select(.type == \"page\") | .targetId] | join(\" \")" "$pages/person.json"' |
+        tail -n 1)
     # The synthetic Claude runs this script as a Bash tool call in its first
     # turn, with the authority the daemon gave its session.
     in_fixture 'out=$pages/drive-$1

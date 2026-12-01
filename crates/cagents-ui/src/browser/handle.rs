@@ -719,6 +719,14 @@ impl BrowserHandle {
             .update_coalesced(|state| state.scale_factor = Some(scale_factor))
     }
 
+    /// Whether the agent whose pane this is controls it, rather than the
+    /// person. A driven pane stays open and rendering while off screen, and
+    /// opens no input method, dialog or prompt on the person's desktop.
+    pub fn set_driven(&self, driven: bool) -> Result<(), BrowserError> {
+        self.mailbox
+            .update_coalesced(|state| state.driven = Some(driven))
+    }
+
     /// Application-layer residency: whether this card is allowed to hold live
     /// Servo and Wayland resources at all.
     ///
@@ -728,14 +736,6 @@ impl BrowserHandle {
     /// [`set_presented`](Self::set_presented), owned by the widget. The worker
     /// runs Servo only while both are true, so neither owner can clobber the
     /// other's decision by writing last in a frame.
-    /// Whether the agent whose pane this is controls it, rather than the
-    /// person. A driven pane stays open and rendering while off screen, and
-    /// opens no input method, dialog or prompt on the person's desktop.
-    pub fn set_driven(&self, driven: bool) -> Result<(), BrowserError> {
-        self.mailbox
-            .update_coalesced(|state| state.driven = Some(driven))
-    }
-
     pub fn set_visible(&self, visible: bool) -> Result<(), BrowserError> {
         self.mailbox
             .update_capture(visible, |state| state.residency = Some(visible))

@@ -67,6 +67,14 @@ const CONNECTIONS_PER_LINEAGE: usize = 8;
 
 /// Requests one connection may have in flight to the browser.
 const CALLS_PER_CLIENT: usize = 1024;
+/// Messages that may wait for a window to read them before its relay is
+/// ended as stuck.
+pub(super) const RELAY_QUEUE: usize = 4096;
+/// Agents' requests a relay may have in flight, across its connections. The
+/// rest of [`RELAY_QUEUE`] is the hub's own, for the detaches that keep the
+/// browser's sessions in step with the hub, so agents filling theirs are
+/// refused rather than ending the relay for everyone.
+const RELAY_AGENT_CALLS: usize = RELAY_QUEUE - 1024;
 /// Panes one connection may be opening or closing at once.
 const OPERATIONS_PER_CLIENT: usize = 4;
 /// Sessions an agent's detached sessions are remembered for, per connection.
@@ -207,6 +215,9 @@ struct Relay {
     ready: bool,
     /// Targets whose leftover sessions are being detached.
     cleaning: usize,
+    /// Its socket ended: its targets are being taken from the connections
+    /// that saw them, and the browser is sent nothing more.
+    gone: bool,
 }
 
 struct Target {
@@ -379,6 +390,7 @@ impl Relay {
             version: None,
             ready: false,
             cleaning: 0,
+            gone: false,
         }
     }
 
@@ -391,6 +403,15 @@ impl Relay {
         params: Option<&RawValue>,
         session: Option<&str>,
     ) -> bool {
+        if self.gone {
+            return false;
+        }
+        // Every message waiting for the window is a call awaiting its
+        // answer, so bounding the agents' calls leaves the hub room.
+        let asked = matches!(call, Call::Client { .. } | Call::Attach { id: Some(_), .. });
+        if asked && self.calls.len() >= RELAY_AGENT_CALLS {
+            return false;
+        }
         let id = self.next_call;
         self.next_call = if id >= LAST_CALL { FIRST_CALL } else { id + 1 };
         let message = Request {
@@ -413,9 +434,11 @@ impl Relay {
             }
             Err(TrySendError::Full(_)) => {
                 self.link.queued.give(bytes);
-                // The window stopped reading: the relay ends, and its reader
-                // removes it.
-                (self.link.end)();
+                // The window stopped reading even the hub's own calls: the
+                // relay ends, and its reader removes it.
+                if !asked {
+                    (self.link.end)();
+                }
                 false
             }
             Err(TrySendError::Disconnected(_)) => {
@@ -481,17 +504,24 @@ impl Hub {
 
     /// Forgets a relay whose socket ended: its targets and sessions with it.
     pub(super) fn remove_relay(&mut self, relay: RelayId) {
+        // Its targets go from every connection that saw them, as any that
+        // closed would, so a window that relays again shows them anew.
+        let Some(found) = self.relays.get_mut(&relay) else {
+            return;
+        };
+        found.gone = true;
+        self.refresh();
         let Some(gone) = self.relays.remove(&relay) else {
             return;
         };
+        // Sessions on targets no connection saw, such as an attach answered
+        // as the page stopped being visible, end too.
         for (session, found) in gone.sessions {
-            if found.parent.is_none()
-                && let Some(client) = self.clients.get(&found.client)
-            {
+            if let Some(client) = self.clients.get(&found.client) {
                 client.link.send(Outgoing::Text(event(
                     "Target.detachedFromTarget",
                     json!({ "sessionId": session, "targetId": found.target }),
-                    None,
+                    found.parent.as_deref(),
                 )));
             }
         }
@@ -514,7 +544,6 @@ impl Hub {
             }
             self.answer(client, error(id, session.as_deref(), "The browser closed"));
         }
-        self.refresh();
     }
 
     /// Adds an agent's connection, which reaches the panes of `controls`.
@@ -587,11 +616,13 @@ impl Hub {
                 );
             }
             // An attach still under way stays: its answer finds the client
-            // gone and detaches the session.
-            relay.calls.retain(|_, call| match call {
-                Call::Client { client, .. } => *client != key,
-                _ => true,
-            });
+            // gone and detaches the session. Its other calls are still
+            // awaited, as the relay's queue counts them, but answer no one.
+            for call in relay.calls.values_mut() {
+                if matches!(call, Call::Client { client, .. } if *client == key) {
+                    *call = Call::Ignored;
+                }
+            }
         }
     }
 
@@ -623,6 +654,12 @@ impl Hub {
                 client.controls = controls;
             }
         }
+        self.end(ended);
+    }
+
+    /// Closes each of `ended`'s connections, with why, hiding every page
+    /// from it at once.
+    pub(super) fn end(&mut self, ended: &[(ClientKey, &str)]) {
         for (key, reason) in ended {
             if let Some(client) = self.clients.get_mut(key) {
                 client.controls.clear();
@@ -630,6 +667,16 @@ impl Hub {
             }
         }
         self.refresh();
+    }
+
+    /// The person took pane `browser` over: its agents' sessions end now,
+    /// rather than at the next reconcile, which a quick return of the pane
+    /// could otherwise leave unaware it was ever taken.
+    pub(super) fn taken_over(&mut self, browser: BrowserId) {
+        if let Some((_, control)) = self.owners.get_mut(&browser) {
+            *control = BrowserControl::Person;
+            self.refresh();
+        }
     }
 
     /// Hides every pane from every connection, until the next reconcile
@@ -719,7 +766,7 @@ impl Hub {
         let (Some(client), Some(found)) = (self.clients.get(&key), self.relays.get(&relay)) else {
             return false;
         };
-        if !found.ready {
+        if !found.ready || found.gone {
             return false;
         }
         let Some(info) = found.targets.get(target) else {
@@ -805,7 +852,18 @@ impl Hub {
         let Some(found) = self.relays.get_mut(&relay) else {
             return;
         };
-        let exists = found.targets.contains_key(target);
+        let exists = found.targets.contains_key(target) && !found.gone;
+        // A frame or dedicated worker is one page's alone. One the client
+        // attached through that page's auto-attach goes only with the page:
+        // another page in its context, still opening or taken over, hides it
+        // from discovery but leaves the page's own sessions be. A service or
+        // shared worker serves the whole context, so it goes when any page
+        // there stops being the client's.
+        let follows_page = exists
+            && found
+                .targets
+                .get(target)
+                .is_some_and(|info| matches!(info.kind.as_str(), "iframe" | "worker"));
         let reason = match found.panes.get(target).and_then(|pane| owners.get(pane)) {
             Some((_, BrowserControl::Person)) => TAKEN_OVER,
             _ => NO_LONGER_YOURS,
@@ -813,7 +871,11 @@ impl Hub {
         let mine: Vec<String> = found
             .sessions
             .iter()
-            .filter(|(_, session)| session.client == key && session.target == target)
+            .filter(|(_, session)| {
+                session.client == key
+                    && session.target == target
+                    && !(follows_page && session.parent.is_some())
+            })
             .map(|(id, _)| id.clone())
             .collect();
         let mut detached = Vec::new();

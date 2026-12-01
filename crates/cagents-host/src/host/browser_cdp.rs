@@ -36,6 +36,12 @@ use crate::{
 /// the five seconds clients commonly allow.
 const OPEN_DEADLINE: Duration = Duration::from_millis(4500);
 
+/// How often agents' approvals are read again while they hold connections.
+/// A session's permission mode changes in its provider, with no edit of the
+/// model to wake a reconcile, so a connection outlives a limit placed on its
+/// session by at most this long.
+const APPROVALS_RECHECK: Duration = Duration::from_secs(1);
+
 /// The daemon's side of agents' browser driving: the endpoint, the hub and
 /// the thread that keeps the hub's view of who controls each pane current.
 pub(in crate::host) struct Bridge {
@@ -80,9 +86,12 @@ impl Bridge {
             .grants()
             .into_iter()
             .find_map(|(key, grant)| (key == client).then_some(grant));
-        if let Some(grant @ Grant::Lineage { .. }) = grant
-            && !self.may_drive(&host, grant)
-        {
+        // A connection that closed while its command waited has it done for
+        // no one.
+        let Some(grant) = grant else {
+            return;
+        };
+        if matches!(grant, Grant::Lineage { .. }) && !self.may_drive(&host, grant) {
             self.hub()
                 .reply(client, Hub::reply_error(id, APPROVALS_LIMITED), true);
             self.owners_changed();
@@ -199,7 +208,8 @@ impl Bridge {
             .collect();
         // Approvals are read again for every connection, since the person
         // may have limited a session's after its endpoint was minted.
-        for (key, grant) in self.hub().grants() {
+        let grants = self.hub().grants();
+        for (key, grant) in grants {
             if matches!(grant, Grant::Lineage { .. })
                 && !ended.iter().any(|(ended, _)| *ended == key)
                 && !self.may_drive(&host, grant)
@@ -217,6 +227,32 @@ impl Bridge {
             .collect();
         self.hub().set_owners(&owners, per_client, &ended);
         Ok(())
+    }
+
+    /// Closes the connections whose sessions may no longer drive browser
+    /// panes, as a reconcile would, without reading the panes' owners.
+    fn recheck_approvals(&self) {
+        let Some(host) = self.host.upgrade() else {
+            return;
+        };
+        // Approvals are read outside the hub's lock.
+        let grants = self.hub().grants();
+        let limited: Vec<(ClientKey, &str)> = grants
+            .into_iter()
+            .filter(|(_, grant)| {
+                matches!(grant, Grant::Lineage { .. }) && !self.may_drive(&host, *grant)
+            })
+            .map(|(key, _)| (key, APPROVALS_LIMITED))
+            .collect();
+        if !limited.is_empty() {
+            self.hub().end(&limited);
+        }
+    }
+
+    /// The person took pane `browser` over: the agents driving it are
+    /// detached now.
+    pub(in crate::host) fn taken_over(&self, browser: crate::model::BrowserId) {
+        self.hub().taken_over(browser);
     }
 
     fn authorities(&self) -> MutexGuard<'_, HashMap<Grant, Authority>> {
@@ -283,11 +319,18 @@ pub(in crate::host) fn bridge(host: &SharedHost) -> Arc<Bridge> {
     let started = thread::Builder::new()
         .name("browser-cdp-owners".into())
         .spawn(move || {
-            while wakes.recv().is_ok() {
+            loop {
+                let woken = match wakes.recv_timeout(APPROVALS_RECHECK) {
+                    Ok(()) => true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => false,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                };
                 let Some(bridge) = reconciling.upgrade() else {
                     return;
                 };
-                if let Err(error) = bridge.reconcile() {
+                if !woken {
+                    bridge.recheck_approvals();
+                } else if let Err(error) = bridge.reconcile() {
                     tracing::warn!(%error, "could not read who controls the agents' browser panes");
                 }
             }

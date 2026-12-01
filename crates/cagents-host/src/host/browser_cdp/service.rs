@@ -2,10 +2,11 @@
 //! daemon's lifetime, so every URL a daemon mints names the same port.
 
 use std::{
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -23,7 +24,8 @@ const CONNECTIONS: usize = 32;
 /// connections that never present a token can't keep agents' out.
 const HANDSHAKES: usize = 16;
 
-/// How long a client has to complete its handshake.
+/// How long a client has to complete its handshake, however slowly it
+/// sends it.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The largest CDP message either side may send: a full-page screenshot of
@@ -173,9 +175,24 @@ fn handshake(
     if stream.set_read_timeout(deadline).is_err() || stream.set_write_timeout(deadline).is_err() {
         return None;
     }
+    // A read's timeout restarts with each byte, so a client sending one at a
+    // time would hold its place in the handshakes indefinitely: the socket is
+    // shut down once the deadline passes instead.
+    let watched = stream.try_clone().ok()?;
+    let (finished, waiting) = mpsc::channel::<()>();
+    thread::Builder::new()
+        .name("browser-cdp-deadline".into())
+        .spawn(move || {
+            if waiting.recv_timeout(HANDSHAKE_DEADLINE) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let _ = watched.shutdown(Shutdown::Both);
+            }
+        })
+        .ok()?;
     let mut admitted = None;
     let callback = endpoint::callback(port, |token| service.redeem(token), &mut admitted);
-    let socket = tungstenite::accept_hdr_with_config(stream, callback, Some(config())).ok()?;
+    let socket = tungstenite::accept_hdr_with_config(stream, callback, Some(config()));
+    drop(finished);
+    let socket = socket.ok()?;
     let grant = admitted?;
     socket.get_ref().set_read_timeout(None).ok()?;
     socket.get_ref().set_write_timeout(None).ok()?;
@@ -262,5 +279,35 @@ mod tests {
         ));
         assert!(grants.try_recv().is_err());
         assert!(connect(&url).is_ok());
+    }
+
+    /// A client sending its handshake a byte at a time is cut off at the
+    /// deadline, so a few can't keep every agent out.
+    #[test]
+    fn a_handshake_sent_slowly_ends_at_its_deadline() {
+        use std::io::{Read, Write};
+        let (service, _) = echo();
+        let url = service.mint(Grant::Person).unwrap();
+        let port = url.split(['/', ':']).nth(4).unwrap().to_owned();
+        let mut slow = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        slow.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let started = Instant::now();
+        let closed = loop {
+            assert!(
+                started.elapsed() < HANDSHAKE_DEADLINE + Duration::from_secs(3),
+                "the slow handshake was not cut off"
+            );
+            if slow.write_all(b"G").is_err() {
+                break started.elapsed();
+            }
+            match slow.read(&mut [0; 1]) {
+                Ok(0) => break started.elapsed(),
+                Ok(_) => panic!("the endpoint answered a partial request"),
+                Err(_) => {}
+            }
+        };
+        assert!(closed >= HANDSHAKE_DEADLINE - Duration::from_millis(100));
+        assert!(connect(&url).is_ok(), "the URL was not spent");
     }
 }
