@@ -685,6 +685,11 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
     }
 
     fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        // A popover that closed is told afresh where its anchor is when it
+        // opens again, however soon.
+        if self.placed.is_none() {
+            tree.state.downcast_mut::<HeldKeys>().2 = None;
+        }
         tree.diff_children(std::slice::from_mut(&mut self.content));
     }
 

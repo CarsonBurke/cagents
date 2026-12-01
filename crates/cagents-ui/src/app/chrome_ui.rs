@@ -2280,7 +2280,7 @@ pub enum Popup {
 
 impl Popup {
     /// The control that opens the popup, where Escape returns.
-    fn opener(self) -> widget::Id {
+    pub(super) fn opener(self) -> widget::Id {
         widget::Id::new(match self {
             Self::NewTab => TOOLBAR_FOCUS_ID,
             Self::Notices => NOTICES_CONTROL_ID,

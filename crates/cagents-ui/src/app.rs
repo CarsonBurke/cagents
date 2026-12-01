@@ -20278,7 +20278,7 @@ impl Cagents {
                 if self.core.main_window_id() != Some(window) {
                     #[cfg(feature = "integrated-browser")]
                     if !self.browser_menu_surface_closed(window) {
-                        self.chrome_popup_surface_closed(window);
+                        return self.chrome_popup_surface_closed(window);
                     }
                     return Task::none();
                 }

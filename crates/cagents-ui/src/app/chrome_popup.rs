@@ -54,7 +54,13 @@ pub enum Action {
     /// Chrome popup `popup`'s opener is laid out here, in the window's
     /// coordinates: when it opens, and whenever the opener moves after.
     Placed(Popup, iced::Rectangle),
+    /// Surface `0` should have opened by now.
+    Due(window::Id),
 }
+
+/// How long a surface may take to open before its popup gives up on it:
+/// the shell drops a popup it couldn't create without saying so.
+const OPEN_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Constraint adjustments: slide along the output's edge, and flip above
 /// the opener when there is no room below.
@@ -142,20 +148,34 @@ impl Cagents {
                             ),
                         )
                     }
-                    // As a press beyond it would.
-                    Follow::Closes => {
-                        self.chrome_ui.close();
-                        self.destroy_chrome_popup()
-                    }
+                    Follow::Closes => self.give_up_chrome_popup(popup),
                 }
             }
+            Action::Due(surface) => match &self.chrome_popup.shown {
+                Some(shown) if shown.surface == surface && !shown.opened => {
+                    tracing::debug!(popup = ?shown.popup, "a chrome popup's surface never opened");
+                    self.give_up_chrome_popup(shown.popup)
+                }
+                _ => Task::none(),
+            },
         }
+    }
+
+    /// Closes popup `popup`, which can't be shown where it belongs, and
+    /// takes its surface down. The keyboard was in it, so it goes back to
+    /// the popup's opener, as Escape sends it.
+    fn give_up_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
+        self.chrome_ui.close();
+        Task::batch([
+            self.destroy_chrome_popup(),
+            crate::ui_controls::return_focus(popup.opener()).map(cosmic::Action::App),
+        ])
     }
 
     /// Opens chrome popup `popup` as a surface beside its opener at `anchor`.
     fn show_chrome_popup(&mut self, popup: Popup, anchor: iced::Rectangle) -> Task<Message> {
         let Some(parent) = self.core.main_window_id() else {
-            return Task::none();
+            return self.give_up_chrome_popup(popup);
         };
         let ui_scale = self.settings.ui_scale;
         let surface = window::Id::unique();
@@ -194,7 +214,13 @@ impl Cagents {
                 app.chrome_popup_view(surface).map(cosmic::Action::App)
             })),
         );
-        cosmic::surface::surface_task(action)
+        Task::batch([
+            cosmic::surface::surface_task(action),
+            cosmic::task::future(async move {
+                tokio::time::sleep(OPEN_DEADLINE).await;
+                Message::ChromePopup(Action::Due(surface))
+            }),
+        ])
     }
 
     /// Takes the shown popup's surface down, if there is one.
@@ -223,32 +249,39 @@ impl Cagents {
 
     /// After an update's `task`, takes the shown popup's surface down once
     /// its popup has closed, another has taken its place, or a dialog has
-    /// opened over the window.
+    /// opened over the window; and closes it once the interface scale has
+    /// changed under it.
     pub(super) fn reconcile_chrome_popup(&mut self, task: Task<Message>) -> Task<Message> {
-        let stands = self.chrome_popup.shown.as_ref().is_none_or(|shown| {
-            self.chrome_ui.open_popup() == Some(shown.popup) && !self.modal_is_open()
-        });
-        if stands {
-            task
-        } else {
-            Task::batch([task, self.destroy_chrome_popup()])
+        let Some(shown) = &self.chrome_popup.shown else {
+            return task;
+        };
+        let popup = shown.popup;
+        if self.chrome_ui.open_popup() != Some(popup) || self.modal_is_open() {
+            return Task::batch([task, self.destroy_chrome_popup()]);
         }
+        // Its surface pixels were placed at the interface scale it opened
+        // at, and an opener at the window's start keeps its place in the
+        // window's own coordinates at another.
+        if shown.ui_scale != self.settings.ui_scale {
+            return Task::batch([task, self.give_up_chrome_popup(popup)]);
+        }
+        task
     }
 
     /// The compositor closed surface `window`: if it was the shown popup's,
-    /// the popup closes as a press beyond it would close it.
-    pub(super) fn chrome_popup_surface_closed(&mut self, window: window::Id) -> bool {
-        if self
-            .chrome_popup
-            .shown
-            .as_ref()
-            .is_none_or(|shown| shown.surface != window)
-        {
-            return false;
+    /// the popup closes, and the keyboard that was in it goes back to its
+    /// opener.
+    pub(super) fn chrome_popup_surface_closed(&mut self, window: window::Id) -> Task<Message> {
+        match self.chrome_popup.shown.take() {
+            Some(shown) if shown.surface == window => {
+                self.chrome_ui.close();
+                crate::ui_controls::return_focus(shown.popup.opener()).map(cosmic::Action::App)
+            }
+            shown => {
+                self.chrome_popup.shown = shown;
+                Task::none()
+            }
         }
-        self.chrome_popup.shown = None;
-        self.chrome_ui.close();
-        true
     }
 
     /// Surface `window` opened: if it is the shown popup's, the keyboard

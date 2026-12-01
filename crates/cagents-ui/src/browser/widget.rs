@@ -483,6 +483,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         }
 
         if self.refuses_input() {
+            // The page hears no more of the pointer, so it must not keep
+            // hovering what the pointer was over.
+            if state.cursor_inside {
+                state.cursor_inside = false;
+                self.send(BrowserInput::MouseLeave, shell);
+            }
             return;
         }
 
@@ -736,9 +742,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
-        // A page that takes no input no longer tracks the pointer, so the
-        // shape it last asked for may be for a place the pointer has left.
-        if !self.refuses_input() && tree.state.downcast_ref::<WidgetState>().cursor_inside {
+        if tree.state.downcast_ref::<WidgetState>().cursor_inside {
             self.cursor.unwrap_or(mouse::Interaction::Pointer)
         } else {
             mouse::Interaction::default()
