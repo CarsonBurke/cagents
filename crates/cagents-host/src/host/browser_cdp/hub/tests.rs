@@ -1003,3 +1003,28 @@ fn a_reconcile_that_read_the_model_before_a_take_over_does_not_undo_it() {
     let attached = world.attach(&agent, 2, OWN_PAGE, "S1");
     assert_eq!(attached["result"]["sessionId"], "S1");
 }
+
+#[test]
+fn a_lineage_attaches_a_bounded_number_of_sessions() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    let sibling = world.agent(world.own);
+    for index in 0..SESSIONS_PER_LINEAGE {
+        world.attach(&agent, index as i64, OWN_PAGE, &format!("S{index}"));
+    }
+    world.send(
+        &sibling,
+        json!({"id": 1, "method": "Target.attachToTarget", "params": {"targetId": OWN_PAGE, "flatten": true}}),
+    );
+    assert!(error_message(&answer(&received(&sibling), 1)).starts_with("Too many sessions"));
+    // Detaching one makes room again.
+    world.send(
+        &agent,
+        json!({"id": 9999, "method": "Target.detachFromTarget", "params": {"sessionId": "S0"}}),
+    );
+    let detach = world.expect_call("Target.detachFromTarget");
+    world.browser_sends(json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "S0", "targetId": OWN_PAGE}}));
+    world.browser_answers(detach, json!({}));
+    let attached = world.attach(&sibling, 2, OWN_PAGE, "T1");
+    assert_eq!(attached["result"]["sessionId"], "T1");
+}

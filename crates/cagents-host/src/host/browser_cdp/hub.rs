@@ -68,6 +68,11 @@ const CONNECTIONS_PER_LINEAGE: usize = 8;
 /// Requests one lineage may have in flight to the browser, across its
 /// connections; the person's connections share another such allowance.
 const CALLS_PER_LINEAGE: usize = 1024;
+/// Sessions one lineage may attach, across its connections, counting
+/// attaches under way. Each is a detach the hub sends when the connection
+/// closes or the person takes the page, so this keeps a few lineages'
+/// detaches well within the hub's share of the relay.
+const SESSIONS_PER_LINEAGE: usize = 128;
 /// Messages that may wait for a window to read them before its relay is
 /// ended as stuck.
 pub(super) const RELAY_QUEUE: usize = 4096;
@@ -1575,6 +1580,13 @@ impl Hub {
                     );
                     return None;
                 }
+                if self.lineage_sessions(key) >= SESSIONS_PER_LINEAGE {
+                    refuse(
+                        self,
+                        "Too many sessions are attached: detach some before attaching more",
+                    );
+                    return None;
+                }
                 let call = Call::Attach {
                     client: key,
                     id: Some(id),
@@ -1737,21 +1749,41 @@ impl Hub {
         })
     }
 
+    /// Whose allowance `key` draws on: its lineage's, or the person's.
+    fn group(&self, key: ClientKey) -> Option<Option<Lineage>> {
+        self.clients.get(&key).map(|client| match client.grant {
+            Grant::Lineage { lineage, .. } => Some(lineage),
+            Grant::Person => None,
+        })
+    }
+
     /// The calls in flight for every connection of `key`'s lineage, or of
     /// the person's when it is theirs.
     fn lineage_calls(&self, key: ClientKey) -> usize {
-        let lineage = |key: &ClientKey| {
-            self.clients.get(key).map(|client| match client.grant {
-                Grant::Lineage { lineage, .. } => Some(lineage),
-                Grant::Person => None,
-            })
-        };
-        let mine = lineage(&key);
+        let mine = self.group(key);
         self.relays
             .values()
             .flat_map(|relay| &relay.in_flight)
-            .filter(|(other, _)| lineage(other) == mine)
+            .filter(|(other, _)| self.group(**other) == mine)
             .map(|(_, count)| count)
+            .sum()
+    }
+
+    /// The pages `key`'s lineage, or the person, attached or is attaching.
+    fn lineage_sessions(&self, key: ClientKey) -> usize {
+        let mine = self.group(key);
+        self.relays
+            .values()
+            .map(|relay| {
+                let attached = relay.sessions.values().filter(|session| {
+                    session.parent.is_none() && self.group(session.client) == mine
+                });
+                let attaching = relay.calls.values().filter(|call| {
+                    matches!(call, Call::Attach { client, id: Some(_), .. }
+                        if self.group(*client) == mine)
+                });
+                attached.count() + attaching.count()
+            })
             .sum()
     }
 

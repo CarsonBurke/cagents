@@ -178,7 +178,12 @@ fn from_this_user(stream: &TcpStream) -> bool {
         }
     };
     // SAFETY: geteuid has no preconditions and cannot fail.
-    owner(&table, client, server) == Some(unsafe { libc::geteuid() })
+    let user = unsafe { libc::geteuid() };
+    let owner = owner(&table, client, server);
+    if owner != Some(user) {
+        tracing::debug!(?owner, %client, "refused a browser connection from another user");
+    }
+    owner == Some(user)
 }
 
 /// The user owning the socket at `local` connected to `remote`, in the

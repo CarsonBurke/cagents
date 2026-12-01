@@ -37,6 +37,7 @@
   const clipboardData = getter(ClipboardEvent.prototype, 'clipboardData');
   const hasFocus = Document.prototype.hasFocus;
   const execCommand = Document.prototype.execCommand;
+  const queryCommandEnabled = Document.prototype.queryCommandEnabled;
   const documentActiveElement = getter(Document.prototype, 'activeElement');
   const shadowActiveElement = getter(ShadowRoot.prototype, 'activeElement');
   const shadowRoot = getter(Element.prototype, 'shadowRoot');
@@ -138,12 +139,14 @@
       if (text) bridge('copy', text, false);
       return;
     }
+    // A cut the page left to the browser takes only a selection it can
+    // edit, and removes it.
+    const cut = kind === 'cut';
+    if (cut && !apply(queryCommandEnabled, currentDocument(), ['delete'])) return;
     const text = selectedText();
     if (!text) return;
     bridge('copy', text, true);
-    // A cut the page left to the browser removes what it took, where the
-    // selection can be edited.
-    if (kind === 'cut') apply(execCommand, currentDocument(), ['delete', false]);
+    if (cut) apply(execCommand, currentDocument(), ['delete', false]);
   };
   listen('copy', onCopy, true);
   listen('cut', onCopy, true);
