@@ -281,8 +281,8 @@ REVIEW_START = re.compile(r'^Update cagents \S+ -> \S+$')
 REVIEW_INTERRUPTS = re.compile(r'^  Interrupted and resumed \(\d+\)')
 REVIEW_CHANGED = 'Update review changed:'
 # What a changed review says of an agent it will interrupt (src/update/review.rs).
-INTERRUPT_DETAIL = re.compile(r'^(?:its current turn (?:will be interrupted|is interrupted|stops|and (?:its )?(?:\d+ )?background tasks?\b.*\bstop)'
-                              r'|stops this agent.s current turn)')
+INTERRUPT_DETAIL = re.compile(r'^its current turn (?:will be interrupted|is interrupted|stops'
+                              r'|and (?:its )?(?:\d+ )?background tasks?\b.*\bstop)')
 # The ordinary review's question. Enter confirms it, as y and yes do
 # (review_answer in src/update.rs); the stop list's [y/N] is another question.
 REVIEW_YES = re.compile(r"^\[rehearsal prompt='[^']*\[Y/n\]' answer='(?:|[yY]|[yY][eE][sS])'\]$")
@@ -2151,6 +2151,9 @@ class Rehearsal:
             evidence['background_agents'], errors = carried.verify_background_agents(self, logs)
             self.errors += errors
         if args.held_tui:
+            # The screen shows vi's tilde lines only while vi runs: it clears
+            # them when it exits. Reading it attaches briefly, which marks the
+            # terminal viewed; the hold is in the window's view, not here.
             held = json.loads((self.root/'held-modifier.json').read_text())['opened'][0]['terminal_id']
             code, screen = self.cli('--no-start','terminal','snapshot',held,check=False)
             running = not code and carried.held_tui_running(carried.strings(screen))
@@ -3087,7 +3090,8 @@ def main():
     run.add_argument('--hold-modifier',action='store_true',help='press the New terminal shortcut in a new focused terminal, so it never sees that modifier released (#5564)')
     run.add_argument('--held-tui',action='store_true',help='with --hold-modifier, run vi in the terminal holding the modifier: an idle, unviewed TUI (#5564)')
     run.add_argument('--expect-continued-run',action='store_true',
-                     help=f'require the run of {carried.CODEX_AGENT} the update stopped to carry on and succeed as the same run (#5571)')
+                     help=f'require the run of {carried.CODEX_AGENT} the update stopped to carry on and succeed as the same run '
+                          '(#5571); needs a --codex-pause that outlasts the update prompt, such as 90')
     seed_options(run)
     seed_options(commands.add_parser('seed'))
     wait=commands.add_parser('wait')
@@ -3129,6 +3133,8 @@ def main():
         parser.error('--held-tui runs vi in the terminal --hold-modifier leaves holding a modifier')
     if args.command == 'run' and args.expect_continued_run and args.no_codex:
         parser.error('--expect-continued-run checks the seeded Codex agent')
+    if args.command == 'run' and args.expect_continued_run and '--wait-for-idle' in args.upgrade_arg:
+        parser.error('--expect-continued-run needs an update that stops the Codex turn, not --wait-for-idle')
     if args.command == 'run' and args.send_while_draining and not args.queue_behind:
         parser.error('--send-while-draining sends to the agent --queue-behind queues for')
     if args.command in ('run','seed') and (args.scale_chats < 0 or args.scale_entries < 0 or args.scale_bytes < 0):

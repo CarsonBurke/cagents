@@ -35,6 +35,8 @@ LATE_REFUSALS = re.compile(r'cannot safely interrupt this conversation|finish it
 # A review line saying the update stops a conversation's turn.
 STOPS_TURN = re.compile(r'current turn[^;]*\bstops?\b|stops this agent.s current turn', re.IGNORECASE)
 HELD_TUI = 'exec vi -n\r'
+# A review line saying the update waits for a conversation.
+WAITS = re.compile(r'\bwaits?\b', re.IGNORECASE)
 # The review's count of the agents the update carries, which it lists only
 # where one needs explaining.
 KEPT_AGENTS = re.compile(r'^\s*Keep running \(\d+\).*\b\d+ agents?\b', re.MULTILINE)
@@ -52,22 +54,25 @@ def agent_record(snapshot, name):
 
 
 def wait_outcome(rehearsal, run, timeout):
-    """The state an agent run ended in, waiting up to TIMEOUT seconds."""
+    """The state an agent run ended in and when, in seconds since the epoch,
+    waiting up to TIMEOUT seconds."""
     _, response = rehearsal.cli('agent', 'wait', run, '--timeout', str(timeout), check=False, timeout=timeout+30)
     results = (response.get('data') or {}).get('results') if isinstance(response, dict) else None
     if isinstance(results, list) and results:
-        return (results[0].get('run') or {}).get('state') or results[0].get('outcome')
-    return None
+        ended = results[0].get('run') or {}
+        finished = ended.get('finished_ms')
+        return ended.get('state') or results[0].get('outcome'), finished/1000 if finished else None
+    return None, None
 
 
-def continuation(before_run, outcome, codex_events, confirmed_at):
+def continuation(before_run, outcome, codex_events, confirmed_at, finished_at=None):
     """Judge one stopped run's continuation. Returns (evidence, errors)."""
     errors = []
     parent = [event for event in codex_events if event.get('event') == 'request' and event.get('parent')]
     interrupts = [event['time'] for event in parent if event.get('method') == 'turn/interrupt']
     later = [event['time'] for event in parent if event.get('method') == 'turn/start'
              and confirmed_at is not None and event['time'] > confirmed_at]
-    evidence = {'run': before_run, 'outcome': outcome, 'interrupted_at': interrupts,
+    evidence = {'run': before_run, 'outcome': outcome, 'finished_at': finished_at, 'interrupted_at': interrupts,
                 'turns_started_after_confirmation': later}
     if not before_run:
         errors.append(f'continued run: case-invalid: {CODEX_AGENT} had no running run when the update began')
@@ -76,6 +81,11 @@ def continuation(before_run, outcome, codex_events, confirmed_at):
                       'not succeeded as the same run')
     if not later:
         errors.append(f'continued run: {CODEX_AGENT}\'s conversation started no turn after the update was confirmed')
+    elif finished_at is None or finished_at <= max(later):
+        # A run settled when the update stopped it, with the continuation
+        # under another run, ends before that turn starts.
+        errors.append(f'continued run: {CODEX_AGENT}\'s run {before_run} ended at {finished_at}, not after the turn '
+                      f'that continued it started at {max(later)}')
     return evidence, errors
 
 
@@ -85,8 +95,9 @@ def verify_continued_run(rehearsal, confirmed_at, *, timeout=300):
     _, record = agent_record(before, CODEX_AGENT)
     running = record and str(record.get('state')).lower() == 'running'
     run = record.get('run') if running else None
-    outcome = wait_outcome(rehearsal, run, timeout) if run else None
-    evidence, errors = continuation(run, outcome, queued.read_jsonl(root/'logs/codex-provider.jsonl'), confirmed_at)
+    outcome, finished_at = wait_outcome(rehearsal, run, timeout) if run else (None, None)
+    evidence, errors = continuation(run, outcome, queued.read_jsonl(root/'logs/codex-provider.jsonl'), confirmed_at,
+                                    finished_at)
     return evidence, errors
 
 
@@ -111,9 +122,10 @@ def background_review(transcript, turns, before=None, after=None):
     if interrupted and not any(STOPS_TURN.search(line) for line in lines):
         errors.append(f'background agents: the update interrupted {SUBAGENT_CHAT}\'s turn, which its review did '
                       'not say it would stop')
-    elif not interrupted and not lines and not carried_on:
-        errors.append(f'background agents: the update review never named {SUBAGENT_CHAT}, and did not carry '
-                      f'its run on (before {before}, after {after})')
+    elif not interrupted and not carried_on and not any(WAITS.search(line) for line in lines):
+        # Saying it keeps working is not enough: its run must still be going.
+        errors.append(f'background agents: the update neither carried {SUBAGENT_CHAT}\'s run on (before {before}, '
+                      f'after {after}) nor said it waits for it' + ('' if lines else '; its review never named it'))
     if evidence['late_refusals']:
         errors.append(f'the update refused: {", ".join(sorted(set(evidence["late_refusals"])))}')
     return evidence, errors

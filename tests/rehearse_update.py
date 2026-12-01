@@ -4045,7 +4045,10 @@ class CarriedWork(unittest.TestCase):
         self.assertIn("ended Cancelled", text)
         self.assertIn("started no turn after", text)
         events.append({"event": "request", "method": "turn/start", "parent": True, "time": 31})
-        evidence, errors = self.carried.continuation("run", "Succeeded", events, 10)
+        # Settled as the update stopped it, its continuation under another run.
+        _, errors = self.carried.continuation("run", "Succeeded", events, 10, 12)
+        self.assertIn("not after the turn that continued it", "\n".join(errors))
+        evidence, errors = self.carried.continuation("run", "Succeeded", events, 10, 40)
         self.assertEqual(errors, [])
         self.assertEqual((evidence["interrupted_at"], evidence["turns_started_after_confirmation"]), ([12], [31]))
         _, errors = self.carried.continuation(None, None, events, 10)
@@ -4053,10 +4056,16 @@ class CarriedWork(unittest.TestCase):
 
     def test_background_agents_need_a_review_line_and_no_late_refusal(self):
         started = {"event": "started", "pid": 4, "prompts": ["Seeded subagents chat"], "time": 1}
-        carried_on = "Update now? [Y/n]\n    chat-subagents · Seeded subagents chat · beta: keeps working\n"
-        evidence, errors = self.carried.background_review(carried_on, [started])
+        carried_on = ("  Keep running (2)        1 terminal, 1 agent; work continues\n"
+                      "    chat-subagents · Seeded subagents chat · beta: keeps working\nUpdate now? [Y/n]\n")
+        evidence, errors = self.carried.background_review(carried_on, [started], ("run", "Running"), ("run", "Running"))
         self.assertEqual(errors, [])
         self.assertEqual(evidence["review_lines"], ["chat-subagents · Seeded subagents chat · beta: keeps working"])
+        # Saying it keeps working proves nothing once its run is gone.
+        _, errors = self.carried.background_review(carried_on, [started], ("run", "Running"), ("run", "Failed"))
+        self.assertIn("neither carried", "\n".join(errors))
+        waits = "    chat-subagents · beta: finishing its turn; the update waits for its background task\n"
+        self.assertEqual(self.carried.background_review(waits, [started])[1], [])
         interrupted = [started, {"event": "interrupted", "pid": 4, "time": 9}]
         _, errors = self.carried.background_review(carried_on, interrupted)
         self.assertIn("did not say it would stop", "\n".join(errors))
@@ -4078,7 +4087,7 @@ class CarriedWork(unittest.TestCase):
         self.assertTrue(evidence["carried_on"])
         for after in (("run", "Cancelled"), ("other", "Running"), None):
             _, errors = self.carried.background_review(counted, [started], ("run", "Running"), after)
-            self.assertIn("did not carry its run on", "\n".join(errors))
+            self.assertIn("neither carried", "\n".join(errors))
         _, errors = self.carried.background_review("Update now? [Y/n]\n", [started], ("run", "Running"),
                                                    ("run", "Running"))
         self.assertIn("never named", "\n".join(errors))
@@ -4094,8 +4103,8 @@ class CarriedWork(unittest.TestCase):
     def test_consent_reads_a_changed_review_of_an_agent_that_carries_on(self):
         from rehearse_update_run import interruptions_consented
         changed = ("Update cagents 0.2.7 -> 0.2.8\nUpdate review changed:\n"
-                   "  codex-alpha · Codex rehearsal · alpha: stops this agent\u2019s current turn; after the update it "
-                   "carries on from where it stopped, where its conversation can\n"
+                   "  codex-alpha · Codex rehearsal · alpha: its current turn stops. Updating stops this agent\u2019s "
+                   "current turn; after the update it carries on from where it stopped, where its conversation can\n"
                    "  chat-subagents · beta: its current turn and its 2 background tasks (\u201cA\u201d and \u201cB\u201d) stop; "
                    "background work will not resume automatically\n"
                    "[rehearsal prompt='Update now? [Y/n]' answer='']\n")
