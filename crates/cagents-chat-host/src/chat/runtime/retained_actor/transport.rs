@@ -2305,10 +2305,23 @@ impl RemoteActor {
             payload,
             response,
         } = reserved;
+        // A send that unwinds leaves the input's delivery unknown, as a
+        // failed call does: the pump must still settle it, or it fences every
+        // later input.
+        let mut unwinding = UnwindingSend {
+            actor: self,
+            identity: Some(identity.clone()),
+        };
+        #[cfg(test)]
+        if PANIC_SEND.take() {
+            panic!("fixture: the send of a retained input panics");
+        }
         // Preserve the exact identity and envelope before crossing the socket.
         // An ambiguous write keeps the receipt pending and fences new input
         // until the metadata pump observes, retransmits or settles it.
-        let refusal = match self.answer::<InputReceipt>("input", json!([identity, payload])) {
+        let answered = self.answer::<InputReceipt>("input", json!([identity, payload]));
+        unwinding.identity = None;
+        let refusal = match answered {
             Ok(Ok(receipt)) => {
                 self.apply_receipts(&[receipt]);
                 return response;
@@ -2330,13 +2343,19 @@ impl RemoteActor {
                 None
             }
         };
+        self.await_retransmission(&identity, refusal);
+        response
+    }
+    /// Has the pump settle a sent input whose delivery is unknown: ask the
+    /// helper again, or take `refusal` for its answer.
+    fn await_retransmission(&self, identity: &InputIdentity, refusal: Option<String>) {
         if let Some(uncertain) = self
             .0
             .uncertain_input
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_mut()
-            .filter(|uncertain| uncertain.identity == identity)
+            .filter(|uncertain| uncertain.identity == *identity)
         {
             // The caller's wait for the outcome starts now.
             uncertain.acknowledgement_deadline = Instant::now() + ACKNOWLEDGEMENT_WAIT;
@@ -2347,7 +2366,6 @@ impl RemoteActor {
             uncertain.refusal = refusal;
         }
         self.0.wake.notify();
-        response
     }
     /// Inputs reach the helper one at a time, so a caller who arrives while
     /// an earlier input is unconfirmed waits for it to be settled rather
@@ -3185,6 +3203,30 @@ fn validate_presentation_codec(version: u16) -> Result<(), String> {
         return Err("Retained binary presentation requires a matching wire version".into());
     }
     Ok(())
+}
+
+/// Hands an input whose send unwound to the pump to settle.
+struct UnwindingSend<'a> {
+    actor: &'a RemoteActor,
+    identity: Option<InputIdentity>,
+}
+
+impl Drop for UnwindingSend<'_> {
+    fn drop(&mut self) {
+        if let Some(identity) = self.identity.take() {
+            tracing::warn!(
+                sequence = identity.sequence,
+                "a retained input's send unwound; its delivery is unknown"
+            );
+            self.actor.await_retransmission(&identity, None);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Has this thread's next send of a retained input panic.
+    pub(super) static PANIC_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// An input given its place in the helper's order, yet to be sent.

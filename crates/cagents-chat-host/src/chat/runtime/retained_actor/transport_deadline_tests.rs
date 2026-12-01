@@ -289,3 +289,41 @@ fn a_helper_that_refuses_admission_within_the_wait_refuses_the_courier() {
         "{refused:?}"
     );
 }
+
+/// A send that panics leaves its input for the pump to settle, as a failed
+/// call does, rather than fencing every later input for good.
+#[test]
+fn a_retained_input_whose_send_panics_is_left_for_the_pump_to_settle() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("actor");
+    let _listener = crate::descriptor::bind(&socket).unwrap();
+    let actor = RemoteActor::fixture_at(socket);
+    let reserved = actor
+        .reserve_input(
+            InputPayload::IdlePrompt {
+                text: "into the turn".into(),
+                steer: true,
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+    let identity = reserved.identity.clone();
+    let unsent = |actor: &RemoteActor| {
+        actor
+            .0
+            .uncertain_input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|uncertain| uncertain.identity == identity)
+            .map(|uncertain| uncertain.retransmit.is_none())
+    };
+    assert_eq!(unsent(&actor), Some(true));
+    PANIC_SEND.set(true);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        actor.send_reserved(reserved)
+    }));
+    assert!(unwound.is_err());
+    // Still fenced, but now as one the pump asks the helper about again.
+    assert_eq!(unsent(&actor), Some(false));
+}
