@@ -252,8 +252,14 @@ impl Turn {
                 }),
                 None => "1 step".to_owned(),
             },
-            steps => summarize_steps(steps, items, presented, self.failed + self.denied > 0)
-                .unwrap_or_else(|| format!("{} steps", steps.len())),
+            steps => summarize_steps(
+                steps,
+                items,
+                presented,
+                self.failed + self.denied > 0,
+                self.denied >= steps.len(),
+            )
+            .unwrap_or_else(|| format!("{} steps", steps.len())),
         };
         self.summary.push_str(&self.state_suffix());
     }
@@ -1113,7 +1119,11 @@ fn summarize_steps<'c, T: Borrow<Item>>(
     items: &[T],
     presented: &impl Presented<'c>,
     counts_steps: bool,
+    // Every step was refused, so none of them happened: the line says what
+    // they tried, "Tried to run 2 commands", and its end says why.
+    tried: bool,
 ) -> Option<String> {
+    let said = |done: &'static str, tried_to: &'static str| if tried { tried_to } else { done };
     let mut edited = std::collections::BTreeSet::new();
     // Edits are named by the files they changed, which is not how many
     // edits there were: a failed edit retried on the same file is two.
@@ -1175,13 +1185,21 @@ fn summarize_steps<'c, T: Borrow<Item>>(
             edits => format!("{edits} edits"),
         };
         // An edit that named no file says only that it was made.
+        let made = said("made", "make");
         parts.push(if edited.is_empty() {
-            format!("made {edits}")
+            format!("{made} {edits}")
         } else {
-            format!("made {edits} to {}", counted(edited.len(), "file", "files"))
+            format!(
+                "{made} {edits} to {}",
+                counted(edited.len(), "file", "files")
+            )
         });
     } else if !edited.is_empty() {
-        parts.push(format!("edited {}", counted(edited.len(), "file", "files")));
+        parts.push(format!(
+            "{} {}",
+            said("edited", "edit"),
+            counted(edited.len(), "file", "files")
+        ));
     }
     if preparing > 0 {
         parts.push(match preparing {
@@ -1190,7 +1208,11 @@ fn summarize_steps<'c, T: Borrow<Item>>(
         });
     }
     if ran > 0 {
-        parts.push(format!("ran {}", counted(ran, "command", "commands")));
+        parts.push(format!(
+            "{} {}",
+            said("ran", "run"),
+            counted(ran, "command", "commands")
+        ));
     }
     match (read, skills) {
         (0, 0) => {}
@@ -1203,39 +1225,58 @@ fn summarize_steps<'c, T: Borrow<Item>>(
         )),
     }
     if searched > 0 {
-        parts.push(format!("ran {}", counted(searched, "search", "searches")));
+        parts.push(format!(
+            "{} {}",
+            said("ran", "run"),
+            counted(searched, "search", "searches")
+        ));
     }
     if listed > 0 {
         parts.push(format!(
-            "listed {}",
+            "{} {}",
+            said("listed", "list"),
             counted(listed, "directory", "directories")
         ));
     }
     if web > 0 {
+        let searched = said("searched", "search");
         parts.push(match web {
-            1 => "searched the web".to_owned(),
-            count => format!("searched the web {count} times"),
+            1 => format!("{searched} the web"),
+            count => format!("{searched} the web {count} times"),
         });
     }
     if used > 0 {
-        parts.push(format!("used {}", counted(used, "tool", "tools")));
+        parts.push(format!(
+            "{} {}",
+            said("used", "use"),
+            counted(used, "tool", "tools")
+        ));
     }
     if viewed > 0 {
-        parts.push(format!("viewed {}", counted(viewed, "image", "images")));
+        parts.push(format!(
+            "{} {}",
+            said("viewed", "view"),
+            counted(viewed, "image", "images")
+        ));
     }
     if context > 0 {
+        let added = said("added", "add");
         parts.push(match context {
-            1 => "added context".to_owned(),
-            count => format!("added context {count} times"),
+            1 => format!("{added} context"),
+            count => format!("{added} context {count} times"),
         });
     }
     if coordinating > 0 {
+        let worked = said("worked", "work");
         parts.push(match coordinating {
-            1 => "worked with another agent".to_owned(),
-            count => format!("worked with other agents {count} times"),
+            1 => format!("{worked} with another agent"),
+            count => format!("{worked} with other agents {count} times"),
         });
     }
     let mut summary = parts.join(", ");
+    if tried {
+        summary.insert_str(0, "tried to ");
+    }
     let first = summary.get(..1)?.to_uppercase();
     summary.replace_range(..1, &first);
     Some(summary)
@@ -1789,7 +1830,11 @@ mod tests {
                 "later success must not hide a refused step, in words or in its mark"
             );
         }
-        assert_eq!(summary(&[Denied, Denied]), "Ran 2 commands · all denied");
+        // None of them ran.
+        assert_eq!(
+            summary(&[Denied, Denied]),
+            "Tried to run 2 commands · all denied"
+        );
         assert_eq!(
             summary_and_glyph(&[Failed, Denied, Succeeded]),
             (
