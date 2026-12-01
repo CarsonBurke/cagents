@@ -756,6 +756,10 @@ handle_control() {
         if [ "$busy" = false ] || [ "${#queued_frames[@]}" -eq 0 ]; then answer=nothing_waiting; fi
         metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "$answer" \
             '{still_queued: map(select(type == "object") | .uuid), send_now: $answer}')
+    elif [ "$subtype" = interrupt ]; then
+        # A plain Stop drops what this fixture holds (below), and its answer
+        # says so as Claude Code's does.
+        metadata='{"still_queued":[]}'
     elif [ "$subtype" = initialize ]; then
         metadata=$(jq -cn --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,models:[{value:"haiku",displayName:"Claude Haiku"}]}')
         if [ "$fast_fixture" = 1 ]; then

@@ -3281,9 +3281,15 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     assert!(adapter.submissions.is_empty());
     assert_eq!(adapter.take_courier_steer(), None);
 
+    let next_turn = |adapter: &mut Claude| {
+        adapter.attention_generation += 1;
+        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    };
     // One Claude Code drops before it holds it goes back to the courier,
-    // with nothing for the person to see.
+    // with nothing for the person to see. The courier delivers it after the
+    // turn rather than steer that turn again, and steers the next.
     for state in ["refused", "discarded", "cancelled"] {
+        next_turn(&mut adapter);
         let sent = adapter.courier_steer(steer(state)).unwrap();
         let dropped = adapter
             .receive(lifecycle(&sent.writes[0]["uuid"], state))
@@ -3297,7 +3303,10 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
             "{state}"
         );
         assert!(adapter.submissions.is_empty());
+        assert!(!adapter.courier_steers(), "{state}");
     }
+    next_turn(&mut adapter);
+    assert!(adapter.courier_steers());
     // A /clear refuses one it has not taken.
     adapter.courier_steer(steer("cleared")).unwrap();
     adapter
@@ -3307,7 +3316,7 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
 
     // A turn being stopped or answering a correlated run takes none, and
     // only a prompt is steered.
-    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    next_turn(&mut adapter);
     assert!(adapter.courier_steers());
     adapter.interruption = Some(false);
     assert!(!adapter.courier_steers());
@@ -3379,6 +3388,73 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
     adapter.receive(lifecycle(&id, "cancelled")).unwrap();
     assert!(!adapter.busy);
     assert!(matches!(adapter.take_courier_steer(), Some(Err(_))));
+    // That refusal belonged to no running turn, so the next is steered.
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.busy = true;
+    assert!(adapter.courier_steers());
+}
+
+#[test]
+fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    // Whether Claude Code's answer to the Stop or the turn's end comes first,
+    // and whether it still holds the message.
+    for (answer_first, keeps) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("answer first {answer_first}, kept {keeps}");
+        let mut adapter = Claude {
+            ready: true,
+            busy: true,
+            async_input: true,
+            ..Default::default()
+        };
+        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        let id = adapter
+            .courier_steer(Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap()
+            .writes[0]["uuid"]
+            .clone();
+        adapter.receive(lifecycle(&id, "queued")).unwrap();
+        assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        let request = stop.writes[0]["request_id"].clone();
+        let still_queued = if keeps { json!([id]) } else { json!([]) };
+        let answer = json!({"type":"control_response","response":{"subtype":"success",
+            "request_id":request,"response":{"still_queued":still_queued}}});
+        let result = json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"});
+        let mut events = Vec::new();
+        for frame in if answer_first {
+            [answer, result]
+        } else {
+            [result, answer]
+        } {
+            events.extend(adapter.receive(frame).unwrap().events);
+        }
+        assert_eq!(adapter.busy, keeps, "{case}");
+        if !keeps {
+            assert!(
+                matches!(events.iter().rev().find_map(|event| match event {
+                    Event::Status { detail, .. } => Some(detail.as_str()),
+                    _ => None,
+                }), Some(detail) if detail == chat::TURN_INTERRUPTED),
+                "{case}: {events:?}"
+            );
+        }
+        // Should Claude Code start it after all, it is still shown.
+        let started = adapter.receive(lifecycle(&id, "started")).unwrap();
+        assert!(
+            started
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Item(_))),
+            "{case}"
+        );
+        assert!(adapter.busy, "{case}");
+        assert!(adapter.submissions.is_empty(), "{case}");
+    }
 }
 
 #[test]
@@ -3600,7 +3676,7 @@ fn queued_inputs_share_a_bounded_retained_payload_budget() {
 
 #[test]
 fn cancelled_queued_input_never_enters_the_transcript() {
-    for state in ["cancelled", "discarded"] {
+    for state in ["cancelled", "discarded", "refused"] {
         let mut adapter = Claude {
             ready: true,
             busy: true,

@@ -347,6 +347,56 @@ fn a_turn_whose_queue_is_taken_back_before_it_starts_settles_then() {
     assert!(adapter.execution.is_none());
 }
 
+/// A courier message Claude Code holds starts the next turn even when the
+/// person takes back what the turn made way for, so the conversation stays
+/// at work until it does.
+#[test]
+fn a_held_courier_message_keeps_a_turn_that_made_way_at_work() {
+    let mut adapter = working();
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    let courier = adapter
+        .courier_steer(Command::Prompt {
+            text: "[Message from Release notes]".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Steer,
+        })
+        .unwrap();
+    let courier = string(&courier.writes[0], "uuid").to_owned();
+    adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":courier,"state":"queued"}))
+        .unwrap();
+    let first = queue(&mut adapter, "first", PromptMode::Steer, true);
+    let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    answer(
+        &mut adapter,
+        &asked,
+        json!({"still_queued":[courier, first],"send_now":"delivering"}),
+    );
+    adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false,
+            "terminal_reason":"aborted_streaming","stop_reason":"tool_use"}))
+        .unwrap();
+    let gone = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":first,"state":"cancelled"}))
+        .unwrap();
+    assert!(finished(&gone));
+    assert!(adapter.busy);
+    let started = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":courier,"state":"started"}))
+        .unwrap();
+    assert!(
+        started
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Item(_)))
+    );
+    assert!(adapter.busy);
+    adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false}))
+        .unwrap();
+    assert!(!adapter.busy);
+}
+
 /// A message on its way back to the composer is neither named nor waited
 /// for: the request names the next.
 #[test]
