@@ -149,8 +149,9 @@ cannot_update() {
 
 $(quote "$cli") daemon upgrade --version $bundled"
     else
-        instead="Cagents opens $current. To update, quit cagents and run this in Terminal:
+        instead="Cagents opens $current. To update, close every terminal and agent session, quit cagents, then run these in Terminal. The first stops the cagents daemon, and refuses while sessions remain.
 
+$(quote "$cli") --no-start daemon stop --require-empty
 curl -fsSL https://github.com/CarsonBurke/cagents/releases/download/v$bundled/install-macos.sh | sh -s -- --version $bundled"
     fi
     alert "Cagents cannot update to $bundled" "$1
@@ -166,23 +167,43 @@ update() {
     directory=$(mktemp -d "${TMPDIR:-/tmp}/cagents-update.XXXXXX") \
         || cannot_update "The update's Terminal command could not be written."
     script=$directory/Update\ cagents.command
+    cli_quoted=$(quote "$cli")
     if [ "$route" = updater ]; then
-        command="$(quote "$cli") daemon upgrade --version $(quote "$bundled")"
-        failed="The update did not finish, and cagents $current is still installed. Open Cagents again to retry the update or to keep using $current."
+        update="$cli_quoted daemon upgrade --version $(quote "$bundled")"
+        retry="Open Cagents again to retry the update or to keep using $current."
     else
         verified_installer || { rm -rf "$directory"; cannot_update "The installer in this copy of Cagents is incomplete or changed."; }
-        command="CAGENTS_ARCHIVE=$(quote "$archive") CAGENTS_CHECKSUMS=$(quote "$checksums") /bin/sh $(quote "$resources/install-macos.sh") --version $(quote "$bundled") --prefix $(quote "$prefix")"
-        failed="cagents $current is still installed. Once you have done what the installer asks above, open Cagents again to update."
+        update="CAGENTS_ARCHIVE=$(quote "$archive") CAGENTS_CHECKSUMS=$(quote "$checksums") /bin/sh $(quote "$resources/install-macos.sh") --version $(quote "$bundled") --prefix $(quote "$prefix")"
+        retry="Close every terminal and agent session, quit cagents, and open Cagents again to update."
     fi
+    # Any release's window, and nothing else, runs PREFIX/versions/*/bin/cagents-ui.
+    windows="^$(printf '%s' "$prefix" | sed 's/[][\.*^$+?(){}|]/\\&/g')/versions/[^/]+/bin/cagents-ui( |\$)"
     if ! {
         printf '#!/bin/sh\n'
         printf 'rm -rf %s\n' "$(quote "$directory")"
         printf 'printf "%%s\\n\\n" %s\n' "$(quote "Updating cagents $current to $bundled.")"
-        printf 'if %s; then\n' "$command"
-        printf '    %s -x -U "$(id -u)" cagents-ui > /dev/null || exec %s %s\n' "$(quote "$pgrep")" "$(quote "$open")" "$(quote "$bundle")"
+        if [ "$route" = installer ]; then
+            # The login item keeps this release's daemon running; the installer
+            # refuses beside it, and stopping it refuses while sessions remain.
+            printf 'if %s --no-start daemon status --json 2>/dev/null | grep -Eq %s; then\n' "$cli_quoted" "$(quote '"(running|daemon_present)": *true')"
+            printf '    printf "%%s\\n" %s\n' "$(quote "Stopping the cagents daemon. It refuses while terminals or agents are still running.")"
+            printf '    if ! %s --no-start daemon stop --require-empty; then\n' "$cli_quoted"
+            printf '        printf "\\n%%s\\n" %s\n' "$(quote "The daemon is still running, so nothing was changed. $retry")"
+            printf '        exit 1\n'
+            printf '    fi\n'
+            printf 'fi\n'
+        fi
+        printf 'if %s; then\n' "$update"
+        printf '    %s -U "$(id -u)" -f %s > /dev/null || exec %s %s\n' "$(quote "$pgrep")" "$(quote "$windows")" "$(quote "$open")" "$(quote "$bundle")"
         printf '    exit 0\n'
         printf 'fi\n'
-        printf 'printf "\\n%%s\\n" %s\n' "$(quote "$failed")"
+        # An update can select the new release and still report a failure,
+        # such as windows it could not confirm reopening.
+        printf 'if [ "$(readlink %s)" = %s ]; then\n' "$(quote "$prefix/current")" "$(quote "versions/$current")"
+        printf '    printf "\\n%%s\\n" %s\n' "$(quote "The update did not finish, and cagents $current is still installed. $retry")"
+        printf 'else\n'
+        printf '    printf "\\n%%s\\n" %s\n' "$(quote "cagents $bundled is installed, but the update reported a problem above. Open Cagents to continue.")"
+        printf 'fi\n'
         printf 'exit 1\n'
     } > "$script" || ! chmod 0700 "$script"; then
         rm -rf "$directory"
@@ -199,7 +220,11 @@ update() {
 offer_newer() {
     stable=$(printf '%s' "$bundled" | grep -Ex '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)') || stable=
     case $current in *-*) stable= ;; esac
+    # The update and its Terminal command keep to the release named here.
     cli=$prefix/current/bin/cagents
+    if bin=$(CDPATH= cd -P "$prefix/current/bin" 2>/dev/null && pwd -P); then
+        cli=$bin/cagents
+    fi
     if [ -z "$stable" ]; then
         # The updater and the published installer take only release versions.
         route=none
@@ -208,16 +233,12 @@ offer_newer() {
         route=installer
     else
         route=updater
-        # The update and its Terminal command keep to the release named here.
-        if bin=$(CDPATH= cd -P "$prefix/current/bin" 2>/dev/null && pwd -P); then
-            cli=$bin/cagents
-        fi
     fi
     if [ "$route" = none ]; then
         say "this app contains cagents $bundled, which cannot replace the installed $current; opening $current"
         interactive || exit 0
         alert "Cagents opens $current" \
-            "This copy of Cagents contains $bundled, a build that cannot replace the installed release $current." \
+            "This copy of Cagents contains $bundled. cagents updates only from one published release to a newer one, and $bundled or the installed $current is a test or prerelease build, so $current stays installed. To use $bundled instead, uninstall cagents, which keeps your data, then open this app again." \
             "Open $current" > /dev/null
         exit 0
     fi
@@ -225,16 +246,15 @@ offer_newer() {
         if [ "$route" = updater ]; then
             say "this app contains cagents $bundled, but opens the installed $current. To update, run: $(quote "$cli") daemon upgrade --version $bundled"
         else
-            say "this app contains cagents $bundled, but opens the installed $current, which cannot update itself. Quit cagents, then open this app to update."
+            say "this app contains cagents $bundled, but opens the installed $current, which cannot update itself. To update, open this app in the graphical session."
         fi
         exit 0
     fi
-    [ "$route" != updater ] || [ -x "$cli" ] \
-        || cannot_update "The command line of the installed cagents $current is missing."
+    [ -x "$cli" ] || cannot_update "The command-line tool of the installed cagents $current is missing."
     if [ "$route" = updater ]; then
         how="The update downloads cagents $bundled and runs in Terminal. It shows which terminals and agents it stops or restarts, and asks before changing anything. Cagents then opens on $bundled."
     else
-        how="cagents $current cannot update itself, so this app's installer runs in Terminal. Save your work, close every session and quit cagents first: the installer stops while the cagents daemon runs, and says how to stop it. Cagents then opens on $bundled."
+        how="cagents $current cannot update itself, so this app's installer runs in Terminal. Before you continue, save your work, close every terminal and agent session, and quit cagents. Terminal then stops the cagents daemon, which it refuses to do while sessions remain, and installs $bundled. Cagents then opens on $bundled."
     fi
     choice=$(alert "Update cagents to $bundled?" "cagents $current is installed. This copy of Cagents contains $bundled.
 

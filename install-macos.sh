@@ -262,10 +262,14 @@ owned_agent() {
 }
 
 stop_instructions() {
+    # The installed CLI by its full path: ~/.local/bin is often not on PATH.
+    cli=cagents
+    [ ! -x "$PREFIX/current/bin/cagents" ] \
+        || cli="'$(printf '%s' "$PREFIX/current/bin/cagents" | sed "s/'/'\\\\''/g")'"
     printf '%s\n' \
         "To install over it safely: save your work, finish or close every hosted session, and quit every cagents window." \
-        "Then run \`cagents --no-start daemon stop --require-empty\` (it refuses while sessions remain), check that" \
-        "\`cagents --no-start daemon status\` reports stopped, and run this installer again."
+        "Then run \`$cli --no-start daemon stop --require-empty\` (it refuses while sessions remain), check that" \
+        "\`$cli --no-start daemon status\` reports stopped, and run this installer again."
 }
 
 # Unloads the login item, only when the job launchd has loaded is this

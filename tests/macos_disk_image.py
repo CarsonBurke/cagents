@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -176,7 +177,10 @@ print({answer!r})
 printf '%s\\n' "$1" >> "$OPENS"
 case $1 in *.command) cp "$1" "$OPENED" ;; esac
 {"exit 0" if opens else "exit 1"}""")
-        executable(tools / "pgrep", f'[ "$1 $2 $4" = "-x -U cagents-ui" ] && exit {0 if window else 1}')
+        self.windows = tools / "windows"
+        executable(tools / "pgrep", f'''[ "$1 $3" = "-U -f" ] || exit 2
+printf '%s' "$4" > {str(self.windows)!r}
+exit {0 if window else 1}''')
         self.environment.update(CAGENTS_TEST_DESKTOP_TOOLS=str(tools), TMPDIR=str(self.home),
                                 OPENS=str(self.opens), OPENED=str(self.opened))
 
@@ -241,6 +245,12 @@ case $1 in *.command) cp "$1" "$OPENED" ;; esac
         self.assertIn(f"Updating cagents 9.9.8+preview.1 to {VERSION}.", command.stdout)
         self.assertEqual((self.home / "upgrade").read_text(), f"daemon upgrade --version {VERSION}\n")
         self.assertEqual(self.opens.read_text(), f"{self.app}\n")
+        # Only a window of this installation's releases keeps Cagents from opening.
+        windows = re.compile(self.windows.read_text())
+        self.assertTrue(windows.search(f"{self.prefix}/versions/{VERSION}/bin/cagents-ui --window main"))
+        self.assertTrue(windows.search(f"{self.prefix}/versions/9.9.8/bin/cagents-ui"))
+        self.assertFalse(windows.search(f"{self.prefix}/versions/{VERSION}/bin/cagentsd"))
+        self.assertFalse(windows.search(f"{self.home}/src/target/dev-runtime/cagents-ui"))
 
     def test_update_that_reopened_its_windows_opens_no_other(self):
         self.select_installed("9.9.8", cli="exit 0")
@@ -259,6 +269,15 @@ case $1 in *.command) cp "$1" "$OPENED" ;; esac
         self.assertIn("The update did not finish, and cagents 9.9.8 is still installed.", command.stdout)
         self.assertFalse(self.opens.exists())
 
+    def test_update_that_selected_the_release_but_reported_a_problem_says_so(self):
+        self.select_installed("9.9.8", cli=f'ln -sfn versions/{VERSION} "$HOME/Library/Application Support/cagents-install/current"; exit 1')
+        self.desktop(answer=f"Update to {VERSION}")
+        self.run_app()
+        command = self.run_command()
+        self.assertEqual(command.returncode, 1)
+        self.assertIn(f"cagents {VERSION} is installed, but the update reported a problem above.", command.stdout)
+        self.assertNotIn("still installed", command.stdout)
+
     def test_release_that_cannot_update_itself_runs_this_apps_installer(self):
         self.select_installed("0.2.4+preview.1")
         self.set_installer('''set -eu
@@ -276,6 +295,29 @@ printf '%s\\n' "$*" "$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" > "$HOME/installed"'
         ])
         self.assertEqual(self.opens.read_text(), f"{self.app}\n")
 
+    def test_installer_route_stops_the_running_daemon_first(self):
+        running = '[ "$*" = "--no-start daemon status --json" ] && echo \'{"data":{"running": true,"daemon_present":true}}\' && exit 0'
+        for stops in (True, False):
+            with self.subTest(stops=stops):
+                stop = f'[ "$*" = "--no-start daemon stop --require-empty" ] && echo stopped >> "$HOME/stops" && exit {0 if stops else 1}'
+                self.select_installed("0.2.4", cli=f"{running}\n{stop}\nexit 2")
+                self.set_installer('touch "$HOME/installed"')
+                self.desktop(answer=f"Update to {VERSION}")
+                self.run_app()
+                command = self.run_command()
+                self.assertEqual((self.home / "stops").read_text(), "stopped\n")
+                self.assertIn("Stopping the cagents daemon.", command.stdout)
+                self.assertEqual(self.launched.exists(), stops)
+                if stops:
+                    self.assertEqual(command.returncode, 0, command.stderr)
+                else:
+                    self.assertEqual(command.returncode, 1)
+                    self.assertIn("The daemon is still running, so nothing was changed.", command.stdout)
+                    self.assertFalse(self.opens.exists())
+                self.launched.unlink(missing_ok=True)
+                (self.home / "stops").unlink()
+                self.reset_installation()
+
     def test_changed_installer_is_not_offered_to_a_release_that_cannot_update_itself(self):
         self.select_installed("0.2.4")
         executable(self.installer, 'touch "$HOME/installed"')
@@ -285,6 +327,8 @@ printf '%s\\n' "$*" "$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" > "$HOME/installed"'
         offer, explanation = self.recorded_alerts()
         self.assertIn("The installer in this copy of Cagents is incomplete or changed.", explanation[1])
         self.assertIn(f"curl -fsSL https://github.com/CarsonBurke/cagents/releases/download/v{VERSION}/", explanation[1])
+        cli = str((self.prefix / "versions/0.2.4/bin/cagents").resolve()).replace("'", "'\\''")
+        self.assertIn(f"'{cli}' --no-start daemon stop --require-empty\n", explanation[1])
         self.assertFalse(self.opens.exists())
         self.assertEqual(list(self.home.glob("cagents-update.*")), [])
 
