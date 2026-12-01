@@ -59,13 +59,14 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `check` | `check:isolation`, then `check:cli`, `check:host` and `check:ui`, each admitted to the build host on its own |
 | `check:isolation` | Check, without compiling, that each lane resolves only its own dependency graph ([feature boundaries](#feature-boundaries)) |
 | `check:protocol` | The [IPC source contract](#testing) and its companion checks, against the merge base with `origin/main` or `--base REF` |
+| `check:bundled` | That each bundled asset's current SHA-256, such as the cagents skill's, is the last entry of its append-only list ([`scripts/check-bundled-assets`](#testing)) |
 | `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default |
 | `test:contracts` | Test the focused vendored-crate contract packages |
 | `test` | The three lane test suites, one after another |
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
 | `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
-| `ci` | What GitHub CI runs: `fmt:check`, `check:protocol` and `test:scripts`; none of it compiles Rust |
+| `ci` | What GitHub CI runs: `fmt:check`, `check:protocol`, `check:bundled` and `test:scripts`; none of it compiles Rust |
 | `install` | [Install your checkout](#installing-your-checkout) |
 | `package`, `package:smoke` | Build Linux packages; exercise package upgrades in a networkless root |
 | `release:build`, `release:verify` | [Build a release](releasing.md#building-a-release) from a tag; verify a bundle without publishing |
@@ -2365,6 +2366,12 @@ still need protocol review and, where applicable, a version bump. Two divergent
 branches cannot detect one another before comparison or merge. Which
 protocols live updates start from is a separate decision, recorded in
 `RELEASED_SOURCES` and enforced by `scripts/check-update-sources`.
+
+`mise run check:bundled` reads the append-only hash list of each bundled asset,
+such as `BUNDLED` for `assets/skills/cagents/SKILL.md` in
+`src/agent_execution/bundled.rs`, and fails unless the current file's SHA-256
+is its last entry; the message names the hash to append. A Rust test checks
+the same, but CI compiles no Rust, so CI runs this instead.
 
 The four named-tree reconciliation contracts share their cases between the root
 UI target and a focused workspace package. For edits confined to vendored

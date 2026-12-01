@@ -163,6 +163,10 @@ run = [
   "scripts/check-update-sources",
 ]
 
+[tasks."check:bundled"]
+description = "Check every bundled asset's current hash is the last its append-only list records"
+run = "scripts/check-bundled-assets"
+
 # Tests ----------------------------------------------------------------------
 # The gate builds each lane's tests in a slot and runs them afterwards under a
 # memory limit. HOST tests get their matched daemon helper automatically.
@@ -251,9 +255,9 @@ run = "scripts/check-format"
 
 # What GitHub CI runs; none of it compiles Rust.
 [tasks.ci]
-description = "Run the checks GitHub CI runs: formatting, protocol contracts and script suites"
+description = "Run the checks GitHub CI runs: formatting, protocol contracts, bundled asset hashes and script suites"
 usage = 'arg "[unexpected]..." var=#true hide=#true'
-run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { tasks = ["fmt:check", "check:protocol", "test:scripts"] }]
+run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { tasks = ["fmt:check", "check:protocol", "check:bundled", "test:scripts"] }]
 
 # Mobile ---------------------------------------------------------------------
 # The Android app in mobile/ builds with Gradle on the build host, as Rust
