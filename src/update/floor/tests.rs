@@ -1284,6 +1284,66 @@ fn a_census_refusal_comes_before_any_interruption() {
     }
 }
 
+/// A conversation the update interrupted once whose provider starts a turn
+/// again is interrupted anew. Until that turn stops too, the report says the
+/// interruption is unconfirmed, and the subagents it stops count with the
+/// first turn's.
+#[test]
+fn a_second_interruption_is_reported_until_it_stops_with_its_subagents() {
+    let (source, first) = interrupt_fixture();
+    let daemon = source.preview.daemon.clone().unwrap();
+    let label = source
+        .preview
+        .labels
+        .names
+        .get(&first)
+        .cloned()
+        .unwrap_or_else(|| {
+            daemon
+                .sessions
+                .iter()
+                .find(|item| item.id == first)
+                .unwrap()
+                .title
+                .clone()
+        });
+    let key = (impact::SessionKind::NativeChat, first);
+    let mut survivors = Survivors::default();
+    survivors.record_interrupt_requests(&source.preview, &daemon);
+    survivors.record_settled_interruptions(&source.preview, &daemon, &[]);
+    assert!(survivors.unconfirmed_interrupts.is_empty());
+    let first_tasks = survivors.interrupted[&key].background_tasks.clone();
+
+    let mut again = daemon.clone();
+    for item in &mut again.sessions {
+        if item.id == first {
+            item.interrupted_subagents = vec!["started-after-the-first-interruption".into()];
+        }
+    }
+    // Asked again, it is unconfirmed even before the update polls it.
+    survivors.record_interrupt_requests(&source.preview, &again);
+    assert!(survivors.unconfirmed_interrupts.contains_key(&key));
+    survivors.record_settled_interruptions(&source.preview, &again, &[first]);
+    let report = survivors.prepared_report();
+    assert!(
+        report.contains(&format!("Interruption was not confirmed:\n  {label}")),
+        "{report}"
+    );
+
+    survivors.record_settled_interruptions(&source.preview, &again, &[]);
+    assert!(survivors.unconfirmed_interrupts.is_empty());
+    let tasks = &survivors.interrupted[&key].background_tasks;
+    assert!(tasks.contains("started-after-the-first-interruption"));
+    assert!(tasks.is_superset(&first_tasks));
+    assert!(
+        !survivors
+            .prepared_report()
+            .contains("Interruption was not confirmed"),
+        "{}",
+        survivors.prepared_report()
+    );
+}
+
 #[test]
 fn partial_interruption_effects_are_reported_without_claiming_daemon_preparation() {
     let (mut source, first) = interrupt_fixture();
