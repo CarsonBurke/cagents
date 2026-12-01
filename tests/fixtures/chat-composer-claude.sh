@@ -805,7 +805,7 @@ side_question() {
 }
 
 handle_control() {
-    local frame=$1 id subtype metadata requested uuid task tool answer=
+    local frame=$1 id subtype metadata requested uuid task tool answer= response late= queued
     id=$(printf '%s' "$frame" | jq -r '.request_id')
     subtype=$(printf '%s' "$frame" | jq -r '.request.subtype')
     metadata='{}'
@@ -824,6 +824,17 @@ handle_control() {
         # A plain Stop drops what this fixture holds (below), and its answer
         # says so as Claude Code's does.
         metadata='{"still_queued":[]}'
+        # Optional late answer: while fixture-stop-answer-seconds holds
+        # seconds, a Stop that cuts a turn short is answered only that long
+        # after the turn records the stop, and the turn's result follows the
+        # answer. Nothing else is read meanwhile.
+        if [ "$busy" = true ] && [ -s "$config/fixture-stop-answer-seconds" ]; then
+            late=$(head -n 1 "$config/fixture-stop-answer-seconds")
+            if ! [[ $late =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
+                printf '%s\n' "fixture: fixture-stop-answer-seconds must hold seconds, such as 4 or 2.5, not '$late'" >&2
+                exit 2
+            fi
+        fi
     elif [ "$subtype" = initialize ]; then
         metadata=$(jq -cn --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,models:[{value:"haiku",displayName:"Claude Haiku"}]}')
         if [ "$fast_fixture" = 1 ]; then
@@ -861,8 +872,9 @@ handle_control() {
         if [ "$requested" = true ]; then fast=on; else fast=off; fi
         metadata=$(jq -cn --arg fast "$fast" '{fast_mode_state:$fast}')
     fi
-    jq -cn --arg id "$id" --argjson metadata "$metadata" \
-        '{type:"control_response",response:{subtype:"success",request_id:$id,response:$metadata}}'
+    response=$(jq -cn --arg id "$id" --argjson metadata "$metadata" \
+        '{type:"control_response",response:{subtype:"success",request_id:$id,response:$metadata}}')
+    [ -n "$late" ] || printf '%s\n' "$response"
     case $subtype in
         cancel_async_message)
             uuid=$(printf '%s' "$frame" | jq -r '.request.message_uuid')
@@ -884,6 +896,17 @@ handle_control() {
             esac
             ;;
         interrupt)
+            # Optional: while fixture-stop-takes-steers exists, the turn
+            # being stopped takes in the "next" input it holds, as Claude
+            # Code 2.1.325 folds a steer into a turn it aborts. The message
+            # is recorded ahead of the stop, nothing says it started, and the
+            # answer no longer lists it as queued.
+            if [ "$busy" = true ] && [ -e "$config/fixture-stop-takes-steers" ]; then
+                for queued in "${queued_frames[@]}"; do
+                    [ "$(printf '%s' "$queued" | jq -r '.priority // empty')" != next ] ||
+                        persist_record "$queued"
+                done
+            fi
             queued_frames=()
             for tool in $background_agents; do stop_agent "$tool"; done
             if [ "$busy" = true ]; then
@@ -891,11 +914,12 @@ handle_control() {
                 log_turn interrupted
                 if [ -e "$config/fixture-stop-without-record" ]; then
                     open_tools=
+                    late_answer "$response" "$late"
                     jq -cn --arg session "$session" --arg turn "$turn" \
                         '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,session_id:$session}'
                     session_idle
                 else
-                    record_stop
+                    record_stop "$response" "$late"
                 fi
             fi
             ;;
@@ -995,7 +1019,8 @@ session_idle() {
 # 2.1.317 stream hold it: a replayed call still running gets a result worded
 # as the person declining it, then a user message says the request was
 # interrupted, and the turn ends with an error result. Both messages are
-# recorded in the history.
+# recorded in the history. A late answer to the Stop, $1 sent $2 seconds
+# after the record, comes before the result.
 open_tools=
 record_stop() {
     local tool marker="[Request interrupted by user]" reason=aborted_streaming stop=null
@@ -1009,12 +1034,20 @@ record_stop() {
     open_tools=
     emit_record "$(jq -cn --arg turn "$turn" --arg text "$marker" \
         '{type:"user",uuid:("fixture-stop-"+$turn),message:{role:"user",content:[{type:"text",text:$text}]}}')"
+    late_answer "${1:-}" "${2:-}"
     # Claude Code 2.1.317 names why the turn ended and adds a diagnostic.
     jq -cn --arg session "$session" --arg turn "$turn" --arg reason "$reason" --arg stop "$stop" \
         '{type:"result",uuid:("fixture-result-"+$turn),subtype:"error_during_execution",is_error:true,
           terminal_reason:$reason,stop_reason:(if $stop == "null" then null else $stop end),
           errors:["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason="+$stop],session_id:$session}'
     session_idle
+}
+
+# Sends answer $1 to a Stop $2 seconds from now, when $2 is set.
+late_answer() {
+    [ -n "$2" ] || return 0
+    sleep "$2"
+    printf '%s\n' "$1"
 }
 
 # While fixture-queue-seconds holds seconds, a message sent during a turn is
