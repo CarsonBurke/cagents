@@ -62,7 +62,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default |
 | `test:contracts` | Test the focused vendored-crate contract packages |
 | `test` | The three lane test suites, one after another |
-| `test:lib` | Build one lane's library tests once and run the named ones ([`scripts/test-lib`](#testing)) |
+| `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
 | `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
 | `ci` | What GitHub CI runs: `fmt:check`, `check:protocol` and `test:scripts`; none of it compiles Rust |
@@ -344,16 +344,22 @@ its check.
 
 A test lane narrowed with arguments, such as `mise run test:ui -- --lib`, and
 `mise run test:lib` may build the lane's library only under `cfg(test)`,
-where an item only tests use looks used. So once their tests pass, these tasks
-also lint the lane's library, binaries and examples, as main's build check
-does, and their status is that check's. A method only tests called reached
+where an item only tests use looks used. So once its tests pass, a narrowed
+test lane also lints the lane's library, binaries and examples, as main's build
+check does, and its status is that check's. A method only tests called reached
 main that way (#3006, fixed by #3035): its author ran a narrowed test lane and
 no check. On fw16 this check took about 20 s to compile where the slot had
 checked before and 70 to 95 s where it had not, after a narrowed UI test build
-of about 3 minutes. `test:lib` builds its tests and checks the lane under one
-`exec --hold` of a build host slot, so it waits for a slot there once and the
-check finds the slot the tests built in; building here, each still waits for
-its own shares, as the hold would keep them through the tests. It does not check the
+of about 3 minutes. `test:lib` is the edit-and-test loop, and runs only its
+tests: the lane's check, or its tests with every target, catches the same
+before review. Linting on every iteration took about 17 s of a 39 s CLI loop,
+and 35 s of 70 s when the check waited 24 s for a build memory share on a busy
+host. `mise run test:lib -- LANE --clippy ...` adds the check. It then builds its tests and checks the
+lane under one `exec --hold` of a build host slot, so it waits for a slot there
+once and the check finds the slot the tests built in; building here, each still
+waits for its own shares, as the hold would keep them through the tests.
+Without `--clippy`, it is one `scripts/cargo-gate test` command, which leases
+its slot as any other does. Neither checks the
 test targets the narrowed run skipped, so before review still run the lane's
 check, or its tests with every target. `scripts/cargo-gate check -p cagents --features ui`
 without `--package cagents-ui` checks only the shared library, not the
@@ -989,7 +995,7 @@ lints the library's production paths only with it; `mise run check:host -- --lib
 runs the same lane before review. A `transcript` lane checks
 `-p cagents-ui-transcript --lib`, the chat pane's rendering leaves without the
 `test-support` feature the application's tests enable, as the application
-links them; `scripts/test-lib ui-transcript` ends with the same check, of
+links them; `scripts/test-lib ui-transcript --clippy` ends with the same check, of
 mise.toml's `transcript` lane, rather than of the whole `ui` lane, so an edit
 there is not followed by a check of the application.
 The sentinel also runs the
@@ -1234,8 +1240,8 @@ leases one slot there first and holds it until COMMAND exits: each gated Cargo
 command in it builds in that slot, one at a time, taking its memory shares
 there as it builds. It is for a script that only builds or tests there, such as the
 development runner's three: a launch waits for a slot once rather than three
-times. Tests run in that slot too, as `test:lib`'s do before it checks the
-lane there. A Cargo command run from another checkout,
+times. Tests run in that slot too, as `test:lib --clippy`'s do before it
+checks the lane there. A Cargo command run from another checkout,
 or after the hold's lease has ended, leases a slot of its own. Anything slow
 between its builds would keep the slot leased while it ran, so leave `--hold`
 off for such a script. A Cargo
@@ -2131,7 +2137,8 @@ mise run test:ui -- --test ui_contracts session_restore_contract::
 
 For focused library tests, `scripts/test-lib` builds one lane's library test
 harness and runs exactly the tests you name, through one `scripts/cargo-gate test`
-command. The `cli` lane runs the execution tests (`-p cagents-cli`) and
+command; `--clippy` also lints the lane once they pass
+([lane checks](#feature-boundaries)). The `cli` lane runs the execution tests (`-p cagents-cli`) and
 `shared-cli` runs the shared library's tests without host or UI features.
 The `host` lane runs the daemon's tests (`-p cagents-host`), `chat-host` the
 native chat's (`-p cagents-chat-host`), `terminal-host` the terminal worker's

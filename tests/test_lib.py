@@ -592,7 +592,18 @@ class TestLib(unittest.TestCase):
         log = self.root / "checked.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    def test_passing_tests_are_followed_by_their_lanes_check(self):
+    def test_only_clippy_follows_passing_tests_with_their_lanes_check(self):
+        # The lane tasks check every target before review, so an iteration
+        # runs only its tests unless asked.
+        result = self.invoke("cli", "module::one")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({tuple(event["arguments"]) for event in self.events("test")},
+                         {("--exact", "module::one")})
+        self.assertEqual(self.checks(), [])
+        self.configure(test_exit=43)
+        self.assertEqual(self.invoke("cli", "module::one").returncode, 43)
+        self.assertEqual(self.checks(), [])
+        self.configure()
         # Built only under cfg(test), an item only tests use looks used; main's
         # build check, of every target, says otherwise.
         lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-cli"],
@@ -612,13 +623,13 @@ class TestLib(unittest.TestCase):
         for lane, selection in lanes.items():
             with self.subTest(lane=lane):
                 (self.root / "checked.jsonl").unlink(missing_ok=True)
-                result = self.invoke(lane, "module::one", "--profile", "dev-runtime")
+                result = self.invoke(lane, "module::one", "--profile", "dev-runtime", "--clippy")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.checks(), [["clippy", *selection, "--lib", "--bins", "--examples"]])
         # Its status is the task's.
         (self.root / "checked.jsonl").unlink()
         self.configure(check_exit=1)
-        self.assertEqual(self.invoke("cli", "module::one").returncode, 1)
+        self.assertEqual(self.invoke("cli", "module::one", "--clippy").returncode, 1)
         self.assertEqual(len(self.checks()), 1)
 
     def on_a_build_host(self):
@@ -655,7 +666,14 @@ class TestLib(unittest.TestCase):
 
     def test_on_a_build_host_the_tests_and_their_check_share_one_held_slot(self):
         env = self.on_a_build_host()
+        # Without a check, the test command leases its own slot.
         result = self.invoke("cli", "module::one", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        offloaded = [json.loads(line) for line in (self.root / "offloaded.jsonl").read_text().splitlines()]
+        self.assertEqual(offloaded, [["test", None]])
+        self.assertEqual(self.checks(), [])
+        (self.root / "offloaded.jsonl").unlink()
+        result = self.invoke("cli", "module::one", "--clippy", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         offloaded = [json.loads(line) for line in (self.root / "offloaded.jsonl").read_text().splitlines()]
         self.assertEqual(offloaded, [["--hold", None], ["test", "fixture-hold"]])
@@ -665,7 +683,7 @@ class TestLib(unittest.TestCase):
         # The hold ends with the command, whose status is the task's.
         (self.root / "offloaded.jsonl").unlink()
         self.configure(test_exit=43)
-        self.assertEqual(self.invoke("cli", "module::one", env=env).returncode, 43)
+        self.assertEqual(self.invoke("cli", "module::one", "--clippy", env=env).returncode, 43)
         self.assertEqual(len((self.root / "offloaded.jsonl").read_text().splitlines()), 2)
 
     def test_compile_diagnostics_and_failure_status_are_preserved(self):
@@ -1020,7 +1038,7 @@ json.dump(dict(stopped=stopped, shell=os.getpgrp(), job=job.pid, resumed=resumed
                     process = subprocess.Popen(
                         [sys.executable, "-I", "-B", str(shell), mode, str(report), str(HANG_GUARD / 2),
                          sys.executable, "-I", "-B", str(self.root / "scripts/test-lib"), "cli",
-                         "module::one"],
+                         "module::one", *(["--clippy"] if env is held else [])],
                         cwd=self.root / "caller", env=env, stdin=terminal,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                         start_new_session=True)
