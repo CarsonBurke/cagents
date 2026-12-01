@@ -387,6 +387,14 @@ pub(in crate::host) fn hand(
         };
         Ok::<_, String>(Some(started(host, &registry, &accepted, message.id)))
     })();
+    if matches!(handoff, Ok(Some(Handoff::Unknown { .. })))
+        && let Ok(registry) = registry(host)
+    {
+        note_read_meanwhile(
+            &mut delivery,
+            &registry.lock().unwrap_or_else(|p| p.into_inner()),
+        );
+    }
     // A message no agent's run takes reaches a live conversation now when
     // one takes it, so the sender is told it arrived rather than that it
     // waits.
@@ -427,6 +435,19 @@ pub(in crate::host) fn hand(
             })
     });
     Ok(Handed { delivery, agent })
+}
+
+/// Records in `delivery` that its recipient read the message, if it did
+/// while the run cagents tried to start with it failed to: the message then
+/// arrived, though the run did not start.
+fn note_read_meanwhile(delivery: &mut Delivery, registry: &crate::host::model::Registry) {
+    let message = &mut delivery.sent.message;
+    if let Ok(Some(stored)) = registry.message(message.id)
+        && stored.state == State::Read
+    {
+        message.state = State::Read;
+        message.to.session = stored.to.session;
+    }
 }
 
 /// Records in `delivery` that `session`, a conversation of the recipient's,
@@ -3793,6 +3814,42 @@ mod tests {
         fixture.actor.close();
         await_answers(&fixture);
         assert_eq!(fixture.states(), fixture.all(State::Delivered));
+    }
+
+    #[test]
+    fn a_receipt_says_a_message_read_while_its_run_failed_to_start_arrived() {
+        let fixture = Delivering::new(&["First"]);
+        let message = fixture.messages[0].clone();
+        let mut delivery = Delivery {
+            sent: Sent {
+                message: message.clone(),
+                reach: Reach::Conversation,
+            },
+            recipient: None,
+            taken: None,
+        };
+        // Unread, the receipt is left as it was.
+        note_read_meanwhile(&mut delivery, &fixture.registry.lock().unwrap());
+        assert_eq!(delivery.sent.message, message);
+        fixture
+            .registry
+            .lock()
+            .unwrap()
+            .read_messages(
+                message.to.lineage,
+                Some(fixture.session),
+                &Inbox {
+                    all: false,
+                    replies_to: None,
+                },
+                super::super::now(),
+            )
+            .unwrap();
+        note_read_meanwhile(&mut delivery, &fixture.registry.lock().unwrap());
+        assert_eq!(delivery.sent.message.state, State::Read);
+        assert_eq!(delivery.sent.message.to.session, Some(fixture.session));
+        let mut fixture = fixture;
+        fixture.actor.close();
     }
 
     #[test]

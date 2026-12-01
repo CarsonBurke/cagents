@@ -213,12 +213,23 @@ fn delivery_lines(handed: &Handed) -> String {
         ));
     }
     if let Some(Handoff::Unknown { agent, run, reason }) = &handed.agent {
-        lines.push(format!(
-            "It went to agent {} as run {}, which ended without proof of whether the agent received it: {}. Inspect that conversation before sending it again.",
-            short(*agent),
-            short(*run),
-            reason.trim_end_matches('.')
-        ));
+        let read =
+            handed.delivery.sent.message.state == cagents::agent_execution::mailbox::State::Read;
+        lines.push(if read {
+            format!(
+                "Run {} of agent {} did not start with it: {}. The agent read it meanwhile, so there is no need to send it again.",
+                short(*run),
+                short(*agent),
+                reason.trim_end_matches('.')
+            )
+        } else {
+            format!(
+                "It went to agent {} as run {}, which ended without proof of whether the agent received it: {}. Inspect that conversation before sending it again.",
+                short(*agent),
+                short(*run),
+                reason.trim_end_matches('.')
+            )
+        });
     }
     if let Some(notice) = notice(handed) {
         lines.push(format!("But {notice}"));
@@ -931,6 +942,32 @@ mod tests {
             )
         );
         assert_eq!(lines.len(), 2);
+
+        // One whose run did not start, but which the agent read meanwhile,
+        // says it arrived.
+        let mut read = handed(Some(Handoff::Unknown {
+            agent,
+            run,
+            reason: "Every agent slot is taken.".into(),
+        }));
+        read.delivery.sent.message.state = cagents::agent_execution::mailbox::State::Read;
+        let lines = delivery_lines(&read);
+        let lines: Vec<_> = lines.lines().collect();
+        assert!(
+            lines[0].ends_with("\"Fix login\"; that agent read it with `cagents inbox`"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "Run {} of agent {} did not start with it: Every agent slot is taken. The agent read it meanwhile, so there is no need to send it again.",
+                short(run),
+                short(agent)
+            )
+        );
+        assert_eq!(lines.len(), 2);
+        let receipt = read_sent_line(lines[0]).unwrap();
+        assert_eq!(receipt.arrival, Arrival::Read);
 
         // A run the agent received that has already ended says so, rather
         // than that it started.
