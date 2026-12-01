@@ -18,7 +18,7 @@ pub enum Action {
         Option<crate::terminal::SearchMatch>,
         Option<Url>,
     ),
-    /// Closes the menu, leaving the keyboard where it is.
+    /// Closes the card's menu, leaving the keyboard where it is.
     CloseContext(CardId),
     /// Escape closed the menu: the keyboard goes back to `opener`.
     DismissContext(CardId, widget::Id),
@@ -274,6 +274,28 @@ mod tests {
             app.terminal_context.is_none(),
             "focus moved off the pane it opened with"
         );
+    }
+
+    /// A right click on a terminal while another's menu is open opens the
+    /// new menu before that press closes the old one: the close is the old
+    /// terminal's, and must not take the new menu with it.
+    #[test]
+    fn closing_one_terminals_menu_leaves_anothers_open() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (old, new) = (CardId::new(), CardId::new());
+        let opener = app.card_keyboard_focus(old);
+        app.terminal_context = Some(Context {
+            card: new,
+            selection: None,
+            link: None,
+            point: iced::Point::ORIGIN,
+            focus: None,
+        });
+        drop(app.handle_terminal_find(Action::CloseContext(old)));
+        drop(app.handle_terminal_find(Action::DismissContext(old, opener)));
+        assert!(app.terminal_context.is_some(), "the new menu stays open");
+        drop(app.handle_terminal_find(Action::CloseContext(new)));
+        assert!(app.terminal_context.is_none());
     }
 
     fn output_snapshot(sequence: u64) -> crate::terminal::RenderSnapshot {
@@ -801,14 +823,16 @@ impl Cagents {
         }
         // The menu closes even when its terminal has gone meanwhile.
         let action = match action {
-            Action::CloseContext(_) => {
-                self.terminal_context = None;
+            // A right click on another terminal opens its menu before the
+            // press closes this one, so each closes only its own.
+            Action::CloseContext(card) => {
+                self.take_terminal_context(card);
                 return Task::none();
             }
             Action::DismissContext(card, opener) => {
                 // The terminal that opened it may have gone meanwhile, and
                 // focusing a control that is gone blurs every other.
-                if self.terminal_context.take().is_none()
+                if self.take_terminal_context(card).is_none()
                     || !matches!(self.cards.get(&card), Some(CardRuntime::Terminal(_)))
                 {
                     return Task::none();
@@ -1147,6 +1171,12 @@ impl Cagents {
             .padding(space::XS)
             .into(),
         )
+    }
+
+    /// Closes `card`'s context menu, when the open one is its own.
+    fn take_terminal_context(&mut self, card: CardId) -> Option<Context> {
+        self.terminal_context
+            .take_if(|context| context.card == card)
     }
 
     /// The terminal's context menu, open where the terminal took a right

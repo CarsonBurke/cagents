@@ -20430,6 +20430,9 @@ impl Cagents {
                 if matches!(event, WorkspaceViewportEvent::PointerEntered(_))
                     && (!self.settings.focus_follows_mouse
                         || self.chat_menu_open()
+                        // The pointer leaving the menu over the next pane
+                        // must not take the focus, and the menu, from it.
+                        || self.terminal_context.is_some()
                         || self.device_ui.menu_open
                         || self.phone_ui.open)
                 {

@@ -21,8 +21,8 @@ use crate::design::{self, space};
 /// A press outside *closes* it with `outside`, and focus stays wherever that
 /// press put it: moving it to the opener would take the keyboard from a
 /// field the press had just focused. A press on the popover's anchor is not
-/// outside, since the anchor is usually the control that toggles it; see
-/// [`Close::closes_on_anchor`] for one that is not.
+/// outside, since the anchor is the control that toggles it; a
+/// [`popover_menu`] is the exception.
 #[derive(Clone, Debug)]
 pub struct Close<Message> {
     outside: Message,
@@ -38,8 +38,6 @@ pub struct Close<Message> {
 enum Outside {
     /// A press beyond the anchor too, which toggles it: COSMIC's own test.
     BeyondAnchor,
-    /// Any press outside the surface, the anchor included.
-    Press,
     /// As a native menu closes: any press outside it, the wheel over the
     /// surface it was opened on, and the window losing focus.
     Menu,
@@ -59,15 +57,6 @@ impl<Message> Close<Message> {
             from_anywhere: true,
             closes: Outside::BeyondAnchor,
         }
-    }
-
-    /// Closes on a press on the anchor too, for a popover whose anchor only
-    /// places it, such as a picker above a whole composer footer: the
-    /// control in it that opens the picker sends its own close.
-    #[must_use]
-    pub fn closes_on_anchor(mut self) -> Self {
-        self.closes = Outside::Press;
-        self
     }
 
     /// Answers Escape only while the keyboard is inside the popover, as
@@ -158,12 +147,13 @@ pub fn popover<'a, Message: Clone + 'static>(
 ///
 /// It closes as the native menu does: a press anywhere outside it closes it
 /// with the [`Close`]'s `outside` message, including one on `anchor`, which
-/// is the surface it was opened on rather than a control that toggles it. A
-/// second right click there closes it before the surface opens it again where
-/// that click was. It also closes when the wheel moves the content beneath it,
-/// and when the window loses focus, since its point no longer marks what the
-/// reader clicked, and a menu left behind in a window the reader has left is
-/// one they find still open when they come back.
+/// is the surface it was opened on rather than a control that toggles it.
+/// That press closes the menu and nothing more, so it neither drops the
+/// selection the menu was opened on nor reaches a program reading the mouse;
+/// a press elsewhere in the window still does what it would. It also closes
+/// when the wheel moves the content beneath it, since its point no longer
+/// marks what the reader clicked, and when the window loses focus, so the
+/// reader does not come back to a menu left open.
 pub fn popover_menu<'a, Message: Clone + 'static>(
     anchor: impl Into<Element<'a, Message>>,
     items: Option<Vec<MenuItem<'a, Message>>>,
@@ -183,8 +173,8 @@ pub fn popover_menu<'a, Message: Clone + 'static>(
     )
 }
 
-/// Closes an open popover from outside its surface, including from its
-/// anchor, as [`Outside::Press`] and [`Outside::Menu`] ask.
+/// Closes an open [`popover_menu`] from outside its surface, including from
+/// its anchor, as [`Outside::Menu`] asks.
 ///
 /// It sits in the window's own widget tree, beneath the popover's overlay,
 /// so it sees a press only once the surface, which is opaque to presses, has
@@ -193,24 +183,34 @@ pub fn popover_menu<'a, Message: Clone + 'static>(
 /// terminal is the whole terminal, so a click beside the menu left it open.
 struct Dismissal<'a, Message> {
     content: Element<'a, Message>,
-    /// The message that closes the open popover; `None` while it is closed.
+    /// The message that closes the open menu; `None` while it is closed.
     outside: Option<Message>,
-    closes: Outside,
 }
 
 impl<Message> Dismissal<'_, Message> {
-    fn closes(&self, event: &iced::Event, over_anchor: bool) -> bool {
+    fn closes(event: &iced::Event, over_anchor: bool) -> bool {
         use iced::{Event, mouse, touch, window};
-        let menu = self.closes == Outside::Menu;
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(_))
-            | Event::Touch(touch::Event::FingerPressed { .. }) => true,
-            Event::Window(window::Event::Unfocused) => menu,
+            | Event::Touch(touch::Event::FingerPressed { .. })
+            | Event::Window(window::Event::Unfocused) => true,
             // Over the surface the cursor is masked, so this is the wheel
             // over the anchor alone, which moves what the menu was opened on.
-            Event::Mouse(mouse::Event::WheelScrolled { .. }) => menu && over_anchor,
+            // A touchpad lifting reports a wheel that moved nothing.
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x, y } | mouse::ScrollDelta::Pixels { x, y },
+            }) => over_anchor && (*x != 0.0 || *y != 0.0),
             _ => false,
         }
+    }
+
+    fn is_press(event: &iced::Event) -> bool {
+        use iced::{Event, mouse, touch};
+        matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(touch::Event::FingerPressed { .. })
+        )
     }
 }
 
@@ -267,12 +267,17 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         shell: &mut iced::advanced::Shell<'_, Message>,
         viewport: &iced::Rectangle,
     ) {
-        // Close first, so a right click on the anchor that opens a menu
-        // again where it was lands after the close, not before it.
+        let over_anchor = cursor.is_over(layout.bounds());
         if let Some(outside) = &self.outside
-            && self.closes(event, cursor.is_over(layout.bounds()))
+            && Self::closes(event, over_anchor)
         {
             shell.publish(outside.clone());
+            // The press on the surface the menu was opened on only closes
+            // it, as a native menu's dismissing click does.
+            if over_anchor && Self::is_press(event) {
+                shell.capture_event();
+                return;
+            }
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -580,7 +585,6 @@ fn framed<'a, Message: Clone + 'static>(
         Some(outside) => Element::new(Dismissal {
             content: popup.into(),
             outside: open.then_some(outside),
-            closes,
         }),
         None => popup.into(),
     }
@@ -987,20 +991,24 @@ mod tests {
         let on_surface = Point::new(200.0, 180.0);
         let beside = Point::new(360.0, 260.0);
         let unfocused = Event::Window(window::Event::Unfocused);
-        let cases: [(&str, Point, &Event, bool, &[Menu]); 8] = [
+        let still = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 0.0 },
+        });
+        let cases: [(&str, Point, &Event, bool, &[Menu]); 9] = [
+            // A press on the surface only closes the menu.
             (
                 "a click on the surface",
                 on_surface,
                 &left,
                 true,
-                &[Menu::Closed, Menu::Surface],
+                &[Menu::Closed],
             ),
             (
-                "a second right click, which opens it again after the close",
+                "a second right click",
                 on_surface,
                 &right,
                 true,
-                &[Menu::Closed, Menu::Surface],
+                &[Menu::Closed],
             ),
             (
                 "a click beside the surface",
@@ -1026,6 +1034,13 @@ mod tests {
             ),
             ("a closed menu", on_surface, &left, false, &[Menu::Surface]),
             ("the wheel over the menu", menu_row, &wheel, true, &[]),
+            (
+                "a touchpad lifting over the surface",
+                on_surface,
+                &still,
+                true,
+                &[],
+            ),
         ];
         let mut renderer = headless_renderer();
         for (case, point, event, open, expected) in cases {

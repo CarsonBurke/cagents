@@ -5330,13 +5330,10 @@ impl Runtime {
             self.permission_picker
                 .then(|| self.permissions_view(available, content_width - 32.0)),
             widget::popover::Position::Top,
-            // The footer only places the picker above itself; a press on
-            // it, such as on its spend or status, is outside the picker.
             self.picker_close(
                 super::PERMISSION_PICKER_CONTROL,
                 Action::PermissionPicker(target, false),
-            )
-            .closes_on_anchor(),
+            ),
         );
         let pane = widget::container(super::layout::pane(
             // The first block holds the transcript, which runs on down to
