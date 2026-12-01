@@ -288,6 +288,28 @@ class Provider(unittest.TestCase):
                  for block in frame["message"]["content"] if block.get("type") == "tool_use"]
         self.assertEqual(calls, ["Write", "ExitPlanMode"])
 
+    def test_a_denied_tool_call_is_reported_blocked_and_fails_with_its_reason(self):
+        (self.config / "fixture-tools.jsonl").write_text(
+            json.dumps({"name": "Read", "input": {"file_path": "README.md"}, "result": "# Project"})
+            + "\n"
+            + json.dumps({"name": "Bash", "input": {"command": "git push"},
+                          "denied": "Pushing needs your approval"})
+            + "\n")
+        result, output, _ = self.run_provider()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        denials = [frame for frame in output if frame.get("subtype") == "permission_denied"]
+        self.assertEqual(len(denials), 1, output)
+        denial = denials[0]
+        self.assertEqual((denial["tool_name"], denial["tool_input"], denial["decision_reason"]),
+                         ("Bash", {"command": "git push"}, "Pushing needs your approval"))
+        results = {block["tool_use_id"]: block for frame in output if frame.get("type") == "user"
+                   for block in frame["message"]["content"] if isinstance(block, dict)
+                   and block.get("type") == "tool_result"}
+        self.assertEqual(results[denial["tool_use_id"]]["is_error"], True)
+        self.assertEqual(results[denial["tool_use_id"]]["content"], "Pushing needs your approval")
+        allowed = [block for block in results.values() if block["tool_use_id"] != denial["tool_use_id"]]
+        self.assertEqual([block["is_error"] for block in allowed], [False])
+
     def test_an_exit_line_ends_the_provider_mid_turn_without_a_result(self):
         self.frames({"type": "assistant", "uuid": "partial-@TURN@",
                      "message": {"id": "partial-@TURN@", "role": "assistant",
