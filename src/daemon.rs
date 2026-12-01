@@ -662,7 +662,9 @@ const PREDECESSOR_COPY_POLL: std::time::Duration = std::time::Duration::from_mil
 /// after the process exits (or 0, past a pid namespace). A file system can
 /// report another device here than `stat` does, so only the inode is
 /// matched: a lock on another file with the same inode can only keep this
-/// from answering yes. Darwin cannot tell, and refuses as before.
+/// from answering yes. A live taker hidden in another pid namespace also
+/// reads as 0, which costs that start the wait before it is refused. Darwin
+/// cannot tell, and refuses as before.
 #[cfg(any(feature = "host", feature = "test-support"))]
 fn lease_taker_exited(lock: &File) -> bool {
     #[cfg(target_os = "linux")]
@@ -1582,7 +1584,7 @@ mod tests {
     /// forked had not yet execed: the child's copies, held here, of a lease
     /// that the exited daemon took and records. With `taker_alive`, this
     /// process takes the lease instead, as maintenance does.
-    #[cfg(feature = "host")]
+    #[cfg(all(feature = "host", target_os = "linux"))]
     fn crashed_daemon_copies(paths: &RuntimePaths, taker_alive: bool) -> (File, UnixListener) {
         prepare_runtime_directory(&paths.directory).unwrap();
         let lock = OpenOptions::new()
@@ -1621,7 +1623,7 @@ mod tests {
         (lock, crate::descriptor::bind(&paths.socket).unwrap())
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(all(feature = "host", target_os = "linux"))]
     fn refused_at_once(paths: &RuntimePaths) {
         let started = Instant::now();
         assert!(matches!(
@@ -1631,7 +1633,7 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(all(feature = "host", target_os = "linux"))]
     #[test]
     fn a_crashed_daemons_forked_copies_delay_its_successor_instead_of_refusing_it() {
         use std::time::Duration;
