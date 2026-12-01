@@ -314,7 +314,11 @@ async fn fetch(
     let disposition = headers
         .get(header::CONTENT_DISPOSITION)
         .map(|value| String::from_utf8_lossy(value.as_bytes()));
-    let name = file_name(disposition.as_deref(), &url, is_pdf_type(&content_type));
+    let name = file_name(
+        disposition.as_deref(),
+        &url,
+        document.only_pdf || is_pdf_type(&content_type),
+    );
 
     let cache = cache.to_owned();
     let (directory, path, file) = tokio::task::spawn_blocking(move || {
@@ -368,12 +372,18 @@ async fn fetch(
     if total.is_some_and(|total| received < total) {
         return Err("The download stopped before the whole file arrived.".into());
     }
+    let is_pdf = is_pdf(&head);
+    if document.only_pdf && !is_pdf {
+        return Err(
+            "The site sent a page instead of the PDF, perhaps one asking to sign in.".into(),
+        );
+    }
     file.flush().await.map_err(|error| write_failure(&error))?;
     drop(file);
     Ok(Fetched {
         path,
         bytes: received,
-        is_pdf: is_pdf(&head),
+        is_pdf,
         cache: Some(Arc::new(CachedDownload {
             directory: Some(directory),
             runtime: tokio::runtime::Handle::current(),
@@ -393,9 +403,11 @@ async fn document_cookies(
     url: &Url,
 ) -> Result<Option<String>, String> {
     let unavailable = || "The browser couldn't read the site's cookies.".to_owned();
+    let Some(lookup) = &document.cookies else {
+        return Ok(None);
+    };
     let (reply, cookies) = oneshot::channel();
-    document
-        .cookies
+    lookup
         .try_send(CookieRequest {
             url: url.clone(),
             reply,
@@ -1013,7 +1025,8 @@ pub(super) mod tests {
             url,
             content_type: "application/pdf".into(),
             user_agent: "TestAgent/1".into(),
-            cookies,
+            cookies: Some(cookies),
+            only_pdf: false,
         }
     }
 
@@ -1110,6 +1123,63 @@ pub(super) mod tests {
             assert_eq!(fetched.file_name(), expected);
             served.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn an_agent_s_pdf_is_fetched_without_cookies_and_named_as_a_pdf() {
+        let (base, served) = serve(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 9\r\nConnection: close\r\n\r\n%PDF-1.7\n",
+        ])
+        .await;
+        let cache = tempfile::tempdir().unwrap();
+
+        let fetched = finish(fetch_document(
+            UnrenderableDocument::agent_pdf(
+                base.join("get").unwrap(),
+                "application/pdf".into(),
+                "AgentAgent/1".into(),
+            ),
+            cache.path().to_owned(),
+            FetchMode::Preview,
+        ))
+        .await
+        .unwrap();
+
+        assert!(fetched.is_pdf);
+        assert_eq!(fetched.file_name(), "get.pdf");
+        let request = served.await.unwrap().remove(0).to_ascii_lowercase();
+        assert!(!request.contains("cookie:"), "{request}");
+        assert!(request.contains("user-agent: agentagent/1"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn an_agent_s_pdf_that_comes_back_a_page_fails_and_keeps_nothing() {
+        let page = "<html>Sign in</html>";
+        let (base, served) = serve(vec![format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        )])
+        .await;
+        let cache = tempfile::tempdir().unwrap();
+
+        let failure = finish(fetch_document(
+            UnrenderableDocument::agent_pdf(
+                base.join("doc.pdf").unwrap(),
+                "application/pdf".into(),
+                "AgentAgent/1".into(),
+            ),
+            cache.path().to_owned(),
+            FetchMode::Preview,
+        ))
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(&failure, FetchFailure::Other(message) if message.contains("instead of the PDF")),
+            "{failure:?}"
+        );
+        assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
+        served.await.unwrap();
     }
 
     #[tokio::test]

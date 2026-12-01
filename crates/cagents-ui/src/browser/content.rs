@@ -102,7 +102,8 @@ impl Unrenderable {
             url: self.url,
             content_type: self.content_type,
             user_agent: servo::pref!(user_agent),
-            cookies,
+            cookies: Some(cookies),
+            only_pdf: false,
         }
     }
 }
@@ -114,7 +115,28 @@ pub struct UnrenderableDocument {
     /// The response's type as its server sent it, such as `application/pdf`.
     pub content_type: String,
     pub(super) user_agent: String,
-    pub(super) cookies: Sender<CookieRequest>,
+    /// Where the fetch asks for the cookies its browser would send. Without
+    /// it, as for an agent's pane in CEF, whose profile the UI can't read,
+    /// the fetch sends none.
+    pub(super) cookies: Option<Sender<CookieRequest>>,
+    /// Its browser showed nothing but a PDF here, so a fetch that returns
+    /// anything else, such as a sign-in page, failed rather than found a
+    /// file to offer.
+    pub(super) only_pdf: bool,
+}
+
+impl UnrenderableDocument {
+    /// A PDF an agent's CEF pane loaded, of `content_type` as its server
+    /// sent it, which the UI fetches without the agent profile's cookies.
+    pub(super) fn agent_pdf(url: Url, content_type: String, user_agent: String) -> Self {
+        Self {
+            url,
+            content_type,
+            user_agent,
+            cookies: None,
+            only_pdf: true,
+        }
+    }
 }
 
 impl UnrenderableDocument {

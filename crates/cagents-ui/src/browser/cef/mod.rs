@@ -38,7 +38,7 @@ use crate::{browser_agent::devtools::Notice, model::BrowserId};
 use super::{
     AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
     BrowserRestoreState, ContextMenuCommand, DelegateRequest, DelegateRequestId, DocumentArrival,
-    InputMethodState, PhysicalViewport, SurfacePlacement,
+    InputMethodState, PhysicalViewport, SurfacePlacement, UnrenderableDocument,
     fallback::WaylandSubsurfaceFactory,
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
@@ -1112,6 +1112,19 @@ impl Client {
                 card.events
                     .semantic(BrowserEvent::Refused { scheme, popup });
             }
+            Event::Pdf {
+                url,
+                content_type,
+                user_agent,
+                ..
+            } => match agent_pdf(&url, &card.restore.url) {
+                Some(url) => {
+                    card.events.semantic(BrowserEvent::Unrenderable(
+                        UnrenderableDocument::agent_pdf(url, content_type, user_agent),
+                    ));
+                }
+                None => tracing::debug!(bytes = url.len(), "ignored a PDF not the page shown"),
+            },
             Event::Ready { .. } | Event::Pong { .. } => {}
         }
         for (pool, buffer) in released {
@@ -1302,6 +1315,22 @@ fn gone(relay: Option<&devtools::Relay>, card: &Card) {
     }
 }
 
+/// The PDF an agent's pane says it loaded at `url`, which the UI shows for
+/// it: only the whole web address of the page the pane is showing, as
+/// `current`, the address it last reported, is.
+fn agent_pdf(url: &str, current: &Url) -> Option<Url> {
+    if wire::clipped(url, wire::MAX_URL) {
+        return None;
+    }
+    let url = Url::parse(url).ok()?;
+    let document = |url: &Url| {
+        let mut url = url.clone();
+        url.set_fragment(None);
+        url
+    };
+    (matches!(url.scheme(), "http" | "https") && document(&url) == document(current)).then_some(url)
+}
+
 /// An address as a request carries it: in the message, or in a memfd
 /// attached to it when too long for one.
 fn address(url: &Url) -> Result<(String, Vec<OwnedFd>), String> {
@@ -1460,6 +1489,42 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_the_web_pdf_an_agent_s_pane_shows_is_shown_for_it() {
+        let shown = Url::parse("https://example.com/doc.pdf").unwrap();
+        assert_eq!(
+            agent_pdf("https://example.com/doc.pdf", &shown),
+            Some(shown.clone())
+        );
+        // A page of it, whichever the pane last reported.
+        let page = Url::parse("https://example.com/doc.pdf#page=2").unwrap();
+        assert_eq!(
+            agent_pdf("https://example.com/doc.pdf#page=2", &shown),
+            Some(page.clone())
+        );
+        assert_eq!(
+            agent_pdf("https://example.com/doc.pdf", &page),
+            Some(shown.clone())
+        );
+        // Another address than the pane's, or not the web's.
+        assert_eq!(agent_pdf("https://example.com/other.pdf", &shown), None);
+        let file = Url::parse("file:///home/doc.pdf").unwrap();
+        assert_eq!(agent_pdf("file:///home/doc.pdf", &file), None);
+        // One the host cut short, even where it reads as the pane's.
+        let long = format!("https://example.com/{}", "a".repeat(wire::MAX_URL));
+        let Event::Pdf { url: clipped, .. } = (Event::Pdf {
+            pane: wire::PaneId(1),
+            url: long,
+            content_type: "application/pdf".into(),
+            user_agent: String::new(),
+        })
+        .bounded() else {
+            unreachable!()
+        };
+        let current = Url::parse(&clipped).unwrap();
+        assert_eq!(agent_pdf(&clipped, &current), None);
+    }
 
     #[test]
     fn a_profile_is_released_once_when_its_last_card_closes() {

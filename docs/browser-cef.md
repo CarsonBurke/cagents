@@ -99,11 +99,22 @@ Chromium's subprocesses.
     Nothing can be dropped into a pane from outside it, a file from the
     desktop included; a page's file dialog still opens. The pointer shows
     whether a drop would land, but no image of what is dragged follows it.
-  - Chromium's PDF viewer runs no clipboard script. It draws a PDF in the
-    person's pane but takes no clicks or keys, so nothing in it can be
-    selected or copied yet; how its copy should reach the system clipboard
-    is #5885. An agent's pane doesn't open the viewer at all, because its
-    pages load only web addresses.
+  - Chromium's PDF viewer shows a PDF in the person's pane, and its text
+    can be selected and copied. It runs no clipboard script, and its
+    plugin draws the text, so no frame's script can read what is
+    selected. Chromium reports the selection to the host, which puts it
+    on the system clipboard on a copy key, as it does any other frame's
+    copy; Cut copies, since nothing there is edited. An agent's pane
+    doesn't open the viewer, an extension page, because its pages load
+    only web addresses. When the server sent an agent's main frame a
+    PDF and Chromium opens its viewer for it, the host tells the UI,
+    which shows the PDF in the pane with the app's own viewer, if that is
+    the page the pane shows. That viewer fetches the PDF again, without
+    the agent profile's cookies, and takes it only if its bytes are a
+    PDF's: a PDF behind the agent's sign-in, which comes back as a page,
+    fails to load, and the pane offers Try again and Open in system
+    browser. A PDF inside a frame of an agent's page stays blank, and the
+    agent itself, through DevTools, sees the viewer's empty page.
   - Clipboard text longer than 8 KB travels in a memfd, up to 32 MB.
 - Each frame's renderer tells the host which element it focused. The
   input method is on while an editable field in the focused frame has
