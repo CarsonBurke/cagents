@@ -129,6 +129,9 @@ pub enum Arrival {
     /// That agent took it as a run, which ended with no proof of whether the
     /// agent received it.
     Unknown,
+    /// That agent took it as a run, which ended with no proof of whether the
+    /// run received it, but the agent read it with `cagents inbox` meanwhile.
+    Read,
 }
 
 impl Arrival {
@@ -166,6 +169,10 @@ impl Arrival {
             (Some(Handoff::Behind { .. }), ..) => Arrival::Behind,
             (Some(Handoff::NoSlot { .. }), ..) => Arrival::NoSlot,
             (Some(Handoff::Ended { .. }), ..) => Arrival::Ended,
+            // The receipt of a daemon that knows it says the agent read it.
+            (Some(Handoff::Unknown { .. }), ..) if sent.message.state == MessageState::Read => {
+                Arrival::Read
+            }
             (Some(Handoff::Unknown { .. }), ..) => Arrival::Unknown,
             (_, _, None) => Arrival::User,
             (_, Reach::Conversation, _) if taken.is_some() => match taken {
@@ -225,6 +232,7 @@ pub fn arrival_phrase(arrival: Arrival) -> &'static str {
         Arrival::NoSlot => "every agent slot is taken; that agent takes it as a run once one frees",
         Arrival::Ended => "that agent received it as a run, which has ended",
         Arrival::Unknown => "whether that agent received it is unknown",
+        Arrival::Read => "that agent read it with `cagents inbox`",
     }
 }
 
@@ -252,6 +260,7 @@ pub fn read_sent_line(line: &str) -> Option<Receipt> {
         Arrival::NoSlot,
         Arrival::Ended,
         Arrival::Unknown,
+        Arrival::Read,
     ]
     .into_iter()
     .find_map(|arrival| {

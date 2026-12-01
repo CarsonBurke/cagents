@@ -878,6 +878,7 @@ fn arrival(arrival: Arrival) -> &'static str {
         Arrival::NoSlot => "Waits for a free agent slot",
         Arrival::Ended => "Ran for them; the run ended",
         Arrival::Unknown => "Run ended; may not have arrived",
+        Arrival::Read => "Read from their inbox; the run may not have taken it",
     }
 }
 
@@ -899,7 +900,8 @@ fn received(arrival_of: Arrival) -> RowStatus {
             | Arrival::Inbox
             | Arrival::User
             | Arrival::Started
-            | Arrival::Ended => RowStatus::plain("Delivered").marked(disclosure::Mark::Finished),
+            | Arrival::Ended
+            | Arrival::Read => RowStatus::plain("Delivered").marked(disclosure::Mark::Finished),
             Arrival::Unknown => RowStatus::warning("Not confirmed"),
         }
     }
@@ -3381,7 +3383,7 @@ mod identity_tests {
         for waiting in [Arrival::Queued, Arrival::Behind, Arrival::NoSlot] {
             assert_eq!(word(waiting), ("Queued".to_owned(), false));
         }
-        for given in [Arrival::Started, Arrival::Ended] {
+        for given in [Arrival::Started, Arrival::Ended, Arrival::Read] {
             assert_eq!(word(given), ("Delivered".to_owned(), false));
         }
         assert_eq!(word(Arrival::Unknown), ("Not confirmed".to_owned(), true));
