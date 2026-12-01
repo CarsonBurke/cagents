@@ -156,6 +156,8 @@ fn install_claude(path: &Path) {
     std::fs::write(path, r#"#!/bin/sh
 set -eu
 printf 'spawn\n' >> "$HOME/../spawns"
+# The latest provider, which a test can end as a crash ends it.
+printf '%s\n' "$$" > "$HOME/../provider-pid"
 pwd -P >> "$HOME/../directories"
 printf '%s\n' "$@" > "$HOME/../claude-arguments"
 n=0
@@ -9358,6 +9360,119 @@ fn a_message_to_a_stopped_agent_that_cannot_reopen_waits_and_says_why() {
             "{attempt}: {error}"
         );
     }
+}
+
+/// `cagents send` hands a message to an agent as a run, and another starter
+/// takes that run first, just as the agent's provider crashes: the run fails
+/// and the send learns nothing of whether the agent has the message.
+/// Meanwhile the agent read it with `cagents inbox --all`, so the receipt
+/// says it arrived rather than that whether it did is unknown.
+#[test]
+fn a_message_read_while_its_run_ends_unconfirmed_is_sent_as_read() {
+    use crate::agent_execution::mailbox::{Handoff, Inbox, Outgoing, State as Delivery, To};
+    if isolated("a_message_read_while_its_run_ends_unconfirmed_is_sent_as_read").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let agent = first.agent.id;
+    let session = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(agent)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    let reader = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(session)
+        .unwrap();
+    // A starter that holds the agent's start gate goes first: the send's own
+    // start waits behind it.
+    let gate = start_gate(&host, agent);
+    let starting = gate.lock().unwrap();
+    std::thread::scope(|scope| {
+        let sending = scope.spawn(|| {
+            let Reply::Handed(handed) = process(
+                &host,
+                Authority::default(),
+                Operation::Deliver(Outgoing {
+                    to: To::Session(session.to_string()),
+                    body: "The checks passed; tag the release.".into(),
+                    wait_ms: None,
+                }),
+            )
+            .unwrap() else {
+                panic!("expected a handed receipt");
+            };
+            handed
+        });
+        let queued = || {
+            registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .queued_agent_runs()
+                .unwrap()
+                .into_iter()
+                .find(|accepted| accepted.agent.id == agent)
+        };
+        eventually(
+            || queued().is_some(),
+            "the send never gave the message to a run",
+        );
+        let accepted = queued().unwrap();
+        // The agent reads its inbox's history while the run is starting.
+        let Reply::Inbox(read) = process(
+            &host,
+            reader.clone(),
+            Operation::Inbox(Inbox {
+                all: true,
+                replies_to: None,
+            }),
+        )
+        .unwrap() else {
+            panic!("inbox reply");
+        };
+        assert_eq!(read.len(), 1, "{read:?}");
+        let message = read[0].id;
+        // The provider crashes, and the other starter's run fails on it.
+        let handle = host.lock().unwrap().chats[&session].handle.clone();
+        let pid = std::fs::read_to_string(root.join("provider-pid")).unwrap();
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-KILL", pid.trim()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        eventually(|| handle.is_completed(), "the provider never exited");
+        dispatch_accepted(&host, accepted.clone()).unwrap();
+        let ended = settled(&host, accepted.run.id);
+        assert_eq!(
+            (ended.state, ended.provider_key.as_deref()),
+            (State::Failed, None),
+            "{ended:?}"
+        );
+        assert_eq!(prompts(root), 1, "only the first run reached the provider");
+        drop(starting);
+
+        let handed = sending.join().unwrap();
+        assert!(
+            matches!(&handed.agent, Some(Handoff::Unknown { run, .. }) if *run == accepted.run.id),
+            "{handed:?}"
+        );
+        let sent = &handed.delivery.sent.message;
+        assert_eq!(sent.id, message);
+        assert_eq!(sent.state, Delivery::Read, "{handed:?}");
+        assert_eq!(sent.to.session, Some(session));
+    });
 }
 
 #[test]
