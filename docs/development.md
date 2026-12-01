@@ -2994,6 +2994,37 @@ harness, it provides:
   opens inside the session, where `drive` can operate it: `drive key ctrl+l`,
   `drive type PATH`, `drive key Return`. `kde`, `gnome` and `cosmic` select
   those backends where they are installed.
+- **Desktop notifications.** Nothing on a session's private bus draws
+  notifications, so before the app starts, a recorder from the tool owns
+  `org.freedesktop.Notifications` there. The recorder,
+  `scripts/native-evidence-notifications.py`, is the same on both sides. The
+  daemon's notices travel through the notification portal, so start with
+  `--portal gtk` to have them reach it. `notification wait [--timeout
+  SECONDS]` waits up to 30 seconds by default for the next notification no
+  earlier `wait` printed. It prints the title, body, sender and buttons the
+  daemon sent, so a steps file can show the exact text. `shot NAME
+  --notification` then draws that notification, or the newest when none was
+  waited for, over the app's top right corner. The card is the tool's own
+  drawing of exactly what was sent, not the desktop's bubble. Nothing expires,
+  and a notice the daemon withdrew or replaced is still drawn, with a
+  warning. `notification list` prints every notification and withdrawal as
+  JSON lines; after `stop`, it prints the last session's. The record is in
+  `logs/notifications-SIDE.jsonl` and the recorder's own messages are in
+  `logs/notifications-SIDE.log`. A new session on that side starts both
+  afresh. A notification preview needs notifications on in the fixture's
+  settings, which the app reads at startup. To capture one:
+
+  ```sh
+  # In a steps file for: pair ... --portal gtk
+  settings="$CAGENTS_EVIDENCE_FIXTURE/config/cagents-development/settings.toml"
+  evidence drive click 'Close'          # the app writes its settings on close
+  evidence env sh -c "printf '\n[notifications]\nwhile_focused = true\nmessage_previews = true\n' >>\"$settings\""
+  evidence relaunch &
+  evidence drive wait Projects
+  evidence cli agent spawn --provider claude --name loader --project '{fixture}/project' 'Tidy the settings loader'
+  evidence notification wait --timeout 60
+  evidence shot loader-finished --notification
+  ```
 - **Codex chats.** `start SIDE --codex tool-rows` (or `child-errors`,
   `terminal-escape`) installs that offline Codex app-server peer as the
   fixture's `codex`; see [An offline Codex](fixtures.md#an-offline-codex).
