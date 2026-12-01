@@ -1250,37 +1250,75 @@ impl TerminalReview for NativeTerminalReview {
 /// for when it starts, then each one as it finishes and what remains, so a
 /// long wait shows it is still moving and on what.
 fn idle_wait_progress(
-    previous: Option<&Vec<(crate::model::TerminalId, String)>>,
-    current: &[(crate::model::TerminalId, String)],
+    previous: Option<&Vec<impact::Waiting>>,
+    current: &[impact::Waiting],
 ) -> Option<String> {
-    let names = |items: &[(crate::model::TerminalId, String)]| {
+    let names = |items: &[&impact::Waiting]| {
         items
             .iter()
-            .map(|(_, name)| name.as_str())
+            .map(|item| item.name.as_str())
             .collect::<Vec<_>>()
             .join("\n  ")
     };
     let Some(previous) = previous.filter(|previous| !previous.is_empty()) else {
-        return (!current.is_empty()).then(|| {
-            format!(
-                "The update installs once these conversations finish their current turn:\n  {}\nNew messages to them wait and are sent after the update. Ctrl-C cancels the update; nothing has been interrupted.\n",
-                names(current)
-            )
+        if current.is_empty() {
+            return None;
+        }
+        let (terminals, turns): (Vec<_>, Vec<_>) = current.iter().partition(|item| item.terminal);
+        let mut started = String::new();
+        if !turns.is_empty() {
+            started.push_str(&format!(
+                "The update installs once these conversations finish their current turn:\n  {}\nNew messages to them wait and are sent after the update.",
+                names(&turns)
+            ));
+        }
+        if !terminals.is_empty() {
+            if !turns.is_empty() {
+                started.push('\n');
+            }
+            let (lead, what) = match (turns.is_empty(), terminals.len()) {
+                (true, 1) => (
+                    "The update installs once",
+                    "input sent to this terminal reaches its program",
+                ),
+                (true, _) => (
+                    "The update installs once",
+                    "input sent to these terminals reaches their programs",
+                ),
+                (false, 1) => (
+                    "It also waits until",
+                    "input sent to this terminal reaches its program",
+                ),
+                (false, _) => (
+                    "It also waits until",
+                    "input sent to these terminals reaches their programs",
+                ),
+            };
+            started.push_str(&format!("{lead} {what}:\n  {}\n", names(&terminals)));
+        }
+        // A wait for terminals alone may follow interruptions already made.
+        started.push_str(match (turns.is_empty(), terminals.is_empty()) {
+            (true, _) => "Ctrl-C cancels the update.\n",
+            (false, true) => " Ctrl-C cancels the update; nothing has been interrupted.\n",
+            (false, false) => "Ctrl-C cancels the update; nothing has been interrupted.\n",
         });
+        return Some(started);
     };
-    let held = |items: &[(crate::model::TerminalId, String)], id| {
-        items.iter().any(|(other, _)| *other == id)
-    };
+    let held = |items: &[impact::Waiting], id| items.iter().any(|other| other.id == id);
     let mut progress = String::new();
-    for (id, name) in previous {
-        if !held(current, *id) {
-            progress.push_str(&format!("{name} finished.\n"));
+    for item in previous {
+        if !held(current, item.id) {
+            let ended = if item.terminal {
+                "'s program has read its input"
+            } else {
+                " finished"
+            };
+            progress.push_str(&format!("{}{ended}.\n", item.name));
         }
     }
     let joined: Vec<_> = current
         .iter()
-        .filter(|(id, _)| !held(previous, *id))
-        .cloned()
+        .filter(|item| !held(previous, item.id))
         .collect();
     if !joined.is_empty() {
         progress.push_str(&format!("Also waiting for:\n  {}\n", names(&joined)));
@@ -1288,9 +1326,7 @@ fn idle_wait_progress(
     if progress.is_empty() {
         return None;
     }
-    if let Some(finishing) =
-        impact::finishing_summary(current.iter().map(|(_, name)| name.as_str()))
-    {
+    if let Some(finishing) = impact::finishing_summary(current) {
         progress.push_str(&format!("{finishing}.\n"));
     }
     Some(progress)
@@ -1623,12 +1659,13 @@ fn prompt_review(
         .active_confirmation()
         .ok_or_else(|| io::Error::other(PromptChanged))?
         .preview;
+    // Interrupting finishes a turn sooner, but no terminal's input.
     let working = preview.daemon.as_ref().is_some_and(|daemon| {
         daemon.policy == impact::Policy::WhenIdle
-            && daemon
-                .sessions
-                .iter()
-                .any(|session| session.disposition == impact::Disposition::WaitsForIdle)
+            && daemon.sessions.iter().any(|session| {
+                session.disposition == impact::Disposition::WaitsForIdle
+                    && session.wait_reason() != Some(impact::WaitReason::TerminalInput)
+            })
     });
     let stops = preview
         .daemon
@@ -4729,7 +4766,11 @@ mod tests {
         let named = |items: &[(TerminalId, &str)]| {
             items
                 .iter()
-                .map(|(id, name)| (*id, (*name).to_owned()))
+                .map(|(id, name)| impact::Waiting {
+                    id: *id,
+                    name: (*name).to_owned(),
+                    terminal: false,
+                })
                 .collect::<Vec<_>>()
         };
         let all = named(&[(lead, "lead"), (review, "review"), (build, "build")]);
@@ -4758,6 +4799,31 @@ mod tests {
         assert_eq!(
             idle_wait_progress(Some(&one), &[]).unwrap(),
             "lead finished.\n"
+        );
+    }
+
+    #[test]
+    fn a_drain_says_a_terminal_waits_for_its_input_rather_than_a_turn() {
+        use crate::model::TerminalId;
+        let item = |name: &str, terminal| impact::Waiting {
+            id: TerminalId::new(),
+            name: name.into(),
+            terminal,
+        };
+        let shell = item("zsh", true);
+        let lead = item("lead", false);
+        assert_eq!(
+            idle_wait_progress(None, std::slice::from_ref(&shell)).unwrap(),
+            "The update installs once input sent to this terminal reaches its program:\n  zsh\nCtrl-C cancels the update.\n"
+        );
+        let both = vec![lead.clone(), shell.clone()];
+        assert_eq!(
+            idle_wait_progress(None, &both).unwrap(),
+            "The update installs once these conversations finish their current turn:\n  lead\nNew messages to them wait and are sent after the update.\nIt also waits until input sent to this terminal reaches its program:\n  zsh\nCtrl-C cancels the update; nothing has been interrupted.\n"
+        );
+        assert_eq!(
+            idle_wait_progress(Some(&both), std::slice::from_ref(&lead)).unwrap(),
+            "zsh's program has read its input.\n1 turn still finishing: lead.\n"
         );
     }
 

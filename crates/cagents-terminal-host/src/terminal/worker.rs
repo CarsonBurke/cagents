@@ -241,7 +241,7 @@ enum Command {
     PrepareInputHandoff {
         token: Arc<AtomicBool>,
         resumed: Sender<Result<(), String>>,
-        reply: Sender<Result<(), String>>,
+        reply: Sender<Result<(), InputHandoffRefusal>>,
     },
     PrepareUpgrade(Sender<Result<UpgradeSnapshot, String>>),
     Carry {
@@ -265,6 +265,81 @@ enum Command {
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(test), allow(dead_code))]
     Shutdown,
+}
+
+/// Input a terminal has accepted but not yet settled, which an update's
+/// preparation waits for rather than checkpoint it unsent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputSettling {
+    /// Bytes the program in it has not read yet.
+    Input,
+    /// A reply the terminal owes the program, such as a cursor report.
+    Reply,
+    /// A key or button whose release it could not send.
+    HeldInput,
+    /// Input or a control it accepted and has not handled yet.
+    Control,
+}
+
+/// Why a terminal's input could not be cut for a handoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputHandoffRefusal {
+    message: String,
+    settling: bool,
+}
+
+impl InputHandoffRefusal {
+    fn refused(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            settling: false,
+        }
+    }
+
+    fn settling(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            settling: true,
+        }
+    }
+
+    /// The cut was refused only because input or a reply was still on its
+    /// way, which settles by itself or once the program reads; trying again
+    /// later can succeed. The terminal resumed as it was.
+    pub fn is_settling(&self) -> bool {
+        self.settling
+    }
+}
+
+impl std::fmt::Display for InputHandoffRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for InputHandoffRefusal {}
+
+impl InputSettling {
+    const SETTLED: u8 = 0;
+
+    fn published(self) -> u8 {
+        match self {
+            Self::Input => 1,
+            Self::Reply => 2,
+            Self::HeldInput => 3,
+            Self::Control => 4,
+        }
+    }
+
+    fn from_published(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Input),
+            2 => Some(Self::Reply),
+            3 => Some(Self::HeldInput),
+            4 => Some(Self::Control),
+            _ => None,
+        }
+    }
 }
 
 /// Reversible process freeze. Dropping an uncommitted snapshot resumes its
@@ -646,6 +721,10 @@ struct PublishedState {
     #[cfg(any(test, feature = "test-support"))]
     test_holder_reservation: Mutex<Option<crate::daemon::child_reaper::Reservation>>,
     interrupt_requested: AtomicBool,
+    /// What the worker last found still settling in its input, published
+    /// each time it waits, so asking costs the worker nothing: no command,
+    /// no queue slot, no lock it takes.
+    input_settling: AtomicU8,
     input_order: Mutex<InputOrder>,
     command_budget: OnceLock<Arc<admission::Budget>>,
     input_storage: admission::StoragePool,
@@ -804,6 +883,7 @@ impl PublishedState {
             #[cfg(any(test, feature = "test-support"))]
             test_holder_reservation: Mutex::new(None),
             interrupt_requested: AtomicBool::new(false),
+            input_settling: AtomicU8::new(InputSettling::SETTLED),
             input_order: Mutex::new(InputOrder::default()),
             command_budget: OnceLock::new(),
             input_storage: admission::StoragePool::ordinary(),
@@ -2562,13 +2642,27 @@ impl TerminalHandle {
             .map_err(|error| format!("Cannot inspect the active agent: {error}"))
     }
 
+    /// What an update's preparation would find still settling in this
+    /// terminal's input, which it would refuse to checkpoint until it has.
+    /// Only reads what the worker published as it last waited, so asking
+    /// sends it nothing and never waits on it. Commands still queued are not
+    /// counted: the worker takes them in moments. `None` when
+    /// the terminal has ended or is parked for an update, which leaves
+    /// nothing for an update to wait on.
+    pub fn input_settling(&self) -> Option<InputSettling> {
+        if self.is_completed() || self.is_parked_for_update() {
+            return None;
+        }
+        InputSettling::from_published(self.inner.published.input_settling.load(Ordering::Acquire))
+    }
+
     /// A reversible cut for an already admitted daemon upgrade. The caller
     /// owns this unique token until carry or emergency preservation settles.
     pub fn prepare_input_handoff(
         &self,
         token: Arc<AtomicBool>,
         resumed: Sender<Result<(), String>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), InputHandoffRefusal> {
         if self.is_completed() {
             let _ = resumed.send(Ok(()));
             return Ok(());
@@ -2582,7 +2676,9 @@ impl TerminalHandle {
                 .unwrap_or_else(|p| p.into_inner());
             if order.handoff {
                 let _ = resumed.send(Ok(()));
-                return Err("Terminal ownership is already changing".into());
+                return Err(InputHandoffRefusal::refused(
+                    "Terminal ownership is already changing",
+                ));
             }
             order.handoff = true;
             order.cleanup_sealed = true;
@@ -2612,11 +2708,15 @@ impl TerminalHandle {
             }
             token.store(false, Ordering::Release);
             let _ = resumed.send(Ok(()));
-            return Err(error.to_string());
+            return Err(InputHandoffRefusal::refused(error.to_string()));
         }
         let answer = result
             .recv_timeout(Duration::from_secs(3))
-            .map_err(|error| format!("Terminal input handoff remains unconfirmed: {error}"));
+            .map_err(|error| {
+                InputHandoffRefusal::refused(format!(
+                    "Terminal input handoff remains unconfirmed: {error}"
+                ))
+            });
         if !matches!(answer, Ok(Ok(()))) {
             self.cancel_input_handoff(&token);
         }
@@ -4239,6 +4339,7 @@ impl Worker {
             if self.last_foreground_observation.elapsed() >= self.foreground_poll {
                 self.observe_foreground();
             }
+            self.publish_input_settling(carried_command.is_some());
             let deferred = self.natural_close.is_some();
             let event = (!deferred)
                 .then(|| {
@@ -4865,18 +4966,44 @@ impl Worker {
                     token: token.clone(),
                     resumed: Some(resumed),
                 });
+                let cancelled =
+                    || InputHandoffRefusal::refused("Terminal input preparation was cancelled");
                 let result = if !token.load(Ordering::Acquire) {
-                    Err("Terminal input preparation was cancelled".into())
+                    Err(cancelled())
                 } else {
                     self.settle_viewport_reads_for_handoff();
                     self.input_drained_but_holds()
-                        .and_then(|()| self.stop_reading())
-                        .and_then(|()| self.release_holds_for_handoff())
+                        .map_err(InputHandoffRefusal::settling)
+                        .and_then(|()| {
+                            // A reply owed to the program settles once it
+                            // reads; a reader that will not stop, or output
+                            // nothing is reading, may not.
+                            self.stop_reading().map_err(|error| {
+                                if self.reply_pending() {
+                                    InputHandoffRefusal::settling(error)
+                                } else {
+                                    InputHandoffRefusal::refused(error)
+                                }
+                            })
+                        })
+                        // `release_holds_for_handoff`, step by step: only a
+                        // reply the stopped reader's last output owed the
+                        // program can be pending first, which it settles by
+                        // reading; a release that could not be sent stays.
+                        .and_then(|()| {
+                            self.input_drained_but_holds()
+                                .map_err(InputHandoffRefusal::settling)
+                        })
+                        .and_then(|()| {
+                            self.settle_holds_for_handoff();
+                            self.input_drained_for_handoff()
+                                .map_err(InputHandoffRefusal::refused)
+                        })
                         .and_then(|()| {
                             token
                                 .load(Ordering::Acquire)
                                 .then_some(())
-                                .ok_or_else(|| "Terminal input preparation was cancelled".into())
+                                .ok_or_else(cancelled)
                         })
                 };
                 if result.is_err() {
@@ -5934,31 +6061,72 @@ impl Worker {
     }
 
     fn input_drained(&self, holds: bool) -> Result<(), String> {
-        let pending = if !self.pending_input.is_empty() {
-            "input it was sent is still pending, unread by the program in it"
+        let pending = match self.input_settling(holds) {
+            // A pending read of the screen is checked before control, as it
+            // always was.
+            None | Some(InputSettling::Control) if !self.viewport_reads.is_empty() => {
+                "a read of its screen is still pending"
+            }
+            None => return Ok(()),
+            Some(InputSettling::Input) => {
+                "input it was sent is still pending, unread by the program in it"
+            }
+            Some(InputSettling::Reply) => "a reply to the program in it is still pending",
+            Some(InputSettling::HeldInput) => {
+                "a key or button it was sent is still pending release"
+            }
+            Some(InputSettling::Control) => "input or control sent to it is still pending",
+        };
+        Err(format!(
+            "{} cannot be checkpointed: {pending}",
+            self.handoff_name()
+        ))
+    }
+
+    /// Publishes what an update would wait for here, for
+    /// [`TerminalHandle::input_settling`]. Preparing a handoff releases held
+    /// input first, so only input that release would leave pending counts;
+    /// a command carried across an interrupt is input not handled yet.
+    fn publish_input_settling(&self, carried: bool) {
+        let settling = self
+            .accepted_input_settling(false)
+            .or(carried.then_some(InputSettling::Control));
+        self.published.input_settling.store(
+            settling.map_or(InputSettling::SETTLED, InputSettling::published),
+            Ordering::Release,
+        );
+    }
+
+    /// What [`Self::input_drained`] refuses a handoff for, but for pending
+    /// reads of the screen, which a handoff ends itself.
+    fn input_settling(&self, holds: bool) -> Option<InputSettling> {
+        self.accepted_input_settling(holds)
+            .or_else(|| (!self.commands.is_empty()).then_some(InputSettling::Control))
+    }
+
+    /// [`Self::input_settling`] for what the worker has taken: not commands
+    /// still queued, which it takes in moments and which a handoff, under
+    /// the daemon's exclusive control, finds empty of anything clients sent.
+    /// Screen reads a window keeps making would otherwise look like input.
+    fn accepted_input_settling(&self, holds: bool) -> Option<InputSettling> {
+        if !self.pending_input.is_empty() {
+            Some(InputSettling::Input)
         } else if self.reply_pending() {
-            "a reply to the program in it is still pending"
+            Some(InputSettling::Reply)
         } else if holds && self.pending_input.has_held_input() {
-            "a key or button it was sent is still pending release"
-        } else if !self.viewport_reads.is_empty() {
-            "a read of its screen is still pending"
+            Some(InputSettling::HeldInput)
         } else if !self
             .published
             .cleanup_commands
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_empty()
-            || !self.commands.is_empty()
             || !self.retained_commands.is_empty()
         {
-            "input or control sent to it is still pending"
+            Some(InputSettling::Control)
         } else {
-            return Ok(());
-        };
-        Err(format!(
-            "{} cannot be checkpointed: {pending}",
-            self.handoff_name()
-        ))
+            None
+        }
     }
 
     /// The terminal as its tab names it, for a refusal the reader must act

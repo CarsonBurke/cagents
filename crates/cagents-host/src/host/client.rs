@@ -2376,6 +2376,31 @@ fn process_admitted_request(
             relaunch_agents,
         } => {
             let current = super::state::update::inspect(host, impact.policy, true)?;
+            // A carried terminal given input since the update last looked
+            // settles it in moments, or when the person lets its program
+            // read it. Nothing is prepared yet: busy asks the update to try
+            // again, as it does for any busy source, rather than refuse.
+            if impact.preserves_consent(&current) && current.settling_terminal_input() {
+                tracing::info!("update preparation waits for terminal input to settle");
+                let terminals = current
+                    .sessions
+                    .iter()
+                    .filter(|session| {
+                        session.wait_reason()
+                            == Some(crate::update::impact::WaitReason::TerminalInput)
+                    })
+                    .map(|session| session.title.as_str())
+                    .collect::<Vec<_>>();
+                let programs = if terminals.len() == 1 {
+                    "its program"
+                } else {
+                    "their programs"
+                };
+                return Err(super::state::terminal_input_busy(format!(
+                    "Input sent to {} has not reached {programs} yet",
+                    terminals.join(", ")
+                )));
+            }
             if !impact.preserves_consent(&current) || !current.ready() {
                 return Err(ProtocolError::new(
                     ProtocolErrorCode::InvalidRequest,

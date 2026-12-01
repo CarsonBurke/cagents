@@ -176,9 +176,13 @@ impl From<PrepareError> for UpdateError {
 fn prepare_reply(reply: Result<(u64, u64), ControlError>) -> Result<(u64, u64), PrepareError> {
     reply.map_err(|error| {
         if error.is_daemon_busy() {
-            PrepareError::Busy(invalid(
-                "The source daemon stayed busy finishing another operation, so it did not checkpoint and nothing was stopped. Retry the update.",
-            ))
+            PrepareError::Busy(invalid(match error.reason() {
+                // A carried terminal's input, which the daemon names.
+                reason if reason != crate::terminal_ipc::DAEMON_BUSY => format!(
+                    "{reason}, so the source daemon did not checkpoint and stopped nothing. Update again once that input has been read."
+                ),
+                _ => "The source daemon stayed busy finishing another operation, so it did not checkpoint and nothing was stopped. Retry the update.".to_owned(),
+            }))
         } else if matches!(error, ControlError::Remote { .. }) {
             PrepareError::Refused(invalid(error.to_string()))
         } else {
@@ -1451,6 +1455,31 @@ mod prepare_receipt_tests {
         let prepares = server.join().unwrap();
         assert_eq!(prepares.len(), 3);
         assert!(prepares.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    /// Busy for a terminal's input says which, should the update give up.
+    #[test]
+    fn a_preparation_busy_with_terminal_input_names_the_terminal() {
+        let busy = |message: &str| {
+            prepare_reply(Err(ControlError::Remote {
+                code: crate::terminal_ipc::ProtocolErrorCode::DaemonBusy,
+                message: message.into(),
+                retryable: true,
+            }))
+        };
+        let Err(PrepareError::Busy(error)) = busy(
+            "Build cannot be checkpointed: input it was sent is still pending, unread by the program in it",
+        ) else {
+            panic!("busy stays busy");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Build cannot be checkpointed: input it was sent is still pending, unread by the program in it, so the source daemon did not checkpoint and stopped nothing. Update again once that input has been read."
+        );
+        let Err(PrepareError::Busy(error)) = busy(crate::terminal_ipc::DAEMON_BUSY) else {
+            panic!("busy stays busy");
+        };
+        assert!(error.to_string().contains("finishing another operation"));
     }
 
     #[test]

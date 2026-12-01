@@ -169,6 +169,27 @@ mod tests {
             3
         );
         refuses_decisions(&loaded);
+        // One that also waits for a terminal's input names it as such.
+        let terminal: UpdateJob = serde_json::from_str(include_str!(
+            "../../tests/fixtures/update-waiting-terminal.json"
+        ))
+        .unwrap();
+        publish(&terminal);
+        let loaded = read(root.path()).unwrap().unwrap();
+        let preview = &loaded.active_confirmation().unwrap().preview;
+        assert_eq!(
+            preview
+                .waiting_for_idle()
+                .iter()
+                .map(|item| item.terminal)
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert_eq!(
+            preview.finishing_summary().as_deref(),
+            Some(terminal.message.as_str())
+        );
+        refuses_decisions(&loaded);
         // A review that interrupts a conversation names its background
         // tasks, and waits for those its provider cannot stop.
         let background: UpdateJob = serde_json::from_str(include_str!(

@@ -556,7 +556,7 @@ struct PreparedTerminalInput {
 }
 
 impl PreparedTerminalInput {
-    fn prepare(handle: TerminalHandle) -> Result<Self, String> {
+    fn prepare(handle: TerminalHandle) -> Result<Self, crate::terminal::InputHandoffRefusal> {
         let token = Arc::new(AtomicBool::new(true));
         let (reply, resumed) = crossbeam_channel::bounded(1);
         // Own rollback before sending: timeout or any later save/refusal must
@@ -3242,6 +3242,13 @@ impl HostState {
     }
 }
 
+/// Busy, retried by the update, because a carried terminal's input has yet
+/// to reach its program; `refusal` says which terminal, should the update
+/// stop retrying.
+pub(super) fn terminal_input_busy(refusal: String) -> ProtocolError {
+    ProtocolError::new(ProtocolErrorCode::DaemonBusy, refusal, true)
+}
+
 fn upgrade_error(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
 }
@@ -3663,16 +3670,31 @@ fn prepare_upgrade_with_carry_policy(
     // unread in the original kernel PTY until its exact successor adopts it.
     let mut prepared_input = Vec::with_capacity(carried.len());
     for terminal in &carried {
-        let handle = {
+        let (handle, reviewed) = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             if state.descriptor(0, terminal.source.id)?.session != terminal.source {
                 return Err(upgrade_error(
                     "A carried terminal changed before its input could be verified",
                 ));
             }
-            state.terminals[&terminal.source.id].handle.clone()
+            (
+                state.terminals[&terminal.source.id].handle.clone(),
+                // Only a standalone terminal's input is shown in the review.
+                !state.chats.contains_key(&terminal.source.id),
+            )
         };
-        prepared_input.push(PreparedTerminalInput::prepare(handle).map_err(upgrade_error)?);
+        // Input still reaching a standalone terminal's program, or a reply to
+        // a query it just made, settles in moments or once it reads, as the
+        // review says. The terminal resumed and every earlier cut rolls back
+        // as `prepared_input` drops, so busy asks the update to try again.
+        prepared_input.push(PreparedTerminalInput::prepare(handle).map_err(|refusal| {
+            if reviewed && refusal.is_settling() {
+                tracing::info!(%refusal, "update preparation waits for terminal input to settle");
+                terminal_input_busy(refusal.to_string())
+            } else {
+                upgrade_error(refusal.to_string())
+            }
+        })?);
     }
     let store = discover().map_err(upgrade_error)?;
     if let Some(previous) = store.load().map_err(upgrade_error)?

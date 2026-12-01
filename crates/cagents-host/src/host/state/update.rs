@@ -31,7 +31,7 @@ pub(in crate::host) fn inspect(
             handle.settle_lost_native_owner();
         }
     }
-    let (registry, handles, mut migrations) = {
+    let (registry, handles, mut migrations, terminals) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (
             state.execution_registry.clone(),
@@ -65,8 +65,32 @@ pub(in crate::host) fn inspect(
                     })
                 })
                 .collect::<Vec<_>>(),
+            state
+                .terminals
+                .iter()
+                // The terminals an update carries itself: a conversation's
+                // terminal moves with it, and one with its own execution
+                // environment is ended.
+                .filter(|(id, record)| {
+                    !record.handle.is_completed()
+                        && !state.chats.contains_key(id)
+                        && record.execution_environment.is_none()
+                })
+                .map(|(&id, record)| (id, record.handle.clone()))
+                .collect::<Vec<_>>(),
         )
     };
+    // Preparing, under exclusive control, one look is enough: no client can
+    // send input meanwhile, and the cut itself answers busy for what a
+    // program's own query leaves pending. Waiting would hold every client.
+    let settling = input_settling(
+        &terminals,
+        if fence_actors {
+            Duration::ZERO
+        } else {
+            INPUT_SETTLING_PATIENCE
+        },
+    );
     let mut blockers = cleanup_failures;
     // Agents whose only outstanding work is a delivery in flight to their own
     // conversation. Runs still queued unsent are carried and hold nothing.
@@ -129,7 +153,12 @@ pub(in crate::host) fn inspect(
     let mut impact = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .upgrade_impact_with_agent_work(policy, &queued.keys().copied().collect(), &agent_runs)?;
+        .upgrade_impact_with_agent_work(
+            policy,
+            &queued.keys().copied().collect(),
+            &agent_runs,
+            &settling,
+        )?;
     for item in &mut impact.sessions {
         if queue_ready.contains(&item.id) {
             mark_ready_queue(item);
@@ -147,6 +176,33 @@ pub(in crate::host) fn inspect(
     }
     impact.blockers.extend(blockers);
     Ok(impact)
+}
+
+/// How long input has to stay unsettled in a terminal before the update
+/// waits for it. A person typing or a program's query settles in moments;
+/// only input its program is not reading outlasts this.
+const INPUT_SETTLING_PATIENCE: Duration = Duration::from_millis(250);
+/// How long to leave a terminal between asking it again.
+const INPUT_SETTLING_PAUSE: Duration = Duration::from_millis(20);
+
+/// The terminals among `terminals` whose input stays short of their
+/// programs for `patience`, which preparing them would
+/// refuse to checkpoint. Reading a terminal's settling is a load of what its
+/// worker published, so this sends no terminal anything, holds no lock, and
+/// returns at once when nothing is settling.
+fn input_settling(
+    terminals: &[(TerminalId, crate::terminal::TerminalHandle)],
+    patience: Duration,
+) -> BTreeSet<TerminalId> {
+    let deadline = Instant::now() + patience;
+    let mut settling: Vec<_> = terminals.iter().collect();
+    loop {
+        settling.retain(|(_, handle)| handle.input_settling().is_some());
+        if settling.is_empty() || Instant::now() + INPUT_SETTLING_PAUSE >= deadline {
+            return settling.into_iter().map(|(id, _)| *id).collect();
+        }
+        thread::sleep(INPUT_SETTLING_PAUSE);
+    }
 }
 
 /// Records, before the source prepares, each agent run the confirmed impact
@@ -260,7 +316,12 @@ impl HostState {
 
     #[cfg(test)]
     pub(crate) fn upgrade_impact(&mut self, policy: Policy) -> Result<DaemonImpact, ProtocolError> {
-        self.upgrade_impact_with_agent_work(policy, &BTreeSet::new(), &BTreeMap::new())
+        self.upgrade_impact_with_agent_work(
+            policy,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
     }
 
     /// `queued` names conversations with a delivery in flight: a run a
@@ -268,12 +329,16 @@ impl HostState {
     /// run is never redispatched after a restart, so the update waits for
     /// each one to receive it, under either policy; interrupting its turn
     /// would not deliver it. Runs still queued unsent are not named: they
-    /// follow their agent through the restart.
+    /// follow their agent through the restart. `settling` names terminals
+    /// whose input has yet to reach their programs: the update waits for
+    /// each one it carries, under either policy, rather than refuse to
+    /// checkpoint it once confirmed.
     pub(in crate::host) fn upgrade_impact_with_agent_work(
         &mut self,
         policy: Policy,
         queued: &BTreeSet<TerminalId>,
         agent_runs: &BTreeMap<TerminalId, AgentRunUpdateRisk>,
+        settling: &BTreeSet<TerminalId>,
     ) -> Result<DaemonImpact, ProtocolError> {
         let capability = self
             .shutdown_preflight(Instant::now())
@@ -319,14 +384,21 @@ impl HostState {
                 && record.handle.holder_identity().is_some()
                 && can_carry
             {
-                (
-                    Disposition::Continues,
-                    "The terminal and its running processes stay alive.",
-                )
+                if settling.contains(&id) {
+                    (
+                        Disposition::WaitsForIdle,
+                        SessionCause::TerminalInputSettling,
+                    )
+                } else {
+                    (
+                        Disposition::Continues,
+                        "The terminal and its running processes stay alive.".into(),
+                    )
+                }
             } else {
                 (
                     Disposition::Blocked,
-                    "This terminal cannot preserve its live process through this update; it can reopen stopped after confirmation.",
+                    "This terminal cannot preserve its live process through this update; it can reopen stopped after confirmation.".into(),
                 )
             };
             impact.sessions.push(SessionImpact {
@@ -345,7 +417,7 @@ impl HostState {
                 // must not revoke a review of this one.
                 identity: identity(&(record.handle.execution_instance(), &source))?,
                 disposition,
-                reason: reason.into(),
+                reason,
                 interrupted_subagents: Vec::new(),
             });
         }

@@ -458,6 +458,71 @@ pub(super) fn wait_approved(
     .map(|(preview, _)| preview)
 }
 
+/// How long a confirmed update, its windows already saving, waits for input
+/// a carried terminal was given after the review to reach its program. The
+/// windows cannot reach that terminal meanwhile, so only its program, reading
+/// by itself, can end the wait.
+const INPUT_SETTLING_LIMIT: Duration = Duration::from_secs(30);
+
+fn input_settling_limit() -> Duration {
+    if crate::test_binary::is_test_binary() {
+        Duration::from_secs(1)
+    } else {
+        INPUT_SETTLING_LIMIT
+    }
+}
+
+/// Waits, cancellably and for at most [`INPUT_SETTLING_LIMIT`], until input
+/// carried terminals were given after `reviewed` reaches their programs.
+pub(super) fn wait_input_settled(
+    state: &Path,
+    job: &mut UpdateJob,
+    terminal: bool,
+    reviewed: impact::Preview,
+    observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
+) -> Result<impact::Preview, UpdateError> {
+    wait_for(
+        state,
+        job,
+        terminal,
+        Opening::Settling(Box::new(reviewed)),
+        input_settling_limit(),
+        input_settling_limit(),
+        || None,
+        observe,
+    )
+    .map(|(preview, _)| preview)
+}
+
+/// Windows are saving while an update waits for a terminal's input, so a
+/// change its confirmation does not cover cannot be answered again: that
+/// ends the update instead of asking.
+fn changed_while_settling() -> UpdateError {
+    invalid(
+        "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
+    )
+}
+
+/// Why an update was not installed when a carried terminal's input stayed
+/// short of its program past [`INPUT_SETTLING_LIMIT`].
+fn input_unsettled(preview: &impact::Preview) -> UpdateError {
+    let terminals: Vec<_> = preview
+        .waiting_for_idle()
+        .into_iter()
+        .filter(|waiting| waiting.terminal)
+        .map(|waiting| waiting.name)
+        .collect();
+    let (whose, program) = match terminals.as_slice() {
+        [] => ("a terminal".to_owned(), "the program in that terminal has"),
+        [only] => (only.clone(), "the program in that terminal has"),
+        many => (many.join(", "), "the programs in those terminals have"),
+    };
+    invalid(format!(
+        "Update not installed: input sent to {whose} did not reach its program within {} seconds. Existing windows were kept open. Update again once {program} read its input.",
+        INPUT_SETTLING_LIMIT.as_secs()
+    ))
+}
+
 /// A confirmed update's hold on new turns in the conversations it waits
 /// for. Dropping it lets them start again.
 #[must_use = "dropping the drain lets held turns start"]
@@ -613,6 +678,9 @@ pub const DEFAULT_POLICY: impact::Policy = impact::Policy::Interrupt;
 enum Opening {
     Review(impact::Policy),
     Approved(Box<impact::Preview>),
+    /// Approved, with the windows saving: only input still on its way to a
+    /// carried terminal's program holds it back.
+    Settling(Box<impact::Preview>),
 }
 
 /// When an open review stops waiting. A review the person has yet to answer
@@ -654,12 +722,21 @@ fn drain_expired(preview: &impact::Preview, limit: Duration, held: bool) -> Upda
     };
     // Updating again interrupts a turn, but not background tasks nothing
     // the update sends can stop: it can only wait for those again.
-    let unstoppable = preview.daemon.as_ref().is_some_and(|daemon| {
-        daemon.sessions.iter().any(|session| {
-            session.disposition == impact::Disposition::WaitsForIdle
-                && session.reason == impact::SessionCause::BackgroundUnstoppable
+    let waits = || {
+        preview.daemon.iter().flat_map(|daemon| {
+            daemon
+                .sessions
+                .iter()
+                .filter(|session| session.disposition == impact::Disposition::WaitsForIdle)
         })
-    });
+    };
+    let unstoppable =
+        waits().any(|session| session.reason == impact::SessionCause::BackgroundUnstoppable);
+    // Nothing the update does to a terminal settles its input.
+    let terminals = waits()
+        .filter(|session| session.wait_reason() == Some(impact::WaitReason::TerminalInput))
+        .count();
+    let terminals_only = terminals > 0 && terminals == waits().count();
     invalid(format!(
         "Update not installed after waiting {waited}; {finishing}. Nothing was interrupted{}. {}",
         if held {
@@ -669,6 +746,10 @@ fn drain_expired(preview: &impact::Preview, limit: Duration, held: bool) -> Upda
         },
         if unstoppable {
             "Update again once the background tasks it waited for finish."
+        } else if terminals_only && terminals == 1 {
+            "Update again once the program in that terminal has read its input."
+        } else if terminals_only {
+            "Update again once the programs in those terminals have read their input."
         } else {
             "Update again to interrupt them, or once they finish."
         }
@@ -687,9 +768,10 @@ fn wait_for(
     mut observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
 ) -> Result<(impact::Preview, Drain), UpdateError> {
     let initial_review = matches!(opening, Opening::Review(_));
+    let settling = matches!(opening, Opening::Settling(_));
     let mut expiry = Lifetime::from_now(lifetime);
     let mut review = match opening {
-        Opening::Approved(preview) => {
+        Opening::Approved(preview) | Opening::Settling(preview) => {
             let policy = preview
                 .daemon
                 .as_ref()
@@ -705,6 +787,9 @@ fn wait_for(
     // again, the lock that holds new turns meanwhile.
     let mut draining: Option<Drain> = None;
     loop {
+        if settling && review.approval == Approval::Required {
+            return Err(changed_while_settling());
+        }
         // Confirming starts the drain; a review that needs answering again
         // ends it, and its own lifetime starts over.
         match (review.approval, draining.is_some()) {
@@ -729,7 +814,9 @@ fn wait_for(
             if let Some(refused) = refused(&review.preview, true) {
                 return Err(refused);
             }
-            return Err(if draining.is_some() {
+            return Err(if settling {
+                input_unsettled(&review.preview)
+            } else if draining.is_some() {
                 drain_expired(
                     &review.preview,
                     drain_limit,
@@ -759,6 +846,9 @@ fn wait_for(
             };
             if initial_review {
                 check_window_checkpoint(terminal, &review.preview)?;
+            }
+            if settling && review.approval == Approval::Required {
+                return Err(changed_while_settling());
             }
             if refreshed && review.can_finish_review(&review.preview) {
                 if !terminal && let Some(refused) = refused(&review.preview, false) {

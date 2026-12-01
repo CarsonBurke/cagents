@@ -34,6 +34,7 @@ pub mod terminal {
     pub use worker::holder::{
         inspect as inspect_holder, inspect_current as inspect_current_holder,
     };
+    pub use worker::{InputHandoffRefusal, InputSettling};
 }
 
 cagents::test_binary_setup!();

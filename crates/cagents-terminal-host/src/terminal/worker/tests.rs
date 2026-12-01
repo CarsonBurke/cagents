@@ -5958,3 +5958,113 @@ fn coalesced_scrolling_costs_one_capture_per_frame_and_lands_where_every_notch_d
         per_frame.latency.median * per_frame.commands as u32
     );
 }
+
+/// Asking whether a terminal's input has settled reports exactly what its
+/// handoff refuses for, in the same order and with the same words, and
+/// changes nothing it reads.
+#[test]
+fn asking_whether_input_settled_matches_the_handoff_refusal_and_changes_nothing() {
+    let (mut worker, _) = capture_worker();
+    let name = worker.handoff_name();
+    let refusal = |pending: &str| format!("{name} cannot be checkpointed: {pending}");
+    // What the worker publishes as it waits, which is all a handle reads.
+    let ask = |worker: &mut Worker, carried: bool| {
+        let before = (
+            worker.pending_input.front().to_vec(),
+            worker.pending_input.has_held_input(),
+            worker.retained_commands.len(),
+            worker.viewport_reads.len(),
+            worker.effects.borrow().ordered.len(),
+        );
+        worker.publish_input_settling(carried);
+        let after = (
+            worker.pending_input.front().to_vec(),
+            worker.pending_input.has_held_input(),
+            worker.retained_commands.len(),
+            worker.viewport_reads.len(),
+            worker.effects.borrow().ordered.len(),
+        );
+        assert_eq!(before, after, "publishing changed the terminal's input");
+        InputSettling::from_published(worker.published.input_settling.load(Ordering::Acquire))
+    };
+    assert_eq!(ask(&mut worker, false), None);
+    assert!(worker.input_drained_for_handoff().is_ok());
+
+    // A pending read of the screen fails a handoff, which ends it itself, so
+    // an update never waits for one.
+    let (read, _) = crossbeam_channel::bounded(1);
+    worker.viewport_reads.push((None, None, read, None));
+    assert_eq!(ask(&mut worker, false), None);
+    assert_eq!(
+        worker.input_drained_for_handoff().unwrap_err(),
+        refusal("a read of its screen is still pending")
+    );
+    worker.viewport_reads.clear();
+
+    // A reply owed to the program.
+    worker
+        .effects
+        .borrow_mut()
+        .ordered
+        .push(Effect::PtyWrite(b"\x1b[1;1R".to_vec()));
+    assert_eq!(ask(&mut worker, false), Some(InputSettling::Reply));
+    assert_eq!(
+        worker.input_drained_but_holds().unwrap_err(),
+        refusal("a reply to the program in it is still pending")
+    );
+    worker.effects.borrow_mut().ordered.clear();
+    assert_eq!(ask(&mut worker, false), None);
+
+    worker.test_write_budget = Some(0);
+    worker.terminal.vt_write(b"\x1b[>2u");
+    let arrow = |action| Command::Key(key_input(action, TerminalKey::ArrowDown, None, None));
+    worker.handle_command(arrow(KeyAction::Press));
+    // Bytes the program has not read come before everything else.
+    worker
+        .effects
+        .borrow_mut()
+        .ordered
+        .push(Effect::PtyWrite(b"\x1b[1;1R".to_vec()));
+    assert_eq!(ask(&mut worker, false), Some(InputSettling::Input));
+    assert_eq!(
+        worker.input_drained_but_holds().unwrap_err(),
+        refusal("input it was sent is still pending, unread by the program in it")
+    );
+    worker.effects.borrow_mut().ordered.clear();
+    worker.pending_input.consume(b"\x1b[1;1:1B".len());
+    // A held key only holds back a handoff that cannot release it, which
+    // preparation can, so the update never waits for it.
+    assert_eq!(ask(&mut worker, false), None);
+    assert_eq!(worker.input_settling(true), Some(InputSettling::HeldInput));
+    assert!(worker.input_drained_but_holds().is_ok());
+    assert_eq!(
+        worker.input_drained_for_handoff().unwrap_err(),
+        refusal("a key or button it was sent is still pending release")
+    );
+    // A command carried across an interrupt is input not handled yet.
+    assert_eq!(ask(&mut worker, true), Some(InputSettling::Control));
+    // As is input accepted but not handled yet.
+    worker.retained_commands.push_back(arrow(KeyAction::Repeat));
+    assert_eq!(ask(&mut worker, false), Some(InputSettling::Control));
+    assert_eq!(
+        worker.input_drained_but_holds().unwrap_err(),
+        refusal("input or control sent to it is still pending")
+    );
+    // A handoff names a pending read of the screen before control.
+    let (read, _) = crossbeam_channel::bounded(1);
+    worker.viewport_reads.push((None, None, read, None));
+    assert_eq!(ask(&mut worker, false), Some(InputSettling::Control));
+    assert_eq!(
+        worker.input_drained_but_holds().unwrap_err(),
+        refusal("a read of its screen is still pending")
+    );
+    worker.viewport_reads.clear();
+    let repeat = worker.retained_commands.pop_front().unwrap();
+    worker.handle_command(repeat);
+    worker.pending_input.consume(b"\x1b[1;1:2B".len());
+    worker.handle_command(arrow(KeyAction::Release));
+    worker.pending_input.consume(b"\x1b[1;1:3B".len());
+    assert_eq!(ask(&mut worker, false), None);
+    assert!(worker.input_drained_for_handoff().is_ok());
+    worker.run();
+}
