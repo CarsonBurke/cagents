@@ -30,6 +30,13 @@ impl RemoteActor {
             .map(|response| match self.0.frames.get() {
                 Some(frames) => frames.recognize_presentation(response),
                 None => response,
+            })
+            .map(|response| {
+                if self.shows_internal_prompts_as_users() {
+                    crate::agent_execution::mailbox::present_internal_prompts(response)
+                } else {
+                    response
+                }
             });
         // A read due after another reader's failure stays due after this one
         // succeeds: that reader still needs it.

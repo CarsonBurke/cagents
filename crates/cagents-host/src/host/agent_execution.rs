@@ -1149,7 +1149,7 @@ fn wake_if_idle_after_requeue(host: &SharedHost, handle: &chat::runtime::Handle)
 
 /// What a run carrying on the turn a cagents update stopped asks its
 /// conversation, in place of its prompt.
-pub(crate) const CONTINUE_AFTER_UPDATE: &str = "cagents was updated while you were working on this, and the update stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off.";
+pub(crate) use crate::chat::CONTINUE_AFTER_UPDATE;
 
 fn dispatch(
     host: &SharedHost,

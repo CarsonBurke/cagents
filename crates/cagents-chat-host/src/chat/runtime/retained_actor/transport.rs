@@ -928,6 +928,14 @@ impl RemoteActor {
     pub(crate) fn opens_frames_for_helper(&self) -> bool {
         self.0.frames.get().is_some()
     }
+    /// Whether the helper was built before cagents recognized the prompts
+    /// it sends, so what it shows still has them as the person's.
+    pub(super) fn shows_internal_prompts_as_users(&self) -> bool {
+        !has_frame_capability(
+            &self.0.identity.record,
+            crate::agent_execution::mailbox::INTERNAL_PROMPTS_CAPABILITY,
+        )
+    }
     pub fn is_record(record: &Record) -> bool {
         record.kind == Kind::Native
             && record.build.as_ref().is_some_and(|build| {
@@ -2821,8 +2829,13 @@ impl RemoteActor {
             }
             None => self.call("snapshot", json!([after])).ok().flatten(),
         };
-        if let (Some(frames), Some(snapshot)) = (self.0.frames.get(), snapshot.as_mut()) {
-            frames.recognize_snapshot(snapshot);
+        if let Some(snapshot) = snapshot.as_mut() {
+            if let Some(frames) = self.0.frames.get() {
+                frames.recognize_snapshot(snapshot);
+            }
+            if self.shows_internal_prompts_as_users() {
+                crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
+            }
         }
         snapshot
     }
@@ -3395,6 +3408,9 @@ impl Server {
                 .map_err(|error| error.to_string())?;
             let mut build = registry::BuildIdentity::current(Kind::Native);
             build.capabilities.push(CAPABILITY.into());
+            build
+                .capabilities
+                .push(crate::agent_execution::mailbox::INTERNAL_PROMPTS_CAPABILITY.into());
             #[cfg(target_os = "macos")]
             build.capabilities.push(SCOPED_CLOSE.into());
             if recognizes_legacy_mail {
@@ -5349,6 +5365,25 @@ fn has_frame_capability(record: &Record, name: &str) -> bool {
 #[cfg(test)]
 mod frame_capability_tests {
     use super::*;
+
+    /// The daemon recognizes the prompts cagents sends only in what a
+    /// helper built before that recognition shows, so it doesn't decode
+    /// every later read of a conversation that has one only to find it
+    /// already recognized.
+    #[test]
+    fn the_daemon_recognizes_its_prompts_only_for_a_helper_built_before_that() {
+        let mut actor = RemoteActor::fixture();
+        assert!(actor.shows_internal_prompts_as_users());
+        Arc::get_mut(&mut actor.0)
+            .unwrap()
+            .identity
+            .record
+            .build
+            .get_or_insert_with(|| registry::BuildIdentity::current(Kind::Native))
+            .capabilities
+            .push(crate::agent_execution::mailbox::INTERNAL_PROMPTS_CAPABILITY.into());
+        assert!(!actor.shows_internal_prompts_as_users());
+    }
 
     #[test]
     fn the_daemon_opens_frames_only_for_a_helper_built_before_them() {

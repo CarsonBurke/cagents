@@ -61,6 +61,9 @@ impl ResumePoint {
         })
     }
 
+    /// The provider turn a user-slot input began. What cagents or another
+    /// agent sent there is drawn as a delivery but began a turn all the
+    /// same, such as the prompt that carries on a turn an update stopped.
     fn item_turn(provider: Provider, item: &Item) -> Option<&str> {
         if item.role != Role::User
             || !matches!(
@@ -69,6 +72,7 @@ impl ResumePoint {
                     thinking: false,
                     ..
                 } | ItemContent::Image { .. }
+                    | ItemContent::Delivery { .. }
             )
         {
             return None;
@@ -295,6 +299,25 @@ mod tests {
         assert!(point.advanced_in(Provider::Claude, &newer));
         newer.session_id = Some(AFTER.into());
         assert!(!point.advanced_in(Provider::Claude, &newer));
+    }
+
+    /// The prompt the daemon sent to carry on after an update is a later
+    /// turn, though it reads as cagents' note rather than the person's
+    /// message, so an offer to resume withdraws once it went.
+    #[test]
+    fn the_prompt_cagents_sent_to_carry_on_is_a_later_turn() {
+        let baseline = format!("{BEFORE}:0");
+        let after = format!("{AFTER}:0");
+        let point = ResumePoint::capture(Provider::Claude, &snapshot(&[&baseline])).unwrap();
+        let mut newer = snapshot(&[&baseline, &after]);
+        let carried_on = Arc::make_mut(&mut newer.items[1]);
+        carried_on.content = ItemContent::Text {
+            text: crate::chat::CONTINUE_AFTER_UPDATE.into(),
+            thinking: false,
+            phase: Default::default(),
+        };
+        assert!(crate::chat::recognize_internal_prompt(carried_on));
+        assert!(point.advanced_in(Provider::Claude, &newer));
     }
 
     #[cfg(feature = "ui")]
