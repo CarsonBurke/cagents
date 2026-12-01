@@ -63,6 +63,8 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+# The mode the session is in: the launch's, then each one set or approved.
+current_mode=$launch_mode
 
 # Native chat restores from the provider's exact on-disk transcript after a
 # daemon restart. Mirror that contract rather than emitting an ephemeral stream.
@@ -312,39 +314,91 @@ long_history_turn() {
 }
 
 # Optional plan: while fixture-plan.md exists, each turn proposes it as
-# Claude does on leaving plan mode, with the ExitPlanMode call and the
-# permission request only a person may answer, and waits for that answer.
-# Approving it switches to the mode the answer names and starts on the plan;
-# keeping it planning stays in plan mode and says what it will revise.
+# Claude Code 2.1.325 does. Outside plan mode the turn first calls
+# EnterPlanMode, which Claude Code allows without asking and reports as a
+# switch to plan mode. The plan is written to the config directory's plans/
+# with Write, then ExitPlanMode is called with no input of its own: Claude
+# Code reads the plan file into the permission request, which only a person
+# may answer, and the turn waits for that answer. Approving it switches to
+# the mode the answer names and starts on the plan. Keeping it planning
+# revises the plan in the same turn, with what was asked for, and proposes it
+# again; the turn's result lists each plan kept in planning as a denial.
 plan_file=$config/fixture-plan.md
+plan_path=$config/plans/fixture-plan.md
+plan_round=0
+plan_denials='[]'
 plan_turn() {
-    local tool=fixture-plan-tool-$turn path=$config/plans/fixture-plan.md input
+    local tool=fixture-plan-enter-$turn
+    plan_round=0
+    plan_denials='[]'
+    busy=true
+    if [ "$current_mode" != plan ]; then
+        emit_record "$(jq -cn --arg turn "$turn" --arg tool "$tool" '{type:"assistant",uuid:("fixture-plan-enter-"+$turn),message:{id:("fixture-plan-enter-"+$turn),role:"assistant",content:[{type:"tool_use",id:$tool,name:"EnterPlanMode",input:{}}]}}')"
+        current_mode=plan
+        jq -cn --arg session "$session" '{type:"system",subtype:"status",status:null,permissionMode:"plan",session_id:$session}'
+        emit_record "$(jq -cn --arg turn "$turn" --arg tool "$tool" '{type:"user",uuid:("fixture-plan-entered-"+$turn),tool_use_result:{message:"Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach."},message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:"Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach.\n\nIn plan mode, you should:\n1. Thoroughly explore the codebase to understand existing patterns\n2. Identify similar features and architectural approaches\n3. Consider multiple approaches and their trade-offs\n4. Use AskUserQuestion if you need to clarify the approach\n5. Design a concrete implementation strategy\n6. When ready, use ExitPlanMode to present your plan for approval\n\nRemember: DO NOT write or edit any files yet. This is a read-only exploration and planning phase."}]}}')"
+    fi
     mkdir -p "$config/plans"
-    cp "$plan_file" "$path"
-    input=$(jq -cn --rawfile plan "$plan_file" --arg path "$path" '{plan:$plan,planFilePath:$path}')
-    jq -cn --arg session "$session" '{type:"system",subtype:"status",status:null,permissionMode:"plan",session_id:$session}'
+    cp "$plan_file" "$plan_path"
     emit_record "$(jq -cn --arg turn "$turn" '{type:"assistant",uuid:("fixture-plan-intro-"+$turn),message:{id:("fixture-plan-intro-"+$turn),role:"assistant",content:[{type:"text",text:"I have looked through the code and have a plan."}]}}')"
-    emit_record "$(jq -cn --arg turn "$turn" --arg tool "$tool" --argjson input "$input" '{type:"assistant",uuid:("fixture-plan-call-"+$turn),message:{id:("fixture-plan-call-"+$turn),role:"assistant",content:[{type:"tool_use",id:$tool,name:"ExitPlanMode",input:$input}]}}')"
-    jq -cn --arg turn "$turn" --arg tool "$tool" --argjson input "$input" \
-        '{type:"control_request",request_id:("fixture-plan-"+$turn),request:{subtype:"can_use_tool",tool_name:"ExitPlanMode",tool_use_id:$tool,requires_user_interaction:true,input:$input}}'
+    tool=fixture-plan-write-$turn
+    emit_record "$(jq -cn --arg turn "$turn" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" '{type:"assistant",uuid:("fixture-plan-write-"+$turn),message:{id:("fixture-plan-write-"+$turn),role:"assistant",content:[{type:"tool_use",id:$tool,name:"Write",input:{file_path:$path,content:$plan}}]}}')"
+    emit_record "$(jq -cn --arg turn "$turn" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" '{type:"user",uuid:("fixture-plan-written-"+$turn),tool_use_result:{type:"create",filePath:$path,content:$plan,structuredPatch:[],originalFile:null,userModified:false},message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:("File created successfully at: "+$path+" (file state is current in your context — no need to Read it back)")}]}}')"
+    plan_propose
 }
 
-# The answer to the plan plan_turn proposed, which ends its turn.
+# Calls ExitPlanMode on the plan as it stands and asks for the answer.
+plan_propose() {
+    local id tool
+    plan_round=$((plan_round + 1))
+    id=$turn-$plan_round
+    tool=fixture-plan-tool-$id
+    open_tools=$tool
+    emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" '{type:"assistant",uuid:("fixture-plan-call-"+$id),message:{id:("fixture-plan-call-"+$id),role:"assistant",content:[{type:"tool_use",id:$tool,name:"ExitPlanMode",input:{}}]}}')"
+    jq -cn --arg id "$id" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" \
+        '{type:"control_request",request_id:("fixture-plan-"+$id),request:{subtype:"can_use_tool",tool_name:"ExitPlanMode",display_name:"ExitPlanMode",tool_use_id:$tool,requires_user_interaction:true,input:{plan:$plan,planFilePath:$path}}}'
+}
+
+# The answer to the plan plan_propose proposed. Approving it ends the turn;
+# keeping it planning revises the plan and proposes it again.
 plan_answered() {
-    local plan_turn=${1#fixture-plan-} answer=$2 tool mode message
-    tool=fixture-plan-tool-$plan_turn
+    local id=${1#fixture-plan-} answer=$2 tool mode message revised
+    tool=fixture-plan-tool-$id
+    open_tools=
     if [ "$(printf '%s' "$answer" | jq -r '.behavior')" = allow ]; then
         mode=$(printf '%s' "$answer" | jq -r '.updatedPermissions[0].mode // "default"')
+        current_mode=$mode
         jq -cn --arg session "$session" --arg mode "$mode" '{type:"system",subtype:"status",status:null,permissionMode:$mode,session_id:$session}'
-        emit_record "$(jq -cn --arg turn "$plan_turn" --arg tool "$tool" '{type:"user",uuid:("fixture-plan-result-"+$turn),message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:"User has approved your plan. You can now start coding."}]}}')"
-        message="Plan approved. Starting with the first step."
-    else
-        emit_record "$(jq -cn --arg turn "$plan_turn" --arg tool "$tool" --arg message "$(printf '%s' "$answer" | jq -r '.message')" '{type:"user",uuid:("fixture-plan-result-"+$turn),message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,is_error:true,content:$message}]}}')"
-        message="Understood. I'll stay in plan mode and revise the plan."
+        emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" '{type:"user",uuid:("fixture-plan-result-"+$id),tool_use_result:{plan:$plan,isAgent:false,filePath:$path},message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:("User has approved your plan. You can now start coding. Start with updating your todo list if applicable\n\nYour plan has been saved to: "+$path+"\nYou can refer back to it if needed during implementation.\n\n## Approved Plan:\n"+$plan)}]}}')"
+        emit_record "$(jq -cn --arg id "$id" '{type:"assistant",uuid:("fixture-plan-reply-"+$id),message:{id:("fixture-plan-reply-"+$id),role:"assistant",content:[{type:"text",text:"Plan approved. Starting with the first step."}],usage:{input_tokens:4200,output_tokens:60}}}')"
+        busy=false
+        jq -cn --arg session "$session" --arg turn "$turn" --argjson denials "$plan_denials" \
+            '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,permission_denials:$denials,session_id:$session}'
+        session_idle
+        if [ "${#queued_frames[@]}" -gt 0 ]; then deliver_queued; fi
+        return 0
     fi
-    emit_record "$(jq -cn --arg turn "$plan_turn" --arg text "$message" '{type:"assistant",uuid:("fixture-plan-reply-"+$turn),message:{id:("fixture-plan-reply-"+$turn),role:"assistant",content:[{type:"text",text:$text}],usage:{input_tokens:4200,output_tokens:60}}}')"
-    jq -cn --arg session "$session" --arg turn "$plan_turn" \
-        '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,session_id:$session}'
+    message=$(printf '%s' "$answer" | jq -r '.message')
+    emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" --arg message "$message" '{type:"user",uuid:("fixture-plan-result-"+$id),tool_use_result:("Error: "+$message),message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,is_error:true,content:$message}]}}')"
+    plan_denials=$(jq -cn --argjson denials "$plan_denials" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" \
+        '$denials + [{tool_name:"ExitPlanMode",tool_use_id:$tool,tool_input:{plan:$plan,planFilePath:$path}}]')
+    # Claude rewrites the plan file with what was asked for, as a section of
+    # its own, and proposes it again.
+    revised=$(jq -rn --rawfile plan "$plan_path" --arg message "$message" \
+        '($message | split("What they want changed:\n") | if length > 1 then .[1] else "Take smaller steps." end) as $asked
+        | ($plan | rtrimstr("\n")) + "\n\n## Revised\n\n" + $asked')
+    # The substitution drops the file's last newline.
+    revised+=$'\n'
+    tool=fixture-plan-revise-$id
+    emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" --arg path "$plan_path" --arg plan "$revised" '{type:"assistant",uuid:("fixture-plan-revise-"+$id),message:{id:("fixture-plan-revise-"+$id),role:"assistant",content:[{type:"tool_use",id:$tool,name:"Write",input:{file_path:$path,content:$plan}}]}}')"
+    emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" --arg path "$plan_path" --arg plan "$revised" --rawfile old "$plan_path" \
+        '($old | rtrimstr("\n") | split("\n")) as $before | ($plan | rtrimstr("\n") | split("\n")) as $after
+        | {type:"user",uuid:("fixture-plan-revised-"+$id),tool_use_result:{type:"update",filePath:$path,content:$plan,
+            structuredPatch:[{oldStart:($before | length),oldLines:1,newStart:($before | length),newLines:(($after | length) - ($before | length) + 1),
+                lines:([" " + $before[-1]] + ($after[($before | length):] | map("+" + .)))}],originalFile:$old,userModified:false},
+          message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:("The file "+$path+" has been updated successfully. (file state is current in your context — no need to Read it back)")}]}}')"
+    printf '%s' "$revised" > "$plan_path"
+    plan_propose
 }
 
 # Optional raw stream: each line of fixture-frames.jsonl is one stream-json
@@ -735,6 +789,8 @@ handle_control() {
         # that is on) and autoCompactThreshold, where compaction starts. The
         # model's whole window comes from a result's modelUsage.
         metadata=$(jq -c . "$config/fixture-context-usage.json")
+    elif [ "$subtype" = set_permission_mode ]; then
+        current_mode=$(printf '%s' "$frame" | jq -r '.request.mode // "default"')
     elif [ "$subtype" = set_model ]; then
         model=$(printf '%s' "$frame" | jq -r '.request.model // "haiku"')
     elif [ "$subtype" = apply_flag_settings ] && [ "$fast_fixture" = 1 ]; then

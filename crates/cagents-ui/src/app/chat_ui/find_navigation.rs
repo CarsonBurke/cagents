@@ -1255,6 +1255,14 @@ fn raw_scan_inner(
                             },
                         ));
                     }
+                    Kind::Plan(plan) => {
+                        texts.push(("plan".into(), plan.text.as_str()));
+                        if let Some(chat::coordination::PlanAnswer::KeptPlanning(feedback)) =
+                            &plan.answer
+                        {
+                            texts.push(("feedback".into(), feedback.as_str()));
+                        }
+                    }
                     Kind::Act(_) => {}
                 }
                 texts.extend(

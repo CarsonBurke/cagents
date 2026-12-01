@@ -647,13 +647,32 @@ const REQUEST_CEILING: f32 = 420.0;
 /// answers under it.
 const REQUEST_CONTEXT_CEILING: f32 = 160.0;
 
-/// How tall a proposed plan may grow before it scrolls within its request,
-/// keeping what should change and the answers below it in reach.
-const PROPOSED_PLAN_CEILING: f32 = 320.0;
+/// The share of the pane the pending questions may take while one is a
+/// plan: the plan is what the reader is there to read, so it gets most of
+/// the pane, and the conversation and the composer keep the rest.
+const PLAN_REQUEST_SHARE: f32 = 0.7;
 
-/// How tall the pending questions may grow while one is a plan: the plan is
-/// what the reader is there to read, so it gets more of the pane.
-const PLAN_REQUEST_CEILING: f32 = 600.0;
+/// The least room a plan's questions take, however short the pane.
+const PLAN_REQUEST_FLOOR: f32 = 320.0;
+
+/// About how tall a plan's request is around the plan: its heading, what
+/// should change, and its answers, which stay in reach below the plan.
+const PLAN_CONTROLS: f32 = 280.0;
+
+/// The least of a plan shown before it scrolls within its request.
+const PROPOSED_PLAN_FLOOR: f32 = 120.0;
+
+/// How tall the pending questions may grow while one is a plan, and the plan
+/// within them, in a pane `pane_height` tall.
+pub(super) fn plan_ceilings(pane_height: f32) -> (f32, f32) {
+    let request = if pane_height.is_finite() {
+        (pane_height * PLAN_REQUEST_SHARE).max(PLAN_REQUEST_FLOOR)
+    } else {
+        // Measured without a pane, as a test lays a request out.
+        600.0
+    };
+    (request, (request - PLAN_CONTROLS).max(PROPOSED_PLAN_FLOOR))
+}
 
 /// How close to an end of the transcript counts as having reached it.
 ///
@@ -2022,6 +2041,7 @@ impl Cagents {
                         .card(card)
                         .map_or(self.workspace.viewport_width(), |card| card.width())
                         .min(super::layout::READING_COLUMN),
+                    self.body_height(),
                     trailing_clearance,
                     place,
                     !self.workspace_inputs_blocked(),
@@ -3718,6 +3738,7 @@ impl Runtime {
             crate::settings::default_context_usage_display(),
             shortcuts,
             content_width,
+            f32::INFINITY,
             transcript_clearance,
             place,
             accepting_drops,
@@ -3738,6 +3759,7 @@ impl Runtime {
         context_display: crate::settings::AccountUsageDisplay,
         shortcuts: &crate::settings::KeyboardShortcuts,
         content_width: f32,
+        pane_height: f32,
         transcript_clearance: f32,
         place: Place,
         accepting_drops: bool,
@@ -4605,6 +4627,7 @@ impl Runtime {
         // one, so taking the composer away from a reader who could still be
         // typing would cost more than the question being missable.
         if !snapshot.requests.is_empty() {
+            let (plan_request_ceiling, plan_ceiling) = plan_ceilings(pane_height);
             content.push(
                 widget::container(crate::interaction::overflow_fade_y(
                     widget::scrollable(
@@ -4622,7 +4645,12 @@ impl Runtime {
                                         self.target,
                                         request,
                                         &self.answers,
-                                        self.plans.get(&request.id).map(|plan| plan.1.as_slice()),
+                                        self.plans.get(&request.id).map(|plan| PlanView {
+                                            items: &plan.items,
+                                            feedback: &plan.feedback,
+                                            ceiling: plan_ceiling,
+                                            enter_sends,
+                                        }),
                                         available,
                                         RequestSurface::Transcript,
                                     )
@@ -4647,7 +4675,7 @@ impl Runtime {
                         .iter()
                         .any(|request| request.kind == chat::RequestKind::Plan)
                     {
-                        PLAN_REQUEST_CEILING
+                        plan_request_ceiling
                     } else {
                         REQUEST_CEILING
                     },
@@ -9174,7 +9202,7 @@ pub(super) fn request_view<'a>(
     target: Target,
     request: &'a chat::Request,
     answers: &'a Answers,
-    plan: Option<&'a [cosmic::widget::markdown::Item]>,
+    plan: Option<PlanView<'a>>,
     available: bool,
     surface: RequestSurface,
 ) -> Element<'a, Message> {
@@ -9203,7 +9231,7 @@ pub(super) fn request_view<'a>(
         .into(),
     ];
     if request.kind == chat::RequestKind::Plan {
-        rows.push(plan_view(request, plan));
+        rows.push(plan_view(request, plan.as_ref()));
     }
     if !question.is_empty() {
         rows.push(
@@ -9225,7 +9253,12 @@ pub(super) fn request_view<'a>(
         ));
     }
     for field in &request.fields {
-        rows.push(field_view(target, request, field, answers, available));
+        rows.push(match &plan {
+            Some(plan) if request.kind == chat::RequestKind::Plan => {
+                feedback_view(target, request, field, plan, answers, available)
+            }
+            _ => field_view(target, request, field, answers, available),
+        });
     }
     for (label, uri) in artifacts::links(request) {
         rows.push(crate::interaction::tooltip(
@@ -9253,14 +9286,24 @@ pub(super) fn request_view<'a>(
     .into()
 }
 
-/// The plan a request asks the reader to approve, set as the Markdown it is
-/// from `items`, parsed when it arrived, and in a scroll of its own, so the
-/// answers below it stay in reach however long it runs.
-fn plan_view<'a>(
-    request: &'a chat::Request,
-    items: Option<&'a [cosmic::widget::markdown::Item]>,
-) -> Element<'a, Message> {
-    let plan: Element<'a, Message> = match items {
+/// What a pending plan's request draws beside the request itself.
+pub(super) struct PlanView<'a> {
+    /// The plan's Markdown, parsed when it arrived.
+    pub(super) items: &'a [cosmic::widget::markdown::Item],
+    /// What the reader is writing should change.
+    pub(super) feedback: &'a text_editor::Content,
+    /// How tall the plan may grow before it scrolls.
+    pub(super) ceiling: f32,
+    /// Whether Enter alone sends, as it does from the composer.
+    pub(super) enter_sends: bool,
+}
+
+/// The plan a request asks the reader to approve, set as its Markdown, in a
+/// scroll of its own, so the answers below it stay in reach however long it
+/// runs.
+fn plan_view<'a>(request: &'a chat::Request, plan: Option<&PlanView<'a>>) -> Element<'a, Message> {
+    let ceiling = plan.map_or_else(|| plan_ceilings(f32::INFINITY).1, |plan| plan.ceiling);
+    let plan: Element<'a, Message> = match plan.map(|plan| plan.items) {
         Some(items) => {
             let theme = cosmic::theme::active();
             cosmic::widget::markdown::view(
@@ -9287,9 +9330,101 @@ fn plan_view<'a>(
         [design::RADIUS_S; 4],
         true,
     ))
-    .max_height(PROPOSED_PLAN_CEILING)
+    .max_height(ceiling)
     .width(Length::Fill)
     .into()
+}
+
+/// What should change about a plan: a box several lines tall, since what a
+/// reader asks of a plan is often a list. Enter sends it with Keep planning
+/// as it sends a message from the composer, under the same preference, and
+/// Shift+Enter starts a new line.
+fn feedback_view<'a>(
+    target: Target,
+    request: &'a chat::Request,
+    field: &'a chat::Field,
+    plan: &PlanView<'a>,
+    answers: &'a Answers,
+    available: bool,
+) -> Element<'a, Message> {
+    let mut rows: Vec<Element<'a, Message>> = Vec::new();
+    if !field.label.is_empty() {
+        rows.push(
+            design::caption(field.label.as_str())
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+        );
+    }
+    if !field.description.is_empty() {
+        rows.push(
+            widget::container(body(field.description.as_str()))
+                .max_width(design::READABLE_MEASURE)
+                .into(),
+        );
+    }
+    let keep = keep_planning(request)
+        .filter(|_| available && plan_revised(request, answers))
+        .map(|choice| {
+            action(Action::Answer(
+                target,
+                request.id.clone(),
+                choice.id.clone(),
+            ))
+        });
+    let enter_sends = plan.enter_sends;
+    let lines = plan.feedback.line_count().clamp(2, 6) as f32;
+    let mut editor = crate::ui_controls::field::editor(
+        if field.label.is_empty() {
+            "What should change"
+        } else {
+            field.label.as_str()
+        },
+        plan.feedback,
+    )
+    .placeholder("Write what Claude should revise")
+    .id(widget::Id::new(format!(
+        "chat.{}.{}.{}",
+        target.card, request.id, field.id
+    )))
+    .height(Length::Fixed(lines * design::TEXT_BODY * 1.3 + 16.0))
+    .size(design::TEXT_BODY)
+    .key_binding(move |press| {
+        if !matches!(press.status, text_editor::Status::Focused { .. }) {
+            return None;
+        }
+        if feedback_sends(&press, enter_sends) {
+            // Enter with nothing written does nothing rather than a line
+            // break: approving is a choice of its own.
+            return keep.clone().map(text_editor::Binding::Custom);
+        }
+        word_delete(&press).or_else(|| text_editor::Binding::from_key_press(press))
+    });
+    if available {
+        let (request_id, field_id) = (request.id.clone(), field.id.clone());
+        editor = editor.on_action(move |edit| {
+            action(Action::PlanFeedback(
+                target,
+                request_id.clone(),
+                field_id.clone(),
+                edit,
+            ))
+        });
+    }
+    rows.push(editor.into());
+    widget::column::with_children(rows)
+        .spacing(step::GAP_S)
+        .width(Length::Fill)
+        .into()
+}
+
+/// Whether `press` sends what should change about a plan: as Enter sends
+/// from the composer, Ctrl+Enter always and Enter alone when `enter_sends`;
+/// Shift+Enter is always a new line.
+fn feedback_sends(press: &text_editor::KeyPress, enter_sends: bool) -> bool {
+    matches!(press.key, keyboard::Key::Named(keyboard::key::Named::Enter))
+        && !press.modifiers.alt()
+        && !press.modifiers.shift()
+        && (press.modifiers.command() || enter_sends)
 }
 
 /// One thing a question asks for: its own prompt, the answers the
