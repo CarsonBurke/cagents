@@ -156,6 +156,8 @@ fn install_claude(path: &Path) {
     std::fs::write(path, r#"#!/bin/sh
 set -eu
 printf 'spawn\n' >> "$HOME/../spawns"
+# The latest provider, which a test can end as a crash ends it.
+printf '%s\n' "$$" > "$HOME/../provider-pid"
 pwd -P >> "$HOME/../directories"
 printf '%s\n' "$@" > "$HOME/../claude-arguments"
 n=0
@@ -9358,6 +9360,168 @@ fn a_message_to_a_stopped_agent_that_cannot_reopen_waits_and_says_why() {
             "{attempt}: {error}"
         );
     }
+}
+
+/// `cagents send` hands a message to an agent as a run, and another starter
+/// takes that run first, just as the agent's provider crashes: the run fails
+/// before reaching the provider, and the send's own start finds it ended.
+/// When `read`, the agent's session reads the message with `cagents inbox
+/// --all` while the send waits.
+fn crashed_start_receipt(read: bool) -> CrashedStart {
+    use crate::agent_execution::mailbox::{Inbox, Outgoing, To};
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let agent = first.agent.id;
+    let session = chat_of(&host, agent);
+    let reader = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(session)
+        .unwrap();
+    // A starter that holds the agent's start gate goes first: the send's own
+    // start waits behind it.
+    let gate = start_gate(&host, agent);
+    let starting = gate.lock().unwrap();
+    let (handed, run, inbox) = std::thread::scope(|scope| {
+        let sending = scope.spawn(|| {
+            let Reply::Handed(handed) = process(
+                &host,
+                Authority::default(),
+                Operation::Deliver(Outgoing {
+                    to: To::Session(session.to_string()),
+                    body: "The checks passed; tag the release.".into(),
+                    wait_ms: None,
+                }),
+            )
+            .unwrap() else {
+                panic!("expected a handed receipt");
+            };
+            handed
+        });
+        let queued = || {
+            registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .queued_agent_runs()
+                .unwrap()
+                .into_iter()
+                .find(|accepted| accepted.agent.id == agent)
+        };
+        eventually(
+            || queued().is_some(),
+            "the send never gave the message to a run",
+        );
+        let accepted = queued().unwrap();
+        let mut inbox = None;
+        if read {
+            let Reply::Inbox(read) = process(
+                &host,
+                reader.clone(),
+                Operation::Inbox(Inbox {
+                    all: true,
+                    replies_to: None,
+                }),
+            )
+            .unwrap() else {
+                panic!("inbox reply");
+            };
+            assert_eq!(read.len(), 1, "{read:?}");
+            inbox = Some(read[0].id);
+        }
+        // The provider crashes, and the other starter's run fails on it.
+        let handle = host.lock().unwrap().chats[&session].handle.clone();
+        let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: the PID names the fixture's own provider, which is still
+        // running until this signal ends it.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        eventually(|| handle.is_completed(), "the provider never exited");
+        dispatch_accepted(&host, accepted.clone()).unwrap();
+        let ended = settled(&host, accepted.run.id);
+        assert_eq!(
+            (ended.state, ended.provider_key.as_deref()),
+            (State::Failed, None),
+            "{ended:?}"
+        );
+        assert_eq!(prompts(root), 1, "only the first run reached the provider");
+        drop(starting);
+        (sending.join().unwrap(), accepted.run.id, inbox)
+    });
+    let stored = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .message(handed.delivery.sent.message.id)
+        .unwrap()
+        .unwrap();
+    close(&host, &Authority::default(), agent).unwrap();
+    CrashedStart {
+        handed,
+        run,
+        session,
+        inbox,
+        stored,
+    }
+}
+
+/// What [`crashed_start_receipt`] observed: the send's receipt, the run it
+/// gave the message to, the agent's session, the message its inbox read and
+/// the message as stored once the send returned.
+struct CrashedStart {
+    handed: crate::agent_execution::mailbox::Handed,
+    run: RunId,
+    session: TerminalId,
+    inbox: Option<crate::model::MessageId>,
+    stored: crate::agent_execution::mailbox::Message,
+}
+
+/// A message read while the run it was given to failed before reaching the
+/// provider is not given back, so the send cannot confirm the run took it;
+/// the receipt says the agent read it, where it was given (#5861).
+#[test]
+fn a_message_read_before_its_run_fails_unsent_is_sent_as_read() {
+    use crate::agent_execution::mailbox::{Handoff, State as Delivery};
+    if isolated("a_message_read_before_its_run_fails_unsent_is_sent_as_read").is_some() {
+        return;
+    }
+    let CrashedStart {
+        handed,
+        run,
+        session,
+        inbox,
+        ..
+    } = crashed_start_receipt(true);
+    assert!(
+        matches!(&handed.agent, Some(Handoff::Unknown { run: ended, .. }) if *ended == run),
+        "{handed:?}"
+    );
+    let sent = &handed.delivery.sent.message;
+    assert_eq!(Some(sent.id), inbox, "the receipt is for the message read");
+    assert_eq!(sent.state, Delivery::Read, "{handed:?}");
+    assert_eq!(sent.to.session, Some(session));
+}
+
+/// Unread, the same failed run gives the message back, to arrive as a
+/// message: the read is what leaves its outcome unknown above.
+#[test]
+fn an_unread_message_whose_run_fails_unsent_is_held_again() {
+    use crate::agent_execution::mailbox::{Handoff, State as Delivery};
+    if isolated("an_unread_message_whose_run_fails_unsent_is_held_again").is_some() {
+        return;
+    }
+    let CrashedStart { handed, stored, .. } = crashed_start_receipt(false);
+    assert!(
+        matches!(&handed.agent, Some(Handoff::Held { .. })),
+        "{handed:?}"
+    );
+    assert_eq!(stored.state, Delivery::Pending, "it waits to arrive again");
 }
 
 #[test]
