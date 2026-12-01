@@ -17567,6 +17567,52 @@ fn a_discarded_card_never_strands_a_start() {
     assert!(!app.chat_ui.transition_pending());
 }
 
+#[test]
+fn codex_return_publishes_only_the_switch_from_the_original_chat() {
+    use crate::workspace_model::views::{Change, same_source_kind};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let channel = active_shared_channel(&mut app);
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let original = show_in_channel_view(&mut app, channel, card);
+    let CardKind::Chat(session) = &original.kind else {
+        unreachable!()
+    };
+    assert!(session.terminal.is_none());
+    let proof = session.proof.as_ref().unwrap();
+    let mut cli = return_terminal(session).unwrap();
+    cli.id = session.id;
+    cli.owned_codex_listener = session.owned_codex_listener.clone();
+    cli.continuity = TerminalContinuity::Live {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+
+    drop(app.update(Message::ChatUi(Action::Switch(card))));
+    let target = app.chat_ui.phases[&card].target();
+    drop(app.update(Message::ChatUi(Action::HandoffFinished(
+        target,
+        Ok(cli.clone()),
+    ))));
+
+    let changes = app
+        .shared_views
+        .pending_changes()
+        .map(|(_, change)| change)
+        .filter(|change| change.pane_id() == card)
+        .collect::<Vec<_>>();
+    let [Change::Update { before, pane }] = changes.as_slice() else {
+        panic!("expected one shared view switch, got {changes:?}");
+    };
+    assert!(same_source_kind(&before.kind, &original.kind));
+    assert_eq!(pane.kind, CardKind::Terminal(cli.clone()));
+    assert_eq!(
+        app.chat_ui.parked[&card].session.terminal.as_deref(),
+        Some(&cli)
+    );
+}
+
 /// A close pressed while a live Codex chat returns to its CLI lands on a
 /// card that is the CLI with the chat parked behind it. The chat must be
 /// closed before the CLI, as a close of that card always does; closing the

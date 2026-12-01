@@ -20927,7 +20927,14 @@ impl Cagents {
                     runtime.session.terminal = Some(Box::new(terminal.clone()));
                 }
                 let session = runtime.session.clone();
-                self.commit_chat_session(target.card, session);
+                if preserve {
+                    // Keep the parked chat's exact pairing for draft recovery.
+                    // Only publish the final switch, so the shared pane still
+                    // matches the native chat the terminal replaces.
+                    self.install_chat_session(target.card, session);
+                } else {
+                    self.commit_chat_session(target.card, session);
+                }
                 let kept = self.keep_chat_on_terminal_return(target.card, terminal.id, None);
                 if !preserve {
                     self.stash_unsent_chat(target.card);
