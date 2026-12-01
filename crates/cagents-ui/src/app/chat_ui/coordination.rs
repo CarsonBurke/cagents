@@ -878,7 +878,7 @@ fn arrival(arrival: Arrival) -> &'static str {
         Arrival::NoSlot => "Waits for a free agent slot",
         Arrival::Ended => "Ran for them; the run ended",
         Arrival::Unknown => "Run ended; may not have arrived",
-        Arrival::Read => "Read from their inbox; the run did not start",
+        Arrival::Read => "Read from their inbox; the run may not have taken it",
     }
 }
 

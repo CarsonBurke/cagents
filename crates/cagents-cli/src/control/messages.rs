@@ -217,7 +217,7 @@ fn delivery_lines(handed: &Handed) -> String {
             handed.delivery.sent.message.state == cagents::agent_execution::mailbox::State::Read;
         lines.push(if read {
             format!(
-                "Run {} of agent {} did not start with it: {}. The agent read it meanwhile, so there is no need to send it again.",
+                "Run {} of agent {} ended without confirming it took it: {}. The agent read it with `cagents inbox` meanwhile, so there is no need to send it again.",
                 short(*run),
                 short(*agent),
                 reason.trim_end_matches('.')
@@ -943,12 +943,12 @@ mod tests {
         );
         assert_eq!(lines.len(), 2);
 
-        // One whose run did not start, but which the agent read meanwhile,
+        // One whose run ended unconfirmed, but which the agent read meanwhile,
         // says it arrived.
         let mut read = handed(Some(Handoff::Unknown {
             agent,
             run,
-            reason: "Every agent slot is taken.".into(),
+            reason: "The provider restarted during the turn.".into(),
         }));
         read.delivery.sent.message.state = cagents::agent_execution::mailbox::State::Read;
         let lines = delivery_lines(&read);
@@ -960,7 +960,7 @@ mod tests {
         assert_eq!(
             lines[1],
             format!(
-                "Run {} of agent {} did not start with it: Every agent slot is taken. The agent read it meanwhile, so there is no need to send it again.",
+                "Run {} of agent {} ended without confirming it took it: The provider restarted during the turn. The agent read it with `cagents inbox` meanwhile, so there is no need to send it again.",
                 short(run),
                 short(agent)
             )

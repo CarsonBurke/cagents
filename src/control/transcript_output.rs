@@ -129,8 +129,8 @@ pub enum Arrival {
     /// That agent took it as a run, which ended with no proof of whether the
     /// agent received it.
     Unknown,
-    /// That agent's run did not start with it, but the agent read it with
-    /// `cagents inbox` meanwhile.
+    /// That agent took it as a run, which ended with no proof of whether the
+    /// run received it, but the agent read it with `cagents inbox` meanwhile.
     Read,
 }
 
