@@ -4766,10 +4766,17 @@ impl Actor {
         }
         let suppress_current_notification = step.suppress_current_notification;
         if !suppress_current_notification && let Some(preview) = &step.notification_preview {
+            let mut preview = preview.clone();
+            preview.open_frames(|item| {
+                self.store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .recognize(item)
+            });
             self.state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .notification_preview = Arc::new(preview.clone());
+                .notification_preview = Arc::new(preview);
         }
         // Provider startup and queued turns can issue these requests after
         // the command that led to them has returned. Recheck at the wire
@@ -4836,7 +4843,7 @@ impl Actor {
         // Stop further Store writes, then report the original error after
         // this bounded frame's semantic proof has been published.
         let mut frame_error = None;
-        for event in step.events {
+        for mut event in step.events {
             if matches!(event, Event::TurnStartConfirmed) {
                 if !suppress_current_notification {
                     self.resident_dirty = true;
@@ -4925,6 +4932,17 @@ impl Actor {
                         | Event::Reset { .. }
                 )
             {
+                // A notification names its turn by what began it, so that
+                // reads as the transcript shows it: a prompt cagents or
+                // another agent sent is theirs, never the person's words.
+                if let Event::Item(item) = &mut event
+                    && item.role == super::Role::User
+                {
+                    self.store
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .recognize(item);
+                }
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 Arc::make_mut(&mut state.notification_preview).observe(&event);
             }

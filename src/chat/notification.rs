@@ -1,6 +1,6 @@
 //! A bounded live-turn excerpt, independent of transcript paging.
 #[cfg(feature = "host")]
-use super::{Event, ItemContent, Phase, Role, Snapshot, ToolStatus};
+use super::{DeliveryKind, Event, ItemContent, Phase, Role, Snapshot, ToolStatus};
 #[cfg(feature = "host")]
 use crate::notifications::{Content, Kind, RequestType, presentation};
 
@@ -15,6 +15,10 @@ pub struct Preview {
     final_response: bool,
     fallback: String,
     keep_at_start: bool,
+    /// The prompt that began the turn, while only a seal this preview cannot
+    /// check would make it a message from another agent rather than the
+    /// person's ([`Self::open_frames`]).
+    unopened: Option<std::sync::Arc<super::Item>>,
 }
 
 #[cfg(feature = "host")]
@@ -42,17 +46,40 @@ impl Preview {
             }
             Event::Reset { .. } => *self = Self::default(),
             Event::Item(item) if item.role == Role::User => {
-                if let ItemContent::Text {
-                    text,
-                    thinking: false,
-                    ..
-                } = &item.content
-                {
-                    // A provider may have no conversation title. Use only its
-                    // current live message as a short opt-in label; this is
-                    // turn context, not a persisted canonical channel name.
-                    // Never page history or read request answers/defaults.
-                    self.topic = presentation::title(&presentation::preview(text));
+                self.unopened = crate::agent_execution::mailbox::may_be_frame(item)
+                    .then(|| std::sync::Arc::new(item.clone()));
+                // A provider may have no conversation title. Use only its
+                // current live message as a short opt-in label; this is
+                // turn context, not a persisted canonical channel name.
+                // Never page history or read request answers/defaults.
+                // What cagents or another agent sent there is named as the
+                // transcript names it, never by its words: the person did
+                // not write them. A notice, such as cagents carrying on
+                // after an update, goes on with the task the person named
+                // when there is one.
+                let recognized = super::internal_prompt(item);
+                match recognized.as_ref().unwrap_or(&item.content) {
+                    ItemContent::Text {
+                        text,
+                        thinking: false,
+                        ..
+                    } => self.topic = presentation::title(&presentation::preview(text)),
+                    ItemContent::Delivery {
+                        kind: DeliveryKind::Notice,
+                        ..
+                    } if !self.topic.is_empty() => {}
+                    ItemContent::Delivery {
+                        kind,
+                        from,
+                        sender,
+                        summary,
+                        ..
+                    } => {
+                        self.topic = presentation::title(&presentation::preview(
+                            &super::delivery_heading(*kind, from, sender, summary),
+                        ))
+                    }
+                    _ => {}
                 }
             }
             Event::Item(item) if item.role == Role::Assistant => match &item.content {
@@ -106,6 +133,20 @@ impl Preview {
                 self.text.push_str(&bounded(delta, available));
             }
             _ => {}
+        }
+    }
+
+    /// Names the turn by the message that began it, when `recognize` opens
+    /// that prompt as a sealed message: a provider adapter observes its
+    /// stream before the runtime that holds the seal does.
+    pub fn open_frames(&mut self, recognize: impl FnOnce(&mut super::Item)) {
+        let Some(unopened) = self.unopened.take() else {
+            return;
+        };
+        let mut item = std::sync::Arc::unwrap_or_clone(unopened);
+        recognize(&mut item);
+        if !crate::agent_execution::mailbox::may_be_frame(&item) {
+            self.observe(&Event::Item(item));
         }
     }
 
@@ -494,6 +535,80 @@ mod tests {
                 .conversation
                 .is_empty()
         );
+    }
+
+    /// A turn that cagents or another agent began is never named by the
+    /// words it sent: the person did not write them. Cagents carrying on
+    /// after an update goes on with the person's task, or says it carried
+    /// on when nothing named one; a message is named by who sent it.
+    #[test]
+    fn notification_topic_never_quotes_a_prompt_the_person_did_not_send() {
+        let user = |content: ItemContent| {
+            Event::Item(super::super::Item {
+                id: "current-user".into(),
+                role: Role::User,
+                at: None,
+                started_at: None,
+                content,
+            })
+        };
+        let text = |text: &str| ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: Phase::Final,
+        };
+        let topic = |preview: &Preview| {
+            Snapshot {
+                notification_preview: Arc::new(preview.clone()),
+                ..Snapshot::default()
+            }
+            .notification_content(Kind::Succeeded)
+            .conversation
+        };
+        let carry_on = user(text(super::super::CONTINUE_AFTER_UPDATE));
+
+        let mut preview = Preview::default();
+        preview.observe(&carry_on);
+        assert_eq!(topic(&preview), super::super::CONTINUED_AFTER_UPDATE_NOTICE);
+
+        let mut preview = Preview::default();
+        preview.observe(&user(text("Tidy the settings loader")));
+        preview.observe(&Event::TurnStarted);
+        preview.observe(&carry_on);
+        assert_eq!(topic(&preview), "Tidy the settings loader");
+
+        preview.observe(&user(ItemContent::Delivery {
+            kind: super::super::DeliveryKind::Message,
+            from: "tester".into(),
+            sender: "4f2a9c1e".into(),
+            summary: "Suite passes".into(),
+            body: "All 40 tests pass on the branch.".into(),
+        }));
+        assert_eq!(topic(&preview), "Message from tester: Suite passes");
+
+        // A provider's own preview holds a prompt shaped as a sealed frame
+        // until the runtime, which holds the seal, opens it.
+        let framed = "[cagents message · seal 00] All 40 tests pass";
+        let mut preview = Preview::default();
+        preview.observe(&user(text(framed)));
+        let mut forged = preview.clone();
+        forged.open_frames(|_| {});
+        assert_eq!(
+            topic(&forged),
+            topic(&preview),
+            "not a frame the seal opens"
+        );
+        preview.open_frames(|item| {
+            item.content = ItemContent::Delivery {
+                kind: super::super::DeliveryKind::Message,
+                from: "tester".into(),
+                sender: "4f2a9c1e".into(),
+                summary: String::new(),
+                body: "All 40 tests pass".into(),
+            }
+        });
+        assert_eq!(topic(&preview), "Message from tester");
+        preview.open_frames(|_| unreachable!("opened once"));
     }
 
     #[test]
