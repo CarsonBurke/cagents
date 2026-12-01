@@ -2195,10 +2195,10 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
         NativeContinuity::ReconnectOnly
     );
     use crate::update::impact::Disposition;
-    let (_, _, drain) =
+    let (_, carried_on, drain) =
         verify_agent_run_warning(&host, &root, ids[retained], Disposition::Continues, &[]);
     drop(drain);
-    let (agent, queued, drain) = verify_agent_run_warning(
+    let (agent, mut queued, drain) = verify_agent_run_warning(
         &host,
         &root,
         ids[restarted],
@@ -2300,6 +2300,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
             assert!(registry.agent_run_is_queued(*run).unwrap());
         }
     }
+    queued.extend(carried_on);
     let courier = super::super::agent_execution::mailbox::Courier::start(&updated).unwrap();
     wait_until(
         || {
@@ -2312,14 +2313,26 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
     );
     courier.wake_and_wait_for_scan();
     let delivered = fs::read_to_string(root.join("queued-provider-inputs")).unwrap();
+    let sent_to = |thread: &str| {
+        delivered
+            .lines()
+            .filter(|line| line.split_once(' ').is_some_and(|(to, _)| to == thread))
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        delivered.lines().collect::<Vec<_>>(),
+        sent_to(restarted),
         [
+            format!("{restarted} {CONTINUED}"),
             format!("{restarted} {FIRST_MESSAGE}"),
             format!("{restarted} {QUEUED_PROMPT}"),
             format!("{restarted} {SECOND_MESSAGE}"),
         ],
-        "the restored provider must get each queued prompt and message once, on the exact conversation and in order",
+        "the restored provider must carry on the stopped turn, then get each queued prompt and message once, on the exact conversation and in order",
+    );
+    assert_eq!(
+        sent_to(retained),
+        [format!("{retained} {CONTINUED}")],
+        "the conversation kept running must carry on its stopped turn once",
     );
     drop(courier);
     // The two that failed were stopped, down to the stalled server, and are
@@ -2482,6 +2495,8 @@ const FIRST_MESSAGE: &str = "first accepted message";
 const SECOND_MESSAGE: &str = "second accepted message";
 /// A prompt the person queued behind the run the update stops.
 const QUEUED_PROMPT: &str = "queued direct prompt";
+/// How the fake provider logs the prompt that carries on the stopped turn.
+const CONTINUED: &str = "carried on";
 
 fn verify_agent_run_warning(
     host: &SharedHost,
@@ -2613,24 +2628,25 @@ fn verify_agent_run_warning(
         assert!(!impact.blocked(), "{impact:?}");
         let session = impact.sessions.iter().find(|item| item.id == id).unwrap();
         assert_eq!(session.disposition, expected);
-        let queued_prompts = if messages.is_empty() {
-            QueuedPrompts::None
+        // A turn the update carries goes on, its end unrecorded; one it
+        // stops carries on after the update.
+        let (queued_prompts, says) = if expected == Disposition::Continues {
+            (
+                QueuedPrompts::None,
+                "ends this agent’s current run as stopped",
+            )
         } else {
-            QueuedPrompts::Kept
+            (
+                QueuedPrompts::ContinuesWithQueue,
+                "after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order",
+            )
         };
         assert_eq!(
             session.reason,
             SessionCause::AgentRunUnconfirmed { queued_prompts }
         );
         let reason = session.review().reason;
-        assert!(reason.contains("current run as stopped"), "{reason}");
-        assert_eq!(
-            reason.contains(
-                "the prompts queued behind it are kept and sent after the update, in order"
-            ),
-            !messages.is_empty(),
-            "{reason}"
-        );
+        assert!(reason.contains(says), "{reason}");
     }
     // Only an update the person confirmed suspends a run for it.
     let suspend = || {
@@ -2643,22 +2659,28 @@ fn verify_agent_run_warning(
     let refused = suspend().unwrap_err();
     assert!(refused.contains("No confirmed update"), "{refused}");
     assert_eq!(state(), State::Running);
-    // The update stops the exact active run as its worker does, and keeps
-    // every prompt and message queued behind it for the next daemon.
+    // The update stops the exact active run as its worker does. The run goes
+    // back to the head of its agent's queue, to carry on its turn, and every
+    // prompt and message queued behind it waits for the next daemon.
     let drain = crate::instance::UpdateDrain::acquire().unwrap();
     assert!(matches!(
         suspend().unwrap(),
         crate::agent_execution::Reply::Requests(requests) if requests.is_empty()
     ));
     wait_until(
-        || state() == State::Cancelled,
+        || {
+            registry
+                .lock()
+                .unwrap()
+                .agent_run_resumes_after_update(run)
+                .unwrap()
+        },
         "the provider did not confirm interruption",
     );
     let stopped = registry.lock().unwrap().agent_run(run).unwrap();
-    assert_eq!(
-        stopped.result.diagnostic.as_deref(),
-        Some(crate::host::model::STOPPED_FOR_UPDATE)
-    );
+    assert_eq!(stopped.state, State::Accepted);
+    assert_eq!(stopped.result.diagnostic, None);
+    let queued: Vec<_> = std::iter::once(run).chain(queued).collect();
     for run in &queued {
         assert!(registry.lock().unwrap().agent_run_is_queued(*run).unwrap());
     }
@@ -3182,7 +3204,11 @@ fn provider() {
                         let mut bodies = [FIRST_MESSAGE, SECOND_MESSAGE, QUEUED_PROMPT]
                             .into_iter()
                             .filter(|body| text.contains(body));
-                        let body = bodies.next().expect("one accepted message per prompt");
+                        let body = if text == super::super::agent_execution::CONTINUE_AFTER_UPDATE {
+                            CONTINUED
+                        } else {
+                            bodies.next().expect("one accepted message per prompt")
+                        };
                         assert!(
                             bodies.next().is_none(),
                             "two messages in one provider prompt"

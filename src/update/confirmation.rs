@@ -1160,6 +1160,8 @@ mod tests {
         let mut current = working_preview();
         let mut review = Review::new(impact::Policy::WhenIdle, current.clone(), Approval::Granted);
         for queued_prompts in [
+            impact::QueuedPrompts::Continues,
+            impact::QueuedPrompts::ContinuesWithQueue,
             impact::QueuedPrompts::None,
             impact::QueuedPrompts::Kept,
             impact::QueuedPrompts::Withdrawable,

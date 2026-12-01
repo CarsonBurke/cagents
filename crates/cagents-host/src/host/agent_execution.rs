@@ -553,6 +553,18 @@ fn start_with_interrupt(
     let id = accepted.run.id;
     let gate = start_gate(host, accepted.agent.id);
     let _starting = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // A prompt that interrupts takes over from a turn a confirmed update
+    // stopped too: that turn stays stopped, and a run waiting to carry it on
+    // ends rather than keep its place ahead of this one.
+    if interrupt
+        && registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .forgo_update_continuations(accepted.agent.id, now())?
+            .ended
+    {
+        announce(host, &registry);
+    }
     let (agent, run, queued, behind, dispatched_head, blocked) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
@@ -756,18 +768,76 @@ fn interrupt_ahead(
             if withdraw_undelivered(host, &mut dispatch, Some(run))? {
                 return Ok(());
             }
-            handle
-                .ok_or_else(|| {
-                    "The agent's provider is not running, so there was nothing to interrupt"
-                        .to_owned()
-                })?
-                .interrupt_run(run)
+            // The follow-up takes over from the turn it interrupts, even one
+            // a confirmed update stops too.
+            let forgone = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forgo_update_continuations(agent, now())?;
+            if forgone.ended {
+                announce(host, &registry);
+            }
+            // A dispatcher that claimed the run to carry on the update's
+            // stopped turn sends nothing now, so there is nothing to stop.
+            let settled = || -> Result<bool, String> {
+                Ok(forgone.ended
+                    || registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .agent_run_continuation_forgone(run)?)
+            };
+            let Some(handle) = handle else {
+                return if settled()? {
+                    Ok(())
+                } else {
+                    Err(
+                        "The agent's provider is not running, so there was nothing to interrupt"
+                            .into(),
+                    )
+                };
+            };
+            match handle.interrupt_run(run) {
+                Err(error) if error == chat::runtime::RUN_NO_LONGER_ACTIVE && settled()? => Ok(()),
+                interrupted => interrupted,
+            }
         }
         FollowUpInterrupt::Interactive(turn) => match handle {
             Some(handle) => handle.interrupt_interactive_turn(&turn),
             None => Ok(()),
         },
     }
+}
+
+/// Checks that the daemon still carries on, for `accepted`, the turn a
+/// confirmed update stopped. That needs the conversation that had it, and is
+/// the daemon's to do only while nobody else decides what the agent does: not
+/// once its owner interrupted it, a person took it over, or for an
+/// automation, whose scheduler decides.
+fn continues_after_update(
+    registry: &SharedRegistry,
+    accepted: &Accepted,
+) -> Result<(), (State, String)> {
+    let failed = |message: String| (State::Failed, message);
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if registry
+        .agent_run_continuation_forgone(accepted.run.id)
+        .map_err(failed)?
+    {
+        return Err((State::Cancelled, "its owner interrupted it".into()));
+    }
+    let reason = if !matches!(accepted.agent.session, Some(HostedSession::Chat(_))) {
+        "its conversation is no longer open"
+    } else if registry
+        .agent_is_interactive(accepted.agent.id)
+        .map_err(failed)?
+    {
+        "a person took this agent over"
+    } else if matches!(accepted.agent.origin, Origin::Automation { .. }) {
+        "its automation decides what it does next"
+    } else {
+        return Ok(());
+    };
+    Err(failed(reason.into()))
 }
 
 /// The usage limit that stops `agent`'s live conversation, if one does.
@@ -1077,6 +1147,10 @@ fn wake_if_idle_after_requeue(host: &SharedHost, handle: &chat::runtime::Handle)
     }
 }
 
+/// What a run carrying on the turn a cagents update stopped asks its
+/// conversation, in place of its prompt.
+pub(crate) const CONTINUE_AFTER_UPDATE: &str = "cagents was updated while you were working on this, and the update stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off.";
+
 fn dispatch(
     host: &SharedHost,
     accepted: &Accepted,
@@ -1098,6 +1172,14 @@ fn dispatch(
         .unwrap_or_else(|p| p.into_inner())
         .validate_agent_dispatch(accepted)
         .map_err(before)?;
+    let resumes = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_run_resumes_after_update(accepted.run.id)
+        .map_err(before)?;
+    if resumes {
+        continues_after_update(&registry, accepted)?;
+    }
     let path = &accepted.agent.spec.target.directory;
     // A directory judged for this run's start, recorded once the provider
     // runs in it.
@@ -1175,9 +1257,11 @@ fn dispatch(
             .agent_process_ended(accepted.agent.id)
             .map_err(before)?;
         if ended {
-            return Err(before(
-                "This agent's process has stopped; reopen its conversation to resume it. The prompt was not sent".into(),
-            ));
+            return Err(before(if resumes {
+                "its conversation's process has stopped".into()
+            } else {
+                "This agent's process has stopped; reopen its conversation to resume it. The prompt was not sent".into()
+            }));
         }
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state
@@ -1374,6 +1458,9 @@ fn dispatch(
             ));
         }
     }
+    if resumes {
+        continues_after_update(&registry, accepted)?;
+    }
     if !host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1402,7 +1489,20 @@ fn dispatch(
     #[cfg(test)]
     tests::before_dispatch_input();
     let run = accepted.run.id;
-    let submission = if request
+    // A run carrying on the turn an update stopped asks its conversation to
+    // go on: the provider already has its prompt, or its message.
+    let submission = if resumes {
+        submit_work(Some(host), session.id, &handle, || {
+            handle.command_for_run(
+                run,
+                Command::Prompt {
+                    text: CONTINUE_AFTER_UPDATE.into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+        })
+    } else if request
         .idempotency_key
         .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
     {
@@ -1474,7 +1574,7 @@ pub(super) fn observed(
             {
                 return Ok(false);
             }
-            store.update_agent_run(run, current.revision, update, now())?;
+            store.report_agent_run(run, current.revision, update, now())?;
             Ok::<_, String>(true)
         })()
     };
@@ -2678,6 +2778,8 @@ fn suspend_for_update(
     Err(refusal)
 }
 
+const NO_LIVE_PROVIDER: &str = "The agent's provider is no longer live";
+
 /// The live provider of an open agent the caller owns, and the agent's
 /// latest run.
 fn owned_provider(
@@ -2703,7 +2805,7 @@ fn owned_provider(
                         .same_process(&HostedSession::Chat(record.session.clone()))
             })
             .map(|record| record.handle.clone())
-            .ok_or("The agent's provider is no longer live")?
+            .ok_or(NO_LIVE_PROVIDER)?
     };
     Ok((agent, run, handle))
 }
@@ -2784,7 +2886,6 @@ fn control(
     status(host, authority, id)?;
     let gate = agent_gate(host, id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-    let (agent, run, handle) = owned_provider(host, authority, id)?;
     if registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2792,7 +2893,31 @@ fn control(
     {
         return Err("A person took this agent over; its controls are theirs".into());
     }
-    if run.state.is_terminal() && !matches!(&command, Control::Answer { .. }) {
+    // A turn the owner stops stays stopped, even one a confirmed update stops
+    // too, and a run waiting to carry on such a turn ends with it, whether or
+    // not a provider is running to interrupt.
+    let forgone = matches!(command, Control::Interrupt { .. }) && {
+        let registry = registry(host)?;
+        let forgone = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .forgo_update_continuations(id, now())?;
+        if forgone.ended {
+            announce(host, &registry);
+        }
+        forgone.any()
+    };
+    // With no provider live to interrupt, the interrupt still withdraws
+    // what the owner queued behind the run it ended.
+    let (agent, run, handle) = match owned_provider(host, authority, id) {
+        Ok((agent, run, handle)) => (agent, run, Some(handle)),
+        Err(_) if forgone => {
+            let (agent, run) = status(host, authority, id)?;
+            (agent, run, None)
+        }
+        Err(error) => return Err(error),
+    };
+    if run.state.is_terminal() && !forgone && !matches!(&command, Control::Answer { .. }) {
         return Err(format!(
             "The agent has no active run; its latest is {:?}",
             run.state
@@ -2855,21 +2980,35 @@ fn control(
                     "{error}. The {count} prompt(s) waiting behind it were withdrawn unsent"
                 ),
             };
-            match active {
-                Some(active) => {
+            match (active, &handle) {
+                (Some(active), handle) => {
                     if !withdraw_undelivered(host, &mut dispatch, Some(active))? {
-                        handle
-                            .interrupt_owned(Some(active), including_subagents)
-                            .map_err(stopped)?;
+                        let interrupted = handle
+                            .as_ref()
+                            .ok_or_else(|| stopped(NO_LIVE_PROVIDER.into()))?
+                            .interrupt_owned(Some(active), including_subagents);
+                        match interrupted {
+                            // A dispatcher claimed the run to carry on an
+                            // update's stopped turn, and has yet to send
+                            // anything: it finds the turn forgone, and
+                            // sends nothing.
+                            Err(error)
+                                if error == chat::runtime::RUN_NO_LONGER_ACTIVE
+                                    && registry
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .agent_run_continuation_forgone(active)? => {}
+                            interrupted => interrupted.map_err(stopped)?,
+                        }
                     }
                 }
                 // The withdrawn prompts waited on a turn no run started.
-                None if !handle.is_idle() => {
+                (None, Some(handle)) if !handle.is_idle() => {
                     handle
                         .interrupt_owned(None, including_subagents)
                         .map_err(stopped)?;
                 }
-                None => {}
+                (None, _) => {}
             }
             None
         }
@@ -2878,7 +3017,8 @@ fn control(
             action,
             answers,
         } => {
-            refresh_retained_requests(&handle);
+            let handle = handle.as_ref().ok_or(NO_LIVE_PROVIDER)?;
+            refresh_retained_requests(handle);
             let requests = handle.requests();
             let request = requests
                 .iter()
@@ -2940,7 +3080,7 @@ fn control(
                 action,
                 answers,
             };
-            let synchronization = super::chat::retained_actor::AnswerSync::capture(host, &handle)?;
+            let synchronization = super::chat::retained_actor::AnswerSync::capture(host, handle)?;
             if run.state.is_terminal() || ceiling.is_some() {
                 handle
                     .decline_answer(command)
@@ -2961,7 +3101,7 @@ fn control(
     };
     // An answered request is no longer the caller's to answer, even before the
     // provider has dropped it.
-    let mut requests = displayed_requests(&handle);
+    let mut requests = handle.as_ref().map(displayed_requests).unwrap_or_default();
     requests.retain(|request| Some(&request.id) != answered.as_ref());
     Ok(requests)
 }
@@ -3227,7 +3367,19 @@ fn console(
         } => {
             let gate = agent_gate(host, id);
             let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-            if !withdraw_undelivered(host, &mut dispatch, None)? {
+            // The person's interrupt stands, even over a turn a confirmed
+            // update stops too or one waiting to carry on.
+            let forgone = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forgo_update_continuations(id, now())?;
+            if forgone.ended {
+                announce(host, &registry);
+            }
+            // A run that waited to carry on ended with no turn to stop.
+            if !withdraw_undelivered(host, &mut dispatch, None)?
+                && !(forgone.any() && handle.is_idle())
+            {
                 handle.interrupt_owned(None, including_subagents)?;
             }
             registry

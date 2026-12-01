@@ -4024,14 +4024,17 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         assert_eq!(
             impact.sessions[0].reason,
             crate::update::impact::SessionCause::AgentRunUnconfirmed {
-                queued_prompts: crate::update::impact::QueuedPrompts::Kept
+                queued_prompts: crate::update::impact::QueuedPrompts::ContinuesWithQueue
             }
         );
         let reason = impact.sessions[0].review().reason;
-        assert!(reason.contains("current run as stopped"), "{reason}");
+        assert!(
+            reason.contains("stops this agent’s current turn"),
+            "{reason}"
+        );
         assert!(
             reason.contains(
-                "the prompts queued behind it are kept and sent after the update, in order"
+                "after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order"
             ),
             "{reason}"
         );

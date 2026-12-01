@@ -147,6 +147,11 @@ impl Registry {
             {
                 return Err("Native actor loss does not belong to this exact open agent".into());
             }
+            // A run waiting to carry on a turn an update stopped is not under
+            // way with this actor.
+            if execution::awaits_continuation(&tx, *id)? {
+                continue;
+            }
             execution::update_agent_run_in(
                 &tx,
                 *id,
@@ -260,7 +265,9 @@ impl Registry {
             // A user may have cancelled the run while an outcome was pending.
             // Its committed terminal decision is retained; no old event can
             // mutate the next accepted run or resurrect the cancelled one.
-            if !current.state.is_terminal() {
+            // Nor is one waiting to carry on a turn an update stopped: the
+            // event is about that turn, which already ended.
+            if !current.state.is_terminal() && !execution::awaits_continuation(&tx, *run)? {
                 execution::update_agent_run_in(
                     &tx,
                     *run,
@@ -293,6 +300,150 @@ mod tests {
         },
         workspace_model::ModelEdit,
     };
+
+    /// A run waiting to carry on a turn an update stopped is not its retained
+    /// actor's to end: the actor's loss or late outcome commits, and leaves
+    /// the run waiting.
+    #[test]
+    fn native_actor_loss_leaves_a_run_waiting_to_carry_on_an_update_stopped_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut registry = Registry::at(&directory.path().join("registry.sqlite3")).unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: directory.path().into(),
+                name: "Retained loss fixture".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        let accepted = registry
+            .submit_agent(
+                &Origin::User,
+                &Submit {
+                    name: None,
+                    destination: Destination::New(Spec {
+                        provider: Provider::Claude,
+                        account: None,
+                        target: Target {
+                            repository: directory.path().into(),
+                            directory: directory.path().into(),
+                            placement: None,
+                        },
+                        surface: Surface::Chat,
+                        model: None,
+                        permission_mode: None,
+                        reasoning_effort: None,
+                    }),
+                    prompt: "One accepted prompt".into(),
+                    idempotency_key: "retained-loss".into(),
+                },
+                1,
+            )
+            .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("host"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("daemon"),
+        };
+        let source = chat::Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                recipe: LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: directory.path().into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into()),
+                draft_model: None,
+            },
+            proof: Some(proof.clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        registry
+            .bind_agent(accepted.agent.id, None, HostedSession::Chat(source.clone()))
+            .unwrap();
+        let owner = Record {
+            version: 4,
+            build: None,
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: proof.boot_id,
+            terminal: source.id,
+            holder: crate::daemon::holder_registry::Process { pid: 42, start: 7 },
+            root: crate::daemon::holder_registry::Process { pid: 43, start: 8 },
+        };
+        let started = registry
+            .update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                crate::agent_execution::Update::Started {
+                    provider_key: "turn".into(),
+                },
+                2,
+            )
+            .unwrap();
+        registry
+            .mark_update_suspension(accepted.agent.id, 3)
+            .unwrap()
+            .unwrap();
+        let waiting = registry
+            .report_agent_run(
+                accepted.run.id,
+                started.revision,
+                crate::agent_execution::Update::Finished {
+                    state: State::Cancelled,
+                    result: ResultSummary::default(),
+                },
+                4,
+            )
+            .unwrap();
+        assert_eq!(waiting.state, State::Accepted);
+        assert!(
+            !registry
+                .commit_native_actor_loss(
+                    Uuid::new_v4(),
+                    &owner,
+                    &source,
+                    &[accepted.run.id],
+                    "Retained storage failed",
+                    5
+                )
+                .unwrap()
+        );
+        // Nor does the stopped turn's late outcome finish it, and the
+        // actor's outbox still moves on past that outcome.
+        let actor = Uuid::new_v4();
+        let late = NativeActorEvent::Execution {
+            run: accepted.run.id,
+            update: crate::agent_execution::Update::Finished {
+                state: State::Succeeded,
+                result: ResultSummary {
+                    text: "late".into(),
+                    ..Default::default()
+                },
+            },
+        };
+        assert!(
+            !registry
+                .commit_native_actor_event(actor, &owner, &source, 1, &late, 6)
+                .unwrap()
+        );
+        assert!(
+            !registry
+                .commit_native_actor_event(actor, &owner, &source, 1, &late, 7)
+                .unwrap()
+        );
+        assert_eq!(registry.agent_run(accepted.run.id).unwrap(), waiting);
+        assert!(
+            registry
+                .agent_run_resumes_after_update(accepted.run.id)
+                .unwrap()
+        );
+    }
 
     #[test]
     fn native_actor_loss_is_atomic_exact_and_preserves_a_committed_terminal_decision() {
