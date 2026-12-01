@@ -107,13 +107,12 @@ def write(path, content):
 
 
 def main():
-    require_fixture_home("HOME")
     if len(sys.argv) > 1:
         fail(f"takes no arguments; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
-    fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
-    if not fixture:
+    if not os.environ.get("CAGENTS_EVIDENCE_FIXTURE"):
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
-    fixture = Path(fixture).resolve()
+    fixture = require_fixture_home("CAGENTS_EVIDENCE_FIXTURE")
+    require_fixture_home("HOME")
     project = fixture / "project"
     home = fixture / "home"
     # Never write provider or forge files except inside an evidence fixture's HOME.
