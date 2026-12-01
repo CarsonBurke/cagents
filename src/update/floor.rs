@@ -2171,7 +2171,6 @@ impl Survivors {
             let key = (session.kind, session.id);
             if session.disposition != impact::Disposition::Interrupted
                 || self.ended.contains_key(&key)
-                || pending.contains(&session.id)
             {
                 continue;
             }
@@ -2181,13 +2180,25 @@ impl Survivors {
                 .get(&session.id)
                 .unwrap_or(&session.title)
                 .clone();
+            // A turn the update interrupted once can start again and be
+            // interrupted anew: until that stops too, it is unconfirmed,
+            // beside the turn that did stop.
+            if pending.contains(&session.id) {
+                if self.interrupted.contains_key(&key) {
+                    self.unconfirmed_interrupts.insert(key, label);
+                }
+                continue;
+            }
             self.unconfirmed_interrupts.remove(&key);
+            // Subagents a later interruption stopped count with the first's.
             self.interrupted
                 .entry(key)
                 .or_insert_with(|| InterruptedTurn {
                     label,
-                    background_tasks: session.interrupted_subagents.iter().cloned().collect(),
-                });
+                    background_tasks: BTreeSet::new(),
+                })
+                .background_tasks
+                .extend(session.interrupted_subagents.iter().cloned());
         }
     }
 
