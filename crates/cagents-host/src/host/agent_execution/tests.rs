@@ -8662,8 +8662,9 @@ fn an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next() {
     );
     assert_queued(&host, &queued);
 
-    // The update holds the run and its queue while it drains.
-    let courier = mailbox::Courier::start(&host).unwrap();
+    // The update holds the run and its queue while it drains. The courier
+    // must watch the update's fence, as the daemon's does, to hold them.
+    let courier = mailbox::Courier::start_with_update_fence(&host).unwrap();
     courier.wake_and_wait_for_scan();
     assert_eq!(prompts(root), 1);
     assert_eq!(
@@ -8735,7 +8736,7 @@ fn a_takeover_ends_a_run_waiting_to_carry_on_an_update_stopped_turn() {
         .unwrap()
         .claim_agent_interaction(agent, None)
         .unwrap();
-    let courier = mailbox::Courier::start(&host).unwrap();
+    let courier = mailbox::Courier::start_with_update_fence(&host).unwrap();
     drop(drain);
     let ended = settled(&host, first.run.id);
     assert_eq!(ended.state, State::Cancelled, "{ended:?}");
@@ -8819,7 +8820,7 @@ fn an_interrupting_prompt_takes_over_from_a_run_waiting_to_carry_on() {
         Some("Stopped by a cagents update"),
         "{ended:?}"
     );
-    let courier = mailbox::Courier::start(&host).unwrap();
+    let courier = mailbox::Courier::start_with_update_fence(&host).unwrap();
     drop(drain);
     assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
     courier.wake_and_wait_for_scan();
@@ -8987,7 +8988,7 @@ fn a_message_an_update_stopped_before_it_was_sent_arrives_after_a_restart() {
     );
 
     // Once the update ends, the conversation gets the message.
-    let courier = mailbox::Courier::start(&host).unwrap();
+    let courier = mailbox::Courier::start_with_update_fence(&host).unwrap();
     drop(drain);
     eventually(
         || provider_order(root) == [7],

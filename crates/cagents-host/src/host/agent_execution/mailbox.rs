@@ -1255,6 +1255,9 @@ impl Courier {
         self.wait_for_scan(generation);
     }
 
+    /// A courier that ignores the update fence and drain, so it delivers
+    /// while an update holds new work. A test that holds an update uses
+    /// [`Self::start_with_update_fence`], as the daemon does.
     #[cfg(test)]
     pub(in crate::host) fn start(host: &SharedHost) -> Result<Self, String> {
         Self::start_in(host, None)
