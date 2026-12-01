@@ -249,15 +249,18 @@ impl PromptCache {
 
 impl Member {
     /// What the session is doing, as a listing names it: a usage limit or an
-    /// exit outranks the activity the provider last reported. A live plain
-    /// shell has none to name.
+    /// exit outranks the activity the provider last reported. A live
+    /// terminal with no observed agent has none to name.
     pub fn state_label(&self) -> Option<&'static str> {
         if self.exited {
             Some("exited")
         } else if self.limit.is_some() {
             Some("limited")
         } else {
-            self.session.activity_label()
+            self.session
+                .state
+                .observed(self.session.provider)
+                .map(ActivityState::label)
         }
     }
 
@@ -389,55 +392,4 @@ pub struct Members {
     pub caller: Option<Member>,
     /// Every other member, most recently active first.
     pub sessions: Vec<Member>,
-}
-
-impl Entry {
-    /// The activity its provider last reported, as a listing names it. A
-    /// plain shell runs no agent, so it has no activity to report, rather
-    /// than an unknown one.
-    pub fn activity_label(&self) -> Option<&'static str> {
-        self.provider.map(|_| self.state.label())
-    }
-
-    /// One line for people and agents scanning a list. IDs are printed whole
-    /// because they are what every other command takes.
-    pub fn line(&self) -> String {
-        let provider = self
-            .provider
-            .map_or("shell", |provider| provider.executable());
-        let state = self.activity_label().unwrap_or_default();
-        let relation = match (self.relation, self.delegation.as_ref().map(|d| &d.owner)) {
-            (Relation::Myself, _) => " (me)",
-            (Relation::Parent, _) => " (my parent)",
-            // A caller outside cagents controls every agent another such
-            // caller started; they are shared, not personal.
-            (Relation::Child, Some(Owner::User)) => " (user agent)",
-            (Relation::Child, _) => " (my agent)",
-            (Relation::Peer, _) => "",
-        };
-        let mut line = format!("{}  {provider:<6} {state:<8}", self.id);
-        if let Some(name) = &self.project_name {
-            line.push_str(&format!(" [{name}]"));
-        }
-        if let Some(directory) = &self.directory {
-            line.push_str(&format!(" {}", directory.display()));
-        }
-        if let Some(title) = self.title.as_deref().filter(|title| !title.is_empty()) {
-            line.push_str(&format!("  \"{title}\""));
-        }
-        if let Some(super::Placement::Worktree { path, .. }) = &self.view_scope {
-            line.push_str(&format!(" [worktree view: {}]", path.display()));
-        }
-        line.push_str(relation);
-        if self.lineage.0 != self.id {
-            line.push_str(&format!("\n    lineage {}", self.lineage));
-        }
-        if let Some(delegation) = &self.delegation {
-            line.push_str(&format!("\n    agent {}", delegation.agent));
-            if let Some(state) = delegation.run_state {
-                line.push_str(&format!(", latest run {state:?}"));
-            }
-        }
-        line
-    }
 }

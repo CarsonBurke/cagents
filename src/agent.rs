@@ -151,6 +151,19 @@ impl ActivityState {
         matches!(self, Self::Waiting | Self::Approval | Self::Question)
     }
 
+    /// The state of a terminal or chat as far as anyone can tell, which is
+    /// none for a terminal where no agent has been observed (`provider` is
+    /// `None`): an agent may run there unobserved, but nothing it is doing
+    /// is known, so there is no state to report rather than an unknown one.
+    /// `Unknown` is left for an observed agent that has not said what it is
+    /// doing.
+    pub const fn observed(self, provider: Option<Provider>) -> Option<Self> {
+        match provider {
+            Some(_) => Some(self),
+            None => None,
+        }
+    }
+
     /// The state in a sentence's words, as the CLI lists it.
     pub const fn label(self) -> &'static str {
         match self {

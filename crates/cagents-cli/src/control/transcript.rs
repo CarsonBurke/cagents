@@ -185,13 +185,8 @@ fn heading(member: &Member, handle: &str, now: u64) -> String {
     let provider = session
         .provider
         .map_or("shell", |provider| provider.executable());
-    let state = if member.exited {
-        Some("exited")
-    } else {
-        session.activity_label()
-    };
     let mut line = format!("Session {} ({provider}", format::prefix(&id, length));
-    if let Some(state) = state {
+    if let Some(state) = member.state_label() {
         line.push_str(&format!(", {state}"));
     }
     line.push(')');
