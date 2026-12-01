@@ -110,6 +110,7 @@ fn native_placement(
             source_y,
             source_width: source.width.min(buffer.width - source_x),
             source_height: source.height.min(buffer.height - source_y),
+            scrolled_by: (virtual_offset * ui_scale).round() as i32,
         },
         presented,
     }
@@ -1332,6 +1333,7 @@ mod tests {
                 source_y: 19,
                 source_width: 600,
                 source_height: 469,
+                scrolled_by: 125,
             }
         );
     }

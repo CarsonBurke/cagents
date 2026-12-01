@@ -134,7 +134,8 @@ pub(super) fn rows(menu: &ContextMenu, can_go_back: bool, can_go_forward: bool) 
 
 /// `url`, if it is an address a pane or the system browser opens as a page:
 /// a web or file address, and not a script, a blob only its page can read,
-/// or an address for another application, such as a mail link.
+/// or an address for another application, such as a mail link. Only a page
+/// that is itself a file is given file addresses.
 fn openable(url: Option<&Url>) -> Option<&Url> {
     url.filter(|url| matches!(url.scheme(), "http" | "https" | "file"))
 }
@@ -188,12 +189,22 @@ pub(super) struct Open {
     menu: ContextMenu,
     rows: Vec<Row>,
     highlight: Option<usize>,
-    /// The interface scale and the strip's scroll the menu was placed at,
-    /// and the scroll it was last placed for: the strip scrolling the page
-    /// moves the menu with it.
+    /// The interface scale the menu was placed at, and where it was last
+    /// placed: the strip scrolling the page moves the menu with it.
     ui_scale: f32,
-    camera: f32,
-    placed_for: f32,
+    placed_at: (f32, f32),
+}
+
+impl Open {
+    /// Where the menu belongs with the strip scrolled to `camera`: the
+    /// point the page was opened at, moved by the scroll since the page was
+    /// shown where it was opened, which a reveal may still be animating.
+    fn anchor(&self, camera: f32) -> (f32, f32) {
+        (
+            self.menu.at.0 + self.menu.scrolled_by - camera * self.ui_scale,
+            self.menu.at.1,
+        )
+    }
 }
 
 #[derive(Default)]
@@ -237,25 +248,22 @@ impl Cagents {
         // The popup takes the size its rows lay out at; it opens at this
         // estimate of it, in the window's surface pixels, which the
         // interface scale enlarges the menu's own pixels to.
-        let size = crate::ui_controls::menu_frame_size(&self.browser_menu_items(&rows, None));
         let scale = self.settings.ui_scale;
-        let size = (
-            (size.width * scale).ceil() as u32,
-            (size.height * scale).ceil() as u32,
-        );
+        let size =
+            crate::ui_controls::menu_frame_size(&self.browser_menu_items(&rows, None), scale);
         let popup = window::Id::unique();
-        let at = menu.at;
-        let camera = self.workspace.camera().offset();
-        self.browser_menu.open = Some(Open {
+        let mut open = Open {
             card,
             popup,
             menu,
             rows,
             highlight: None,
             ui_scale: scale,
-            camera,
-            placed_for: camera,
-        });
+            placed_at: (0.0, 0.0),
+        };
+        let at = open.anchor(self.workspace.camera().offset());
+        open.placed_at = at;
+        self.browser_menu.open = Some(open);
         let action = cosmic::surface::action::app_popup::<Cagents>(
             |_| Default::default(),
             move |_| SctkPopupSettings {
@@ -321,9 +329,10 @@ impl Cagents {
             .as_ref()
             .filter(|open| open.popup == popup)
         {
-            Some(open) => {
-                crate::ui_controls::menu_frame(self.browser_menu_items(&open.rows, open.highlight))
-            }
+            Some(open) => crate::ui_controls::menu_frame(
+                self.browser_menu_items(&open.rows, open.highlight),
+                open.ui_scale,
+            ),
             None => iced::widget::Space::new().into(),
         }
     }
@@ -392,19 +401,14 @@ impl Cagents {
             return Task::batch([task, self.close_browser_menu(ContextMenuCommand::Dismiss)]);
         }
         let camera = self.workspace.camera().offset();
-        let Some(open) = self
-            .browser_menu
-            .open
-            .as_mut()
-            .filter(|open| open.placed_for != camera)
-        else {
+        let Some(open) = self.browser_menu.open.as_mut() else {
             return task;
         };
-        open.placed_for = camera;
-        let at = (
-            open.menu.at.0 - (camera - open.camera) * open.ui_scale,
-            open.menu.at.1,
-        );
+        let at = open.anchor(camera);
+        if at == open.placed_at {
+            return task;
+        }
+        open.placed_at = at;
         let reposition = wayland_popup::Action::Reposition {
             id: open.popup,
             positioner: positioner(at, None),
@@ -562,6 +566,7 @@ mod tests {
         ContextMenu {
             id: 1,
             at: (10.0, 20.0),
+            scrolled_by: 0.0,
             link: None,
             image: None,
             selection: false,
@@ -779,6 +784,29 @@ mod tests {
         app.cards.remove(&card);
         drop(app.reconcile_browser_menu(Task::none()));
         assert_eq!(open_id(&app), None);
+    }
+
+    #[test]
+    fn a_menu_follows_its_page_from_the_scroll_it_was_shown_at() {
+        let (_, card) = app_with_page();
+        // Opened where the page was shown with the strip scrolled 40 points,
+        // at an interface scale of 1.25, before a reveal took it to 48.
+        let open = Open {
+            card,
+            popup: window::Id::unique(),
+            menu: ContextMenu {
+                at: (300.0, 20.0),
+                scrolled_by: 50.0,
+                ..menu()
+            },
+            rows: Vec::new(),
+            highlight: None,
+            ui_scale: 1.25,
+            placed_at: (0.0, 0.0),
+        };
+        assert_eq!(open.anchor(40.0), (300.0, 20.0));
+        assert_eq!(open.anchor(48.0), (290.0, 20.0));
+        assert_eq!(open.anchor(0.0), (350.0, 20.0));
     }
 
     #[test]

@@ -1687,6 +1687,7 @@ mod tests {
             source_y: 0,
             source_width: 400,
             source_height: 600,
+            scrolled_by: 0,
         };
         card.apply_coalesced(CoalescedCommands {
             viewport: Some(buffer),

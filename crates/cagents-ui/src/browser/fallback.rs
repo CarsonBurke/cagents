@@ -1216,6 +1216,7 @@ mod tests {
             source_y,
             source_width,
             source_height,
+            scrolled_by: 0,
         }
     }
 

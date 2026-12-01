@@ -78,6 +78,10 @@ pub struct SurfacePlacement {
     /// Physical size of the presented region inside Servo's buffer.
     pub source_width: u32,
     pub source_height: u32,
+    /// How far the strip's scroll moved the presented region left, in
+    /// logical pixels of the parent surface: where it would be unscrolled,
+    /// less `logical_x`.
+    pub scrolled_by: i32,
 }
 
 impl SurfacePlacement {
@@ -98,6 +102,7 @@ impl SurfacePlacement {
             source_y: 0,
             source_width: buffer.width,
             source_height: buffer.height,
+            scrolled_by: 0,
         }
     }
 }
@@ -317,6 +322,9 @@ pub struct ContextMenu {
     pub id: u64,
     /// Where it was opened, in logical pixels of the window.
     pub at: (f32, f32),
+    /// The strip's scroll the page was shown at as it was opened: see
+    /// [`SurfacePlacement::scrolled_by`].
+    pub scrolled_by: f32,
     pub link: Option<Url>,
     /// An image's address, when it was opened on one.
     pub image: Option<Url>,

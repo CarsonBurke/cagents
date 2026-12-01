@@ -211,14 +211,19 @@ pub fn menu_anchor<'a, Message: Clone + 'a>(
 }
 
 /// A menu's rows framed as [`popover_menu`] frames them, for a menu drawn as
-/// its own surface: see [`menu_anchor`]. The surface takes the size the
-/// rows lay out at, whatever the theme's density and fonts make them; the
-/// surface is opened at [`menu_frame_size`]'s estimate of it.
-pub fn menu_frame<'a, Message: 'static>(items: Vec<MenuItem<'a, Message>>) -> Element<'a, Message> {
+/// its own surface, which the interface scale `scale` enlarges: see
+/// [`menu_anchor`]. The surface takes the size the rows lay out at, whatever
+/// the theme's density and fonts make them; the surface is opened at
+/// [`menu_frame_size`]'s estimate of it.
+pub fn menu_frame<'a, Message: 'static>(
+    items: Vec<MenuItem<'a, Message>>,
+    scale: f32,
+) -> Element<'a, Message> {
     static AUTOSIZE: std::sync::LazyLock<widget::Id> =
         std::sync::LazyLock::new(|| widget::Id::new("cagents-menu-surface"));
+    let width = menu_frame_width(&items, scale) - 2.0 * design::BORDER_WIDTH;
     cosmic::widget::autosize::autosize(
-        widget::container(menu_rows(items))
+        widget::container(menu_column(items, width))
             .padding(design::BORDER_WIDTH)
             .class(cosmic::theme::Container::custom(menu_surface)),
         AUTOSIZE.clone(),
@@ -226,21 +231,32 @@ pub fn menu_frame<'a, Message: 'static>(items: Vec<MenuItem<'a, Message>>) -> El
     .into()
 }
 
-/// The size [`menu_frame`] is likely to draw `items` at, in logical pixels,
-/// to open its surface at: rows the native menu's height, each divider a
-/// pixel, and the frame's border.
-pub fn menu_frame_size<Message>(items: &[MenuItem<'_, Message>]) -> iced::Size {
-    let width = items
-        .iter()
-        .map(|item| item.width)
-        .fold(MENU_MIN_WIDTH, f32::max);
+/// The width [`menu_frame`] draws `items` at: its rows' and border's, made
+/// a whole number of the surface's pixels at `scale`, so the frame's edge
+/// is the surface's rather than a blend of the frame and what is under it.
+fn menu_frame_width<Message>(items: &[MenuItem<'_, Message>], scale: f32) -> f32 {
+    let width = menu_rows_width(items) + 2.0 * design::BORDER_WIDTH;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    // A hair under a whole pixel is that pixel, not the next.
+    (width * scale - 1e-3).ceil() / scale
+}
+
+/// The size [`menu_frame`] is likely to draw `items` at, at interface scale
+/// `scale`, in the surface's pixels, to open it at: rows the native menu's
+/// height, each divider a pixel, and the frame's border.
+pub fn menu_frame_size<Message>(items: &[MenuItem<'_, Message>], scale: f32) -> (u32, u32) {
     let height: f32 = items
         .iter()
         .map(|item| if item.divider { 1.0 } else { MENU_ROW_HEIGHT })
-        .sum();
-    iced::Size::new(
-        width + 2.0 * design::BORDER_WIDTH,
-        height + 2.0 * design::BORDER_WIDTH,
+        .sum::<f32>()
+        + 2.0 * design::BORDER_WIDTH;
+    (
+        (menu_frame_width(items, scale) * scale).round() as u32,
+        (height * scale).ceil() as u32,
     )
 }
 
@@ -282,14 +298,25 @@ impl HeldKeys {
 
     /// Whether `event`, a key press or release, stops at the dismissal:
     /// every press while it is `open`, and the release of a press it held.
+    /// A held key whose release went to another window is forgotten when
+    /// this one loses focus, and a key pressed while the menu is closed is
+    /// the anchor's, release and all.
     fn hold(&mut self, event: &iced::Event, open: bool) -> bool {
         use iced::keyboard::Event;
         match event {
-            iced::Event::Keyboard(Event::KeyPressed { physical_key, .. }) if open => {
+            iced::Event::Keyboard(Event::KeyPressed { physical_key, .. }) => {
+                if !open {
+                    self.0.retain(|key| key != physical_key);
+                    return false;
+                }
                 if !self.0.contains(physical_key) {
                     self.0.push(*physical_key);
                 }
                 true
+            }
+            iced::Event::Window(iced::window::Event::Unfocused) => {
+                self.0.clear();
+                false
             }
             iced::Event::Keyboard(Event::KeyReleased { physical_key, .. }) => {
                 let held = self.0.len();
@@ -589,11 +616,22 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
 
 /// A [`popover_menu`]'s rows, sized as the native menu sizes them.
 pub fn menu_rows<'a, Message: 'a>(items: Vec<MenuItem<'a, Message>>) -> Element<'a, Message> {
-    // As wide as the native menu sizes itself for its longest row.
-    let width = items
+    let width = menu_rows_width(&items);
+    menu_column(items, width)
+}
+
+/// As wide as the native menu sizes itself for its longest row.
+fn menu_rows_width<Message>(items: &[MenuItem<'_, Message>]) -> f32 {
+    items
         .iter()
         .map(|item| item.width)
-        .fold(MENU_MIN_WIDTH, f32::max);
+        .fold(MENU_MIN_WIDTH, f32::max)
+}
+
+fn menu_column<'a, Message: 'a>(
+    items: Vec<MenuItem<'a, Message>>,
+    width: f32,
+) -> Element<'a, Message> {
     // The native menu's column, which rounds the first and last rows'
     // highlight into the surface's corners.
     widget::menu::menu_column::MenuColumn::from_vec(
@@ -1716,6 +1754,22 @@ mod tests {
     /// such as the Shift of Shift+F10, is let go of in the page too, so it
     /// isn't left held there.
     #[test]
+    fn a_surface_menus_frame_is_a_whole_number_of_its_surfaces_pixels() {
+        let items = vec![
+            menu_item::<()>("Open link in system browser", None, Some(())),
+            menu_divider(),
+            menu_item("Copy", Some("Ctrl+C"), Some(())),
+        ];
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let width = menu_frame_width(&items, scale);
+            let pixels = width * scale;
+            assert!((pixels - pixels.round()).abs() < 1e-3, "{scale}: {pixels}");
+            assert!(width >= menu_rows_width(&items) + 2.0 * design::BORDER_WIDTH);
+            assert_eq!(menu_frame_size(&items, scale).0, pixels.round() as u32);
+        }
+    }
+
+    #[test]
     fn a_surface_menu_keeps_the_keys_that_steer_it_and_only_those() {
         use cosmic::iced::advanced::clipboard;
         use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
@@ -1820,6 +1874,27 @@ mod tests {
         assert_eq!(
             send_at(0.0, true, &[right]),
             [Seen::Close, Seen::Button(mouse::Button::Right)]
+        );
+        // Alt pressed with the menu open and let go of in another window,
+        // after Alt+Tab, is the page's again the next time it is pressed.
+        assert!(send_at(0.0, true, &[key(Code::AltLeft, true)]).is_empty());
+        assert_eq!(
+            send_at(
+                0.0,
+                false,
+                &[key(Code::AltLeft, true), key(Code::AltLeft, false)]
+            ),
+            [Seen::Pressed(Code::AltLeft), Seen::Released(Code::AltLeft)]
+        );
+        // The window losing focus forgets the keys held for the menu.
+        let unfocused = Event::Window(iced::window::Event::Unfocused);
+        assert_eq!(
+            send_at(0.0, true, &[key(Code::AltLeft, true), unfocused]),
+            [Seen::Close]
+        );
+        assert_eq!(
+            send_at(0.0, false, &[key(Code::AltLeft, false)]),
+            [Seen::Released(Code::AltLeft)]
         );
         // The page moving, as a pane does when the panes beside it change,
         // closes the menu once, and nothing else does.

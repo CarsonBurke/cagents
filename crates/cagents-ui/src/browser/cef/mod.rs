@@ -1061,15 +1061,12 @@ impl Client {
                 edit,
                 ..
             } => {
-                // An address cut short is no address to open or copy.
-                let address = |url: Option<String>| {
-                    url.filter(|url| !wire::clipped(url, wire::MAX_MENU_URL))
-                        .and_then(|url| Url::parse(&url).ok())
-                };
+                let address = |url| menu_address(url, &card.restore.url);
                 card.events
                     .semantic(BrowserEvent::ContextMenu(super::ContextMenu {
                         id,
                         at: menu_point(&card.placement, x, y),
+                        scrolled_by: card.placement.scrolled_by as f32,
                         link: address(link),
                         image: address(image),
                         selection,
@@ -1370,6 +1367,15 @@ fn menu_point(placement: &SurfacePlacement, x: u32, y: u32) -> (f32, f32) {
     )
 }
 
+/// The address a menu asked for over `page` offers to open or copy: none
+/// for one cut short, and none for a file's unless `page` is itself a file,
+/// as Chromium lets only such a page follow it.
+fn menu_address(url: Option<String>, page: &Url) -> Option<Url> {
+    url.filter(|url| !wire::clipped(url, wire::MAX_MENU_URL))
+        .and_then(|url| Url::parse(&url).ok())
+        .filter(|url| url.scheme() != "file" || page.scheme() == "file")
+}
+
 fn size(viewport: PhysicalViewport) -> wire::Size {
     wire::Size::new(viewport.width, viewport.height)
 }
@@ -1410,10 +1416,26 @@ mod tests {
             source_y: 150,
             source_width: 1600,
             source_height: 1200,
+            scrolled_by: 0,
         };
         assert_eq!(super::menu_point(&placement, 200, 350), (400.0, 180.0));
         // A point scrolled out of what is shown opens at its edge.
         assert_eq!(super::menu_point(&placement, 4000, 0), (1100.0, 80.0));
+    }
+
+    #[test]
+    fn only_a_file_page_offers_a_files_address_from_its_menu() {
+        let web = url::Url::parse("https://example.test/").unwrap();
+        let local = url::Url::parse("file:///home/page.html").unwrap();
+        let file = || Some("file:///etc/passwd".to_owned());
+        let link = || Some("https://example.test/next".to_owned());
+        assert_eq!(super::menu_address(file(), &web), None);
+        assert_eq!(
+            super::menu_address(file(), &local).map(String::from),
+            file()
+        );
+        assert_eq!(super::menu_address(link(), &web).map(String::from), link());
+        assert_eq!(super::menu_address(None, &local), None);
     }
 
     #[test]
@@ -1432,6 +1454,7 @@ mod tests {
             source_y: 0,
             source_width: (width * interface_scale) as u32,
             source_height: (height * interface_scale) as u32,
+            scrolled_by: 0,
         };
         assert_eq!(super::menu_point(&placement, 300, 150), (600.0, 210.0));
     }
