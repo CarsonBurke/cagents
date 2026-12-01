@@ -538,6 +538,13 @@ pub trait Adapter: Send {
     fn courier_steer_unrun_at_close(&self) -> bool {
         false
     }
+    /// Whether the conversation is busy only because the provider holds a
+    /// courier message to start a turn of its own, the one it was meant for
+    /// having ended. Closing need not wait for that turn, nor stop it: the
+    /// message is answered as the provider closes.
+    fn busy_only_for_courier(&self) -> bool {
+        false
+    }
     /// An earlier provider operation can still start work before this
     /// compaction. Recheck at dispatch, since the resident can look idle.
     fn compaction_admission_pending(&self) -> bool {

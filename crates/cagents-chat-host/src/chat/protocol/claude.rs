@@ -697,8 +697,10 @@ struct Submission {
     /// person's to edit or remove, so it never joins the visible queue.
     courier: bool,
     /// A courier message Claude Code left out of what it still holds when
-    /// it answered a Stop. It no longer keeps the conversation busy, though
-    /// it is still shown, and taken, should Claude Code start it after all.
+    /// it answered a Stop: it had taken it off its queue for the turn being
+    /// stopped. The courier has its answer, and the message no longer keeps
+    /// the conversation busy, though it is still shown should Claude Code
+    /// say it started.
     released: bool,
 }
 
@@ -1684,10 +1686,14 @@ impl Claude {
     }
     /// Settles a courier steer Claude Code dropped, which goes back to the
     /// courier to deliver after the turn. Only one a reset cleared after
-    /// Claude Code held it may still run, so it stays delivered.
-    fn drop_courier_steer(&mut self, admitted: bool, state: &str, step: &mut Step) {
+    /// Claude Code held it may still run, so it stays delivered. One the
+    /// courier was answered for at a Stop is not answered again.
+    fn drop_courier_steer(&mut self, admitted: bool, released: bool, state: &str, step: &mut Step) {
         use crate::chat::runtime::Rejection;
         self.settle_awaiting_courier(step);
+        if released {
+            return;
+        }
         let reset = admitted && state == "cleared";
         if !reset && self.confirmed_start_generation == Some(self.attention_generation) {
             // Steering the same turn again would only be dropped again, taken
@@ -1726,7 +1732,11 @@ impl Claude {
         }
     }
     /// Claude Code answers a Stop with the commands it still holds. A courier
-    /// message it took but no longer lists was let go with the turn.
+    /// message it took but no longer lists left its queue for the turn being
+    /// stopped (Claude Code 2.1.325 lists every one still queued, held for
+    /// the turn or being folded into it), so it is not coming later: the
+    /// courier counts it delivered rather than wait on a start that may not
+    /// be reported, and never gives it again.
     fn release_courier_steers(&mut self, still_queued: &Value, step: &mut Step) {
         let Some(held) = still_queued.as_array() else {
             return;
@@ -1737,10 +1747,10 @@ impl Claude {
                 && !submission.released
                 && !held.iter().any(|uuid| uuid.as_str() == Some(id))
             {
-                // The courier hears once Claude Code starts it after all,
-                // starts another instead, or closes.
                 submission.released = true;
-                tracing::warn!("Claude Code let go of a courier message it had taken");
+                self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Unacknowledged(
+                    "Claude Code took the message into the turn that was stopped".into(),
+                )));
             }
         }
         self.settle_awaiting_courier(step);
@@ -5412,7 +5422,7 @@ impl Adapter for Claude {
     fn courier_steer_pending(&self) -> bool {
         self.submissions
             .values()
-            .any(|submission| submission.courier)
+            .any(|submission| submission.courier && !submission.released)
     }
 
     fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
@@ -5421,6 +5431,10 @@ impl Adapter for Claude {
 
     fn courier_steer_unrun_at_close(&self) -> bool {
         self.courier_steer_pending()
+    }
+
+    fn busy_only_for_courier(&self) -> bool {
+        self.awaiting_courier && self.pending.is_empty()
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
@@ -5636,7 +5650,12 @@ impl Claude {
                 self.handed_back.clear();
                 for (_, submission) in std::mem::take(&mut self.submissions) {
                     if submission.courier {
-                        self.drop_courier_steer(submission.admitted, "cleared", &mut step);
+                        self.drop_courier_steer(
+                            submission.admitted,
+                            submission.released,
+                            "cleared",
+                            &mut step,
+                        );
                     }
                 }
                 self.queued.clear();
@@ -6379,12 +6398,12 @@ impl Claude {
                             self.accept_user_prompt(id, &mut step);
                         }
                         // A courier message is delivered as it starts; one
-                        // dropped is answered below.
+                        // dropped is answered below, and one let go of at a
+                        // Stop was answered then.
                         if matches!(state, "started" | "completed")
-                            && self
-                                .submissions
-                                .get(id)
-                                .is_some_and(|submission| submission.courier)
+                            && self.submissions.get(id).is_some_and(|submission| {
+                                submission.courier && !submission.released
+                            })
                         {
                             self.courier_steer = Some(Ok(()));
                         }
@@ -6392,18 +6411,8 @@ impl Claude {
                             self.awaiting_courier = false;
                             // Claude Code starts what it holds in order, so
                             // one it let go of before this is not coming.
-                            // Should a stale answer to a Stop have said so of
-                            // one it holds, it may still run: it stays
-                            // delivered.
-                            let held = self.submissions.len();
                             self.submissions
                                 .retain(|other, submission| other == id || !submission.released);
-                            if self.submissions.len() < held {
-                                self.courier_steer =
-                                    Some(Err(crate::chat::runtime::Rejection::Unacknowledged(
-                                        "Claude Code let go of the message at a Stop".into(),
-                                    )));
-                            }
                             self.hand_over = None;
                             self.confirm_turn_start(&mut step);
                             self.turn_carriers.observe(id);
@@ -6422,7 +6431,12 @@ impl Claude {
                                 // Never shown, so nothing is taken back; the
                                 // courier delivers it later.
                                 self.remember_retracted(id);
-                                self.drop_courier_steer(submission.admitted, state, &mut step);
+                                self.drop_courier_steer(
+                                    submission.admitted,
+                                    submission.released,
+                                    state,
+                                    &mut step,
+                                );
                             } else {
                                 // A delayed replay acknowledgement must not
                                 // resurrect a message the provider discarded.

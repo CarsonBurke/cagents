@@ -51,6 +51,9 @@ struct GatedAdapter {
     /// Whether the provider, like Claude Code, drops at close a steer it has
     /// yet to answer, having never started it.
     unrun_at_close: bool,
+    /// The turn ended before taking the steer, which the provider holds to
+    /// start a turn of its own: busy, with no turn a Stop could end.
+    awaiting_courier: bool,
 }
 
 impl Adapter for GatedAdapter {
@@ -111,6 +114,8 @@ impl Adapter for GatedAdapter {
             {
                 vec![Event::RequestResolved { id: request_id }]
             }
+            // No turn runs to be stopped.
+            Command::Interrupt if self.awaiting_courier => Vec::new(),
             Command::Interrupt => vec![
                 Event::Status {
                     busy: false,
@@ -138,6 +143,10 @@ impl Adapter for GatedAdapter {
                     });
                 }
                 "waiting" => vec![Event::Waiting(true)],
+                "courier-awaited" => {
+                    self.awaiting_courier = true;
+                    Vec::new()
+                }
                 // A turn that answers a correlated run, such as a delegated
                 // agent's prompt.
                 "correlated" => vec![Event::Execution {
@@ -275,6 +284,10 @@ impl Adapter for GatedAdapter {
 
     fn courier_steer_unrun_at_close(&self) -> bool {
         self.unrun_at_close && self.steer_pending
+    }
+
+    fn busy_only_for_courier(&self) -> bool {
+        self.awaiting_courier && self.steer_pending
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
@@ -495,6 +508,7 @@ impl RequestRaceFixture {
             held_answer: None,
             steer_outcome: None,
             unrun_at_close,
+            awaiting_courier: false,
         };
         let mut initial = adapter.initialize().unwrap();
         // Follow real preflight. Its cfg(test) Store owns a unique private
@@ -1189,6 +1203,42 @@ fn a_held_steer_is_refused_to_the_courier_when_cagents_closes_the_conversation_f
             ),
         }
     }
+}
+
+/// Closing a conversation whose turn ended holding a courier message does
+/// not wait for that message's own turn, nor the 30 s a Stop may take.
+#[test]
+fn closing_a_conversation_that_holds_a_steer_for_its_next_turn_ends_promptly() {
+    let mut fixture = RequestRaceFixture::holding_steer(AtClose::Holds);
+    fixture.set_state("busy");
+    fixture.set_state("steer-deferred");
+    let answer = fixture
+        .handle
+        .begin_courier_prompt(
+            "into the turn".into(),
+            CourierEntry::Steer,
+            None,
+            Duration::from_millis(200),
+        )
+        .unwrap();
+    assert_eq!(answer.within(Duration::from_millis(200)), None);
+    fixture.set_state("courier-awaited");
+    let closing = Instant::now();
+    fixture.close();
+    let outcome = answer.within(TIMEOUT).expect("answered at close");
+    assert!(
+        closing.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        closing.elapsed()
+    );
+    // Never started, so the courier gives it again after a restart.
+    assert!(
+        matches!(&outcome, Err(Rejection::Refused(error)) if error.contains("before it started")),
+        "{outcome:?}"
+    );
+    assert!(fixture.steered_texts().is_empty());
+    let state = fixture.handle.snapshot(None).unwrap();
+    assert!(state.error.is_none(), "{:?}", state.error);
 }
 
 #[test]
