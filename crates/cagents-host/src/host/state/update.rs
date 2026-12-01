@@ -359,7 +359,7 @@ impl HostState {
                 continue;
             }
             let (busy, ready) = record.handle.update_activity();
-            let interrupted_subagents = record.handle.interrupt_subagents();
+            let stops = record.handle.background_stops();
             let hold = record.handle.work_hold();
             let confirmed = record.handle.confirmed_session_id();
             let mut launch = record.session.launch.clone();
@@ -463,10 +463,23 @@ impl HostState {
                         Disposition::WaitsForIdle,
                         agent_warning(true).unwrap_or_else(|| waits_for_idle_reason(&hold).into()),
                     ),
-                    Policy::Interrupt => (
-                        Disposition::Interrupted,
-                        agent_warning(true).unwrap_or_else(|| interrupted_reason(&hold).into()),
-                    ),
+                    Policy::Interrupt => {
+                        let warning = agent_warning(true);
+                        // An agent's run is stopped with the update's own
+                        // suspension, which never takes a background
+                        // subagent with it.
+                        if stops.stoppable(warning.is_some()) {
+                            (
+                                Disposition::Interrupted,
+                                warning.unwrap_or_else(|| interrupted_reason(&hold).into()),
+                            )
+                        } else {
+                            (
+                                Disposition::WaitsForIdle,
+                                SessionCause::BackgroundUnstoppable,
+                            )
+                        }
+                    }
                 }
             } else {
                 (
@@ -500,8 +513,17 @@ impl HostState {
                 ))?,
                 disposition,
                 reason,
+                // Every background subagent the interruption stops, whether
+                // on its own, with the turn, or as the update ends the
+                // provider's process.
                 interrupted_subagents: if disposition == Disposition::Interrupted {
-                    interrupted_subagents
+                    let mut stopped = record.handle.interrupt_subagents();
+                    for id in stops.subagents {
+                        if !stopped.contains(&id) {
+                            stopped.push(id);
+                        }
+                    }
+                    stopped
                 } else {
                     Vec::new()
                 },

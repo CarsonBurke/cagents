@@ -169,6 +169,30 @@ mod tests {
             3
         );
         refuses_decisions(&loaded);
+        // A review that interrupts a conversation names its background
+        // tasks, and waits for those its provider cannot stop.
+        let background: UpdateJob = serde_json::from_str(include_str!(
+            "../../tests/fixtures/update-review-background.json"
+        ))
+        .unwrap();
+        publish(&background);
+        let loaded = read(root.path()).unwrap().unwrap();
+        let preview = &loaded.active_confirmation().unwrap().preview;
+        let daemon = preview.daemon.as_ref().unwrap();
+        assert!(!daemon.blocked());
+        let interrupted = preview.session_review(&daemon.sessions[0]);
+        assert!(
+            interrupted
+                .reason
+                .contains("\u{201c}Run the dev server\u{201d}"),
+            "{}",
+            interrupted.reason
+        );
+        assert_eq!(
+            daemon.sessions[1].reason,
+            crate::update::impact::SessionCause::BackgroundUnstoppable
+        );
+        refuses_decisions(&loaded);
     }
 
     #[test]

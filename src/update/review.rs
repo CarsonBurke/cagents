@@ -42,7 +42,7 @@ fn items(preview: &Preview) -> Vec<Item> {
         .daemon
         .iter()
         .flat_map(|daemon| &daemon.sessions)
-        .map(|session| (session.id, session.review()))
+        .map(|session| (session.id, preview.session_review(session)))
         .collect();
     let stopped: BTreeMap<_, _> = preview
         .stopped
@@ -221,7 +221,7 @@ impl From<&Preview> for Review {
             daemon
                 .sessions
                 .iter()
-                .map(|session| session.review())
+                .map(|session| preview.session_review(session))
                 .collect()
         } else {
             Vec::new()
@@ -275,7 +275,7 @@ pub fn render_review(preview: &Preview) -> String {
         (
             Outcome::Working,
             "Working now",
-            "finishing a turn; the update waits".into(),
+            "finishing their work; the update waits".into(),
         ),
         (
             Outcome::Interrupted,
@@ -924,7 +924,7 @@ mod tests {
         preview.daemon.as_mut().unwrap().sessions.push(working);
         let output = render_review(&preview);
         assert!(
-            output.contains("interrupting now also stops 1 background task"),
+            output.contains("interrupting now also stops its background task;"),
             "{output}"
         );
         assert!(
@@ -951,7 +951,7 @@ mod tests {
         );
         assert!(review.contains("  Unchanged (2)           ended conversations, drafts and inactive panes stay as they are\n"), "{review}");
         assert!(
-            review.contains("  Working now (1)         finishing a turn; the update waits\n"),
+            review.contains("  Working now (1)         finishing their work; the update waits\n"),
             "{review}"
         );
         assert!(
@@ -1174,7 +1174,7 @@ mod tests {
             let review = render_review(&preview);
             assert!(review.contains("Come back paused (1)"), "{review}");
             if tasks > 0 {
-                assert!(review.contains("its current turn and 2 background tasks stop; background work will not resume automatically; after the update:"), "{review}");
+                assert!(review.contains("its current turn and its 2 background tasks stop; background work will not resume automatically; after the update:"), "{review}");
             } else {
                 assert!(
                     review.contains("its current turn is interrupted; after the update:"),
@@ -1186,6 +1186,77 @@ mod tests {
                 "{review}"
             );
             assert!(!review.contains("Interrupted and resumed"), "{review}");
+        }
+    }
+
+    /// The review names the background tasks an interruption stops, as
+    /// their tabs do, wherever the update knows them.
+    #[test]
+    fn an_interruption_names_the_background_tasks_it_stops() {
+        let mut preview = preview();
+        let mut live = session(
+            "interrupted · alpha",
+            Disposition::Interrupted,
+            "The active turn will be interrupted; the saved conversation will resume.",
+        );
+        live.interrupted_subagents = vec!["toolu_1".into(), "toolu_2".into()];
+        let held = |name: &str, waiting| crate::chat::HeldSubagent {
+            name: name.into(),
+            waiting,
+        };
+        preview.labels.subagents.insert(
+            live.id,
+            BTreeMap::from([
+                ("toolu_1".into(), held("Audit the parser", false)),
+                ("toolu_2".into(), held("Run the dev server", true)),
+                ("toolu_3".into(), held("Ended since", false)),
+            ]),
+        );
+        preview.daemon.as_mut().unwrap().sessions.push(live);
+        let review = render_review(&preview);
+        assert!(
+            review.contains("its current turn and its 2 background tasks (\u{201c}Audit the parser\u{201d} and \u{201c}Run the dev server\u{201d}) stop; background work will not resume automatically"),
+            "{review}"
+        );
+        assert!(!review.contains("Ended since"), "{review}");
+    }
+
+    /// A wait for background tasks the update cannot stop names them, and
+    /// says what happens once they finish.
+    #[test]
+    fn a_wait_for_unstoppable_background_tasks_names_them_and_what_follows() {
+        let held = |name: &str| crate::chat::HeldSubagent {
+            name: name.into(),
+            waiting: false,
+        };
+        for (names, expected) in [
+            (
+                vec![("toolu_1", "Index the docs")],
+                "its background task (\u{201c}Index the docs\u{201d}) keeps running; the update waits for it to finish, then interrupts its turn if it is still running",
+            ),
+            (
+                vec![("toolu_1", "Index the docs"), ("toolu_2", "Lint")],
+                "its 2 background tasks (\u{201c}Index the docs\u{201d} and \u{201c}Lint\u{201d}) keep running",
+            ),
+            (Vec::new(), "its background tasks keep running"),
+        ] {
+            let mut preview = preview();
+            preview.daemon.as_mut().unwrap().policy = Policy::Interrupt;
+            let mut waiting = session("waiting · alpha", Disposition::WaitsForIdle, "");
+            waiting.reason = crate::update::impact::SessionCause::BackgroundUnstoppable;
+            if !names.is_empty() {
+                preview.labels.subagents.insert(
+                    waiting.id,
+                    names
+                        .iter()
+                        .map(|(id, name)| (id.to_string(), held(name)))
+                        .collect(),
+                );
+            }
+            preview.daemon.as_mut().unwrap().sessions.push(waiting);
+            let review = render_review(&preview);
+            assert!(review.contains(expected), "{review}");
+            assert!(review.contains("then interrupts its turn"), "{review}");
         }
     }
 

@@ -1923,8 +1923,11 @@ that recovery window too.
 
 Development UI builds under `native-evidence` read
 `home/.config/fixture-update-review.json` in `CAGENTS_EVIDENCE_FIXTURE`.
-Copy `tests/fixtures/update-review.json` there with mode 0600, then start the
-session (or wait for the active review's next status poll). The example includes
+A session's start clears the fixture, so a window only finds the file it
+starts with in a seed: in a running session, copy
+`tests/fixtures/update-review.json` there with mode 0600 (`evidence env` gives
+the path), then `stop`, `save-seed`, and start each side. A window that already
+shows a fixture review picks up a replaced file at its next status poll. The example includes
 running work, a blocked conversation, a daemon notice and a paused terminal.
 The file must contain a job named `fixture-update-review`: either awaiting
 confirmation with a daemon preview, waiting for idle after confirmation
@@ -1932,7 +1935,9 @@ confirmation with a daemon preview, waiting for idle after confirmation
 update with its popover), or ended (`Failed` or `Cancelled`) with no
 confirmation, to show how a review ended. Replace the waiting job with one
 whose sessions resume instead of waiting to show the list shrinking at the
-next status poll. Decisions fail before looking up an
+next status poll. `tests/fixtures/update-review-background.json` is a review that
+interrupts a conversation with named background tasks and waits for one whose
+provider cannot stop its own. Decisions fail before looking up an
 installation. While the session runs, replace the blocked review with one whose
 blockers are empty and whose sessions continue to show the update becoming
 available at the next status poll, or with an ended one to show the window that

@@ -6,7 +6,7 @@
 use super::{Client, UpdateError, impact, invalid};
 use crate::{
     agent_execution::{self, directory},
-    chat::{Command, Session, Snapshot},
+    chat::{BackgroundStops, Command, Session, Snapshot},
     control::ControlClient,
     model::{AgentId, RunId, TerminalId},
     terminal_ipc::{ClientRequest, ServerResponse},
@@ -22,20 +22,34 @@ pub(in crate::update) struct Interrupts {
     observations: BTreeMap<TerminalId, Observation>,
     deadline: Instant,
     current: impact::DaemonImpact,
+    /// The confirmed scope as carried out so far: the consent, with each
+    /// conversation this update has since begun interrupting and each
+    /// background subagent it stopped.
+    scope: impact::DaemonImpact,
 }
 
 struct Observation {
     session: Session,
     turn_generation: u64,
     publication: u64,
-    permitted_children: BTreeSet<String>,
     run: Option<RunIdentity>,
     latest_accepted: bool,
     activity: Activity,
     interrupted_generation: Option<u64>,
-    stopped_children: BTreeSet<String>,
+    /// Background subagents this update asked to stop, by how many passes
+    /// ago it last asked. A provider accepts the request before it acts on
+    /// it and can still turn it down, so one that stays live is asked again.
+    stopped_children: BTreeMap<String, u32>,
     late_turn: bool,
+    /// The update waits for background subagents here that nothing it
+    /// sends can stop, as the review said or the source now says.
+    waits_for_background: bool,
 }
+
+/// How many passes, of about [`super::super::floor`]'s interruption poll
+/// each, the update waits for a subagent it asked to stop before asking
+/// again.
+const STOP_RETRY_PASSES: u32 = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RunIdentity {
@@ -49,11 +63,88 @@ struct Activity {
     accepted: bool,
     settled: bool,
     completion: bool,
-    separate_children: BTreeSet<String>,
-    atomic_parent: bool,
+    /// Live background subagents, and how this provider stops them. The
+    /// confirmed interruption stops them all, including any its turn started
+    /// since the review: they are that conversation's work.
+    stops: BackgroundStops,
+}
+
+impl Activity {
+    fn unobserved() -> Self {
+        Self {
+            busy: false,
+            accepted: false,
+            settled: false,
+            completion: false,
+            stops: BackgroundStops::default(),
+        }
+    }
+
+    /// Whether the provider's interrupt also stops its background subagents.
+    fn atomic_parent(&self) -> bool {
+        self.stops.with_turn
+    }
+
+    /// Background subagents this update stops one by one, before the turn.
+    fn separate_children(&self) -> BTreeSet<String> {
+        if self.stops.separately {
+            self.stops.subagents.iter().cloned().collect()
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    /// Background subagents the turn's own interrupt stops, as their
+    /// owner's would.
+    fn stopped_with_turn(&self) -> bool {
+        self.stops.with_turn && !self.stops.subagents.is_empty()
+    }
+
+    /// Background subagents nothing this update can send will stop, where
+    /// the source `suspends` an agent's run for the update instead of
+    /// interrupting it. The review says the update waits for them, and it
+    /// does, as it waits for any turn to end.
+    fn unstoppable(&self, suspends: bool) -> bool {
+        !self.stops.stoppable(suspends)
+    }
 }
 
 impl Observation {
+    /// Observe a conversation the confirmed scope interrupts.
+    fn begin(
+        client: &mut ControlClient,
+        chats: &[Session],
+        entries: &[directory::Entry],
+        id: TerminalId,
+        deadline: Instant,
+    ) -> Result<Self, UpdateError> {
+        let mut matches = chats.iter().filter(|session| session.id == id);
+        let session = matches
+            .next()
+            .filter(|session| session.proof.as_ref() == Some(client.proof()))
+            .ok_or_else(|| invalid("The source no longer owns the interrupted conversation"))?;
+        if matches.next().is_some() {
+            return Err(invalid("The interrupted conversation has ambiguous owners"));
+        }
+        let snapshot = client
+            .observe_update_chat_until(session.clone(), deadline)
+            .map_err(|error| invalid(error.to_string()))?;
+        let mut observed = Self {
+            session: session.clone(),
+            turn_generation: snapshot.turn_generation,
+            publication: snapshot.generation,
+            run: run_at(entries, session)?.0,
+            latest_accepted: false,
+            activity: Activity::unobserved(),
+            interrupted_generation: None,
+            stopped_children: BTreeMap::new(),
+            late_turn: false,
+            waits_for_background: false,
+        };
+        observed.project(snapshot, true)?;
+        Ok(observed)
+    }
+
     fn project(&mut self, snapshot: Snapshot, initial: bool) -> Result<(), UpdateError> {
         if !initial && snapshot.generation <= self.publication {
             return Err(invalid(
@@ -77,39 +168,9 @@ impl Observation {
             .filter(|child| child.is_running())
             .map(|child| child.id.clone())
             .collect();
-        let background: BTreeSet<_> = snapshot
-            .subagents
-            .iter()
-            .filter(|child| child.background && child.is_running())
-            .map(|child| child.id.clone())
-            .collect();
-        if !background.is_subset(&self.permitted_children) {
-            return Err(invalid(
-                "The conversation has new running background agents; review the update again",
-            ));
-        }
-        let atomic_parent = snapshot.capabilities.interrupt_stops_background;
-        if atomic_parent
-            && !self
-                .run
-                .as_ref()
-                .is_some_and(|run| run.owner == directory::Owner::User && run.run.is_some())
-        {
-            return Err(invalid(
-                "This source cannot safely interrupt this conversation without also stopping unreviewed background agents; finish its turn before updating",
-            ));
-        }
-        if !background.is_empty() && !snapshot.capabilities.stop_subagent {
-            return Err(invalid(
-                "This source cannot stop the reviewed background agents individually; finish them before updating",
-            ));
-        }
-        let separate_children = if snapshot.capabilities.stop_subagent {
-            background
-        } else {
-            BTreeSet::new()
-        };
-        self.stopped_children.retain(|id| children.contains(id));
+        let stops = BackgroundStops::of(&snapshot);
+        self.stopped_children
+            .retain(|id, _| children.contains(id) || stops.subagents.contains(id));
         self.publication = snapshot.generation;
         self.activity = Activity {
             busy: snapshot.busy,
@@ -120,10 +181,12 @@ impl Observation {
                 && !snapshot.history_loading
                 && !snapshot.turn_accepted()
                 && snapshot.queued_messages.is_empty()
-                && children.is_empty(),
+                && children.is_empty()
+                // The provider's interrupt takes a waiting one too, so a stop
+                // must have ended it as well.
+                && stops.subagents.is_empty(),
             completion: snapshot.finished_at.is_some(),
-            separate_children,
-            atomic_parent,
+            stops,
         };
         Ok(())
     }
@@ -157,6 +220,32 @@ impl Observation {
             None => false,
         })
     }
+}
+
+/// Whether the run the source stops for the update is an agent's, which a
+/// source that can suspends instead of interrupting: that keeps the prompts
+/// queued behind it, where an owner's interrupt would withdraw them, and
+/// never takes a background subagent along. The review decides by the same
+/// warning.
+fn agent_run(reported: Option<&impact::SessionImpact>, suspension: bool) -> bool {
+    suspension && reported.is_some_and(|item| item.reason.unconfirmed_agent_run())
+}
+
+/// Whether the update waits for `observed`'s background subagents rather
+/// than stopping them, given what the source reports of it now. A source
+/// that decides this itself says so in place of its agent-run warning, and
+/// its word stands: the run it would suspend keeps its queue.
+fn waits_for_background(
+    observed: &Observation,
+    reported: Option<&impact::SessionImpact>,
+    suspension: bool,
+) -> bool {
+    reported.is_some_and(|item| {
+        item.disposition == impact::Disposition::WaitsForIdle
+            && item.reason == impact::SessionCause::BackgroundUnstoppable
+    }) || observed
+        .activity
+        .unstoppable(agent_run(reported, suspension))
 }
 
 fn run_at(
@@ -241,39 +330,16 @@ fn directory(
     }
 }
 
+/// The source still does only what the confirmed review covers. This is the
+/// same check every step after confirmation makes, so the source and the
+/// update cannot disagree about which interruptions were consented to.
 fn check_scope(
     consent: &impact::DaemonImpact,
     observed: &impact::DaemonImpact,
 ) -> Result<(), UpdateError> {
-    let old: BTreeMap<_, _> = consent
-        .sessions
-        .iter()
-        .map(|item| ((item.kind, item.id), item))
-        .collect();
-    let fresh: BTreeMap<_, _> = observed
-        .sessions
-        .iter()
-        .map(|item| ((item.kind, item.id), item))
-        .collect();
     if consent.policy != impact::Policy::Interrupt
         || observed.policy != consent.policy
-        || consent.capability.proof != observed.capability.proof
-        || consent.blockers != observed.blockers
-        || old.len() != consent.sessions.len()
-        || fresh.len() != observed.sessions.len()
-        || old.len() != fresh.len()
-        || old.iter().any(|(key, before)| {
-            fresh.get(key).is_none_or(|after| {
-                before.identity != after.identity
-                    || !(before.disposition == after.disposition
-                        || before.disposition == impact::Disposition::Interrupted
-                            && after.disposition == impact::Disposition::Resumes)
-                    || after
-                        .interrupted_subagents
-                        .iter()
-                        .any(|id| !before.interrupted_subagents.contains(id))
-            })
-        })
+        || !consent.covers(observed)
     {
         return Err(invalid(
             "Source ownership or interruption scope changed; review the update again",
@@ -286,7 +352,7 @@ fn fence(
     client: &mut ControlClient,
     consent: &impact::DaemonImpact,
     deadline: Instant,
-) -> Result<(), UpdateError> {
+) -> Result<impact::DaemonImpact, UpdateError> {
     match request(
         client,
         ClientRequest::UpgradeImpact {
@@ -294,9 +360,52 @@ fn fence(
         },
         deadline,
     )? {
-        ServerResponse::UpgradeImpact(observed) => check_scope(consent, &observed),
+        ServerResponse::UpgradeImpact(observed) => {
+            check_scope(consent, &observed)?;
+            Ok(observed)
+        }
         _ => Err(invalid("The source did not confirm its interruption scope")),
     }
+}
+
+/// Conversations the scope interrupts that are not yet observed: those
+/// reviewed as interrupted, and any the source reports busy since, which only
+/// their provider can have started once the update holds new turns.
+fn unobserved(
+    observed: &impact::DaemonImpact,
+    observations: &BTreeMap<TerminalId, Observation>,
+) -> Vec<TerminalId> {
+    observed
+        .sessions
+        .iter()
+        .filter(|item| {
+            item.kind == impact::SessionKind::NativeChat
+                && item.disposition == impact::Disposition::Interrupted
+                && !observations.contains_key(&item.id)
+        })
+        .map(|item| item.id)
+        .collect()
+}
+
+fn observe_new(
+    client: &mut ControlClient,
+    ids: &[TerminalId],
+    observations: &mut BTreeMap<TerminalId, Observation>,
+    deadline: Instant,
+) -> Result<(), UpdateError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let chats = crate::terminal_ipc::ChatInventoryPage::collect(
+        |query| request(client, query, deadline),
+        invalid,
+    )?;
+    let entries = directory(client, deadline)?;
+    for &id in ids {
+        let observed = Observation::begin(client, &chats, &entries, id, deadline)?;
+        observations.insert(id, observed);
+    }
+    Ok(())
 }
 
 impl Interrupts {
@@ -310,6 +419,7 @@ impl Interrupts {
             observations: BTreeMap::new(),
             deadline,
             current: consent.clone(),
+            scope: consent.clone(),
         };
         if !consent.sessions.iter().any(|item| {
             item.kind == impact::SessionKind::NativeChat
@@ -333,11 +443,34 @@ impl Interrupts {
         result.observations = begin_with(client, consent, deadline)?;
         peer.verify(client.proof())?;
         result.source = Some(source);
+        result.record_scope();
         Ok(result)
     }
 
     pub(in crate::update) fn current_impact(&self) -> &impact::DaemonImpact {
         &self.current
+    }
+
+    /// See [`Self::scope`](field@Interrupts::scope).
+    pub(in crate::update) fn scope(&self) -> &impact::DaemonImpact {
+        &self.scope
+    }
+
+    /// Those of `pending` left waiting for background subagents nothing the
+    /// update sends can stop.
+    pub(in crate::update) fn waiting_for_background(
+        &self,
+        pending: &[TerminalId],
+    ) -> Vec<TerminalId> {
+        pending
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.observations
+                    .get(id)
+                    .is_some_and(|observed| observed.waits_for_background)
+            })
+            .collect()
     }
 
     pub(in crate::update) fn late_turns(&self) -> Vec<TerminalId> {
@@ -360,7 +493,25 @@ impl Interrupts {
         if let Some(idle) = idle {
             self.current = idle;
         }
+        self.record_scope();
         Ok(pending)
+    }
+
+    fn record_scope(&mut self) {
+        for item in &mut self.scope.sessions {
+            let Some(observed) = self.observations.get(&item.id) else {
+                continue;
+            };
+            if item.kind != impact::SessionKind::NativeChat {
+                continue;
+            }
+            item.disposition = impact::Disposition::Interrupted;
+            for id in observed.stopped_children.keys() {
+                if !item.interrupted_subagents.contains(id) {
+                    item.interrupted_subagents.push(id.clone());
+                }
+            }
+        }
     }
 }
 
@@ -369,56 +520,22 @@ fn begin_with(
     consent: &impact::DaemonImpact,
     deadline: Instant,
 ) -> Result<BTreeMap<TerminalId, Observation>, UpdateError> {
-    fence(client, consent, deadline)?;
-    let chats = crate::terminal_ipc::ChatInventoryPage::collect(
-        |query| request(client, query, deadline),
-        invalid,
-    )?;
-    let entries = directory(client, deadline)?;
+    let observed = fence(client, consent, deadline)?;
     let mut observations = BTreeMap::new();
-    for item in consent.sessions.iter().filter(|item| {
-        item.kind == impact::SessionKind::NativeChat
-            && item.disposition == impact::Disposition::Interrupted
-    }) {
-        let mut matches = chats.iter().filter(|session| session.id == item.id);
-        let session = matches
-            .next()
-            .filter(|session| session.proof.as_ref() == Some(client.proof()))
-            .ok_or_else(|| invalid("The source no longer owns the interrupted conversation"))?;
-        if matches.next().is_some() {
-            return Err(invalid("The interrupted conversation has ambiguous owners"));
-        }
-        let snapshot = client
-            .observe_update_chat_until(session.clone(), deadline)
-            .map_err(|error| invalid(error.to_string()))?;
-        let mut observed = Observation {
-            session: session.clone(),
-            turn_generation: snapshot.turn_generation,
-            publication: snapshot.generation,
-            permitted_children: item.interrupted_subagents.iter().cloned().collect(),
-            run: run_at(&entries, session)?.0,
-            latest_accepted: false,
-            activity: Activity {
-                busy: false,
-                accepted: false,
-                settled: false,
-                completion: false,
-                separate_children: BTreeSet::new(),
-                atomic_parent: false,
-            },
-            interrupted_generation: None,
-            stopped_children: BTreeSet::new(),
-            late_turn: false,
-        };
-        observed.project(snapshot, true)?;
-        observations.insert(item.id, observed);
-    }
+    observe_new(
+        client,
+        &unobserved(&observed, &observations),
+        &mut observations,
+        deadline,
+    )?;
+    // Refuse what no request can settle before interrupting anything, so a
+    // refusal leaves every conversation's turn as it was.
     if observations
         .values()
         .any(|observed| observed.activity.accepted && !observed.activity.busy)
     {
         return Err(invalid(
-            "The conversation is awaiting user input without an interruptible turn; resolve it before updating",
+            "The conversation is awaiting user input without an interruptible turn; resolve it before updating. Nothing was interrupted.",
         ));
     }
     issue(client, consent, &mut observations, deadline)?;
@@ -426,39 +543,73 @@ fn begin_with(
 }
 
 /// Consent covers the listed conversation's work, including a turn that
-/// starts while it is being reviewed. Frozen sources have no caller-supplied
-/// expected-turn interrupt; turnover is reported, never called an atomic fence.
+/// starts while it is being reviewed and the background subagents that turn
+/// starts. Frozen sources have no caller-supplied expected-turn interrupt;
+/// turnover is reported, never called an atomic fence.
 fn issue(
     client: &mut ControlClient,
     consent: &impact::DaemonImpact,
     observations: &mut BTreeMap<TerminalId, Observation>,
     deadline: Instant,
 ) -> Result<(), UpdateError> {
+    let suspension = client.protocol() >= crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL;
     for (id, observed) in observations {
-        let commands: Vec<_> = observed
-            .activity
-            .separate_children
-            .difference(&observed.stopped_children)
+        let separate = observed.activity.separate_children();
+        for passes in observed.stopped_children.values_mut() {
+            *passes += 1;
+        }
+        let commands: Vec<_> = separate
+            .iter()
+            .filter(|child| {
+                observed
+                    .stopped_children
+                    .get(*child)
+                    .is_none_or(|passes| *passes >= STOP_RETRY_PASSES)
+            })
             .map(|id| Command::StopSubagent { id: id.clone() })
             .chain(
                 (observed.activity.busy
-                    && (!observed.activity.atomic_parent
-                        || observed.activity.separate_children.is_empty())
                     && observed.interrupted_generation != Some(observed.turn_generation))
                 .then_some(Command::Interrupt),
             )
             .collect();
         for command in commands {
-            fence(client, consent, deadline)?;
+            let current = fence(client, consent, deadline)?;
             observed.observe_run(&directory(client, deadline)?)?;
-            let guarded = matches!(command, Command::Interrupt) && observed.activity.atomic_parent;
-            // A source that can suspend a turn for the update keeps the
-            // prompts queued behind an agent's run and records why it
-            // stopped, where an owner's interrupt would withdraw them. Its
-            // provider also refuses to stop a background child the review
-            // did not cover, whoever owns the conversation.
-            let suspended = matches!(command, Command::Interrupt)
-                && client.protocol() >= crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL;
+            let interrupt = matches!(command, Command::Interrupt);
+            let reported = current.sessions.iter().find(|item| item.id == *id);
+            let agent_run = agent_run(reported, suspension);
+            // As reviewed, the update waits for background subagents it
+            // cannot stop, then interrupts the turn.
+            observed.waits_for_background = waits_for_background(observed, reported, suspension);
+            if interrupt && observed.waits_for_background {
+                break;
+            }
+            // An older source stops a user's agent run with the guard that
+            // refuses while a background subagent is still live.
+            let user_run = !suspension
+                && observed.activity.atomic_parent()
+                && observed
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.owner == directory::Owner::User && run.run.is_some());
+            // The owner's interrupt takes the turn's background subagents
+            // with it, which the confirmed scope covers. Where they can be
+            // stopped first, the source's suspension, which keeps everything
+            // queued, or an older source's guard is asked once they end;
+            // elsewhere the owner's interrupt goes in the same pass.
+            let owners = interrupt
+                && observed.activity.stopped_with_turn()
+                && !agent_run
+                && !(observed.activity.stops.separately && (suspension || user_run));
+            let suspended = interrupt && !owners && suspension;
+            let guarded = interrupt && !owners && user_run;
+            // The source's suspension, like an older source's guard,
+            // refuses while a background subagent is live, so those just
+            // asked to stop on their own end first.
+            if (suspended || guarded) && !separate.is_empty() {
+                break;
+            }
             let operation = if suspended {
                 ClientRequest::Agent {
                     authority: agent_execution::Authority::default(),
@@ -468,7 +619,7 @@ fn issue(
                 let run = observed
                     .run
                     .as_ref()
-                    .ok_or_else(|| invalid("This source has no guarded interruption owner"))?;
+                    .expect("a guarded interruption has an owner");
                 ClientRequest::Agent {
                     authority: agent_execution::Authority::default(),
                     operation: agent_execution::Operation::Control {
@@ -484,7 +635,25 @@ fn issue(
                     command: command.clone(),
                 }
             };
-            match request(client, operation, deadline)? {
+            let response = match request(client, operation, deadline) {
+                // The guard answers a background subagent the turn started
+                // since this update last looked. It is stopped first; the
+                // turn is asked again once it ends.
+                Err(refusal) if guarded || suspended => {
+                    if let Some(snapshot) = client
+                        .read_update_chat_until(*id, observed.publication, deadline)
+                        .map_err(|error| invalid(error.to_string()))?
+                    {
+                        observed.project(snapshot, false)?;
+                    }
+                    if observed.activity.stops.subagents.is_empty() {
+                        return Err(refusal);
+                    }
+                    break;
+                }
+                response => response?,
+            };
+            match response {
                 ServerResponse::Accepted if !guarded && !suspended => (),
                 ServerResponse::Agent(agent_execution::Reply::Requests(_))
                     if guarded || suspended => {}
@@ -496,10 +665,15 @@ fn issue(
             }
             match command {
                 Command::Interrupt => {
-                    observed.interrupted_generation = Some(observed.turn_generation)
+                    observed.interrupted_generation = Some(observed.turn_generation);
+                    if owners {
+                        for stopped in &observed.activity.stops.subagents {
+                            observed.stopped_children.insert(stopped.clone(), 0);
+                        }
+                    }
                 }
                 Command::StopSubagent { id } => {
-                    observed.stopped_children.insert(id);
+                    observed.stopped_children.insert(id, 0);
                 }
                 _ => unreachable!(),
             }
@@ -514,13 +688,32 @@ fn poll_with(
     observations: &mut BTreeMap<TerminalId, Observation>,
     deadline: Instant,
 ) -> Result<(Vec<TerminalId>, Option<impact::DaemonImpact>), UpdateError> {
-    fence(client, consent, deadline)?;
-    for (id, observed) in observations.iter_mut() {
+    let observed = fence(client, consent, deadline)?;
+    let suspension = client.protocol() >= crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL;
+    for (id, observation) in observations.iter_mut() {
         if let Some(snapshot) = client
-            .read_update_chat_until(*id, observed.publication, deadline)
+            .read_update_chat_until(*id, observation.publication, deadline)
             .map_err(|error| invalid(error.to_string()))?
         {
-            observed.project(snapshot, false)?;
+            observation.project(snapshot, false)?;
+        }
+        let reported = observed.sessions.iter().find(|item| item.id == *id);
+        observation.waits_for_background = waits_for_background(observation, reported, suspension);
+    }
+    // A turn its provider started since, in a conversation reviewed as idle,
+    // is work under way that the confirmed interruption stops too.
+    let adopted = unobserved(&observed, observations);
+    observe_new(client, &adopted, observations, deadline)?;
+    for id in &adopted {
+        // One the review said the update waits for was busy then too: its
+        // turn is the reviewed one, now interruptible.
+        let waited = consent.sessions.iter().any(|item| {
+            item.id == *id
+                && item.disposition == impact::Disposition::WaitsForIdle
+                && item.reason == impact::SessionCause::BackgroundUnstoppable
+        });
+        if let Some(observed) = observations.get_mut(id) {
+            observed.late_turn = !waited;
         }
     }
     issue(client, consent, observations, deadline)?;
@@ -547,30 +740,41 @@ fn poll_with(
         else {
             return Err(invalid("The source did not confirm idle preparation scope"));
         };
+        // Under the interrupt policy a conversation busy again is one this
+        // update interrupts, as the next poll does.
         let mut compared = idle.clone();
         compared.policy = impact::Policy::Interrupt;
         for item in &mut compared.sessions {
             if item.disposition == impact::Disposition::WaitsForIdle
-                && observations.contains_key(&item.id)
                 && item.kind == impact::SessionKind::NativeChat
+                && item.reason != impact::SessionCause::PendingDelivery
             {
                 item.disposition = impact::Disposition::Interrupted;
             }
         }
         check_scope(consent, &compared)?;
         for item in &idle.sessions {
-            if item.kind == impact::SessionKind::NativeChat
-                && let Some(observed) = observations.get_mut(&item.id)
-            {
-                if item.disposition == impact::Disposition::WaitsForIdle {
-                    observed.late_turn = true;
-                    pending.push(item.id);
-                } else if item.reason.unconfirmed_agent_run()
-                    || (observed.latest_accepted
-                        && item.reason != impact::SessionCause::QueuedPromptsReady)
+            if item.kind != impact::SessionKind::NativeChat {
+                continue;
+            }
+            match observations.get_mut(&item.id) {
+                Some(observed) => {
+                    if item.disposition == impact::Disposition::WaitsForIdle {
+                        observed.late_turn = true;
+                        pending.push(item.id);
+                    } else if item.reason.unconfirmed_agent_run()
+                        || (observed.latest_accepted
+                            && item.reason != impact::SessionCause::QueuedPromptsReady)
+                    {
+                        pending.push(item.id);
+                    }
+                }
+                None if item.disposition == impact::Disposition::WaitsForIdle
+                    && item.reason != impact::SessionCause::PendingDelivery =>
                 {
                     pending.push(item.id);
                 }
+                None => {}
             }
         }
         if !pending.is_empty() {
@@ -734,20 +938,13 @@ mod tests {
             session: session.clone(),
             turn_generation: 3,
             publication: 0,
-            permitted_children: BTreeSet::new(),
             run: run_at(std::slice::from_ref(entry), session).unwrap().0,
             latest_accepted: false,
-            activity: Activity {
-                busy: false,
-                accepted: false,
-                settled: false,
-                completion: false,
-                separate_children: BTreeSet::new(),
-                atomic_parent: false,
-            },
+            activity: Activity::unobserved(),
             interrupted_generation: None,
-            stopped_children: BTreeSet::new(),
+            stopped_children: BTreeMap::new(),
             late_turn: false,
+            waits_for_background: false,
         };
         observed.project(snapshot(session, 0), true).unwrap();
         observed
@@ -968,7 +1165,6 @@ mod tests {
     fn parent_idle_still_waits_for_individually_stopped_children() {
         let (session, _, entry) = fixture();
         let mut observed = observation(&session, &entry);
-        observed.permitted_children.insert("reviewed-child".into());
         let mut child = crate::chat::Subagent {
             id: "reviewed-child".into(),
             status: ToolStatus::Running,
@@ -985,7 +1181,7 @@ mod tests {
         running.capabilities.stop_subagent = true;
         running.subagents.push(child.clone());
         observed.project(running, true).unwrap();
-        observed.stopped_children.insert("reviewed-child".into());
+        observed.stopped_children.insert("reviewed-child".into(), 0);
         let mut parent_idle = snapshot(&session, 1);
         parent_idle.capabilities.interrupt_stops_background = true;
         parent_idle.capabilities.stop_subagent = true;
@@ -1002,19 +1198,9 @@ mod tests {
         assert!(observed.activity.settled);
     }
 
-    #[test]
-    fn guarded_parent_waits_for_reviewed_children_and_refuses_a_new_child_at_dispatch() {
-        let (session, mut consent, entry) = fixture();
-        consent.sessions[0]
-            .interrupted_subagents
-            .push("reviewed-child".into());
-        let mut observed = observation(&session, &entry);
-        observed.permitted_children.insert("reviewed-child".into());
-        let mut running = snapshot(&session, 0);
-        running.capabilities.interrupt_stops_background = true;
-        running.capabilities.stop_subagent = true;
-        running.subagents.push(crate::chat::Subagent {
-            id: "reviewed-child".into(),
+    fn background_child(id: &str) -> crate::chat::Subagent {
+        crate::chat::Subagent {
+            id: id.into(),
             status: ToolStatus::Running,
             background: true,
             kind: String::new(),
@@ -1023,13 +1209,33 @@ mod tests {
             waiting: false,
             detail: String::new(),
             items: Vec::new(),
-        });
+        }
+    }
+
+    /// The guard an older source holds refuses a turn's interrupt while a
+    /// background subagent is live. The update stops each one first, and a
+    /// child started between its last read and the guard is stopped the same
+    /// way: the person confirmed this conversation's interruption, so the
+    /// update waits for it instead of refusing.
+    #[test]
+    fn guarded_parent_stops_its_children_first_and_waits_for_a_late_one() {
+        let (session, mut consent, entry) = fixture();
+        consent.sessions[0]
+            .interrupted_subagents
+            .push("reviewed-child".into());
+        let mut observed = observation(&session, &entry);
+        let mut running = snapshot(&session, 0);
+        running.capabilities.interrupt_stops_background = true;
+        running.capabilities.stop_subagent = true;
+        running.subagents.push(background_child("reviewed-child"));
         observed.project(running, true).unwrap();
         let mut observations = BTreeMap::from([(session.id, observed)]);
         let (stream, mut server_stream) = UnixStream::pair().unwrap();
         let child_stops = Arc::new(AtomicUsize::new(0));
+        let late_stops = Arc::new(AtomicUsize::new(0));
         let guarded_refusals = Arc::new(AtomicUsize::new(0));
         let received_children = child_stops.clone();
+        let received_late = late_stops.clone();
         let received_guards = guarded_refusals.clone();
         let proof = consent.capability.proof.clone();
         let impact = consent.clone();
@@ -1057,9 +1263,28 @@ mod tests {
                     ClientRequest::ChatCommand {
                         chat_id,
                         command: Command::StopSubagent { id },
-                    } if chat_id == source.id && id == "reviewed-child" => {
-                        received_children.fetch_add(1, Ordering::SeqCst);
+                    } if chat_id == source.id => {
+                        match id.as_str() {
+                            "reviewed-child" => received_children.fetch_add(1, Ordering::SeqCst),
+                            "late-child" => received_late.fetch_add(1, Ordering::SeqCst),
+                            other => panic!("stopped an unknown subagent {other}"),
+                        };
                         ServerResponse::Accepted
+                    }
+                    // The turn started a child after the client's last read.
+                    ClientRequest::ChatRead {
+                        chat_id,
+                        after_generation: Some(2),
+                    } if chat_id == source.id => {
+                        let mut late = snapshot(&source, 0);
+                        late.generation = 3;
+                        late.capabilities.interrupt_stops_background = true;
+                        late.capabilities.stop_subagent = true;
+                        late.subagents.push(background_child("late-child"));
+                        ServerResponse::ChatSnapshot {
+                            chat_id,
+                            snapshot: Some(late),
+                        }
                     }
                     ClientRequest::Agent {
                         authority,
@@ -1075,8 +1300,6 @@ mod tests {
                         assert!(authority.token().is_none());
                         // The frozen actor examines child ownership when it
                         // executes this request, after the client's last read.
-                        // A child created in that interval must refuse the
-                        // interruption instead of becoming collateral work.
                         received_guards.fetch_add(1, Ordering::SeqCst);
                         write_frame(
                             &mut server_stream,
@@ -1087,7 +1310,7 @@ mod tests {
                                 message: ServerMessage::Error(
                                     crate::terminal_ipc::ProtocolError::new(
                                         crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
-                                        "Interrupt would stop an unreviewed background agent",
+                                        "Interrupting would also stop a background agent",
                                         false,
                                     ),
                                 ),
@@ -1117,9 +1340,12 @@ mod tests {
         assert_eq!(child_stops.load(Ordering::SeqCst), 1);
         issue(&mut client, &consent, &mut observations, deadline).unwrap();
         assert_eq!(
-            guarded_refusals.load(Ordering::SeqCst),
-            0,
-            "the child's Stop ACK does not permit the parent interrupt yet"
+            (
+                child_stops.load(Ordering::SeqCst),
+                guarded_refusals.load(Ordering::SeqCst)
+            ),
+            (1, 0),
+            "the child's Stop ACK neither repeats nor permits the parent interrupt yet"
         );
         let mut child_settled = snapshot(&session, 0);
         child_settled.generation = 2;
@@ -1130,16 +1356,23 @@ mod tests {
             .unwrap()
             .project(child_settled, false)
             .unwrap();
-        let error = issue(&mut client, &consent, &mut observations, deadline).unwrap_err();
-        assert!(error.to_string().contains("unreviewed background"));
+        issue(&mut client, &consent, &mut observations, deadline).unwrap();
         assert_eq!(guarded_refusals.load(Ordering::SeqCst), 1);
-        assert!(observations[&session.id].interrupted_generation.is_none());
+        let observed = &observations[&session.id];
+        assert!(observed.interrupted_generation.is_none());
+        assert_eq!(observed.activity.stops.subagents, ["late-child"]);
+        issue(&mut client, &consent, &mut observations, deadline).unwrap();
+        assert_eq!(late_stops.load(Ordering::SeqCst), 1);
+        assert_eq!(guarded_refusals.load(Ordering::SeqCst), 1);
         drop(client);
         server.join().unwrap();
     }
 
+    /// Whether a conversation's background subagents can be stopped is
+    /// decided once, the same way the review decides it, and never refuses
+    /// while the update observes the conversation.
     #[test]
-    fn sources_without_an_atomic_background_guard_fail_before_actions() {
+    fn background_subagents_are_stoppable_or_waited_for_but_never_refused() {
         let (session, _, entry) = fixture();
         for missing_guard in 0..3 {
             let mut observed = observation(&session, &entry);
@@ -1153,40 +1386,107 @@ mod tests {
             }
             let mut publication = snapshot(&session, 0);
             publication.capabilities.interrupt_stops_background = true;
-            assert!(
-                observed
-                    .project(publication, true)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("safely interrupt")
-            );
+            publication.subagents.push(background_child("child"));
+            observed.project(publication, true).unwrap();
+            assert!(!observed.activity.unstoppable(false));
+            assert!(observed.activity.unstoppable(true));
+            assert!(observed.activity.stopped_with_turn());
         }
-        let mut observed = observation(&session, &entry);
-        observed.permitted_children.insert("reviewed-child".into());
-        let mut publication = snapshot(&session, 0);
-        publication.capabilities.interrupt_stops_background = true;
-        publication.subagents.push(crate::chat::Subagent {
-            id: "reviewed-child".into(),
-            status: ToolStatus::Running,
-            background: true,
-            kind: String::new(),
-            description: String::new(),
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            items: Vec::new(),
+        for (busy, separately, with_turn, unstoppable) in [
+            (true, false, true, false),
+            (false, false, true, true),
+            (false, true, false, false),
+            (true, false, false, true),
+        ] {
+            let mut observed = observation(&session, &entry);
+            let mut publication = snapshot(&session, 0);
+            publication.busy = busy;
+            publication.capabilities.stop_subagent = separately;
+            publication.capabilities.interrupt_stops_background = with_turn;
+            publication.subagents.push(background_child("child"));
+            observed.project(publication, true).unwrap();
+            assert_eq!(
+                observed.activity.unstoppable(false),
+                unstoppable,
+                "busy {busy}, separately {separately}, with turn {with_turn}"
+            );
+            assert!(!observed.activity.settled);
+        }
+    }
+
+    /// A conversation whose background subagents nothing can stop is waited
+    /// for, as its review said, with nothing sent to it until they end.
+    #[test]
+    fn unstoppable_background_work_is_waited_for_without_interrupting() {
+        let (session, consent, entry) = fixture();
+        let (stream, mut server_stream) = UnixStream::pair().unwrap();
+        let proof = consent.capability.proof.clone();
+        let impact = consent.clone();
+        let source = session.clone();
+        let server = spawn_source(move || {
+            while let Some(envelope) = read_frame::<ClientEnvelope>(&mut server_stream).unwrap() {
+                let response = match envelope.request {
+                    ClientRequest::Connect { .. } => ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                    ClientRequest::UpgradeImpact {
+                        policy: impact::Policy::Interrupt,
+                    } => ServerResponse::UpgradeImpact(impact.clone()),
+                    ClientRequest::ChatList => ServerResponse::ChatListed {
+                        sessions: vec![source.clone()],
+                    },
+                    ClientRequest::ChatAttach { session } if session == source => {
+                        let mut idle = snapshot(&source, 1);
+                        idle.capabilities.interrupt_stops_background = true;
+                        idle.subagents.push(background_child("child"));
+                        ServerResponse::ChatAttached {
+                            session,
+                            snapshot: idle,
+                        }
+                    }
+                    ClientRequest::ChatVisibility {
+                        chat_id,
+                        visible: true,
+                    } if chat_id == source.id => ServerResponse::Accepted,
+                    ClientRequest::Agent {
+                        operation: agent_execution::Operation::Directory(directory::Scope::All),
+                        ..
+                    } => ServerResponse::Agent(agent_execution::Reply::Directory(
+                        directory::Directory {
+                            caller: None,
+                            scope: directory::Scope::All,
+                            sessions: vec![entry.clone()],
+                        },
+                    )),
+                    other => panic!("acted on unstoppable work: {other:?}"),
+                };
+                write_frame(
+                    &mut server_stream,
+                    &ServerEnvelope {
+                        version: 156,
+                        request_id: Some(envelope.request_id),
+                        proof: proof.clone(),
+                        message: ServerMessage::Response { response },
+                    },
+                )
+                .unwrap();
+            }
         });
-        assert!(
-            observed
-                .project(publication, true)
-                .unwrap_err()
-                .to_string()
-                .contains("individually")
-        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut client =
+            ControlClient::from_stream_at_source_protocol(stream, deadline, 156).unwrap();
+        let observations = begin_with(&mut client, &consent, deadline).unwrap();
+        let observed = &observations[&session.id];
+        assert!(observed.activity.unstoppable(false));
+        assert!(!observed.activity.settled);
+        assert!(observed.interrupted_generation.is_none());
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]
-    fn owner_and_background_scope_stay_exact_while_new_turns_are_reported() {
+    fn owner_scope_stays_exact_while_new_turns_and_children_are_reported() {
         let (session, consent, entry) = fixture();
         let mut changed = consent.clone();
         changed.sessions[0].identity = "replacement".into();
@@ -1227,20 +1527,347 @@ mod tests {
                         "new work".into(),
                     )),
             }
-            if matches!(change, 0 | 3 | 4) {
+            if change != 1 {
                 observed.project(publication, false).unwrap();
                 if change == 0 {
                     assert!(observed.late_turn);
+                }
+                if change == 2 {
+                    // A child the turn started since the review is that
+                    // conversation's work; it is never a reason to refuse,
+                    // and the update waits for it like any other.
+                    assert_eq!(observed.activity.stops.subagents, ["unreviewed-child"]);
+                    assert!(!observed.activity.settled);
+                    assert!(observed.activity.unstoppable(false));
                 }
                 if change == 3 {
                     assert!(!observed.activity.settled);
                 }
                 if change == 4 {
-                    assert!(observed.activity.separate_children.is_empty());
+                    assert!(observed.activity.separate_children().is_empty());
                 }
             } else {
                 assert!(observed.project(publication, false).is_err());
             }
+        }
+    }
+
+    /// What a fake source received of the update's stop requests.
+    #[derive(Default)]
+    struct Received {
+        stops: Vec<String>,
+        interrupts: usize,
+        suspensions: usize,
+    }
+
+    /// A source at `protocol` serving one conversation: it reports
+    /// `reported` as its impact and `published` as the conversation, and
+    /// records what it is asked to stop.
+    struct FakeSource {
+        received: Arc<std::sync::Mutex<Received>>,
+        client: ControlClient,
+        server: thread::JoinHandle<()>,
+    }
+
+    impl FakeSource {
+        fn serve(
+            protocol: u16,
+            session: &Session,
+            reported: impact::DaemonImpact,
+            published: Snapshot,
+            entry: directory::Entry,
+        ) -> Self {
+            let (stream, mut server_stream) = UnixStream::pair().unwrap();
+            let received = Arc::new(std::sync::Mutex::new(Received::default()));
+            let proof = reported.capability.proof.clone();
+            let (impact, chat, log, source) =
+                (reported, published, received.clone(), session.clone());
+            let server = spawn_source_at(protocol, move || {
+                while let Some(envelope) = read_frame::<ClientEnvelope>(&mut server_stream).unwrap()
+                {
+                    let response = match envelope.request {
+                        ClientRequest::Connect { .. } => ServerResponse::Connected {
+                            proof: proof.clone(),
+                            resumed: Vec::new(),
+                        },
+                        ClientRequest::UpgradeImpact { policy } => {
+                            let mut observed = impact.clone();
+                            observed.policy = policy;
+                            ServerResponse::UpgradeImpact(observed)
+                        }
+                        ClientRequest::ChatList => ServerResponse::ChatListed {
+                            sessions: vec![source.clone()],
+                        },
+                        ClientRequest::ChatAttach { session } if session == source => {
+                            ServerResponse::ChatAttached {
+                                session,
+                                snapshot: chat.clone(),
+                            }
+                        }
+                        ClientRequest::ChatVisibility {
+                            chat_id,
+                            visible: true,
+                        } if chat_id == source.id => ServerResponse::Accepted,
+                        ClientRequest::ChatRead {
+                            chat_id,
+                            after_generation: Some(after),
+                        } if chat_id == source.id => {
+                            let snapshot = chat.clone();
+                            ServerResponse::ChatSnapshot {
+                                chat_id,
+                                snapshot: (snapshot.generation > after).then_some(snapshot),
+                            }
+                        }
+                        ClientRequest::Agent {
+                            operation: agent_execution::Operation::Directory(directory::Scope::All),
+                            ..
+                        } => ServerResponse::Agent(agent_execution::Reply::Directory(
+                            directory::Directory {
+                                caller: None,
+                                scope: directory::Scope::All,
+                                sessions: vec![entry.clone()],
+                            },
+                        )),
+                        ClientRequest::ChatCommand { chat_id, command } if chat_id == source.id => {
+                            match command {
+                                Command::StopSubagent { id } => log.lock().unwrap().stops.push(id),
+                                Command::Interrupt => log.lock().unwrap().interrupts += 1,
+                                other => panic!("started work: {other:?}"),
+                            }
+                            ServerResponse::Accepted
+                        }
+                        ClientRequest::Agent {
+                            operation: agent_execution::Operation::SuspendForUpdate { chat },
+                            ..
+                        } if chat == source.id => {
+                            log.lock().unwrap().suspensions += 1;
+                            ServerResponse::Agent(agent_execution::Reply::Requests(Vec::new()))
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    };
+                    write_frame_at(
+                        protocol,
+                        &mut server_stream,
+                        &ServerEnvelope {
+                            version: protocol,
+                            request_id: Some(envelope.request_id),
+                            proof: proof.clone(),
+                            message: ServerMessage::Response { response },
+                        },
+                    )
+                    .unwrap();
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let client =
+                ControlClient::from_stream_at_source_protocol(stream, deadline, protocol).unwrap();
+            Self {
+                received,
+                client,
+                server,
+            }
+        }
+
+        fn received(&self) -> (Vec<String>, usize, usize) {
+            let received = self.received.lock().unwrap();
+            (
+                received.stops.clone(),
+                received.interrupts,
+                received.suspensions,
+            )
+        }
+
+        fn finish(self) {
+            drop(self.client);
+            self.server.join().unwrap();
+        }
+    }
+
+    /// A busy turn with one background subagent, stopped as `separately`
+    /// and `with_turn` say.
+    fn with_child(
+        session: &Session,
+        generation: u64,
+        separately: bool,
+        with_turn: bool,
+    ) -> Snapshot {
+        let mut publication = snapshot(session, 0);
+        publication.generation = generation;
+        publication.capabilities.stop_subagent = separately;
+        publication.capabilities.interrupt_stops_background = with_turn;
+        publication.subagents.push(background_child("child"));
+        publication
+    }
+
+    /// A source that suspends an agent's run for the update, and so cannot
+    /// take a background subagent with it, says it waits for that subagent
+    /// in place of its agent-run warning. The update keeps to that: an
+    /// owner's interrupt, which would take the subagent, would also
+    /// withdraw the prompts queued behind the run.
+    #[test]
+    fn a_source_waiting_for_unstoppable_subagents_is_not_interrupted() {
+        let (session, mut consent, entry) = fixture();
+        consent.sessions[0].reason = impact::SessionCause::AgentRunUnconfirmed {
+            queued_prompts: impact::QueuedPrompts::Kept,
+        };
+        let mut waits = consent.clone();
+        waits.sessions[0].disposition = impact::Disposition::WaitsForIdle;
+        waits.sessions[0].reason = impact::SessionCause::BackgroundUnstoppable;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for source_waits in [true, false] {
+            let mut observed = observation(&session, &entry);
+            observed
+                .project(with_child(&session, 2, false, true), false)
+                .unwrap();
+            let mut observations = BTreeMap::from([(session.id, observed)]);
+            let mut source = FakeSource::serve(
+                crate::terminal_ipc::PROTOCOL_VERSION,
+                &session,
+                if source_waits {
+                    waits.clone()
+                } else {
+                    let mut plain = consent.clone();
+                    plain.sessions[0].reason = "".into();
+                    plain
+                },
+                Snapshot::default(),
+                entry.clone(),
+            );
+            issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+            assert_eq!(
+                source.received(),
+                (Vec::new(), usize::from(!source_waits), 0),
+                "source waits {source_waits}"
+            );
+            // A refusal at the interrupt bound names this wait for what it is.
+            if source_waits {
+                assert!(observations[&session.id].waits_for_background);
+            }
+            source.finish();
+        }
+    }
+
+    /// Where the provider stops each subagent on its own, the update does
+    /// that first and asks for the turn once they have ended, since the
+    /// source's suspension refuses while one is live. A provider can turn
+    /// a stop down after accepting it, so one still live is asked again.
+    #[test]
+    fn subagents_are_stopped_before_the_suspension_and_asked_again_while_live() {
+        let (session, consent, entry) = fixture();
+        let mut observed = observation(&session, &entry);
+        observed
+            .project(with_child(&session, 2, true, false), false)
+            .unwrap();
+        let mut observations = BTreeMap::from([(session.id, observed)]);
+        let mut source = FakeSource::serve(
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            &session,
+            consent.clone(),
+            Snapshot::default(),
+            entry,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for _ in 0..STOP_RETRY_PASSES {
+            issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+        }
+        assert_eq!(
+            source.received(),
+            (vec!["child".to_owned()], 0, 0),
+            "the turn waits for the stopped child, which is asked once a while"
+        );
+        issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+        assert_eq!(source.received().0, ["child", "child"]);
+        let mut ended = snapshot(&session, 0);
+        ended.generation = 3;
+        ended.capabilities.stop_subagent = true;
+        observations
+            .get_mut(&session.id)
+            .unwrap()
+            .project(ended, false)
+            .unwrap();
+        issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+        issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+        assert_eq!(
+            source.received(),
+            (vec!["child".into(), "child".into()], 0, 1)
+        );
+        source.finish();
+    }
+
+    /// Where the turn's own interrupt takes its background subagents, as a
+    /// Claude turn's does, an older source with no guarded run to keep is
+    /// sent it in the same pass as the stops it asks of them. A source that
+    /// suspends turns for the update is asked for that instead, which keeps
+    /// everything queued, once the subagents stopped on their own end.
+    #[test]
+    fn an_interrupt_that_takes_its_subagents_goes_with_their_stops_where_nothing_suspends() {
+        let (session, consent, mut entry) = fixture();
+        entry.delegation = None;
+        for (protocol, interrupts) in [(156, 1), (crate::terminal_ipc::PROTOCOL_VERSION, 0)] {
+            let mut observed = observation(&session, &entry);
+            observed
+                .project(with_child(&session, 2, true, true), false)
+                .unwrap();
+            let mut observations = BTreeMap::from([(session.id, observed)]);
+            let mut source = FakeSource::serve(
+                protocol,
+                &session,
+                consent.clone(),
+                Snapshot::default(),
+                entry.clone(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+            assert_eq!(
+                source.received(),
+                (vec!["child".to_owned()], interrupts, 0),
+                "protocol {protocol}"
+            );
+            source.finish();
+        }
+    }
+
+    /// A conversation the review said the update waits for is interrupted
+    /// once nothing holds it back, and that is the reviewed turn, not one
+    /// started since.
+    #[test]
+    fn an_adopted_wait_is_not_reported_as_a_late_turn() {
+        let (session, consent, entry) = fixture();
+        for (reviewed, late) in [
+            (
+                (
+                    impact::Disposition::WaitsForIdle,
+                    impact::SessionCause::BackgroundUnstoppable,
+                ),
+                false,
+            ),
+            ((impact::Disposition::Resumes, "".into()), true),
+        ] {
+            let mut reviewed_consent = consent.clone();
+            (
+                reviewed_consent.sessions[0].disposition,
+                reviewed_consent.sessions[0].reason,
+            ) = reviewed;
+            let mut source = FakeSource::serve(
+                156,
+                &session,
+                consent.clone(),
+                snapshot(&session, 0),
+                entry.clone(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut observations = BTreeMap::new();
+            let (pending, _) = poll_with(
+                &mut source.client,
+                &reviewed_consent,
+                &mut observations,
+                deadline,
+            )
+            .unwrap();
+            assert_eq!(pending, [session.id]);
+            assert_eq!(observations[&session.id].late_turn, late);
+            assert_eq!(source.received().1, 1, "the adopted turn is interrupted");
+            source.finish();
         }
     }
 }

@@ -273,6 +273,11 @@ trait FloorSource {
         deadline: Instant,
     ) -> Result<(), UpdateError>;
     fn pending_interrupts(&mut self) -> Result<Vec<TerminalId>, UpdateError>;
+    /// Those of `pending` left waiting for background agents nothing the
+    /// update sends can stop.
+    fn waiting_for_background(&self, _pending: &[TerminalId]) -> Vec<TerminalId> {
+        Vec::new()
+    }
     fn interrupt_impact(&self) -> Result<impact::DaemonImpact, UpdateError>;
     fn close_chat(
         &mut self,
@@ -574,12 +579,22 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
             .as_mut()
             .ok_or_else(|| invalid("The update has not requested these interruptions"))?;
         let pending = interrupts.poll()?;
-        if let Some(reviewed) = &self.interrupt_reviewed {
-            self.survivors
-                .record_settled_interruptions(self.reviewed, reviewed, &pending);
-        }
+        // The scope grows by any conversation whose provider started a turn
+        // since, and by the background subagents stopped with each turn.
+        let scope = interrupts.scope().clone();
+        self.survivors
+            .record_interrupt_requests(self.reviewed, &scope);
+        self.survivors
+            .record_settled_interruptions(self.reviewed, &scope, &pending);
+        self.interrupt_reviewed = Some(scope);
         self.survivors.late_turns.extend(interrupts.late_turns());
         Ok(pending)
+    }
+    fn waiting_for_background(&self, pending: &[TerminalId]) -> Vec<TerminalId> {
+        self.interrupts
+            .as_ref()
+            .map(|interrupts| interrupts.waiting_for_background(pending))
+            .unwrap_or_default()
     }
     fn interrupt_impact(&self) -> Result<impact::DaemonImpact, UpdateError> {
         self.interrupts
@@ -916,7 +931,7 @@ fn quiesce_inner(
     confirmation::check_cancelled(state, job)?;
     let mut preview = source.observe()?;
     confirmation::check_cancelled(state, job)?;
-    if !confirmed.preserves_consent(&preview) {
+    if !confirmed.covers(&preview) {
         return Err(invalid(
             "Session ownership changed before stopping the source; review the update again",
         ));
@@ -1244,18 +1259,59 @@ fn settle_interrupts(
     }
     confirmation::check_cancelled(state, job)?;
     let deadline = Instant::now() + timeout;
-    let timeout_error = |pending: &[TerminalId]| {
-        let names: Vec<_> = if pending.is_empty() {
-            interrupted.values().map(String::as_str).collect()
-        } else {
-            pending
-                .iter()
-                .filter_map(|id| interrupted.get(id).map(String::as_str))
-                .collect()
+    // A conversation whose provider started a turn after the review is
+    // interrupted too, so name any pending one by its review label.
+    let label = |id: &TerminalId| {
+        interrupted.get(id).map(String::as_str).or_else(|| {
+            preview
+                .labels
+                .names
+                .get(id)
+                .map(String::as_str)
+                .or_else(|| {
+                    daemon
+                        .sessions
+                        .iter()
+                        .find(|item| item.id == *id)
+                        .map(|item| item.title.as_str())
+                })
+        })
+    };
+    // The windows are already saved, so the update does not wait out
+    // background agents it cannot stop: a turn ended, or a new one started
+    // them, after the review. It says so and leaves everything running.
+    let timeout_error = |pending: &[TerminalId], background: &[TerminalId]| {
+        let names = |ids: &mut dyn Iterator<Item = &TerminalId>| {
+            ids.filter_map(label).collect::<Vec<_>>().join(", ")
         };
+        let stuck = if pending.is_empty() {
+            interrupted
+                .values()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            names(&mut pending.iter().filter(|id| !background.contains(id)))
+        };
+        let mut causes = Vec::new();
+        if !stuck.is_empty() {
+            causes.push(format!("{stuck} did not stop in time"));
+        }
+        if !background.is_empty() {
+            causes.push(format!(
+                "{} still {} background tasks the update cannot stop",
+                names(&mut background.iter()),
+                if background.len() == 1 { "has" } else { "have" }
+            ));
+        }
         invalid(format!(
-            "{} did not stop in time; nothing was changed in the installation. The source daemon and panes are still running.",
-            names.join(", ")
+            "{}; nothing was changed in the installation. The source daemon and panes are still running.{}",
+            causes.join(", and "),
+            if background.is_empty() {
+                ""
+            } else {
+                " Update again once those tasks finish."
+            }
         ))
     };
     let mut pending: Vec<_> = interrupted.keys().copied().collect();
@@ -1271,7 +1327,7 @@ fn settle_interrupts(
     );
     if let Err(error) = source.begin_interrupts(daemon, deadline) {
         return Err(if Instant::now() >= deadline {
-            timeout_error(&pending)
+            timeout_error(&pending, &[])
         } else {
             error
         });
@@ -1279,22 +1335,22 @@ fn settle_interrupts(
     loop {
         confirmation::check_cancelled(state, job)?;
         if Instant::now() >= deadline {
-            return Err(timeout_error(&pending));
+            return Err(timeout_error(
+                &pending,
+                &source.waiting_for_background(&pending),
+            ));
         }
         pending = match source.pending_interrupts() {
             Ok(pending) => pending,
             Err(error) => {
                 return Err(if Instant::now() >= deadline {
-                    timeout_error(&pending)
+                    timeout_error(&pending, &source.waiting_for_background(&pending))
                 } else {
                     error
                 });
             }
         };
         confirmation::check_cancelled(state, job)?;
-        if Instant::now() >= deadline {
-            return Err(timeout_error(&pending));
-        }
         if pending.is_empty() {
             // The interrupt observer obtains this final idle capability with
             // the same deadline. An independent observation here could extend
@@ -1811,7 +1867,9 @@ impl Survivors {
         daemon: &impact::DaemonImpact,
     ) {
         for session in &daemon.sessions {
-            if session.disposition == impact::Disposition::Interrupted {
+            if session.disposition == impact::Disposition::Interrupted
+                && !self.interrupted.contains_key(&(session.kind, session.id))
+            {
                 self.unconfirmed_interrupts.insert(
                     (session.kind, session.id),
                     reviewed

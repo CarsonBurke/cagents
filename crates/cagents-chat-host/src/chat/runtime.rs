@@ -2269,6 +2269,11 @@ impl LocalHandle {
             .background_tasks
     }
 
+    pub(crate) fn background_stops(&self) -> super::BackgroundStops {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        super::BackgroundStops::of(&state)
+    }
+
     pub(crate) fn interrupt_subagents(&self) -> Vec<String> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         state

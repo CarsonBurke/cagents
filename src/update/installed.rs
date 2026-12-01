@@ -475,7 +475,7 @@ pub(super) fn perform(
         )
         .map_err(io::Error::other)?
         .with_inspection(&inspected);
-        if !confirmed.preserves_consent(&context.apply(latest))
+        if !confirmed.covers(&context.apply(latest))
             || candidate.digest().map_err(io::Error::other)? != staged.identity.digest
         {
             return Err(invalid(

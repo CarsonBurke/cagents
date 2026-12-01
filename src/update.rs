@@ -1453,7 +1453,7 @@ fn drive_terminal_review_with(
                 }
                 if confirmed
                     .as_ref()
-                    .is_some_and(|approved| approved.preserves_consent(&confirmation.preview))
+                    .is_some_and(|approved| approved.covers(&confirmation.preview))
                 {
                     submit_current_choice(
                         terminal,
@@ -2988,7 +2988,7 @@ fn perform_update(
         )
         .map_err(io::Error::other)?
         .with_inspection(&inspected);
-        if !confirmed.preserves_consent(&context.apply(latest)) {
+        if !confirmed.covers(&context.apply(latest)) {
             return Err(invalid(
                 "Session ownership changed during pane inspection; existing windows were kept open",
             ));

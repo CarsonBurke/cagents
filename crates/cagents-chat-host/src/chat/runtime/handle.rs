@@ -1033,6 +1033,22 @@ impl Handle {
             Owner::Remote(remote) => remote.state().background_tasks,
         }
     }
+    /// See [`chat::BackgroundStops`]. A retained helper runs Claude, which
+    /// stops a subagent on its own and with its turn.
+    pub fn background_stops(&self) -> chat::BackgroundStops {
+        match &self.0 {
+            Owner::Local(local) => local.background_stops(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                chat::BackgroundStops {
+                    subagents: state.background_subagents.clone(),
+                    separately: true,
+                    with_turn: true,
+                    turn: state.busy,
+                }
+            }
+        }
+    }
     pub fn interrupt_subagents(&self) -> Vec<String> {
         match &self.0 {
             Owner::Local(local) => local.interrupt_subagents(),
