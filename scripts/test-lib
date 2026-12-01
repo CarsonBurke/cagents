@@ -5,8 +5,8 @@ Cargo starts the harness through this script, as its runner, wherever the gate
 runs the tests: on the build host, in the slot that built them, or here after a
 local build. There it lists the harness, resolves the selection to exact names
 and replaces itself with the harness, so tests find the checkout that Cargo's
-CARGO_MANIFEST_DIR names. The lane's check follows the tests, in the same
-build host slot when there is one.
+CARGO_MANIFEST_DIR names. With --clippy, the lane's check follows the tests,
+in the same build host slot when there is one.
 """
 
 import argparse
@@ -48,9 +48,10 @@ LANES = {
     "browser": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml",
                 ("--features", "browser-protocol-fixture")),
 }
-# The mise lane each is checked in: built only under cfg(test), an item only
-# tests use looks used, so once the tests pass the lane's library, binaries and
-# examples are checked as main's build check does. mise.toml's [vars] define
+# The mise lane each is checked in with --clippy: built only under cfg(test),
+# an item only tests use looks used, so once the tests pass the lane's library,
+# binaries and examples are checked as main's build check does. The lane tasks
+# check the same before review, so an iteration need not. mise.toml's [vars] define
 # the lanes. The transcript's leaves are checked alone, as main's `transcript`
 # lane is, so an edit to them is not followed by a check of the application.
 CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "host": "host", "chat-host": "host", "terminal-host": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
@@ -122,8 +123,10 @@ def hold_for_both():
     """Replaces this process with itself under one held build slot when the
     gate builds on a build host, so the tests' build and run and the check
     after them wait for a slot there once, and the check finds the slot the
-    tests built in. Building here, the hold would keep the build's memory
-    shares through the tests, which run without them."""
+    tests built in. Without a check there is nothing to share it with, and
+    the test command leases its own. Building here, the hold would
+    keep the build's memory shares through the tests, which run without
+    them."""
     if os.environ.get(HELD):
         return
     try:
@@ -179,6 +182,9 @@ def parser_for(runner):
         parser.add_argument(SELECTION, dest="selection", action="store_true")
     else:
         parser.add_argument("--profile", help="Cargo profile (default: Cargo's test profile)")
+        parser.add_argument("--clippy", action="store_true",
+                            help="once the tests pass, lint the lane's library, binaries and "
+                                 "examples, as main's build check does")
     parser.add_argument("--test-threads", type=int, metavar="N")
     return parser
 
@@ -189,7 +195,8 @@ def main():
     selection(parser, args)
     os.chdir(ROOT)
     outside_admission()
-    hold_for_both()
+    if args.clippy:
+        hold_for_both()
     package, _manifest, features = LANES[args.lane]
     # Cargo resolves the runner's relative path from its working directory,
     # this checkout's root here and its copy's root on the build host, and
@@ -215,7 +222,7 @@ def main():
     if args.test_threads is not None:
         command += ["--test-threads", str(args.test_threads)]
     status = supervise(command)
-    if status:
+    if status or not args.clippy:
         sys.exit(status)
     lane = tomllib.loads((ROOT / "mise.toml").read_text())["vars"][CHECKED_AS[args.lane]].split()
     sys.stdout.flush()
