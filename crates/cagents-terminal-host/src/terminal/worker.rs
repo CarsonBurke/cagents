@@ -17,7 +17,7 @@ mod scrollback_compression;
 mod search;
 mod visual;
 
-use close_processes::{FrozenFamily, RootIdentity, SessionStatus};
+use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus};
 use pty_reader::Reader;
 
 use std::{
@@ -244,6 +244,7 @@ enum Command {
         reply: Sender<Result<(), InputHandoffRefusal>>,
     },
     PrepareUpgrade(Sender<Result<UpgradeSnapshot, String>>),
+    PreviewUpgrade(Sender<Result<UpgradePreview, String>>),
     Carry {
         socket: PathBuf,
         reply: Sender<Result<Carried, String>>,
@@ -360,6 +361,52 @@ impl UpgradeSnapshot {
     pub fn stop(&mut self) -> Result<(), String> {
         self.family
             .kill(std::time::Instant::now() + std::time::Duration::from_secs(10))
+    }
+}
+
+/// What preparing an update would find in a terminal, read without stopping
+/// its processes, so an update's review can say what its preparation will
+/// refuse. Its processes keep running, so this predicts an
+/// [`UpgradeSnapshot`] rather than proving one.
+pub struct UpgradePreview {
+    pub hint: Option<String>,
+    pub active: bool,
+    /// The agent in the foreground, as of the same look.
+    pub agent: Option<AgentProcess>,
+    /// Why preparing would refuse to checkpoint the terminal, as it found it.
+    pub refusal: Option<String>,
+    family: ObservedFamily,
+}
+
+/// What checkpointing a terminal for an update decides on: what it last
+/// observed, and whether its processes are only an agent's.
+pub trait UpgradeView {
+    fn hint(&self) -> Option<&str>;
+    fn active(&self) -> bool;
+    fn only_agent_tree(&self, pid: i32) -> bool;
+}
+
+impl UpgradeView for UpgradeSnapshot {
+    fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+    fn active(&self) -> bool {
+        self.active
+    }
+    fn only_agent_tree(&self, pid: i32) -> bool {
+        UpgradeSnapshot::only_agent_tree(self, pid)
+    }
+}
+
+impl UpgradeView for UpgradePreview {
+    fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+    fn active(&self) -> bool {
+        self.active
+    }
+    fn only_agent_tree(&self, pid: i32) -> bool {
+        self.family.only_agent_tree(pid)
     }
 }
 
@@ -2763,6 +2810,17 @@ impl TerminalHandle {
             .map_err(|error| format!("Cannot freeze terminal for upgrade: {error}"))?
     }
 
+    /// What [`Self::prepare_upgrade`] would find, read without stopping the
+    /// terminal's processes or fencing its input.
+    pub fn preview_upgrade(&self) -> Result<UpgradePreview, String> {
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        self.try_command(Command::PreviewUpgrade(sender))
+            .map_err(|error| error.to_string())?;
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|error| format!("Cannot inspect terminal for upgrade: {error}"))?
+    }
+
     /// Leaves the terminal running under its holder for a successor daemon
     /// to [adopt](TerminalConfig::adoption) from `socket`, with its screen as
     /// this worker last drew it. The worker then ends without touching the
@@ -5024,16 +5082,16 @@ impl Worker {
                 self.settle_viewport_reads_for_handoff();
                 // Holds are released when ownership actually moves, not here:
                 // the update can still be declined.
-                let result = self.input_drained_but_holds().and_then(|()| self
-                    .inspect_close(std::time::Instant::now() + std::time::Duration::from_secs(3), true))
+                let result = self
+                    .input_drained_but_holds()
+                    .and_then(|()| {
+                        self.inspect_close(
+                            std::time::Instant::now() + std::time::Duration::from_secs(3),
+                            true,
+                        )
+                    })
                     .and_then(|(active, family)| {
-                        self.refresh_resume_hint(true);
-                        if active && self.resume_hint.as_deref()
-                            .and_then(crate::model::agent_recovery::recipe_from_hint).is_some()
-                            && !self.agent_process.as_ref().is_some_and(|process| family.only_agent_tree(process.pid))
-                        {
-                            return Err("Terminal also owns unrelated background jobs that cannot be checkpointed".into());
-                        }
+                        self.checkpointable(active, |agent| family.only_agent_tree(agent))?;
                         Ok(UpgradeSnapshot {
                             hint: self.resume_hint.clone(),
                             size: self.current_size,
@@ -5043,6 +5101,11 @@ impl Worker {
                         })
                     });
                 let _ = reply.send(result);
+            }
+            Command::PreviewUpgrade(reply) => {
+                let _ = reply.send(self.preview_upgrade(
+                    std::time::Instant::now() + std::time::Duration::from_secs(3),
+                ));
             }
             Command::Carry { socket, reply } => {
                 let carried = self.carry(&socket);
@@ -6283,6 +6346,13 @@ impl Worker {
             .as_ref()
             .ok_or("Child identity unavailable")?;
         let family = FrozenFamily::capture(root, deadline)?;
+        let active = self.active(root, family.has_jobs(), holds_settle)?;
+        Ok((active, family))
+    }
+
+    /// Whether the terminal is doing anything, given whether its family has
+    /// `jobs` besides its root. See [`Self::inspect_close`].
+    fn active(&self, root: &RootIdentity, jobs: bool, holds_settle: bool) -> Result<bool, String> {
         let foreground = self
             .foreground_group()
             .ok_or("Foreground process group unavailable")?;
@@ -6290,23 +6360,68 @@ impl Worker {
         // The original executable check still prevents an exec'd agent or
         // command from inheriting an idle shell's authority.
         let idle_shell = interactive_shell_launch(&self.launch) && root.original_executable();
-        Ok((
-            family.has_jobs()
-                || foreground != root.process.group
-                || !idle_shell
-                || !self.pending_input.is_empty()
-                || !holds_settle && self.pending_input.owes_release()
-                || !self.commands.is_empty()
-                || !self.retained_commands.is_empty()
-                || self.published.interrupt_requested.load(Ordering::Acquire)
-                || !self
-                    .published
-                    .cleanup_commands
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .is_empty(),
+        Ok(jobs
+            || foreground != root.process.group
+            || !idle_shell
+            || !self.pending_input.is_empty()
+            || !holds_settle && self.pending_input.owes_release()
+            || !self.commands.is_empty()
+            || !self.retained_commands.is_empty()
+            || self.published.interrupt_requested.load(Ordering::Acquire)
+            || !self
+                .published
+                .cleanup_commands
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty())
+    }
+
+    /// What preparing an update would find, read without stopping anything.
+    fn preview_upgrade(&mut self, deadline: std::time::Instant) -> Result<UpgradePreview, String> {
+        let root = self
+            .child_identity
+            .as_ref()
+            .ok_or("Child identity unavailable")?;
+        let family = ObservedFamily::observe(root, deadline)?;
+        let active = self.active(root, family.has_jobs(), true)?;
+        let refusal = self
+            .checkpointable(active, |agent| family.only_agent_tree(agent))
+            .err();
+        Ok(UpgradePreview {
+            hint: self.resume_hint.clone(),
+            active,
+            // Refreshing the hint adopted the agent it found.
+            agent: self.agent_process.clone(),
+            refusal,
             family,
-        ))
+        })
+    }
+
+    /// Refreshes the resume hint, then refuses a terminal whose exact
+    /// conversation would be resumed without the jobs it runs beside its
+    /// agent, as an update checkpoint would.
+    fn checkpointable(
+        &mut self,
+        active: bool,
+        only_agent_tree: impl Fn(libc::pid_t) -> bool,
+    ) -> Result<(), String> {
+        self.refresh_resume_hint(true);
+        if active
+            && self
+                .resume_hint
+                .as_deref()
+                .and_then(crate::model::agent_recovery::recipe_from_hint)
+                .is_some()
+            && !self
+                .agent_process
+                .as_ref()
+                .is_some_and(|process| only_agent_tree(process.pid))
+        {
+            return Err(
+                "Terminal also owns unrelated background jobs that cannot be checkpointed".into(),
+            );
+        }
+        Ok(())
     }
 
     fn foreground_group(&self) -> Option<libc::pid_t> {

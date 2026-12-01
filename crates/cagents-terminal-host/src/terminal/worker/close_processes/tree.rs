@@ -991,6 +991,77 @@ fn capture_family(
     }
 }
 
+/// The root's family, its root first, as one walk of its holder's tree
+/// finds it while it runs, or `None` when the census has to tell. It admits
+/// what a capture stops: the root's session, and every descendant of a
+/// member, walking young foreign session leaders for the members below them.
+/// Nothing is stopped, so a member can fork or leave during the walk: this
+/// predicts what a capture finds, reading only the family.
+pub(super) fn observe(
+    root: &CloseProcess,
+    holder: &FamilyReaper,
+    deadline: Instant,
+) -> Result<Option<Vec<CloseProcess>>, String> {
+    let procfs = LinuxProcfs { holder };
+    if !procfs.supported() || procfs.holder_exited().map_err(|error| error.to_string())? {
+        return Ok(None);
+    }
+    let daemon = this_daemon();
+    let mut family = vec![root.clone()];
+    let mut found_root = false;
+    // Each node, and whether it is a member of the family.
+    let mut queue = VecDeque::from([(holder.pid, false)]);
+    let mut reached = HashSet::from([holder.pid]);
+    let mut walked = 0;
+    while let Some((node, member)) = queue.pop_front() {
+        check_deadline(deadline)?;
+        walked += 1;
+        if walked >= MAX_PROCESSES {
+            return Err("Terminal process census exceeded its safety bound".into());
+        }
+        let threads = match procfs.threads(node) {
+            Ok(threads) => threads,
+            Err(error) if gone(&error) => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        for thread in threads {
+            let children = match procfs.children(node, thread) {
+                Ok(children) => children,
+                Err(error) if gone(&error) => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            for child in children {
+                if child == daemon || !reached.insert(child) {
+                    continue;
+                }
+                let process = match procfs.stat(child) {
+                    Ok(process) => process,
+                    Err(error) if gone(&error) => continue,
+                    Err(error) => return Err(error.to_string()),
+                };
+                let admitted = member || process.session == root.session;
+                if process.pid == root.pid {
+                    found_root = true;
+                    family[0] = process;
+                    queue.push_back((child, true));
+                } else if admitted {
+                    // An exited member has nothing left to stop.
+                    if !matches!(process.state, b'Z' | b'X') {
+                        family.push(process);
+                    }
+                    queue.push_back((child, true));
+                } else if process.pid == process.session && process.start >= root.start {
+                    // It may have left the root's session, keeping the
+                    // children it had there.
+                    queue.push_back((child, false));
+                }
+            }
+        }
+    }
+    // A root its holder no longer parents took its family out of the tree.
+    Ok(found_root.then_some(family))
+}
+
 /// Whether anything of the exited root's session still runs, from its
 /// holder's tree, or `None` when the census has to tell.
 pub(super) fn session_status(

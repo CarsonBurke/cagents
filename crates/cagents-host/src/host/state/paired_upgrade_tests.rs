@@ -260,7 +260,20 @@ fn executable(root: &Path) -> PathBuf {
     executable
 }
 
-fn run_pair(mode: &str) {
+/// A live Codex terminal, opened as a native chat that shares its id, whose
+/// actor has confirmed the shared thread.
+struct PairedSource {
+    cwd: PathBuf,
+    peer: Peer,
+    fresh: LaunchRecipe,
+    host: SharedHost,
+    id: TerminalId,
+    terminal: crate::terminal::TerminalHandle,
+    actor: crate::chat::runtime::Handle,
+    saved: Session,
+}
+
+fn paired_source(mode: &str) -> PairedSource {
     // The owning test process removes the shared root after this case passes.
     let root = tempfile::Builder::new()
         .prefix("paired-source-")
@@ -304,6 +317,20 @@ fn run_pair(mode: &str) {
     let issued = match mode {
         "exact" => exact.clone(),
         "fresh" | "fresh-chat" => fresh.clone(),
+        // The shell leaves a job behind that is no part of the agent's
+        // tree, then becomes the agent.
+        "unrelated-job" => LaunchRecipe {
+            program: "/bin/bash".into(),
+            arguments: vec![
+                "-c".into(),
+                format!(
+                    "(sleep 120 &); exec '{}' --remote 'unix://{}'",
+                    executable.display(),
+                    socket.display()
+                ),
+            ],
+            ..fresh.clone()
+        },
         "shell" | "shell-hint" => LaunchRecipe {
             program: "/bin/bash".into(),
             arguments: vec![
@@ -430,6 +457,39 @@ fn run_pair(mode: &str) {
         thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(saved.launch.session_id.as_deref(), Some(ID));
+    PairedSource {
+        cwd,
+        peer,
+        fresh,
+        host: original,
+        id,
+        terminal,
+        actor,
+        saved,
+    }
+}
+
+fn run_pair(mode: &str) {
+    let PairedSource {
+        cwd,
+        peer,
+        fresh,
+        host: original,
+        id,
+        terminal,
+        actor,
+        saved,
+    } = paired_source(mode);
+    let expected_execution = saved.launch.terminal_recipe().unwrap();
+    // The review predicts this terminal restarts, as preparing finds below.
+    let impact =
+        super::update::inspect(&original, crate::update::impact::Policy::Interrupt, false).unwrap();
+    let reviewed = impact.sessions.iter().find(|session| session.id == id);
+    assert_eq!(
+        reviewed.map(|session| session.disposition),
+        Some(crate::update::impact::Disposition::Resumes),
+        "{reviewed:?}"
+    );
     let store_path = cwd.join("checkpoint");
     let capability = original
         .lock()
@@ -446,7 +506,6 @@ fn run_pair(mode: &str) {
     let mut checkpoint_source = prepared.terminals[0].source.clone();
     checkpoint_source.continuity = saved.terminal.as_ref().unwrap().continuity.clone();
     assert_eq!(checkpoint_source, **saved.terminal.as_ref().unwrap());
-    let expected_execution = saved.launch.terminal_recipe().unwrap();
     assert_eq!(prepared.terminals[0].recipe, expected_execution);
     if mode != "exact" {
         assert_ne!(prepared.terminals[0].source.launch, expected_execution);
@@ -1110,4 +1169,95 @@ fn restore_missing_native_with_carried_scope(
             .unwrap();
     assert!(super::super::account_lifecycle::ensure_terminal(&restored, issued.id).is_err());
     drop(reserved);
+}
+
+/// A Codex terminal opened as a native chat is checkpointed from the chat, so
+/// a job it runs beside the agent is lost by the update. Preparing refuses
+/// that; the review has to say so before the update interrupts anything.
+#[test]
+fn a_paired_terminal_running_an_unrelated_job_blocks_the_review() {
+    if isolated() {
+        return;
+    }
+    let PairedSource {
+        cwd,
+        peer,
+        host,
+        id,
+        terminal,
+        actor,
+        ..
+    } = paired_source("unrelated-job");
+    let impact =
+        super::update::inspect(&host, crate::update::impact::Policy::Interrupt, false).unwrap();
+    let chat = impact
+        .sessions
+        .iter()
+        .find(|session| session.id == id)
+        .expect("the conversation is reviewed");
+    let prepared = prepare_preserving_upgrade(&host, impact.capability.clone(), false);
+    let refusal = prepared.expect_err("an unrelated job cannot be checkpointed");
+    assert!(
+        !impact.ready() && chat.disposition == crate::update::impact::Disposition::Blocked,
+        "the review missed what preparing refuses ({}): {chat:?}",
+        refusal.message
+    );
+    // The refusal left both owners running; closing the terminal ends both,
+    // with the job.
+    assert!(!terminal.is_completed() && !actor.is_completed());
+    host.lock()
+        .unwrap()
+        .install_model(crate::host::model::Registry::at(&cwd.join("model.sqlite3")).unwrap());
+    close_pair(&host, id, &terminal, &actor);
+    peer.finish();
+}
+
+fn close_pair(
+    host: &SharedHost,
+    id: TerminalId,
+    terminal: &crate::terminal::TerminalHandle,
+    actor: &crate::chat::runtime::Handle,
+) {
+    super::super::client::process_request(
+        host,
+        1,
+        ClientRequest::Attach {
+            terminal_id: id,
+            after_generation: 0,
+            after_event_sequence: 0,
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match super::super::client::process_request(
+            host,
+            1,
+            ClientRequest::ShutdownTerminal { terminal_id: id },
+        ) {
+            Err(error)
+                if error.retryable
+                    && error.message
+                        == "Terminal process family did not stabilize within the close inspection"
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => {
+                result.unwrap();
+                break;
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(terminal.is_completed()
+        && actor.is_completed()
+        && !host.lock().unwrap().terminals.contains_key(&id))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "paired terminal close did not retire both workers and the terminal record"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }

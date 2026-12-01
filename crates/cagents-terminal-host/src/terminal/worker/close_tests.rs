@@ -1185,3 +1185,101 @@ fn a_modifier_whose_release_went_to_another_view_leaves_an_idle_shell_idle() {
         .unwrap();
     shell.assert_idle_shell_close_policy();
 }
+
+/// An update's review predicts, from running processes, what preparing finds
+/// once it stops them: a background job, and an orphan its holder adopted,
+/// are each other's unrelated jobs.
+#[test]
+fn an_upgrade_preview_finds_the_family_preparing_stops() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    shell
+        .terminal
+        .input(b"sleep 300 & echo \"J${!}J\"; (sleep 301 & echo \"O${!}O\")\r")
+        .unwrap();
+    let pid = |marker: char| {
+        let mut found = None;
+        shell.wait_for("the job's pid", || {
+            let screen = shell.screen();
+            // The echoed command line names no pid; its output does.
+            found = screen.split(marker).find_map(|pid| pid.parse::<i32>().ok());
+            found.is_some()
+        });
+        found.unwrap()
+    };
+    let (job, orphan) = (pid('J'), pid('O'));
+    let preview = shell.terminal.preview_upgrade().unwrap();
+    assert!(preview.active && preview.refusal.is_none());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let snapshot = loop {
+        match shell.terminal.prepare_upgrade() {
+            Ok(snapshot) => break snapshot,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "{error}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    assert!(snapshot.active);
+    // The shell is the job's ancestor, so only the orphan, which the shell
+    // no longer parents, makes the job's tree not the agent's alone.
+    for agent in [job, orphan] {
+        assert!(!snapshot.only_agent_tree(agent));
+        assert!(!UpgradeView::only_agent_tree(&preview, agent));
+    }
+    drop(snapshot);
+    assert_eq!(
+        shell.terminal.close_checked(true),
+        TerminalCloseResult::Closed
+    );
+}
+
+/// A daemon a shell starts in its own session, as `ssh-agent` or a `tmux`
+/// server does, outlives its terminal; preparing an update does not stop it,
+/// so the review must not count it as the terminal's work either.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_upgrade_preview_leaves_out_a_daemon_in_its_own_session() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    let pid_file = shell.home.path().join("daemon.pid");
+    shell
+        .terminal
+        .input(
+            format!(
+                "setsid -f sh -c 'echo $$ > {}; exec sleep 303'; echo \"S${{?}}S\"\r",
+                pid_file.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    shell.wait_for("the daemon to start", || {
+        shell.screen().contains("S0S")
+            && fs::read_to_string(&pid_file).is_ok_and(|pid| pid.trim().parse::<i32>().is_ok())
+    });
+    let daemon: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    struct Stop(i32);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            // SAFETY: the test started this process and nothing reaps it here.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+    let _stop = Stop(daemon);
+    let preview = shell.terminal.preview_upgrade().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let snapshot = loop {
+        match shell.terminal.prepare_upgrade() {
+            Ok(snapshot) => break snapshot,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "{error}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    assert!(!snapshot.active && !preview.active);
+    drop(snapshot);
+    shell.assert_idle_shell_close_policy();
+}

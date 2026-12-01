@@ -47,7 +47,7 @@ pub(in crate::host) fn inspect_fenced(
             handle.settle_lost_native_owner();
         }
     }
-    let (registry, handles, mut migrations, terminals) = {
+    let (registry, handles, mut migrations, terminals, paired) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (
             state.execution_registry.clone(),
@@ -94,8 +94,36 @@ pub(in crate::host) fn inspect_fenced(
                 })
                 .map(|(&id, record)| (id, record.handle.clone()))
                 .collect::<Vec<_>>(),
+            // The terminals an update ends as it checkpoints the conversation
+            // they share an id with, which does not keep its provider.
+            state
+                .chats
+                .iter()
+                .filter(|(_, record)| {
+                    record.handle.owns_work()
+                        && !record.handle.worker_stopped()
+                        && !record.handle.native_continuity().retains_provider()
+                })
+                .filter_map(|(id, _)| {
+                    let terminal = state.terminals.get(id)?;
+                    (!terminal.handle.is_completed()).then(|| (*id, terminal.handle.clone()))
+                })
+                .collect::<Vec<_>>(),
         )
     };
+    // What preparing will find in them, read without stopping their
+    // processes: preparing freezes them, which a review must not.
+    let previews = paired
+        .into_iter()
+        .filter_map(|(id, handle)| match handle.preview_upgrade() {
+            Ok(preview) => Some((id, preview)),
+            // Preparing looks again and refuses what it cannot checkpoint.
+            Err(error) => {
+                tracing::debug!(terminal = %id, %error, "update review could not inspect a conversation's terminal");
+                None
+            }
+        })
+        .collect::<BTreeMap<_, _>>();
     // Preparing, under exclusive control, one look is enough: no client can
     // send input meanwhile, and the cut itself answers busy for what a
     // program's own query leaves pending. Waiting would hold every client.
@@ -192,6 +220,7 @@ pub(in crate::host) fn inspect_fenced(
             &queued.keys().copied().collect(),
             &agent_runs,
             &settling,
+            &previews,
         )?;
     for item in &mut impact.sessions {
         if queue_ready.contains(&item.id) {
@@ -310,6 +339,104 @@ fn mark_ready_queue(item: &mut SessionImpact) {
 }
 
 impl HostState {
+    /// The Codex process a checkpoint restarts in this conversation's own
+    /// terminal, which the update ends rather than `carried`: `None` for any
+    /// other conversation. `source` and `launch` are the conversation as it
+    /// is checkpointed; `observed` is the agent in the terminal's
+    /// foreground, for a conversation that recorded none.
+    pub(in crate::host) fn paired_codex_source(
+        &self,
+        source: &crate::chat::Session,
+        launch: &crate::chat::Launch,
+        record: &super::super::chat::Record,
+        carried: bool,
+        observed: impl FnOnce(&TerminalRecord) -> Option<crate::model::agent_recovery::AgentProcess>,
+    ) -> Result<Option<crate::model::agent_recovery::AgentProcess>, String> {
+        let Some(terminal) = self
+            .terminals
+            .get(&source.id)
+            .filter(|terminal| !terminal.handle.is_completed())
+        else {
+            return Ok(None);
+        };
+        if launch.provider != crate::agent::Provider::Codex || carried {
+            return Ok(None);
+        }
+        if source.proof.as_ref() != Some(self.proof())
+            || source
+                .terminal
+                .as_ref()
+                .map(|terminal| (terminal.id, terminal.continuity.live_proof()))
+                != Some((source.id, Some(self.proof().clone())))
+        {
+            return Err("The paired Codex terminal ownership changed".into());
+        }
+        record
+            .source_process
+            .clone()
+            .or_else(|| observed(terminal))
+            .ok_or_else(|| "The paired Codex chat has no confirmed source process".into())
+            .map(Some)
+    }
+
+    /// Why preparing would refuse to checkpoint the terminal this
+    /// conversation shares its id with, as `preview` found it, or `None` when
+    /// it would restart. `source` and `launch` are the conversation as it is
+    /// checkpointed.
+    fn paired_terminal_refusal(
+        &self,
+        record: &super::super::chat::Record,
+        source: &crate::chat::Session,
+        launch: &crate::chat::Launch,
+        preview: &crate::terminal::UpgradePreview,
+    ) -> Option<SessionCause> {
+        let terminal = self
+            .terminals
+            .get(&source.id)
+            .filter(|terminal| !terminal.handle.is_completed())?;
+        if let Some(refusal) = &preview.refusal {
+            tracing::debug!(terminal = %source.id, %refusal, "update review found a terminal preparing refuses");
+            return Some(SessionCause::PairedTerminalCannotCarry);
+        }
+        // Read as the preview found it: asking the terminal again here would
+        // hold every client for a worker's answer on each look.
+        let selected = match self
+            .paired_codex_source(source, launch, record, false, |_| preview.agent.clone())
+        {
+            Ok(selected) => selected,
+            Err(reason) => return Some(SessionCause::Detail(reason)),
+        };
+        let chat = crate::upgrade::handoff::Chat {
+            source: source.clone(),
+            launch: launch.clone(),
+            previous_sources: Vec::new(),
+        };
+        let descriptor = match self.descriptor(0, source.id) {
+            Ok(descriptor) => descriptor.session,
+            Err(error) => return Some(SessionCause::Detail(error.message)),
+        };
+        match super::terminal_checkpoint(
+            &descriptor,
+            &terminal.handle,
+            preview,
+            || preview.agent.clone(),
+            selected.as_ref().map(|selected| super::PairedCodex {
+                selected,
+                native: &record.handle,
+                chat: &chat,
+            }),
+            terminal.execution_environment.as_ref(),
+            &mut terminal.upgrade_relaunches.clone(),
+            // A confirmed update never relaunches an agent in place of its
+            // conversation.
+            false,
+        ) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(SessionCause::PairedTerminalCannotCarry),
+            Err(error) => Some(SessionCause::Detail(error.message)),
+        }
+    }
+
     /// Whether this conversation's provider stopped on its own and left
     /// nothing for an update to carry: no live process, no retained server
     /// and no cleanup still owed. Its failure stays on record so the window
@@ -355,6 +482,7 @@ impl HostState {
             &BTreeSet::new(),
             &BTreeMap::new(),
             &BTreeSet::new(),
+            &BTreeMap::new(),
         )
     }
 
@@ -366,13 +494,16 @@ impl HostState {
     /// follow their agent through the restart. `settling` names terminals
     /// whose input has yet to reach their programs: the update waits for
     /// each one it carries, under either policy, rather than refuse to
-    /// checkpoint it once confirmed.
+    /// checkpoint it once confirmed. `paired` is what the terminals sharing
+    /// an id with a conversation the update restarts were last seen running,
+    /// which the update ends and restarts with it.
     pub(in crate::host) fn upgrade_impact_with_agent_work(
         &mut self,
         policy: Policy,
         queued: &BTreeSet<TerminalId>,
         agent_runs: &BTreeMap<TerminalId, AgentRunUpdateRisk>,
         settling: &BTreeSet<TerminalId>,
+        paired: &BTreeMap<TerminalId, crate::terminal::UpgradePreview>,
     ) -> Result<DaemonImpact, ProtocolError> {
         let capability = self
             .shutdown_preflight(Instant::now())
@@ -497,6 +628,11 @@ impl HostState {
                 source.launch.session_id = confirmed.clone();
             }
             let migration = crate::upgrade::handoff::validate_chat_source(&source, &launch);
+            let paired_refusal = || {
+                paired.get(&id).and_then(|preview| {
+                    self.paired_terminal_refusal(record, &source, &launch, preview)
+                })
+            };
             let agent_warning = |stops: bool| {
                 let risk = agent_runs.get(&id).filter(|risk| {
                     crate::agent_execution::same_chat_process(&risk.session, &record.session)
@@ -554,6 +690,8 @@ impl HostState {
                     Disposition::Blocked,
                     SessionCause::PairedTerminalCannotCarry,
                 )
+            } else if let Some(reason) = paired_refusal() {
+                (Disposition::Blocked, reason)
             } else if queued.contains(&id) {
                 (Disposition::WaitsForIdle, SessionCause::PendingDelivery)
             } else if durable {
