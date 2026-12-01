@@ -26,11 +26,12 @@
 # avatars as it starts, then saves the seed. `live` writes the homes again, so
 # reset times count from now, dates the worktrees for the Work board
 # (website-scene.py board), links the two extra Claude Code accounts, names
-# them Work and Side project, and starts the channel's two chats, and a chat
-# on the work account in acme-api's feat-webhook-retries worktree. It prints
-# the channel's id. The chats finish their first turn within seconds and stay
-# idle, so the dark and light frames of a scene, taken one after the other
-# from the same window, show the same content. docs/fixtures.md ("The website
+# them Work and Side project, Claude Code's own login Personal and Codex's
+# ChatGPT, and starts the channel's two chats, and a chat on the work account
+# in acme-api's feat-webhook-retries worktree. It prints the channel's id.
+# The chats finish their first turn within seconds and stay idle, so the
+# dark and light frames of a scene, taken one after the other from the same
+# window, show the same content. docs/fixtures.md ("The website
 # scene") explains how to switch theme between them. `board` only dates the
 # worktrees, for a session of the Work board alone: without live's chats, no
 # card's age is counted in minutes, so it reads the same in both frames. `cli`
