@@ -3431,20 +3431,243 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
     assert!(adapter.courier_steers());
 }
 
+/// The items `events` leave in a conversation, in order, as its store keeps
+/// them: an item is placed where it first appears, unless removed since.
+fn transcript_order(events: &[Event]) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    for event in events {
+        match event {
+            Event::Item(item) => match items.iter_mut().find(|known| known.id == item.id) {
+                Some(known) => *known = item.clone(),
+                None => items.push(item.clone()),
+            },
+            Event::ItemsRemoved { ids } => items.retain(|item| !ids.contains(&item.id)),
+            _ => {}
+        }
+    }
+    items
+}
+
 #[test]
-fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
-    use crate::chat::runtime::Rejection;
+fn a_held_courier_message_keeps_the_conversation_busy_past_its_last_decision() {
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
-    // Whether Claude Code's answer to the Stop or the turn's end comes first,
-    // and whether it still holds the message.
-    for (answer_first, keeps) in [(true, false), (false, false), (true, true), (false, true)] {
-        let case = format!("answer first {answer_first}, kept {keeps}");
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        async_input: true,
+        ..Default::default()
+    };
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    let id = adapter
+        .courier_steer(Command::Prompt {
+            text: "[Message from Release notes]".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Steer,
+        })
+        .unwrap()
+        .writes[0]["uuid"]
+        .clone();
+    adapter.receive(lifecycle(&id, "queued")).unwrap();
+    adapter
+        .receive(approval("p", "Bash", json!({"command":"ls"})))
+        .unwrap();
+    adapter
+        .receive(json!({"type":"result","is_error":false}))
+        .unwrap();
+    assert!(adapter.busy);
+    // The last decision answered, Claude Code still holds the message for
+    // its next turn.
+    let answered = adapter
+        .command(Command::Answer {
+            request_id: "p".into(),
+            action: "deny".into(),
+            answers: vec![],
+        })
+        .unwrap();
+    assert!(adapter.busy);
+    assert!(
+        !answered
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Status { busy: false, .. })),
+        "{:?}",
+        answered.events
+    );
+    adapter.receive(lifecycle(&id, "started")).unwrap();
+    assert!(adapter.busy);
+}
+
+#[test]
+fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_moment() {
+    // Should Claude Code be slow to answer the Stop, the stop it recorded
+    // still shows within a moment, and a message the answer then says the
+    // stopped turn took in goes ahead of it.
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let notice = |item: &Item| {
+        matches!(&item.content,
+            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE)
+    };
+    let message = |item: &Item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes"));
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        async_input: true,
+        ..Default::default()
+    };
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    let id = adapter
+        .courier_steer(Command::Prompt {
+            text: "[Message from Release notes]".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Steer,
+        })
+        .unwrap()
+        .writes[0]["uuid"]
+        .clone();
+    adapter.receive(lifecycle(&id, "queued")).unwrap();
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    let request = stop.writes[0]["request_id"].clone();
+    let mut events = adapter
+        .receive(stop_record_frame(
+            "stop-record",
+            "[Request interrupted by user]",
+        ))
+        .unwrap()
+        .events;
+    assert!(!transcript_order(&events).iter().any(notice));
+    // The adapter asks to be woken when the wait runs out, and not before.
+    let Some(crate::chat::protocol::MetadataWake::RetryAt(at)) = adapter.metadata_wake() else {
+        panic!("a held stop must ask to be woken");
+    };
+    assert!(at > Instant::now() && at <= Instant::now() + HELD_STOP_NOTICE_WAIT);
+    assert!(adapter.refresh_metadata().is_none());
+    adapter.held_stop_notice.as_mut().unwrap().since -= HELD_STOP_NOTICE_WAIT;
+    events.extend(adapter.refresh_metadata().unwrap().events);
+    assert_eq!(
+        transcript_order(&events)
+            .iter()
+            .filter(|item| notice(item))
+            .count(),
+        1
+    );
+    assert!(
+        adapter
+            .metadata_wake()
+            .is_none_or(|wake| !matches!(wake, crate::chat::protocol::MetadataWake::RetryAt(_)))
+    );
+    // The answer comes late, saying the stopped turn took the message in.
+    events.extend(
+        adapter
+            .receive(
+                json!({"type":"control_response","response":{"subtype":"success",
+                "request_id":request,"response":{"still_queued":[]}}}),
+            )
+            .unwrap()
+            .events,
+    );
+    let items = transcript_order(&events);
+    let at = |wanted: &dyn Fn(&Item) -> bool| items.iter().position(wanted);
+    assert!(
+        at(&message)
+            .zip(at(&notice))
+            .is_some_and(|(message, notice)| message < notice),
+        "{items:?}"
+    );
+    assert_eq!(items.iter().filter(|item| notice(item)).count(), 1);
+    assert!(adapter.held_stop_notice.is_none());
+}
+
+#[test]
+fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone() {
+    // A stop recorded while a message waits on Claude Code's answer is held;
+    // should the conversation be cleared, or Claude Code take its record back,
+    // before it shows, nothing later draws it.
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let notice = |event: &Event| {
+        matches!(event, Event::Item(item) if matches!(&item.content,
+            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE))
+    };
+    for gone in [
+        json!({"type":"conversation_reset"}),
+        json!({"type":"user","uuid":"replacement","supersedes":["stop-record"],
+            "message":{"role":"user","content":"Continue"}}),
+    ] {
         let mut adapter = Claude {
             ready: true,
             busy: true,
             async_input: true,
             ..Default::default()
         };
+        adapter.started_generation = Some(adapter.attention_generation);
+        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        let id = adapter
+            .courier_steer(Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap()
+            .writes[0]["uuid"]
+            .clone();
+        adapter.receive(lifecycle(&id, "queued")).unwrap();
+        let request = adapter.command(Command::Interrupt).unwrap().writes[0]["request_id"].clone();
+        let mut events = adapter
+            .receive(stop_record_frame(
+                "stop-record",
+                "[Request interrupted by user]",
+            ))
+            .unwrap()
+            .events;
+        assert!(adapter.held_stop_notice.is_some(), "{gone}");
+        events.extend(adapter.receive(gone.clone()).unwrap().events);
+        assert!(adapter.held_stop_notice.is_none(), "{gone}");
+        assert!(
+            adapter.metadata_wake().is_none_or(|wake| !matches!(
+                wake,
+                crate::chat::protocol::MetadataWake::RetryAt(_)
+            )),
+            "{gone}"
+        );
+        for frame in [
+            json!({"type":"control_response","response":{"subtype":"success",
+                "request_id":request,"response":{"still_queued":[]}}}),
+            json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"}),
+        ] {
+            events.extend(adapter.receive(frame).unwrap().events);
+        }
+        assert!(!events.iter().any(notice), "{gone}: {events:?}");
+    }
+}
+
+#[test]
+fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
+    use crate::chat::runtime::Rejection;
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    // Whichever of Claude Code's answer to the Stop, the turn's end and
+    // Claude Code's own record of the stop comes first, whether more of the
+    // stopped turn streams or a first Stop is refused before the retry's
+    // answer, and whether it still holds the message.
+    let orders: [&[&str]; 7] = [
+        &["answer", "result"],
+        &["result", "answer"],
+        &["record", "answer", "result"],
+        &["record", "result", "answer"],
+        &["answer", "record", "result"],
+        &["record", "start", "answer", "result"],
+        &["record", "refused", "answer", "result"],
+    ];
+    for (order, keeps) in orders
+        .into_iter()
+        .flat_map(|order| [(order, false), (order, true)])
+    {
+        let case = format!("{order:?}, kept {keeps}");
+        let mut adapter = Claude {
+            ready: true,
+            busy: true,
+            async_input: true,
+            ..Default::default()
+        };
+        adapter.started_generation = Some(adapter.attention_generation);
         adapter.confirmed_start_generation = Some(adapter.attention_generation);
         let id = adapter
             .courier_steer(Command::Prompt {
@@ -3458,19 +3681,41 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
         adapter.receive(lifecycle(&id, "queued")).unwrap();
         assert_eq!(adapter.take_courier_steer(), None);
         let stop = adapter.command(Command::Interrupt).unwrap();
-        let request = stop.writes[0]["request_id"].clone();
+        let first = stop.writes[0]["request_id"].clone();
+        let request = if order.contains(&"refused") {
+            adapter.command(Command::Interrupt).unwrap().writes[0]["request_id"].clone()
+        } else {
+            first.clone()
+        };
         let still_queued = if keeps { json!([id]) } else { json!([]) };
         let answer = json!({"type":"control_response","response":{"subtype":"success",
             "request_id":request,"response":{"still_queued":still_queued}}});
+        let refused = json!({"type":"control_response","response":{"subtype":"error",
+            "request_id":first,"error":"not yet"}});
         let result = json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"});
+        let record = stop_record_frame("stop-record", "[Request interrupted by user]");
+        let start = stream(json!({"type":"message_start","message":{"id":"stopped-text"}}));
         let mut events = Vec::new();
-        for frame in if answer_first {
-            [answer, result]
-        } else {
-            [result, answer]
-        } {
+        for name in order {
+            let frame = match *name {
+                "answer" => answer.clone(),
+                "result" => result.clone(),
+                "refused" => refused.clone(),
+                "start" => start.clone(),
+                _ => record.clone(),
+            };
             events.extend(adapter.receive(frame).unwrap().events);
         }
+        // The stop is shown once, in the conversation as the frames leave it.
+        let items = transcript_order(&events);
+        let notices = items
+            .iter()
+            .filter(|item| {
+                matches!(&item.content,
+                ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE)
+            })
+            .count();
+        assert_eq!(notices, 1, "{case}: {events:?}");
         assert_eq!(adapter.busy, keeps, "{case}");
         // One Claude Code no longer holds left its queue for the stopped
         // turn: the courier counts it delivered now, unconfirmed, rather
@@ -3491,15 +3736,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             // The stopped turn took it in, so the conversation shows it, ahead
             // of the notice that the turn stopped.
             assert!(shown(&events), "{case}: {events:?}");
-            let items: Vec<_> = events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Item(item) => Some(item),
-                    _ => None,
-                })
-                .collect();
-            let position =
-                |wanted: &dyn Fn(&Item) -> bool| items.iter().position(|item| wanted(item));
+            let position = |wanted: &dyn Fn(&Item) -> bool| items.iter().position(wanted);
             let message = position(
                 &|item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes")),
             );
