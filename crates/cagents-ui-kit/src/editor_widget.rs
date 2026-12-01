@@ -1149,8 +1149,10 @@ where
     // The canvas the last layout shaped: the widest of the measured lines and
     // the viewport at the current offset.
     canvas_width: f32,
-    // The widest line any layout has shaped, caret included. The viewport is
-    // kept out of it, so a pane that was once wider leaves no overflow behind.
+    // The widest line any layout has shaped, plus one caret width past the
+    // line. The viewport is kept out of it, so a pane that was once wider
+    // leaves no overflow behind. It is measured again from scratch when the
+    // font, its size or the wrapping changes, since those change every width.
     line_width: f32,
     wrapping: Wrapping,
 }
@@ -2072,6 +2074,13 @@ where
             internal.reveal_horizontal = false;
         }
         internal.wrapping = self.wrapping;
+        let font = self.font.unwrap_or_else(|| renderer.default_font());
+        let size = self.text_size.unwrap_or_else(|| renderer.default_size());
+        if internal.layout.as_ref().is_some_and(|layout| {
+            layout.font != font || layout.size != size || layout.wrapping != self.wrapping
+        }) {
+            internal.line_width = 0.0;
+        }
         let mut canvas = viewport;
         if unwrapped {
             canvas.width = internal
@@ -2080,8 +2089,8 @@ where
         }
         internal.layout = Some(EditorLayout {
             bounds: canvas,
-            font: self.font.unwrap_or_else(|| renderer.default_font()),
-            size: self.text_size.unwrap_or_else(|| renderer.default_size()),
+            font,
+            size,
             line_height: self.line_height,
             wrapping: self.wrapping,
         });
@@ -2110,8 +2119,9 @@ where
             });
         }
         if unwrapped {
-            // Grow only for newly visited wider lines; never scan/shape the
-            // document's unvisited prefix or copy its text to measure it.
+            // The remembered line width grows only for newly shaped wider
+            // lines; never scan/shape the document's unvisited prefix or copy
+            // its text to measure it.
             let width = internal
                 .editor
                 .buffer()
@@ -2119,8 +2129,16 @@ where
                 .map(|run| run.line_w + 1.0)
                 .fold(internal.line_width, f32::max);
             internal.line_width = width;
-            if width > canvas.width {
-                canvas.width = width;
+            // An editor that widened while scrolled right would otherwise keep
+            // its old offset as a range with nothing in it. A restored offset
+            // is kept for this layout, since it was taken over lines that may
+            // not be on screen yet.
+            if restored.is_none() {
+                internal.horizontal = internal.horizontal.min((width - viewport.width).max(0.0));
+            }
+            let fitted = width.max((viewport.width + internal.horizontal).min(f32::MAX));
+            if fitted != canvas.width {
+                canvas.width = fitted;
                 shape(&mut internal.editor, canvas);
             }
             if let Some(layout) = &mut internal.layout {
@@ -6088,6 +6106,32 @@ mod tests {
             (narrower - narrow - 100.0).abs() < 0.5,
             "the range is the line's overflow: {narrow} at 400, {narrower} at 300"
         );
+
+        // Scrolled to the end of that line, then widened: the range shrinks to
+        // what still overflows, and the offset with it.
+        let line = narrow + 400.0;
+        lay_out(&mut editor, &mut tree, 400.0);
+        let bounds = Rectangle::with_size(Size::new(400.0, 200.0));
+        assert!(editor.pan_horizontally(bounds, f32::MAX / 4.0));
+        assert!((content.0.borrow().horizontal - narrow).abs() < 0.5);
+        let wider = lay_out(&mut editor, &mut tree, line - 100.0).expect("100px still overflow");
+        assert!(
+            (wider - 100.0).abs() < 0.5,
+            "widening keeps only the real overflow, not the old offset: {wider}"
+        );
+        assert!((content.0.borrow().horizontal - wider).abs() < 0.5);
+        assert_eq!(lay_out(&mut editor, &mut tree, line + 100.0), None);
+        assert_eq!(content.0.borrow().horizontal, 0.0);
+
+        // A smaller font narrows every line, so the width measured at the
+        // larger one must not linger as overflow.
+        let content = Content::with_text(&format!("{}\n", "wide ".repeat(40)));
+        let mut editor = wheel_editor(&content, Wrapping::None);
+        let mut tree =
+            widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>);
+        assert!(lay_out(&mut editor, &mut tree, 1200.0).is_some());
+        let mut editor = editor.size(8.0);
+        assert_eq!(lay_out(&mut editor, &mut tree, 1200.0), None);
     }
 
     #[test]
