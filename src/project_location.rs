@@ -535,12 +535,27 @@ mod tests {
             &root,
             &["init", "--quiet", "--bare", "--template=", "mirror.git"],
         );
+        // A Git directory kept apart from its checkout names no folder of its
+        // own, so only the project's rows can show one (#5810).
+        let metadata = root.join("meta");
+        run(
+            &root,
+            &[
+                "init",
+                "--quiet",
+                "--template=",
+                "--separate-git-dir",
+                "meta",
+                "apart",
+            ],
+        );
 
         for (opened, folder) in [
             (main.clone(), &main),
             (main.join("src"), &main),
             (root.join("acme-api-fix"), &main),
             (bare.clone(), &bare),
+            (root.join("apart"), &metadata),
         ] {
             let key = discover(&opened).unwrap().key;
             assert_eq!(

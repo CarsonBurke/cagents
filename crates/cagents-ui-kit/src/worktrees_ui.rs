@@ -1620,19 +1620,26 @@ mod tests {
     }
 
     /// #5703: a Git project's key is its common Git directory. Its heading
-    /// names the folder a person opened, as its Copy path item does through
-    /// the same [`SidebarProject::folder`], and a bare repository, which has
-    /// no checkout, keeps its own path.
+    /// names the folder a person opened, and a bare repository, which has no
+    /// checkout, keeps its own path. The project menu's Copy path item names
+    /// the same [`SidebarProject::folder`]; this renders only the heading.
     #[test]
     fn a_project_is_shown_by_its_folder_not_its_git_directory() {
         use cosmic::iced::advanced::{layout, mouse, widget::Tree};
 
         let shortcuts = crate::settings::KeyboardShortcuts::default();
-        for (key, folder) in [
-            ("/src/acme-api/.git", "/src/acme-api"),
-            ("/src/mirror.git", "/src/mirror.git"),
+        // Git lists a bare repository itself as its first worktree.
+        for (key, first, folder) in [
+            ("/src/acme-api/.git", "/src/acme-api", "/src/acme-api"),
+            ("/src/mirror.git", "/src/mirror.git", "/src/mirror.git"),
         ] {
-            let mut entity = project("acme-api", vec![worktree("/src/acme-api", "main", 0)]);
+            let mut entity = project(
+                "acme-api",
+                vec![
+                    worktree(first, "main", 0),
+                    worktree("/src/acme-api-fix", "fix", 0),
+                ],
+            );
             entity.repository = key.into();
             assert_eq!(entity.folder(), std::path::Path::new(folder));
             let projects = [entity];
