@@ -291,7 +291,7 @@ width×height+left+top in its pixels:
 | `compare-claude-terminal` | The same chat switched to its terminal, cropped like the chat so the frame keeps its height | 1330x1856+522+90 |
 | `compare-claude-chat-mobile` | The chat, scrolled to its prompt, with the sidebar collapsed to its rail and the window narrowed by `scripts/native-evidence nested niri msg action set-column-width 534` | 840x1850+100+90 |
 | `compare-claude-terminal-mobile` | Its terminal in the same narrowed window. Capture each chat before its terminal: a pane switched to its terminal can't switch back in the fixture | 840x1850+100+90 |
-| `worktrees-pane` | The Worktrees pane (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) beside feat-webhook-retries' source control | 1530x1858+1652+90 |
+| `worktrees-pane` | The Worktrees pane (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) beside feat-webhook-retries' chat: acme-api's checkouts, from the pane's left edge | 1330x1320+1852+90 |
 | `cli` | After `tests/fixtures/website-scene.sh cli`, a terminal in acme-api after `cagents ls` and `cagents agent spawn --provider claude --worktree . --wait "Fix the token refresh race, then run the auth tests"`, run in `env PS1='$ ' bash --norc` | 2310x1420+104+142 |
 | `devices` | The status bar's device menu open, listing the scene's build-server | 780x390+2420+1610 |
 | `account-picker` | A new chat in feat-webhook-retries with its account picker open (<kbd>Ctrl</kbd>+<kbd>A</kbd>) | 1248x460+1852+1480 |
