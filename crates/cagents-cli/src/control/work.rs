@@ -597,8 +597,8 @@ fn board_json(
 /// and then `branch` names the branch it has. `base` appears only where it
 /// is not the project's. Its pull request carries its number, title, state
 /// unless open, check outcome and review, and `unpushed` when the local
-/// head is not in it; its sessions their ID and state. `active_at` is in
-/// Unix seconds.
+/// head is not in it; its sessions their ID and state, which a terminal
+/// with no observed agent does not have. `active_at` is in Unix seconds.
 fn card_json(item: &Item, project_base: Option<&str>, detail: Detail) -> Value {
     let card = match &item.key {
         ItemKey::Branch(identity) if cagents::work::branch_name(identity).to_str().is_none() => {
@@ -632,7 +632,12 @@ fn card_json(item: &Item, project_base: Option<&str>, detail: Detail) -> Value {
     let sessions: Vec<Value> = item
         .sessions
         .iter()
-        .map(|session| json!({ "id": session.id, "state": word(session.state) }))
+        .map(|session| {
+            Row::new(detail)
+                .put("id", session.id)
+                .put("state", session.state.observed(session.provider).map(word))
+                .into_value()
+        })
         .collect();
     Row::new(detail)
         .put("card", &card)
@@ -1006,27 +1011,43 @@ fn row(item: &Item, root: Option<&Path>, now_ms: u64) -> [String; 9] {
 }
 
 /// A card's sessions counted by what they are doing, busiest first:
-/// "2 working, 3 idle". `cagents ls` lists them.
+/// "2 working, 3 idle", then terminals with no observed agent, which have
+/// no state: "1 shell". `cagents ls` lists them.
 fn sessions(sessions: &[cagents::work::Session]) -> String {
     use cagents::agent::ActivityState;
+    let count = |of: fn(Option<ActivityState>) -> bool| {
+        sessions
+            .iter()
+            .filter(|session| of(session.state.observed(session.provider)))
+            .count()
+    };
     let counts = [
-        (ActivityState::Working, "working"),
-        (ActivityState::Waiting, "waiting"),
-        (ActivityState::Idle, "idle"),
-        (ActivityState::Unknown, "running"),
+        (
+            count(|state| state == Some(ActivityState::Working)),
+            "working",
+            "working",
+        ),
+        // Every kind of wait counts as waiting.
+        (
+            count(|state| state.is_some_and(ActivityState::waits_on_user)),
+            "waiting",
+            "waiting",
+        ),
+        (
+            count(|state| state == Some(ActivityState::Idle)),
+            "idle",
+            "idle",
+        ),
+        (
+            count(|state| state == Some(ActivityState::Unknown)),
+            "running",
+            "running",
+        ),
+        (count(|state| state.is_none()), "shell", "shells"),
     ]
     .into_iter()
-    .filter_map(|(state, label)| {
-        // Every kind of wait counts as waiting.
-        let count = sessions
-            .iter()
-            .filter(|session| {
-                session.state == state
-                    || state == ActivityState::Waiting && session.state.waits_on_user()
-            })
-            .count();
-        (count > 0).then(|| format!("{count} {label}"))
-    })
+    .filter(|(count, ..)| *count > 0)
+    .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
     .collect::<Vec<_>>();
     if counts.is_empty() {
         "-".into()
@@ -1250,6 +1271,42 @@ mod tests {
                 session(Working),
             ]),
             "2 working, 1 waiting, 2 idle, 1 running"
+        );
+    }
+
+    /// #5706: a terminal with no observed agent has no state, so a card
+    /// counts it as a shell rather than as a session running unseen.
+    #[test]
+    fn a_cards_shells_are_counted_apart_from_its_agents() {
+        use cagents::agent::ActivityState::{Unknown, Working};
+        let session = |provider, state| Session {
+            id: cagents::model::TerminalId::new(),
+            provider,
+            title: None,
+            state,
+        };
+        let shell = || session(None, Unknown);
+        let claude = Some(cagents::agent::Provider::Claude);
+        assert_eq!(sessions(&[shell()]), "1 shell");
+        assert_eq!(
+            sessions(&[
+                shell(),
+                session(claude, Working),
+                shell(),
+                session(claude, Unknown)
+            ]),
+            "1 working, 1 running, 2 shells"
+        );
+        let mut card = item();
+        card.sessions = vec![shell(), session(claude, Unknown)];
+        let [shell, agent] = [0, 1].map(|index| card.sessions[index].id);
+        assert_eq!(
+            card_json(&card, None, Detail::Sparse)["sessions"],
+            json!([{"id": shell}, {"id": agent, "state": "unknown"}])
+        );
+        assert_eq!(
+            card_json(&card, None, Detail::Complete)["sessions"],
+            json!([{"id": shell, "state": null}, {"id": agent, "state": "unknown"}])
         );
     }
 

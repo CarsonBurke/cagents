@@ -6114,7 +6114,7 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     );
     // The fixture has no usage reading to date the reset by.
     assert_eq!(limit.resets_at, None);
-    assert_eq!(member.state_label(), "limited");
+    assert_eq!(member.state_label(), Some("limited"));
     // The read older CLIs make keeps its layout and reports no limit.
     let Reply::Directory(directory) = process(
         &host,

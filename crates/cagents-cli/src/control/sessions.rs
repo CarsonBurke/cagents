@@ -299,7 +299,8 @@ pub(super) fn listing_json<'a>(
 /// A listed session as `--json` reports it, with only the facts it has.
 /// `relation` is `me`, `parent` or `child`, and left out for a peer.
 /// `surface` is left out for a chat. `state` is the one a listing shows:
-/// `exited` or `limited` outrank the provider's last activity. `project`
+/// `exited` or `limited` outrank the provider's last activity, and a live
+/// terminal with no observed agent has none. `project`
 /// is the open project's name, `worktree` the checkout containing
 /// `directory` where that is not `directory` itself, and `account` the ID
 /// the listing's `accounts` describe. `channel` is left out where the
@@ -610,7 +611,7 @@ fn members_human(members: &Members, program: &str, now: u64) -> String {
 /// One listed session, with what a member view adds to it.
 pub(super) struct Row<'a> {
     entry: &'a Entry,
-    state: &'static str,
+    state: Option<&'static str>,
     failure: Option<&'a str>,
     active_at: Option<u64>,
     limit: Option<&'a UsageLimit>,
@@ -699,7 +700,7 @@ pub(super) fn list_human<'a>(
                         .provider
                         .map_or("shell", |p| p.executable())
                         .into(),
-                    row.state.into(),
+                    row.state.unwrap_or("-").into(),
                     row.account
                         .map(|account| names.name(&account.id))
                         .unwrap_or_default(),
@@ -1795,31 +1796,147 @@ pub(super) mod tests {
         );
     }
 
+    /// A plain shell, as the caller or the owner of an agent. Every field
+    /// but its ID, relation and surface is cleared.
+    fn shell(id: &str, relation: Relation) -> Entry {
+        let id = id.parse().unwrap();
+        Entry {
+            id,
+            provider: None,
+            surface: Surface::Terminal,
+            state: ActivityState::Unknown,
+            relation,
+            delegation: None,
+            title: None,
+            directory: None,
+            worktree: None,
+            project: None,
+            project_name: None,
+            view_scope: None,
+            lineage: Lineage(id),
+            ..entry()
+        }
+    }
+
     #[test]
     fn readable_sessions_empty_and_plain_shell_rows_are_explicit() {
         assert_eq!(
             list_human(std::iter::empty(), None, None, 0),
             "No live sessions"
         );
-        let mut entry = entry();
-        entry.provider = None;
-        entry.surface = Surface::Terminal;
-        entry.state = ActivityState::Unknown;
-        entry.relation = Relation::Myself;
-        entry.delegation = None;
-        entry.title = None;
-        entry.directory = None;
-        entry.worktree = None;
-        entry.project = None;
-        entry.project_name = None;
-        entry.view_scope = None;
-        entry.lineage = Lineage(entry.id);
-        let member = live(entry);
+        // #5706: a terminal with no observed agent has no state, so a
+        // listing of only the calling shell has no STATE column.
+        let caller = live(shell(
+            "00000000-0000-4000-8000-000000000001",
+            Relation::Myself,
+        ));
         assert_eq!(
-            list_human(std::iter::once(Row::from(&member)), None, None, 0),
-            "SESSION                               PROVIDER  STATE    CONTEXT\n\
-             00000000-0000-4000-8000-000000000001  shell     unknown  me"
+            list_human(std::iter::once(Row::from(&caller)), None, None, 0),
+            "SESSION                               PROVIDER  CONTEXT\n\
+             00000000-0000-4000-8000-000000000001  shell     me"
         );
+    }
+
+    /// The calling shell, the shell that owns an agent, and an agent of
+    /// that shell whose provider has not said what it is doing.
+    fn shell_and_agent() -> [Member; 3] {
+        let caller = live(shell(
+            "00000000-0000-4000-8000-000000000011",
+            Relation::Myself,
+        ));
+        let parent = live(shell(
+            "00000000-0000-4000-8000-000000000012",
+            Relation::Parent,
+        ));
+        let agent = live(Entry {
+            id: "7c0fba49-0000-4000-8000-000000000001".parse().unwrap(),
+            state: ActivityState::Unknown,
+            relation: Relation::Peer,
+            delegation: None,
+            title: None,
+            view_scope: None,
+            directory: None,
+            project: None,
+            project_name: None,
+            ..entry()
+        });
+        [caller, parent, agent]
+    }
+
+    /// #5706: beside agents, a live shell's STATE is `-` rather than
+    /// "unknown", which is kept for an agent whose provider has not said
+    /// what it is doing. An exited shell still says so.
+    #[test]
+    fn a_shells_state_is_blank_beside_agents() {
+        let [caller, mut parent, agent] = shell_and_agent();
+        let rows = |parent: &Member| {
+            list_human(
+                [&caller, parent, &agent].into_iter().map(Row::from),
+                None,
+                None,
+                0,
+            )
+        };
+        assert_eq!(
+            rows(&parent),
+            "SESSION                               PROVIDER  STATE    CONTEXT\n\
+             00000000-0000-4000-8000-000000000011  shell     -        me\n\
+             00000000-0000-4000-8000-000000000012  shell     -        my parent\n\
+             7c0fba49                              claude    unknown"
+        );
+        parent.exited = true;
+        assert_eq!(
+            rows(&parent).lines().nth(2).unwrap(),
+            "00000000-0000-4000-8000-000000000012  shell     exited   my parent"
+        );
+    }
+
+    /// #5706: `--json` leaves out a state a shell does not have, and
+    /// `--fields` states it as null, as with any other field a row lacks.
+    #[test]
+    fn a_shells_json_row_has_no_state() {
+        let [caller, mut parent, agent] = shell_and_agent();
+        parent.exited = true;
+        assert_eq!(
+            session_row(&caller, None, Detail::Sparse, 0),
+            json!({
+                "id": "00000000-0000-4000-8000-000000000011",
+                "relation": "me",
+                "surface": "terminal",
+            })
+        );
+        assert_eq!(
+            listing_json(
+                json!({}),
+                [&caller, &parent, &agent],
+                None,
+                &["state".into()],
+                0
+            ),
+            json!({"sessions": [
+                {"state": null},
+                {"state": "exited"},
+                {"state": "unknown"},
+            ]})
+        );
+    }
+
+    /// The caller's row says `me` whether or not an agent was observed in
+    /// it: a terminal with none may still run one.
+    #[test]
+    fn the_callers_row_is_me() {
+        let [caller, ..] = shell_and_agent();
+        let agent = live(Entry {
+            relation: Relation::Myself,
+            delegation: None,
+            title: None,
+            view_scope: None,
+            directory: None,
+            ..entry()
+        });
+        for me in [&caller, &agent] {
+            assert_eq!(context(&Row::from(me), 8, false, None, 0), "me");
+        }
     }
 
     /// Of a run that is not the caller's, only one that needs attention is
