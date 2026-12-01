@@ -9,21 +9,26 @@ use std::path::{Path, PathBuf};
 
 const CHILD: &str = "CAGENTS_ACCOUNT_ISOLATION_TEST";
 
-/// A stand-in for the provider CLI: it records the home it was pointed at and
-/// the account selection it was told of, then does what a CLI refreshing its
-/// login does - rewrites the login kept in that home. A start on the wrong
-/// home therefore shows twice: in the record, and as a login carried into a
-/// home it does not belong to.
+/// A stand-in for the provider CLI: it notes the account selection it was
+/// told of, does what a CLI refreshing its login does - rewrites the login
+/// kept in that home - and then records the home it was pointed at. A start
+/// on the wrong home therefore shows twice: in the record, and as a login
+/// carried into a home it does not belong to. Recording last means a start
+/// seen in the record has finished with its home, so the next start on that
+/// home cannot read the login while this one rewrites it.
 fn install_provider(program: &Path, record: &Path) {
     std::fs::write(
         program,
         format!(
             "#!/bin/sh\n\
-             printf '%s\\n' \"${{CODEX_HOME-unset}}\" >> '{record}'\n\
              home=\"${{CODEX_HOME:-$HOME/.codex}}\"\n\
              printf '%s' \"${{CAGENTS_ACCOUNT_HOMES-}}\" > \"$home/selected\"\n\
-             read -r login < \"$home/login\" || exit 3\n\
-             printf '%s+renewed\\n' \"$login\" > \"$home/login\"\n",
+             status=0\n\
+             if read -r login < \"$home/login\"; then\n\
+             printf '%s+renewed\\n' \"$login\" > \"$home/login\"\n\
+             else status=3; fi\n\
+             printf '%s\\n' \"${{CODEX_HOME-unset}}\" >> '{record}'\n\
+             exit \"$status\"\n",
             record = record.display()
         ),
     )
