@@ -3559,6 +3559,8 @@ mod tests {
 
         fixture.actor.set_state("steerable");
         assert_eq!(fixture.pass(), None);
+        // A pass hands the steer over without waiting for its answer.
+        await_answers(&fixture);
         let steered = fixture.actor.steered_texts();
         assert_eq!(steered, [FramedPrompt::batch(&fixture.messages, 0).text]);
         assert_eq!(fixture.actor.prompt_count(), 0, "no turn of its own");
@@ -3577,6 +3579,7 @@ mod tests {
         ));
         assert_eq!(fixture.states(), fixture.all(State::Delivered));
         fixture.pass();
+        await_answers(&fixture);
         assert_eq!(fixture.actor.steered_texts().len(), 1, "nothing twice");
         fixture.actor.close();
     }
@@ -3811,6 +3814,7 @@ mod tests {
         assert_eq!(fixture.states(), fixture.all(State::Pending));
         fixture.hold_followups(false);
         fixture.pass();
+        await_answers(&fixture);
         assert_eq!(fixture.actor.steered_texts().len(), 1);
         assert_eq!(fixture.states(), fixture.all(State::Delivered));
         fixture.actor.close();
