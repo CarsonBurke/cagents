@@ -3526,7 +3526,7 @@ impl Registry {
     /// uncertain outcome rather than authorizing another delivery of effects.
     #[cfg(test)]
     pub(crate) fn interrupt_unproven_agent_runs(&mut self, now_ms: u64) -> Result<(), String> {
-        self.interrupt_unproven_agent_runs_except(now_ms, &[])
+        self.interrupt_unproven_agent_runs_except(now_ms, &Retained::default())
     }
 
     /// Only authenticated retained helpers supply these exact run/session pairs.
@@ -3534,7 +3534,7 @@ impl Registry {
     pub(in crate::host) fn interrupt_unproven_agent_runs_except(
         &mut self,
         now_ms: u64,
-        retained: &[(RunId, HostedSession)],
+        retained: &Retained,
     ) -> Result<(), String> {
         let records = self
             .db
@@ -3549,12 +3549,19 @@ impl Registry {
         for record in records {
             let run: Run = decode(&record)?;
             let agent = self.agent(run.agent)?;
-            if !agent.closed && retained.iter().any(|(id, source)| {
-                *id == run.id && agent.session.as_ref() == Some(source)
-                    && matches!(source, HostedSession::Chat(chat) if
-                        matches!(chat.native_continuity, crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 })
-                        && chat.has_valid_native_continuity())
-            }) {
+            let retained_actor = agent.session.as_ref().filter(|source| {
+                matches!(source, HostedSession::Chat(chat) if
+                    matches!(chat.native_continuity, crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 })
+                    && chat.has_valid_native_continuity())
+            });
+            if !agent.closed
+                && retained_actor.is_some_and(|source| {
+                    retained
+                        .runs
+                        .iter()
+                        .any(|(id, held)| *id == run.id && held == source)
+                })
+            {
                 continue;
             }
             // A run a confirmed update stopped ended because of the update,
@@ -3564,7 +3571,8 @@ impl Registry {
             // So does one sent to carry on such a turn before it started:
             // it is sent again, unless its owner interrupted it meanwhile.
             // One the update stopped before its provider started it goes
-            // back to the queue, to be sent after the update.
+            // back to the queue, to be sent after the update, unless a
+            // retained helper this daemon did not adopt may already have it.
             let suspension = update_suspension(&self.db, run.id)?;
             if suspension == Some(UpdateSuspension::Stopped)
                 || run.state == State::Accepted && resumes_after_update(&self.db, run.id)?
@@ -3577,7 +3585,10 @@ impl Registry {
                         result: ResultSummary::default(),
                     },
                     now_ms,
-                    Settler::Lost,
+                    Settler::Lost {
+                        requeue: retained_actor
+                            .is_none_or(|source| retained.actors.contains(source)),
+                    },
                 )?;
                 continue;
             }
@@ -3693,7 +3704,23 @@ enum Settler {
     /// A daemon that serves after the last one was lost, settling a run it
     /// left that the update stopped or that was carrying on such a turn. It
     /// is no report of the provider's, so nothing reads it as a late one.
-    Lost,
+    /// `requeue` is false when the run's conversation is a retained helper
+    /// that this daemon did not adopt: that helper may have taken a prompt
+    /// its provider never reported starting, so the prompt is not sent
+    /// again.
+    Lost { requeue: bool },
+}
+
+/// What the retained helpers a starting daemon adopted hold, as their
+/// journals and attachments say.
+#[derive(Debug, Default)]
+pub(in crate::host) struct Retained {
+    /// Each run a helper owns, once for each descriptor its conversation goes
+    /// by.
+    pub runs: Vec<(RunId, HostedSession)>,
+    /// Each descriptor an adopted helper's conversation goes by, whether or
+    /// not it owns a run.
+    pub actors: Vec<HostedSession>,
 }
 
 /// A retained actor's semantic cursor and run transition share this
@@ -3758,7 +3785,7 @@ fn advance_agent_run_in(
             let suspension = update_suspension(tx, id)?;
             let carrying_on = run.state == State::Accepted && resumes_after_update(tx, id)?;
             let forgone = continuation_forgone(tx, id)?;
-            let reported = matches!(settler, Settler::Provider | Settler::Lost);
+            let reported = matches!(settler, Settler::Provider | Settler::Lost { .. });
             // The turn a confirmed update stopped goes on after the update,
             // where it can, as this same run, as does one sent to carry on
             // such a turn whose provider was lost before it started.
@@ -3779,8 +3806,10 @@ fn advance_agent_run_in(
             // only if the daemon was lost between that write and recording
             // the start; leaving it ended would lose it, and a message with
             // it, without anyone asked to look. One its owner interrupted
-            // stays stopped.
-            if settler == Settler::Lost
+            // stays stopped, as does one whose retained helper the next
+            // daemon could not adopt: that helper may have taken it, so it
+            // ends unconfirmed rather than going twice.
+            if settler == (Settler::Lost { requeue: true })
                 && state == State::Interrupted
                 && run.state == State::Accepted
                 && run.provider_key.is_none()
@@ -5442,7 +5471,13 @@ mod tests {
                 _ => unreachable!(),
             }
             registry
-                .interrupt_unproven_agent_runs_except(2, &[(run, retained)])
+                .interrupt_unproven_agent_runs_except(
+                    2,
+                    &Retained {
+                        runs: vec![(run, retained.clone())],
+                        actors: vec![retained],
+                    },
+                )
                 .unwrap();
             assert_eq!(
                 registry.agent_run(accepted.run.id).unwrap().state,
@@ -9213,6 +9248,65 @@ mod tests {
         // A later daemon finds it as any queued run.
         registry.interrupt_unproven_agent_runs(15).unwrap();
         assert_eq!(registry.agent_run(head.run.id).unwrap(), requeued);
+    }
+
+    /// A run an update stopped before its provider reported starting it,
+    /// in a conversation whose retained helper may have taken its prompt,
+    /// goes back to its queue only when the next daemon adopted that helper,
+    /// which then owns it if it took it. One whose helper the next daemon
+    /// could not adopt ends unconfirmed instead of going twice, and the
+    /// queue behind it goes on.
+    #[test]
+    fn a_run_whose_retained_helper_was_not_adopted_is_not_sent_again() {
+        for adopted in [false, true] {
+            let (mut registry, _directory, spawn) = fixture();
+            let head = registry.submit_agent(&Origin::User, &spawn, 10).unwrap();
+            let agent = head.agent.id;
+            let queued = registry
+                .submit_agent(&Origin::User, &follow_up(agent, "behind"), 11)
+                .unwrap();
+            let mut retained = source();
+            let HostedSession::Chat(chat) = &mut retained else {
+                unreachable!()
+            };
+            chat.native_continuity =
+                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+            assert!(chat.has_valid_native_continuity());
+            assert!(registry.claim_agent_dispatch(&head, 12).unwrap());
+            registry.bind_agent(agent, None, retained.clone()).unwrap();
+            assert_eq!(
+                registry.mark_update_suspension(agent, 13).unwrap(),
+                Some(head.run.id)
+            );
+
+            // The adopted helper owns no run: it never took the prompt.
+            let adoption = Retained {
+                runs: Vec::new(),
+                actors: if adopted { vec![retained] } else { Vec::new() },
+            };
+            registry
+                .interrupt_unproven_agent_runs_except(14, &adoption)
+                .unwrap();
+            let run = registry.agent_run(head.run.id).unwrap();
+            if adopted {
+                assert_eq!(run.state, State::Accepted, "{run:?}");
+                assert!(registry.agent_run_is_queued(head.run.id).unwrap());
+                assert_eq!(
+                    registry.run_ahead_of(queued.run.id).unwrap(),
+                    Some(head.run.id)
+                );
+            } else {
+                assert_eq!(run.state, State::Cancelled, "{run:?}");
+                assert_eq!(
+                    run.result.diagnostic.as_deref(),
+                    Some(STOPPED_FOR_UPDATE_UNCONFIRMED)
+                );
+                assert!(!registry.agent_run_is_queued(head.run.id).unwrap());
+                assert_eq!(registry.run_ahead_of(queued.run.id).unwrap(), None);
+            }
+            assert!(registry.agent_run_is_queued(queued.run.id).unwrap());
+            assert!(!registry.agent_has_unverified_run(agent).unwrap());
+        }
     }
 
     /// Its owner interrupted the agent, and with it a run an update stopped
