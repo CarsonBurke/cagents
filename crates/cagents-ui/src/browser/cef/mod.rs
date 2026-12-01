@@ -37,8 +37,8 @@ use crate::{browser_agent::devtools::Notice, model::BrowserId};
 
 use super::{
     AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
-    BrowserRestoreState, DelegateRequest, DelegateRequestId, DocumentArrival, InputMethodState,
-    PhysicalViewport, SurfacePlacement,
+    BrowserRestoreState, ContextMenuCommand, DelegateRequest, DelegateRequestId, DocumentArrival,
+    InputMethodState, PhysicalViewport, SurfacePlacement,
     fallback::WaylandSubsurfaceFactory,
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
@@ -567,6 +567,16 @@ impl Client {
             }
             // Chromium shows a page's file dialogs itself.
             Command::FilePickerResult { .. } => {}
+            Command::ContextMenu { id, command } => {
+                let command = match command {
+                    ContextMenuCommand::Copy => wire::MenuCommand::Copy,
+                    ContextMenuCommand::Cut => wire::MenuCommand::Cut,
+                    ContextMenuCommand::Paste => wire::MenuCommand::Paste,
+                    ContextMenuCommand::SelectAll => wire::MenuCommand::SelectAll,
+                    ContextMenuCommand::Dismiss => wire::MenuCommand::Dismiss,
+                };
+                self.send(index, |pane| Request::ContextMenu { pane, id, command });
+            }
         }
     }
 
@@ -1037,6 +1047,38 @@ impl Client {
                     paste = Some(id);
                 }
             }
+            // An agent's pane offers the person nothing to choose; its
+            // host asks for no menu either.
+            Event::ContextMenu { .. } if card.driven => {}
+            Event::ContextMenu {
+                id,
+                x,
+                y,
+                link,
+                image,
+                selection,
+                editable,
+                edit,
+                ..
+            } => {
+                // An address cut short is no address to open or copy.
+                let address = |url: Option<String>| {
+                    url.filter(|url| !wire::clipped(url, wire::MAX_MENU_URL))
+                        .and_then(|url| Url::parse(&url).ok())
+                };
+                card.events
+                    .semantic(BrowserEvent::ContextMenu(super::ContextMenu {
+                        id,
+                        at: menu_point(&card.placement, card.restore.scale_factor, x, y),
+                        link: address(link),
+                        image: address(image),
+                        selection,
+                        editable,
+                        can_copy: edit.copy,
+                        can_cut: edit.cut,
+                        can_select_all: edit.select_all,
+                    }));
+            }
             Event::Popup { url, .. } => {
                 let url = url.and_then(|url| Url::parse(&url).ok());
                 card.events
@@ -1291,6 +1333,35 @@ fn attach(text: String) -> std::io::Result<(String, Vec<OwnedFd>)> {
     Ok((String::new(), vec![fd]))
 }
 
+/// Where a point `x`, `y` of a pane's view, in physical pixels, is in the
+/// window, in logical pixels: within the part of the view shown, so a menu
+/// asked for at its edge opens beside what the person sees.
+fn menu_point(placement: &SurfacePlacement, scale: f32, x: u32, y: u32) -> (f32, f32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let along = |point: u32, source: u32, logical: i32, extent: i32| {
+        let offset = (point as f32 - source as f32) / scale;
+        logical as f32 + offset.clamp(0.0, extent.max(0) as f32)
+    };
+    (
+        along(
+            x,
+            placement.source_x,
+            placement.logical_x,
+            placement.logical_width,
+        ),
+        along(
+            y,
+            placement.source_y,
+            placement.logical_y,
+            placement.logical_height,
+        ),
+    )
+}
+
 fn size(viewport: PhysicalViewport) -> wire::Size {
     wire::Size::new(viewport.width, viewport.height)
 }
@@ -1320,6 +1391,23 @@ fn released_profiles<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_menu_opens_where_the_page_was_clicked_in_the_window() {
+        let placement = super::SurfacePlacement {
+            logical_x: 300,
+            logical_y: 80,
+            logical_width: 800,
+            logical_height: 600,
+            source_x: 0,
+            source_y: 150,
+            source_width: 1600,
+            source_height: 1200,
+        };
+        assert_eq!(super::menu_point(&placement, 2.0, 200, 350), (400.0, 180.0));
+        // A point scrolled out of what is shown opens at its edge.
+        assert_eq!(super::menu_point(&placement, 2.0, 4000, 0), (1100.0, 80.0));
+    }
+
     use super::*;
 
     #[test]

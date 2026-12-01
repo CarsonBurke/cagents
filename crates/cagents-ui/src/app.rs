@@ -5,6 +5,8 @@ mod automation_ui;
 mod branch_ui;
 #[cfg(feature = "integrated-browser")]
 mod browser_import_ui;
+#[cfg(feature = "integrated-browser")]
+mod browser_menu;
 #[cfg(test)]
 mod channel_open_workload;
 mod channel_ui;
@@ -5549,6 +5551,8 @@ pub enum Message {
     FocusBrowserAddress(CardId),
     #[cfg(feature = "integrated-browser")]
     BrowserImport(browser_import_ui::Action),
+    #[cfg(feature = "integrated-browser")]
+    BrowserMenu(browser_menu::Action),
     BrowserAgent(browser_agents::Action),
     RetryCard(CardId),
     /// Enter pressed on an ended terminal's final screen.
@@ -6390,6 +6394,9 @@ pub struct Cagents {
     browser_teardowns: Vec<JoinHandle<()>>,
     #[cfg(feature = "integrated-browser")]
     browser_import: browser_import_ui::State,
+    /// The context menu open over a browser page, if any.
+    #[cfg(feature = "integrated-browser")]
+    browser_menu: browser_menu::State,
     terminal_teardowns: Vec<JoinHandle<()>>,
     #[cfg(feature = "integrated-browser")]
     browser_factory: Option<Arc<RawWaylandSubsurfaceFactory>>,
@@ -11379,6 +11386,11 @@ impl Cagents {
     /// palette's own field answers, a step with nowhere to go. Typing
     /// reaches those at input rate.
     fn key_event(&mut self, event: keyboard::Event, captured: bool) -> (Task<Message>, Projection) {
+        // An open page menu has every key until it closes.
+        #[cfg(feature = "integrated-browser")]
+        if let Some(task) = self.browser_menu_key(&event) {
+            return (task, Projection::Unchanged);
+        }
         // A held chord copies once, so its repeats must not cancel the
         // copy its first press started.
         if let keyboard::Event::KeyPressed {
@@ -13079,7 +13091,11 @@ impl Cagents {
                     browser.load_state = (!state.eq_ignore_ascii_case("complete")).then_some(state);
                 }
             }
-            BrowserEvent::DocumentStarted(arrival) => self.browser_document_started(id, arrival),
+            BrowserEvent::DocumentStarted(arrival) => {
+                tasks.push(self.browser_menu_document_started(id));
+                self.browser_document_started(id, arrival);
+            }
+            BrowserEvent::ContextMenu(menu) => tasks.push(self.open_browser_menu(id, menu)),
             BrowserEvent::FocusChanged(_) | BrowserEvent::TitleChanged(_) => {}
         }
         if durable_changed {
@@ -13553,7 +13569,7 @@ impl Cagents {
             // The page's native surface draws over the application, so an
             // inspector covering a narrow pane's content hides it.
             Some(CardRuntime::Browser(browser)) => {
-                let page = BrowserWidget::new(&browser.handle)
+                let page: Element<'_, Message> = BrowserWidget::new(&browser.handle)
                 // A document shown in the page's place covers it, so the
                 // page's native surface must not draw over the document.
                 .obscured(self.pane_content_inputs_blocked(id) || browser.document.is_some())
@@ -13575,7 +13591,11 @@ impl Cagents {
                 .on_error(move |error| Message::BrowserError {
                     card: id,
                     message: error.to_string(),
-                });
+                })
+                .into();
+                // The page's context menu is a popup of its own; a press in
+                // the window closes it, and only closes it on the page.
+                let page = crate::ui_controls::menu_anchor(page, self.browser_menu_close(id));
                 match &browser.document {
                     Some(document) => iced::widget::stack![
                         page,
@@ -13584,7 +13604,7 @@ impl Cagents {
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
-                    None => page.into(),
+                    None => page,
                 }
             }
             Some(CardRuntime::Repository(runtime)) => {
@@ -17683,6 +17703,8 @@ impl Application for Cagents {
             browser_teardowns: Vec::new(),
             #[cfg(feature = "integrated-browser")]
             browser_import: browser_import_ui::State::default(),
+            #[cfg(feature = "integrated-browser")]
+            browser_menu: browser_menu::State::default(),
             terminal_teardowns: Vec::new(),
             #[cfg(feature = "integrated-browser")]
             browser_factory: None,
@@ -18905,6 +18927,8 @@ impl Application for Cagents {
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
+        #[cfg(feature = "integrated-browser")]
+        let task = self.reconcile_browser_menu(task);
         let task = self.resume_deferred_update_review(task);
         let task = self.finish_update(
             task,
@@ -20222,6 +20246,8 @@ impl Cagents {
                 // libcosmic also reports auxiliary surface teardown here.
                 // Closing a popup must not begin main-window shutdown.
                 if self.core.main_window_id() != Some(window) {
+                    #[cfg(feature = "integrated-browser")]
+                    self.browser_menu_surface_closed(window);
                     return Task::none();
                 }
                 // libcosmic reports the closed window through this same
@@ -20846,6 +20872,8 @@ impl Cagents {
             }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserImport(action) => self.update_browser_import(action),
+            #[cfg(feature = "integrated-browser")]
+            Message::BrowserMenu(action) => self.update_browser_menu(action),
             Message::BrowserAgent(action) => self.update_browser_agent(action),
             #[cfg(feature = "integrated-browser")]
             Message::ClipboardRead {

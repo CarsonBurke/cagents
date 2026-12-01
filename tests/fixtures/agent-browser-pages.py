@@ -19,7 +19,8 @@ The page at /selection has text to select and a field to middle-click or
 drop it into, on the page and in a sandboxed frame, links to /doc.pdf,
 a PDF with a line of text to copy, and has a list to reorder by dragging,
 with a line that shows the drags the page saw: its list's, and any drop
-or drag from elsewhere.
+or drag from elsewhere. Beside the list, for context menus, are an image
+(/image.svg) and an area whose page cancels its context menu.
 The page at /framed shows the page at /inner on the server's other name, a
 site of its own, in a frame; /framed?plant shows /inner?plant, which
 registers the service worker at /sw.js in that frame and says so in the
@@ -91,7 +92,8 @@ reached.addEventListener("load", () => reached.contentDocument.body.dataset.reac
 
 # Text to select and fields to paste or drop it into: on the page, and in a
 # sandboxed frame that runs no scripts. The PDF at /doc.pdf has a line of its
-# own to select and copy.
+# own to select and copy. An image and an area that keeps its context menu to
+# itself follow the PDF's link, so the points above them stay where they were.
 SELECTION_PAGE = f"""<!doctype html>
 <html><head><title>Selection</title></head>
 <body style="font: 22px sans-serif; margin: 16px">
@@ -102,6 +104,12 @@ placeholder="Middle-click or drop here"></textarea>
 <iframe sandbox style="width: 92%; height: 130px; border: 3px solid #b55"
 srcdoc="{html.escape(FRAME_FIELDS.format(text="Selected in the sandboxed frame"))}"></iframe>
 <p><a href="/doc.pdf">Open the PDF</a></p>
+<div style="float: right; width: 40%">
+<p style="margin: 0"><img src="/image.svg" alt="A picture" width="160" height="60"></p>
+<div oncontextmenu="event.preventDefault(); this.textContent = 'This area cancelled its menu'"
+style="margin-top: 12px; padding: 12px; background: #eee">
+This area keeps its context menu to itself</div>
+</div>
 <p style="margin: 0 0 4px">Drag to reorder</p>
 <ol id="list" style="margin: 0; padding-left: 40px; line-height: 34px">
 <li draggable="true">Alpha</li><li draggable="true">Beta</li><li draggable="true">Gamma</li>
@@ -160,6 +168,13 @@ document.addEventListener("drop", event => {
 });
 </script>
 </body></html>
+"""
+
+# The picture /selection shows.
+IMAGE = """<svg xmlns="http://www.w3.org/2000/svg" width="160" height="60">
+<rect width="160" height="60" rx="8" fill="#3a7"/>
+<text x="80" y="38" font-family="sans-serif" font-size="22" fill="#fff"
+text-anchor="middle">A picture</text></svg>
 """
 
 
@@ -268,6 +283,9 @@ class Pages(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/selection":
             self.respond(SELECTION_PAGE.encode())
+            return
+        if self.path == "/image.svg":
+            self.respond(IMAGE.encode(), "image/svg+xml")
             return
         if self.path == "/doc.pdf":
             self.respond(pdf_document("Copied from the PDF"), "application/pdf")

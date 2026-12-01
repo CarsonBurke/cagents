@@ -20,7 +20,7 @@ use cagents_browser::{
     drag::{self, Drag},
     frames::{Frames, POOL_BUFFERS},
     keys::{self, KeyKind},
-    protocol::{self as wire, Event, MouseButton, PaneId, Pointer, Request},
+    protocol::{self as wire, Event, MenuCommand, MouseButton, PaneId, Pointer, Request},
     transport::{self, Channel},
 };
 use cef::*;
@@ -105,6 +105,9 @@ struct Pane {
     /// still down: until that button is released,
     /// the page hears no more of the pointer than it would at a drag's end.
     let_go: bool,
+    /// The context menu the UI shows for it, until the person chooses from
+    /// it, a newer one replaces it or a new document arrives.
+    menu: Option<Menu>,
 }
 
 /// A drag in a pane, which the host plays back into that pane's browser
@@ -116,6 +119,14 @@ struct Dragging {
     /// The pointer shape the page last asked for, which shows again once the
     /// drag ends. The drag's own shows meanwhile.
     page_cursor: Option<wire::Cursor>,
+}
+
+/// A context menu the UI shows for a pane: which [`Event::ContextMenu`]
+/// asked for it, and the frame its commands act in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Menu {
+    id: u64,
+    frame: String,
 }
 
 /// A page's JavaScript dialog that waits, with nothing shown, for the
@@ -646,6 +657,7 @@ pub fn handle(request: Option<Request>) {
         }
         Request::Ime { pane, ime } => input_method(pane, ime),
         Request::Paste { pane, id, text } => paste(pane, id, text),
+        Request::ContextMenu { pane, id, command } => context_menu_command(pane, id, command),
         Request::SetDriven { pane, driven } => {
             let changed = with_host(|host| {
                 let state = host.panes.get_mut(&pane)?;
@@ -1361,6 +1373,7 @@ fn open(
                 workers: None,
                 drag: None,
                 let_go: false,
+                menu: None,
             },
         );
         true
@@ -1810,6 +1823,158 @@ fn paste(pane: PaneId, id: u64, text: Option<String>) {
         };
     }
     frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
+}
+
+// The context menu.
+
+/// The person asked for a context menu in `frame`, which its page did not
+/// cancel. The UI shows its own: Chromium's would run its commands on its
+/// own clipboard, not the system's.
+pub fn context_menu(pane: PaneId, frame: &Frame, params: &ContextMenuParams) {
+    // Nothing the person could choose belongs in an agent's pane.
+    if driven(pane) {
+        return;
+    }
+    let text = |text: CefStringUserfree| Some(CefString::from(&text).to_string());
+    let address = |text: Option<String>| text.filter(|text| !text.is_empty());
+    let flags = params.type_flags().as_ref().0;
+    let has = |flag: sys::cef_context_menu_type_flags_t| flags & flag.0 != 0;
+    let edit = params.edit_state_flags().as_ref().0;
+    let can = |flag: sys::cef_context_menu_edit_state_flags_t| edit & flag.0 != 0;
+    let link = address(text(params.link_url()));
+    let image = (params.media_type() == ContextMenuMediaType::IMAGE)
+        .then(|| address(text(params.source_url())))
+        .flatten();
+    let (x, y) = (params.xcoord(), params.ycoord());
+    let frame = CefString::from(&frame.identifier()).to_string();
+    let placed = with_host(|host| {
+        let id = next_request(host);
+        let state = host.panes.get_mut(&pane)?;
+        let scale = scale_of(state);
+        let physical = |value: i32| (value.max(0) as f32 * scale).round() as u32;
+        state.menu = Some(Menu { id, frame });
+        Some((id, physical(x), physical(y)))
+    });
+    let Some((id, x, y)) = placed else { return };
+    use sys::cef_context_menu_edit_state_flags_t as Edit;
+    use sys::cef_context_menu_type_flags_t as Type;
+    send(
+        Event::ContextMenu {
+            pane,
+            id,
+            x,
+            y,
+            link: has(Type::CM_TYPEFLAG_LINK).then_some(link).flatten(),
+            image,
+            selection: has(Type::CM_TYPEFLAG_SELECTION),
+            editable: params.is_editable() == 1,
+            edit: wire::EditFlags {
+                cut: can(Edit::CM_EDITFLAG_CAN_CUT),
+                copy: can(Edit::CM_EDITFLAG_CAN_COPY),
+                paste: can(Edit::CM_EDITFLAG_CAN_PASTE),
+                select_all: can(Edit::CM_EDITFLAG_CAN_SELECT_ALL),
+            },
+        },
+        Vec::new(),
+    );
+}
+
+/// The pane's context menu no longer stands for what it shows: a new
+/// document replaced the one it was asked over.
+pub fn forget_menu(pane: PaneId) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.menu = None;
+        }
+    });
+}
+
+/// What a context menu's command comes to in the frame it was asked over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuWork {
+    /// Nothing: the menu closed, or the command is stale or not the
+    /// person's to give.
+    Nothing,
+    /// The clipboard key's work, through the frame's clipboard script,
+    /// which hears it as the person's copy, cut or paste.
+    Guarded(ClipboardKey),
+    /// The clipboard key's work, done here for a frame without the script.
+    Unguarded(ClipboardKey),
+    SelectAll,
+}
+
+/// The work `command` asks of menu `id`, given the pane's current `menu`:
+/// none for a menu since replaced or forgotten, and no clipboard in a pane
+/// an agent drives. A menu takes one command.
+fn menu_work(
+    menu: &mut Option<Menu>,
+    id: u64,
+    command: MenuCommand,
+    driven: bool,
+    guarded: impl FnOnce(&str) -> bool,
+) -> (MenuWork, Option<String>) {
+    if menu.as_ref().is_none_or(|menu| menu.id != id) {
+        return (MenuWork::Nothing, None);
+    }
+    let Some(Menu { frame, .. }) = menu.take() else {
+        return (MenuWork::Nothing, None);
+    };
+    let key = match command {
+        MenuCommand::Dismiss => return (MenuWork::Nothing, None),
+        MenuCommand::SelectAll => return (MenuWork::SelectAll, Some(frame)),
+        MenuCommand::Copy => ClipboardKey::Copy,
+        MenuCommand::Cut => ClipboardKey::Cut,
+        MenuCommand::Paste => ClipboardKey::Paste,
+    };
+    if driven {
+        return (MenuWork::Nothing, None);
+    }
+    let work = if guarded(&frame) {
+        MenuWork::Guarded(key)
+    } else {
+        MenuWork::Unguarded(key)
+    };
+    (work, Some(frame))
+}
+
+/// Does what the person chose from menu `id` in the frame it was asked
+/// over. Copies, cuts and pastes take the paths the keys for them take, so
+/// they reach the system clipboard and never Chromium's own.
+fn context_menu_command(pane: PaneId, id: u64, command: MenuCommand) {
+    let work = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let guarded = &state.guarded;
+        let (work, frame) = menu_work(&mut state.menu, id, command, state.driven, |frame| {
+            guarded.contains(frame)
+        });
+        if work == MenuWork::Guarded(ClipboardKey::Paste) {
+            // The renderer pastes only after a paste key.
+            forget_old_paste_keys(&mut state.paste_keys);
+            state.paste_keys.push_back(Instant::now());
+        }
+        if work != MenuWork::Nothing {
+            // Choosing from the menu is the person's press in the pane.
+            state.last_press = Some(Instant::now());
+        }
+        Some((work, frame?))
+    });
+    let Some((work, frame)) = work else { return };
+    let Some(frame) = browser(pane)
+        .and_then(|browser| browser.frame_by_identifier(Some(&CefString::from(frame.as_str()))))
+    else {
+        return;
+    };
+    match work {
+        MenuWork::Nothing => {}
+        MenuWork::SelectAll => frame.select_all(),
+        MenuWork::Guarded(ClipboardKey::Copy) => frame.copy(),
+        MenuWork::Guarded(ClipboardKey::Cut) => frame.cut(),
+        MenuWork::Guarded(ClipboardKey::Paste) => {
+            hold(pane, PASTE_START_WAIT_MS, false);
+            frame.paste();
+        }
+        MenuWork::Unguarded(key) => unguarded_clipboard(pane, &frame, key),
+    }
 }
 
 pub fn popup_shown(pane: PaneId, shown: bool) {
@@ -2553,6 +2718,81 @@ fn apply_drag(pane: PaneId, dragging: &Dragging, steps: &[drag::Step]) {
                     DragOperationsMask::from(sys::cef_drag_operations_mask_t(operation)),
                 );
                 browser.drag_source_system_drag_ended();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn menu(id: u64) -> Option<Menu> {
+        Some(Menu {
+            id,
+            frame: "frame".into(),
+        })
+    }
+
+    #[test]
+    fn a_menu_command_acts_once_in_the_frame_the_menu_was_asked_over() {
+        let mut current = menu(4);
+        let work = menu_work(&mut current, 4, MenuCommand::Copy, false, |_| true);
+        assert_eq!(
+            work,
+            (MenuWork::Guarded(ClipboardKey::Copy), Some("frame".into()))
+        );
+        assert_eq!(current, None, "a menu takes one command");
+        let again = menu_work(&mut current, 4, MenuCommand::Copy, false, |_| true);
+        assert_eq!(again, (MenuWork::Nothing, None));
+    }
+
+    #[test]
+    fn a_frame_without_the_clipboard_script_has_its_clipboard_done_here() {
+        for (command, key) in [
+            (MenuCommand::Copy, ClipboardKey::Copy),
+            (MenuCommand::Cut, ClipboardKey::Cut),
+            (MenuCommand::Paste, ClipboardKey::Paste),
+        ] {
+            let mut current = menu(1);
+            let (work, _) = menu_work(&mut current, 1, command, false, |_| false);
+            assert_eq!(work, MenuWork::Unguarded(key));
+        }
+        let mut current = menu(1);
+        let (work, _) = menu_work(&mut current, 1, MenuCommand::SelectAll, false, |_| false);
+        assert_eq!(work, MenuWork::SelectAll);
+    }
+
+    #[test]
+    fn a_stale_or_dismissed_menu_does_nothing() {
+        // A newer menu replaced menu 3.
+        let mut current = menu(5);
+        assert_eq!(
+            menu_work(&mut current, 3, MenuCommand::Paste, false, |_| true),
+            (MenuWork::Nothing, None)
+        );
+        assert_eq!(current, menu(5), "the newer menu stays");
+        // A navigation forgot it.
+        let mut current = None;
+        assert_eq!(
+            menu_work(&mut current, 5, MenuCommand::Copy, false, |_| true),
+            (MenuWork::Nothing, None)
+        );
+        let mut current = menu(5);
+        assert_eq!(
+            menu_work(&mut current, 5, MenuCommand::Dismiss, false, |_| true),
+            (MenuWork::Nothing, None)
+        );
+        assert_eq!(current, None, "dismissing forgets the menu");
+    }
+
+    #[test]
+    fn a_driven_pane_never_reaches_the_clipboard_from_a_menu() {
+        for command in [MenuCommand::Copy, MenuCommand::Cut, MenuCommand::Paste] {
+            for guarded in [true, false] {
+                let mut current = menu(2);
+                let work = menu_work(&mut current, 2, command, true, |_| guarded);
+                assert_eq!(work, (MenuWork::Nothing, None), "{command:?}");
             }
         }
     }

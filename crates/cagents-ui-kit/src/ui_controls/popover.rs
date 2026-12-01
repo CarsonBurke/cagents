@@ -186,6 +186,52 @@ pub fn popover_menu<'a, Message: Clone + 'static>(
     )
 }
 
+/// The surface a menu drawn as its own window, such as an xdg popup, was
+/// opened on. While the menu is open, `close` is set, and it closes the menu
+/// as [`popover_menu`] closes its own: a press anywhere in this window, which
+/// on `anchor` does nothing more, the wheel over `anchor`, or the window
+/// losing focus. Keys stop here meanwhile, so the application's keyboard
+/// subscription can steer the menu without `anchor` also taking them.
+///
+/// The widget tree is the same open or closed, so `anchor` keeps its state.
+pub fn menu_anchor<'a, Message: Clone + 'a>(
+    anchor: impl Into<Element<'a, Message>>,
+    close: Option<Message>,
+) -> Element<'a, Message> {
+    Element::new(Dismissal {
+        content: anchor.into(),
+        outside: close,
+        closes: Outside::Menu,
+        holds_keys: true,
+    })
+}
+
+/// A menu's rows framed as [`popover_menu`] frames them, for a menu drawn as
+/// its own surface: see [`menu_anchor`].
+pub fn menu_frame<'a, Message: 'a>(items: Vec<MenuItem<'a, Message>>) -> Element<'a, Message> {
+    widget::container(menu_rows(items))
+        .padding(design::BORDER_WIDTH)
+        .class(cosmic::theme::Container::custom(menu_surface))
+        .into()
+}
+
+/// The size [`menu_frame`] draws `items` at, in logical pixels: rows the
+/// native menu's height, each divider a pixel, and the frame's border.
+pub fn menu_frame_size<Message>(items: &[MenuItem<'_, Message>]) -> iced::Size {
+    let width = items
+        .iter()
+        .map(|item| item.width)
+        .fold(MENU_MIN_WIDTH, f32::max);
+    let height: f32 = items
+        .iter()
+        .map(|item| if item.divider { 1.0 } else { MENU_ROW_HEIGHT })
+        .sum();
+    iced::Size::new(
+        width + 2.0 * design::BORDER_WIDTH,
+        height + 2.0 * design::BORDER_WIDTH,
+    )
+}
+
 /// Closes an open popover from outside its surface, including from its
 /// anchor, as [`Outside::Menu`] and [`Outside::BesideToggles`] ask.
 ///
@@ -199,6 +245,10 @@ struct Dismissal<'a, Message> {
     /// The message that closes the open popover; `None` while it is closed.
     outside: Option<Message>,
     closes: Outside,
+    /// While it is open, keys stop here, short of the content: a menu drawn
+    /// as its own surface takes no keyboard focus, and the application's
+    /// keyboard subscription steers it.
+    holds_keys: bool,
 }
 
 impl<Message> Dismissal<'_, Message> {
@@ -327,6 +377,18 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
     ) {
         let over_anchor = cursor.is_over(layout.bounds());
         if let Some(outside) = &self.outside {
+            if self.holds_keys
+                && matches!(
+                    event,
+                    iced::Event::Keyboard(
+                        iced::keyboard::Event::KeyPressed { .. }
+                            | iced::keyboard::Event::KeyReleased { .. }
+                    )
+                )
+            {
+                shell.capture_event();
+                return;
+            }
             match &self.closes {
                 Outside::Menu if Self::closes_menu(event, over_anchor) => {
                     shell.publish(outside.clone());
@@ -473,10 +535,14 @@ pub fn menu_rows<'a, Message: 'a>(items: Vec<MenuItem<'a, Message>>) -> Element<
 const MENU_MIN_WIDTH: f32 = 240.0;
 const MENU_MAX_WIDTH: f32 = 480.0;
 
+/// The height of the native menu's rows.
+const MENU_ROW_HEIGHT: f32 = 36.0;
+
 /// A row of a [`popover_menu`].
 pub struct MenuItem<'a, Message> {
     element: Element<'a, Message>,
     width: f32,
+    divider: bool,
 }
 
 /// A [`popover_menu`] row: `label`, with `hint` (such as the gesture or chord
@@ -486,6 +552,20 @@ pub fn menu_item<'a, Message: Clone + 'a>(
     label: impl Into<Cow<'a, str>>,
     hint: Option<&'a str>,
     on_press: Option<Message>,
+) -> MenuItem<'a, Message> {
+    menu_choice(label, hint, on_press, false, None)
+}
+
+/// A [`menu_item`] the keyboard may have `highlighted`, drawn as the
+/// pointer's hover draws it, that sends `on_enter` when the pointer comes
+/// over it, so the pointer and the keyboard share one highlight: for a menu
+/// whose keys the application steers, such as one beside a [`menu_anchor`].
+pub fn menu_choice<'a, Message: Clone + 'a>(
+    label: impl Into<Cow<'a, str>>,
+    hint: Option<&'a str>,
+    on_press: Option<Message>,
+    highlighted: bool,
+    on_enter: Option<Message>,
 ) -> MenuItem<'a, Message> {
     let label = label.into();
     let hint = hint.unwrap_or_default();
@@ -505,9 +585,31 @@ pub fn menu_item<'a, Message: Clone + 'a>(
     ])
     .name(label)
     .on_press_maybe(on_press);
+    let row = if highlighted {
+        row.class(highlighted_row())
+    } else {
+        row
+    };
+    let element: Element<'a, Message> = match on_enter {
+        Some(on_enter) => widget::mouse_area(row).on_enter(on_enter).into(),
+        None => row.into(),
+    };
     MenuItem {
-        element: row.into(),
+        element,
         width,
+        divider: false,
+    }
+}
+
+/// A native menu row drawn as the pointer's hover draws it.
+fn highlighted_row() -> cosmic::theme::Button {
+    use cosmic::theme::Button;
+    use cosmic::widget::button::Catalog;
+    Button::Custom {
+        active: Box::new(|focused, theme| theme.hovered(focused, false, &Button::MenuItem)),
+        disabled: Box::new(|theme| theme.disabled(&Button::MenuItem)),
+        hovered: Box::new(|focused, theme| theme.hovered(focused, false, &Button::MenuItem)),
+        pressed: Box::new(|focused, theme| theme.pressed(focused, false, &Button::MenuItem)),
     }
 }
 
@@ -517,6 +619,7 @@ pub fn menu_divider<'a, Message: 'a>() -> MenuItem<'a, Message> {
     MenuItem {
         element: widget::divider::horizontal::light().into(),
         width: 0.0,
+        divider: true,
     }
 }
 
@@ -664,6 +767,7 @@ fn framed<'a, Message: Clone + 'static>(
             content: popup.into(),
             outside: open.then_some(outside),
             closes,
+            holds_keys: false,
         }),
         None => popup.into(),
     }

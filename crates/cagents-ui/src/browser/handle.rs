@@ -54,6 +54,11 @@ pub(crate) enum Command {
         id: DelegateRequestId,
         paths: Option<Vec<PathBuf>>,
     },
+    /// What the person chose from the page's context menu `id`.
+    ContextMenu {
+        id: u64,
+        command: super::ContextMenuCommand,
+    },
     WakeCoalesced,
 }
 
@@ -701,6 +706,15 @@ impl BrowserHandle {
 
     pub fn stop(&self) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Stop)
+    }
+
+    /// Answers the page's context menu `id`, which waits for it.
+    pub fn context_menu(
+        &self,
+        id: u64,
+        command: super::ContextMenuCommand,
+    ) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::ContextMenu { id, command })
     }
 
     /// Sets the full physical size Servo renders at, independently of how much

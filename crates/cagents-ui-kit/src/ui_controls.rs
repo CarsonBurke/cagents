@@ -66,9 +66,9 @@ pub use placeholder::{Placeholder, placeholder};
 #[cfg(test)]
 pub(crate) use popover::focuses;
 pub use popover::{
-    Close, MenuItem, SCROLLING_FRAME, escape_dismisses, focus_and_reveal, menu_divider, menu_item,
-    menu_rows, popover, popover_item, popover_menu, popover_scroll, return_focus,
-    scrolling_popover, scrolling_width,
+    Close, MenuItem, SCROLLING_FRAME, escape_dismisses, focus_and_reveal, menu_anchor, menu_choice,
+    menu_divider, menu_frame, menu_frame_size, menu_item, menu_rows, popover, popover_item,
+    popover_menu, popover_scroll, return_focus, scrolling_popover, scrolling_width,
 };
 pub use pull_request_state::{
     ChecksSummary, UNPUSHED_LABEL, WorktreePullRequestState, check_state_glyph, check_state_label,
