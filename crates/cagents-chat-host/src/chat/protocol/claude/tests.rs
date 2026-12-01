@@ -3578,17 +3578,83 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
 }
 
 #[test]
+fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone() {
+    // A stop recorded while a message waits on Claude Code's answer is held;
+    // should the conversation be cleared, or Claude Code take its record back,
+    // before it shows, nothing later draws it.
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let notice = |event: &Event| {
+        matches!(event, Event::Item(item) if matches!(&item.content,
+            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE))
+    };
+    for gone in [
+        json!({"type":"conversation_reset"}),
+        json!({"type":"user","uuid":"replacement","supersedes":["stop-record"],
+            "message":{"role":"user","content":"Continue"}}),
+    ] {
+        let mut adapter = Claude {
+            ready: true,
+            busy: true,
+            async_input: true,
+            ..Default::default()
+        };
+        adapter.started_generation = Some(adapter.attention_generation);
+        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        let id = adapter
+            .courier_steer(Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap()
+            .writes[0]["uuid"]
+            .clone();
+        adapter.receive(lifecycle(&id, "queued")).unwrap();
+        let request = adapter.command(Command::Interrupt).unwrap().writes[0]["request_id"].clone();
+        let mut events = adapter
+            .receive(stop_record_frame(
+                "stop-record",
+                "[Request interrupted by user]",
+            ))
+            .unwrap()
+            .events;
+        assert!(adapter.held_stop_notice.is_some(), "{gone}");
+        events.extend(adapter.receive(gone.clone()).unwrap().events);
+        assert!(adapter.held_stop_notice.is_none(), "{gone}");
+        assert!(
+            adapter.metadata_wake().is_none_or(|wake| !matches!(
+                wake,
+                crate::chat::protocol::MetadataWake::RetryAt(_)
+            )),
+            "{gone}"
+        );
+        for frame in [
+            json!({"type":"control_response","response":{"subtype":"success",
+                "request_id":request,"response":{"still_queued":[]}}}),
+            json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"}),
+        ] {
+            events.extend(adapter.receive(frame).unwrap().events);
+        }
+        assert!(!events.iter().any(notice), "{gone}: {events:?}");
+    }
+}
+
+#[test]
 fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
     use crate::chat::runtime::Rejection;
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     // Whichever of Claude Code's answer to the Stop, the turn's end and
-    // Claude Code's own record of the stop comes first, and whether it still
-    // holds the message.
-    let orders: [&[&str]; 4] = [
+    // Claude Code's own record of the stop comes first, whether more of the
+    // stopped turn streams or a first Stop is refused before the retry's
+    // answer, and whether it still holds the message.
+    let orders: [&[&str]; 7] = [
         &["answer", "result"],
         &["result", "answer"],
         &["record", "answer", "result"],
         &["record", "result", "answer"],
+        &["answer", "record", "result"],
+        &["record", "start", "answer", "result"],
+        &["record", "refused", "answer", "result"],
     ];
     for (order, keeps) in orders
         .into_iter()
@@ -3601,6 +3667,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             async_input: true,
             ..Default::default()
         };
+        adapter.started_generation = Some(adapter.attention_generation);
         adapter.confirmed_start_generation = Some(adapter.attention_generation);
         let id = adapter
             .courier_steer(Command::Prompt {
@@ -3614,17 +3681,27 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
         adapter.receive(lifecycle(&id, "queued")).unwrap();
         assert_eq!(adapter.take_courier_steer(), None);
         let stop = adapter.command(Command::Interrupt).unwrap();
-        let request = stop.writes[0]["request_id"].clone();
+        let first = stop.writes[0]["request_id"].clone();
+        let request = if order.contains(&"refused") {
+            adapter.command(Command::Interrupt).unwrap().writes[0]["request_id"].clone()
+        } else {
+            first.clone()
+        };
         let still_queued = if keeps { json!([id]) } else { json!([]) };
         let answer = json!({"type":"control_response","response":{"subtype":"success",
             "request_id":request,"response":{"still_queued":still_queued}}});
+        let refused = json!({"type":"control_response","response":{"subtype":"error",
+            "request_id":first,"error":"not yet"}});
         let result = json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"});
         let record = stop_record_frame("stop-record", "[Request interrupted by user]");
+        let start = stream(json!({"type":"message_start","message":{"id":"stopped-text"}}));
         let mut events = Vec::new();
         for name in order {
             let frame = match *name {
                 "answer" => answer.clone(),
                 "result" => result.clone(),
+                "refused" => refused.clone(),
+                "start" => start.clone(),
                 _ => record.clone(),
             };
             events.extend(adapter.receive(frame).unwrap().events);

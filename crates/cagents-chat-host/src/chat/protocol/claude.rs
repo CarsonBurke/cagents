@@ -1833,11 +1833,11 @@ impl Claude {
     }
 
     fn start_turn(&mut self, step: &mut Step) {
-        // A stop's marker still held for an answer that never came belongs
-        // to the turn before.
-        self.publish_held_stop_notice(step, false);
         self.ended_interrupted = false;
         if self.started_generation != Some(self.attention_generation) {
+            // A stop's marker still held for an answer that never came
+            // belongs to the turn before.
+            self.publish_held_stop_notice(step, false);
             self.suggestion_turn = None;
             step.events.push(Event::PromptSuggestionCleared);
             self.started_generation = Some(self.attention_generation);
@@ -4787,6 +4787,15 @@ impl Claude {
             }
             self.remember_retracted(carrier);
         }
+        // A held stop notice that Claude Code took back must not be drawn
+        // later.
+        if self
+            .held_stop_notice
+            .as_ref()
+            .is_some_and(|held| ids.contains(&held.marker.id))
+        {
+            self.held_stop_notice = None;
+        }
         for (parent, removed) in std::iter::once((None, &ids)).chain(
             child_ids
                 .iter()
@@ -5790,15 +5799,17 @@ impl Claude {
                     // The turn's end can settle a Stop and forget its
                     // requests first; the answer still says what Claude Code
                     // holds.
+                    let still_queued = &response["response"]["still_queued"];
                     let shown = step.events.len();
                     if self.awaiting_courier {
-                        self.release_courier_steers(
-                            &response["response"]["still_queued"],
-                            &mut step,
-                        );
+                        self.release_courier_steers(still_queued, &mut step);
                     }
-                    let moved = step.events.len() > shown;
-                    self.publish_held_stop_notice(&mut step, moved);
+                    // Only a Stop's answer says what Claude Code holds; a
+                    // late answer to any other request leaves the notice held.
+                    if !still_queued.is_null() {
+                        let moved = step.events.len() > shown;
+                        self.publish_held_stop_notice(&mut step, moved);
+                    }
                     self.settle_awaiting_courier(&mut step);
                     return Ok(step);
                 };
@@ -5822,9 +5833,6 @@ impl Claude {
                             return Ok(step);
                         }
                         "error" => {
-                            // A refused Stop says nothing of the message: the
-                            // stop Claude Code recorded is drawn where it is.
-                            self.publish_held_stop_notice(&mut step, false);
                             // Either attempt can establish that Stop took. A
                             // refused retry cannot overrule an outstanding one.
                             if self
@@ -5834,6 +5842,10 @@ impl Claude {
                             {
                                 return Ok(step);
                             }
+                            // Every Stop was refused, which says nothing of the
+                            // message: the stop Claude Code recorded is drawn
+                            // where it is.
+                            self.publish_held_stop_notice(&mut step, false);
                             if let Some(ended) = self.deferred_attention.remove(&generation) {
                                 self.finish_deferred(generation, ended, false, &mut step);
                                 if step.suppress_current_notification {
