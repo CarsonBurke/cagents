@@ -215,6 +215,15 @@ fn dispatch(
     renderer: &Renderer,
     event: Event,
 ) -> Vec<Message> {
+    dispatch_at(widget, tree, renderer, event, Point::new(80.0, 80.0))
+}
+fn dispatch_at(
+    widget: &mut TerminalWidget<Message>,
+    tree: &mut Tree,
+    renderer: &Renderer,
+    event: Event,
+    cursor: Point,
+) -> Vec<Message> {
     let size = Size::new(640.0, 320.0);
     let layout = layout::Node::new(size);
     let mut messages = Vec::new();
@@ -224,7 +233,7 @@ fn dispatch(
         tree,
         &event,
         Layout::new(&layout),
-        mouse::Cursor::Available(Point::new(80.0, 80.0)),
+        mouse::Cursor::Available(cursor),
         renderer,
         &mut clipboard,
         &mut shell,
@@ -556,6 +565,59 @@ fn reviewing(tree: &Tree) -> bool {
         .a11y
         .borrow()
         .review
+}
+#[test]
+fn review_is_reached_only_through_assistive_technology_and_reserves_no_grid_space() {
+    let peer = Peer::new();
+    let renderer = renderer();
+    let mut widget = widget(
+        &peer,
+        "chrome-free-card",
+        ReviewInputBarrier::default(),
+        true,
+        false,
+    );
+    let mut tree = Tree::new(&widget as &dyn Widget<Message, Theme, Renderer>);
+    // The top-right corner is terminal output, never a review toggle.
+    for event in [
+        mouse::Event::ButtonPressed(IcedMouseButton::Left),
+        mouse::Event::ButtonReleased(IcedMouseButton::Left),
+    ] {
+        let messages = dispatch_at(
+            &mut widget,
+            &mut tree,
+            &renderer,
+            Event::Mouse(event),
+            Point::new(630.0, 4.0),
+        );
+        assert!(!messages.contains(&Message::Review(true)), "{messages:?}");
+    }
+    assert!(!reviewing(&tree));
+
+    let layout = layout::Node::new(Size::new(640.0, 320.0));
+    let published = widget.a11y_nodes(Layout::new(&layout), &tree, mouse::Cursor::Unavailable);
+    let first_row = published
+        .children()
+        .iter()
+        .find(|node| node.node().role() == iced_accessibility::accesskit::Role::TextRun)
+        .and_then(|node| node.node().bounds())
+        .unwrap();
+    assert_eq!(first_row.y0, f64::from(DEFAULT_PADDING));
+    let control = published
+        .children()
+        .iter()
+        .find(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
+        .unwrap();
+    assert_eq!(
+        control.node().bounds(),
+        None,
+        "the review control is not painted"
+    );
+    assert_eq!(
+        click_review(&mut widget, &mut tree, &renderer),
+        vec![Message::Review(true)]
+    );
+    assert!(reviewing(&tree));
 }
 #[test]
 fn native_review_entry_survives_old_view_events_until_acknowledged_and_cancelled() {

@@ -48,7 +48,6 @@ use crate::{
 };
 
 const DEFAULT_PADDING: f32 = 8.0;
-const REVIEW_BAR_HEIGHT: f32 = 24.0;
 
 /// How long the cursor stays lit, and then dark, while it blinks. 530ms is
 /// what xterm and Ghostty both default to.
@@ -541,6 +540,16 @@ impl TerminalGeometry {
             rows: self.rows,
             cell_width_px: self.cell_width_px,
             cell_height_px: self.cell_height_px,
+        }
+    }
+
+    /// Rows the accessibility tree may expose: none while the widget is too
+    /// short to show any grid, even though the PTY keeps at least one row.
+    fn exposed_rows(self) -> u16 {
+        if self.content_bounds.height > 0.0 {
+            self.rows
+        } else {
+            0
         }
     }
 
@@ -1076,7 +1085,6 @@ struct WidgetState {
     links: RefCell<links::Cache>,
     link_hover_cell: Option<(u16, u16)>,
     link_hover_spans: Vec<(usize, u16, u16)>,
-    review_control_pressed: bool,
     observed_review_revision: Option<u64>,
     observed_review_identity: Option<crate::model::TerminalId>,
     history_total: u64,
@@ -1702,23 +1710,6 @@ impl<Message> TerminalWidget<Message> {
         }
     }
 
-    fn grid_bounds(bounds: Rectangle) -> Rectangle {
-        let height = REVIEW_BAR_HEIGHT.min(bounds.height);
-        Rectangle {
-            y: bounds.y + height,
-            height: bounds.height - height,
-            ..bounds
-        }
-    }
-    fn review_control(bounds: Rectangle) -> Rectangle {
-        Rectangle {
-            x: bounds.x + (bounds.width - 164.0).max(0.0),
-            y: bounds.y,
-            width: bounds.width.min(164.0),
-            height: bounds.height.min(REVIEW_BAR_HEIGHT),
-        }
-    }
-
     /// A bounded card-owned name; terminal output never enters its label.
     pub fn accessible_name(mut self, name: String) -> Self {
         self.accessible_name = name.chars().take(192).collect();
@@ -2130,7 +2121,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         };
         let bounds = layout.bounds() - layout.virtual_offset();
         let geometry = TerminalGeometry::new(
-            Self::grid_bounds(bounds),
+            bounds,
             self.font_size,
             self.scale_factor,
             self.font_family,
@@ -2144,11 +2135,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         a11y.refresh(
             &self.snapshot,
             accessibility::View {
-                rows: if bounds.height > REVIEW_BAR_HEIGHT {
-                    geometry.rows
-                } else {
-                    0
-                },
+                rows: geometry.exposed_rows(),
                 columns: geometry.columns,
                 offset: self.snapshot.scroll.offset,
                 alternate: self.snapshot.scroll.alternate_screen,
@@ -2254,13 +2241,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             "Review visible terminal"
         });
         review.add_action(Action::Click);
-        let control = Self::review_control(bounds);
-        review.set_bounds(Rect::new(
-            f64::from(control.x),
-            f64::from(control.y),
-            f64::from(control.x + control.width),
-            f64::from(control.y + control.height),
-        ));
         children.push(A11yTree::leaf(
             review,
             a11y.control_id.as_ref().unwrap().clone(),
@@ -2343,7 +2323,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
     ) {
         let bounds = layout.bounds();
         let geometry = TerminalGeometry::new(
-            Self::grid_bounds(bounds),
+            bounds,
             self.font_size,
             self.scale_factor,
             self.font_family,
@@ -2362,11 +2342,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             self.reconcile_review(state);
         }
         let view = accessibility::View {
-            rows: if bounds.height > REVIEW_BAR_HEIGHT {
-                geometry.rows
-            } else {
-                0
-            },
+            rows: geometry.exposed_rows(),
             columns: geometry.columns,
             offset: self.snapshot.scroll.offset,
             alternate: self.snapshot.scroll.alternate_screen,
@@ -2379,55 +2355,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 .refresh(&self.snapshot, view, Instant::now(), false)
         {
             shell.request_redraw_at(due);
-        }
-        if let Event::Mouse(mouse::Event::ButtonReleased(IcedMouseButton::Left)) = event
-            && state.review_control_pressed
-        {
-            state.review_control_pressed = false;
-            shell.capture_event();
-            return;
-        }
-        if matches!(
-            event,
-            Event::Mouse(mouse::Event::ButtonPressed(IcedMouseButton::Left))
-        ) && cursor.is_over(Self::review_control(bounds))
-        {
-            let mut a11y = state.a11y.borrow_mut();
-            a11y.refresh(&self.snapshot, view, Instant::now(), true);
-            if let Some(id) = &self.id {
-                a11y.ensure_ids(id);
-            }
-            a11y.review = !a11y.review;
-            a11y.selection = None;
-            if a11y.review {
-                a11y.move_review(0, 0, false);
-            }
-            state.preedit = None;
-            state.review_control_pressed = true;
-            self.publish_review(a11y.review, shell);
-            shell.capture_event();
-            shell.request_redraw();
-            return;
-        }
-        // Chrome never reuses grid hit testing or terminal mouse tracking.
-        if matches!(
-            event,
-            Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::WheelScrolled { .. })
-        ) && cursor.is_over(bounds)
-            && !cursor.is_over(Self::grid_bounds(bounds))
-        {
-            shell.capture_event();
-            return;
-        }
-        if matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. }))
-            && cursor.is_over(bounds)
-            && !cursor.is_over(Self::grid_bounds(bounds))
-            && state.pressed_buttons == 0
-            && !state.selecting
-            && state.scrollbar_drag.is_none()
-        {
-            shell.capture_event();
-            return;
         }
         // This boundary has no TerminalSurface command calls. Unknown actions
         // addressed to our terminal are consumed as well, never reinterpreted
@@ -2539,8 +2466,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         // Only the focused terminal's rail is draggable. An unfocused card may
         // still paint one (see [`TerminalScrollbar::visible`]), but the click
         // that reaches it focuses the terminal instead of grabbing the thumb.
-        let scrollbar = TerminalScrollbar::new(Self::grid_bounds(bounds), self.snapshot.scroll)
-            .filter(|_| self.model_focused);
+        let scrollbar =
+            TerminalScrollbar::new(bounds, self.snapshot.scroll).filter(|_| self.model_focused);
         if scrollbar.is_none() {
             state.scrollbar_drag = None;
         }
@@ -3158,7 +3085,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
 
         let bounds = layout.bounds();
         let geometry = TerminalGeometry::new(
-            Self::grid_bounds(bounds),
+            bounds,
             self.font_size,
             self.scale_factor,
             self.font_family,
@@ -3404,10 +3331,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     );
                 }
             });
-            if let Some(bar) =
-                TerminalScrollbar::new(Self::grid_bounds(bounds), self.snapshot.scroll).filter(
-                    |_| TerminalScrollbar::visible(self.snapshot.scroll, self.model_focused),
-                )
+            if let Some(bar) = TerminalScrollbar::new(bounds, self.snapshot.scroll)
+                .filter(|_| TerminalScrollbar::visible(self.snapshot.scroll, self.model_focused))
             {
                 renderer.fill_quad(
                     renderer::Quad {
@@ -3427,87 +3352,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     } else {
                         0.2
                     }),
-                );
-            }
-        });
-        // Create a later clipped layer: drawing into the restored parent
-        // would place this chrome beneath the terminal's opaque grid layer.
-        renderer.with_layer(widget_clip, |renderer| {
-            use cosmic::iced::advanced::text::Renderer as _;
-            let review = tree
-                .state
-                .downcast_ref::<WidgetState>()
-                .a11y
-                .borrow()
-                .review;
-            let control = Self::review_control(bounds);
-            let bar = Rectangle {
-                height: bounds.height.min(REVIEW_BAR_HEIGHT),
-                ..bounds
-            };
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: bar,
-                    ..renderer::Quad::default()
-                },
-                color(self.snapshot.background),
-            );
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: control,
-                    border: Border {
-                        width: 1.0,
-                        color: color(self.snapshot.foreground).scale_alpha(0.3),
-                        ..Border::default()
-                    },
-                    ..renderer::Quad::default()
-                },
-                color(self.snapshot.foreground).scale_alpha(0.08),
-            );
-            renderer.fill_text(
-                text::Text {
-                    content: if review {
-                        "Return to input"
-                    } else {
-                        "Review visible text"
-                    }
-                    .to_owned(),
-                    bounds: control.size(),
-                    size: Pixels(12.0),
-                    line_height: text::LineHeight::Relative(1.2),
-                    font: Font::DEFAULT,
-                    align_x: text::Alignment::Center,
-                    align_y: cosmic::iced::alignment::Vertical::Center,
-                    shaping: text::Shaping::Advanced,
-                    wrapping: text::Wrapping::None,
-                    ellipsize: text::Ellipsize::None,
-                },
-                control.center(),
-                color(self.snapshot.foreground),
-                widget_clip,
-            );
-            if review {
-                let feedback = Rectangle {
-                    width: (bar.width - control.width - 8.0).max(0.0),
-                    x: bar.x + 4.0,
-                    ..bar
-                };
-                renderer.fill_text(
-                    text::Text {
-                        content: "Review · typing blocked · Esc exits".to_owned(),
-                        bounds: feedback.size(),
-                        size: Pixels(12.0),
-                        line_height: text::LineHeight::Relative(1.2),
-                        font: Font::DEFAULT,
-                        align_x: text::Alignment::Left,
-                        align_y: cosmic::iced::alignment::Vertical::Center,
-                        shaping: text::Shaping::Advanced,
-                        wrapping: text::Wrapping::None,
-                        ellipsize: text::Ellipsize::None,
-                    },
-                    Point::new(feedback.x, feedback.center_y()),
-                    color(self.snapshot.foreground),
-                    widget_clip,
                 );
             }
         });
@@ -3531,17 +3375,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
-        if cursor.is_over(Self::review_control(layout.bounds())) {
-            return mouse::Interaction::Pointer;
-        }
         if self.model_focused
-            && TerminalScrollbar::new(Self::grid_bounds(layout.bounds()), self.snapshot.scroll)
+            && TerminalScrollbar::new(layout.bounds(), self.snapshot.scroll)
                 .is_some_and(|bar| cursor.is_over(bar.track))
         {
             return mouse::Interaction::Pointer;
         }
         let geometry = TerminalGeometry::new(
-            Self::grid_bounds(layout.bounds()),
+            layout.bounds(),
             self.font_size,
             self.scale_factor,
             self.font_family,
@@ -6137,7 +5978,7 @@ mod tests {
         let translation = cosmic::iced::Vector::new(690.0, 0.0);
         let layout = Layout::new(&node).with_virtual_offset(translation);
         let geometry = TerminalGeometry::new(
-            TerminalWidget::<()>::grid_bounds(layout.bounds()),
+            layout.bounds(),
             DEFAULT_FONT_SIZE,
             1.0,
             "",
