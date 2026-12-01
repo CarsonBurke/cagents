@@ -34,6 +34,8 @@ enum Listing {
     Terminals,
     TerminalShow,
     Sessions,
+    /// Sessions on accounts with and without labels, some alike.
+    AccountSessions,
     Compact,
     Work,
 }
@@ -48,7 +50,7 @@ impl Listing {
             Self::History => &["automation", "history"],
             Self::Terminals => &["terminal", "list"],
             Self::TerminalShow => &["terminal", "show", "00000000-0000-4000-8000-000000000001"],
-            Self::Sessions => &["sessions"],
+            Self::Sessions | Self::AccountSessions => &["sessions"],
             Self::Compact => &["compact", "fixture", "--wait"],
             // The noun alone lists, as `work ls` does.
             Self::Work => &["work"],
@@ -79,7 +81,7 @@ impl Listing {
                     },
                 }))
             }
-            (Self::Sessions, ClientRequest::Agent { operation, .. }) => {
+            (Self::Sessions | Self::AccountSessions, ClientRequest::Agent { operation, .. }) => {
                 let (scope, annotated) = match operation {
                     Operation::SessionsWithPlacement(scope) => (scope, true),
                     Operation::Context {
@@ -91,7 +93,9 @@ impl Listing {
                 assert!(
                     matches!(scope, agent_execution::directory::Scope::Containing(path) if path.is_absolute())
                 );
-                let sessions = if populated {
+                let sessions = if matches!(self, Self::AccountSessions) {
+                    account_sessions()
+                } else if populated {
                     let id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
                     vec![agent_execution::directory::Member {
                         session: agent_execution::directory::Entry {
@@ -529,7 +533,7 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
                             ..
                         }
                     ),
-                    Listing::Sessions => {
+                    Listing::Sessions | Listing::AccountSessions => {
                         populated
                             && !selected_fields
                             && matches!(
@@ -1226,6 +1230,152 @@ fn session_listings_report_compact_rows_and_selected_fields() {
             "id": "00000000-0000-4000-8000-000000000001",
             "context": {"tokens": 42_000, "budget": 168_000, "used_fraction": 0.25}
         }]})
+    );
+}
+
+/// Sessions on five accounts: one without a label, one with its own, two
+/// whose labels read alike, and one whose label is longer than a listing
+/// shows. Each has a weekly window that resets in two days.
+fn account_sessions() -> Vec<agent_execution::directory::Member> {
+    use cagents::account::{UsageStatus, UsageWindow, WindowKind, info::RemainingWindow};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    [
+        ("claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11", None, 0.88),
+        (
+            "claude/a84362d7-c93d-4130-af49-34e6fd23b531",
+            Some("work"),
+            0.06,
+        ),
+        (
+            "claude/c9d2a4f1-1b2c-4d3e-8f4a-5b6c7d8e9f00",
+            Some("personal"),
+            0.41,
+        ),
+        (
+            "codex/09f8da2b-1b2c-4d3e-8f4a-5b6c7d8e9f00",
+            Some("personal"),
+            0.73,
+        ),
+        (
+            "codex/d0e1f2a3-1b2c-4d3e-8f4a-5b6c7d8e9f00",
+            Some("Team plan shared with the design group"),
+            0.5,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (account, label, remaining))| {
+        let id = format!("{}0000000-0000-4000-8000-000000000001", index + 1)
+            .parse()
+            .unwrap();
+        let provider = if account.starts_with("codex/") {
+            Provider::Codex
+        } else {
+            Provider::Claude
+        };
+        agent_execution::directory::Member {
+            session: agent_execution::directory::Entry {
+                id,
+                surface: agent_execution::directory::Surface::Chat,
+                provider: Some(provider),
+                title: None,
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: cagents::agent::ActivityState::Idle,
+                directory: Some("/fixture".into()),
+                worktree: Some("/fixture".into()),
+                project: Some("/fixture/.git".into()),
+                project_name: Some("Fixture".into()),
+                delegation: None,
+                relation: agent_execution::directory::Relation::Peer,
+                lineage: agent_execution::Lineage(id),
+            },
+            exited: false,
+            failure: None,
+            active_at: None,
+            limit: None,
+            account: Some(agent_execution::directory::SessionAccount {
+                id: account.parse().unwrap(),
+                label: label.map(str::to_owned),
+                status: Some(UsageStatus::Ok),
+                remaining: vec![RemainingWindow {
+                    window: UsageWindow {
+                        key: "weekly".into(),
+                        kind: WindowKind::Weekly,
+                        label: "Weekly".into(),
+                        used: 1.0 - remaining,
+                        resets_at: Some(now + 2 * 86_400 + 3_600),
+                        span_secs: None,
+                        binding: true,
+                    },
+                    remaining_fraction: remaining,
+                    reset_elapsed: false,
+                }],
+                stale: false,
+                observed_at: None,
+                ordinary_usage_allowed: None,
+            }),
+            cache: None,
+            context: None,
+        }
+    })
+    .collect()
+}
+
+/// A labelled account is named by its label, cut short when long; labels
+/// that read alike keep their keys beside them. `--json` still names each
+/// account by its ID and gives its whole label.
+#[test]
+fn session_listings_name_accounts_by_their_labels() {
+    let human = output(Listing::AccountSessions, true, false);
+    let lines: Vec<&str> = human.lines().map(str::trim_end).collect();
+    assert_eq!(
+        lines[..10],
+        [
+            "SESSION   PROVIDER  STATE  ACCOUNT                   CONTEXT",
+            "10000000  claude    idle   b31315e3                  no pane",
+            "20000000  claude    idle   work                      no pane",
+            "30000000  claude    idle   personal (c9d2a4f1)       no pane",
+            "40000000  codex     idle   personal (09f8da2b)       no pane",
+            "50000000  codex     idle   Team plan shared with t…  no pane",
+            "(project Fixture at /fixture)",
+            "",
+            "ACCOUNT                   LEFT           RESETS",
+            "b31315e3                  88% of Weekly  in 2 days",
+        ],
+        "{human}"
+    );
+    assert_eq!(
+        lines[10..14],
+        [
+            "work                      6% of Weekly   in 2 days",
+            "personal (c9d2a4f1)       41% of Weekly  in 2 days",
+            "personal (09f8da2b)       73% of Weekly  in 2 days",
+            "Team plan shared with t…  50% of Weekly  in 2 days",
+        ],
+        "{human}"
+    );
+
+    let value: serde_json::Value =
+        serde_json::from_str(&output(Listing::AccountSessions, true, true)).unwrap();
+    let accounts = value["data"]["accounts"].as_object().unwrap();
+    assert_eq!(
+        accounts["codex/d0e1f2a3-1b2c-4d3e-8f4a-5b6c7d8e9f00"]["label"],
+        "Team plan shared with the design group"
+    );
+    assert!(
+        accounts["claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11"]
+            .get("label")
+            .is_none()
+    );
+    assert_eq!(
+        value["data"]["sessions"][2]["account"],
+        "claude/c9d2a4f1-1b2c-4d3e-8f4a-5b6c7d8e9f00"
     );
 }
 

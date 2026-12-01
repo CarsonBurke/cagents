@@ -678,7 +678,7 @@ pub(super) fn list_human<'a>(
             accounts.push(account);
         }
     }
-    let keys = AccountKeys::of(&accounts);
+    let names = AccountNames::of(&accounts);
     let mut human = super::format::sparse_table(
         ["SESSION", "PROVIDER", "STATE", "ACCOUNT", "CONTEXT"],
         rows.iter()
@@ -695,7 +695,7 @@ pub(super) fn list_human<'a>(
                         .into(),
                     row.state.into(),
                     row.account
-                        .map(|account| keys.key(&account.id))
+                        .map(|account| names.name(&account.id))
                         .unwrap_or_default(),
                     context(row, length, shared.is_none(), channel, now),
                 ]
@@ -720,7 +720,7 @@ pub(super) fn list_human<'a>(
     if !accounts.is_empty() {
         human.push_str("\n\n");
         human.push_str(&super::format::sparse_table(
-            ["ACCOUNT", "LEFT", "RESETS", "LABEL"],
+            ["ACCOUNT", "LEFT", "RESETS"],
             accounts
                 .iter()
                 .map(|account| {
@@ -729,14 +729,9 @@ pub(super) fn list_human<'a>(
                         left.push_str(" (stale)");
                     }
                     [
-                        keys.key(&account.id),
+                        names.name(&account.id),
                         left,
                         resets.unwrap_or_else(|| "-".into()),
-                        account
-                            .label
-                            .as_deref()
-                            .map(super::format::plain)
-                            .unwrap_or_default(),
                     ]
                 })
                 .collect(),
@@ -858,35 +853,117 @@ fn context(
 /// How many columns of a title a row shows; the whole title is in `--json`.
 const TITLE_WIDTH: usize = 60;
 
-/// Names for the accounts one listing shows, the same in a row and in the
-/// account table: an account's key alone, since a row's provider column
-/// says whose it is, with an opaque key shortened as IDs are. Where two
-/// providers' accounts would read the same, both are named with their
-/// provider.
-struct AccountKeys {
-    length: usize,
-    qualified: Vec<String>,
+/// How many columns of an account's label a listing shows, with the key
+/// beside it when it has one; `--json` and `cagents account info` give the
+/// whole label.
+const LABEL_WIDTH: usize = 24;
+
+/// A label as a listing shows it: without the characters that show nothing,
+/// such as zero-width spaces and direction overrides, which would let two
+/// labels look alike yet differ, and with each run of whitespace or control
+/// characters as one space, which could otherwise read as a column's gap.
+fn shown_label(label: &str) -> String {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+    use unicode_width::UnicodeWidthChar;
+    let visible: String = label
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|&c| {
+            let group = c.general_category_group();
+            // Combining marks are zero-width but change what they follow.
+            group == GeneralCategoryGroup::Mark
+                || (c.general_category() != unicode_properties::GeneralCategory::Format
+                    && (c.is_whitespace() || c.width().is_some_and(|width| width > 0)))
+        })
+        .collect();
+    visible.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-impl AccountKeys {
+/// Names for the accounts one listing shows, the same in a row and in the
+/// account table. An account is named by its label when it has one, and
+/// otherwise by its key alone, since a row's provider column says whose it
+/// is, with an opaque key shortened as IDs are. Where two providers' keys
+/// would read the same, both are named with their provider. A label that
+/// would read as another account's name keeps its account's key beside it,
+/// so every account the listing names is told apart.
+struct AccountNames {
+    names: Vec<(String, String)>,
+}
+
+impl AccountNames {
     fn of(accounts: &[&SessionAccount]) -> Self {
         let length = super::format::abbreviation(
             accounts
                 .iter()
                 .filter_map(|account| Self::opaque(account.id.as_str())),
         );
-        let short = |id: &str| Self::short(id, length);
-        let qualified = accounts
+        let keys: Vec<String> = accounts
             .iter()
-            .map(|account| account.id.as_str())
-            .filter(|id| {
-                accounts
-                    .iter()
-                    .any(|other| other.id.as_str() != *id && short(other.id.as_str()) == short(id))
+            .map(|account| {
+                let id = account.id.as_str();
+                let short = Self::short(id, length);
+                let alike = accounts.iter().any(|other| {
+                    other.id.as_str() != id && Self::short(other.id.as_str(), length) == short
+                });
+                match id.split_once('/') {
+                    Some((provider, _)) if alike => format!("{provider}/{short}"),
+                    _ => short,
+                }
             })
-            .map(str::to_owned)
             .collect();
-        Self { length, qualified }
+        let labels: Vec<Option<String>> = accounts
+            .iter()
+            .map(|account| {
+                Some(shown_label(account.label.as_deref()?)).filter(|label| !label.is_empty())
+            })
+            .collect();
+        let shared = |names: &[String], index: usize| {
+            names
+                .iter()
+                .enumerate()
+                .any(|(other, name)| other != index && *name == names[index])
+        };
+        let first: Vec<String> = labels
+            .iter()
+            .zip(&keys)
+            .map(|(label, key)| match label {
+                Some(label) => super::format::clip(label, LABEL_WIDTH),
+                None => key.clone(),
+            })
+            .collect();
+        let mut names: Vec<String> = (0..first.len())
+            .map(|index| match &labels[index] {
+                Some(label) if shared(&first, index) => {
+                    let key = &keys[index];
+                    // At least a few columns of the label, beside even a
+                    // long key.
+                    let width = LABEL_WIDTH
+                        .saturating_sub(unicode_width::UnicodeWidthStr::width(key.as_str()) + 3)
+                        .max(4);
+                    format!("{} ({key})", super::format::clip(label, width))
+                }
+                _ => first[index].clone(),
+            })
+            .collect();
+        // Keys differ from one another, so a label that still reads as
+        // another name, as only a contrived one could, gives way to its key:
+        // first one shown as it is, which reads as the other's whole name.
+        while let Some(index) = {
+            let alike = |&index: &usize| names[index] != keys[index] && shared(&names, index);
+            (0..names.len())
+                .filter(alike)
+                .find(|&index| names[index] == first[index])
+                .or_else(|| (0..names.len()).find(alike))
+        } {
+            names[index] = keys[index].clone();
+        }
+        Self {
+            names: accounts
+                .iter()
+                .map(|account| account.id.as_str().to_owned())
+                .zip(names)
+                .collect(),
+        }
     }
 
     /// The part of an account ID after its provider, when it is a UUID.
@@ -902,15 +979,12 @@ impl AccountKeys {
         }
     }
 
-    fn key(&self, id: &cagents::account::AccountId) -> String {
-        let id = id.as_str();
-        let short = Self::short(id, self.length);
-        if self.qualified.iter().any(|qualified| qualified == id) {
-            let provider = id.split_once('/').map_or(id, |(provider, _)| provider);
-            format!("{provider}/{short}")
-        } else {
-            short
-        }
+    fn name(&self, id: &cagents::account::AccountId) -> String {
+        self.names
+            .iter()
+            .find(|(known, _)| known == id.as_str())
+            .map(|(_, name)| name.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -1321,7 +1395,7 @@ pub(super) mod tests {
             ["SESSION", "PROVIDER", "STATE", "ACCOUNT", "CONTEXT"]
         );
         let row = lines[1];
-        assert!(row.contains(" limited  system "), "{row}");
+        assert!(row.contains(" limited  work "), "{row}");
         assert!(
             row.contains("stopped: Claude weekly limit reached, resets in 2 hr"),
             "{row}"
@@ -1335,8 +1409,8 @@ pub(super) mod tests {
             [
                 "(project Fixture at /fixture)",
                 "",
-                "ACCOUNT  LEFT          RESETS   LABEL",
-                "system   0% of Weekly  in 2 hr  work",
+                "ACCOUNT  LEFT          RESETS",
+                "work     0% of Weekly  in 2 hr",
             ]
         );
 
@@ -1407,7 +1481,7 @@ pub(super) mod tests {
             "{human}"
         );
         assert!(
-            lines[2].starts_with("20000000  claude    waiting  system    "),
+            lines[2].starts_with("20000000  claude    waiting  work      "),
             "{human}"
         );
         // The table names each account as its rows do.
@@ -1416,9 +1490,9 @@ pub(super) mod tests {
             [
                 "(project Fixture at /fixture)",
                 "",
-                "ACCOUNT   LEFT                   RESETS   LABEL",
+                "ACCOUNT   LEFT                   RESETS",
                 "a84362d7  6% of Weekly           in 2 hr",
-                "system    73% of Weekly (stale)  in 2 hr  work",
+                "work      73% of Weekly (stale)  in 2 hr",
             ],
             "{human}"
         );
@@ -1428,20 +1502,100 @@ pub(super) mod tests {
     /// wherever either is named.
     #[test]
     fn accounts_that_would_read_alike_are_named_with_their_provider() {
-        let claude = account(0.5, false);
-        let mut codex = account(0.5, false);
+        let mut claude = account(0.5, false);
+        claude.label = None;
+        let mut codex = claude.clone();
         codex.id = "codex/system".parse().unwrap();
-        let other = {
-            let mut other = account(0.5, false);
-            other.id = "codex/a84362d7-c93d-4130-af49-34e6fd23b531"
-                .parse()
-                .unwrap();
-            other
+        let mut other = claude.clone();
+        other.id = "codex/a84362d7-c93d-4130-af49-34e6fd23b531"
+            .parse()
+            .unwrap();
+        let names = AccountNames::of(&[&claude, &codex, &other]);
+        assert_eq!(names.name(&claude.id), "claude/system");
+        assert_eq!(names.name(&codex.id), "codex/system");
+        assert_eq!(names.name(&other.id), "a84362d7");
+    }
+
+    /// A label names its account, cut to a few columns; labels that would
+    /// read alike keep their keys beside them, and a blank one is no label.
+    #[test]
+    fn a_label_names_its_account_unless_it_would_read_as_another() {
+        let with = |id: &str, label: Option<&str>| {
+            let mut account = account(0.5, false);
+            account.id = id.parse().unwrap();
+            account.label = label.map(str::to_owned);
+            account
         };
-        let keys = AccountKeys::of(&[&claude, &codex, &other]);
-        assert_eq!(keys.key(&claude.id), "claude/system");
-        assert_eq!(keys.key(&codex.id), "codex/system");
-        assert_eq!(keys.key(&other.id), "a84362d7");
+        let work = with("claude/a84362d7-c93d-4130-af49-34e6fd23b531", Some("work"));
+        let also = with("codex/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11", Some("work"));
+        let long = with(
+            "claude/c9d2a4f1-1b2c-4d3e-8f4a-5b6c7d8e9f00",
+            Some("Personal Max plan, shared with the team"),
+        );
+        let longer = with(
+            "claude/d0e1f2a3-1b2c-4d3e-8f4a-5b6c7d8e9f00",
+            Some("Personal Max plan, shared with family"),
+        );
+        let blank = with("claude/e1f2a3b4-1b2c-4d3e-8f4a-5b6c7d8e9f00", Some(" \t"));
+        let key = with(
+            "claude/f2a3b4c5-1b2c-4d3e-8f4a-5b6c7d8e9f00",
+            Some("e1f2a3b4"),
+        );
+        let system = with("claude/system", Some("work (a84362d7)"));
+        let names = AccountNames::of(&[&work, &also, &long, &longer, &blank, &key, &system]);
+        assert_eq!(names.name(&work.id), "work (a84362d7)");
+        assert_eq!(names.name(&also.id), "work (b31315e3)");
+        // Cut to fit beside the key in as many columns as a label alone.
+        assert_eq!(names.name(&long.id), "Personal Max… (c9d2a4f1)");
+        assert_eq!(names.name(&longer.id), "Personal Max… (d0e1f2a3)");
+        assert_eq!(names.name(&blank.id), "e1f2a3b4");
+        assert_eq!(names.name(&key.id), "e1f2a3b4 (f2a3b4c5)");
+        // A label that reads as another account's whole name gives way to
+        // its key.
+        assert_eq!(names.name(&system.id), "system");
+
+        let names = AccountNames::of(&[&work, &long]);
+        assert_eq!(names.name(&work.id), "work");
+        assert_eq!(names.name(&long.id), "Personal Max plan, shar…");
+
+        // Wide characters are cut by the columns they take.
+        let wide = with(
+            "claude/a84362d7-c93d-4130-af49-34e6fd23b531",
+            Some("研究チーム共有プランの長い名前"),
+        );
+        let names = AccountNames::of(&[&wide]);
+        assert_eq!(names.name(&wide.id), "研究チーム共有プランの…");
+    }
+
+    /// Characters that show nothing are left out, so two labels that look
+    /// alike are told apart, and whitespace reads as one space, not a gap
+    /// between columns.
+    #[test]
+    fn a_label_is_shown_as_it_reads() {
+        assert_eq!(shown_label("team\r\nplan"), "team plan");
+        assert_eq!(shown_label("  team \t plan  "), "team plan");
+        assert_eq!(shown_label("\u{202E}krow\u{2066}"), "krow");
+        assert_eq!(shown_label("wo\u{200B}rk\u{FEFF}"), "work");
+        // A combining accent stays on its letter.
+        assert_eq!(shown_label("e\u{301}quipe"), "e\u{301}quipe");
+        assert_eq!(shown_label("\u{200B}\u{200D}"), "");
+
+        let with = |id: &str, label: &str| {
+            let mut account = account(0.5, false);
+            account.id = id.parse().unwrap();
+            account.label = Some(label.to_owned());
+            account
+        };
+        let plain = with("claude/a84362d7-c93d-4130-af49-34e6fd23b531", "work");
+        let hidden = with(
+            "claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11",
+            "work\u{200B}",
+        );
+        let names = AccountNames::of(&[&plain, &hidden]);
+        assert_eq!(names.name(&plain.id), "work (a84362d7)");
+        assert_eq!(names.name(&hidden.id), "work (b31315e3)");
+        let blank = with("claude/c9d2a4f1-1b2c-4d3e-8f4a-5b6c7d8e9f00", "\u{200B}");
+        assert_eq!(AccountNames::of(&[&blank]).name(&blank.id), "c9d2a4f1");
     }
 
     #[test]
