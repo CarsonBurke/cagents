@@ -8,6 +8,7 @@
 use crate::github_identity::{GitHubRepoKey, PullRequestKey};
 use serde::{Deserialize, Serialize};
 
+pub mod scope;
 #[cfg(test)]
 mod tests;
 
@@ -29,9 +30,9 @@ pub enum Reference {
     /// [`Self::Number`].
     Bare {
         number: u64,
-        /// Each repository the message names a pull request or issue in, as
-        /// `owner/repo#N` or an address does, or runs `gh` against with
-        /// `-R owner/repo`, in order and without repeats.
+        /// The first two repositories the message names, by `owner/repo#N`,
+        /// a pull request's or issue's address or API path, or `gh -R`, as
+        /// [`scope::Scope`] reads them.
         message: Box<[RepoKeyOrd]>,
     },
     /// The pull request whose head is this branch.
@@ -265,21 +266,21 @@ pub fn prose(text: &str) -> Vec<Signal> {
     for line in outside_code(text) {
         hash_references(&line, &mut signals);
     }
-    let mut message = signals
-        .iter()
-        .filter_map(|signal| match &signal.reference {
-            Reference::PullRequest(key) => Some(key.repository.clone()),
-            _ => None,
-        })
-        .chain(gh_repositories(text))
-        .collect::<Vec<_>>();
     if signals
         .iter()
         .any(|signal| matches!(signal.reference, Reference::Number(_)))
     {
-        message.sort();
-        message.dedup();
-        let message: Box<[RepoKeyOrd]> = message.into();
+        // Only whether every repository the message names is the chat's
+        // own counts, which two that differ already answer.
+        let message: Box<[RepoKeyOrd]> = scope::Scope::of(text, false)
+            .repositories
+            .iter()
+            .take(2)
+            .filter_map(|(owner, name)| {
+                GitHubRepoKey::new("github.com", None, &**owner, &**name).ok()
+            })
+            .map(|repository| RepoKeyOrd::from(&repository))
+            .collect();
         for signal in &mut signals {
             if let Reference::Number(number) = signal.reference {
                 signal.reference = Reference::Bare {
@@ -290,42 +291,6 @@ pub fn prose(text: &str) -> Vec<Signal> {
         }
     }
     dedupe(signals)
-}
-
-/// The repositories `text` runs `gh` against with `-R owner/repo` or
-/// `--repo owner/repo`, in a command in prose or code, which ends at a line,
-/// a backtick or a shell operator. Only `gh`'s flag counts: `ls -R src/app`
-/// names a directory.
-fn gh_repositories(text: &str) -> impl Iterator<Item = RepoKeyOrd> + '_ {
-    text.split(['\n', '`', ';', '|', '&'])
-        .filter(|command| command.contains("-R") || command.contains("--repo"))
-        .flat_map(|command| {
-            let words = command
-                .split_whitespace()
-                .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'')))
-                .collect::<Vec<_>>();
-            let mut runs_gh = false;
-            let mut found = Vec::new();
-            for (index, word) in words.iter().enumerate() {
-                if program_name(word) == "gh" {
-                    runs_gh = true;
-                    continue;
-                }
-                if !runs_gh {
-                    continue;
-                }
-                let value = match *word {
-                    "-R" | "--repo" => words.get(index + 1).copied(),
-                    word => word
-                        .strip_prefix("--repo=")
-                        .or_else(|| word.strip_prefix("-R").filter(|rest| !rest.is_empty())),
-                };
-                if let Some(repository) = value.and_then(repository_selector) {
-                    found.push(RepoKeyOrd::from(&repository));
-                }
-            }
-            found
-        })
 }
 
 fn dedupe(mut signals: Vec<Signal>) -> Vec<Signal> {

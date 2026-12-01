@@ -374,34 +374,46 @@ fn prose_mentions_urls_and_hash_numbers_outside_code() {
         vec![
             (key("o", "r", 5), Relation::Mentioned),
             (key("up", "r", 6), Relation::Mentioned),
-            (bare(4, &[("o", "r"), ("up", "r")]), Relation::Mentioned),
-            (bare(10, &[("o", "r"), ("up", "r")]), Relation::Mentioned),
+            (bare(4, &[("up", "r"), ("o", "r")]), Relation::Mentioned),
+            (bare(10, &[("up", "r"), ("o", "r")]), Relation::Mentioned),
         ]
     );
 }
 
 #[test]
 fn a_bare_number_in_prose_carries_the_repositories_its_message_names() {
-    // The repositories a message names a number in, or runs `gh` against,
-    // say which repository its bare numbers mean.
-    let text = "Ran `gh pr view 339 -R Octo/Stats` and `gh api --repo=a/b x`; \
-        as #339 says, see c/d#1. `ls -R src/app` and `-R e/f` name no repository.";
-    assert_eq!(
-        of(&prose(text)),
-        vec![
-            (key("c", "d", 1), Relation::Mentioned),
-            (
-                bare(339, &[("a", "b"), ("c", "d"), ("octo", "stats")]),
-                Relation::Mentioned
-            ),
-        ]
-    );
-    // A message naming no repository leaves its bare numbers to the rest of
-    // the conversation.
-    assert_eq!(
-        of(&prose("Fixed by #20.")),
-        vec![(bare(20, &[]), Relation::Mentioned)]
-    );
+    // The repositories a message names a number in, code included, or runs
+    // `gh` against, say which repository its bare numbers mean; the first
+    // two say whether any is another than the chat's.
+    for (text, number, message) in [
+        (
+            "Merged `octo/stats#339`; #339 fixed it.",
+            339,
+            &[("octo", "stats")][..],
+        ),
+        (
+            "Ran `gh pr list -R me/app,` and #12 is open.",
+            12,
+            &[("me", "app")],
+        ),
+        (
+            "See https://github.com/other/x/issues/12 (#12).",
+            12,
+            &[("other", "x")],
+        ),
+        (
+            "c/d#1 and a/b#2, then e/f#3; #4 is ours.",
+            4,
+            &[("c", "d"), ("a", "b")],
+        ),
+        ("`ls -R src/app` lists #5.", 5, &[]),
+    ] {
+        let found = of(&prose(text));
+        assert!(
+            found.contains(&(bare(number, message), Relation::Mentioned)),
+            "{text}: {found:?}"
+        );
+    }
 }
 
 #[test]

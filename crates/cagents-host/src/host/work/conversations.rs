@@ -1280,9 +1280,18 @@ impl Handle {
                 let elsewhere = numbered_elsewhere(
                     watched,
                     facts.project.as_ref().and_then(ProjectFacts::repository),
+                    &state.observed,
                 );
                 for (reference, aggregate) in ranked(watched) {
-                    if bare_elsewhere(reference, &elsewhere) {
+                    // A bare number that means another repository's pull
+                    // request, or none, asks nothing and spends no lookup.
+                    if bare_elsewhere(reference, &elsewhere)
+                        || matches!(reference, Reference::Bare { .. })
+                            && !matches!(
+                                resolve(reference, facts, &state.branches),
+                                Resolved::Key(_)
+                            )
+                    {
                         continue;
                     }
                     let worked_on = aggregate.relation.worked_on();
@@ -1678,10 +1687,15 @@ fn resolve(
 }
 
 /// The numbers the conversation named pull requests by in repositories
-/// other than `own`, by `owner/repo#N`, an address or `gh -R`. A bare `#N`
-/// in prose then means that pull request, listed already, rather than the
-/// chat's own.
-fn numbered_elsewhere(watched: &Watched, own: Option<&GitHubRepoKey>) -> BTreeSet<u64> {
+/// other than `own`, by `owner/repo#N`, an address or `gh -R`, leaving out
+/// those GitHub says are no pull request. A bare `#N` in prose then means
+/// that pull request, listed already, rather than the chat's own, as the
+/// chat reads it.
+fn numbered_elsewhere(
+    watched: &Watched,
+    own: Option<&GitHubRepoKey>,
+    observed: &BTreeMap<PullRequestKeyOrd, Observed>,
+) -> BTreeSet<u64> {
     let Some(own) = own else {
         return BTreeSet::new();
     };
@@ -1689,7 +1703,10 @@ fn numbered_elsewhere(watched: &Watched, own: Option<&GitHubRepoKey>) -> BTreeSe
         .references
         .keys()
         .filter_map(|reference| match reference {
-            Reference::PullRequest(key) if !same_repository(&key.repository, own) => {
+            Reference::PullRequest(key)
+                if !same_repository(&key.repository, own)
+                    && !observed.get(key).is_some_and(|read| read.missing) =>
+            {
                 Some(key.number)
             }
             _ => None,
@@ -1760,7 +1777,7 @@ fn assemble(
             ),
         );
     }
-    let elsewhere = numbered_elsewhere(watched, repository.as_ref());
+    let elsewhere = numbered_elsewhere(watched, repository.as_ref(), observed);
     for (reference, aggregate) in &watched.references {
         let Some(facts) = facts else {
             break;

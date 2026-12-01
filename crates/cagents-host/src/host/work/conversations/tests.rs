@@ -394,14 +394,29 @@ fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere(
         // One naming only the chat's own repository, or none, means its own.
         (bare(41, &["me"]), Relation::Mentioned, false),
         (bare(42, &[]), Relation::Mentioned, false),
+        // GitHub says gone's #50 is no pull request, so #50 is the chat's.
+        (
+            Reference::PullRequest(key("gone", 50)),
+            Relation::Mentioned,
+            false,
+        ),
+        (bare(50, &[]), Relation::Mentioned, false),
     ]);
     let mut observed = BTreeMap::new();
-    for number in [339, 40, 41, 42] {
+    for number in [339, 40, 41, 42, 50] {
         observed.insert(
             key("me", number),
             observed_now(&listed(number, "x", "OPEN")),
         );
     }
+    observed.insert(
+        key("gone", 50),
+        Observed {
+            missing: true,
+            checked: Some(Instant::now()),
+            ..Observed::default()
+        },
+    );
     let list = assemble(&watched, Some(&facts), &observed, &BTreeMap::new(), None);
     let mut listed = list
         .pull_requests
@@ -409,7 +424,10 @@ fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere(
         .map(|row| (row.repository.owner.as_str(), row.number))
         .collect::<Vec<_>>();
     listed.sort();
-    assert_eq!(listed, vec![("me", 41), ("me", 42), ("octo", 339)]);
+    assert_eq!(
+        listed,
+        vec![("me", 41), ("me", 42), ("me", 50), ("octo", 339)]
+    );
 }
 
 #[test]
