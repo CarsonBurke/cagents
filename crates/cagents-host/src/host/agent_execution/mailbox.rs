@@ -2053,6 +2053,7 @@ impl Handle {
             .map_or_else(super::WorkAttempt::default, |host| {
                 super::begin_work(&host, session, handle)
             });
+        let began = Instant::now();
         let begun = match &self.0.frames {
             Some(frames) if handle.accepts_mailbox_evidence() => begin_recorded(
                 frames,
@@ -2078,10 +2079,12 @@ impl Handle {
                 });
             }
         };
+        // What handing it over took counts toward the wait.
         let wait = match entry {
             chat::runtime::CourierEntry::Prompt => ANSWER_WAIT,
             chat::runtime::CourierEntry::Steer => steer_wait,
-        };
+        }
+        .saturating_sub(began.elapsed());
         let outcome = match answer.within(wait) {
             Some(outcome) => outcome,
             None if entry == chat::runtime::CourierEntry::Steer => {
