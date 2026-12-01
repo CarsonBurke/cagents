@@ -25,21 +25,7 @@ fn entry(account: &AccountInfo) -> Entry<'_> {
     Entry {
         id: &account.id,
         provider: account.provider.executable(),
-        name: account
-            .label
-            .as_deref()
-            .or_else(|| {
-                account
-                    .registered_identity
-                    .as_ref()
-                    .and_then(|identity| identity.email.as_deref())
-            })
-            .or_else(|| {
-                account
-                    .observed_identity
-                    .as_ref()
-                    .and_then(|identity| identity.email.as_deref())
-            }),
+        name: super::raw_name(account),
         default: account.default_for_new_chats,
         current: account.selected_by_caller,
         archived: account.archived,
@@ -60,15 +46,19 @@ pub(super) fn output(report: &Report) -> CommandOutput {
         [
             "ACCOUNT", "PROVIDER", "NAME", "DEFAULT", "CURRENT", "ARCHIVED",
         ],
-        accounts
+        report
+            .accounts
             .iter()
-            .map(|account| {
+            .map(|info| {
+                let account = entry(info);
                 [
                     account.id.to_string(),
                     account.provider.into(),
                     format!(
                         "{}{}",
-                        account.name.unwrap_or("identity unknown"),
+                        super::display_name(info)
+                            .as_deref()
+                            .unwrap_or("identity unknown"),
                         if account.identity_conflict {
                             " (identity conflict)"
                         } else {
