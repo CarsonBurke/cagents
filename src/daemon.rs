@@ -406,14 +406,30 @@ impl HostLease {
             return Err(io::Error::last_os_error().into());
         }
         lock.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        // A daemon that crashed can leave its lease and listener held for a
+        // moment by a child it had forked and not yet execed: the child holds
+        // a copy of every descriptor until exec closes them. They are no
+        // daemon's once the one the lease records has exited, so wait for
+        // the copies to close rather than refuse to start.
+        let grace = std::time::Instant::now() + PREDECESSOR_COPY_GRACE;
+        let copies_closing = || std::time::Instant::now() < grace && recorded_owner_exited(&lock);
         // SAFETY: flock receives a live file descriptor and no pointer data.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(PlatformError::AlreadyRunning {
-                path: paths.socket.clone(),
-            });
+        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if !copies_closing() {
+                return Err(PlatformError::AlreadyRunning {
+                    path: paths.socket.clone(),
+                });
+            }
+            std::thread::sleep(PREDECESSOR_COPY_POLL);
         }
-
-        recover_stale_socket(&paths.socket)?;
+        loop {
+            match recover_stale_socket(&paths.socket) {
+                Err(PlatformError::AlreadyRunning { .. }) if copies_closing() => {
+                    std::thread::sleep(PREDECESSOR_COPY_POLL);
+                }
+                result => break result?,
+            }
+        }
         let record = lock_owner_bytes(std::process::id(), proof)?;
         before_write(&lock, &record)?;
         write_lock_owner_bytes(&lock, &record)?;
@@ -614,7 +630,29 @@ fn store_maintenance_guard(
     })
 }
 
-#[cfg(feature = "host")]
+/// How long a starting daemon waits for a crashed predecessor's forked
+/// children to close their copies of its lease and listener. A child execs
+/// within moments, a little longer on a loaded host. The saved-data claim,
+/// taken next, waits as long for the same predecessor.
+#[cfg(any(feature = "host", feature = "test-support"))]
+const PREDECESSOR_COPY_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(any(feature = "host", feature = "test-support"))]
+const PREDECESSOR_COPY_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Whether the daemon this lease file records has exited. A record that
+/// cannot be read names no daemon that can be shown gone, as when the lease
+/// is held for maintenance before any daemon ran.
+#[cfg(any(feature = "host", feature = "test-support"))]
+fn recorded_owner_exited(mut lock: &File) -> bool {
+    // The owner's record is written in place, never through this offset.
+    lock.seek(SeekFrom::Start(0)).is_ok()
+        && read_lock_metadata::<StoredLockMetadata>(lock).is_ok_and(|stored| {
+            stored.pid > 1 && recorded_daemon_exited(stored.pid).unwrap_or(false)
+        })
+}
+
+#[cfg(any(feature = "host", feature = "test-support"))]
 fn recorded_daemon_exited(pid: u32) -> io::Result<bool> {
     if pid <= 1 {
         return Err(io::Error::new(
@@ -1478,6 +1516,63 @@ mod tests {
         let expected = unsafe { libc::geteuid() };
         assert_eq!(peer_uid(&client).unwrap(), expected);
         assert_eq!(peer_uid(&server).unwrap(), expected);
+    }
+
+    /// Holds the lease and listener as a crashed daemon's forked child does
+    /// until it execs: an open description of each, with the lease recording
+    /// `owner`.
+    #[cfg(feature = "host")]
+    fn forked_copies(paths: &RuntimePaths, owner: u32) -> (File, UnixListener) {
+        prepare_runtime_directory(&paths.directory).unwrap();
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(PRIVATE_FILE_MODE)
+            .custom_flags(LOCK_OPEN_FLAGS)
+            .open(&paths.lock)
+            .unwrap();
+        // SAFETY: flock receives a live file descriptor and no pointer data.
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        write_lock_owner_bytes(&lock, &lock_owner_bytes(owner, &proof()).unwrap()).unwrap();
+        (lock, crate::descriptor::bind(&paths.socket).unwrap())
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_crashed_daemons_forked_copies_delay_its_successor_instead_of_refusing_it() {
+        use std::time::Duration;
+        let root = tempdir().unwrap();
+        let paths = paths(root.path().join("runtime"));
+        let mut crashed = std::process::Command::new("true").spawn().unwrap();
+        let crashed_pid = crashed.id();
+        crashed.wait().unwrap();
+        let copies = forked_copies(&paths, crashed_pid);
+        let exec = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(copies);
+        });
+        let started = Instant::now();
+
+        let lease = HostLease::acquire(&paths, &proof()).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        exec.join().unwrap();
+        assert!(!paths.socket.exists());
+        drop(lease);
+
+        // A lease whose recorded owner still runs is refused at once.
+        let copies = forked_copies(&paths, std::process::id());
+        let started = Instant::now();
+        assert!(matches!(
+            HostLease::acquire(&paths, &proof()),
+            Err(PlatformError::AlreadyRunning { .. })
+        ));
+        assert!(started.elapsed() < PREDECESSOR_COPY_GRACE);
+        drop(copies);
     }
 
     #[cfg(feature = "host")]
