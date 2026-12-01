@@ -939,10 +939,14 @@ fn quiesce_source(
     result.map_err(|error| completed_error(error, &completed, service_stopped, background_tasks))
 }
 
-fn acknowledged_prepare_required() -> UpdateError {
-    invalid(
-        "The installed update requires the source to checkpoint its live work. The current terminal service is still running.",
-    )
+/// Names what kept the source from checkpointing, as the review did.
+fn acknowledged_prepare_required(daemon: &impact::DaemonImpact) -> UpdateError {
+    let mut message = "The installed update requires the source to checkpoint its live work. The current terminal service is still running.".to_owned();
+    for notice in daemon.review_notices() {
+        message.push(' ');
+        message.push_str(&notice);
+    }
+    invalid(message)
 }
 
 fn quiesce_inner(
@@ -968,12 +972,9 @@ fn quiesce_inner(
     }
     let acknowledged_only = source.preparation_mode() == PreparationMode::AcknowledgedOnly;
     if acknowledged_only
-        && preview
-            .daemon
-            .as_ref()
-            .is_some_and(impact::DaemonImpact::blocked)
+        && let Some(daemon) = preview.daemon.as_ref().filter(|daemon| daemon.blocked())
     {
-        return Err(acknowledged_prepare_required());
+        return Err(acknowledged_prepare_required(daemon));
     }
     // Finish the ordinary, cancellable wait before collecting destructive consent.
     if preview.daemon.as_ref().is_some_and(|daemon| {
@@ -1012,7 +1013,7 @@ fn quiesce_inner(
         .clone()
         .ok_or_else(|| invalid("The source disappeared during update review"))?;
     if acknowledged_only && daemon.blocked() {
-        return Err(acknowledged_prepare_required());
+        return Err(acknowledged_prepare_required(&daemon));
     }
     // Retain the full original census before any floor action can remove a
     // conversation. A later Ready checkpoint contains only its surviving subset.

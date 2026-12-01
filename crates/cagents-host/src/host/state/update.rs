@@ -147,7 +147,7 @@ pub(in crate::host) fn inspect_fenced(
             .proof()
             .clone();
         if let Err(reason) = super::unresolved_checkpoint(&store, &proof) {
-            tracing::warn!(%reason, "an update must stop the service");
+            tracing::debug!(%reason, "only a service stop can install an update");
             blockers.push(crate::update::impact::UNRESOLVED_CHECKPOINT.into());
         }
         if let Err(reason) = store.preflight_recovered(&mut migrations) {
@@ -158,7 +158,7 @@ pub(in crate::host) fn inspect_fenced(
     }
     // A preserving update needs this as well; a service stop does not.
     if let Err(reason) = super::preservation_directory_refusal() {
-        tracing::warn!(%reason, "an update must stop the service");
+        tracing::debug!(%reason, "only a service stop can install an update");
         blockers.push(crate::update::impact::PRESERVATION_UNAVAILABLE.into());
     }
     let mut unsettled = Vec::new();

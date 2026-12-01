@@ -4086,7 +4086,17 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         (Policy::WhenIdle, Disposition::WaitsForIdle),
     ] {
         let impact = update::inspect(&host, policy, false).unwrap();
-        assert!(impact.blockers.is_empty(), "{:?}", impact.blockers);
+        // This runs in this machine's own runtime and data directories, where
+        // only a service stop may be able to install an update.
+        assert!(
+            impact.blockers.iter().all(|blocker| [
+                crate::update::impact::UNRESOLVED_CHECKPOINT,
+                crate::update::impact::PRESERVATION_UNAVAILABLE,
+            ]
+            .contains(&blocker.as_str())),
+            "{:?}",
+            impact.blockers
+        );
         assert_eq!(impact.sessions[0].disposition, disposition);
         assert_eq!(
             impact.sessions[0].reason,

@@ -21,9 +21,10 @@ pub enum SessionKind {
 }
 
 /// A source's blockers for what keeps it from preparing any update, whatever
-/// the update carries. Each sends the update to a service stop.
+/// the update carries. Waiting never clears them; only a service stop installs.
 pub const UNRESOLVED_CHECKPOINT: &str = "An earlier update's checkpoint is unresolved.";
 pub const PRESERVATION_UNAVAILABLE: &str = "Terminal preservation is unavailable.";
+const CLEARED_ONLY_BY_SERVICE_STOP: &[&str] = &[UNRESOLVED_CHECKPOINT, PRESERVATION_UNAVAILABLE];
 
 /// A conversation has a delivery in flight: a run its dispatcher claimed but
 /// the provider hasn't started, which is never redispatched after a restart,
@@ -486,10 +487,10 @@ impl DaemonImpact {
                     "Scheduled work is still being checked. Wait for it to finish before updating."
                 }
                 UNRESOLVED_CHECKPOINT => {
-                    "An earlier update did not finish, so this one stops the terminal service instead of carrying running work through."
+                    "An earlier update did not finish, and waiting will not clear it. Installing this update means stopping the terminal service and the work running in it."
                 }
                 PRESERVATION_UNAVAILABLE => {
-                    "Running terminals cannot be preserved through this update, so it stops the terminal service instead."
+                    "Running work cannot be kept through this update, and waiting will not change that. Installing it means stopping the terminal service and the work running in it."
                 }
                 _ => {
                     "The update could not confirm that running work can be preserved. Let pending work finish, check that conversations and terminals respond, then try the update again."
@@ -504,6 +505,14 @@ impl DaemonImpact {
 
     /// Whether something has to be resolved by hand before the update can
     /// install. A conversation the update waits on is not that.
+    /// Whether something holds the update back that waiting never clears,
+    /// so it installs only by stopping the terminal service.
+    pub fn needs_service_stop_to_install(&self) -> bool {
+        self.blockers
+            .iter()
+            .any(|blocker| CLEARED_ONLY_BY_SERVICE_STOP.contains(&blocker.as_str()))
+    }
+
     pub fn blocked(&self) -> bool {
         !self.blockers.is_empty()
             || self
@@ -1576,7 +1585,7 @@ pub(super) mod tests {
     /// review shows, rather than asking the person to retry what retrying
     /// never clears.
     #[test]
-    fn a_source_that_cannot_prepare_any_update_says_it_stops_the_service() {
+    fn a_source_that_cannot_prepare_any_update_says_only_a_service_stop_installs() {
         let mut daemon = blocked();
         daemon.blockers = vec![
             UNRESOLVED_CHECKPOINT.into(),
@@ -1587,9 +1596,15 @@ pub(super) mod tests {
         assert!(
             notices
                 .iter()
-                .all(|notice| notice.contains("stops the terminal service")),
+                .all(|notice| notice.contains("waiting will not")
+                    && notice.ends_with(
+                        "means stopping the terminal service and the work running in it."
+                    )),
             "{notices:?}"
         );
+        assert!(daemon.needs_service_stop_to_install());
+        daemon.blockers = vec!["Wait for starting sessions to finish opening.".into()];
+        assert!(!daemon.needs_service_stop_to_install());
     }
 
     /// A waiting conversation, one that needs attention, one the update
