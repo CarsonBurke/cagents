@@ -2900,8 +2900,8 @@ harness, it provides:
   session. It reuses the recorded executables through the development runner
   and refuses compilation under the native lock. The session's private bus,
   which its daemon, portal and notification recorder use, lasts until `stop`
-  rather than ending with the first window, so the relaunched app joins it. `relaunch` stays in the
-  foreground until that UI exits; run measurements from another shell and
+  rather than ending with the first window, so the relaunched app joins it.
+  `relaunch` stays in the foreground until that UI exits; run measurements from another shell and
   finish with `stop`. This preserves the daemon and live providers, whereas
   `stop` ends them. Add `--chat-stages` to record UI-thread chat stage timings
   under `logs/` on normal close; these measure synchronous work rather than
@@ -2996,28 +2996,33 @@ harness, it provides:
   opens inside the session, where `drive` can operate it: `drive key ctrl+l`,
   `drive type PATH`, `drive key Return`. `kde`, `gnome` and `cosmic` select
   those backends where they are installed.
-- **Desktop notifications.** Nothing on a session's private bus draws
-  notifications, so before the app starts, a recorder from the tool owns
-  `org.freedesktop.Notifications` there. The recorder,
-  `tests/fixtures/notification-server.py`, is the same on both sides. The
-  daemon's notices travel through the notification portal, so start with
-  `--portal gtk` to have them reach it. `notification wait [--timeout
-  SECONDS]` waits up to 30 seconds by default for the next notification no
-  earlier `wait` printed. It prints the title, body, sender and buttons the
-  daemon sent, so a steps file can show the exact text. `shot NAME
-  --notification` then draws that notification, or the newest when none was
-  waited for, over the app's top right corner. The card is the tool's own
-  drawing of exactly what was sent, not the desktop's bubble. Nothing expires,
-  and a notice the daemon withdrew or replaced is still drawn, with a
-  warning. `notification list` prints every notification and withdrawal as
-  JSON lines; after `stop`, it prints the last session's. The record is in
-  `logs/notifications-SIDE.jsonl` and the recorder's own messages are in
-  `logs/notifications-SIDE.log`. A new session on that side starts both
-  afresh. A notification preview needs notifications on in the fixture's
-  settings, which the app reads at startup and writes once it starts, so
-  close the window, change them and `relaunch`; the session's bus outlives
-  its first window, so the relaunched app reaches the same portal and
-  recorder. A steps file for `pair ... --width 1200 --portal gtk`:
+- **Desktop notifications.** Start with `--portal gtk`: the daemon sends its
+  notices through the notification portal, and without one they go nowhere.
+  Turn previews on in the fixture's settings, then run `notification wait`
+  and `shot NAME --notification`. Before the app starts, the tool starts its
+  recorder, `tests/fixtures/notification-server.py`, which is the same on
+  both sides. It owns `org.freedesktop.Notifications` on the session's
+  private bus, where nothing else draws notifications.
+  - `notification wait [--timeout SECONDS]` prints the title, body, sender
+    and buttons of the session's next notification that no earlier `wait`
+    printed, waiting up to 30 seconds by default. The first `wait` returns
+    the session's first notification, even one that arrived before it ran.
+  - `shot NAME --notification` draws that notification, or the newest when
+    none was waited for, over the top right corner. The card is the tool's
+    own drawing of exactly what was sent, not a desktop's bubble. Nothing
+    expires, and a notice the daemon withdrew or replaced is still drawn,
+    with a warning.
+  - `notification list` prints every notification and withdrawal as JSON
+    lines; after `stop`, it prints the last session's. The record is in
+    `logs/notifications-SIDE.jsonl` and the recorder's messages are in
+    `logs/notifications-SIDE.log`. A new session on that side starts both
+    afresh.
+
+  The app reads its settings at startup and saves them over the file while
+  it runs, so an edit holds only while its window is closed: close it, edit,
+  and `relaunch`. The session's bus outlives its first window, so the
+  relaunched app reaches the same portal and recorder. A steps file for
+  `pair ... --width 1200 --portal gtk`:
 
   ```sh
   evidence drive wait Projects
@@ -3030,6 +3035,8 @@ harness, it provides:
       else printf "\n[notifications]\nwhile_focused = true\nmessage_previews = true\n" >>"$f"; fi'
   evidence relaunch &
   evidence drive wait Projects --timeout 60
+  # The offline provider's first turn then finishes after 3 seconds.
+  evidence env sh -c 'echo 3 >"$CAGENTS_EVIDENCE_FIXTURE/home/.claude/fixture-first-turn-seconds"'
   evidence cli project open '{fixture}/project'
   evidence cli agent spawn --provider claude --name loader --project '{fixture}/project' 'Tidy the settings loader'
   evidence notification wait --timeout 60

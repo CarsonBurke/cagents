@@ -4,7 +4,7 @@
   notification-server.py serve RECORD
   notification-server.py wait RECORD CURSOR [--timeout SECONDS]
   notification-server.py list RECORD
-  notification-server.py draw RECORD CURSOR IMAGE --window-width PX
+  notification-server.py draw RECORD CURSOR IMAGE --output-width PX
 
 A nested evidence session has its own D-Bus session bus, where nothing draws
 notifications: the daemon's notices go through the notification portal to
@@ -23,7 +23,7 @@ desktop that keeps them until they are read would not. `RECORD` alone, without
 `wait` prints the next notification that no earlier `wait` printed, counting
 them in CURSOR, or exits 1 after SECONDS (default 30). `list` prints every
 record. `draw` adds the notification the last `wait` printed, or the newest one
-when none was waited for, to IMAGE, a capture of the app window WINDOW-WIDTH
+when none was waited for, to IMAGE, a capture of the session's output OUTPUT-WIDTH
 logical pixels wide, as a card in its top right corner the way a desktop draws
 a notification over the app. The card shows the summary, body, application and
 buttons the sender gave, in this tool's style rather than any desktop's.
@@ -151,7 +151,15 @@ def serve(record: Path) -> None:
         output.write(json.dumps(entry, ensure_ascii=False) + "\n")
         output.flush()
 
-    def call(_connection, sender, _path, _interface, method, parameters, invocation) -> None:
+    def call(connection, sender, path, interface, method, parameters, invocation) -> None:
+        # A call left unanswered would hold the portal for the bus's timeout.
+        try:
+            answer(sender, method, parameters, invocation)
+        except Exception as error:  # noqa: BLE001
+            print(f"{method} failed: {error!r}", file=sys.stderr, flush=True)
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.Failed", str(error))
+
+    def answer(sender, method, parameters, invocation) -> None:
         if method == "Notify":
             app_name, replaces, icon, summary, body, actions, hints, timeout = parameters.unpack()
             number = replaces or state["next"]
@@ -252,8 +260,9 @@ def wait(record: Path, cursor: Path, timeout: float) -> None:
             return
         if time.monotonic() >= deadline:
             fail(f"no new notification within {timeout:g} seconds ({seen} arrived before); "
-                 "the daemon sends them through the notification portal, so start the session with --portal gtk, "
-                 f"and see {record.with_suffix('.log')}")
+                 "the daemon sends them through the notification portal, so the session needs --portal gtk, "
+                 "and only for the events its notification settings turn on; "
+                 f"see {record.with_suffix('.log')}")
         time.sleep(0.1)
 
 
@@ -274,7 +283,7 @@ def chosen(record: Path, cursor: Path) -> dict:
     return arrived[seen - 1] if 0 < seen <= len(arrived) else arrived[-1]
 
 
-def draw(record: Path, cursor: Path, image: Path, window_width: int) -> None:
+def draw(record: Path, cursor: Path, image: Path, output_width: int) -> None:
     import cairo
     import gi
 
@@ -288,7 +297,7 @@ def draw(record: Path, cursor: Path, image: Path, window_width: int) -> None:
               "drawing it as it was sent", file=sys.stderr)
     surface = cairo.ImageSurface.create_from_png(str(image))
     # The capture is in device pixels; the card is laid out in logical ones.
-    scale = surface.get_width() / window_width if window_width > 0 else 1.0
+    scale = surface.get_width() / output_width if output_width > 0 else 1.0
     context = cairo.Context(surface)
     context.scale(scale, scale)
     logical_width = surface.get_width() / scale
@@ -389,7 +398,7 @@ def main() -> None:
     drawing.add_argument("record", type=Path)
     drawing.add_argument("cursor", type=Path)
     drawing.add_argument("image", type=Path)
-    drawing.add_argument("--window-width", type=int, required=True)
+    drawing.add_argument("--output-width", type=int, required=True)
     argv = sys.argv[1:]
     # The original form: a record path alone serves.
     if len(argv) == 1 and argv[0] not in ("serve", "wait", "list", "draw", "-h", "--help"):
@@ -398,13 +407,13 @@ def main() -> None:
     if arguments.command == "serve":
         serve(arguments.record)
     elif arguments.command == "wait":
-        if not 0 < arguments.timeout <= 600:
-            fail("notification wait --timeout must be from 0 to 600 seconds", 2)
+        if not 1 <= arguments.timeout <= 600:
+            fail("notification wait --timeout must be from 1 to 600 seconds", 2)
         wait(arguments.record, arguments.cursor, arguments.timeout)
     elif arguments.command == "list":
         list_records(arguments.record)
     else:
-        draw(arguments.record, arguments.cursor, arguments.image, arguments.window_width)
+        draw(arguments.record, arguments.cursor, arguments.image, arguments.output_width)
 
 
 if __name__ == "__main__":

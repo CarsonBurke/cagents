@@ -69,7 +69,7 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
   shot NAME [--lossless] [--notification]
                   Capture on HOST and bring back shots/SIDE-NAME.webp;
                   --lossless keeps every pixel, and --notification draws the
-                  last notification waited for over the app. Exits 4 when
+                  last notification waited for, or the newest, over the app. Exits 4 when
                   that shot was edited here and so kept; the capture is in
                   raw/.
   fetch           Bring back every shot and the manifest. The host's copies

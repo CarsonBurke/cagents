@@ -109,6 +109,8 @@ STUBS = {
         done
         if [ "$1" = start ] && [ "${#program[@]}" -gt 0 ]; then
             [ -z "${STUB_APP_FAILS:-}" ] || exit 3
+            # The last session's window is no window of this one.
+            rm -f "$STUB_LOG/ui-ran"
             mkdir -p "$root"
             # Like the real harness, a portal session runs the app on its own bus.
             [ -z "${portal:-}" ] || export DBUS_SESSION_BUS_ADDRESS=stub-portal-bus XDG_CONFIG_HOME=$root/xdg-config
@@ -1502,9 +1504,13 @@ class Evidence(unittest.TestCase):
     def test_scoped_ui_fixture_applies_to_additional_windows(self) -> None:
         self.assert_open_window_uses_built_products(scoped=True)
 
-    def assert_open_window_uses_built_products(self, scoped=False) -> None:
+    def test_additional_windows_stay_on_the_apps_bus(self) -> None:
+        self.assert_open_window_uses_built_products(portal=True)
+
+    def assert_open_window_uses_built_products(self, scoped=False, portal=False) -> None:
         self.built()
-        self.run_tool("start", "after", "--workspace-trace", *(["--ui-scoped-fixture"] if scoped else []))
+        self.run_tool("start", "after", "--workspace-trace", *(["--ui-scoped-fixture"] if scoped else []),
+                      *(["--portal", "gtk"] if portal else []))
         primary = int((self.logs / "ui-pid").read_text())
         cargo_before = (self.logs / "cargo").read_text()
         receipt = self.task / "session/window-window-2"
@@ -1535,6 +1541,10 @@ class Evidence(unittest.TestCase):
                     self.assertNotIn(f"{name}=", (self.logs / "daemon-start-env").read_text())
                     self.assertNotIn(f"{name}=", self.run_tool("cli", "print-env").stdout)
             self.assertIn(str(self.task / "logs/ui-after-window-2.log"), (self.logs / "runner").read_text())
+            if portal:
+                # A relaunch after it, and nested, still join the app's bus.
+                self.assertIn("DBUS_SESSION_BUS_ADDRESS=stub-portal-bus\n", (self.logs / "ui-env").read_text())
+                self.assertIn("DBUS_SESSION_BUS_ADDRESS=stub-portal-bus\n", (self.task / "session/app-env").read_text())
             os.kill(primary, 0)
             self.assertFalse((self.task / "session/replaying").exists())
             self.assertFalse(self.lock_is_free(self.native_lock))
@@ -3929,7 +3939,7 @@ class NotificationRecorder(unittest.TestCase):
         image = self.root / "shot.png"
         image.write_bytes(plain_png(1200, 800))
         drawn = subprocess.run(["/usr/bin/python3", "-I", str(NOTIFIER), "draw", str(record), str(cursor), str(image),
-                                "--window-width", "600"], capture_output=True, text=True, timeout=HANG_GUARD)
+                                "--output-width", "600"], capture_output=True, text=True, timeout=HANG_GUARD)
         self.assertEqual(drawn.returncode, 0, drawn.stderr)
         # It was closed since, which a desktop would no longer show.
         self.assertIn("was withdrawn or replaced since", drawn.stderr)

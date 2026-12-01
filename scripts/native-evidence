@@ -1393,7 +1393,6 @@ run_app() {
     fi
     cd -- "$checkout"
     record_app_env
-    record_notifications "$side"
     session_variables='WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XCURSOR_THEME XCURSOR_SIZE'
     write_session_cargo "$side" "$checkout"
     session_path=$state/session-bin:
@@ -1483,11 +1482,19 @@ run_app() {
 # and a relaunched app joins it again, so the first window closing must not end
 # it: this says the app exited and stays until the session stops.
 run_first_app() {
-    local side=$1 status=0
-    run_app "$side" "" "$(cat -- "$state/start-restore-existing-only" 2>/dev/null)" || status=$?
+    local side=$1 status supervisor
+    record_notifications "$side"
+    # run_app relies on errexit, which || would suspend for all of it.
+    set +e
+    (
+        set -e
+        run_app "$side" "" "$(cat -- "$state/start-restore-existing-only" 2>/dev/null)"
+    )
+    status=$?
+    set -e
     printf '%s\n' "$status" >"$state/app-exited"
-    if [ -e "$state/ready" ] && [ ! -e "$state/failed" ]; then
-        while [ ! -e "$state/stop" ] && live_session; do sleep 0.2; done
+    if [ -e "$state/ready" ] && [ ! -e "$state/failed" ] && supervisor=$(cat "$state/pid" 2>/dev/null); then
+        while [ ! -e "$state/stop" ] && [ -d "/proc/$supervisor" ]; do sleep 0.5; done
     fi
     return "$status"
 }
@@ -1537,6 +1544,8 @@ cmd_open_window() {
     local session_environment
     session_environment=$(timeout -k 5 30 niri-harness --session "$session_name" env)
     eval "$session_environment"
+    # The app's own bus, which the harness's environment does not name.
+    join_app_env
     original=$(app_window_ids) || die 'could not observe the current native windows'
     # Only an exclusive lease names an existing window. Other observers
     # use shared locks and can inspect this slot alongside us.
@@ -1598,7 +1607,7 @@ cmd_relaunch() {
         esac
         shift
     done
-    [ -f "$state/app-exited" ] || [ -f "$harness_root/session.rc" ] || die 'close the app window before relaunching it'
+    [ -f "$state/app-exited" ] || die 'close the app window before relaunching it'
     exec 7>"$state/relaunch.lock"
     flock -n 7 || die 'a relaunched app is already running'
     nested_session_env
@@ -1835,13 +1844,21 @@ join_app_env() {
 
 # Nothing on the session's private bus draws notifications, so the daemon's
 # notices would go nowhere. A recorder from this tool, the same on both sides,
-# owns org.freedesktop.Notifications there before the app starts; one started
-# by a relaunch on the same bus leaves the first recording.
+# owns org.freedesktop.Notifications there for the whole session, starting
+# before the app, which must not activate the host's notification service
+# there first.
 record_notifications() {
-    local side=$1
+    local side=$1 diagnostics=$logs/notifications-$1.log
     [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 0
     /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" serve "$logs/notifications-$side.jsonl" \
-        >>"$logs/notifications-$side.log" 2>&1 </dev/null 7>&- 8<&- 9>&- &
+        >>"$diagnostics" 2>&1 </dev/null 7>&- 8<&- 9>&- &
+    local recorder=$! _
+    for _ in {1..50}; do
+        grep -qs '^recording notifications' "$diagnostics" && return 0
+        kill -0 "$recorder" 2>/dev/null || break
+        sleep 0.1
+    done
+    printf 'native-evidence: notifications will not be recorded this session; see %s\n' "$diagnostics" >&2
 }
 
 cmd_notification() {
@@ -1892,7 +1909,7 @@ cmd_nested() {
 }
 
 cmd_shot() {
-    local name=${1:-} side encoding=(-quality 92) notification= window_width
+    local name=${1:-} side encoding=(-quality 92) notification= output_width
     [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die 'shot name must use letters, digits and hyphens' 2
     shift
     while [ "$#" -gt 0 ]; do
@@ -1905,7 +1922,7 @@ cmd_shot() {
     done
     side=$(current_side)
     load_side "$side" "$state/source"
-    window_width=$(
+    output_width=$(
         # A command substitution does not inherit errexit.
         set -e
         nested_session_env
@@ -1923,7 +1940,8 @@ width, height = viewport["width"], viewport["height"]
 w, h = window["size"]
 if w > width + 2 or h > height + 2:
     sys.exit(f"native-evidence: app window {w}x{h} exceeds viewport {width}x{height}; restart with a larger --width/--height")
-print(w)
+# niri-harness captures the whole output.
+print(width)
 ' <<<"$observed"
         timeout -k 5 60 niri-harness --no-heal --session "$session_name" shot "$side-$name" >/dev/null
     )
@@ -1940,7 +1958,7 @@ print(w)
         cp -- "$capture" "$incoming.png"
         capture=$incoming.png
         if ! /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" draw \
-            "$logs/notifications-$side.jsonl" "$state/notifications-seen" "$capture" --window-width "$window_width"; then
+            "$logs/notifications-$side.jsonl" "$state/notifications-seen" "$capture" --output-width "$output_width"; then
             rm -rf -- "$incoming" "$incoming.png"
             die "could not draw the notification on the shot $side-$name"
         fi
