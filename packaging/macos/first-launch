@@ -1,9 +1,21 @@
 #!/bin/sh
 # The disk image app follows the same managed installation as the terminal
-# installer. This helper only prepares that installation for the launcher.
+# installer. This helper prepares that installation for the launcher and,
+# when one already exists, says which release opens.
+#
+# Exit status, for the launcher:
+#   0   open the selected release
+#   64  (EX_USAGE) the app is not in Applications
+#   75  (EX_TEMPFAIL) the person chose to update; the updater opens Cagents
+#   any other: the installation could not be prepared
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
+# The Linux contract test supplies stand-ins for the Darwin desktop tools.
+desktop=${CAGENTS_TEST_DESKTOP_TOOLS:-}
+osascript=${desktop:-/usr/bin}/osascript
+open=${desktop:-/usr/bin}/open
+launchctl=${desktop:-/bin}/launchctl
 
 : "${HOME:?HOME is not set}"
 case $HOME in /*) ;; *) exit 1 ;; esac
@@ -22,11 +34,186 @@ installed() {
         && [ ! -L "$prefix/.previous" ] && [ -f "$prefix/.previous" ] \
         && [ -x "$prefix/current/bin/cagents-ui" ]
 }
-installed && exit 0
+valid_version() {
+    case $1 in ''|[!0-9]*|*..*|*[!0-9A-Za-z.+~-]*) return 1 ;; esac
+}
 
-IFS= read -r version < "$resources/release-version"
-case $version in ''|[!0-9]*|*..*|*[!0-9A-Za-z.+~-]*) exit 1 ;; esac
-archive=$resources/cagents-$version-aarch64-apple-darwin.tar.gz
+# Prints -1, 0 or 1 as SemVer precedence orders $1 against $2, as the
+# updater's semver ordering does: build metadata after + carries none, and a
+# prerelease precedes its release. Fails for a version that is not SemVer.
+precedence() {
+    LC_ALL=C awk -v a="$1" -v b="$2" '
+    function identifiers(text, numeric_without_zero,   count, index_, part) {
+        if (text == "") return 0
+        count = split(text, part, ".")
+        for (index_ = 1; index_ <= count; index_++) {
+            if (part[index_] !~ /^[0-9A-Za-z-]+$/) return 0
+            if (numeric_without_zero && part[index_] ~ /^0[0-9]+$/) return 0
+        }
+        return 1
+    }
+    function parse(version, side,   at) {
+        at = index(version, "+")
+        if (at) {
+            if (!identifiers(substr(version, at + 1), 0)) return 0
+            version = substr(version, 1, at - 1)
+        }
+        at = index(version, "-")
+        prerelease[side] = ""
+        if (at) {
+            prerelease[side] = substr(version, at + 1)
+            if (!identifiers(prerelease[side], 1)) return 0
+            version = substr(version, 1, at - 1)
+        }
+        if (version !~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/) return 0
+        release[side] = version
+        return 1
+    }
+    # Digit strings without leading zeros, of any length.
+    function number(x, y) {
+        if (length(x) != length(y)) return length(x) < length(y) ? -1 : 1
+        return text(x, y)
+    }
+    function text(x, y) {
+        x = x ""; y = y ""
+        return x < y ? -1 : (x > y ? 1 : 0)
+    }
+    BEGIN {
+        if (!parse(a, 1) || !parse(b, 2)) exit 2
+        split(release[1], left, "."); split(release[2], right, ".")
+        for (field = 1; field <= 3; field++)
+            if (order = number(left[field], right[field])) { print order; exit }
+        if (prerelease[1] == "" || prerelease[2] == "") {
+            print ((prerelease[1] == "") - (prerelease[2] == "")); exit
+        }
+        count1 = split(prerelease[1], left, "."); count2 = split(prerelease[2], right, ".")
+        for (field = 1; field <= count1 && field <= count2; field++) {
+            digits1 = left[field] ~ /^[0-9]+$/; digits2 = right[field] ~ /^[0-9]+$/
+            if (digits1 && digits2) order = number(left[field], right[field])
+            else if (digits1 != digits2) order = digits1 ? -1 : 1
+            else order = text(left[field], right[field])
+            if (order) { print order; exit }
+        }
+        print (count1 < count2 ? -1 : (count1 > count2 ? 1 : 0))
+    }'
+}
+
+# The person is at the Mac only in its graphical session. A launch from
+# ssh or a background job must never wait on a dialog nobody can answer.
+interactive() {
+    [ "$("$launchctl" managername 2>/dev/null)" = Aqua ]
+}
+
+# Shows an alert and prints the button chosen, or nothing if it timed out.
+# Escape chooses the first button. Text is passed as arguments, never as
+# part of the script.
+alert() {
+    "$osascript" -e 'on run argv' \
+        -e 'activate' \
+        -e 'set choices to items 3 thru -1 of argv' \
+        -e 'try' \
+        -e 'set answer to display alert (item 1 of argv) message (item 2 of argv) buttons choices default button (count of choices) cancel button 1 giving up after 300' \
+        -e 'on error number -128' \
+        -e 'return item 1 of choices' \
+        -e 'end try' \
+        -e 'if gave up of answer then return ""' \
+        -e 'return button returned of answer' \
+        -e 'end run' \
+        "$@" 2>/dev/null || :
+}
+
+say() {
+    printf 'cagents: %s\n' "$*" >&2
+}
+
+quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+upgrade_command="cagents daemon upgrade --version"
+
+# Opening the installed release instead of updating: the person still finds
+# the update in cagents, or runs it themselves.
+cannot_update() {
+    say "cannot start the update to $bundled: $1"
+    alert "Cagents cannot update to $bundled" \
+        "$1
+
+Cagents opens $current. To update, choose Update in the notice it shows or in Settings, About, or run in Terminal:
+
+$upgrade_command $bundled" \
+        "Open $current" > /dev/null
+    exit 0
+}
+
+# Updates through the installed release's own updater, the one its windows
+# use: it downloads the signed release, shows which terminals and agents the
+# update stops or restarts, waits for confirmation, stops the daemon and
+# hands over. Its review needs a terminal, so it runs in Terminal, and that
+# window opens Cagents on the new release when the update finishes.
+update() {
+    bin=$(CDPATH= cd -P "$prefix/current/bin" 2>/dev/null && pwd -P) && [ -x "$bin/cagents" ] \
+        || cannot_update "The installed command line of cagents $current is missing."
+    directory=$(mktemp -d "${TMPDIR:-/tmp}/cagents-update.XXXXXX") \
+        || cannot_update "There is no space for the update's Terminal command."
+    script=$directory/Update\ cagents.command
+    if ! {
+        printf '#!/bin/sh\n'
+        printf 'rm -rf %s\n' "$(quote "$directory")"
+        printf 'printf "%%s\\n\\n" %s\n' "$(quote "Updating cagents $current to $bundled.")"
+        printf 'if %s daemon upgrade --version %s; then\n' "$(quote "$bin/cagents")" "$(quote "$bundled")"
+        printf '    exec /usr/bin/open %s\n' "$(quote "$bundle")"
+        printf 'fi\n'
+        printf 'printf "\\n%%s\\n" %s\n' "$(quote "cagents $current is still installed. Open Cagents to continue with it.")"
+        printf 'exit 1\n'
+    } > "$script" || ! chmod 0700 "$script"; then
+        rm -rf "$directory"
+        cannot_update "Its Terminal command could not be written."
+    fi
+    if ! "$open" "$script"; then
+        rm -rf "$directory"
+        cannot_update "Terminal did not open."
+    fi
+    exit 75
+}
+
+# An installed release is never replaced from here: replacing it means
+# stopping the daemon, which only the update flow does safely.
+choose() {
+    current=$(readlink "$prefix/current" 2>/dev/null) || exit 0
+    current=${current#versions/}
+    valid_version "$current" && valid_version "$bundled" || exit 0
+    order=$(precedence "$bundled" "$current") || exit 0
+    case $order in
+        1)
+            if ! interactive; then
+                say "this app brings cagents $bundled, but the installed $current stays selected. To update, run: $upgrade_command $bundled"
+                exit 0
+            fi
+            choice=$(alert "Update cagents to $bundled?" \
+                "cagents $current is installed. This copy of Cagents brings $bundled.
+
+The update runs in Terminal. It shows which terminals and agents it stops or restarts, and asks before changing anything. Cagents then opens on $bundled." \
+                "Open $current" "Update to $bundled")
+            [ "$choice" != "Update to $bundled" ] || update
+            ;;
+        -1)
+            say "this app brings cagents $bundled; the installed, newer $current stays selected"
+            interactive || exit 0
+            alert "cagents $current stays selected" \
+                "This copy of Cagents brings $bundled, which is older than the installed $current. Cagents opens $current." \
+                "Open $current" > /dev/null
+            ;;
+    esac
+    exit 0
+}
+
+bundled=
+IFS= read -r bundled < "$resources/release-version" || :
+installed && choose
+
+valid_version "$bundled" || exit 1
+archive=$resources/cagents-$bundled-aarch64-apple-darwin.tar.gz
 checksums=$resources/SHA256SUMS-macos
 [ -f "$archive" ] && [ -f "$checksums" ] || exit 1
 
@@ -37,5 +224,7 @@ installer_checksum=$(shasum -a 256 install-macos.sh)
 grep -Fqx -- "$installer_checksum" "$checksums" || exit 1
 export CAGENTS_ARCHIVE="$archive" CAGENTS_CHECKSUMS="$checksums"
 # The window starts or adopts the daemon after acquiring its window lease.
-# Another first launch may have finished while this installer was waiting.
-/bin/sh "$resources/install-macos.sh" --version "$version" --prefix "$prefix" --no-start --bootstrap || installed
+# Another first launch may have finished while this installer was waiting,
+# perhaps with another release, which the person hears about as above.
+/bin/sh "$resources/install-macos.sh" --version "$bundled" --prefix "$prefix" --no-start --bootstrap \
+    || { installed && choose; } || exit 1

@@ -90,6 +90,10 @@ int main(int argc, char **argv)
         report("The Cagents first-launch installer did not finish.");
     if (WEXITSTATUS(status) == EX_USAGE)
         report("Drag Cagents to Applications, then open the copy in Applications.");
+    /* The person chose to update the installed release. Its updater runs in
+     * Terminal and opens Cagents again when it finishes. */
+    if (WEXITSTATUS(status) == EX_TEMPFAIL)
+        return 0;
     if (WEXITSTATUS(status) != 0)
         report("Cagents could not finish installation. Open Cagents again to retry.");
 #else
