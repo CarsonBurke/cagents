@@ -1321,6 +1321,9 @@ class QueuedWork(unittest.TestCase):
                    "  codex-beta · Second Codex · alpha: its current turn will be interrupted\n"
                    "Update now? [Y/n] \n[rehearsal prompt='Update now? [Y/n]' answer='yes']\n")
         self.assertEqual(list(interruptions_consented(review + changed)), ["codex-beta"])
+        # The first yes was refused for the change, so only the second stands.
+        refused = review + "[rehearsal prompt='Update now? [Y/n]' answer='yes']\n" + changed
+        self.assertEqual(list(interruptions_consented(refused)), ["codex-beta"])
         # A later review starts afresh; what an earlier yes consented to stays consented.
         again = ("Update cagents 0.2.7 -> 0.2.8\n"
                  "  Keep running (1)        1 agent; work continues\n"

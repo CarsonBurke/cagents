@@ -298,10 +298,14 @@ def interruptions_consented(transcript, *, approved=False):
     changes, which revise what the next answer confirms. An agent is named by
     the first part of its review label: for the seeded chats, its name.
     """
-    pending, listing, changes = set(), False, False
+    # A yes the daemon refuses, because the review changed meanwhile, is
+    # followed by the changes and asked again: only the last yes to a review
+    # stands.
+    pending, listing, changes, confirmed = set(), False, False, None
     for line in transcript.replace('\r', '').splitlines():
         if REVIEW_START.match(line):
-            pending, listing, changes = set(), False, False
+            yield from confirmed or ()
+            pending, listing, changes, confirmed = set(), False, False, None
         elif line == REVIEW_CHANGED:
             listing, changes = False, True
         elif REVIEW_INTERRUPTS.match(line):
@@ -315,10 +319,8 @@ def interruptions_consented(transcript, *, approved=False):
         else:
             listing = False
             if REVIEW_YES.match(line.strip()):
-                yield from sorted(pending)
-                pending, changes = set(), False
-    if approved:
-        yield from sorted(pending)
+                confirmed, changes = sorted(pending), False
+    yield from confirmed if confirmed is not None else sorted(pending) if approved else ()
 
 
 def daemon_owner(root):
