@@ -440,7 +440,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sorted(call[0] for call in self.calls()), sorted([
             "check-format", "check-protocol-contract", "check-older-clients", "check-update-sources",
-            "script-contracts", "script-contracts",
+            "check-bundled-assets", "script-contracts", "script-contracts",
         ]))
 
     def test_setup_installs_the_toolchain_rust_toolchain_toml_names_then_runs_the_doctor(self):

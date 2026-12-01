@@ -93,6 +93,11 @@ jobs:
           python3 -I -B tests/check_update_sources.py -v
           python3 -I -B scripts/check-update-sources
 
+      - name: Check every bundled asset's current hash is recorded last
+        run: |
+          python3 -I -B tests/check_bundled_assets.py -v
+          python3 -I -B scripts/check-bundled-assets
+
       - name: Verify the source remains unchanged
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"

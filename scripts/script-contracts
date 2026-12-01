@@ -285,6 +285,7 @@ SOURCE_JOB_FIXTURES = (
     "tests/protocol_contract.py",
     "tests/check_older_clients.py",
     "tests/check_update_sources.py",
+    "tests/check_bundled_assets.py",
 )
 
 # Python suites deliberately outside the script contracts, so that a new suite
