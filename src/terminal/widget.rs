@@ -2243,15 +2243,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         review.add_action(Action::Click);
         // Nothing is painted for this control. It still needs real extents,
         // or flat and mouse review cannot find it, so it takes the card's top
-        // padding: on screen, above the first row, and over no cell.
-        if geometry.content_bounds.y > bounds.y {
-            review.set_bounds(Rect::new(
-                f64::from(bounds.x),
-                f64::from(bounds.y),
-                f64::from(bounds.x + bounds.width),
-                f64::from(geometry.content_bounds.y),
-            ));
-        }
+        // padding: on screen, above the first row, and over no cell. Without
+        // padding it keeps a one-pixel strip along the top edge.
+        review.set_bounds(Rect::new(
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.x + bounds.width),
+            f64::from(geometry.content_bounds.y.max(bounds.y + 1.0)),
+        ));
         children.push(A11yTree::leaf(
             review,
             a11y.control_id.as_ref().unwrap().clone(),
