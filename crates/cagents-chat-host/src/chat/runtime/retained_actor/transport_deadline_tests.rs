@@ -255,8 +255,15 @@ fn a_stalled_helper_admission_returns_within_the_courier_wait() {
             wait,
         )
         .unwrap();
-    assert!(began.elapsed() < TIMEOUT / 2, "{:?}", began.elapsed());
+    assert!(
+        began.elapsed() < wait + Duration::from_millis(800),
+        "{:?}",
+        began.elapsed()
+    );
     assert!(!answer.admitted());
+    // It has its place in the helper's order already: a later input waits
+    // for it rather than overtaking it.
+    assert_eq!(actor.pending_inputs().len(), 1);
     assert_eq!(answer.within(Duration::ZERO), None);
     // The helper settles the input in the end: the courier hears that.
     actor.settle_input_fixture(RetainedInputOutcome::Acknowledged(Ok(())));

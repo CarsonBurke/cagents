@@ -2178,6 +2178,17 @@ impl RemoteActor {
         payload: InputPayload,
         settle: Duration,
     ) -> Result<crossbeam_channel::Receiver<Result<(), Rejection>>, String> {
+        let reserved = self.reserve_input(payload, settle)?;
+        Ok(self.send_reserved(reserved))
+    }
+    /// Gives one input its place in the helper's order, refusing it if it
+    /// cannot have one: from here its outcome is the helper's to give, and
+    /// later inputs wait for it.
+    fn reserve_input(
+        &self,
+        payload: InputPayload,
+        settle: Duration,
+    ) -> Result<ReservedInput, String> {
         if self.0.close_only {
             return Err(close_only_refusal());
         }
@@ -2277,13 +2288,30 @@ impl RemoteActor {
             break;
         }
         self.0.wake.notify();
+        Ok(ReservedInput {
+            identity,
+            payload,
+            response,
+        })
+    }
+    /// Sends a reserved input to the helper, which can take up to
+    /// [`TIMEOUT`]; the receiver gives its outcome.
+    fn send_reserved(
+        &self,
+        reserved: ReservedInput,
+    ) -> crossbeam_channel::Receiver<Result<(), Rejection>> {
+        let ReservedInput {
+            identity,
+            payload,
+            response,
+        } = reserved;
         // Preserve the exact identity and envelope before crossing the socket.
         // An ambiguous write keeps the receipt pending and fences new input
         // until the metadata pump observes, retransmits or settles it.
         let refusal = match self.answer::<InputReceipt>("input", json!([identity, payload])) {
             Ok(Ok(receipt)) => {
                 self.apply_receipts(&[receipt]);
-                return Ok(response);
+                return response;
             }
             Ok(Err(refusal)) => {
                 tracing::warn!(
@@ -2319,7 +2347,7 @@ impl RemoteActor {
             uncertain.refusal = refusal;
         }
         self.0.wake.notify();
-        Ok(response)
+        response
     }
     /// Inputs reach the helper one at a time, so a caller who arrives while
     /// an earlier input is unconfirmed waits for it to be settled rather
@@ -2719,8 +2747,8 @@ impl RemoteActor {
     }
     /// Has the helper admit the courier's prompt, waiting for that at most
     /// `wait`: the call to the helper can take up to [`TIMEOUT`], and the
-    /// courier must not hold its caller that long. Admission still under way
-    /// then is answered as the prompt is, later.
+    /// courier must not hold its caller that long. A prompt still being
+    /// admitted then is answered as one admitted is, later.
     pub(in crate::chat::runtime) fn begin_courier_prompt(
         &self,
         text: String,
@@ -2738,37 +2766,37 @@ impl RemoteActor {
             },
             None => InputPayload::IdlePrompt { text, steer },
         };
-        let (admit, admission) = crossbeam_channel::bounded(1);
+        // Its place in the helper's order is taken here, so no later input
+        // overtakes it, and what refuses it at once is answered at once.
+        let reserved = self
+            .reserve_input(payload, Duration::ZERO)
+            .map_err(Rejection::Refused)?;
+        let response = reserved.response.clone();
+        // Only the call to the helper waits on another thread.
+        let (hand, handed) = crossbeam_channel::bounded(1);
+        let _ = hand.send(reserved);
+        let (sent, sending) = crossbeam_channel::bounded(1);
         let actor = self.clone();
+        let take = handed.clone();
         let spawned = thread::Builder::new()
             .name("cagents-courier-admission".into())
             .spawn(move || {
-                let _ = admit.send(actor.enqueue_payload_within(payload, Duration::ZERO));
+                if let Ok(reserved) = take.recv() {
+                    actor.send_reserved(reserved);
+                    let _ = sent.send(());
+                }
             });
         if let Err(error) = spawned {
-            return Err(Rejection::Refused(format!(
-                "Cannot hand the message to the conversation's helper: {error}"
-            )));
+            tracing::warn!(%error, "cannot hand a courier prompt to the helper aside; sending it in turn");
+            if let Ok(reserved) = handed.try_recv() {
+                self.send_reserved(reserved);
+            }
+            return Ok(super::super::CourierAnswer::pending(response, true));
         }
-        let admitted = match admission.recv_timeout(wait) {
-            Ok(admitted) => admitted,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                return Ok(super::super::CourierAnswer::pending(
-                    later_admission(admission),
-                    false,
-                ));
-            }
-            // The admission ended without a word: the helper may have it.
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                return Err(Rejection::Unacknowledged(
-                    "The message's admission to the conversation's helper ended unanswered".into(),
-                ));
-            }
-        };
-        // The helper admitted it, for its actor to give the provider.
-        admitted
-            .map(|reply| super::super::CourierAnswer::pending(reply, true))
-            .map_err(Rejection::Refused)
+        // The helper admitted it within the wait, for its actor to give the
+        // provider; past the wait, its outcome follows all the same.
+        let admitted = sending.recv_timeout(wait).is_ok();
+        Ok(super::super::CourierAnswer::pending(response, admitted))
     }
     pub(crate) fn try_idle_compact(&self, request: Option<uuid::Uuid>) -> Result<(), Rejection> {
         if let Some(request) = request {
@@ -3159,32 +3187,11 @@ fn validate_presentation_codec(version: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// The answer to a courier prompt whose admission is still under way: a
-/// refusal to admit it, or once admitted, the answer to it. Should the
-/// admission go unanswered, so does the prompt.
-fn later_admission(
-    admission: crossbeam_channel::Receiver<
-        Result<crossbeam_channel::Receiver<Result<(), Rejection>>, String>,
-    >,
-) -> crossbeam_channel::Receiver<Result<(), Rejection>> {
-    let (answer, answered) = crossbeam_channel::bounded(1);
-    let forwarded = thread::Builder::new()
-        .name("cagents-courier-admission".into())
-        .spawn(move || {
-            let outcome = match admission.recv() {
-                Ok(Ok(reply)) => match reply.recv() {
-                    Ok(outcome) => outcome,
-                    Err(_) => return,
-                },
-                Ok(Err(refusal)) => Err(Rejection::Refused(refusal)),
-                Err(_) => return,
-            };
-            let _ = answer.send(outcome);
-        });
-    if let Err(error) = forwarded {
-        tracing::warn!(%error, "cannot wait for a retained conversation to admit a message");
-    }
-    answered
+/// An input given its place in the helper's order, yet to be sent.
+struct ReservedInput {
+    identity: InputIdentity,
+    payload: serde_json::Value,
+    response: crossbeam_channel::Receiver<Result<(), Rejection>>,
 }
 
 fn close_only_refusal() -> String {
