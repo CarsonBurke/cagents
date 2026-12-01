@@ -8859,7 +8859,8 @@ fn a_call_the_permission_check_blocked_is_denied_rather_than_failed() {
     adapter.receive(json!({"type":"assistant","uuid":"call","message":{"id":"m","content":[
         {"type":"tool_use","id":"push","name":"Bash","input":{"command":"git push"}},
         {"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"/w/a.rs","old_string":"a","new_string":"b"}},
-        {"type":"tool_use","id":"test","name":"Bash","input":{"command":"cargo test"}}
+        {"type":"tool_use","id":"test","name":"Bash","input":{"command":"cargo test"}},
+        {"type":"tool_use","id":"repo","name":"mcp__forge__open_repository","input":{"name":"foo"}}
     ]}})).unwrap();
     adapter.receive(json!({"type":"system","subtype":"permission_denied","uuid":"advisory","tool_use_id":"push","tool_name":"Bash","decision_reason_type":"classifier","decision_reason":"Pushing needs your approval"})).unwrap();
     for (id, text) in [
@@ -8869,6 +8870,8 @@ fn a_call_the_permission_check_blocked_is_denied_rather_than_failed() {
             "<tool_use_error>Permission to use Edit has been denied by your rule Edit(/w/**).</tool_use_error>",
         ),
         ("test", "Exit code 101\ntest failed"),
+        // A tool's own error that reads like a block names no tool of its own.
+        ("repo", "Permission to use repository foo has been denied"),
     ] {
         adapter.receive(json!({"type":"user","uuid":format!("result-{id}"),"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"is_error":true,"content":text}]}})).unwrap();
     }
@@ -8880,14 +8883,80 @@ fn a_call_the_permission_check_blocked_is_denied_rather_than_failed() {
     assert_eq!(status(&adapter, "push"), Some(ToolStatus::Denied));
     assert_eq!(status(&adapter, "edit"), Some(ToolStatus::Denied));
     assert_eq!(status(&adapter, "test"), Some(ToolStatus::Failed));
+    assert_eq!(status(&adapter, "repo"), Some(ToolStatus::Failed));
     // A stop's record that follows settles the person's refusals as
     // stopped, but a block was never the person's.
     let stop = adapter.receive(json!({"type":"user","uuid":"stop","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}})).unwrap();
+    for id in ["push", "edit"] {
+        assert_eq!(
+            status(&adapter, id),
+            Some(ToolStatus::Denied),
+            "{id}: {:?}",
+            stop.events
+        );
+    }
+}
+
+/// A call the person denies in cagents never ran, so it reads as refused
+/// rather than failed, and a later stop does not rewrite that.
+#[test]
+fn a_call_denied_in_cagents_reads_as_refused() {
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
+    adapter
+        .send_prompt("push it".into(), vec![], PromptMode::Send)
+        .unwrap();
+    adapter
+        .receive(
+            json!({"type":"assistant","uuid":"call","message":{"id":"m","content":[
+                {"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"git push"}}
+            ]}}),
+        )
+        .unwrap();
+    adapter
+        .receive(approval("p", "Bash", json!({"command":"git push"})))
+        .unwrap();
+    adapter
+        .command(Command::Answer {
+            request_id: "p".into(),
+            action: "deny".into(),
+            answers: vec![],
+        })
+        .unwrap();
+    adapter.receive(json!({"type":"user","uuid":"result","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","is_error":true,"content":"The user denied this request"}]}})).unwrap();
+    adapter.receive(json!({"type":"user","uuid":"stop","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}})).unwrap();
     assert_eq!(
-        status(&adapter, "push"),
-        Some(ToolStatus::Denied),
-        "{:?}",
-        stop.events
+        adapter
+            .tool_item(&ScopedId::new(None, "tool-1"))
+            .and_then(|item| item.content.status()),
+        Some(ToolStatus::Denied)
+    );
+}
+
+/// Reading a block back from the transcript, where no advisory was saved,
+/// ends where the live session did: a stop's record after it does not make
+/// it stopped.
+#[test]
+fn a_saved_block_before_a_stop_stays_denied() {
+    let mut history = correlation_history(vec![
+        stop_call(),
+        json!({"type":"user","uuid":"block","parent_tool_use_id":null,"message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_stop","content":"Permission to use Bash has been denied because Claude Code is running in don't ask mode.","is_error":true}
+        ]}}),
+        stop_record_frame("stop-record", "[Request interrupted by user for tool use]"),
+    ]);
+    let mut adapter = Claude::default();
+    let step = adapter
+        .replay_history_page(&history.page().unwrap())
+        .unwrap();
+    assert_eq!(
+        last_items(&step.events)
+            .iter()
+            .find(|item| item.id == "toolu_stop")
+            .and_then(|item| item.content.status()),
+        Some(ToolStatus::Denied)
     );
 }
 

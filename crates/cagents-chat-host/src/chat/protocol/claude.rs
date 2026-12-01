@@ -3426,10 +3426,12 @@ impl Claude {
                             .is_some()
                             .then(|| plan::answered(&item.content))
                             .flatten();
-                        let blocked = self.blocked_calls.contains(&key);
-                        // A stop is worded as the person declining a call,
-                        // never as the permission check blocking it.
-                        let checked = blocked || blocked_by_permissions(&text);
+                        // Claude Code's permission check blocked the call,
+                        // by its advisory or by its result's wording. A stop
+                        // is worded as the person declining a call, never as
+                        // the check blocking it.
+                        let blocked =
+                            self.blocked_calls.contains(&key) || blocked_by_permissions(&text);
                         apply_result(
                             &mut item.content,
                             text,
@@ -3595,7 +3597,7 @@ impl Claude {
                             }
                         }
                         if track_refusals
-                            && !checked
+                            && !blocked
                             && item.content.status() == Some(ToolStatus::Denied)
                         {
                             self.refused_calls.push(ScopedId::new(child, &item.id));
@@ -8643,14 +8645,13 @@ fn cut_short(frame: &Value) -> bool {
 }
 
 /// Whether a failed result is the call being refused or cut short rather
-/// than failing: the person declined it, a permission rule or mode blocked
-/// it, or it was interrupted before it finished. Claude Code reports each as
+/// than failing: the person declined it, or it was interrupted before it
+/// finished. A permission rule or mode blocking it is `blocked_by_permissions`,
+/// kept apart so that a stop's record never settles such a call as stopped. Claude Code reports each as
 /// an error, in fixed wording.
 fn refusal(text: &str, structured: &Value) -> Option<ToolStatus> {
     let text = text.trim_start();
-    if text.starts_with("The user doesn't want to proceed with this tool use")
-        || blocked_by_permissions(text)
-    {
+    if text.starts_with("The user doesn't want to proceed with this tool use") {
         Some(ToolStatus::Denied)
     } else if structured["interrupted"].as_bool() == Some(true)
         || text.starts_with("<error>Command was aborted before completion")
@@ -8665,13 +8666,17 @@ fn refusal(text: &str, structured: &Value) -> Option<ToolStatus> {
 
 /// Whether a failed result is Claude Code's permission check refusing the
 /// call, by a rule or the permission mode, rather than the person: "Permission
-/// to use Bash has been denied ...".
+/// to use Bash has been denied ...". The wording names a tool, a single word
+/// such as `Edit` or `mcp__forge__open`, so a tool's own error that reads
+/// alike, such as "Permission to use repository foo has been denied", is not
+/// taken for a block.
 fn blocked_by_permissions(text: &str) -> bool {
     let text = text.trim_start();
     text.strip_prefix("<tool_use_error>")
         .unwrap_or(text)
         .strip_prefix("Permission to use ")
-        .is_some_and(|rest| rest.contains(" has been denied"))
+        .and_then(|rest| rest.split_once(" has been denied"))
+        .is_some_and(|(tool, _)| !tool.is_empty() && !tool.contains(char::is_whitespace))
 }
 
 /// The harness's complete terminal outcome, excluding its quoted subject.
