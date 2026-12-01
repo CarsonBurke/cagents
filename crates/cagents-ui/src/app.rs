@@ -12919,13 +12919,13 @@ impl Cagents {
                 }
             }
             BrowserEvent::HistoryChanged { entries, current } => {
+                #[cfg(feature = "integrated-browser")]
+                self.browser_history_moved(id, &entries, current);
                 if let Some(session) = self.browser_session_mut(id) {
                     session.history = entries;
                     session.history_index = current;
                     durable_changed = true;
                 }
-                #[cfg(feature = "integrated-browser")]
-                self.browser_history_moved(id, current);
             }
             // A pane standing in shows the person's page under a saved
             // card that may be an agent's, so its title isn't saved.

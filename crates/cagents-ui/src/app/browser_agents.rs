@@ -1419,17 +1419,37 @@ impl Cagents {
         }
     }
 
-    /// Browser pane `card` is at entry `current` of its history now: outside
-    /// what the person loaded since its warning ended, it warns again.
+    /// Browser pane `card`'s history is `entries` now, at entry `current`:
+    /// outside what the person loaded since its warning ended, it warns
+    /// again.
+    ///
+    /// A frame's navigation adds an entry without the main frame starting a
+    /// document, so only the history tells it from a step forward. A new
+    /// entry drops those after the one it came from and ends the list:
+    /// with none after it, the list grows by one; with two or more, it
+    /// shrinks, which a step never does. With exactly one, a step forward
+    /// whose page then rewrote its address with `replaceState` would read
+    /// the same, so that page warns again, as stepping onto it should.
     #[cfg(feature = "integrated-browser")]
-    pub(super) fn browser_history_moved(&mut self, card: CardId, current: usize) {
+    pub(super) fn browser_history_moved(&mut self, card: CardId, entries: &[Url], current: usize) {
         let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
             return;
         };
         let browser = session.id;
-        if let Some(&(first, last)) = self.browser_agents.clean.get(&browser)
-            && !(first..=last).contains(&current)
-        {
+        let Some(&(first, last)) = self.browser_agents.clean.get(&browser) else {
+            return;
+        };
+        let (before, from) = (session.history.as_slice(), session.history_index);
+        let ahead = before.len().saturating_sub(from + 1);
+        let added = current == from + 1
+            && ahead != 1
+            && current + 1 == entries.len()
+            && (first..=last).contains(&from)
+            && before.get(..current) == Some(&entries[..current])
+            && entries != before;
+        if added {
+            self.browser_agents.clean.insert(browser, (first, current));
+        } else if !(first..=last).contains(&current) {
             self.browser_agents.clean.remove(&browser);
             self.browser_agents.lingering.insert(browser, None);
         }
