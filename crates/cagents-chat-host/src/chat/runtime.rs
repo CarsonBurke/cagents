@@ -1417,16 +1417,20 @@ impl LocalHandle {
         text: String,
         entry: CourierEntry,
     ) -> Result<(), Rejection> {
-        self.begin_courier_prompt(text, entry)?
-            .within(COMMAND_ACKNOWLEDGEMENT)
+        let began = Instant::now();
+        self.begin_courier_prompt(text, entry, COMMAND_ACKNOWLEDGEMENT)?
+            .within(COMMAND_ACKNOWLEDGEMENT.saturating_sub(began.elapsed()))
             .unwrap_or_else(|| Err(unacknowledged_command()))
     }
     /// Gives the courier's prompt to the actor, returning once the actor has
-    /// answered it or, for a steer whose provider answers later, written it.
+    /// answered it or, for a steer whose provider answers later, written it,
+    /// or once `wait` has passed: the answer still comes, for the courier to
+    /// take later.
     pub(crate) fn begin_courier_prompt(
         &self,
         text: String,
         entry: CourierEntry,
+        wait: Duration,
     ) -> Result<CourierAnswer, Rejection> {
         let (written, deferred) = crossbeam_channel::bounded(1);
         let reply = self.enqueue_actor_command(ActorCommand::CourierPrompt {
@@ -1442,12 +1446,8 @@ impl LocalHandle {
                 outcome.unwrap_or_else(|_| Err(unacknowledged_command())),
             )),
             recv(deferred) -> _ => Ok(CourierAnswer(reply)),
-            // A steer the actor has yet to reach still gets its answer,
-            // which the courier may take later.
-            default(COMMAND_ACKNOWLEDGEMENT) => match entry {
-                CourierEntry::Steer => Ok(CourierAnswer(reply)),
-                CourierEntry::Prompt => Err(unacknowledged_command()),
-            },
+            // A prompt the actor has yet to reach still gets its answer.
+            default(wait) => Ok(CourierAnswer(reply)),
         }
     }
 

@@ -168,6 +168,29 @@ pub struct Delivery {
     /// reply that cannot come before then. Absent for the user and for a
     /// recipient no session of which runs.
     pub recipient: Option<super::directory::Member>,
+    /// How the live conversation that has the message took it, when the
+    /// daemon handed it over as it was sent. A receipt from before protocol
+    /// 261 has none, and says it by the message's state and the recipient's.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_conversation_taking"
+    )]
+    pub taken: Option<Taken>,
+}
+
+/// How a live conversation took a message the daemon handed it as it was
+/// sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Taken {
+    /// Into the turn it is working on, which took it.
+    Steered,
+    /// As the prompt that starts its next turn.
+    Prompted,
+    /// Handed to the turn it is working on, whose agent takes it at the
+    /// turn's next step: Claude Code holds it until then.
+    NextStep,
+    /// Handed to it, which has yet to say it took it.
+    Unconfirmed,
 }
 
 /// How an agent cagents hosts takes a message: as its next run, so its owner

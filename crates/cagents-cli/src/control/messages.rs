@@ -179,6 +179,7 @@ fn delivery_json(handed: &Handed) -> Value {
         "recipient": recipient,
         "notice": notice(handed),
         "agent": handed.agent,
+        "taken": delivery.taken,
     })
 }
 
@@ -307,6 +308,7 @@ fn sent_line(delivery: &Delivery, agent: Option<&Handoff>) -> String {
                 .recipient
                 .as_ref()
                 .map(|member| member.session.state),
+            delivery.taken,
         ))
     )
 }
@@ -584,6 +586,7 @@ mod tests {
                     reach: Reach::Conversation,
                 },
                 recipient: None,
+                taken: None,
             },
             None,
         );
@@ -602,6 +605,7 @@ mod tests {
                         reach: Reach::Inbox,
                     },
                     recipient: None,
+                    taken: None,
                 },
                 None,
             )
@@ -669,6 +673,7 @@ mod tests {
                     cache: None,
                     context: None,
                 }),
+                taken: None,
             },
             agent: None,
         };
@@ -793,6 +798,7 @@ mod tests {
                     reach: Reach::Conversation,
                 },
                 recipient: None,
+                taken: None,
             },
             agent: handoff,
         };
@@ -993,6 +999,7 @@ mod tests {
             let delivery = Delivery {
                 sent,
                 recipient: None,
+                taken: None,
             };
             let receipt = read_sent_line(&sent_line(&delivery, Some(&handoff))).unwrap();
             assert_eq!(receipt.arrival, arrival);
@@ -1017,13 +1024,44 @@ mod tests {
             created_ms: 0,
         };
         message.to = message.from.clone();
-        use cagents::agent_execution::mailbox::State;
-        for (reach, state, arrival) in [
-            (Reach::Conversation, State::Pending, Arrival::WhenIdle),
-            // The daemon handed it to an idle conversation before replying.
-            (Reach::Conversation, State::Delivered, Arrival::Prompted),
-            (Reach::Inbox, State::Pending, Arrival::Inbox),
-            (Reach::Offline, State::Pending, Arrival::NextSession),
+        use cagents::agent_execution::mailbox::{State, Taken};
+        for (reach, state, taken, arrival) in [
+            (Reach::Conversation, State::Pending, None, Arrival::WhenIdle),
+            // The daemon handed it to a conversation before replying, and
+            // says how it took it; a daemon from before that said by the
+            // message's state.
+            (
+                Reach::Conversation,
+                State::Delivered,
+                None,
+                Arrival::Prompted,
+            ),
+            (
+                Reach::Conversation,
+                State::Delivered,
+                Some(Taken::Prompted),
+                Arrival::Prompted,
+            ),
+            (
+                Reach::Conversation,
+                State::Delivered,
+                Some(Taken::Steered),
+                Arrival::Steered,
+            ),
+            (
+                Reach::Conversation,
+                State::Delivered,
+                Some(Taken::NextStep),
+                Arrival::NextStep,
+            ),
+            (
+                Reach::Conversation,
+                State::Delivered,
+                Some(Taken::Unconfirmed),
+                Arrival::Handed,
+            ),
+            (Reach::Inbox, State::Pending, None, Arrival::Inbox),
+            (Reach::Offline, State::Pending, None, Arrival::NextSession),
         ] {
             let line = sent_line(
                 &Delivery {
@@ -1035,6 +1073,7 @@ mod tests {
                         reach,
                     },
                     recipient: None,
+                    taken,
                 },
                 None,
             );
