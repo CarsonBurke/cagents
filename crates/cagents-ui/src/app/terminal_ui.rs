@@ -110,6 +110,7 @@ mod tests {
             selection: None,
             link: Some(Url::parse("https://example.com/").unwrap()),
             point: iced::Point::ORIGIN,
+            focus: None,
         });
         let menu = rows(&app);
         assert_eq!(
@@ -142,6 +143,7 @@ mod tests {
             }),
             link: None,
             point: iced::Point::ORIGIN,
+            focus: None,
         });
         let menu = rows(&app);
         assert_eq!(menu[0].0, "Copy");
@@ -168,6 +170,7 @@ mod tests {
             selection: None,
             link: Some(link.clone()),
             point: iced::Point::ORIGIN,
+            focus: None,
         });
         let opener = app.card_keyboard_focus(card);
         {
@@ -232,6 +235,7 @@ mod tests {
             selection: None,
             link: Some(link.clone()),
             point: iced::Point::ORIGIN,
+            focus: None,
         });
         drop(app.update(Message::OpenLink(
             card,
@@ -241,6 +245,34 @@ mod tests {
         assert!(
             app.terminal_context.is_none(),
             "the link row closes the menu"
+        );
+    }
+
+    /// The menu belongs to the pane that was focused when it opened: once
+    /// another takes focus, by keyboard or otherwise, it closes, and until
+    /// then a viewport update leaves it open.
+    #[test]
+    fn the_terminal_menu_closes_once_another_pane_takes_focus() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let focused = app.workspace.focused().expect("a focused pane");
+        let open = |focus| Context {
+            card: focused,
+            selection: None,
+            link: None,
+            point: iced::Point::ORIGIN,
+            focus,
+        };
+        app.terminal_context = Some(open(Some(focused)));
+        app.reconcile_terminal_context();
+        assert!(
+            app.terminal_context.is_some(),
+            "focus left alone leaves the menu open"
+        );
+        app.terminal_context = Some(open(Some(CardId::new())));
+        app.reconcile_terminal_context();
+        assert!(
+            app.terminal_context.is_none(),
+            "focus moved off the pane it opened with"
         );
     }
 
@@ -734,6 +766,9 @@ pub(super) struct Context {
     pub selection: Option<crate::terminal::SearchMatch>,
     pub link: Option<Url>,
     pub point: iced::Point,
+    /// The workspace's focused pane when the menu opened. Once another pane
+    /// takes focus the menu closes, as it does when the window loses focus.
+    pub focus: Option<CardId>,
 }
 
 fn input_id(card: CardId) -> iced::widget::Id {
@@ -834,6 +869,7 @@ impl Cagents {
                     selection,
                     link,
                     point,
+                    focus: self.workspace.focused(),
                 });
                 return Task::none();
             }
