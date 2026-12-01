@@ -234,3 +234,58 @@ fn a_changed_files_query_the_live_helper_never_answers_fails_without_rereading_t
     assert_eq!(*actor.0.reread_at.lock().unwrap(), None);
     assert!(notifications.try_recv().is_err());
 }
+
+/// The courier waits for a stalled helper's admission no longer than it was
+/// told to, and hears the outcome later, as it does a late answer.
+#[test]
+fn a_stalled_helper_admission_returns_within_the_courier_wait() {
+    use crate::chat::runtime::handle::RetainedInputOutcome;
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("actor");
+    // The helper is alive and takes the input, but has yet to answer it.
+    let _listener = crate::descriptor::bind(&socket).unwrap();
+    let actor = RemoteActor::fixture_at(socket);
+    let wait = Duration::from_millis(200);
+    let began = Instant::now();
+    let answer = actor
+        .begin_courier_prompt(
+            "into the turn".into(),
+            crate::chat::runtime::CourierEntry::Steer,
+            None,
+            wait,
+        )
+        .unwrap();
+    assert!(
+        began.elapsed() < wait + Duration::from_millis(800),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(!answer.admitted());
+    // It has its place in the helper's order already: a later input waits
+    // for it rather than overtaking it.
+    assert_eq!(actor.pending_inputs().len(), 1);
+    assert_eq!(answer.within(Duration::ZERO), None);
+    // The helper settles the input in the end: the courier hears that.
+    actor.settle_input_fixture(RetainedInputOutcome::Acknowledged(Ok(())));
+    assert_eq!(answer.within(TIMEOUT * 3), Some(Ok(())));
+}
+
+/// A helper that refuses the input as it is admitted, within the wait, is
+/// answered at once.
+#[test]
+fn a_helper_that_refuses_admission_within_the_wait_refuses_the_courier() {
+    let mut actor = RemoteActor::fixture();
+    Arc::get_mut(&mut actor.0).unwrap().close_only = true;
+    let refused = actor
+        .begin_courier_prompt(
+            "into the turn".into(),
+            crate::chat::runtime::CourierEntry::Steer,
+            None,
+            Duration::from_secs(2),
+        )
+        .err();
+    assert!(
+        matches!(refused, Some(Rejection::Refused(_))),
+        "{refused:?}"
+    );
+}
