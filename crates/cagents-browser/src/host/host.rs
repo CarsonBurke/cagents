@@ -2476,8 +2476,12 @@ fn cancel_drag(pane: PaneId, held: bool) -> bool {
     let Some(dragging) = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
         let dragging = state.drag.take();
-        state.let_go =
-            dragging.is_some() && held && state.input.buttons.contains(&MouseButton::Left);
+        // A second Escape, the button still down, leaves the first's
+        // let-go as it was.
+        if dragging.is_some() || !held {
+            state.let_go =
+                dragging.is_some() && held && state.input.buttons.contains(&MouseButton::Left);
+        }
         dragging
     }) else {
         return false;
