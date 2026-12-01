@@ -29,6 +29,9 @@ fi
 # terminal Claude, under node as an npm installation runs, so cagents
 # recognizes and observes it as Claude. See docs/chat-composer-fixture.md.
 terminal_claude=${0%/*}/../libexec/claude-terminal/claude
+if [ "${1:-}" = agents ] && [ "${2:-}" = --json ] && [ -f "$terminal_claude" ]; then
+    exec node "$terminal_claude" "$@"
+fi
 if [ -t 0 ] && [ -t 1 ] && [ -f "$terminal_claude" ]; then
     headless=false
     for argument in "$@"; do

@@ -62,6 +62,7 @@ pub(super) mod upgrade_resolution;
 use super::delivery::{Outbound, publish};
 use crate::{
     agent::Provider,
+    agent_execution::HostedSession,
     chat::{
         self, Session,
         runtime::{Handle, Update, UpgradeRestoreQueueBudget},
@@ -3362,6 +3363,7 @@ fn start_publishing(
             )?;
         }
         let mut pending_fresh = None;
+        let mut managed_handoff = None;
         if let Some(handle) = source_handle {
             let (current_process, current_recipe, _, _, current_fresh, current_execution) =
                 resolve_source(
@@ -3417,7 +3419,33 @@ fn start_publishing(
                     // actor proves the identity needed by the durable checkpoint.
                     pending_fresh = Some((handle.clone(), frozen));
                 } else {
+                    let source = session.terminal.as_deref().expect("proved terminal");
+                    let terminal = HostedSession::Terminal(source.clone());
+                    if let Ok(registry) = super::agent_execution::registry(host) {
+                        let managed = registry
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .agent_for_session(terminal.id())
+                            .map_err(retryable_unavailable)?
+                            .and_then(|agent| agent.session)
+                            .is_some_and(|current| current.same_process(&terminal));
+                        if managed {
+                            if !super::model::Registry::terminal_resumes_chat(source, &session) {
+                                return Err(unavailable(
+                                    "The managed terminal does not name this chat's exact resume ID",
+                                ));
+                            }
+                            managed_handoff = Some((registry, terminal));
+                        }
+                    }
                     stop_source(&handle, &mut frozen)?;
+                    if let Some((registry, terminal)) = &managed_handoff {
+                        registry
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .stop_agent_process(terminal, super::agent_execution::now())
+                            .map_err(retryable_unavailable)?;
+                    }
                 }
             }
         }
@@ -3647,6 +3675,21 @@ fn start_publishing(
         {
             return Err(retryable_unavailable(failure));
         }
+        if managed_handoff.is_some()
+            && let Err(failure) = confirm_saved_conversation(
+                &handle,
+                session.launch.session_id.as_deref().expect("named source"),
+                true,
+                Instant::now() + Duration::from_secs(15),
+                || {
+                    crate::daemon::termination_requested()
+                        || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+                },
+            )
+        {
+            let _ = handle.close();
+            return Err(retryable_unavailable(failure));
+        }
         if let Some((source, mut frozen)) = pending_fresh {
             let committed = confirm_fresh_session(
                 &handle,
@@ -3738,6 +3781,8 @@ fn start_publishing(
                 None,
                 if upgrade_restart.is_some() {
                     retained_actor::Publication::UpgradeRestart
+                } else if managed_handoff.is_some() {
+                    retained_actor::Publication::TerminalHandoff
                 } else {
                     retained_actor::Publication::Install
                 },
@@ -3804,8 +3849,10 @@ fn start_publishing(
 
         // Agent and pane must follow the new provider before it becomes
         // attachable. The registry lock precedes the host lock.
-        let mut reconnect_store =
-            reconnect.map(|reconnect| reconnect.registry.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut publication_store = reconnect
+            .map(|reconnect| &reconnect.registry)
+            .or_else(|| managed_handoff.as_ref().map(|(registry, _)| registry))
+            .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(refusal) = publication_refusal(
             &state,
@@ -3815,7 +3862,7 @@ fn start_publishing(
             &reservation,
         ) {
             drop(state);
-            drop(reconnect_store);
+            drop(publication_store);
             let _ = record.handle.close();
             return Err(refusal);
         }
@@ -3826,13 +3873,13 @@ fn start_publishing(
                 .is_none_or(|record| !previous.matches(record))
         {
             drop(state);
-            drop(reconnect_store);
+            drop(publication_store);
             let _ = record.handle.close();
             return Err(retryable_unavailable(
                 "The completed chat changed before its exact replacement was installed",
             ));
         }
-        if let Some((reconnect, store)) = reconnect.zip(reconnect_store.as_mut()) {
+        if let Some((reconnect, store)) = reconnect.zip(publication_store.as_mut()) {
             let ServerResponse::ChatAttached { session, .. } =
                 response.as_ref().expect("confirmed Codex snapshot")
             else {
@@ -3840,7 +3887,7 @@ fn start_publishing(
             };
             if let Err(failure) = reconnect.bind(store, &mut state, session, execution_instance) {
                 drop(state);
-                drop(reconnect_store);
+                drop(publication_store);
                 return Err(retryable_unavailable(failure));
             }
         }
@@ -3876,6 +3923,16 @@ fn start_publishing(
         } else {
             state.direct_chat_resumes.remove(&id);
         }
+        if let Some(((_, terminal), store)) =
+            managed_handoff.as_ref().zip(publication_store.as_mut())
+            && let Err(failure) =
+                store.handoff_agent_session(terminal, &HostedSession::Chat(record.session.clone()))
+        {
+            drop(state);
+            drop(publication_store);
+            let _ = record.handle.close();
+            return Err(retryable_unavailable(failure));
+        }
         let retired = state.chats.insert(id, record);
         if let Some(previous) = &retired {
             state
@@ -3897,7 +3954,10 @@ fn start_publishing(
         state.inventory_changed();
         drop(state);
         drop(retired);
-        drop(reconnect_store);
+        drop(publication_store);
+        if let Some((registry, _)) = &managed_handoff {
+            super::agent_execution::announce(host, registry);
+        }
         if let Some(reconnect) = reconnect {
             super::agent_execution::announce(host, &reconnect.registry);
         }
@@ -4017,7 +4077,7 @@ pub(super) fn reopen_codex_terminal(
     };
     let ServerResponse::ChatTerminal {
         session: terminal, ..
-    } = codex_terminal_view(host, client, started.id, owners, &closing, session, recipe)?
+    } = codex_terminal_view(host, client, owners, &closing, session, recipe, false)?
     else {
         unreachable!("opening a Codex CLI view returns its paired terminal");
     };
@@ -4104,14 +4164,19 @@ pub(super) fn require_ended_resume_terminal(
 fn codex_terminal_view(
     host: &SharedHost,
     client: ClientId,
-    chat_id: TerminalId,
     mut owners: paired_close::Owners,
     closing: &capacity::Reservation,
     mut session: Session,
     recipe: crate::model::LaunchRecipe,
+    switch_view: bool,
 ) -> Result<ServerResponse, ProtocolError> {
+    let chat_id = session.id;
     let handle = owners.target.handle.clone();
+    let registry = super::agent_execution::registry(host).ok();
     let completed = {
+        let mut store = registry
+            .as_ref()
+            .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         require_unreserved_terminals(&state, &session)?;
         owners.require_locked(&state, closing)?;
@@ -4134,13 +4199,28 @@ fn codex_terminal_view(
                     "The CLI view was replaced; it is not owned by this thread.",
                 ));
             }
-            return Ok(ServerResponse::ChatTerminal {
+            let terminal = state.descriptor(client, terminal.id)?.session;
+            let response = ServerResponse::ChatTerminal {
                 chat_id,
-                session: state.descriptor(client, terminal.id)?.session,
+                session: terminal.clone(),
                 snapshot: handle.snapshot(None).ok_or_else(|| {
                     unavailable("Exact native snapshot is unavailable; no replacement was started")
                 })?,
-            });
+            };
+            let changed = store
+                .as_mut()
+                .map(|store| store.bind_handoff_console(&session, None, &terminal, switch_view))
+                .transpose()
+                .map_err(unavailable)?
+                .unwrap_or(false);
+            drop(state);
+            drop(store);
+            if let Some(registry) = &registry
+                && changed
+            {
+                super::agent_execution::announce(host, registry);
+            }
+            return Ok(response);
         }
         if record.returning_terminal {
             return Err(unavailable("The CLI view is already opening."));
@@ -4175,6 +4255,7 @@ fn codex_terminal_view(
             .returning_terminal = true;
         completed
     };
+    let previous_console = session.terminal.clone();
     if let Some((source, terminal, proof)) = completed {
         let release = (|| {
             owners.require_current(host, closing)?;
@@ -4313,6 +4394,9 @@ fn codex_terminal_view(
         handle
             .update_native_source(updated, None, paired_terminal.holder_identity().cloned())
             .map_err(unavailable)?;
+        let mut store = registry
+            .as_ref()
+            .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         owners.require_locked(&state, closing)?;
         require_unreserved_terminals(&state, &session)?;
@@ -4324,22 +4408,43 @@ fn codex_terminal_view(
         {
             return Err(unavailable("The exact CLI view changed during pairing."));
         }
+        let snapshot = handle.snapshot(None).ok_or_else(|| {
+            unavailable("Exact native snapshot is unavailable; no replacement was started")
+        })?;
         let record = state
             .chats
             .get_mut(&chat_id)
             .filter(|record| owners.target.matches(record))
             .ok_or_else(|| unavailable("The thread closed while publishing its CLI view."))?;
+        let changed = store
+            .as_mut()
+            .map(|store| {
+                store.bind_handoff_console(
+                    &before,
+                    previous_console.as_deref(),
+                    &descriptor.session,
+                    switch_view,
+                )
+            })
+            .transpose()
+            .map_err(unavailable)?
+            .unwrap_or(false);
         record.session.launch.session_id = before.launch.session_id.clone();
         record.source_process = paired_terminal.observe_agent_process();
         record.returning_terminal = false;
         owners = paired_close::Owners::capture(&state, &state.chats[&chat_id])?;
         state.inventory_changed();
+        drop(state);
+        drop(store);
+        if let Some(registry) = &registry
+            && changed
+        {
+            super::agent_execution::announce(host, registry);
+        }
         Ok(ServerResponse::ChatTerminal {
             chat_id,
             session: descriptor.session.clone(),
-            snapshot: handle.snapshot(None).ok_or_else(|| {
-                unavailable("Exact native snapshot is unavailable; no replacement was started")
-            })?,
+            snapshot,
         })
     })();
     if let Err(error) = result {
@@ -6144,9 +6249,7 @@ fn process_inner(
                         .iter()
                         .any(|arg| arg == "--remote" || arg.starts_with("--remote=")))
             {
-                return codex_terminal_view(
-                    host, client, chat_id, owners, &closing, session, recipe,
-                );
+                return codex_terminal_view(host, client, owners, &closing, session, recipe, true);
             }
             if session.launch.provider == Provider::Codex && session.terminal.is_some() {
                 return Err(error(
@@ -6155,7 +6258,8 @@ fn process_inner(
             }
             // Keep the admitted directory through teardown and pass it to
             // the terminal holder that will start the replacement provider.
-            let (pane, directory) = if let Ok(registry) = super::agent_execution::registry(host) {
+            let registry = super::agent_execution::registry(host).ok();
+            let (pane, directory) = if let Some(registry) = &registry {
                 let pane = registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -6163,12 +6267,12 @@ fn process_inner(
                     .ok()
                     .flatten();
                 let directory = super::agent_execution::working_directory::for_launch(
-                    &registry,
+                    registry,
                     session.id,
                     &recipe.working_directory,
                 )
                 .map_err(unavailable)?
-                .map(|opened| (registry, opened));
+                .map(|opened| (registry.clone(), opened));
                 (pane, directory)
             } else {
                 (None, None)
@@ -6196,6 +6300,11 @@ fn process_inner(
             {
                 let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                 owners.require_locked(&state, &closing)?;
+                if handle.confirmed_session_id() != session.launch.session_id {
+                    return Err(unavailable(
+                        "Provider identity changed before shutdown; retry the exact terminal handoff",
+                    ));
+                }
                 let record = state
                     .chats
                     .get_mut(&chat_id)
@@ -6218,6 +6327,7 @@ fn process_inner(
                     "Provider identity changed during shutdown; retry the exact terminal handoff",
                 ));
             }
+            super::agent_execution::stopped(host, &session).map_err(unavailable)?;
             // Autonomous policy changes can arrive while the native writer
             // shuts down. The final confirmed snapshot wins over launch flags.
             let recipe = match session
@@ -6301,7 +6411,7 @@ fn process_inner(
             // Teardown is proved, so the terminal takes over the chat's lineage
             // and whatever agents it started, unless another of its sessions runs.
             owners.require_current(host, &closing)?;
-            if let Ok(registry) = super::agent_execution::registry(host) {
+            if let Some(registry) = &registry {
                 registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -6333,6 +6443,9 @@ fn process_inner(
                 directory,
             )?;
             let publication = (|| {
+                let mut store = registry
+                    .as_ref()
+                    .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
                 let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                 owners.require_locked(&state, &closing)?;
                 if !state.terminals.get(&terminal_id).is_some_and(|current| {
@@ -6347,6 +6460,16 @@ fn process_inner(
                         "The replacement terminal changed before handoff publication",
                     ));
                 }
+                let managed_changed = if let Some(store) = &mut store {
+                    store
+                        .handoff_agent_session(
+                            &HostedSession::Chat(session.clone()),
+                            &HostedSession::Terminal(descriptor.session.clone()),
+                        )
+                        .map_err(unavailable)?
+                } else {
+                    false
+                };
                 let old_pair = owners.remove_pair(&mut state, &closing)?;
                 let mut record = state
                     .remove_chat(chat_id)
@@ -6368,10 +6491,17 @@ fn process_inner(
                     .chat_handoff = receipt.terminal_origin();
                 state.chat_handoffs.insert(chat_id, receipt);
                 state.inventory_changed();
-                Ok((record, old_pair))
+                Ok((record, old_pair, managed_changed))
             })();
             match publication {
-                Ok(retired) => drop(retired),
+                Ok((record, old_pair, managed_changed)) => {
+                    drop((record, old_pair));
+                    if let Some(registry) = &registry
+                        && managed_changed
+                    {
+                        super::agent_execution::announce(host, registry);
+                    }
+                }
                 Err(error) => {
                     // Retire only the worker returned by this spawn. A reused
                     // terminal ID cannot authorize removing its replacement.

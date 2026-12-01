@@ -15,6 +15,9 @@
 //                   cagents reads a Codex terminal's activity from. Any other
 //                   prompt, or a line typed at the prompt, gets an invented
 //                   reply and finishes its turn. See docs/fixtures.md.
+//   codex resume ID
+//                   shows the saved native fixture turn for ID when its
+//                   app-server peer wrote one beside the rollout.
 'use strict';
 
 const crypto = require('crypto');
@@ -39,15 +42,30 @@ const clip = (text, width) => (text.length > width ? `${text.slice(0, width - 1)
 
 // The prompt Codex starts on: its last argument, unless that is a flag's value.
 const VALUED = new Set(['-m', '--model', '-c', '--config', '-C', '--cd', '-s', '--sandbox',
-    '-a', '--ask-for-approval', '-p', '--profile', '-i', '--image']);
+    '-a', '--ask-for-approval', '-p', '--profile', '-i', '--image', '--remote']);
 const argv = process.argv.slice(2);
+const resumedId = argv[0] === 'resume' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(argv[1])
+    ? argv[1] : null;
 let initial = null;
 const last = argv[argv.length - 1];
-if (last !== undefined && !last.startsWith('-') && !VALUED.has(argv[argv.length - 2])) {
+if (!resumedId && last !== undefined && !last.startsWith('-') && !VALUED.has(argv[argv.length - 2])) {
     initial = last;
 }
 
 const cwd = fs.realpathSync(process.cwd());
+
+function savedTurn() {
+    const sessions = path.join(home, 'sessions');
+    if (!resumedId || !fs.existsSync(sessions)) return null;
+    const file = fs.readdirSync(sessions, { recursive: true })
+        .find((entry) => path.basename(entry) === `turn-${resumedId}.json`);
+    if (!file) return null;
+    const filename = requireFixtureHome('CODEX_HOME', path.join(sessions, file));
+    const state = JSON.parse(fs.readFileSync(filename, 'utf8'));
+    return state.thread === resumedId ? state.latest : null;
+}
+
+const resumedTurn = savedTurn();
 
 // The working directory as the header shows it: from ~ inside the fixture's
 // HOME, else by its last component, so the host's home never appears.
@@ -141,6 +159,19 @@ function echoPrompt(text) {
     out(`${bold('›')} ${first}\n${rest.map((line) => `  ${line}\n`).join('')}\n`);
 }
 
+function drawResumedTurn() {
+    if (!resumedTurn) return;
+    out(`Resumed conversation ${resumedId}\n`);
+    for (const item of resumedTurn.items) {
+        if (item.type === 'userMessage') {
+            const text = item.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
+            echoPrompt(text);
+        } else if (item.type === 'agentMessage') {
+            out(`${dim('•')} ${item.text}\n`);
+        }
+    }
+}
+
 // Draws a scripted turn as Codex does: each step's title and its lines, then
 // the working status. Static, so successive frames match.
 function drawTurn(text, turn) {
@@ -194,6 +225,7 @@ function redraw() {
     if (activeTurn) {
         drawTurn(activeTurn.text, activeTurn.turn);
     } else {
+        drawResumedTurn();
         composer();
         footer();
     }
@@ -249,6 +281,7 @@ process.stdout.on('resize', () => {
 });
 
 header();
+drawResumedTurn();
 if (!(initial && startTurn(initial))) {
     if (initial) {
         echoPrompt(initial);

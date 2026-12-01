@@ -1743,7 +1743,7 @@ fn agent_state(host: &SharedHost, agent: &Agent, recorded: State) -> State {
     recorded
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     chat::now_ms().unwrap_or(0)
 }
 

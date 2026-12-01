@@ -5800,10 +5800,12 @@ fn validate_card_conversion(
     let invalid = || invalid_state!("card {} has an invalid chat/terminal conversion", card.id);
     match (previous.kind, &card.kind) {
         (PersistedCardKind::Terminal, CardKind::Chat(session)) => {
-            let source = session.terminal.as_ref().ok_or_else(invalid)?;
-            if source.id != session.id
-                || !(source_chat_launch_matches(source, session) || codex_cli_view(session, source))
-                || exact_chat_resume(session).is_none()
+            let source = session.terminal.as_deref();
+            if source.is_some_and(|source| {
+                source.id != session.id
+                    || !(source_chat_launch_matches(source, session)
+                        || codex_cli_view(session, source))
+            }) || exact_chat_resume(session).is_none()
             {
                 return Err(invalid());
             }
@@ -5811,30 +5813,41 @@ fn validate_card_conversion(
             // for the card.
             let stored = transaction
                 .query_row(
-                    "SELECT terminal_id, recipe_json FROM terminal_recipes WHERE card_id = ?1",
+                    "SELECT terminal_id, recipe_json, continuity_json FROM terminal_recipes WHERE card_id = ?1",
                     [card.id.to_string()],
-                    |row| Ok((column_bytes(row, 0)?, column_bytes(row, 1)?)),
+                    |row| Ok((column_bytes(row, 0)?, column_bytes(row, 1)?, column_bytes(row, 2)?)),
                 )
                 .optional()?;
-            let Some((id, recipe)) = stored else {
+            let Some((id, recipe, continuity)) = stored else {
                 // A terminal card restores from its recipe, so one that could
                 // not be restored may have none left to compare.
-                return if previous.unreadable {
+                return if previous.unreadable && source.is_some() {
                     Ok(())
                 } else {
                     Err(rusqlite::Error::QueryReturnedNoRows.into())
                 };
             };
-            if id != source.id.to_string().as_bytes()
-                || checked_content::<crate::model::LaunchRecipe>(
-                    card.id,
-                    "terminal recipe",
-                    &recipe,
-                    previous,
-                )?
-                .is_some_and(|recipe| recipe != source.launch)
-            {
+            if id != session.id.to_string().as_bytes() {
                 return Err(invalid());
+            }
+            let recipe = checked_content::<crate::model::LaunchRecipe>(
+                card.id,
+                "terminal recipe",
+                &recipe,
+                previous,
+            )?;
+            if let Some(source) = source {
+                if recipe.is_some_and(|recipe| recipe != source.launch) {
+                    return Err(invalid());
+                }
+            } else {
+                let continuity =
+                    checked_content(card.id, "terminal continuity", &continuity, previous)?;
+                if !recipe.zip(continuity).is_some_and(|(recipe, continuity)| {
+                    retained_claude_replaces_terminal(session, &recipe, &continuity)
+                }) {
+                    return Err(invalid());
+                }
             }
         }
         (PersistedCardKind::Chat, CardKind::Terminal(terminal)) => {
@@ -6015,6 +6028,60 @@ fn source_chat_launch_matches(source: &TerminalSession, session: &crate::chat::S
         .as_ref()
         == Some(&session.launch.recipe)
         || source.launch == session.launch.recipe
+}
+
+/// A retained Claude actor has already stopped its exact CLI. Its saved chat
+/// has no paired terminal, so verify the named source from the window's row.
+fn retained_claude_replaces_terminal(
+    session: &crate::chat::Session,
+    recipe: &crate::model::LaunchRecipe,
+    continuity: &crate::model::TerminalContinuity,
+) -> bool {
+    use crate::{
+        agent::Provider,
+        chat::NativeContinuity,
+        model::{TerminalContinuity, agent_recovery::resume_recipe},
+    };
+
+    let provider = Provider::Claude;
+    if session.launch.provider != provider
+        || !matches!(
+            session.native_continuity,
+            NativeContinuity::RetainedClaudeActor { .. }
+        )
+        || !session.has_valid_native_continuity()
+        || Provider::from_program(&recipe.program) != Some(provider)
+    {
+        return false;
+    }
+    let source_matches = match continuity {
+        // The exit event can reach the window before the confirmed chat.
+        // The saved terminal still names the exact recipe the chat took over.
+        TerminalContinuity::RelaunchAvailable {
+            recipe: ended,
+            last_exit: Some(_),
+        } => ended == recipe,
+        TerminalContinuity::Exited { .. } => true,
+        _ => continuity.live_proof() == session.proof,
+    };
+    if !source_matches {
+        return false;
+    }
+    let Some((mut expected, mut actual)) =
+        resume_recipe(recipe).zip(resume_recipe(&session.launch.recipe))
+    else {
+        return false;
+    };
+    if provider.resume_id(&expected.arguments) != session.launch.session_id.as_deref() {
+        return false;
+    }
+    // The daemon captures the foreground CLI's runtime search path and shell.
+    // Provider selection, permissions and account configuration must agree.
+    for recipe in [&mut expected, &mut actual] {
+        recipe.environment.remove("PATH");
+        recipe.environment.remove("SHELL");
+    }
+    expected == actual
 }
 
 fn exact_chat_resume(session: &crate::chat::Session) -> Option<crate::model::LaunchRecipe> {
@@ -13352,6 +13419,134 @@ mod tests {
                 .unwrap()
                 .kind,
             CardKind::Terminal(terminal)
+        );
+    }
+
+    #[test]
+    fn a_retained_claude_round_trip_saves_without_a_live_terminal_pair() {
+        use crate::{
+            agent::Provider, chat::NativeContinuity, model::agent_recovery::resume_recipe,
+        };
+
+        let directory = tempdir().unwrap();
+        let store =
+            StateStore::open(directory.path().join("chat.sqlite3"), boot("chat-boot")).unwrap();
+        let (mut workspace, mut chat) = agent_workspace(Provider::Claude);
+        let CardKind::Terminal(source) = &mut workspace.cards[0].kind else {
+            unreachable!()
+        };
+        source
+            .launch
+            .arguments
+            .extend(["--permission-mode".into(), "manual".into()]);
+        source.launch.environment.extend([
+            ("CLAUDE_CONFIG_DIR".into(), "/fixture/claude".into()),
+            ("PATH".into(), "/launcher/bin".into()),
+        ]);
+        let proof = source.continuity.live_proof().unwrap();
+        chat.proof = Some(proof.clone());
+        chat.launch.recipe = resume_recipe(&source.launch).unwrap();
+        chat.launch.recipe.environment.extend([
+            ("PATH".into(), "/foreground/bin".into()),
+            ("SHELL".into(), "/bin/sh".into()),
+        ]);
+        chat.terminal = None;
+        chat.native_continuity = NativeContinuity::RetainedClaudeActor { protocol: 2 };
+
+        let mut lane = SaveLane::default();
+        lane.save(&store, &workspace).unwrap();
+        for mismatch in [
+            "thread",
+            "daemon",
+            "account",
+            "directory",
+            "permission",
+            "prompt",
+        ] {
+            let mut wrong = chat.clone();
+            match mismatch {
+                "thread" => wrong.launch.session_id = Some(uuid::Uuid::new_v4().to_string()),
+                "daemon" => {
+                    wrong.proof.as_mut().unwrap().host_incarnation =
+                        crate::model::HostIncarnation::new("other-daemon")
+                }
+                "account" => {
+                    wrong
+                        .launch
+                        .recipe
+                        .environment
+                        .insert("CLAUDE_CONFIG_DIR".into(), "/other".into());
+                }
+                "directory" => wrong.launch.recipe.working_directory = "/other".into(),
+                "permission" => wrong.launch.recipe.arguments[1] = "auto".into(),
+                "prompt" => wrong.launch.recipe.arguments.push("Another prompt".into()),
+                _ => unreachable!(),
+            }
+            workspace.cards[0].kind = CardKind::Chat(wrong);
+            assert!(
+                matches!(
+                    card_refusal(lane.save(&store, &workspace), workspace.cards[0].id),
+                    StoreError::InvalidState(_)
+                ),
+                "{mismatch}"
+            );
+        }
+        workspace.cards[0].kind = CardKind::Chat(chat.clone());
+        let commit = lane.save(&store, &workspace).unwrap();
+        assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+        assert_eq!(
+            store
+                .load_card(workspace.cards[0].id, Some(&proof))
+                .unwrap()
+                .unwrap()
+                .kind,
+            CardKind::Chat(chat)
+        );
+    }
+
+    #[test]
+    fn a_retained_claude_handoff_saves_after_its_terminal_exit() {
+        use crate::{agent::Provider, chat::NativeContinuity, model::TerminalExit};
+
+        let directory = tempdir().unwrap();
+        let store =
+            StateStore::open(directory.path().join("chat.sqlite3"), boot("chat-boot")).unwrap();
+        let (mut workspace, mut chat) = agent_workspace(Provider::Claude);
+        let CardKind::Terminal(mut source) = workspace.cards[0].kind.clone() else {
+            unreachable!()
+        };
+        let proof = source.continuity.live_proof().unwrap();
+        chat.proof = Some(proof.clone());
+        chat.terminal = None;
+        chat.native_continuity = NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        let mut lane = SaveLane::default();
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+        // Before the daemon answers, the terminal's exit is saved by the window.
+        let card = workspace.cards[0].id;
+        source.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: source.launch.clone(),
+            last_exit: Some(TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 1,
+            }),
+        };
+        workspace.cards[0].kind = CardKind::Terminal(source);
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+        let mut other = chat.clone();
+        other.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        workspace.cards[0].kind = CardKind::Chat(other);
+        assert!(matches!(
+            card_refusal(lane.save(&store, &workspace), card),
+            StoreError::InvalidState(_)
+        ));
+        workspace.cards[0].kind = CardKind::Chat(chat.clone());
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+        assert_eq!(
+            store.load_card(card, Some(&proof)).unwrap().unwrap().kind,
+            CardKind::Chat(chat)
         );
     }
 

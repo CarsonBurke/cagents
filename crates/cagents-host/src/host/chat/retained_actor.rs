@@ -1842,6 +1842,7 @@ fn enroll_pending_for_start(
 pub(super) enum Publication<'a> {
     Install,
     UpgradeRestart,
+    TerminalHandoff,
     Console(&'a crate::host::model::console_relaunch::ConsoleRelaunch),
     Close,
 }
@@ -1957,7 +1958,7 @@ pub(super) fn publish_authenticated_source_for_start(
             match publication {
                 // The checkpoint owns agent lineage. Bind it only once the
                 // replacement confirms its thread and restore keeps the actor.
-                Publication::UpgradeRestart => false,
+                Publication::UpgradeRestart | Publication::TerminalHandoff => false,
                 Publication::Console(intent) => registry
                     .adopt_authenticated_console_session(retained, &successor, intent)
                     .map_err(SetupError::Unavailable)?,

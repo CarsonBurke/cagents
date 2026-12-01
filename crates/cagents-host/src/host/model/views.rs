@@ -1343,11 +1343,9 @@ pub(super) fn rebind_agent_pane(
     agent: crate::model::AgentId,
     predecessor: &crate::agent_execution::HostedSession,
     successor: &crate::agent_execution::HostedSession,
+    handoff: bool,
 ) -> Result<bool, String> {
     use crate::{agent_execution::HostedSession, model::CardKind};
-    let HostedSession::Chat(next) = successor else {
-        return Ok(false);
-    };
     let id = crate::model::CardId::from_uuid(agent.as_uuid());
     let Some(scope) = owner(db, id)? else {
         return Ok(false);
@@ -1360,20 +1358,54 @@ pub(super) fn rebind_agent_pane(
     let Some(pane) = view.panes.iter_mut().find(|pane| pane.id == id) else {
         return Ok(false);
     };
-    match &pane.kind {
-        CardKind::Chat(current)
-            if HostedSession::Chat(current.clone()).same_process(predecessor) => {}
-        _ => return Ok(false),
+    if handoff
+        && matches!((&pane.kind, successor), (CardKind::Terminal(current), HostedSession::Terminal(next))
+            if crate::agent_execution::same_terminal_process(current, next))
+    {
+        return Ok(false);
+    }
+    let exact = match (&pane.kind, predecessor) {
+        (CardKind::Chat(current), HostedSession::Chat(source)) => {
+            crate::agent_execution::same_chat_process(current, source)
+        }
+        (CardKind::Terminal(current), HostedSession::Terminal(source)) => {
+            crate::agent_execution::same_terminal_process(current, source)
+                || (handoff
+                    && ended_terminal(current)
+                    && terminal_source(db, id)?.is_some_and(|(previous, ended)| {
+                        ended == *current
+                            && crate::agent_execution::same_terminal_process(&previous, source)
+                    }))
+        }
+        _ => false,
+    };
+    if !exact {
+        return if handoff {
+            Err("The agent's pane changed during its view switch".into())
+        } else {
+            Ok(false)
+        };
     }
     let rebound = crate::workspace_model::views::Pane {
-        kind: CardKind::Chat(next.clone()),
+        kind: match successor {
+            HostedSession::Chat(next) => CardKind::Chat(next.clone()),
+            HostedSession::Terminal(next) => CardKind::Terminal(next.clone()),
+        },
         ..pane.clone()
     };
     if store::resource_holder(db, &rebound)?.is_some() {
-        return Ok(false);
+        return if handoff {
+            Err("The replacement is already displayed in another pane".into())
+        } else {
+            Ok(false)
+        };
     }
+    update_terminal_source(db, id, &pane.kind, Some(&pane.kind), Some(&rebound.kind))?;
     *pane = rebound;
     view.revision = store::next_revision(db)?;
+    if handoff {
+        terminal_retention::sync_view_pins(db, &view.panes)?;
+    }
     store::store(db, &view)?;
     bindings::sync(db, &before, &view)?;
     Ok(true)

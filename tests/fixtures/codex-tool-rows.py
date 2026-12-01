@@ -48,6 +48,7 @@ With CODEX_HOME/fixture-turn.json present, the thread takes its "name" and
 each prompt instead plays that file's "items", completed app-server items such
 as commandExecution and fileChange, then answers with its "answer" text, with
 no child or other rows, so a capture can show an ordinary Codex turn.
+An optional "threadId" UUID gives that conversation the same ID across captures.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
 the client that file's MCP form, its "message" and "requestedSchema", as
 Codex relays an MCP server's elicitation, and the turn answers with the reply
@@ -728,6 +729,8 @@ class Scenario:
         elif method == "thread/list" and large_listing and params.get("ancestorThreadId"):
             result = self._large_child_listing(params)
         elif method in ("thread/start", "thread/resume"):
+            if method == "thread/start" and script and "threadId" in script and not self.loaded:
+                self.thread = str(uuid.UUID(script["threadId"]))
             thread = params.get("threadId", self.thread)
             refused_resume = Path(codex_home) / "fixture-refuse-thread-resume"
             if method == "thread/resume" and refused_resume.is_file():

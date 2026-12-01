@@ -13019,6 +13019,51 @@ impl Cagents {
     pub(super) fn chat_resume_in_flight(&self, card: CardId, session: &chat::Session) -> bool {
         matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(attempt)) if chat::is_retained_resume_commit(&attempt.session, session))
     }
+
+    /// The daemon may publish a managed pane's new surface before replying.
+    /// Let the window that requested the switch finish its own attachment and
+    /// move the draft. Other windows can project the committed surface now.
+    pub(super) fn chat_handoff_in_flight(&self, card: CardId, incoming: &CardKind) -> bool {
+        let current = self.card_state(card).map(|state| &state.kind);
+        match (self.chat_ui.phases.get(&card), current, incoming) {
+            (
+                Some(Phase::Returning { local: None, .. }),
+                Some(CardKind::Chat(source)),
+                CardKind::Terminal(terminal),
+            ) => {
+                let mut launch = source.launch.clone();
+                if launch.session_id.is_none()
+                    && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+                {
+                    launch.session_id = runtime
+                        .handle()
+                        .and_then(|handle| handle.snapshot().session_id.clone());
+                }
+                source.proof.is_some()
+                    && source.proof == terminal.continuity.live_proof()
+                    && launch.resumes_in_terminal(&terminal.launch)
+            }
+            (
+                Some(Phase::Starting(attempt)),
+                Some(CardKind::Terminal(terminal)),
+                CardKind::Chat(successor),
+            ) => {
+                attempt.session.terminal.as_deref().is_some_and(|source| {
+                    source.id == terminal.id
+                        && source.launch == terminal.launch
+                        && source.continuity.live_proof().is_some_and(|proof| {
+                            successor.proof.as_ref() == Some(&proof)
+                                && terminal
+                                    .continuity
+                                    .live_proof()
+                                    .is_none_or(|current| current == proof)
+                        })
+                }) && successor.id == terminal.id
+                    && successor.launch.provider == attempt.session.launch.provider
+            }
+            _ => false,
+        }
+    }
     /// Whether a card that could not put its saved conversation back on screen
     /// should offer to start a new one in the same place.
     ///
@@ -20882,7 +20927,15 @@ impl Cagents {
                     runtime.session.terminal = Some(Box::new(terminal.clone()));
                 }
                 let session = runtime.session.clone();
-                self.commit_chat_session(target.card, session);
+                if preserve {
+                    // Save the confirmed thread and console for local conversion.
+                    // The daemon publishes the managed pane's final surface.
+                    if self.install_chat_session(target.card, session).is_some() {
+                        self.save_workspace_with_view_publication(|_| {});
+                    }
+                } else {
+                    self.commit_chat_session(target.card, session);
+                }
                 let kept = self.keep_chat_on_terminal_return(target.card, terminal.id, None);
                 if !preserve {
                     self.stash_unsent_chat(target.card);

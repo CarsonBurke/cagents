@@ -4514,6 +4514,9 @@ impl Cagents {
                 }
                 continue;
             }
+            if self.chat_handoff_in_flight(shared.id, &shared.kind) {
+                continue;
+            }
             self.shared_views.closed_chats.remove(&shared.id);
             self.sync_closed_chat_draft(shared.id);
             self.prepare_terminal_restoration(shared);
