@@ -568,6 +568,26 @@ impl Cagents {
         crate::ui_controls::return_focus(popup.opener()).map(cosmic::Action::App)
     }
 
+    /// Hands the reader's keyboard to popup `popup`'s surface, which opened
+    /// by itself without it: the window's keys go to it from now on. One
+    /// still opening is asked for afresh, with the keyboard, when it is
+    /// next placed.
+    pub(super) fn adopt_chrome_popup_surface(&mut self, popup: Popup) -> Task<Message> {
+        match &self.chrome_popup.shown {
+            Some(shown) if shown.shows == Shows::Popup(popup) && shown.opened => {
+                cosmic::iced::runtime::task::effect(
+                    cosmic::iced::runtime::Action::PlatformSpecific(
+                        platform_specific::Action::Wayland(wayland_platform::Action::Popup(
+                            wayland_popup::Action::TakeKeyboard { id: shown.surface },
+                        )),
+                    ),
+                )
+            }
+            Some(shown) if shown.shows == Shows::Popup(popup) => self.destroy_chrome_popup(),
+            _ => Task::none(),
+        }
+    }
+
     /// Opens what `shows` as a surface at `anchor`.
     fn show_chrome_popup(&mut self, shows: Shows, anchor: iced::Rectangle) -> Task<Message> {
         let Some(parent) = self.core.main_window_id() else {

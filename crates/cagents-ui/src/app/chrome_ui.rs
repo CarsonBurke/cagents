@@ -3419,11 +3419,21 @@ impl Cagents {
         if self.window_overlay_holds_surface() {
             return self.refocus_window_overlay();
         }
+        // One that opened by itself becomes the reader's, keyboard and all.
+        let adopted = self.chrome_ui.popup == Some(popup) && self.chrome_ui.popup_opened_itself;
         self.chrome_ui.close();
         if popup == Popup::Attention {
             self.chrome_ui.attention_page = 0;
         }
         self.chrome_ui.popup = Some(popup);
+        #[cfg(feature = "integrated-browser")]
+        let adopted = if adopted {
+            self.adopt_chrome_popup_surface(popup)
+        } else {
+            Task::none()
+        };
+        #[cfg(not(feature = "integrated-browser"))]
+        let _ = adopted;
         // The notices popup opens on its close control, which is not the
         // first stop when "Dismiss all" precedes it.
         let ring = self.popup_focus_ring(popup);
@@ -3439,7 +3449,10 @@ impl Cagents {
                 .position(|id| id == super::update_ui::WAITING_NOW_ID)
                 .unwrap_or_default(),
         };
-        self.focus_chrome_popup(popup)
+        let focus = self.focus_chrome_popup(popup);
+        #[cfg(feature = "integrated-browser")]
+        let focus = adopted.chain(focus);
+        focus
     }
 
     /// Opens chrome popup `popup` by itself, for something that arrived
@@ -3447,7 +3460,11 @@ impl Cagents {
     /// is: only while no other popup, overlay or dialog is open, which the
     /// reader is in.
     pub(super) fn open_chrome_popup_by_itself(&mut self, popup: Popup) -> bool {
-        if self.chrome_ui.popup.is_some() || self.chrome_ui.is_open() || self.modal_is_open() {
+        if self.chrome_ui.popup.is_some()
+            || self.chrome_ui.is_open()
+            || self.modal_is_open()
+            || self.chat_picker_owns_keyboard()
+        {
             return false;
         }
         #[cfg(feature = "integrated-browser")]

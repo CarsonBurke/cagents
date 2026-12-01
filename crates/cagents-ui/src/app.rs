@@ -18984,6 +18984,7 @@ impl Application for Cagents {
         let task = self.reconcile_browser_menu(task);
         #[cfg(feature = "integrated-browser")]
         let task = self.reconcile_chrome_popup(task);
+        self.reconcile_phone_popover();
         let task = self.resume_deferred_update_review(task);
         let task = self.finish_update(
             task,
@@ -21843,7 +21844,6 @@ impl Cagents {
         if model_update && matches!(projection, Projection::Full | Projection::Chrome) {
             projection_stage!("replica_snapshot", self.materialize_replica_snapshot());
         }
-        self.reconcile_phone_popover();
         self.sync_popup_keyboard_nav();
         self.report_status_notice();
         self.resolve_card_notices();
