@@ -626,25 +626,25 @@ impl Labels {
         if !named.is_empty() {
             return one(named);
         }
-        let elsewhere = self
-            .numbered
-            .get(number)
-            .iter()
-            .map(|repository| Id {
-                repository: repository.clone(),
-                number,
-            })
-            .collect::<Vec<_>>();
-        if !elsewhere.is_empty() {
-            return one(elsewhere);
-        }
-        let elsewhere = scope
-            .repositories
-            .iter()
-            .filter_map(qualified)
-            .any(|id| self.repository.as_ref() != Some(&id.repository));
-        if elsewhere {
+        let conversation = self.numbered.get(number);
+        // A repository the message points at, other than the chat's, in
+        // which the conversation never named this number, leaves it
+        // ambiguous whatever the conversation named.
+        let unexplained = scope.repositories.iter().filter_map(qualified).any(|id| {
+            self.repository.as_ref() != Some(&id.repository)
+                && !conversation.contains(&id.repository)
+        });
+        if unexplained {
             return None;
+        }
+        if !conversation.is_empty() {
+            return one(conversation
+                .iter()
+                .map(|repository| Id {
+                    repository: repository.clone(),
+                    number,
+                })
+                .collect());
         }
         self.id(reference)
     }
@@ -2419,12 +2419,12 @@ mod tests {
             format!("See ~/src/ repos/octo/stats and {OWN_20}.")
         );
         // Text before an address need not be ASCII.
-        for text in [
-            "参见github.com/octo/stats/pull/20 与 #20",
-            "（github.com/octo/stats/pull/20）#20",
-            "参见https://github.com/octo/stats/pull/20 #20",
+        for (text, numbered) in [
+            ("参见https://github.com/octo/stats/pull/20 与 #20", 1),
+            ("（https://github.com/octo/stats/pull/20）#20", 1),
+            ("参见github.com/octo/stats/pull/20 与 #20", 0),
         ] {
-            let _ = Scope::of(text, false);
+            assert_eq!(Scope::of(text, false).numbered.len(), numbered, "{text}");
         }
     }
 
@@ -2469,6 +2469,23 @@ mod tests {
         assert_eq!(
             shown("As #20 says.", fixture::of(&list)),
             format!("As {OWN_20} says.")
+        );
+        // A message pointing at a repository the conversation never named
+        // this number in leaves it ambiguous.
+        assert_eq!(
+            shown(
+                "Ran `gh api repos/acme/tools/commits`; #20 says so.",
+                with_elsewhere(Some(Some("Drop the author filter")))
+            ),
+            "Ran gh api repos/acme/tools/commits; #20 says so."
+        );
+        // One it did name the number in agrees with it.
+        assert!(
+            shown(
+                "Ran `gh api repos/octo/stats/commits`; #20 says so.",
+                with_elsewhere(Some(Some("Drop the author filter")))
+            )
+            .contains("octo/\u{2060}stats#20\u{a0}Drop the author filter")
         );
         // What the message itself names comes first.
         assert_eq!(
