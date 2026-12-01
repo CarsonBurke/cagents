@@ -199,9 +199,11 @@ impl Cagents {
         !self.tracks_work(card) && !self.tracks_mentions(card)
     }
 
-    /// An estimate of the sections' height until they have been laid out:
-    /// the window beneath the inspector's header, above the status bar.
-    fn inspector_body_height(&self) -> f32 {
+    /// The height of the window beneath the header, above the status bar,
+    /// which each pane and the inspector have: an estimate of the
+    /// inspector's sections' height until they have been laid out, and
+    /// what a chat pane gives a plan a share of.
+    pub(super) fn body_height(&self) -> f32 {
         let status = if self.settings.show_status_bar {
             super::account_ui::STATUS_BAR_HEIGHT
         } else {
@@ -341,7 +343,7 @@ impl Cagents {
             .collect();
         let panel = self
             .context_sections_height
-            .unwrap_or_else(|| self.inspector_body_height())
+            .unwrap_or_else(|| self.body_height())
             - activity_height;
         let fitted: f32 = panes
             .iter()

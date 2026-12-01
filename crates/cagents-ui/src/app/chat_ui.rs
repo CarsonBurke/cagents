@@ -798,6 +798,9 @@ pub enum Action {
     PermissionEnvironmentText(Target, String),
     PermissionSetting(Target, chat::PermissionSettingsUpdate),
     Field(Target, String, String, String),
+    /// An edit to what should change about a pending plan, in its request's
+    /// field.
+    PlanFeedback(Target, String, String, text_editor::Action),
     Choice(Target, String, String, String),
     Answer(Target, String, String),
     /// Puts a completion row's text over the word being completed. When the
@@ -1272,6 +1275,7 @@ impl Action {
             Self::PermissionEnvironmentText(..) => "PermissionEnvironmentText",
             Self::PermissionSetting(..) => "PermissionSetting",
             Self::Field(..) => "Field",
+            Self::PlanFeedback(..) => "PlanFeedback",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
             Self::Complete(..) => "Complete",
@@ -1444,6 +1448,7 @@ impl Action {
             | Self::PermissionEnvironmentText(target, _)
             | Self::PermissionSetting(target, _)
             | Self::Field(target, _, _, _)
+            | Self::PlanFeedback(target, _, _, _)
             | Self::Choice(target, _, _, _)
             | Self::Answer(target, _, _)
             | Self::Complete(target, _, _)
@@ -3977,6 +3982,15 @@ struct HistoryStash {
     detached: Vec<draft_images::Detached>,
 }
 
+/// A plan waiting for the reader's answer: its Markdown, parsed once when it
+/// arrives rather than on every frame, with the text it was parsed from, and
+/// what the reader is writing should change.
+pub(super) struct PendingPlan {
+    text: String,
+    pub(super) items: Vec<cosmic::widget::markdown::Item>,
+    pub(super) feedback: text_editor::Content,
+}
+
 /// The open model picker. Each opening starts afresh: the query typed last
 /// time and the provider browsed then are not what the reader looks for now.
 #[derive(Debug, Default)]
@@ -4198,9 +4212,8 @@ pub(super) struct Runtime {
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: HashSet<String>,
     answers: view::Answers,
-    /// Each pending plan's Markdown, parsed once when it arrives rather than
-    /// on every frame, with the text it was parsed from.
-    plans: HashMap<String, (String, Vec<cosmic::widget::markdown::Item>)>,
+    /// Each pending plan, by its request.
+    plans: HashMap<String, PendingPlan>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
@@ -8341,19 +8354,20 @@ impl Runtime {
                 .any(|request| &request.id == id && request.kind == chat::RequestKind::Plan)
         });
         for request in &snapshot.requests {
-            if request.kind == chat::RequestKind::Plan
-                && self
-                    .plans
-                    .get(&request.id)
-                    .is_none_or(|(text, _)| *text != request.description)
-            {
-                self.plans.insert(
-                    request.id.clone(),
-                    (
-                        request.description.clone(),
-                        cosmic::widget::markdown::parse(&request.description).collect(),
-                    ),
-                );
+            if request.kind != chat::RequestKind::Plan {
+                continue;
+            }
+            let plan = self
+                .plans
+                .entry(request.id.clone())
+                .or_insert_with(|| PendingPlan {
+                    text: String::new(),
+                    items: Vec::new(),
+                    feedback: text_editor::Content::new(),
+                });
+            if plan.text != request.description {
+                plan.text = request.description.clone();
+                plan.items = cosmic::widget::markdown::parse(&request.description).collect();
             }
         }
         if snapshot.composer != self.snapshot.composer
@@ -20648,6 +20662,22 @@ impl Cagents {
                     }
                     if !value.is_empty() {
                         values.push(value);
+                    }
+                }
+            }
+            Action::PlanFeedback(target, request, field, edit) => {
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && let Some(plan) = runtime.plans.get_mut(&request)
+                {
+                    let edits = edit.is_edit();
+                    plan.feedback.perform(edit);
+                    if edits {
+                        let text = plan.feedback.text();
+                        let values = runtime.answers.entry((request, field)).or_default();
+                        values.clear();
+                        if !text.trim().is_empty() {
+                            values.push(text.trim_end().to_owned());
+                        }
                     }
                 }
             }

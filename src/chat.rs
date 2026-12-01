@@ -9,6 +9,8 @@ pub mod coordination;
 pub mod failure;
 pub mod fresh;
 pub mod notification;
+#[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
+pub mod plan;
 pub mod presentation;
 pub mod pricing;
 pub mod prompt_cache;

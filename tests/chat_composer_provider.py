@@ -239,30 +239,54 @@ class Provider(unittest.TestCase):
     def test_a_plan_waits_for_its_answer_and_goes_on_in_the_mode_approved(self):
         (self.config / "fixture-plan.md").write_text("# Plan\n\n1. Edit\n")
 
-        def answer(turn, response):
+        def answer(request, response):
             return {"type": "control_response", "response": {
-                "subtype": "success", "request_id": f"fixture-plan-{turn}", "response": response}}
+                "subtype": "success", "request_id": f"fixture-plan-{request}", "response": response}}
         approve = {"behavior": "allow", "updatedInput": {}, "updatedPermissions": [
             {"type": "setMode", "mode": "acceptEdits", "destination": "session"}]}
-        keep = {"behavior": "deny", "message": "Smaller steps"}
+        keep = {"behavior": "deny", "message": "Keep planning.\n\nWhat they want changed:\nSmaller steps"}
         result, output, _ = self.run_provider(
-            frames=(prompt(1), answer(1, approve), prompt(2), answer(2, keep)))
+            frames=(prompt(1), answer("1-1", approve), prompt(2), answer("2-1", keep), answer("2-2", approve)))
         self.assertEqual(result.returncode, 0, result.stderr)
         asked = [frame["request"] for frame in output if frame.get("type") == "control_request"]
-        self.assertEqual([request["tool_name"] for request in asked], ["ExitPlanMode"] * 2)
+        self.assertEqual([request["tool_name"] for request in asked], ["ExitPlanMode"] * 3)
         self.assertTrue(all(request["requires_user_interaction"] for request in asked))
-        self.assertEqual(asked[0]["input"]["plan"], "# Plan\n\n1. Edit\n")
-        self.assertEqual(Path(asked[0]["input"]["planFilePath"]).read_text(), "# Plan\n\n1. Edit\n")
+        plan = self.config / "plans" / "fixture-plan.md"
+        self.assertEqual(asked[0]["input"], {"plan": "# Plan\n\n1. Edit\n", "planFilePath": str(plan)})
+        # Keeping it planning revises the plan with what was asked for.
+        self.assertEqual(asked[2]["input"]["plan"], "# Plan\n\n1. Edit\n\n## Revised\n\nSmaller steps\n")
+        self.assertEqual(plan.read_text(), asked[2]["input"]["plan"])
+        calls = [block for frame in output if frame.get("type") == "assistant"
+                 for block in frame["message"]["content"] if block.get("type") == "tool_use"]
+        # As Claude Code's model does, the call itself carries no plan.
+        self.assertEqual([(call["name"], call["input"]) for call in calls if "PlanMode" in call["name"]], [
+            ("EnterPlanMode", {}), ("ExitPlanMode", {}),
+            ("EnterPlanMode", {}), ("ExitPlanMode", {}), ("ExitPlanMode", {})])
+        self.assertEqual([call["name"] for call in calls if call["name"] == "Write"], ["Write"] * 3)
         modes = [frame["permissionMode"] for frame in output
                  if frame.get("type") == "system" and "permissionMode" in frame]
-        self.assertEqual(modes, ["plan", "acceptEdits", "plan"])
-        results = [block for frame in output if frame.get("type") == "user"
+        self.assertEqual(modes, ["plan", "acceptEdits", "plan", "acceptEdits"])
+        results = {block["tool_use_id"]: block for frame in output if frame.get("type") == "user"
                    for block in frame["message"]["content"]
-                   if isinstance(block, dict) and block.get("type") == "tool_result"]
-        self.assertEqual([(block.get("is_error", False), block["content"]) for block in results], [
-            (False, "User has approved your plan. You can now start coding."),
-            (True, "Smaller steps")])
-        self.assertEqual(sum(frame.get("type") == "result" for frame in output), 2)
+                   if isinstance(block, dict) and block.get("type") == "tool_result"}
+        approved = results["fixture-plan-tool-1-1"]
+        self.assertFalse(approved.get("is_error", False))
+        self.assertTrue(approved["content"].startswith("User has approved your plan."), approved)
+        self.assertTrue(approved["content"].endswith("## Approved Plan:\n# Plan\n\n1. Edit\n"), approved)
+        kept = results["fixture-plan-tool-2-1"]
+        self.assertEqual((kept["is_error"], kept["content"]), (True, keep["message"]))
+        settled = [frame for frame in output if frame.get("type") == "result"]
+        self.assertEqual(len(settled), 2)
+        self.assertEqual([denial["tool_use_id"] for denial in settled[1]["permission_denials"]],
+                         ["fixture-plan-tool-2-1"])
+
+    def test_a_plan_proposed_in_plan_mode_does_not_enter_it_again(self):
+        (self.config / "fixture-plan.md").write_text("# Plan\n")
+        result, output, _ = self.run_provider("--permission-mode", "plan", frames=(prompt(1),))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [block["name"] for frame in output if frame.get("type") == "assistant"
+                 for block in frame["message"]["content"] if block.get("type") == "tool_use"]
+        self.assertEqual(calls, ["Write", "ExitPlanMode"])
 
     def test_an_exit_line_ends_the_provider_mid_turn_without_a_result(self):
         self.frames({"type": "assistant", "uuid": "partial-@TURN@",

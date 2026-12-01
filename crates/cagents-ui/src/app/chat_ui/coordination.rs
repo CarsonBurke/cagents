@@ -1,4 +1,4 @@
-//! Drawing what an agent did to work with other agents.
+//! Drawing what an agent did to work with other agents, or with the person.
 //!
 //! A message one agent sends another, and an agent one starts, is routine
 //! activity, so each is one row of the step list: "Message to Relocate the
@@ -9,12 +9,17 @@
 //! transcript. Every other coordinating step stays one line of the
 //! step strip, but says what it did - "Waited for reviewer" - rather than
 //! reprinting the command that did it.
+//!
+//! A plan Claude proposed is a row too: its title and how the person
+//! answered it, or that it waits for them, opening to the plan and what was
+//! asked to change, in place of the call that carried them.
 
 use super::*;
 use crate::agent_execution::State;
 use crate::chat::ToolStatus;
 use crate::chat::coordination::{
-    Act, Arrival, Coordination, Delivery, Kind, Outbound, OutboundKind, Run, Spawn, Text,
+    Act, Arrival, Coordination, Delivery, Kind, Outbound, OutboundKind, Plan, PlanAnswer, Run,
+    Spawn, Text,
 };
 
 #[cfg(test)]
@@ -54,6 +59,7 @@ impl Prepared {
                         .filter_map(|agent| agent.prompt.inline()),
                 )
                 .collect(),
+            Kind::Plan(plan) => vec![plan.text.as_str()],
             Kind::Act(_) => Vec::new(),
         };
         prompts
@@ -105,7 +111,8 @@ impl Prepared {
                 .iter()
                 .map(|agent| inline(&agent.prompt))
                 .collect::<Result<Vec<_>, String>>()?,
-            Kind::Act(_) => Vec::new(),
+            Kind::Plan(plan) if !plan.text.trim().is_empty() => vec![Some(parse(&plan.text)?)],
+            Kind::Plan(_) | Kind::Act(_) => Vec::new(),
         };
         let brief = match &reading.kind {
             Kind::Spawn(spawn) if !spawn.brief.trim().is_empty() => Some(parse(&spawn.brief)?),
@@ -121,6 +128,15 @@ impl Prepared {
             && !run.result.is_empty()
         {
             answers.push(parse(&run.result)?);
+        }
+        if let Kind::Plan(Plan {
+            answer: Some(PlanAnswer::KeptPlanning(feedback)),
+            ..
+        }) = &reading.kind
+            && !feedback.is_empty()
+        {
+            // Written in a box several lines tall, so each line stays one.
+            answers.push(parse(&feedback.replace('\n', "  \n"))?);
         }
         let mut prepared = Self {
             reading,
@@ -263,6 +279,7 @@ impl Coordinated {
                     .collect();
                 (!prompts.is_empty()).then(|| prompts.join("\n\n"))
             }
+            Kind::Plan(plan) => (!plan.text.trim().is_empty()).then(|| plan.text.clone()),
             Kind::Act(_) => None,
         }
     }
@@ -272,6 +289,7 @@ impl Coordinated {
         Some(match &self.reading.kind {
             Kind::Message(_) => Icon::Send,
             Kind::Spawn(_) => Icon::Agent,
+            Kind::Plan(_) => Icon::List,
             Kind::Act(Act::Inbox { .. }) => Icon::Chat,
             Kind::Act(Act::Linear { .. }) => Icon::Comment,
             Kind::Act(Act::Sessions | Act::Whoami | Act::Agents) => Icon::Users,
@@ -300,6 +318,8 @@ impl Coordinated {
                 }
                 .unwrap_or_else(|| started(spawn)),
             ),
+            // The plan's title is the row's name; a summary needs only this.
+            Kind::Plan(_) => (PLAN_VERB, String::new()),
             Kind::Act(act) => match act {
                 Act::Sessions => ("Listed", "live sessions".into()),
                 Act::Whoami => ("Looked up", "this session".into()),
@@ -354,6 +374,31 @@ impl Coordinated {
         } else {
             format!("{verb} {label}")
         }
+    }
+}
+
+const PLAN_VERB: &str = "Proposed a plan";
+
+/// How an answered plan stands, as its row's status, given how its call
+/// `status` was reported with `output`.
+fn plan_state(plan: &Plan, status: ToolStatus, output: &str) -> RowStatus {
+    use disclosure::Mark;
+    match (&plan.answer, status) {
+        (Some(PlanAnswer::Approved(Some(how))), _) => {
+            RowStatus::plain(format!("Approved, {how}")).marked(Mark::Finished)
+        }
+        // A call answered before its result was settled reads as Claude
+        // reported it: it ran, so the plan was approved.
+        (Some(PlanAnswer::Approved(None)), _) | (None, ToolStatus::Succeeded) => {
+            RowStatus::plain("Approved").marked(Mark::Finished)
+        }
+        (Some(PlanAnswer::KeptPlanning(_)), _) => RowStatus::plain("Kept planning"),
+        (None, ToolStatus::Running) => RowStatus::warning("Waiting for you"),
+        (None, ToolStatus::Failed | ToolStatus::Denied) => RowStatus {
+            detail: Some(last_line(output).to_owned()).filter(|line| !line.is_empty()),
+            ..RowStatus::error("Failed")
+        },
+        (None, _) => RowStatus::plain("Not answered").marked(Mark::Stopped),
     }
 }
 
@@ -1105,6 +1150,9 @@ impl Plain {
                     .iter()
                     .map(|agent| inline(&agent.prompt))
                     .collect(),
+                // The row names the plan by its title, so what it says
+                // follows it without the title again.
+                Kind::Plan(plan) => vec![plain(&plan.untitled())],
                 Kind::Act(_) => Vec::new(),
             },
             answers: reading
@@ -1678,6 +1726,7 @@ impl Runtime {
         let row = match &coordinated.reading.kind {
             Kind::Message(message) => self.message_row(coordinated, message, status, output),
             Kind::Spawn(spawn) => self.spawn_row(coordinated, spawn, status, output),
+            Kind::Plan(plan) => Self::plan_row(coordinated, plan, status, output),
             Kind::Act(_) => return widget::Space::new().into(),
         };
         // The row keeps its place in the widget tree whether or not its tool
@@ -1767,6 +1816,40 @@ impl Runtime {
             copy: match message.body.inline() {
                 Some(_) => "Copy message",
                 None => "Copy tool call",
+            },
+        }
+    }
+
+    /// A plan, named by its title, with what was asked to change where the
+    /// person kept it planning. A plan with no title is named by the start
+    /// of what it says; beside a title, that start is cut to a letter or two
+    /// by how the plan was answered, and says nothing the title doesn't.
+    fn plan_row(coordinated: &Coordinated, plan: &Plan, status: ToolStatus, output: &str) -> Row {
+        let said = coordinated.plain.said.first().cloned().unwrap_or_default();
+        let preview = match &plan.answer {
+            Some(PlanAnswer::KeptPlanning(feedback)) if !feedback.is_empty() => {
+                one_line_of(&plain(feedback))
+            }
+            _ if plan.title.is_empty() => one_line_of(&said),
+            _ => String::new(),
+        };
+        Row {
+            glyph: Icon::List,
+            verb: PLAN_VERB,
+            label: plan.title.clone(),
+            shown: Self::short_description(&plan.title, LABEL_CHARS),
+            tag: String::new(),
+            preview,
+            agent_type: None,
+            full: said.trim().to_owned(),
+            state: plan_state(plan, status, output),
+            elapsed: None,
+            open: None,
+            several: false,
+            copy: if plan.text.trim().is_empty() {
+                "Copy tool call"
+            } else {
+                "Copy plan"
             },
         }
     }
@@ -2268,6 +2351,41 @@ impl Runtime {
                         &agent.prompt,
                         prompt.as_ref(),
                         "Show full prompt",
+                        settings,
+                    ));
+                }
+            }
+            Kind::Plan(plan) => {
+                match coordinated.prompts.first().and_then(Option::as_ref) {
+                    Some(content) => rows.push(self.folded_markdown(
+                        item,
+                        cached,
+                        "plan",
+                        content,
+                        "Show full plan",
+                        settings,
+                        transcript_surface,
+                    )),
+                    None => rows.push(
+                        design::caption(if item.content.status() == Some(ToolStatus::Running) {
+                            "The plan waits for your answer at the end of the conversation."
+                        } else {
+                            "The plan wasn't kept with this conversation."
+                        })
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                    ),
+                }
+                if let Some(PlanAnswer::KeptPlanning(feedback)) = &plan.answer
+                    && !feedback.is_empty()
+                    && let Some(feedback) = coordinated.answers.last()
+                {
+                    rows.push(self.answer_block(
+                        item,
+                        cached,
+                        "feedback",
+                        "What should change".to_owned(),
+                        feedback,
                         settings,
                     ));
                 }
@@ -2830,6 +2948,73 @@ mod identity_tests {
             at: None,
         };
         Coordinated::new(chat::coordination::recognize(&item, Provider::Claude).unwrap())
+    }
+
+    /// An answered plan is one row named by its title, saying how it was
+    /// answered, which opens to the plan and what was asked to change rather
+    /// than the call: keeping it planning is no failure.
+    #[test]
+    fn an_answered_plan_reads_as_its_title_and_answer() {
+        let plan = "# Retry failed uploads\n\nThe worker gives up after one error.\n\n1. Retry";
+        let row = |output: &str, status: ToolStatus| {
+            let step = claude_step("ExitPlanMode", serde_json::json!({ "plan": plan }), output);
+            let Kind::Plan(reading) = &step.reading.kind else {
+                panic!("{:?}", step.reading.kind);
+            };
+            assert!(step.is_card() && !step.reading.involves_agents());
+            assert_eq!(step.glyph(), Some(Icon::List));
+            assert_eq!(step.summary(), "Proposed a plan");
+            assert_eq!(step.copy_text().as_deref(), Some(plan));
+            Runtime::plan_row(&step, reading, status, output)
+        };
+        let approved = row("Approved · auto-accept edits", ToolStatus::Succeeded);
+        assert_eq!(
+            (
+                approved.verb,
+                approved.label.as_str(),
+                approved.preview.as_str()
+            ),
+            ("Proposed a plan", "Retry failed uploads", "")
+        );
+        assert!(
+            approved
+                .full
+                .starts_with("The worker gives up after one error."),
+            "the tooltip gives what it says: {}",
+            approved.full
+        );
+        assert_eq!(approved.state.text, "Approved, auto-accept edits");
+        assert_eq!(approved.state.tone, Tone::Plain);
+        assert!(approved.open.is_none(), "pressing it shows the plan");
+        assert_eq!(approved.copy, "Copy plan");
+
+        let kept = row("Kept planning\n\nSmaller steps", ToolStatus::Succeeded);
+        assert_eq!(kept.state.text, "Kept planning");
+        assert_eq!(kept.state.tone, Tone::Plain, "no failure");
+        assert_eq!(kept.preview, "Smaller steps", "what was asked to change");
+
+        let waiting = row("", ToolStatus::Running);
+        assert_eq!(waiting.state.text, "Waiting for you");
+        assert_eq!(
+            row("[Request interrupted by user]", ToolStatus::Stopped)
+                .state
+                .text,
+            "Not answered"
+        );
+        let failed = row("You are not in plan mode.", ToolStatus::Failed);
+        assert_eq!(failed.state.tone, Tone::Error);
+        assert_eq!(
+            failed.state.detail.as_deref(),
+            Some("You are not in plan mode.")
+        );
+
+        // The plan and what was asked are prepared to draw, folded.
+        let step = claude_step(
+            "ExitPlanMode",
+            serde_json::json!({ "plan": plan }),
+            "Kept planning\n\nSmaller steps",
+        );
+        assert_eq!(step.contents().count(), 2);
     }
 
     /// An agent Claude refused to start, past its limit of agents at once,

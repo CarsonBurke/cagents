@@ -913,7 +913,30 @@ impl Runtime {
                 // alone, as a skipped one may have, leaves that to the input.
                 let repeated = super::tool_title::asks_the_reader(name)
                     && super::tool_title::output_repeats_questions(input, output);
-                if !chat::readable::is_empty(input) && !repeated {
+                // A plan's detail is the plan and how it was answered; its
+                // call carries the same plan as JSON, and its result, until
+                // answered, only Claude's words for a failure.
+                let plan =
+                    cached.coordination.as_deref().and_then(|coordinated| {
+                        match &coordinated.reading.kind {
+                            chat::coordination::Kind::Plan(plan) => Some(plan),
+                            _ => None,
+                        }
+                    });
+                if let Some(plan) = plan {
+                    if plan.answer.is_none()
+                        && item.content.status() != Some(ToolStatus::Succeeded)
+                        && !output.is_empty()
+                    {
+                        rows.push(self.tool_code_surface(
+                            item,
+                            cached,
+                            CopyPart::Output,
+                            "Output",
+                            Some(Self::OUTPUT_HEIGHT),
+                        ));
+                    }
+                } else if !chat::readable::is_empty(input) && !repeated {
                     rows.push(self.tool_code_surface(
                         item,
                         cached,
@@ -923,10 +946,11 @@ impl Runtime {
                     ));
                     rows.extend(self.excerpt_note(item, CopyPart::Input));
                 }
-                if cached
-                    .coordination
-                    .as_deref()
-                    .is_some_and(|coordinated| coordinated.reading.output_is_agent_states())
+                if plan.is_some()
+                    || cached
+                        .coordination
+                        .as_deref()
+                        .is_some_and(|coordinated| coordinated.reading.output_is_agent_states())
                 {
                     // The agents' own rows say how each one is; the provider's
                     // map of their states is not for a reader.

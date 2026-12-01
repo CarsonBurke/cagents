@@ -10641,6 +10641,66 @@ fn a_plan_is_approved_first_and_what_should_change_keeps_it_planning() {
     );
 }
 
+/// The plan's room is a share of the pane, so a tall pane shows more of it
+/// and a short one keeps the answers in reach, and the conversation says it
+/// waits on a plan rather than a permission.
+#[test]
+fn a_plan_takes_a_share_of_the_pane_and_is_named_as_what_waits() {
+    let (short, tall) = (plan_ceilings(560.0), plan_ceilings(1360.0));
+    assert!(tall.0 > short.0 && tall.1 > short.1, "{short:?} {tall:?}");
+    assert!(tall.0 < 1360.0 * 0.75, "the conversation keeps some of it");
+    assert!(short.1 >= 120.0 && short.0 >= 320.0, "{short:?}");
+    assert!(tall.1 < tall.0);
+
+    let (mut runtime, _handle) = furnished_runtime();
+    let plan = chat::Request {
+        kind: chat::RequestKind::Plan,
+        id: "plan".into(),
+        title: "Claude proposed a plan".into(),
+        description: "# Plan".into(),
+        fields: vec![],
+        actions: vec![choice("approve:acceptEdits"), choice("deny")],
+    };
+    Arc::make_mut(&mut runtime.snapshot).requests = vec![plan.clone()];
+    assert_eq!(
+        runtime.conversation_status_base(false).1,
+        "Waiting for you to review a plan"
+    );
+    let permission = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "bash".into(),
+        ..plan.clone()
+    };
+    Arc::make_mut(&mut runtime.snapshot).requests = vec![plan, permission];
+    assert_eq!(
+        runtime.conversation_status_base(false).1,
+        "Waiting for your permission",
+        "a permission alongside it is the one to name"
+    );
+}
+
+/// What should change about a plan goes as a message from the composer
+/// does: Ctrl+Enter always, Enter alone under that preference, and
+/// Shift+Enter is a new line under either.
+#[test]
+fn plan_feedback_is_sent_as_the_composer_sends() {
+    let press = |modifiers| press(modifiers, true);
+    for enter_sends in [false, true] {
+        assert!(feedback_sends(
+            &press(keyboard::Modifiers::COMMAND),
+            enter_sends
+        ));
+        assert!(!feedback_sends(
+            &press(keyboard::Modifiers::SHIFT),
+            enter_sends
+        ));
+        assert_eq!(
+            feedback_sends(&press(keyboard::Modifiers::empty()), enter_sends),
+            enter_sends
+        );
+    }
+}
+
 fn model(id: &str, label: &str) -> chat::Model {
     chat::Model {
         id: id.into(),

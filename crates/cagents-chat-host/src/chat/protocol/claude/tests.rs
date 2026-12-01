@@ -3764,6 +3764,113 @@ fn a_proposed_plan_is_approved_into_a_chosen_mode_or_kept_in_planning() {
     );
 }
 
+/// An answered plan stays in the transcript as the plan Claude proposed and
+/// how the person answered it, not as the result Claude reads: the model
+/// often calls `ExitPlanMode` with nothing, leaving the plan in the request.
+#[test]
+fn an_answered_plan_keeps_its_plan_and_answer_in_the_transcript() {
+    let mut adapter = Claude::default();
+    let plan = "# Plan\n\n1. Edit `a.rs`";
+    let call = |id: &str| json!({"type":"assistant","uuid":format!("a-{id}"),"message":{"id":format!("m-{id}"),"content":[{"type":"tool_use","id":id,"name":"ExitPlanMode","input":{}}]}});
+    let request = |id: &str| {
+        let mut request = plan_request(
+            &format!("r-{id}"),
+            json!({"plan": plan, "planFilePath": "/nowhere/plan.md"}),
+        );
+        request["request"]["tool_use_id"] = json!(id);
+        request
+    };
+    let result = |id: &str, content: &str, error: bool, structured: Value| json!({"type":"user","uuid":format!("u-{id}"),"tool_use_result":structured,"message":{"id":format!("n-{id}"),"content":[{"type":"tool_result","tool_use_id":id,"content":content,"is_error":error}]}});
+    let tool = |step: &Step| match items(step).as_slice() {
+        [
+            ItemContent::Tool {
+                name,
+                input,
+                output,
+                status,
+            },
+        ] if name == "ExitPlanMode" => (
+            serde_json::from_str::<Value>(input).unwrap(),
+            output.clone(),
+            *status,
+        ),
+        items => panic!("{items:?}"),
+    };
+
+    adapter.receive(call("kept")).unwrap();
+    adapter.receive(request("kept")).unwrap();
+    let kept = adapter
+        .answer(
+            "r-kept".into(),
+            "deny".into(),
+            vec![Answer {
+                field: "feedback".into(),
+                values: vec!["Smaller steps".into()],
+            }],
+        )
+        .unwrap();
+    let message = kept.writes[0]["response"]["response"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let settled = adapter
+        .receive(result(
+            "kept",
+            &message,
+            true,
+            json!(format!("Error: {message}")),
+        ))
+        .unwrap();
+    assert_eq!(
+        tool(&settled),
+        (
+            json!({"plan": plan}),
+            "Kept planning\n\nSmaller steps".into(),
+            ToolStatus::Succeeded
+        ),
+        "keeping it planning is no failure"
+    );
+
+    adapter.receive(call("approved")).unwrap();
+    adapter.receive(request("approved")).unwrap();
+    adapter
+        .answer("r-approved".into(), "approve:acceptEdits".into(), vec![])
+        .unwrap();
+    let settled = adapter
+        .receive(result(
+            "approved",
+            &format!("User has approved your plan. You can now start coding.\n\n## Approved Plan:\n{plan}"),
+            false,
+            json!({"plan": plan, "isAgent": false, "filePath": "/nowhere/plan.md"}),
+        ))
+        .unwrap();
+    assert_eq!(
+        tool(&settled),
+        (
+            json!({"plan": plan}),
+            "Approved · auto-accept edits".into(),
+            ToolStatus::Succeeded
+        )
+    );
+
+    // Read again once the proposal is forgotten, the plan keeps its answer.
+    adapter.proposals.clear();
+    let mut again = result(
+        "approved",
+        &format!(
+            "User has approved your plan. You can now start coding.\n\n## Approved Plan:\n{plan}"
+        ),
+        false,
+        json!({"plan": plan, "isAgent": false, "filePath": "/nowhere/plan.md"}),
+    );
+    again["uuid"] = json!("u-approved-again");
+    again["message"]["id"] = json!("n-approved-again");
+    assert_eq!(
+        tool(&adapter.receive(again).unwrap()).1,
+        "Approved · auto-accept edits"
+    );
+}
+
 /// A session that bypassed permissions or used auto mode before it planned
 /// may be approved back into that mode; one that never did is not offered it.
 #[test]

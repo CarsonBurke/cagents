@@ -8,9 +8,14 @@
 //! Claude returns to the mode the session had before it planned, which may
 //! be looser than what the person chose. Keeping it planning denies the call,
 //! with what the person wants changed as the reason Claude reads.
+//!
+//! Either way the call's result is written for Claude, and the model often
+//! calls `ExitPlanMode` with an empty input, leaving the plan only in the
+//! request. Once answered, the call is settled to show the plan it proposed
+//! and how the person answered it, as [`chat::plan`] records that.
 
 use super::{choice, string};
-use crate::chat::{self, Answer, Field, Request};
+use crate::chat::{self, Answer, Field, ItemContent, Request, ToolStatus, plan::Outcome};
 use serde_json::{Value, json};
 use std::{
     io::Read as _,
@@ -18,6 +23,9 @@ use std::{
 };
 
 pub(super) const TOOL: &str = "ExitPlanMode";
+/// The call that puts the session in plan mode, which Claude Code allows
+/// without asking.
+const ENTER: &str = "EnterPlanMode";
 /// Where the pending request keeps the modes it offered, which are the only
 /// ones an answer may approve the plan in.
 const OFFERED: &str = "_cagents_plan_modes";
@@ -25,6 +33,26 @@ const FEEDBACK: &str = "feedback";
 /// The most of a plan shown. A plan is Markdown a person reads; anything
 /// longer is cut short with a note, and Claude still has all of it.
 const MAX_PLAN: usize = 256 * 1024;
+/// The most proposals remembered until their call's result settles them.
+/// Claude proposes one plan at a time; a few cover a revision in flight and
+/// a history read back while the session runs.
+pub(super) const MAX_PROPOSALS: usize = 8;
+/// What Claude Code reports a plan it approved as, before the plan itself.
+const APPROVED_PLAN: &str = "## Approved Plan:\n";
+const KEEP_PLANNING: &str = "The user wants to keep planning";
+const CHANGED: &str = "\n\nWhat they want changed:\n";
+
+/// A plan Claude proposed for a person to answer, kept for the call that
+/// proposed it.
+#[derive(Debug)]
+pub(super) struct Proposal {
+    /// The `ExitPlanMode` call.
+    pub(super) call: String,
+    /// The plan as it was shown, when it had one.
+    plan: Option<String>,
+    /// The mode the person approved it in.
+    pub(super) approved: Option<String>,
+}
 
 /// The account's plans directory, where Claude Code writes the plan it
 /// proposes: `plans` in its configuration directory.
@@ -79,17 +107,23 @@ pub(super) fn request(
     raw: &mut Value,
     plans: Option<&Path>,
     before: Option<&str>,
-) -> Request {
+) -> (Request, Proposal) {
     let modes = modes(before);
     raw[OFFERED] = json!(modes);
-    let description = text(&raw["request"]["input"], plans).unwrap_or_else(|| {
+    let plan = text(&raw["request"]["input"], plans);
+    let proposal = Proposal {
+        call: string(&raw["request"], "tool_use_id").into(),
+        plan: plan.clone(),
+        approved: None,
+    };
+    let description = plan.unwrap_or_else(|| {
         "Claude is ready to leave plan mode but didn't include its plan. Keep planning to ask it for one.".into()
     });
     let mut actions: Vec<_> = modes.into_iter().map(approval).collect();
     let mut keep = choice("deny", "Keep planning");
     keep.description = "Claude stays in plan mode and revises the plan.".into();
     actions.push(keep);
-    Request {
+    let request = Request {
         kind: chat::RequestKind::Plan,
         id: id.into(),
         title: "Claude proposed a plan".into(),
@@ -105,7 +139,8 @@ pub(super) fn request(
             choices_only: false,
         }],
         actions,
-    }
+    };
+    (request, proposal)
 }
 
 /// Whether the pending request `raw` is a plan this module asked about.
@@ -128,11 +163,13 @@ pub(super) fn response(raw: &Value, action: &str, answers: &[Answer]) -> Result<
         }
     }
     if action == "deny" {
-        let mut message = "The user wants to keep planning and hasn't approved this plan. Stay in plan mode and revise it.".to_owned();
+        let mut message = format!(
+            "{KEEP_PLANNING} and hasn't approved this plan. Stay in plan mode and revise it."
+        );
         if feedback.is_empty() {
             message.push_str(" Ask them what to change if it isn't clear.");
         } else {
-            message.push_str("\n\nWhat they want changed:\n");
+            message.push_str(CHANGED);
             message.push_str(&feedback);
         }
         return Ok(json!({"behavior":"deny", "message":message}));
@@ -164,6 +201,111 @@ pub(super) fn response(raw: &Value, action: &str, answers: &[Answer]) -> Result<
             "destination":"session",
         }],
     }))
+}
+
+/// Settle the `ExitPlanMode` call `content`, whose result Claude reported
+/// as `text` and `structured`, to show its plan and how the person answered
+/// it. `proposal` is what was asked, when this session asked it; a history
+/// read back afterwards has only the result. A result that is neither an
+/// approval nor a request to keep planning, such as an interrupt, shows the
+/// plan but stays as reported.
+pub(super) fn settle(
+    content: &mut ItemContent,
+    text: &str,
+    structured: &Value,
+    proposal: Option<&Proposal>,
+) {
+    let ItemContent::Tool {
+        input,
+        output,
+        status,
+        ..
+    } = content
+    else {
+        return;
+    };
+    // Whatever became of it, the call shows the plan it proposed.
+    let mut call = serde_json::from_str::<Value>(input).unwrap_or_else(|_| json!({}));
+    if call.is_object()
+        && call["plan"]
+            .as_str()
+            .is_none_or(|plan| plan.trim().is_empty())
+    {
+        let plan = proposal
+            .and_then(|proposal| proposal.plan.as_deref())
+            .or_else(|| structured["plan"].as_str())
+            .or_else(|| text.split_once(APPROVED_PLAN).map(|(_, plan)| plan))
+            .filter(|plan| !plan.trim().is_empty());
+        if let Some(plan) = plan {
+            call["plan"] = plan.into();
+            *input = call.to_string();
+        }
+    }
+    let outcome = match status {
+        ToolStatus::Succeeded => {
+            Outcome::Approved(proposal.and_then(|proposal| proposal.approved.as_deref()))
+        }
+        ToolStatus::Failed | ToolStatus::Denied => match kept_planning(text) {
+            Some(feedback) => Outcome::KeptPlanning(feedback),
+            None => return,
+        },
+        _ => return,
+    };
+    *output = outcome.record();
+    // Keeping it planning is an answer, not a failure of the call.
+    *status = ToolStatus::Succeeded;
+}
+
+/// The `ExitPlanMode` call `content`, when [`settle`] has already recorded
+/// how its plan was answered.
+pub(super) fn answered(content: &ItemContent) -> Option<ItemContent> {
+    matches!(
+        content,
+        ItemContent::Tool { name, output, status: ToolStatus::Succeeded, .. }
+            if name == TOOL && Outcome::read(output).is_some()
+    )
+    .then(|| content.clone())
+}
+
+/// Settle Claude's `EnterPlanMode` call `content` to what Claude Code
+/// reported beside its result, one line of what plan mode is for, rather
+/// than the result itself: the model's instructions for planning.
+pub(super) fn entered(content: &mut ItemContent, structured: &Value) {
+    if let ItemContent::Tool {
+        name,
+        output,
+        status: ToolStatus::Succeeded,
+        ..
+    } = content
+        && name == ENTER
+        && let Some(message) = structured["message"].as_str().map(str::trim)
+        && !message.is_empty()
+    {
+        *output = message.to_owned();
+    }
+}
+
+/// What the person wanted changed, when `text` is the result of keeping
+/// Claude planning: by this module, or by Claude Code's own dialog, which
+/// refuses the call with what they said.
+fn kept_planning(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("<tool_use_error>")
+        .and_then(|text| text.strip_suffix("</tool_use_error>"))
+        .unwrap_or(text)
+        .trim();
+    if text.starts_with(KEEP_PLANNING) {
+        return Some(
+            text.split_once(CHANGED)
+                .map_or("", |(_, feedback)| feedback),
+        );
+    }
+    text.starts_with("The user doesn't want to proceed with this tool use")
+        .then(|| {
+            text.split_once("the user said:\n")
+                .map_or("", |(_, feedback)| feedback)
+        })
 }
 
 /// The plan to show: the input's own, which Claude Code reads from the plan
@@ -242,6 +384,209 @@ fn lexical(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call(input: &str) -> ItemContent {
+        ItemContent::Tool {
+            name: TOOL.into(),
+            input: input.into(),
+            output: String::new(),
+            status: ToolStatus::Running,
+        }
+    }
+
+    fn settled(
+        input: &str,
+        text: &str,
+        status: ToolStatus,
+        structured: Value,
+        proposal: Option<&Proposal>,
+    ) -> (Value, String, ToolStatus) {
+        let mut content = call(input);
+        if let ItemContent::Tool { status: s, .. } = &mut content {
+            *s = status;
+        }
+        settle(&mut content, text, &structured, proposal);
+        let ItemContent::Tool {
+            input,
+            output,
+            status,
+            ..
+        } = content
+        else {
+            unreachable!()
+        };
+        (serde_json::from_str(&input).unwrap(), output, status)
+    }
+
+    #[test]
+    fn an_answered_plan_shows_what_was_proposed_and_how_it_was_answered() {
+        let proposal = Proposal {
+            call: "call".into(),
+            plan: Some("# Plan\n\n1. Edit".into()),
+            approved: Some("acceptEdits".into()),
+        };
+        let approval = "User has approved your plan. You can now start coding.\n\n## Approved Plan:\n# Plan\n\n1. Edit";
+        // The model's empty input gets the plan it proposed.
+        assert_eq!(
+            settled(
+                "{}",
+                approval,
+                ToolStatus::Succeeded,
+                Value::Null,
+                Some(&proposal)
+            ),
+            (
+                json!({"plan": "# Plan\n\n1. Edit"}),
+                "Approved · auto-accept edits".into(),
+                ToolStatus::Succeeded
+            )
+        );
+        // A history has the result alone: the plan Claude Code reported
+        // beside it, or else in it, and no mode.
+        assert_eq!(
+            settled(
+                "{}",
+                approval,
+                ToolStatus::Succeeded,
+                json!({"plan": "From history", "filePath": "/plans/a.md"}),
+                None
+            ),
+            (
+                json!({"plan": "From history"}),
+                "Approved".into(),
+                ToolStatus::Succeeded
+            )
+        );
+        assert_eq!(
+            settled("{}", approval, ToolStatus::Succeeded, Value::Null, None).0,
+            json!({"plan": "# Plan\n\n1. Edit"})
+        );
+        // The model's own plan stays.
+        assert_eq!(
+            settled(
+                r#"{"plan":"Own","planFilePath":"/p.md"}"#,
+                approval,
+                ToolStatus::Succeeded,
+                Value::Null,
+                Some(&proposal)
+            )
+            .0,
+            json!({"plan": "Own", "planFilePath": "/p.md"})
+        );
+
+        let kept = response(
+            &json!({"request": {"tool_name": TOOL}, OFFERED: ["acceptEdits"]}),
+            "deny",
+            &[Answer {
+                field: FEEDBACK.into(),
+                values: vec![" Smaller steps\nwith tests ".into()],
+            }],
+        )
+        .unwrap();
+        let message = kept["message"].as_str().unwrap();
+        let keeping = Proposal {
+            approved: None,
+            ..proposal
+        };
+        // Keeping it planning is no failure.
+        assert_eq!(
+            settled(
+                "{}",
+                message,
+                ToolStatus::Failed,
+                json!(format!("Error: {message}")),
+                Some(&keeping)
+            ),
+            (
+                json!({"plan": "# Plan\n\n1. Edit"}),
+                "Kept planning\n\nSmaller steps\nwith tests".into(),
+                ToolStatus::Succeeded
+            )
+        );
+        let unexplained = response(
+            &json!({"request": {"tool_name": TOOL}, OFFERED: ["acceptEdits"]}),
+            "deny",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            settled(
+                "{}",
+                &format!(
+                    "<tool_use_error>{}</tool_use_error>",
+                    unexplained["message"].as_str().unwrap()
+                ),
+                ToolStatus::Failed,
+                Value::Null,
+                None
+            )
+            .1,
+            "Kept planning"
+        );
+        // Claude Code's own dialog refuses the call with what was said.
+        assert_eq!(
+            settled(
+                "{}",
+                "The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said:\nFewer steps",
+                ToolStatus::Denied,
+                Value::Null,
+                None
+            )
+            .1,
+            "Kept planning\n\nFewer steps"
+        );
+        // Entering plan mode keeps the line Claude Code reported for it.
+        let mut entered = ItemContent::Tool {
+            name: ENTER.into(),
+            input: "{}".into(),
+            output: "Entered plan mode. You should now focus on exploring...\n\nDO NOT write or edit any files yet.".into(),
+            status: ToolStatus::Succeeded,
+        };
+        super::entered(
+            &mut entered,
+            &json!({"message": "Entered plan mode. Explore and design first."}),
+        );
+        assert!(
+            matches!(&entered, ItemContent::Tool { output, .. } if output == "Entered plan mode. Explore and design first."),
+            "{entered:?}"
+        );
+        // Anything else is left as reported.
+        assert_eq!(
+            settled(
+                "{}",
+                "[Request interrupted by user]",
+                ToolStatus::Stopped,
+                Value::Null,
+                None
+            ),
+            (json!({}), String::new(), ToolStatus::Stopped)
+        );
+        // An interrupted proposal still shows its plan.
+        assert_eq!(
+            settled(
+                "{}",
+                "[Request interrupted by user]",
+                ToolStatus::Stopped,
+                Value::Null,
+                Some(&keeping)
+            ),
+            (
+                json!({"plan": "# Plan\n\n1. Edit"}),
+                String::new(),
+                ToolStatus::Stopped
+            )
+        );
+        assert_eq!(
+            settled(
+                "{}",
+                "You are not in plan mode.",
+                ToolStatus::Failed,
+                Value::Null,
+                None
+            ),
+            (json!({}), String::new(), ToolStatus::Failed)
+        );
+    }
 
     #[test]
     fn a_plan_file_is_read_only_inside_the_plans_directory() {

@@ -1135,6 +1135,9 @@ struct Claude {
     /// The last permission mode other than plan the session reported, which
     /// a plan may be approved back into.
     mode_before_plan: Option<String>,
+    /// Plans proposed for the person to answer, oldest first, until their
+    /// calls' results are settled from them.
+    proposals: VecDeque<plan::Proposal>,
     tool_order: VecDeque<ScopedId>,
     /// Running background tasks, oldest first.
     tasks: VecDeque<String>,
@@ -2191,15 +2194,20 @@ impl Claude {
             if encoded_len(&response)? >= MAX_PAYLOAD {
                 return Err("Claude permission response must be smaller than 30 MiB".into());
             }
+            let call = request["tool_use_id"].as_str().map(str::to_owned);
             if response["behavior"] == "deny" {
-                let call = request["tool_use_id"].as_str().map(str::to_owned);
-                self.answered_not_refused(call);
+                self.answered_not_refused(call.clone());
             }
             // The session continues in the mode the approval names, which
             // Claude takes from it as it does from a mode set directly.
             let approved = response["updatedPermissions"][0]["mode"]
                 .as_str()
                 .map(str::to_owned);
+            if let Some(call) = call
+                && let Some(proposal) = self.proposals.iter_mut().find(|known| known.call == call)
+            {
+                proposal.approved = approved.clone();
+            }
             let mut step = Step {
                 writes: vec![
                     json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":response}}),
@@ -2316,12 +2324,17 @@ impl Claude {
             && request["input"].is_object()
         {
             let mut raw = raw;
-            let prompt = plan::request(
+            let (prompt, proposal) = plan::request(
                 &id,
                 &mut raw,
                 self.plans.as_deref(),
                 self.mode_before_plan.as_deref(),
             );
+            self.proposals.retain(|known| known.call != proposal.call);
+            self.proposals.push_back(proposal);
+            while self.proposals.len() > plan::MAX_PROPOSALS {
+                self.proposals.pop_front();
+            }
             self.pending.insert(id, raw);
             return Ok(Step {
                 events: vec![Event::Request(prompt)],
@@ -3274,9 +3287,22 @@ impl Claude {
                                 ItemContent::Tool { output, .. } => output.clone(),
                                 _ => String::new(),
                             });
+                        let text = content_text(&block["content"]);
+                        let proposed = matches!(
+                            &item.content,
+                            ItemContent::Tool { name, .. } if name == plan::TOOL
+                        )
+                        .then(|| text.clone());
+                        // A plan already settled keeps its answer when its
+                        // result is read again, after what this session
+                        // asked may be forgotten.
+                        let answered = proposed
+                            .is_some()
+                            .then(|| plan::answered(&item.content))
+                            .flatten();
                         apply_result(
                             &mut item.content,
-                            content_text(&block["content"]),
+                            text,
                             failed,
                             self.edit_tools
                                 .get(&ScopedId::new(child, &tool_id))
@@ -3290,6 +3316,18 @@ impl Claude {
                             && let Some(status @ ToolStatus::Denied) = item.content.status_mut()
                         {
                             *status = ToolStatus::Stopped;
+                        }
+                        plan::entered(&mut item.content, structured);
+                        if let Some(text) = proposed {
+                            plan::settle(
+                                &mut item.content,
+                                &text,
+                                structured,
+                                self.proposals.iter().find(|known| known.call == tool_id),
+                            );
+                        }
+                        if let Some(answered) = answered {
+                            item.content = answered;
                         }
                         if let (
                             Some(instructions),

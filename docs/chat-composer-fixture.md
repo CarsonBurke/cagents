@@ -299,12 +299,17 @@ Every turn emits each call and its result in order, before its answer, and
 records them in the synthetic history like the other behaviors.
 
 To show a plan waiting for approval, write the plan's Markdown to
-`fixture-plan.md`. Every turn then proposes it as Claude does on leaving plan
-mode: the session reports plan mode, the turn calls `ExitPlanMode` with the
-plan, and asks for the answer only a person may give, then waits. Approving
-the plan switches the session to the mode the answer names and starts on it;
-keeping it planning shows what was sent back and stays in plan mode. The plan
-is also copied to the config directory's `plans/`, where Claude Code keeps it.
+`fixture-plan.md`. Every turn then plans the way Claude Code does: unless the
+session is already in plan mode, it calls `EnterPlanMode`, which Claude Code
+allows without asking, and reports plan mode. It writes the plan to the config
+directory's `plans/` with `Write`, then calls `ExitPlanMode` with an empty
+input, as the model often does, and asks for the answer only a person may give
+with the plan Claude Code read from that file. Approving it reports the mode
+the answer names, returns Claude Code's approval text with the plan, and
+starts on it. Keeping it planning returns the message as a refused tool
+result, rewrites the plan with what was asked for under `## Revised`, and
+proposes it again in the same turn; the turn's result lists each refused
+proposal in `permission_denials`.
 
 To replay a provider stream exactly, write `fixture-frames.jsonl`: one
 stream-json frame per line, emitted in order on every turn before its answer.

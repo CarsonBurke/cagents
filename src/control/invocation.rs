@@ -409,7 +409,7 @@ fn read(kind: &Kind, output: &str) -> Outcome {
             messages: transcript_output::read_messages(output),
             ..Outcome::default()
         },
-        Kind::Act(_) => Outcome::default(),
+        Kind::Act(_) | Kind::Plan(_) => Outcome::default(),
     }
 }
 
