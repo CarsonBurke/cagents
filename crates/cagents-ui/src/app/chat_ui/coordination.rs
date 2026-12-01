@@ -867,6 +867,8 @@ fn arrival(arrival: Arrival) -> &'static str {
         Arrival::WhenIdle => "Arrives when they are idle",
         Arrival::Steered => "Went into the turn they are working on",
         Arrival::Prompted => "Started their next turn",
+        Arrival::NextStep => "Handed to them; arrives at their next step",
+        Arrival::Handed => "Handed to them; not yet confirmed",
         Arrival::Inbox => "Left in their inbox",
         Arrival::NextSession => "Held for their next session",
         Arrival::User => "Left in your inbox",
@@ -889,6 +891,8 @@ fn received(arrival_of: Arrival) -> RowStatus {
             | Arrival::Queued
             | Arrival::Behind
             | Arrival::NoSlot => RowStatus::plain("Queued"),
+            // Their agent has it, and takes it at once or soon.
+            Arrival::NextStep | Arrival::Handed => RowStatus::plain("Handed over"),
             // A run that ended had the message all the same.
             Arrival::Steered
             | Arrival::Prompted

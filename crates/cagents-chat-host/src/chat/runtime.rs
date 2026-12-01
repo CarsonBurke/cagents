@@ -306,18 +306,38 @@ impl Rejection {
 /// A conversation's answer to the courier's prompt. A steer's provider can
 /// give it after the courier has stopped waiting, so the courier may take it
 /// later instead.
-pub struct CourierAnswer(delivery::Reply);
+pub struct CourierAnswer {
+    reply: delivery::Reply,
+    admitted: bool,
+}
 
 impl CourierAnswer {
     fn answered(outcome: Result<(), Rejection>) -> Self {
         let (reply, answer) = crossbeam_channel::bounded(1);
         let _ = reply.send(outcome);
-        Self(answer)
+        Self {
+            reply: answer,
+            admitted: true,
+        }
+    }
+
+    /// An answer still to come, from a conversation that has `admitted` the
+    /// prompt or has yet to reach it.
+    pub(crate) fn pending(reply: delivery::Reply, admitted: bool) -> Self {
+        Self { reply, admitted }
+    }
+
+    /// Whether the conversation took the prompt in for its provider, whose
+    /// answer is to come, rather than having yet to reach it: a local actor
+    /// wrote it to the provider, or a retained conversation's helper
+    /// admitted it.
+    pub fn admitted(&self) -> bool {
+        self.admitted
     }
 
     /// The answer, if it comes within `wait`.
     pub fn within(&self, wait: Duration) -> Option<Result<(), Rejection>> {
-        match self.0.recv_timeout(wait) {
+        match self.reply.recv_timeout(wait) {
             Ok(outcome) => Some(outcome),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Some(Err(unanswered())),
@@ -327,7 +347,7 @@ impl CourierAnswer {
     /// The answer, however long it takes. A conversation that goes without
     /// giving one may still have taken the prompt.
     pub fn wait(self) -> Result<(), Rejection> {
-        self.0.recv().unwrap_or_else(|_| Err(unanswered()))
+        self.reply.recv().unwrap_or_else(|_| Err(unanswered()))
     }
 }
 
@@ -1417,16 +1437,20 @@ impl LocalHandle {
         text: String,
         entry: CourierEntry,
     ) -> Result<(), Rejection> {
-        self.begin_courier_prompt(text, entry)?
-            .within(COMMAND_ACKNOWLEDGEMENT)
+        let began = Instant::now();
+        self.begin_courier_prompt(text, entry, COMMAND_ACKNOWLEDGEMENT)?
+            .within(COMMAND_ACKNOWLEDGEMENT.saturating_sub(began.elapsed()))
             .unwrap_or_else(|| Err(unacknowledged_command()))
     }
     /// Gives the courier's prompt to the actor, returning once the actor has
-    /// answered it or, for a steer whose provider answers later, written it.
+    /// answered it or, for a steer whose provider answers later, written it,
+    /// or once `wait` has passed: the answer still comes, for the courier to
+    /// take later.
     pub(crate) fn begin_courier_prompt(
         &self,
         text: String,
         entry: CourierEntry,
+        wait: Duration,
     ) -> Result<CourierAnswer, Rejection> {
         let (written, deferred) = crossbeam_channel::bounded(1);
         let reply = self.enqueue_actor_command(ActorCommand::CourierPrompt {
@@ -1441,13 +1465,9 @@ impl LocalHandle {
             recv(reply) -> outcome => Ok(CourierAnswer::answered(
                 outcome.unwrap_or_else(|_| Err(unacknowledged_command())),
             )),
-            recv(deferred) -> _ => Ok(CourierAnswer(reply)),
-            // A steer the actor has yet to reach still gets its answer,
-            // which the courier may take later.
-            default(COMMAND_ACKNOWLEDGEMENT) => match entry {
-                CourierEntry::Steer => Ok(CourierAnswer(reply)),
-                CourierEntry::Prompt => Err(unacknowledged_command()),
-            },
+            recv(deferred) -> _ => Ok(CourierAnswer::pending(reply, true)),
+            // A prompt the actor has yet to reach still gets its answer.
+            default(wait) => Ok(CourierAnswer::pending(reply, false)),
         }
     }
 

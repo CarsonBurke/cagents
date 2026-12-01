@@ -317,6 +317,10 @@ fn json_outcome(kind: &Kind, output: &str) -> Option<Outcome> {
                     recipient
                         .get("state")
                         .and_then(|state| serde_json::from_value(state.clone()).ok()),
+                    // Absent from older output.
+                    data.get("taken")
+                        .and_then(|taken| serde_json::from_value(taken.clone()).ok())
+                        .flatten(),
                 ),
             }
         });

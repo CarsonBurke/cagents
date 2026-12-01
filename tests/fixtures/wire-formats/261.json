@@ -2739,6 +2739,14 @@
               "Container": "cagents::agent_execution::directory::Member"
             }
           }
+        ],
+        [
+          "taken",
+          {
+            "Option": {
+              "Container": "cagents::agent_execution::mailbox::Taken"
+            }
+          }
         ]
       ]
     },
@@ -3033,6 +3041,26 @@
         ],
         [
           "Read",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::Taken": {
+      "Enum": [
+        [
+          "Steered",
+          "Unit"
+        ],
+        [
+          "Prompted",
+          "Unit"
+        ],
+        [
+          "NextStep",
+          "Unit"
+        ],
+        [
+          "Unconfirmed",
           "Unit"
         ]
       ]

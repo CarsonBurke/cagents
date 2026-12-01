@@ -60,7 +60,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 259,
+    proven_at: 261,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -227,6 +227,17 @@ pub fn before_browser_agents<T>(_: &T) -> bool {
 /// before it is sent a plan as an approval, with the same actions.
 pub const PLAN_REQUESTS: u16 = 258;
 
+/// The first protocol whose message receipts say how a live conversation
+/// took the message (`Delivery::taken`). A client before it is sent the
+/// receipt without it, which says it by the message's state and the
+/// recipient's as the listing has it.
+pub const CONVERSATION_TAKING: u16 = 261;
+
+/// Omit the trailing conversation taking from older wire layouts.
+pub fn before_conversation_taking<T>(_: &T) -> bool {
+    encoding_before(CONVERSATION_TAKING)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -368,6 +379,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         "cagents::workspace_model::PaneMove",
         &["opened"],
         RESUMED_PANE_MOVES,
+    ),
+    (
+        "cagents::agent_execution::mailbox::Delivery",
+        &["taken"],
+        CONVERSATION_TAKING,
     ),
     (
         "cagents::workspace_model::views::View",

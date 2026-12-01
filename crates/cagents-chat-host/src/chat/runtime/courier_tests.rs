@@ -620,6 +620,29 @@ fn courier_prompt_rechecks_request_published_after_idle_observation() {
     fixture.close();
 }
 
+/// A courier that stops waiting before the actor reaches its prompt learns
+/// that it was not yet admitted, and still gets the answer.
+#[test]
+fn a_courier_prompt_the_actor_has_yet_to_reach_is_answered_later_as_unwritten() {
+    let mut fixture = RequestRaceFixture::new();
+    fixture.begin_request();
+    let answer = fixture
+        .handle
+        .begin_courier_prompt(
+            "courier delivery".into(),
+            CourierEntry::Prompt,
+            None,
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap();
+    assert!(!answer.admitted());
+    fixture.release_request();
+    refused(answer.within(TIMEOUT).unwrap());
+    assert_eq!(fixture.prompt_count(), 0);
+    fixture.clear_request();
+    fixture.close();
+}
+
 #[test]
 fn compaction_rechecks_actor_admission_and_blocks_courier_until_acknowledged() {
     let mut fixture = RequestRaceFixture::new();

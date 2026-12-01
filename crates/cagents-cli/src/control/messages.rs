@@ -179,6 +179,7 @@ fn delivery_json(handed: &Handed) -> Value {
         "recipient": recipient,
         "notice": notice(handed),
         "agent": handed.agent,
+        "taken": delivery.taken,
     })
 }
 
@@ -307,6 +308,7 @@ fn sent_line(delivery: &Delivery, agent: Option<&Handoff>) -> String {
                 .recipient
                 .as_ref()
                 .map(|member| member.session.state),
+            delivery.taken,
         ))
     )
 }
@@ -584,6 +586,7 @@ mod tests {
                     reach: Reach::Conversation,
                 },
                 recipient: None,
+                taken: None,
             },
             None,
         );
@@ -602,6 +605,7 @@ mod tests {
                         reach: Reach::Inbox,
                     },
                     recipient: None,
+                    taken: None,
                 },
                 None,
             )
@@ -669,6 +673,7 @@ mod tests {
                     cache: None,
                     context: None,
                 }),
+                taken: None,
             },
             agent: None,
         };
@@ -759,6 +764,45 @@ mod tests {
         assert_eq!(delivery_lines(&handed), sent_line(&handed.delivery, None));
         assert!(delivery_json(&handed)["notice"].is_null());
 
+        // A CLI from before protocol 261 tells how the conversation took the
+        // message by the message's state and the recipient's, which the
+        // daemon sends it so, whatever the listing said.
+        {
+            use cagents::agent::ActivityState;
+            use cagents::agent_execution::mailbox::{State, Taken};
+            use cagents::terminal_ipc::{CONVERSATION_TAKING, decoding_from, encoding_for};
+            for (taken, arrival) in [
+                (Taken::Steered, Arrival::Steered),
+                (Taken::NextStep, Arrival::Steered),
+                (Taken::Prompted, Arrival::Prompted),
+                (Taken::Unconfirmed, Arrival::WhenIdle),
+            ] {
+                let mut delivery = handed.delivery.clone();
+                delivery.sent.message.state = State::Delivered;
+                delivery.recipient.as_mut().unwrap().session.state = match taken {
+                    Taken::Prompted => ActivityState::Working,
+                    _ => ActivityState::Idle,
+                };
+                delivery.taken = Some(taken);
+                let older = CONVERSATION_TAKING - 1;
+                let sent = encoding_for(older, || postcard::to_stdvec(&delivery)).unwrap();
+                let read: Delivery = decoding_from(older, || postcard::from_bytes(&sent)).unwrap();
+                assert_eq!(read.taken, None);
+                let state = read.recipient.as_ref().map(|member| member.session.state);
+                assert_eq!(
+                    Arrival::of(&read.sent, None, state, read.taken),
+                    arrival,
+                    "{taken:?}"
+                );
+                // A current CLI reads it as it is.
+                let sent =
+                    encoding_for(CONVERSATION_TAKING, || postcard::to_stdvec(&delivery)).unwrap();
+                let read: Delivery =
+                    decoding_from(CONVERSATION_TAKING, || postcard::from_bytes(&sent)).unwrap();
+                assert_eq!(read, delivery);
+            }
+        }
+
         handed.delivery.sent.reach = Reach::Offline;
         handed.delivery.sent.message.to.title = None;
         handed.delivery.recipient.as_mut().unwrap().exited = true;
@@ -793,6 +837,7 @@ mod tests {
                     reach: Reach::Conversation,
                 },
                 recipient: None,
+                taken: None,
             },
             agent: handoff,
         };
@@ -993,6 +1038,7 @@ mod tests {
             let delivery = Delivery {
                 sent,
                 recipient: None,
+                taken: None,
             };
             let receipt = read_sent_line(&sent_line(&delivery, Some(&handoff))).unwrap();
             assert_eq!(receipt.arrival, arrival);
@@ -1017,13 +1063,44 @@ mod tests {
             created_ms: 0,
         };
         message.to = message.from.clone();
-        use cagents::agent_execution::mailbox::State;
-        for (reach, state, arrival) in [
-            (Reach::Conversation, State::Pending, Arrival::WhenIdle),
-            // The daemon handed it to an idle conversation before replying.
-            (Reach::Conversation, State::Delivered, Arrival::Prompted),
-            (Reach::Inbox, State::Pending, Arrival::Inbox),
-            (Reach::Offline, State::Pending, Arrival::NextSession),
+        use cagents::agent_execution::mailbox::{State, Taken};
+        for (reach, state, taken, arrival) in [
+            (Reach::Conversation, State::Pending, None, Arrival::WhenIdle),
+            // The daemon handed it to a conversation before replying, and
+            // says how it took it; a daemon from before that said by the
+            // message's state.
+            (
+                Reach::Conversation,
+                State::Delivered,
+                None,
+                Arrival::Prompted,
+            ),
+            (
+                Reach::Conversation,
+                State::Delivered,
+                Some(Taken::Prompted),
+                Arrival::Prompted,
+            ),
+            (
+                Reach::Conversation,
+                State::Delivered,
+                Some(Taken::Steered),
+                Arrival::Steered,
+            ),
+            (
+                Reach::Conversation,
+                State::Delivered,
+                Some(Taken::NextStep),
+                Arrival::NextStep,
+            ),
+            (
+                Reach::Conversation,
+                State::Delivered,
+                Some(Taken::Unconfirmed),
+                Arrival::Handed,
+            ),
+            (Reach::Inbox, State::Pending, None, Arrival::Inbox),
+            (Reach::Offline, State::Pending, None, Arrival::NextSession),
         ] {
             let line = sent_line(
                 &Delivery {
@@ -1035,6 +1112,7 @@ mod tests {
                         reach,
                     },
                     recipient: None,
+                    taken,
                 },
                 None,
             );

@@ -433,16 +433,18 @@ impl Handle {
         }
     }
     /// As [`Self::try_courier_prompt`], or [`Self::deliver_mailbox`] with
-    /// `evidence`, but returns once the conversation has the prompt: a
-    /// steer's answer can come later, from its provider.
+    /// `evidence`, but returns once the conversation has the prompt, or at
+    /// the latest after `wait`: a steer's answer can come later, from its
+    /// provider, and any answer can come after `wait`.
     pub fn begin_courier_prompt(
         &self,
         text: String,
         entry: CourierEntry,
         evidence: Option<crate::agent_execution::mailbox::FrameEvidence>,
+        wait: std::time::Duration,
     ) -> Result<super::CourierAnswer, Rejection> {
         match &self.0 {
-            Owner::Local(local) => local.begin_courier_prompt(text, entry),
+            Owner::Local(local) => local.begin_courier_prompt(text, entry, wait),
             Owner::Remote(remote) => remote.begin_courier_prompt(text, entry, evidence),
         }
     }

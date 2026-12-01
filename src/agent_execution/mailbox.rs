@@ -161,6 +161,7 @@ pub struct Sent {
 
 /// A sent message and what its recipient can do with it now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Delivery {
     pub sent: Sent,
     /// The recipient's session as a listing reports it: a usage limit holds
@@ -168,6 +169,65 @@ pub struct Delivery {
     /// reply that cannot come before then. Absent for the user and for a
     /// recipient no session of which runs.
     pub recipient: Option<super::directory::Member>,
+    /// How the live conversation that has the message took it, when the
+    /// daemon handed it over as it was sent.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_conversation_taking"
+    )]
+    pub taken: Option<Taken>,
+}
+
+/// As derived, except that a client from before protocol 261, which tells
+/// how a conversation took the message by the message's state and the
+/// recipient's, is sent them so: a message steered in reads as delivered to
+/// a working recipient, one prompted as delivered to an idle one, and one
+/// its conversation has yet to confirm as still waiting.
+impl Serialize for Delivery {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let older = crate::terminal_ipc::encoding_before(crate::terminal_ipc::CONVERSATION_TAKING);
+        let (Some(taken), true) = (self.taken, older) else {
+            return Self::serialize(self, serializer);
+        };
+        let mut delivery = self.clone();
+        let mut recipient_is = |state| {
+            if let Some(member) = &mut delivery.recipient {
+                member.session.state = state;
+            }
+        };
+        match taken {
+            Taken::Steered | Taken::NextStep => recipient_is(crate::agent::ActivityState::Working),
+            Taken::Prompted => recipient_is(crate::agent::ActivityState::Idle),
+            Taken::Unconfirmed => delivery.sent.message.state = State::Pending,
+        }
+        Self::serialize(&delivery, serializer)
+    }
+}
+
+/// A receipt from a daemon from before protocol 261 says nothing of how the
+/// conversation took the message.
+impl<'de> Deserialize<'de> for Delivery {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::CONVERSATION_TAKING) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
+        }
+        Self::deserialize(deserializer)
+    }
+}
+
+/// How a live conversation took a message the daemon handed it as it was
+/// sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Taken {
+    /// Into the turn it is working on, which took it.
+    Steered,
+    /// As the prompt that starts its next turn.
+    Prompted,
+    /// Handed to the turn it is working on, whose agent takes it at the
+    /// turn's next step: Claude Code holds it until then.
+    NextStep,
+    /// Handed to it, which has yet to say it took it.
+    Unconfirmed,
 }
 
 /// How an agent cagents hosts takes a message: as its next run, so its owner

@@ -104,6 +104,11 @@ pub enum Arrival {
     Steered,
     /// An idle live conversation received it as its next prompt.
     Prompted,
+    /// A live conversation at work holds it for the turn it is working on,
+    /// which takes it at its next step.
+    NextStep,
+    /// A live conversation was handed it, and has yet to say it took it.
+    Handed,
     /// A session in a terminal reads it with `cagents inbox`.
     Inbox,
     /// No session of it runs; the next to start receives it.
@@ -128,14 +133,18 @@ pub enum Arrival {
 
 impl Arrival {
     /// How `sent`, which `agent` took as its recipient agent, arrives. A
-    /// conversation that already received it was `recipient`, as the daemon
-    /// found it then: at work on the turn the message went into, or idle.
+    /// live conversation the daemon handed it to took it as `taken` says.
+    /// A receipt from before that was said instead tells it by the message's
+    /// state and the conversation's, `recipient`: at work on the turn the
+    /// message went into, or idle.
     pub fn of(
         sent: &Sent,
         agent: Option<&Handoff>,
         recipient: Option<crate::agent::ActivityState>,
+        taken: Option<crate::agent_execution::mailbox::Taken>,
     ) -> Self {
         use crate::agent_execution::Start;
+        use crate::agent_execution::mailbox::Taken;
         match (agent, sent.reach, sent.message.to.lineage) {
             (
                 Some(Handoff::Run {
@@ -159,6 +168,12 @@ impl Arrival {
             (Some(Handoff::Ended { .. }), ..) => Arrival::Ended,
             (Some(Handoff::Unknown { .. }), ..) => Arrival::Unknown,
             (_, _, None) => Arrival::User,
+            (_, Reach::Conversation, _) if taken.is_some() => match taken {
+                Some(Taken::Steered) => Arrival::Steered,
+                Some(Taken::Prompted) => Arrival::Prompted,
+                Some(Taken::NextStep) => Arrival::NextStep,
+                Some(Taken::Unconfirmed) | None => Arrival::Handed,
+            },
             (_, Reach::Conversation, _) if sent.message.state == MessageState::Delivered => {
                 if recipient == Some(crate::agent::ActivityState::Working) {
                     Arrival::Steered
@@ -196,6 +211,12 @@ pub fn arrival_phrase(arrival: Arrival) -> &'static str {
         Arrival::WhenIdle => "it arrives as soon as that conversation is idle",
         Arrival::Steered => "that conversation received it into the turn it is working on",
         Arrival::Prompted => "that conversation received it as its next prompt",
+        Arrival::NextStep => {
+            "handed to that conversation; it arrives at the next step of the turn it is working on"
+        }
+        Arrival::Handed => {
+            "handed to that conversation, which has yet to confirm it; it is given only once, so there is no need to send it again"
+        }
         Arrival::Inbox => "that session runs in a terminal and reads it with `cagents inbox`",
         Arrival::NextSession => "no session of it runs now; the next one to start receives it",
         Arrival::Started => "that agent started a run with it now",
@@ -220,6 +241,8 @@ pub fn read_sent_line(line: &str) -> Option<Receipt> {
         Arrival::WhenIdle,
         Arrival::Steered,
         Arrival::Prompted,
+        Arrival::NextStep,
+        Arrival::Handed,
         Arrival::Inbox,
         Arrival::NextSession,
         Arrival::User,
