@@ -25,6 +25,11 @@ AGENT = 'chat-alpha'
 WORK = 'queued-work.json'
 TURNS = 'home/.claude/fixture-turns.jsonl'
 TURN_SECONDS = 'home/.claude/fixture-turn-seconds'
+# The most prompts and messages the daemon holds behind one run.
+MAX_QUEUED = 8
+# The daemon's refusal once an update saves windows and installs: it then
+# accepts no new work, and says to send again afterwards.
+FENCED = 'An update is in progress'
 # The update's own work between a drained turn's end and closing windows:
 # checking the drain, saving the census and preparing the windows.
 DRAIN_SLACK_SECONDS = 15
@@ -95,7 +100,13 @@ def send_item(rehearsal, work, kind, index, *, held=False):
             'exit': code, 'response': response, 'run': run_id(response), 'start': start_of(response)}
     work['items'].append(item)
     write_work(rehearsal.root, work)
-    if code:
+    if code and held and FENCED in json.dumps(response):
+        # Not a loss: the sender is told to send it again. But the drain
+        # this case measures was over before the prompt was sent.
+        rehearsal.errors.append(f'queued work: case-invalid: {text} was sent after the update stopped accepting '
+                                'work, so nothing held it; give the update a turn to wait for, such as '
+                                '--codex-pause 60')
+    elif code:
         rehearsal.errors.append(f'queued work: `{" ".join(command[:2])}` for {text} exited {code}')
     return item
 

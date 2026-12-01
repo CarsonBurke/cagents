@@ -3404,9 +3404,14 @@ first. `scale-seed.json` records the counts and seeding time.
 Use `--queue-behind N` to rehearse work waiting behind a running turn. Once
 the seed is verified, it sends `chat-alpha`, whose first turn is still running,
 N prompts with `agent send` and, after the first of them, one message with
-`send`. Each holds a unique token. `--send-while-draining` also sends one
-prompt the first time the confirmed update waits for turns to finish, which
-the update must hold for NEW. `--queue-behind` needs `--turn-seconds SECONDS`,
+`send`. Each holds a unique token. The daemon holds at most eight prompts and
+messages behind a run, so N is at most 7. `--send-while-draining` also sends
+one prompt the first time the confirmed update waits for turns to finish,
+which the update must hold for NEW. The update waits only for conversations it
+replaces, not for the carried Claude chat, so give it one to wait for, such as
+`--codex-pause 60`. Otherwise it moves on to saving windows at once, and the
+daemon refuses that prompt until the update ends, which makes the case
+invalid. `--queue-behind` needs `--turn-seconds SECONDS`,
 which has every turn of `chat-alpha` end by itself after that long, the first
 included, so a queue keeps the agent working. Other seeded Claude sessions keep
 their usual turns. The update carries the Claude

@@ -3000,6 +3000,9 @@ def main():
         parser.error('working cases forbid --yes because the actual working choice must be observed')
     if args.command in ('run','seed') and (args.queue_behind < 0 or args.turn_seconds < 0):
         parser.error('--queue-behind and --turn-seconds must not be negative')
+    if args.command in ('run','seed') and args.queue_behind + 1 > queued.MAX_QUEUED:
+        parser.error(f'--queue-behind takes at most {queued.MAX_QUEUED-1}: the daemon holds {queued.MAX_QUEUED} '
+                     'prompts and messages behind a run, and the message is one of them')
     if args.command == 'run' and args.queue_behind and not args.turn_seconds:
         parser.error('--queue-behind needs --turn-seconds: the update carries the Claude chat, running turn '
                      'and all, so its queue moves only once that turn ends by itself')
