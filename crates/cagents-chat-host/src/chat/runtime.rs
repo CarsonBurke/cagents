@@ -5122,10 +5122,13 @@ impl Actor {
     }
     /// Whether the courier may steer messages into the running turn: the
     /// snapshot allows it, the provider takes them into this turn as it is
-    /// given them, and the turn answers no correlated run, whose reply they
-    /// would change.
+    /// given them, the turn answers no correlated run, whose reply they
+    /// would change, and it is neither compacting nor being stopped. What
+    /// the courier is told and what the actor admits are this one judgement.
     fn courier_may_steer(&self, state: &Snapshot) -> bool {
         accepts_courier_steer(state)
+            && !self.adapter.compaction_pending()
+            && !self.stop.load(Ordering::Acquire)
             && self.adapter.courier_steers()
             && self.execution.active().is_none()
     }
@@ -5166,8 +5169,7 @@ impl Actor {
         // A running turn can come to take messages with no change of
         // activity: what the person queued is taken, a question is
         // answered, or a correlated run's reply is sent.
-        let courier_steers =
-            !compacting && !self.stop.load(Ordering::Acquire) && self.courier_may_steer(&state);
+        let courier_steers = self.courier_may_steer(&state);
         self.courier_steerable
             .store(courier_steers, Ordering::Release);
         let steer_released = courier_steers && !self.courier_steers;

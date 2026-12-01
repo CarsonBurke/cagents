@@ -107,6 +107,12 @@ impl Adapter for GatedAdapter {
                     detail: String::new(),
                 }],
                 "unready" => vec![Event::Ready(false)],
+                // A compaction the provider holds pending, as one the person
+                // asked for mid-turn is.
+                "compacting" => {
+                    self.compaction_pending = true;
+                    Vec::new()
+                }
                 "compacted" => {
                     self.compaction_pending = false;
                     return Ok(Step {
@@ -723,6 +729,18 @@ fn courier_steers_only_a_running_turn_its_agent_takes_messages_into() {
     fixture.wait_for_provider_writes(1);
     assert_eq!(fixture.steered_texts(), ["into the turn"]);
     assert!(fixture.prompt_texts().is_empty());
+
+    // A pending compaction takes none, as the courier is told.
+    fixture.set_state("compacting");
+    assert_eq!(fixture.handle.courier_entry(), None);
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("before the compaction".into(), CourierEntry::Steer),
+    );
+    fixture.set_state("compacted");
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    assert_eq!(fixture.steered_texts(), ["into the turn"]);
 
     // What the person queued, or must answer, goes first.
     fixture.set_persons_queue(true);
