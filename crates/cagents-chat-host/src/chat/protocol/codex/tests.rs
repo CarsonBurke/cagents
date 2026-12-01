@@ -7489,7 +7489,9 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
         .unwrap();
     assert_eq!(
         adapter.take_courier_steer(),
-        Some(Err("Server overloaded; retry later.".into()))
+        Some(Err(crate::chat::runtime::Rejection::Refused(
+            "Server overloaded; retry later.".into()
+        )))
     );
     assert!(adapter.courier_steers());
 
@@ -7507,7 +7509,9 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
     );
     assert_eq!(
         adapter.take_courier_steer(),
-        Some(Err("cannot steer a review turn".into()))
+        Some(Err(crate::chat::runtime::Rejection::Refused(
+            "cannot steer a review turn".into()
+        )))
     );
     assert!(!adapter.courier_steers());
     assert!(

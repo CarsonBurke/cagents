@@ -3662,6 +3662,61 @@ mod tests {
         fixture.actor.close();
     }
 
+    impl Delivering {
+        /// Restarts the conversation with a fresh provider, idle.
+        fn restart(&mut self) {
+            self.actor = crate::chat::runtime::courier_tests::RequestRaceFixture::new();
+            self.host
+                .lock()
+                .unwrap()
+                .chats
+                .get_mut(&self.session)
+                .unwrap()
+                .handle = self.actor.handle.clone();
+        }
+    }
+
+    #[test]
+    fn a_steer_the_provider_closes_without_starting_reaches_it_once_after_a_restart() {
+        // Like Claude Code, the provider holds the steer for its turn's next
+        // step and exits before that step comes.
+        let mut fixture = Delivering::with(
+            &["First", "Second"],
+            crate::chat::runtime::courier_tests::RequestRaceFixture::closing_at_steer(false),
+        );
+        fixture.actor.set_state("busy");
+        fixture.actor.set_state("steer-deferred");
+        fixture.pass();
+        await_answers(&fixture);
+        assert!(fixture.actor.steered_texts().is_empty());
+        assert_eq!(fixture.states(), fixture.all(State::Pending));
+        fixture.restart();
+        fixture.pass();
+        fixture.assert_batch();
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_count(), 1, "once");
+        fixture.actor.close();
+    }
+
+    #[test]
+    fn a_steer_the_provider_starts_as_it_closes_is_not_given_again() {
+        let mut fixture = Delivering::with(
+            &["First"],
+            crate::chat::runtime::courier_tests::RequestRaceFixture::closing_at_steer(true),
+        );
+        fixture.actor.set_state("busy");
+        fixture.actor.set_state("steer-deferred");
+        fixture.pass();
+        await_answers(&fixture);
+        assert_eq!(fixture.actor.steered_texts().len(), 1);
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        fixture.restart();
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_count(), 0, "never given again");
+        fixture.actor.close();
+    }
+
     #[test]
     fn a_conversation_closed_before_answering_a_steer_leaves_nothing_waiting() {
         let mut fixture = Delivering::new(&["First"]);
