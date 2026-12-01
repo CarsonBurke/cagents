@@ -365,6 +365,223 @@ pub fn overlay_surface<'a, Message: 'static>(
     .into()
 }
 
+/// A dialog drawn as a surface of its own, as wide and as tall as the
+/// window, for the window to keep in its place: shown, while the surface
+/// can't be, as the window drew it; hidden, while its surface opens, laid
+/// out but not drawn, taking the window's keys and the focus its opening
+/// gives one of its controls, and none of its presses or reading. The
+/// widget tree is the same either way, so a control focused while hidden
+/// keeps its focus once shown.
+pub fn dialog_in_window<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    hidden: bool,
+) -> Element<'a, Message> {
+    Element::new(InWindow {
+        content: content.into(),
+        hidden,
+    })
+}
+
+/// Which control has the keyboard focus in any of the application's
+/// surfaces, if one with an identity does.
+pub fn focused_control() -> iced::Task<Option<widget::Id>> {
+    use iced::advanced::widget::{Operation, operation};
+    struct Focused(Option<widget::Id>);
+    impl Operation<Option<widget::Id>> for Focused {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<Option<widget::Id>>)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused()
+                && let Some(id) = id
+            {
+                self.0 = Some(id.clone());
+            }
+        }
+        // Unlike `find_focused`, this always answers.
+        fn finish(&self) -> operation::Outcome<Option<widget::Id>> {
+            operation::Outcome::Some(self.0.clone())
+        }
+    }
+    iced::advanced::widget::operate(Focused(None))
+}
+
+struct InWindow<'a, Message> {
+    content: Element<'a, Message>,
+    hidden: bool,
+}
+
+impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for InWindow<'_, Message>
+{
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> iced::Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        if self.hidden {
+            match event {
+                // Its presses are the surface's, which is above it.
+                iced::Event::Mouse(_) | iced::Event::Touch(_) => {
+                    shell.capture_event();
+                    return;
+                }
+                iced::Event::A11y(..) => {
+                    shell.capture_event();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let cursor = if self.hidden {
+            iced::mouse::Cursor::Unavailable
+        } else {
+            cursor
+        };
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> iced::mouse::Interaction {
+        if self.hidden {
+            return iced::mouse::Interaction::None;
+        }
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        if self.hidden {
+            return;
+        }
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>>
+    {
+        // Nothing it would open over the window is shown while it is hidden.
+        if self.hidden {
+            return None;
+        }
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: iced::advanced::Layout<'_>,
+        tree: &iced::advanced::widget::Tree,
+        cursor: iced::mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        // The surface's copy is the one read.
+        if self.hidden {
+            return iced_accessibility::A11yTree::default();
+        }
+        self.content
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor)
+    }
+}
+
 /// [`design::elevated`] without its shadow, which a surface of its own
 /// can't draw beyond its edge.
 fn popover_surface_style(theme: &cosmic::Theme) -> widget::container::Style {

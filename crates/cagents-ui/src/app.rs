@@ -16101,17 +16101,18 @@ impl Cagents {
         self.modal_is_open() || self.palette.is_open()
     }
 
-    /// Whether what the window draws covers pane `card`'s content: a dialog,
-    /// an inspector over the pane, or the palette, a rename or a chrome
-    /// popup drawn in the window rather than as a surface above it. A
-    /// browser page's native surface would draw over any of them, so it is
-    /// hidden while one is open.
+    /// Whether what the window draws covers pane `card`'s content: an
+    /// inspector over the pane, or a dialog, the palette, a rename or a
+    /// chrome popup drawn in the window rather than as a surface above it.
+    /// A browser page's native surface would draw over any of them, so it
+    /// is hidden while one is open.
     #[cfg(feature = "integrated-browser")]
     fn pane_page_covered(&self, card: CardId) -> bool {
         let popup_in_window = self.chrome_ui.open_popup().is_some() && !chrome_popup::surfaces();
         let overlay_in_window = (self.palette.is_open() || self.chrome_ui.is_renaming())
             && !self.window_overlay_is_surface();
-        self.modal_is_open()
+        let modal_in_window = self.modal_is_open() && !self.modal_is_surface();
+        modal_in_window
             || overlay_in_window
             || popup_in_window
             || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
@@ -17478,6 +17479,391 @@ impl Cagents {
     }
 }
 
+impl Cagents {
+    /// The dialog open over the window, if one is: its scrim and card, as
+    /// wide and as tall as the window.
+    fn modal_view(&self) -> Option<Element<'_, Message>> {
+        if let Some(dialog) = self.automation_approval_dialog() {
+            return Some(dialog);
+        }
+        if self.transient_work_close.is_some() {
+            let mut controls: Vec<Element<'_, Message>> = vec![
+                crate::ui_controls::button::secondary("Cancel close")
+                    .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
+                    .on_press(Message::CancelTransientWorkClose)
+                    .into(),
+            ];
+            if self.device_ui.dirty() {
+                controls.push(
+                    crate::ui_controls::button::primary("Return to file")
+                        .on_press(Message::ReturnToDeviceBeforeClose)
+                        .into(),
+                );
+            }
+            if self.automation_ui.draft_close_blocker().is_some() {
+                controls.push(
+                    crate::ui_controls::button::primary("Keep editing automation")
+                        .on_press(Message::ReturnToAutomationBeforeClose)
+                        .into(),
+                );
+                if self.automation_ui.draft_dirty() && self.automation_ui.can_discard_draft() {
+                    controls.push(
+                        crate::ui_controls::button::destructive("Discard automation changes")
+                            .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                            .on_press(Message::DiscardAutomationAndClose(
+                                self.automation_close_generation,
+                            ))
+                            .into(),
+                    );
+                }
+            }
+            return Some(dialog_ui::overlay(
+                dialog_ui::confirmation_surface(
+                    dialog_ui::Question::CloseWithUnsavedWork,
+                    widget::column::with_children(vec![
+                        design::title("Keep unsaved work before closing").into(),
+                        notice_detail(self.window_close_transient_blocker().unwrap_or(
+                            "The pending work is complete. Cancel this dialog and close again.",
+                        )),
+                    ])
+                    .spacing(space::M),
+                    widget::row::with_children(controls)
+                        .spacing(space::S)
+                        .wrap(),
+                    480.0,
+                ),
+                Some(Message::CancelTransientWorkClose),
+                1.0,
+            ));
+        }
+        if let Some(dialog) = self.automation_ui.draft_dialog() {
+            return Some(dialog_ui::overlay(
+                dialog.map(Message::AutomationUi),
+                self.automation_ui
+                    .keep_draft_action()
+                    .map(Message::AutomationUi),
+                1.0,
+            ));
+        }
+        if self.device_ui.open {
+            return Some(dialog_ui::overlay(
+                self.device_dialog(),
+                self.device_ui
+                    .can_close()
+                    .then_some(Message::Device(device_ui::Action::Close)),
+                1.0,
+            ));
+        }
+        if let Some(gallery) = &self.chat_ui.image_dialog {
+            return Some(gallery.dialog_view());
+        }
+        if let Some(dialog) = self.terminal_paste_dialog() {
+            return Some(dialog);
+        }
+        #[cfg(feature = "integrated-browser")]
+        if let Some(dialog) = self.browser_import_dialog() {
+            return Some(dialog);
+        }
+        if let Some(dialog) = self.session_recovery_dialog() {
+            return Some(dialog);
+        }
+        if let Some(dialog) = self.daemon_health_dialog() {
+            return Some(dialog);
+        }
+        if let Some(dialog) = self.update_dialog() {
+            return Some(dialog);
+        }
+        if self.chat_close_dialog_visible() {
+            return Some(self.chat_close_dialog());
+        }
+        if let Some(intent) = &self.terminal_close
+            && self.terminal_close_dialog_visible()
+        {
+            return self.terminal_close_dialog().map(|surface| {
+                dialog_ui::overlay(
+                    surface,
+                    (!intent.pending).then_some(Message::CancelTerminalClose),
+                    1.0,
+                )
+            });
+        }
+        // Above the settings surface it is raised from, because it is about to
+        // discard every shortcut, font, theme and language-server entry the
+        // user configured, with no undo.
+        if self.settings_reset_confirm {
+            return Some(dialog_ui::overlay(
+                dialog_ui::confirmation_surface(
+                    dialog_ui::Question::ResetSettings,
+                    widget::column::with_children(vec![
+                        design::title("Reset all settings?").into(),
+                        notice_body(
+                            "Every customization returns to its default: keyboard shortcuts, \
+                             terminal font and theme, editor syntax theme, interface scale, \
+                             pane widths, and the configured language servers.",
+                        ),
+                        notice_detail("This cannot be undone."),
+                    ])
+                    .spacing(space::M),
+                    dialog_ui::confirmation_actions(
+                        crate::ui_controls::button::secondary("Cancel")
+                            .id(widget::Id::new("dialog.reset-settings.cancel"))
+                            .on_press(Message::CancelResetSettings),
+                        crate::ui_controls::button::destructive("Reset settings")
+                            .id(widget::Id::new("dialog.reset-settings.confirm"))
+                            .on_press(Message::ConfirmResetSettings),
+                    ),
+                    480.0,
+                ),
+                Some(Message::CancelResetSettings),
+                1.0,
+            ));
+        }
+        // First, because a discard is the one dialog on screen precisely
+        // because it is about to destroy work that exists nowhere else.
+        if let Some(pending) = self.sidebar_state.pending_discard() {
+            return Some(dialog_ui::overlay(
+                sidebar::discard_confirmation_dialog(
+                    pending,
+                    dialog_ui::Question::DiscardChanges.surface_id(),
+                )
+                .map(Message::Sidebar),
+                Some(Message::Sidebar(SidebarAction::CancelDiscard)),
+                1.0,
+            ));
+        }
+        if let Some(pending) = self.sidebar_state.pending_git_confirmation() {
+            return Some(dialog_ui::overlay(
+                sidebar::git_confirmation_dialog(
+                    pending,
+                    self.sidebar_model.source_control.as_ref(),
+                    dialog_ui::Question::ConfirmGitCommand.surface_id(),
+                )
+                .map(Message::Sidebar),
+                Some(Message::Sidebar(SidebarAction::CancelGitConfirmation)),
+                1.0,
+            ));
+        }
+        if let Some(close) = self.dirty_repository_close.as_ref() {
+            let card = close.card;
+            let runtime = match self.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) => runtime,
+                _ => return None,
+            };
+            // The file at stake, not the repository the pane is rooted at.
+            let title = runtime
+                .selected_path()
+                .map(|path| path.display().to_string())
+                .or_else(|| self.card_state(card).map(|state| state.title.clone()))
+                .unwrap_or_else(|| "Repository".into());
+            let mut rows: Vec<Element<'_, Message>> = vec![
+                design::title(if runtime.has_durability_warning() {
+                    format!("Confirm the save to {title} before closing")
+                } else {
+                    format!("Save changes to {title}?")
+                })
+                .into(),
+                design::body(if runtime.has_durability_warning() {
+                    "The file was replaced on disk, but its durability is still unconfirmed. Retry the save, or cancel and reload from disk before closing; discarding editor changes cannot resolve this warning."
+                } else if matches!(close.intent, DirtyCloseIntent::Channel(_)) {
+                    "This editor has unsaved changes. Save them before the channel is deleted, discard them, or cancel to keep the channel."
+                } else {
+                    "This editor has unsaved changes. Save them before closing, discard them, or keep the repository open."
+                })
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .into(),
+            ];
+            if let Some(error) = runtime.save_error() {
+                rows.push(
+                    design::body(error.to_owned())
+                        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                        .into(),
+                );
+            }
+            let save_message = runtime
+                .can_save()
+                .then_some(if runtime.has_save_conflict() {
+                    Message::OverwriteAndCloseRepository(card)
+                } else {
+                    Message::SaveAndCloseRepository(card)
+                });
+            let mut controls: Vec<Element<'_, Message>> = vec![
+                crate::ui_controls::button::secondary("Cancel")
+                    .id(dirty_close_control_id(card, DirtyCloseControl::Cancel))
+                    .on_press_maybe(
+                        (!runtime.is_saving()).then_some(Message::CancelRepositoryClose),
+                    )
+                    .into(),
+            ];
+            if runtime.can_abandon_unsaved_changes() {
+                controls.push(
+                    crate::ui_controls::button::destructive("Discard")
+                        .id(dirty_close_control_id(card, DirtyCloseControl::Discard))
+                        .on_press(Message::DiscardAndCloseRepository(card))
+                        .into(),
+                );
+            }
+            controls.push(
+                crate::ui_controls::button::primary("Save and close")
+                    .instead("Overwrite and close", runtime.has_save_conflict())
+                    .instead("Retry save and close", runtime.has_durability_warning())
+                    .id(dirty_close_control_id(card, DirtyCloseControl::Save))
+                    .on_press_maybe(save_message)
+                    .into(),
+            );
+            let dismiss = controls.remove(0);
+            let actions = dialog_ui::confirmation_actions(
+                dismiss,
+                widget::row::with_children(controls).spacing(space::S),
+            );
+            // A long path or save error scrolls; the answers stay in reach.
+            return Some(dialog_ui::overlay(
+                dialog_ui::scrolling_surface_with_actions(
+                    widget::container(widget::column::with_children(rows).spacing(space::M))
+                        .id(widget::Id::new(format!("dialog.dirty-close.{card}"))),
+                    actions,
+                    560.0,
+                    dialog_ui::MAX_HEIGHT,
+                ),
+                (!runtime.is_saving()).then_some(Message::CancelRepositoryClose),
+                1.0,
+            ));
+        }
+        if let Some(surface) = self.sidebar_selection_dialog() {
+            return Some(dialog_ui::overlay(
+                surface,
+                Some(Message::SidebarSelection(
+                    sidebar_selection_ui::Action::Dismiss,
+                )),
+                1.0,
+            ));
+        }
+        if let Some(surface) = self.project_dialog_view() {
+            return Some(dialog_ui::overlay(
+                surface,
+                Some(Message::ProjectUi(project_ui::Action::Dismiss)),
+                1.0,
+            ));
+        }
+        if let Some(surface) = self.channel_dialog_view() {
+            return Some(dialog_ui::overlay(
+                surface,
+                Some(Message::ChannelUi(channel_ui::Action::Dismiss)),
+                1.0,
+            ));
+        }
+        if let Some((surface, dismiss)) = self.worktree_dialog_view() {
+            return Some(dialog_ui::overlay(surface, dismiss, 1.0));
+        }
+
+        if let Some(dialog) = self.resume_dialog() {
+            return Some(dialog);
+        }
+
+        let dialog = self.pull_request_dialog.as_ref()?;
+        let head = dialog.head.trim();
+        let base = dialog.base.trim();
+        let draft = if dialog.draft { ", draft" } else { "" };
+        let route = if head.is_empty() || base.is_empty() {
+            "Choose a head and a base".to_owned()
+        } else {
+            format!("{head} → {base}{draft}")
+        };
+        let context = match &dialog.worktree {
+            Some(path) => format!("{} · {route}", path.display()),
+            None => route,
+        };
+        let mut rows: Vec<Element<'_, Message>> = vec![
+            design::title("Create pull request").into(),
+            design::caption(format!("{} · {context}", dialog.repository.gh_selector())).into(),
+            widget::column::with_children(vec![
+                design::caption("Title").into(),
+                crate::ui_controls::field::text("Title", &dialog.title)
+                    .id(pull_request_dialog_focus_id())
+                    .on_input(Message::PullRequestTitleChanged)
+                    .on_submit_maybe(
+                        self.pull_request_submission_allowed()
+                            .then_some(|_| Message::SubmitPullRequest),
+                    )
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .into(),
+            widget::column::with_children(vec![
+                design::caption("Head branch").into(),
+                crate::ui_controls::field::text("Head branch", &dialog.head)
+                    .id(widget::Id::new("dialog.pull-request.head"))
+                    .on_input(Message::PullRequestHeadChanged)
+                    .on_submit_maybe(
+                        self.pull_request_submission_allowed()
+                            .then_some(|_| Message::SubmitPullRequest),
+                    )
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .into(),
+            widget::column::with_children(vec![
+                design::caption("Base branch").into(),
+                crate::ui_controls::field::text("Base branch", &dialog.base)
+                    .id(widget::Id::new("dialog.pull-request.base"))
+                    .on_input(Message::PullRequestBaseChanged)
+                    .on_submit_maybe(
+                        self.pull_request_submission_allowed()
+                            .then_some(|_| Message::SubmitPullRequest),
+                    )
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .into(),
+            widget::column::with_children(vec![
+                design::caption("Description").into(),
+                crate::ui_controls::field::editor("Pull request description", &dialog.body.0)
+                    .placeholder("Describe the change (Markdown supported)")
+                    .height(160)
+                    .on_action(Message::PullRequestBodyChanged)
+                    .on_cursor(Message::PullRequestBodyCursor)
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .into(),
+            crate::ui_controls::field::checkbox(dialog.draft)
+                .label("Create as draft")
+                .on_toggle(Message::PullRequestDraftChanged)
+                .into(),
+        ];
+        if let Some(confirmed) = dialog.retry_confirmation {
+            rows.push(
+                design::body(
+                    "GitHub may have created this pull request. Check GitHub before retrying to avoid creating a duplicate.",
+                )
+                .into(),
+            );
+            rows.push(
+                crate::ui_controls::field::checkbox(confirmed)
+                    .label("I checked GitHub; no pull request was created")
+                    .on_toggle(Message::PullRequestRetryConfirmed)
+                    .into(),
+            );
+        }
+        let actions = dialog_ui::confirmation_actions(
+            crate::ui_controls::button::secondary("Cancel").on_press(Message::CancelDialog),
+            crate::ui_controls::button::primary("Create").on_press_maybe(
+                self.pull_request_submission_allowed()
+                    .then_some(Message::SubmitPullRequest),
+            ),
+        );
+        Some(dialog_ui::overlay(
+            dialog_ui::scrolling_surface_with_actions(
+                widget::column::with_children(rows).spacing(space::M),
+                actions,
+                620.0,
+                620.0,
+            ),
+            Some(Message::CancelDialog),
+            1.0,
+        ))
+    }
+}
+
 impl Application for Cagents {
     type Executor = cosmic::executor::Default;
     type Flags = (
@@ -18217,384 +18603,10 @@ impl Application for Cagents {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
-        if let Some(dialog) = self.automation_approval_dialog() {
-            return Some(dialog);
-        }
-        if self.transient_work_close.is_some() {
-            let mut controls: Vec<Element<'_, Message>> = vec![
-                crate::ui_controls::button::secondary("Cancel close")
-                    .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
-                    .on_press(Message::CancelTransientWorkClose)
-                    .into(),
-            ];
-            if self.device_ui.dirty() {
-                controls.push(
-                    crate::ui_controls::button::primary("Return to file")
-                        .on_press(Message::ReturnToDeviceBeforeClose)
-                        .into(),
-                );
-            }
-            if self.automation_ui.draft_close_blocker().is_some() {
-                controls.push(
-                    crate::ui_controls::button::primary("Keep editing automation")
-                        .on_press(Message::ReturnToAutomationBeforeClose)
-                        .into(),
-                );
-                if self.automation_ui.draft_dirty() && self.automation_ui.can_discard_draft() {
-                    controls.push(
-                        crate::ui_controls::button::destructive("Discard automation changes")
-                            .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
-                            .on_press(Message::DiscardAutomationAndClose(
-                                self.automation_close_generation,
-                            ))
-                            .into(),
-                    );
-                }
-            }
-            return Some(dialog_ui::overlay(
-                dialog_ui::confirmation_surface(
-                    dialog_ui::Question::CloseWithUnsavedWork,
-                    widget::column::with_children(vec![
-                        design::title("Keep unsaved work before closing").into(),
-                        notice_detail(self.window_close_transient_blocker().unwrap_or(
-                            "The pending work is complete. Cancel this dialog and close again.",
-                        )),
-                    ])
-                    .spacing(space::M),
-                    widget::row::with_children(controls)
-                        .spacing(space::S)
-                        .wrap(),
-                    480.0,
-                ),
-                Some(Message::CancelTransientWorkClose),
-                1.0,
-            ));
-        }
-        if let Some(dialog) = self.automation_ui.draft_dialog() {
-            return Some(dialog_ui::overlay(
-                dialog.map(Message::AutomationUi),
-                self.automation_ui
-                    .keep_draft_action()
-                    .map(Message::AutomationUi),
-                1.0,
-            ));
-        }
-        if self.device_ui.open {
-            return Some(dialog_ui::overlay(
-                self.device_dialog(),
-                self.device_ui
-                    .can_close()
-                    .then_some(Message::Device(device_ui::Action::Close)),
-                1.0,
-            ));
-        }
-        if let Some(gallery) = &self.chat_ui.image_dialog {
-            return Some(gallery.dialog_view());
-        }
-        if let Some(dialog) = self.terminal_paste_dialog() {
-            return Some(dialog);
-        }
         #[cfg(feature = "integrated-browser")]
-        if let Some(dialog) = self.browser_import_dialog() {
-            return Some(dialog);
-        }
-        if let Some(dialog) = self.session_recovery_dialog() {
-            return Some(dialog);
-        }
-        if let Some(dialog) = self.daemon_health_dialog() {
-            return Some(dialog);
-        }
-        if let Some(dialog) = self.update_dialog() {
-            return Some(dialog);
-        }
-        if self.chat_close_dialog_visible() {
-            return Some(self.chat_close_dialog());
-        }
-        if let Some(intent) = &self.terminal_close
-            && self.terminal_close_dialog_visible()
-        {
-            return self.terminal_close_dialog().map(|surface| {
-                dialog_ui::overlay(
-                    surface,
-                    (!intent.pending).then_some(Message::CancelTerminalClose),
-                    1.0,
-                )
-            });
-        }
-        // Above the settings surface it is raised from, because it is about to
-        // discard every shortcut, font, theme and language-server entry the
-        // user configured, with no undo.
-        if self.settings_reset_confirm {
-            return Some(dialog_ui::overlay(
-                dialog_ui::confirmation_surface(
-                    dialog_ui::Question::ResetSettings,
-                    widget::column::with_children(vec![
-                        design::title("Reset all settings?").into(),
-                        notice_body(
-                            "Every customization returns to its default: keyboard shortcuts, \
-                             terminal font and theme, editor syntax theme, interface scale, \
-                             pane widths, and the configured language servers.",
-                        ),
-                        notice_detail("This cannot be undone."),
-                    ])
-                    .spacing(space::M),
-                    dialog_ui::confirmation_actions(
-                        crate::ui_controls::button::secondary("Cancel")
-                            .id(widget::Id::new("dialog.reset-settings.cancel"))
-                            .on_press(Message::CancelResetSettings),
-                        crate::ui_controls::button::destructive("Reset settings")
-                            .id(widget::Id::new("dialog.reset-settings.confirm"))
-                            .on_press(Message::ConfirmResetSettings),
-                    ),
-                    480.0,
-                ),
-                Some(Message::CancelResetSettings),
-                1.0,
-            ));
-        }
-        // First, because a discard is the one dialog on screen precisely
-        // because it is about to destroy work that exists nowhere else.
-        if let Some(pending) = self.sidebar_state.pending_discard() {
-            return Some(dialog_ui::overlay(
-                sidebar::discard_confirmation_dialog(
-                    pending,
-                    dialog_ui::Question::DiscardChanges.surface_id(),
-                )
-                .map(Message::Sidebar),
-                Some(Message::Sidebar(SidebarAction::CancelDiscard)),
-                1.0,
-            ));
-        }
-        if let Some(pending) = self.sidebar_state.pending_git_confirmation() {
-            return Some(dialog_ui::overlay(
-                sidebar::git_confirmation_dialog(
-                    pending,
-                    self.sidebar_model.source_control.as_ref(),
-                    dialog_ui::Question::ConfirmGitCommand.surface_id(),
-                )
-                .map(Message::Sidebar),
-                Some(Message::Sidebar(SidebarAction::CancelGitConfirmation)),
-                1.0,
-            ));
-        }
-        if let Some(close) = self.dirty_repository_close.as_ref() {
-            let card = close.card;
-            let runtime = match self.cards.get(&card) {
-                Some(CardRuntime::Repository(runtime)) => runtime,
-                _ => return None,
-            };
-            // The file at stake, not the repository the pane is rooted at.
-            let title = runtime
-                .selected_path()
-                .map(|path| path.display().to_string())
-                .or_else(|| self.card_state(card).map(|state| state.title.clone()))
-                .unwrap_or_else(|| "Repository".into());
-            let mut rows: Vec<Element<'_, Message>> = vec![
-                design::title(if runtime.has_durability_warning() {
-                    format!("Confirm the save to {title} before closing")
-                } else {
-                    format!("Save changes to {title}?")
-                })
-                .into(),
-                design::body(if runtime.has_durability_warning() {
-                    "The file was replaced on disk, but its durability is still unconfirmed. Retry the save, or cancel and reload from disk before closing; discarding editor changes cannot resolve this warning."
-                } else if matches!(close.intent, DirtyCloseIntent::Channel(_)) {
-                    "This editor has unsaved changes. Save them before the channel is deleted, discard them, or cancel to keep the channel."
-                } else {
-                    "This editor has unsaved changes. Save them before closing, discard them, or keep the repository open."
-                })
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                .into(),
-            ];
-            if let Some(error) = runtime.save_error() {
-                rows.push(
-                    design::body(error.to_owned())
-                        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                        .into(),
-                );
-            }
-            let save_message = runtime
-                .can_save()
-                .then_some(if runtime.has_save_conflict() {
-                    Message::OverwriteAndCloseRepository(card)
-                } else {
-                    Message::SaveAndCloseRepository(card)
-                });
-            let mut controls: Vec<Element<'_, Message>> = vec![
-                crate::ui_controls::button::secondary("Cancel")
-                    .id(dirty_close_control_id(card, DirtyCloseControl::Cancel))
-                    .on_press_maybe(
-                        (!runtime.is_saving()).then_some(Message::CancelRepositoryClose),
-                    )
-                    .into(),
-            ];
-            if runtime.can_abandon_unsaved_changes() {
-                controls.push(
-                    crate::ui_controls::button::destructive("Discard")
-                        .id(dirty_close_control_id(card, DirtyCloseControl::Discard))
-                        .on_press(Message::DiscardAndCloseRepository(card))
-                        .into(),
-                );
-            }
-            controls.push(
-                crate::ui_controls::button::primary("Save and close")
-                    .instead("Overwrite and close", runtime.has_save_conflict())
-                    .instead("Retry save and close", runtime.has_durability_warning())
-                    .id(dirty_close_control_id(card, DirtyCloseControl::Save))
-                    .on_press_maybe(save_message)
-                    .into(),
-            );
-            let dismiss = controls.remove(0);
-            let actions = dialog_ui::confirmation_actions(
-                dismiss,
-                widget::row::with_children(controls).spacing(space::S),
-            );
-            // A long path or save error scrolls; the answers stay in reach.
-            return Some(dialog_ui::overlay(
-                dialog_ui::scrolling_surface_with_actions(
-                    widget::container(widget::column::with_children(rows).spacing(space::M))
-                        .id(widget::Id::new(format!("dialog.dirty-close.{card}"))),
-                    actions,
-                    560.0,
-                    dialog_ui::MAX_HEIGHT,
-                ),
-                (!runtime.is_saving()).then_some(Message::CancelRepositoryClose),
-                1.0,
-            ));
-        }
-        if let Some(surface) = self.sidebar_selection_dialog() {
-            return Some(dialog_ui::overlay(
-                surface,
-                Some(Message::SidebarSelection(
-                    sidebar_selection_ui::Action::Dismiss,
-                )),
-                1.0,
-            ));
-        }
-        if let Some(surface) = self.project_dialog_view() {
-            return Some(dialog_ui::overlay(
-                surface,
-                Some(Message::ProjectUi(project_ui::Action::Dismiss)),
-                1.0,
-            ));
-        }
-        if let Some(surface) = self.channel_dialog_view() {
-            return Some(dialog_ui::overlay(
-                surface,
-                Some(Message::ChannelUi(channel_ui::Action::Dismiss)),
-                1.0,
-            ));
-        }
-        if let Some((surface, dismiss)) = self.worktree_dialog_view() {
-            return Some(dialog_ui::overlay(surface, dismiss, 1.0));
-        }
-
-        if let Some(dialog) = self.resume_dialog() {
-            return Some(dialog);
-        }
-
-        let dialog = self.pull_request_dialog.as_ref()?;
-        let head = dialog.head.trim();
-        let base = dialog.base.trim();
-        let draft = if dialog.draft { ", draft" } else { "" };
-        let route = if head.is_empty() || base.is_empty() {
-            "Choose a head and a base".to_owned()
-        } else {
-            format!("{head} → {base}{draft}")
-        };
-        let context = match &dialog.worktree {
-            Some(path) => format!("{} · {route}", path.display()),
-            None => route,
-        };
-        let mut rows: Vec<Element<'_, Message>> = vec![
-            design::title("Create pull request").into(),
-            design::caption(format!("{} · {context}", dialog.repository.gh_selector())).into(),
-            widget::column::with_children(vec![
-                design::caption("Title").into(),
-                crate::ui_controls::field::text("Title", &dialog.title)
-                    .id(pull_request_dialog_focus_id())
-                    .on_input(Message::PullRequestTitleChanged)
-                    .on_submit_maybe(
-                        self.pull_request_submission_allowed()
-                            .then_some(|_| Message::SubmitPullRequest),
-                    )
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .into(),
-            widget::column::with_children(vec![
-                design::caption("Head branch").into(),
-                crate::ui_controls::field::text("Head branch", &dialog.head)
-                    .id(widget::Id::new("dialog.pull-request.head"))
-                    .on_input(Message::PullRequestHeadChanged)
-                    .on_submit_maybe(
-                        self.pull_request_submission_allowed()
-                            .then_some(|_| Message::SubmitPullRequest),
-                    )
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .into(),
-            widget::column::with_children(vec![
-                design::caption("Base branch").into(),
-                crate::ui_controls::field::text("Base branch", &dialog.base)
-                    .id(widget::Id::new("dialog.pull-request.base"))
-                    .on_input(Message::PullRequestBaseChanged)
-                    .on_submit_maybe(
-                        self.pull_request_submission_allowed()
-                            .then_some(|_| Message::SubmitPullRequest),
-                    )
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .into(),
-            widget::column::with_children(vec![
-                design::caption("Description").into(),
-                crate::ui_controls::field::editor("Pull request description", &dialog.body.0)
-                    .placeholder("Describe the change (Markdown supported)")
-                    .height(160)
-                    .on_action(Message::PullRequestBodyChanged)
-                    .on_cursor(Message::PullRequestBodyCursor)
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .into(),
-            crate::ui_controls::field::checkbox(dialog.draft)
-                .label("Create as draft")
-                .on_toggle(Message::PullRequestDraftChanged)
-                .into(),
-        ];
-        if let Some(confirmed) = dialog.retry_confirmation {
-            rows.push(
-                design::body(
-                    "GitHub may have created this pull request. Check GitHub before retrying to avoid creating a duplicate.",
-                )
-                .into(),
-            );
-            rows.push(
-                crate::ui_controls::field::checkbox(confirmed)
-                    .label("I checked GitHub; no pull request was created")
-                    .on_toggle(Message::PullRequestRetryConfirmed)
-                    .into(),
-            );
-        }
-        let actions = dialog_ui::confirmation_actions(
-            crate::ui_controls::button::secondary("Cancel").on_press(Message::CancelDialog),
-            crate::ui_controls::button::primary("Create").on_press_maybe(
-                self.pull_request_submission_allowed()
-                    .then_some(Message::SubmitPullRequest),
-            ),
-        );
-        Some(dialog_ui::overlay(
-            dialog_ui::scrolling_surface_with_actions(
-                widget::column::with_children(rows).spacing(space::M),
-                actions,
-                620.0,
-                620.0,
-            ),
-            Some(Message::CancelDialog),
-            1.0,
-        ))
+        return self.window_dialog();
+        #[cfg(not(feature = "integrated-browser"))]
+        self.modal_view()
     }
 
     /// The application opens no window but its main one, which stops being
