@@ -83,6 +83,11 @@ struct Pane {
     profile: Option<Profile>,
     /// An agent drives it: see [`Request::SetDriven`].
     driven: bool,
+    /// An agent's DevTools connection has a session on it: see
+    /// [`Request::SetConnected`].
+    connected: bool,
+    /// The page's JavaScript dialog waiting for the agent to answer it.
+    dialog: Option<HeldDialog>,
     /// Keeps the observer that hears which DevTools target the pane is,
     /// until it has.
     devtools: Option<Registration>,
@@ -93,6 +98,15 @@ struct Pane {
     /// pane load past service workers while the person has it: see
     /// [`crate::devtools::guard_workers`].
     workers: Option<Registration>,
+}
+
+/// A page's JavaScript dialog that waits, with nothing shown, for the
+/// agent's `Page.handleJavaScriptDialog`. CEF hears that answer itself and
+/// then resets the dialog state, which lets this go.
+struct HeldDialog {
+    callback: JsdialogCallback,
+    /// It asks whether to leave the page, which letting go of it allows.
+    unload: bool,
 }
 
 /// Input held while a paste finishes: the paste's text arrives from the
@@ -293,6 +307,15 @@ pub fn post(request: Option<Request>) {
 
 /// Releases what the panes hold once the loop has stopped.
 pub fn stop() {
+    // Released outside the borrow: a held dialog's callback calls back into
+    // its handler.
+    let dialogs: Vec<_> = with_host(|host| {
+        host.panes
+            .values_mut()
+            .filter_map(|pane| pane.dialog.take())
+            .collect()
+    });
+    drop(dialogs);
     HOST.with(|host| {
         let mut host = host.borrow_mut();
         let panes: Vec<_> = host.panes.drain().collect();
@@ -598,7 +621,20 @@ pub fn handle(request: Option<Request>) {
                 (state.driven != driven).then(|| state.driven = driven)
             });
             if changed.is_some() {
+                if !driven {
+                    dismiss_dialog(pane);
+                }
                 guard_workers(pane);
+            }
+        }
+        Request::SetConnected { pane, connected } => {
+            with_host(|host| {
+                if let Some(state) = host.panes.get_mut(&pane) {
+                    state.connected = connected;
+                }
+            });
+            if !connected {
+                dismiss_dialog(pane);
             }
         }
     }
@@ -626,6 +662,62 @@ fn guard_workers(pane: PaneId) {
 /// Whether an agent drives `pane`: see [`Request::SetDriven`].
 pub fn driven(pane: PaneId) -> bool {
     with_host(|host| host.panes.get(&pane).is_some_and(|state| state.driven))
+}
+
+/// Keeps a page's JavaScript dialog waiting for the agent to answer it, if
+/// an agent drives `pane` and is connected to it now; otherwise CEF
+/// dismisses it, as it does any dialog in a windowless browser. `unload` is
+/// a `beforeunload`'s.
+///
+/// An agent that attached without enabling the `Page` domain never hears of
+/// the dialog, so the page waits until it goes or the person takes over, as
+/// it would in any browser an agent drives over DevTools.
+pub fn hold_dialog(pane: PaneId, callback: &JsdialogCallback, unload: bool) -> bool {
+    let (hold, earlier) = with_host(|host| {
+        let Some(state) = host.panes.get_mut(&pane) else {
+            return (false, None);
+        };
+        // CEF follows one dialog a pane's handler holds; a second, from
+        // another of the page's frames, takes its place there, so neither
+        // could be answered: both are dismissed.
+        if let Some(earlier) = state.dialog.take() {
+            return (false, Some(earlier));
+        }
+        let hold = state.driven && state.connected && !state.closing;
+        if hold {
+            state.dialog = Some(HeldDialog {
+                callback: callback.clone(),
+                unload,
+            });
+        }
+        (hold, None)
+    });
+    if let Some(earlier) = earlier {
+        dismiss(earlier);
+    }
+    hold
+}
+
+/// Forgets the pane's held dialog once CEF has closed or reset it: the
+/// agent answered it, or the page went.
+pub fn dialog_gone(pane: PaneId) {
+    // Released outside the borrow: releasing a callback CEF hasn't run
+    // runs it, which calls back into the dialog handler.
+    let dialog = with_host(|host| host.panes.get_mut(&pane)?.dialog.take());
+    drop(dialog);
+}
+
+/// Dismisses the pane's held dialog, as CEF would have had nobody held
+/// it: a `beforeunload` lets the page go, and the others are cancelled.
+fn dismiss_dialog(pane: PaneId) {
+    // Taken outside the borrow: answering calls back into the handler.
+    if let Some(dialog) = with_host(|host| host.panes.get_mut(&pane)?.dialog.take()) {
+        dismiss(dialog);
+    }
+}
+
+fn dismiss(dialog: HeldDialog) {
+    dialog.callback.cont(dialog.unload.into(), None);
 }
 
 /// The pane's DevTools target was reported, or couldn't be.
@@ -1226,6 +1318,8 @@ fn open(
                 field_frame: None,
                 guarded: HashSet::new(),
                 driven: driven && profile.is_some(),
+                connected: false,
+                dialog: None,
                 profile: profile.clone(),
                 devtools: None,
                 forgetting: None,
@@ -1327,6 +1421,8 @@ fn close(pane: PaneId) {
         state.closing = true;
         state.browser.as_ref()?.host()
     });
+    // A held `beforeunload` must not keep the pane open.
+    dismiss_dialog(pane);
     // A browser not created yet closes in on_after_created.
     if let Some(browser) = browser {
         browser.close_browser(1);
@@ -1794,6 +1890,7 @@ pub fn created(pane: PaneId, created: Browser) {
 }
 
 pub fn closed(pane: PaneId) {
+    dialog_gone(pane);
     let (last, retired) = with_host(|host| {
         let retired = host
             .panes

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -350,6 +350,17 @@ pub enum Request {
     SetDriven {
         pane: PaneId,
         driven: bool,
+    },
+    /// Whether an agent's DevTools connection has a session on the pane now.
+    /// While one has and the pane is driven, a page's `alert`, `confirm`,
+    /// `prompt` or `beforeunload` waits, with nothing shown, for the agent to
+    /// answer it with `Page.handleJavaScriptDialog`. One still waiting when
+    /// the agent goes or the person takes over is dismissed, as it is in a
+    /// pane no agent is connected to: a `beforeunload` lets the page go and
+    /// the others answer as cancelled.
+    SetConnected {
+        pane: PaneId,
+        connected: bool,
     },
     /// The system clipboard's text, answering [`Event::ClipboardRead`];
     /// `None` when it holds none. Empty with a memfd attached when longer
@@ -713,6 +724,17 @@ mod tests {
         assert_eq!(text, r#"{"type":"document","pane":7,"arrival":"history"}"#);
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), document);
         assert_eq!(document.pane(), Some(PaneId(7)));
+
+        let connected = Request::SetConnected {
+            pane: PaneId(7),
+            connected: true,
+        };
+        let text = serde_json::to_string(&connected).unwrap();
+        assert_eq!(
+            text,
+            r#"{"type":"set_connected","pane":7,"connected":true}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), connected);
     }
 
     #[test]
