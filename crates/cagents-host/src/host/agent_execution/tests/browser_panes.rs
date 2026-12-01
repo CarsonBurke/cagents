@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     agent_execution::{Lineage, mailbox::Inbox},
-    browser_agent::{BrowserControl, BrowserPane, Reply as Browser, Request},
+    browser_agent::{BLANK_PAGE, BrowserControl, BrowserPane, Reply as Browser, Request},
     host::client::process_request,
     model::{
         BrowserId, CardId, CardKind, ChannelId, LaunchRecipe, TerminalContinuity, TerminalId,
@@ -370,6 +370,15 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
         .unwrap();
     assert!(notices.is_empty(), "{notices:?}");
     assert_eq!(list_as(&host, AGENT), vec![opened.browser, popup.browser]);
+    // What the page shows is the person's now: code the agent left in it
+    // can't hand back what they type through its address or title.
+    assert_eq!(taken.url.as_str(), BLANK_PAGE);
+    let Browser::Listed(listed) = browser_as(&host, AGENT, Request::List).unwrap() else {
+        panic!("a list answers with the panes");
+    };
+    assert_eq!(listed[0].url.as_str(), BLANK_PAGE);
+    assert_eq!(listed[0].title, "");
+    assert_eq!(listed[1].url.as_str(), "https://example.com/login");
     let message = refusal(
         close_as(&host, AGENT, opened.browser),
         ProtocolErrorCode::PermissionDenied,

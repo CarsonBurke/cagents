@@ -66,7 +66,12 @@ pub(super) fn execute(
             };
             Ok(CommandOutput {
                 command: "browser.close",
-                human: format!("Closed browser pane {} ({}).", pane.browser, pane.url),
+                human: match pane.control {
+                    BrowserControl::Agent => {
+                        format!("Closed browser pane {} ({}).", pane.browser, pane.url)
+                    }
+                    _ => format!("Closed browser pane {}.", pane.browser),
+                },
                 data: json!({ "browser": pane }),
             })
         }
@@ -135,17 +140,20 @@ fn list_lines(panes: &[BrowserPane], agent: bool) -> String {
     panes
         .iter()
         .map(|pane| {
-            let control = match pane.control {
-                BrowserControl::Agent => format!("{}'s", pane.owner),
-                BrowserControl::Person => format!("taken over by the person from {}", pane.owner),
-                BrowserControl::Ended => format!("the person's; {} closed", pane.owner),
-            };
-            format!(
-                "{}  {}  {}  ({control})",
-                short(pane.browser),
-                pane.url,
-                pane.title
-            )
+            let browser = short(pane.browser);
+            match pane.control {
+                BrowserControl::Agent => format!(
+                    "{browser}  {}  {}  ({}'s)",
+                    pane.url, pane.title, pane.owner
+                ),
+                // The daemon doesn't say what the person's page shows.
+                BrowserControl::Person => {
+                    format!("{browser}  (taken over by the person from {})", pane.owner)
+                }
+                BrowserControl::Ended => {
+                    format!("{browser}  (the person's; {} closed)", pane.owner)
+                }
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -226,7 +234,14 @@ mod tests {
                 short(panes[0].browser)
             )
         );
-        assert!(lines[1].ends_with("(taken over by the person from scout)"));
+        // What the person's page shows is theirs; the daemon leaves it out.
+        assert_eq!(
+            lines[1],
+            format!(
+                "{}  (taken over by the person from scout)",
+                short(panes[1].browser)
+            )
+        );
     }
 
     /// Each refusal is reported with the kind its beginning names.

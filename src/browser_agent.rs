@@ -171,6 +171,10 @@ pub struct BrowserPane {
     pub browser: BrowserId,
     /// The view showing it: a channel, or a worktree's strip.
     pub scope: Scope,
+    /// What it shows, while its agent controls it. Once the person has it,
+    /// that is theirs: [`BLANK_PAGE`], untitled, so the agent can't read
+    /// back what the person types through code that writes it into the
+    /// address or title.
     pub url: Url,
     pub title: String,
     pub control: BrowserControl,

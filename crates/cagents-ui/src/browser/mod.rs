@@ -36,8 +36,8 @@ pub use runtime::ProcessShutdown;
 pub use types::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserKeyLocation,
     BrowserLifecycle, BrowserModifiers, BrowserMouseButton, BrowserRestoreState, ButtonState,
-    DelegateRequest, DelegateRequestId, DevicePoint, EditingAction, ImeInput, InputMethodState,
-    PhysicalViewport, SurfacePlacement, TouchState, WheelUnit,
+    DelegateRequest, DelegateRequestId, DevicePoint, DocumentArrival, EditingAction, ImeInput,
+    InputMethodState, PhysicalViewport, SurfacePlacement, TouchState, WheelUnit,
 };
 pub use widget::BrowserWidget;
 

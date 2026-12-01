@@ -12922,6 +12922,8 @@ impl Cagents {
                     session.history_index = current;
                     durable_changed = true;
                 }
+                #[cfg(feature = "integrated-browser")]
+                self.browser_history_moved(id, current);
             }
             // A pane standing in shows the person's page under a saved
             // card that may be an agent's, so its title isn't saved.
@@ -13070,6 +13072,7 @@ impl Cagents {
                     browser.load_state = (!state.eq_ignore_ascii_case("complete")).then_some(state);
                 }
             }
+            BrowserEvent::DocumentStarted(arrival) => self.browser_document_started(id, arrival),
             BrowserEvent::FocusChanged(_) | BrowserEvent::TitleChanged(_) => {}
         }
         if durable_changed {
@@ -13294,7 +13297,7 @@ impl Cagents {
             };
             let mut rows: Vec<Element<'a, Message>> =
                 vec![toolbar.into(), crate::design::horizontal_rule()];
-            rows.extend(self.browser_agent_notice(session.id));
+            rows.extend(self.browser_agent_notices(id, session.id));
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
@@ -20721,11 +20724,11 @@ impl Cagents {
             }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserReload(card) => {
-                let task = browser_command(
-                    &self.cards,
+                let task = self.person_load(
                     card,
+                    crate::browser::DocumentArrival::Reload,
                     |handle| handle.reload(),
-                    &mut self.status,
+                    |handle| handle.reload_fresh(),
                 );
                 self.browser_toolbar_action(card, task)
             }
@@ -20796,11 +20799,12 @@ impl Cagents {
                 };
                 match url {
                     Ok(url) => {
-                        let navigate = browser_command(
-                            &self.cards,
+                        let fresh = url.clone();
+                        let navigate = self.person_load(
                             card,
+                            crate::browser::DocumentArrival::Typed,
                             |handle| handle.navigate(url),
-                            &mut self.status,
+                            |handle| handle.navigate_fresh(fresh),
                         );
                         let navigate = self.browser_toolbar_action(card, navigate);
                         // The page takes the keyboard once its address is
