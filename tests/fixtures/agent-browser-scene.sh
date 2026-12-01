@@ -52,7 +52,8 @@
 # person beside bea's, the person drags a list item and a selected word from each
 # page into the other's list and field, shooting across: neither page should
 # take anything from the other. Last it opens the PDF in cy's page, shooting
-# pdf.
+# pdf: the app's own viewer should show it, as an agent's pane doesn't open
+# Chromium's.
 # `menus`, after `live /selection` in a 1600x1000 window, takes the page over
 # and, as the person, opens the page's context menu over the page, selected
 # text, the field, the link, the image and the area that cancels its menu,
@@ -63,6 +64,19 @@
 # link-pasted). It closes one menu with a click on the page (shot
 # menu-dismissed). The points are overridable: PAGE_POINT, TEXT_POINT,
 # FIELD_POINT, LINK_POINT, IMAGE_POINT, CANCEL_POINT and DISMISS_POINT.
+# `agent-pdf [X,Y X,Y X,Y X,Y]`, after `live` in a 1600x1000 window, takes bea's
+# page over and opens the PDF by its link, at X,Y if given, shooting
+# agent-pdf, then goes back and opens the PDF only a signed-in browser is
+# sent, shooting agent-pdf-signed-in: the app's own viewer should show the
+# first, and say the second couldn't be loaded, as the app fetches it
+# without bea's cookie, offering to open it in the system browser. Last it
+# opens the PDF by a redirect, and on the server's other name, shooting
+# agent-pdf-redirected and agent-pdf-elsewhere: the viewer should show both.
+# `person-pdf`, after `serve` in a fresh 1600x1000 window with no project
+# open, opens a browser pane of the person's at /doc.pdf, selects the PDF's
+# line by dragging across it and copies it, shooting pdf-selected, then
+# pastes it into the field of /selection, shooting pdf-pasted: the field
+# should show the PDF's line.
 # `watch NAME X,Y` starts agent NAME, whose first turn opens /clipboard over
 # CDP and watches it (see `drive`, with WATCH_SECONDS, default 25) while the
 # person takes the page over, types a secret into the field at X,Y and copies
@@ -545,6 +559,62 @@ menus)
     evidence drive click "$dismiss_point" >/dev/null
     sleep 1
     evidence shot menu-dismissed >/dev/null
+    ;;
+agent-pdf)
+    # After `live`, whose page /set signed bea in, the person takes the
+    # page over and opens its PDF by the link at the first point, then,
+    # back on the page, the signed-in PDF by the link at the second.
+    take_over
+    evidence drive click "${2:-1040,288}" >/dev/null
+    sleep 5
+    evidence shot agent-pdf >/dev/null
+    keys alt+Left
+    sleep 3
+    evidence drive click "${3:-1300,288}" >/dev/null
+    sleep 5
+    evidence shot agent-pdf-signed-in >/dev/null
+    # A PDF reached by a redirect, then the PDF on the server's other name.
+    keys alt+Left
+    sleep 3
+    evidence drive click "${4:-1060,348}" >/dev/null
+    sleep 5
+    evidence shot agent-pdf-redirected >/dev/null
+    keys alt+Left
+    sleep 3
+    evidence drive click "${5:-1350,348}" >/dev/null
+    sleep 5
+    evidence shot agent-pdf-elsewhere >/dev/null
+    ;;
+person-pdf)
+    # The points are where an empty workspace and a person's browser pane,
+    # the only one, lay out in a 1600x1000 window.
+    pdf=$(page /doc.pdf)
+    selection=$(page /selection)
+    # The empty workspace's browser button, then past the first browser
+    # pane's offer to import logins.
+    evidence drive click 821,568 >/dev/null
+    sleep 3
+    evidence drive click Skip >/dev/null
+    sleep 1
+    address() {
+        evidence drive click 800,59 >/dev/null
+        keys ctrl+a
+        evidence drive type "$1" >/dev/null
+        keys Return
+        sleep 4
+    }
+    address "$pdf"
+    # The PDF's line selected by dragging across it, and copied.
+    evidence drive drag 760,250 1110,252 --steps 20 >/dev/null
+    sleep 1
+    keys ctrl+c
+    evidence shot pdf-selected >/dev/null
+    # Pasted into the field of another page, from the system clipboard.
+    address "$selection"
+    evidence drive click 1000,154 >/dev/null
+    keys ctrl+v
+    sleep 1
+    evidence shot pdf-pasted >/dev/null
     ;;
 watch)
     [ "$#" -eq 3 ] || { echo "usage: $0 watch NAME X,Y" >&2; exit 2; }

@@ -142,6 +142,15 @@ pub fn quit_task() -> Task {
 #[derive(Clone, Copy)]
 struct Pane(PaneId, bool);
 
+/// Chromium's user agent, as it reduces it for every page: only its major
+/// version varies.
+fn user_agent() -> String {
+    format!(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{}.0.0.0 Safari/537.36",
+        cef_dll_sys::CHROME_VERSION_MAJOR
+    )
+}
+
 fn text(value: Option<&CefString>) -> Option<String> {
     value.map(ToString::to_string)
 }
@@ -157,6 +166,15 @@ wrap_render_handler! {
                 let (width, height, _) = host::view_size(self.pane.0);
                 *rect = Rect { x: 0, y: 0, width, height };
             }
+        }
+
+        fn on_text_selection_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            selected_text: Option<&CefString>,
+            _selected_range: Option<&Range>,
+        ) {
+            host::selection_changed(self.pane.0, text(selected_text).filter(|text| !text.is_empty()));
         }
 
         fn screen_info(&self, _browser: Option<&mut Browser>, screen_info: Option<&mut ScreenInfo>) -> ::std::os::raw::c_int {
@@ -365,7 +383,14 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             transition_type: TransitionType,
         ) {
-            if frame.is_some_and(|frame| frame.is_main() == 1) {
+            let Some(frame) = frame else { return };
+            let main = frame.is_main() == 1;
+            // A new document, or a new PDF in the viewer, has nothing
+            // selected until it says so.
+            if main || agent::pdf_viewer(&CefString::from(&frame.url()).to_string()) {
+                host::selection_changed(self.pane.0, None);
+            }
+            if main {
                 host::forget_menu(self.pane.0);
                 let arrival = arrival(transition_type);
                 host::send(Event::Document { pane: self.pane.0, arrival }, Vec::new());
@@ -422,9 +447,51 @@ wrap_display_handler! {
     }
 }
 
+/// The PDF the pane's main frame was last sent, when its last response was
+/// one: written on CEF's IO thread as the response arrives, before the
+/// document commits and Chromium opens its viewer in it.
+type MainPdf = Arc<Mutex<Option<agent::PdfResponse>>>;
+
+wrap_resource_request_handler! {
+    struct MainResponseBuilder {
+        pdf: MainPdf,
+    }
+
+    impl ResourceRequestHandler {
+        // The binding's default cancels the request.
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut cef::Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            ReturnValue::CONTINUE
+        }
+
+        fn on_resource_response(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut cef::Request>,
+            response: Option<&mut Response>,
+        ) -> ::std::os::raw::c_int {
+            let pdf = request.zip(response).and_then(|(request, response)| {
+                agent::PdfResponse::new(
+                    &CefString::from(&request.url()).to_string(),
+                    &CefString::from(&response.mime_type()).to_string(),
+                )
+            });
+            *self.pdf.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = pdf;
+            0
+        }
+    }
+}
+
 wrap_request_handler! {
     struct RequestBuilder {
         pane: Pane,
+        pdf: MainPdf,
     }
 
     impl RequestHandler {
@@ -447,18 +514,56 @@ wrap_request_handler! {
                 return 0;
             }
             let main = frame.as_ref().is_none_or(|frame| frame.is_main() == 1);
+            let parent = frame
+                .as_ref()
+                .and_then(|frame| frame.parent())
+                .map(|parent| (CefString::from(&parent.url()).to_string(), parent.is_main() == 1));
             let current = frame.map(|frame| CefString::from(&frame.url()).to_string());
             let url = request.map(|request| CefString::from(&request.url()).to_string()).unwrap_or_default();
             if agent::navigation_allowed(&url, main, current.as_deref()) {
                 return 0;
             }
-            if user_gesture != 0 && is_redirect == 0 {
+            // The page's address, as the pane shows it, with any fragment
+            // that names a page of the PDF.
+            let pdf = parent.and_then(|(parent, parent_is_main)| {
+                let response = self.pdf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                agent::refused_pdf(&url, &parent, parent_is_main, response.as_ref())
+                    .map(|pdf| (parent.clone(), pdf.content_type.clone()))
+            });
+            if let Some((url, content_type)) = pdf {
+                host::send(
+                    Event::Pdf {
+                        pane: self.pane.0,
+                        url,
+                        content_type,
+                        user_agent: user_agent(),
+                    },
+                    Vec::new(),
+                );
+            } else if user_gesture != 0 && is_redirect == 0 {
                 host::send(
                     Event::Refused { pane: self.pane.0, scheme: wire::scheme(&url), popup: false },
                     Vec::new(),
                 );
             }
             1
+        }
+
+        // Only an agent's pane hears its main frame's responses, to tell
+        // the UI of a PDF it won't show.
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _request: Option<&mut cef::Request>,
+            is_navigation: ::std::os::raw::c_int,
+            _is_download: ::std::os::raw::c_int,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            let main = frame.is_some_and(|frame| frame.is_main() == 1);
+            (self.pane.1 && is_navigation != 0 && main)
+                .then(|| MainResponseBuilder::new(self.pdf.clone()))
         }
 
         fn on_render_process_terminated(
@@ -775,7 +880,7 @@ pub fn client(pane: PaneId, agent: bool) -> Client {
         LifeSpanBuilder::new(pane),
         LoadBuilder::new(pane),
         DisplayBuilder::new(pane),
-        RequestBuilder::new(pane),
+        RequestBuilder::new(pane, MainPdf::default()),
         FrameBuilder::new(pane),
         DialogBuilder::new(pane),
         JsdialogBuilder::new(pane),

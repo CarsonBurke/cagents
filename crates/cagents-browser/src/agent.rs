@@ -80,6 +80,55 @@ pub fn navigation_allowed(url: &str, main_frame: bool, current: Option<&str>) ->
     }
 }
 
+/// Chromium's PDF viewer: the extension page it opens in a frame of a page
+/// that is a PDF.
+const PDF_VIEWER: &str = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/";
+
+/// A response to a main frame's navigation that was a PDF from the web,
+/// which Chromium shows in its viewer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdfResponse {
+    pub url: String,
+    /// Its type, as the server sent it.
+    pub content_type: String,
+}
+
+impl PdfResponse {
+    /// The response of `content_type` at `url`, when that is a web PDF.
+    pub fn new(url: &str, content_type: &str) -> Option<Self> {
+        let pdf = ["application/pdf", "application/x-pdf"]
+            .iter()
+            .any(|pdf| content_type.trim().eq_ignore_ascii_case(pdf));
+        (pdf && web_origin(url).is_some()).then(|| Self {
+            url: url.to_owned(),
+            content_type: content_type.trim().to_owned(),
+        })
+    }
+}
+
+/// The PDF an agent's pane would show in Chromium's viewer, which it
+/// refuses as it does every extension page: `response`, the main frame's
+/// last, when `url`, refused in a subframe of `parent`, is the viewer that
+/// Chromium opens for it there. The UI shows the document instead.
+pub fn refused_pdf<'a>(
+    url: &str,
+    parent: &str,
+    parent_is_main: bool,
+    response: Option<&'a PdfResponse>,
+) -> Option<&'a PdfResponse> {
+    fn document(url: &str) -> &str {
+        url.split_once('#').map_or(url, |(document, _)| document)
+    }
+    response.filter(|response| {
+        parent_is_main && pdf_viewer(url) && document(&response.url) == document(parent)
+    })
+}
+
+/// Whether the frame showing `url` is Chromium's PDF viewer.
+pub fn pdf_viewer(url: &str) -> bool {
+    url.starts_with(PDF_VIEWER)
+}
+
 /// The web origin of the page at `url`: that of a `blob:` page is the
 /// origin that made it. `None` for a page with no web origin.
 pub fn page_origin(url: &str) -> Option<String> {
@@ -173,6 +222,57 @@ mod tests {
         let profile = Profile::new(lineage).unwrap();
         let json = serde_json::to_string(&profile).unwrap();
         assert_eq!(serde_json::from_str::<Profile>(&json).unwrap(), profile);
+    }
+
+    #[test]
+    fn only_the_viewer_of_the_main_frame_s_web_pdf_is_shown_by_the_ui() {
+        let viewer = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html";
+        let pdf = "https://example.com/doc.pdf";
+        let response = PdfResponse::new(pdf, "application/pdf");
+        assert_eq!(
+            response,
+            Some(PdfResponse {
+                url: pdf.into(),
+                content_type: "application/pdf".into()
+            })
+        );
+        let response = response.as_ref();
+        assert!(!navigation_allowed(viewer, false, Some("about:blank")));
+        assert_eq!(refused_pdf(viewer, pdf, true, response), response);
+        // A link to a page of it is the same document.
+        assert_eq!(
+            refused_pdf(viewer, "https://example.com/doc.pdf#page=2", true, response),
+            response
+        );
+        // The viewer in a page's frame, of a PDF the main frame wasn't
+        // sent, or put in a page that is no PDF; another extension.
+        assert_eq!(refused_pdf(viewer, pdf, false, response), None);
+        assert_eq!(refused_pdf(viewer, pdf, true, None), None);
+        assert_eq!(
+            refused_pdf(viewer, "https://example.com/page", true, response),
+            None
+        );
+        assert_eq!(
+            refused_pdf(
+                "chrome-extension://abcdefghijklmnopabcdefghijklmnop/index.html",
+                pdf,
+                true,
+                response
+            ),
+            None
+        );
+        assert_eq!(refused_pdf("chrome://settings/", pdf, true, response), None);
+        // Only a PDF, and only one from the web.
+        assert_eq!(PdfResponse::new(pdf, "text/html"), None);
+        assert!(PdfResponse::new(pdf, "Application/X-PDF").is_some());
+        assert_eq!(
+            PdfResponse::new("data:application/pdf;base64,JVBERi0=", "application/pdf"),
+            None
+        );
+        assert_eq!(
+            PdfResponse::new("file:///home/doc.pdf", "application/pdf"),
+            None
+        );
     }
 
     #[test]

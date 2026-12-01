@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -542,6 +542,17 @@ pub enum Event {
         /// It would have opened a window.
         popup: bool,
     },
+    /// An agent's pane loaded the PDF at `url`, which Chromium would show in
+    /// its viewer, an extension page an agent's pane doesn't load: the UI
+    /// shows the document itself.
+    Pdf {
+        pane: PaneId,
+        url: String,
+        /// The type its server sent it as.
+        content_type: String,
+        /// The user agent a fetch of it should give, the pane's own.
+        user_agent: String,
+    },
     /// The DevTools target the pane's browser is, which an agent's pane
     /// reports once its browser exists, for the DevTools pipe. Its page
     /// keeps the target across navigations.
@@ -677,6 +688,16 @@ impl Event {
                     clip(url, MAX_MENU_URL);
                 }
             }
+            Self::Pdf {
+                url,
+                content_type,
+                user_agent,
+                ..
+            } => {
+                clip(url, MAX_URL);
+                clip(content_type, MAX_TEXT);
+                clip(user_agent, MAX_TEXT);
+            }
             Self::History {
                 entries, current, ..
             } => bound_history(entries, current),
@@ -702,6 +723,7 @@ impl Event {
             | Self::Popup { pane, .. }
             | Self::ContextMenu { pane, .. }
             | Self::Refused { pane, .. }
+            | Self::Pdf { pane, .. }
             | Self::Cursor { pane, .. }
             | Self::TextInput { pane, .. }
             | Self::ClipboardWrite { pane, .. }
@@ -796,6 +818,18 @@ mod tests {
             r#"{"type":"set_connected","pane":7,"connected":true}"#
         );
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), connected);
+
+        let pdf = Event::Pdf {
+            pane: PaneId(7),
+            url: "https://example.test/doc.pdf".into(),
+            content_type: "application/pdf".into(),
+            user_agent: "Mozilla/5.0".into(),
+        };
+        let text = serde_json::to_string(&pdf).unwrap();
+        assert!(text.starts_with(r#"{"type":"pdf","pane":7,"#), "{text}");
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), pdf);
+        assert_eq!(pdf.pane(), Some(PaneId(7)));
+        assert_eq!(pdf.clone().bounded(), pdf);
     }
 
     #[test]
@@ -906,6 +940,12 @@ mod tests {
                 selection: true,
                 editable: false,
                 edit: EditFlags::default(),
+            },
+            Event::Pdf {
+                pane: PaneId(1),
+                url: huge.clone(),
+                content_type: huge.clone(),
+                user_agent: huge.clone(),
             },
         ];
         for event in events {

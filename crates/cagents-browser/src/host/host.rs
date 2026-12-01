@@ -16,7 +16,7 @@ use std::{
 };
 
 use cagents_browser::{
-    agent::{Due, Profile, Releases, navigation_allowed, page_origin},
+    agent::{self, Due, Profile, Releases, navigation_allowed, page_origin},
     drag::{self, Drag},
     frames::{Frames, POOL_BUFFERS},
     keys::{self, KeyKind},
@@ -101,6 +101,9 @@ struct Pane {
     workers: Option<Registration>,
     /// The drag under way in it, from a press of the person's.
     drag: Option<Dragging>,
+    /// The text selected where it has focus, as Chromium reports it: for
+    /// Chromium's PDF viewer, whose selection no frame's script can read.
+    selection: Option<String>,
     /// A drag was let go of by Escape while the button that began it is
     /// still down: until that button is released,
     /// the page hears no more of the pointer than it would at a drag's end.
@@ -902,6 +905,14 @@ fn unguarded_clipboard(pane: PaneId, frame: &Frame, key: ClipboardKey) {
     }
     let identifier = CefString::from(&frame.identifier()).to_string();
     match key {
+        // The viewer's text is drawn by its plugin, whose selection only
+        // Chromium sees; a cut there copies, as nothing in it is edited.
+        ClipboardKey::Copy | ClipboardKey::Cut if in_pdf_viewer(frame) => {
+            let selection = with_host(|host| host.panes.get(&pane)?.selection.clone());
+            if let Some(text) = selection {
+                copied(pane, frame, text);
+            }
+        }
         ClipboardKey::Copy | ClipboardKey::Cut => {
             let Some(mut message) = process_message_create(Some(&CefString::from(
                 crate::render::COPY_SELECTION_MESSAGE,
@@ -934,6 +945,27 @@ fn unguarded_clipboard(pane: PaneId, frame: &Frame, key: ClipboardKey) {
             }
         }
     }
+}
+
+/// Whether `frame` is Chromium's PDF viewer or a frame of its.
+fn in_pdf_viewer(frame: &Frame) -> bool {
+    let mut frame = Some(frame.clone());
+    while let Some(current) = frame {
+        if agent::pdf_viewer(&CefString::from(&current.url()).to_string()) {
+            return true;
+        }
+        frame = current.parent();
+    }
+    false
+}
+
+/// What Chromium says is selected where `pane` has focus.
+pub fn selection_changed(pane: PaneId, text: Option<String>) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.selection = text;
+        }
+    });
 }
 
 /// Whether a frame of `pane` runs the clipboard script, as its renderer
@@ -1372,6 +1404,7 @@ fn open(
                 forgetting: None,
                 workers: None,
                 drag: None,
+                selection: None,
                 let_go: false,
                 menu: None,
             },

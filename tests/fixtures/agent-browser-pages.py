@@ -9,8 +9,11 @@ appends one line per request to DIRECTORY/requests.log: the path and the
 cookies the request carried. That shows whose browser profile a page ran in.
 A page at /set gives its browser a cookie; every page shows the cookies it
 was sent and the state of the permissions a site may be granted, links to
-/check, and has a link and a button that open /popup in a new window, and a
-form for autofill and saved passwords to fill. A page at /pane/N fills the
+/check, /doc.pdf, /redirect.pdf, which redirects to it, the same PDF on the
+server's other name, and /signed.pdf, a PDF only a browser with that cookie
+is sent, and others a page asking it to sign in, and has a link and a button
+that open /popup in a new window, and a form for autofill and saved
+passwords to fill. A page at /pane/N fills the
 pane with its number on a colour of its own and links, in a new window, to
 /pane/N+1, so a chain of panes shows at a glance which page each pane draws.
 The page at /clipboard has text fields to copy, cut and paste between: on the
@@ -261,6 +264,13 @@ self.addEventListener("fetch", event => {
 """
 
 
+# What /signed.pdf is to a browser without the cookie /set gives.
+SIGN_IN_PAGE = """<!doctype html>
+<html><head><title>Sign in</title></head>
+<body style="font: 28px sans-serif; margin: 24px"><p>Sign in to read this PDF</p></body></html>
+"""
+
+
 class Pages(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         cookie = self.headers.get("Cookie", "")
@@ -290,6 +300,18 @@ class Pages(http.server.BaseHTTPRequestHandler):
         if self.path == "/doc.pdf":
             self.respond(pdf_document("Copied from the PDF"), "application/pdf")
             return
+        if self.path == "/redirect.pdf":
+            self.send_response(302)
+            self.send_header("Location", "/doc.pdf")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path == "/signed.pdf":
+            if "agent-page=signed-in" in cookie:
+                self.respond(pdf_document("Only for the signed-in"), "application/pdf")
+            else:
+                self.respond(SIGN_IN_PAGE.encode())
+            return
         if self.path == "/worker.js":
             self.respond(b'postMessage("worker ran at " + location.origin);\n', "text/javascript")
             return
@@ -301,11 +323,18 @@ class Pages(http.server.BaseHTTPRequestHandler):
             self.respond(b"", "image/gif")
             return
         path = html.escape(self.path)
+        name, _, port = self.headers.get("Host", "").rpartition(":")
+        other = "localhost" if name == "127.0.0.1" else "127.0.0.1"
+        elsewhere = html.escape(f"http://{other}:{port}/doc.pdf")
         body = f"""<!doctype html>
 <html><head><title>{path}</title></head>
 <body style="font: 28px sans-serif; margin: 24px">
 <p>Page {path}</p>
 <p>Cookies sent: [{html.escape(cookie)}]</p>
+<p><a href="/doc.pdf">Open the PDF</a> &middot;
+<a href="/signed.pdf">Open the signed-in PDF</a></p>
+<p><a href="/redirect.pdf">Open a redirected PDF</a> &middot;
+<a href="{elsewhere}">Open the PDF on another site</a></p>
 <p><a href="/check">Check cookies</a> &middot;
 <a href="/popup" target="_blank">Open a popup</a></p>
 <button onclick="window.open('/popup')">Open a popup from script</button>
