@@ -933,3 +933,22 @@ fn a_steer_the_provider_answers_later_is_delivered_only_once_it_is_taken() {
     assert!(state.error.is_none(), "{:?}", state.error);
     fixture.close();
 }
+
+#[test]
+fn a_steer_the_provider_exits_without_answering_is_unacknowledged_not_refused() {
+    // The provider reads the steer and exits before it answers.
+    let fixture = RequestRaceFixture::start(false, true, true);
+    fixture.set_state("busy");
+    fixture.set_state("steer-deferred");
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    let result = fixture
+        .handle
+        .try_courier_prompt("into the turn".into(), CourierEntry::Steer);
+    // It was written, so it may have been taken: the courier must not give
+    // it again, as it would after a refusal.
+    assert!(
+        matches!(&result, Err(Rejection::Unacknowledged(error)) if error.contains("closed")),
+        "{result:?}"
+    );
+    assert!(fixture.steered_texts().is_empty());
+}

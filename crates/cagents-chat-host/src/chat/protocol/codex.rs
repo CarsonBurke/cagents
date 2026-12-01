@@ -690,6 +690,10 @@ fn side_prompt(question: &chat::SideQuestion) -> String {
     prompt
 }
 
+/// The JSON-RPC error code of an app-server too busy to take a request now,
+/// which asks to be retried later.
+const SERVER_OVERLOADED: i64 = -32001;
+
 #[derive(Clone)]
 enum Pending {
     LoginRecovery {
@@ -3235,7 +3239,13 @@ impl Codex {
                 // The courier delivers it after the turn instead; the
                 // conversation has nothing to show for it.
                 if let Pending::CourierSteer { turn } = pending {
-                    self.courier_refused_turn = Some(turn);
+                    // Codex refuses a steer for the rest of a turn it cannot
+                    // be steered in (a review, a compaction, another output
+                    // schema), so that turn is not asked again. An app-server
+                    // overloaded for the moment asks to be retried.
+                    if error["code"].as_i64() != Some(SERVER_OVERLOADED) {
+                        self.courier_refused_turn = Some(turn);
+                    }
                     self.courier_steer = Some(Err(error["message"]
                         .as_str()
                         .unwrap_or("Codex refused the steer")

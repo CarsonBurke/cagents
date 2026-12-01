@@ -7482,6 +7482,17 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
     assert_eq!(adapter.take_courier_steer(), None);
     assert!(adapter.courier_steers());
 
+    // An app-server overloaded for the moment is asked again.
+    let sent = steer(&mut adapter);
+    adapter
+        .receive(json!({"id":sent.writes[0]["id"],"error":{"code":-32001,"message":"Server overloaded; retry later."}}))
+        .unwrap();
+    assert_eq!(
+        adapter.take_courier_steer(),
+        Some(Err("Server overloaded; retry later.".into()))
+    );
+    assert!(adapter.courier_steers());
+
     // A refusal is the courier's to act on, not the conversation's error,
     // and the turn that refused is not asked again.
     let sent = steer(&mut adapter);
