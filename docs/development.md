@@ -2898,7 +2898,9 @@ harness, it provides:
 - **UI-only restart.** To measure restored chats while their providers keep
   running, close the app window normally, then run `relaunch` in the same
   session. It reuses the recorded executables through the development runner
-  and refuses compilation under the native lock. `relaunch` stays in the
+  and refuses compilation under the native lock. The session's private bus,
+  which its daemon, portal and notification recorder use, lasts until `stop`
+  rather than ending with the first window, so the relaunched app joins it. `relaunch` stays in the
   foreground until that UI exits; run measurements from another shell and
   finish with `stop`. This preserves the daemon and live providers, whereas
   `stop` ends them. Add `--chat-stages` to record UI-thread chat stage timings
@@ -3012,15 +3014,23 @@ harness, it provides:
   `logs/notifications-SIDE.jsonl` and the recorder's own messages are in
   `logs/notifications-SIDE.log`. A new session on that side starts both
   afresh. A notification preview needs notifications on in the fixture's
-  settings, which the app reads at startup. To capture one:
+  settings, which the app reads at startup and writes once it starts, so
+  close the window, change them and `relaunch`; the session's bus outlives
+  its first window, so the relaunched app reaches the same portal and
+  recorder. A steps file for `pair ... --width 1200 --portal gtk`:
 
   ```sh
-  # In a steps file for: pair ... --portal gtk
-  settings="$CAGENTS_EVIDENCE_FIXTURE/config/cagents-development/settings.toml"
-  evidence drive click 'Close'          # the app writes its settings on close
-  evidence env sh -c "printf '\n[notifications]\nwhile_focused = true\nmessage_previews = true\n' >>\"$settings\""
-  evidence relaunch &
   evidence drive wait Projects
+  evidence drive click 1167,21          # the window's close button at this width
+  evidence drive wait --gone Projects
+  evidence env sh -c 'f="$CAGENTS_EVIDENCE_FIXTURE/config/cagents-development/settings.toml"
+      sed -i "/^while_focused *=/d; /^message_previews *=/d" "$f"
+      if grep -q "^\[notifications\]" "$f"; then
+          sed -i "/^\[notifications\]/a while_focused = true\nmessage_previews = true" "$f"
+      else printf "\n[notifications]\nwhile_focused = true\nmessage_previews = true\n" >>"$f"; fi'
+  evidence relaunch &
+  evidence drive wait Projects --timeout 60
+  evidence cli project open '{fixture}/project'
   evidence cli agent spawn --provider claude --name loader --project '{fixture}/project' 'Tidy the settings loader'
   evidence notification wait --timeout 60
   evidence shot loader-finished --notification
