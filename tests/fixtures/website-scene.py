@@ -30,10 +30,11 @@ dates every file then. The board shows the pull requests within seconds.
 
     website-scene.py labels ROOT
 
-names the Claude Code accounts, after `cagents account link` has registered
-the linked ones, as a reader would in the Accounts page: LABELS gives each
-linked home's name and SYSTEM_LABELS the provider's own login's. It edits the fixture's accounts.toml under its lock, as every
-window does, so `cagents ls` lists them by name rather than by key alone.
+names the accounts, after `cagents account link` has registered the linked
+ones, as a reader would in the Accounts page: LABELS gives each linked
+home's name and SYSTEM_LABELS each provider's own login's. It edits the
+fixture's accounts.toml under its lock, as every window does, so
+`cagents ls` lists them by name rather than by key alone.
 
     website-scene.py automation ROOT PROJECT NAME
 
@@ -80,10 +81,11 @@ REPLIES = {
     ".claude": ("token-fix-reply.md", "token-fix-tools.jsonl"),
     "claude-work": ("empty-cart-reply.md", None),
 }
-# The names the reader gave the linked homes, and Claude Code's own login,
-# so every Claude Code account is named by its label in `cagents ls`.
+# The names the reader gave the linked homes and each provider's own login,
+# so `cagents ls` names every account by its label. Labels differ across
+# providers too: two that read the same would each keep their key beside them.
 LABELS = {"claude-work": "Work", "claude-side": "Side project"}
-SYSTEM_LABELS = {"claude": "Personal"}
+SYSTEM_LABELS = {"claude": "Personal", "codex": "ChatGPT"}
 CODEX = ("personal@example.test", 22, 35, 44 * 60, 3 * DAY + 22 * HOUR)
 # Long enough to see the turn arrive, short enough that it has finished, with
 # no interrupt in its history, before the scene hands it to a terminal.
