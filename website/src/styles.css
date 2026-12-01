@@ -2019,6 +2019,7 @@ pre {
 
 .platform-cards {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.25rem;
   padding-top: clamp(2.5rem, 5vw, 3.5rem);
 }
@@ -2032,6 +2033,7 @@ pre {
 .platform-card {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: 1rem;
   padding: clamp(1.5rem, 3vw, 2.25rem);
@@ -2063,10 +2065,31 @@ pre {
 }
 
 .button-meta {
+  flex: none;
   margin-left: 0.75rem;
   padding-left: 0.75rem;
   border-left: 1px solid color-mix(in srgb, var(--on-coral) 30%, transparent);
   font-weight: 400;
+}
+
+/* On a phone the button spans the card and the size moves beneath its label,
+   rather than the label wrapping word by word. */
+@media (max-width: 30rem) {
+  .platform-action .button:has(.button-meta) {
+    display: grid;
+    justify-items: center;
+    width: 100%;
+    padding-block: 0.625rem;
+    white-space: normal;
+    line-height: 1.3;
+  }
+
+  .platform-action .button-meta {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    font-size: 0.8125rem;
+  }
 }
 
 /* Numbered steps, each number in the accent's tinted disc. */
