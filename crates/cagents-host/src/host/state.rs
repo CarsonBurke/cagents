@@ -6681,7 +6681,8 @@ fn start_terminal_view_owned_reserved(
                 // A relaunch or recovery names the session it replaces; it
                 // inherits what that lineage owns once nothing else of it runs.
                 // A session saved before predecessors were recorded names only
-                // its root.
+                // its root. Its spawn reservation above already shows it
+                // starting, so its succession need not.
                 let succeeded = session
                     .predecessor
                     .or(session.recovery_origin)

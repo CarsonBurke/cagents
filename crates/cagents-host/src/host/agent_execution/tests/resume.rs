@@ -374,11 +374,13 @@ fn resume_starts_no_second_writer_for_a_successor_that_never_started() {
     // One of the lineage, and one no lineage records.
     let in_lineage = unstarted_successor(&before);
     let registry = registry(&host).unwrap();
-    registry
-        .lock()
-        .unwrap()
-        .succeed(in_lineage.id, before.id, None, |_| false)
-        .unwrap();
+    drop(
+        registry
+            .lock()
+            .unwrap()
+            .succeed(in_lineage.id, before.id, None, |_| false)
+            .unwrap(),
+    );
     let elsewhere = unstarted_successor(&before);
     for successor in [&in_lineage, &elsewhere] {
         pane_in_a_new_channel(
@@ -460,14 +462,16 @@ fn an_agent_no_pane_shows_is_listed_in_its_own_scope_while_it_is_latest() {
         .unwrap();
     assert!(ids(Scope::Channel(Some(elsewhere))).is_empty());
 
-    // A successor its agent did not take over continued the conversation
-    // since, so reopening the agent's session would be stale.
-    registry(&host)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .succeed(crate::model::TerminalId::new(), session.id, None, |_| false)
-        .unwrap();
+    drop(
+        // A successor its agent did not take over continued the conversation
+        // since, so reopening the agent's session would be stale.
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .succeed(crate::model::TerminalId::new(), session.id, None, |_| false)
+            .unwrap(),
+    );
     assert!(ids(Scope::Sessions(Sessions::All)).is_empty());
 }
 

@@ -348,16 +348,20 @@ mod tests {
         );
 
         assert!(registry.bind_pane_chat_start(card, None, &stopped).unwrap());
-        registry
-            .succeed(started.id, stopped.id, None, |_| false)
-            .unwrap();
+        drop(
+            registry
+                .succeed(started.id, stopped.id, None, |_| false)
+                .unwrap(),
+        );
         let newer = Session {
             id: TerminalId::new(),
             ..started.clone()
         };
-        registry
-            .succeed(newer.id, started.id, None, |_| false)
-            .unwrap();
+        drop(
+            registry
+                .succeed(newer.id, started.id, None, |_| false)
+                .unwrap(),
+        );
         assert!(
             !registry
                 .adopt_resumed_chat_pane(&stopped, &started)

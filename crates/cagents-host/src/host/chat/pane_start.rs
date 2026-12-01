@@ -25,7 +25,6 @@ pub(super) struct Reservation {
 const PANE_CHANGED: &str = "This pane changed before the conversation could start. Nothing was started; send your message again.";
 const PANE_CLOSED: &str =
     "This pane was closed before the conversation could start. Nothing was started.";
-const PANE_HELD: &str = "This pane already holds another conversation. Nothing was started.";
 const PANE_RUNNING: &str =
     "This pane's conversation is already starting or running. Nothing was started.";
 const NOT_A_CHAT: &str = "This pane no longer holds a conversation. Nothing was started.";
@@ -51,32 +50,68 @@ fn resident_owner(state: &HostState, id: TerminalId) -> bool {
     state.is_live(&id)
 }
 
+/// Whether the pane's recorded owner may still run, so that neither a first
+/// send nor a source edit may replace it. `candidate` is the caller's own
+/// starting candidate, which its capacity reservation already shows resident.
 fn binding_owns_work(
     host: &SharedHost,
+    registry: &crate::host::model::Registry,
+    pane: CardId,
     binding: &crate::host::model::PaneChatBinding,
     candidate: Option<TerminalId>,
 ) -> Result<bool, ProtocolError> {
-    if candidate != Some(binding.current)
-        && resident_owner(
-            &host.lock().unwrap_or_else(|p| p.into_inner()),
-            binding.current,
-        )
+    if binding.current == binding.candidate.id {
+        // A succession from it may be about to record its successor.
+        if crate::host::model::in_succession(binding.current) {
+            return Ok(true);
+        }
+        if candidate != Some(binding.current)
+            && resident_owner(
+                &host.lock().unwrap_or_else(|p| p.into_inner()),
+                binding.current,
+            )
+        {
+            return Ok(true);
+        }
+        return has_native_owner(&binding.candidate);
+    }
+    // Typed succession moved the pane on to an allocation its first send did
+    // not choose, and may still be starting it. Every allocation the pane has
+    // held must be quiescent, not only the current one: a relaunch can succeed
+    // a predecessor that still runs.
+    let mut allocations = registry.pane_chat_allocations(pane).map_err(unavailable)?;
+    allocations.extend([binding.current, binding.candidate.id]);
+    allocations.sort_unstable();
+    allocations.dedup();
+    allocations.retain(|allocation| Some(*allocation) != candidate);
+    // A successor leaves that list only once resident, so read it first.
+    if allocations
+        .iter()
+        .any(|allocation| crate::host::model::in_succession(*allocation))
     {
         return Ok(true);
     }
-    if binding.current == binding.candidate.id {
-        return has_native_owner(&binding.candidate);
-    }
-    // Typed succession may have moved this pane to a terminal allocation.
-    // Its ID is recorded by the same transaction as Registry::succeed.
-    use crate::daemon::holder_registry::{self as registry, Kind};
-    for kind in [Kind::Native, Kind::Terminal] {
-        let directory = registry::directory(kind).map_err(unavailable)?;
-        if registry::recovery_candidate(&registry::socket(&directory, binding.current), kind)
-            .map_err(unavailable)?
-            .is_some()
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if allocations
+            .iter()
+            .any(|allocation| resident_owner(&state, *allocation))
         {
             return Ok(true);
+        }
+    }
+    // A retained holder outlives the daemon that started it. Errors cannot
+    // authorize replacing it either.
+    use crate::daemon::holder_registry::{self as holders, Kind};
+    for kind in [Kind::Native, Kind::Terminal] {
+        let directory = holders::directory(kind).map_err(unavailable)?;
+        for allocation in &allocations {
+            if holders::recovery_candidate(&holders::socket(&directory, *allocation), kind)
+                .map_err(unavailable)?
+                .is_some()
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -145,12 +180,6 @@ impl Reservation {
         let binding = registry
             .pane_chat_start(request.card)
             .map_err(unavailable)?;
-        if binding
-            .as_ref()
-            .is_some_and(|binding| binding.current != binding.candidate.id)
-        {
-            return Err(error(PANE_HELD));
-        }
         let current = match canonical {
             Some((_, pane)) => match &pane.kind {
                 CardKind::Chat(current) => current,
@@ -191,7 +220,7 @@ impl Reservation {
             }
         }
         if let Some(binding) = &binding
-            && binding_owns_work(host, binding, Some(candidate.id))?
+            && binding_owns_work(host, &registry, request.card, binding, Some(candidate.id))?
         {
             return Err(error(PANE_RUNNING));
         }
@@ -351,7 +380,7 @@ pub(in crate::host) fn validate_edit(
         };
         if let Some(binding) = &binding
             && desired_id != Some(binding.current)
-            && (binding.current != binding.candidate.id || binding_owns_work(host, binding, None)?)
+            && binding_owns_work(host, registry, pane.id, binding, None)?
         {
             return Err(error(
                 "This pane's conversation is starting or running; attach to it before replacing its source",
@@ -1006,22 +1035,32 @@ for line in sys.stdin:
         let first = fixture.candidate();
         drop(Reservation::new(&fixture.host, &local, &first).unwrap());
         let successor = TerminalId::new();
-        crate::host::workspace::writer(&fixture.host)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .succeed(successor, first.id, None, |_| false)
-            .unwrap();
+        drop(
+            crate::host::workspace::writer(&fixture.host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .succeed(successor, first.id, None, |_| false)
+                .unwrap(),
+        );
         let retried = TerminalId::new();
-        crate::host::workspace::writer(&fixture.host)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .succeed(retried, first.id, None, |_| false)
-            .unwrap();
+        drop(
+            crate::host::workspace::writer(&fixture.host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .succeed(retried, first.id, None, |_| false)
+                .unwrap(),
+        );
         let mut stale = local;
         stale.source = first.clone();
-        assert!(Reservation::new(&fixture.host, &stale, &fixture.candidate()).is_err());
+        assert_eq!(
+            Reservation::new(&fixture.host, &stale, &fixture.candidate())
+                .err()
+                .unwrap()
+                .message,
+            PANE_CHANGED
+        );
         assert!(validate_known_allocation(&fixture.host, &first).is_err());
         let mut current = first;
         current.id = retried;
@@ -1057,9 +1096,13 @@ for line in sys.stdin:
                 .is_err()
         );
         stale.source = current;
-        assert!(
-            Reservation::new(&fixture.host, &stale, &fixture.candidate()).is_err(),
-            "typed resume/account/terminal operations keep their own lifecycle; a raw copy is not a fresh draft"
+        assert_eq!(
+            Reservation::new(&fixture.host, &stale, &fixture.candidate())
+                .err()
+                .unwrap()
+                .message,
+            PANE_CHANGED,
+            "a copy of an allocation the pane has moved on from is not its draft"
         );
     }
 
@@ -1212,5 +1255,246 @@ for line in sys.stdin:
             fixture.model().views[0].panes[0].kind,
             CardKind::Chat(started)
         );
+    }
+
+    /// The pane as typed succession leaves it: its first send started
+    /// `first`, a resume then made `successor` its current allocation and the
+    /// pane shows that, started and since stopped. The succession has ended.
+    fn after_typed_succession(fixture: &Fixture) -> (Session, Session) {
+        let first = fixture.candidate();
+        {
+            let _admission = capacity::Reservation::new(&fixture.host, &first).unwrap();
+            drop(Reservation::new(&fixture.host, &fixture.request, &first).unwrap());
+        }
+        let mut successor = first.clone();
+        successor.id = TerminalId::new();
+        drop(
+            crate::host::workspace::writer(&fixture.host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .succeed(successor.id, first.id, None, |_| false)
+                .unwrap(),
+        );
+        successor.launch.session_id = Some("resumed-conversation".into());
+        crate::host::workspace::edit(&fixture.host, 1, update(fixture, &first, &successor))
+            .unwrap();
+        (first, successor)
+    }
+
+    fn binding(host: &SharedHost, card: CardId) -> crate::host::model::PaneChatBinding {
+        crate::host::workspace::writer(host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .pane_chat_start(card)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Start a new conversation in place of `shown`, then send its first
+    /// message, as the stopped pane's Start a new conversation does.
+    fn start_fresh(
+        fixture: &Fixture,
+        host: &SharedHost,
+        shown: &Session,
+    ) -> Result<Session, ProtocolError> {
+        let mut fresh = fixture.request.source.clone();
+        fresh.id = TerminalId::new();
+        crate::host::workspace::edit(host, 1, update(fixture, shown, &fresh))?;
+        let request = PaneChatStart {
+            source: fresh,
+            ..fixture.request.clone()
+        };
+        let candidate = fixture.candidate();
+        let _admission = capacity::Reservation::new(host, &candidate)?;
+        drop(Reservation::new(host, &request, &candidate)?);
+        Ok(candidate)
+    }
+
+    #[test]
+    fn a_pane_left_by_typed_succession_starts_a_fresh_conversation_after_upgrade() {
+        let fixture = Fixture::new();
+        let (first, successor) = after_typed_succession(&fixture);
+        let held = binding(&fixture.host, fixture.request.card);
+        assert_eq!((held.candidate.id, held.current), (first.id, successor.id));
+
+        // A new daemon reads that binding from disk with nothing in flight.
+        let mut proof = fixture.host.lock().unwrap().proof().clone();
+        proof.host_incarnation = HostIncarnation::new("upgraded");
+        let mut upgraded = HostState::new(proof);
+        upgraded
+            .install_model(Registry::at(&fixture._directory.path().join("model.sqlite3")).unwrap());
+        upgraded.register_client(1);
+        let upgraded = Arc::new(HostLock::new(upgraded));
+
+        let started = start_fresh(&fixture, &upgraded, &successor).unwrap();
+        assert_eq!(
+            fixture.model().views[0].panes[0].kind,
+            CardKind::Chat(started.clone())
+        );
+        let bound = binding(&upgraded, fixture.request.card);
+        assert_eq!(
+            (bound.candidate, bound.current),
+            (started.clone(), started.id)
+        );
+        // Neither allocation the pane moved on from may start any more.
+        for stale in [first, successor] {
+            assert_eq!(
+                validate_known_allocation(&upgraded, &stale)
+                    .unwrap_err()
+                    .message,
+                REPLACED
+            );
+        }
+    }
+
+    #[test]
+    fn a_typed_successor_that_may_still_run_keeps_its_pane() {
+        let fixture = Fixture::new();
+        let (first, successor) = after_typed_succession(&fixture);
+        // The reader replaced the stopped conversation with a new draft while
+        // nothing ran.
+        let mut fresh = fixture.request.source.clone();
+        fresh.id = TerminalId::new();
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &successor, &fresh))
+            .unwrap();
+        let request = PaneChatStart {
+            source: fresh.clone(),
+            ..fixture.request.clone()
+        };
+        let blocked = |why: &str| {
+            let held = binding(&fixture.host, fixture.request.card);
+            let candidate = fixture.candidate();
+            let _admission = capacity::Reservation::new(&fixture.host, &candidate).unwrap();
+            let failure = Reservation::new(&fixture.host, &request, &candidate)
+                .err()
+                .unwrap();
+            assert_eq!(failure.message, PANE_RUNNING, "{why}");
+            // Nor may the draft change its account in place of that owner.
+            let failure = crate::host::workspace::edit(
+                &fixture.host,
+                1,
+                update(&fixture, &fresh, &with_account(&fresh, "alternate")),
+            )
+            .unwrap_err();
+            assert!(
+                failure.message.contains("starting or running"),
+                "{why}: {failure:?}"
+            );
+            assert_eq!(
+                fixture.model().views[0].panes[0].kind,
+                CardKind::Chat(fresh.clone()),
+                "{why}"
+            );
+            assert_eq!(binding(&fixture.host, fixture.request.card), held, "{why}");
+        };
+
+        // A successor recorded as current before it starts: nothing but its
+        // succession shows it starting.
+        let next = TerminalId::new();
+        let succession = crate::host::workspace::writer(&fixture.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .succeed(next, successor.id, None, |_| false)
+            .unwrap();
+        blocked("a successor still starting");
+        // Its start failed; the allocation it left behind owns nothing.
+        drop(succession);
+        assert_eq!(binding(&fixture.host, fixture.request.card).current, next);
+
+        // Any allocation the pane held, resident in this daemon.
+        for owner in [first.id, successor.id, next] {
+            fixture
+                .host
+                .lock()
+                .unwrap()
+                .historical_chat_retirements
+                .insert(owner, successor.clone());
+            blocked("a resident allocation");
+            fixture
+                .host
+                .lock()
+                .unwrap()
+                .historical_chat_retirements
+                .remove(&owner);
+        }
+
+        // A retained holder of any of them, which outlived the daemon that
+        // started it.
+        use crate::daemon::holder_registry::{self as holders, Kind};
+        let native = holders::directory(Kind::Native).unwrap();
+        crate::secure_file::prepare_private_directory(&native).unwrap();
+        let process = holders::Process::read(std::process::id() as i32).unwrap();
+        for owner in [first.id, successor.id, next] {
+            let holder = holders::Record {
+                version: 4,
+                build: Some(holders::BuildIdentity::current(Kind::Native)),
+                kind: Kind::Native,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: crate::daemon::read_boot_id().unwrap(),
+                terminal: owner,
+                holder: process.clone(),
+                root: process.clone(),
+            };
+            holder.create(&native).unwrap();
+            let retained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                blocked("a retained holder");
+            }));
+            holder.remove_record(&native).unwrap();
+            retained.unwrap();
+        }
+
+        // Once all of them are quiescent, the first send starts.
+        let candidate = fixture.candidate();
+        let _admission = capacity::Reservation::new(&fixture.host, &candidate).unwrap();
+        drop(Reservation::new(&fixture.host, &request, &candidate).unwrap());
+        let bound = binding(&fixture.host, fixture.request.card);
+        assert_eq!(
+            (bound.candidate, bound.current),
+            (candidate.clone(), candidate.id)
+        );
+    }
+
+    #[test]
+    fn a_source_edit_read_before_a_succession_commits_still_sees_it() {
+        // The execution registry records successions on its own connection,
+        // so a window's edit can read the pane's allocations just before the
+        // successor joins them, and then see no trace of it.
+        let fixture = Fixture::new();
+        let (_, successor) = after_typed_succession(&fixture);
+        let mut fresh = fixture.request.source.clone();
+        fresh.id = TerminalId::new();
+        let mut execution = Registry::at(&fixture._directory.path().join("model.sqlite3")).unwrap();
+        let next = TerminalId::new();
+        let mut refused = None;
+        let succession = execution
+            .succeed(next, successor.id, None, |_| {
+                refused = Some(
+                    crate::host::workspace::edit(
+                        &fixture.host,
+                        1,
+                        update(&fixture, &successor, &fresh),
+                    )
+                    .unwrap_err(),
+                );
+                false
+            })
+            .unwrap();
+        let refused = refused.unwrap();
+        assert!(
+            refused.message.contains("starting or running"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fixture.model().views[0].panes[0].kind,
+            CardKind::Chat(successor.clone())
+        );
+        drop(succession);
+        // The successor never started, so the edit now goes through.
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &successor, &fresh))
+            .unwrap();
+        assert_eq!(binding(&fixture.host, fixture.request.card).current, next);
     }
 }
