@@ -1326,7 +1326,7 @@ mod tests {
 
         assert_eq!(
             super::super::schema::downgrade(&path, 38).unwrap(),
-            Some(39)
+            Some(super::super::SCHEMA_VERSION)
         );
         let db = Connection::open(&path).unwrap();
         let left: Vec<String> = db
