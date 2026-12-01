@@ -251,6 +251,8 @@ impl Cagents {
         if first {
             let since = Instant::now();
             self.chrome_ui.workspace_preview_since = Some(since);
+            // The window draws it in full on its next frame, whether or not
+            // a surface follows: see `Cagents::switcher_in_window`.
             crate::performance::ui_trace::latency_to_next_frame("workspace switcher shown", since);
         }
         Task::batch([
