@@ -380,40 +380,72 @@ impl HostLease {
         before_write: impl FnOnce(&File, &[u8]) -> io::Result<()>,
     ) -> Result<Self, PlatformError> {
         prepare_runtime_directory(&paths.directory)?;
-        // Sharing the inventory description must not let startup publish its
-        // PID while the updater is reading or converting the stopped store.
-        let _maintenance = store_maintenance_guard(paths)?;
         let shared_handoff = inherited.is_some();
-        let lock = if let Some(lock) = inherited {
-            lease_handoff::validate_inherited(&lock, paths)?;
-            lock
-        } else {
-            OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                // Do not erase a live daemon's metadata before the lock is acquired.
-                // The writer truncates after exclusive ownership is proven.
-                .truncate(false)
-                .mode(PRIVATE_FILE_MODE)
-                .custom_flags(LOCK_OPEN_FLAGS)
-                .open(&paths.lock)?
+        let mut inherited = inherited;
+        // A daemon that crashed can leave its lease and listener held for a
+        // moment by a child it had forked and not yet execed: the child holds
+        // a copy of every descriptor until exec closes them. Once the process
+        // that took the lease has exited, and so has the daemon it records,
+        // those copies are no one's, so wait for them to close rather than
+        // refuse to start. Maintenance, seeding and an updater's reservation
+        // are held by a live taker or under a live record, and refused at once.
+        let grace = std::time::Instant::now() + PREDECESSOR_COPY_GRACE;
+        let copies_closing = |lock: &File, taken: bool| {
+            std::time::Instant::now() < grace
+                && (taken || lease_taker_exited(lock))
+                && recorded_owner_exited(lock)
         };
-        validate_lock_file(&paths.lock, &lock.metadata()?, current_uid())?;
-        // Adoption must not let the inventory lease escape into providers or
-        // terminals even when a caller supplies a descriptor without CLOEXEC.
-        if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-            return Err(io::Error::last_os_error().into());
+        let (lock, _maintenance) = loop {
+            // Sharing the inventory description must not let startup publish
+            // its PID while the updater is reading or converting the stopped
+            // store. A wait releases it, so maintenance is not held off.
+            let maintenance = store_maintenance_guard(paths)?;
+            let lock = if let Some(lock) = inherited.take() {
+                lease_handoff::validate_inherited(&lock, paths)?;
+                lock
+            } else {
+                OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    // Do not erase a live daemon's metadata before the lock is
+                    // acquired. The writer truncates after exclusive ownership
+                    // is proven.
+                    .truncate(false)
+                    .mode(PRIVATE_FILE_MODE)
+                    .custom_flags(LOCK_OPEN_FLAGS)
+                    .open(&paths.lock)?
+            };
+            validate_lock_file(&paths.lock, &lock.metadata()?, current_uid())?;
+            // Adoption must not let the inventory lease escape into providers
+            // or terminals even when a caller supplies a descriptor without
+            // CLOEXEC.
+            if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                return Err(io::Error::last_os_error().into());
+            }
+            lock.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+            // SAFETY: flock receives a live file descriptor and no pointer data.
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break (lock, maintenance);
+            }
+            // An inherited description already holds the lease.
+            if shared_handoff || !copies_closing(&lock, false) {
+                return Err(PlatformError::AlreadyRunning {
+                    path: paths.socket.clone(),
+                });
+            }
+            drop((lock, maintenance));
+            std::thread::sleep(PREDECESSOR_COPY_POLL);
+        };
+        // Holding the lease, only the predecessor's copies can still listen.
+        loop {
+            match recover_stale_socket(&paths.socket) {
+                Err(PlatformError::AlreadyRunning { .. }) if copies_closing(&lock, true) => {
+                    std::thread::sleep(PREDECESSOR_COPY_POLL);
+                }
+                result => break result?,
+            }
         }
-        lock.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-        // SAFETY: flock receives a live file descriptor and no pointer data.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(PlatformError::AlreadyRunning {
-                path: paths.socket.clone(),
-            });
-        }
-
-        recover_stale_socket(&paths.socket)?;
         let record = lock_owner_bytes(std::process::id(), proof)?;
         before_write(&lock, &record)?;
         write_lock_owner_bytes(&lock, &record)?;
@@ -614,7 +646,75 @@ fn store_maintenance_guard(
     })
 }
 
-#[cfg(feature = "host")]
+/// How long a starting daemon waits for a crashed predecessor's forked
+/// children to close their copies of its lease and listener. A child execs
+/// within moments, a little longer on a loaded host. The saved-data claim,
+/// taken next, waits as long for the same predecessor.
+#[cfg(any(feature = "host", feature = "test-support"))]
+const PREDECESSOR_COPY_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(any(feature = "host", feature = "test-support"))]
+const PREDECESSOR_COPY_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Whether every process that took a lock on the lease file has exited, so
+/// whatever still holds it holds only an inherited copy. The kernel lists
+/// each flock under the process that took it, and keeps listing that pid
+/// after the process exits (or 0, past a pid namespace). A file system can
+/// report another device here than `stat` does, so only the inode is
+/// matched: a lock on another file with the same inode can only keep this
+/// from answering yes. A live taker hidden in another pid namespace also
+/// reads as 0, which costs that start the wait before it is refused. Darwin
+/// cannot tell, and refuses as before.
+#[cfg(any(feature = "host", feature = "test-support"))]
+fn lease_taker_exited(lock: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let (Ok(metadata), Ok(locks)) = (lock.metadata(), fs::read_to_string("/proc/locks")) else {
+            return false;
+        };
+        let inode = metadata.ino().to_string();
+        let mut takers = 0;
+        for line in locks.lines() {
+            // `N: FLOCK ADVISORY WRITE PID MAJOR:MINOR:INODE START END`;
+            // a blocked waiter's line has `->` after the number.
+            let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+            if fields.get(1) != Some(&"FLOCK")
+                || fields.get(5).and_then(|id| id.rsplit(':').next()) != Some(inode.as_str())
+            {
+                continue;
+            }
+            takers += 1;
+            let exited = match fields[4].parse::<u32>() {
+                Ok(0) => true,
+                Ok(pid) => pid > 1 && recorded_daemon_exited(pid).unwrap_or(false),
+                Err(_) => false,
+            };
+            if !exited {
+                return false;
+            }
+        }
+        takers > 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = lock;
+        false
+    }
+}
+
+/// Whether the daemon this lease file records has exited. A record that
+/// cannot be read names no daemon that can be shown gone, as when the lease
+/// is held for maintenance before any daemon ran.
+#[cfg(any(feature = "host", feature = "test-support"))]
+fn recorded_owner_exited(mut lock: &File) -> bool {
+    // The owner's record is written in place, never through this offset.
+    lock.seek(SeekFrom::Start(0)).is_ok()
+        && read_lock_metadata::<StoredLockMetadata>(lock).is_ok_and(|stored| {
+            stored.pid > 1 && recorded_daemon_exited(stored.pid).unwrap_or(false)
+        })
+}
+
+#[cfg(any(feature = "host", feature = "test-support"))]
 fn recorded_daemon_exited(pid: u32) -> io::Result<bool> {
     if pid <= 1 {
         return Err(io::Error::new(
@@ -1478,6 +1578,120 @@ mod tests {
         let expected = unsafe { libc::geteuid() };
         assert_eq!(peer_uid(&client).unwrap(), expected);
         assert_eq!(peer_uid(&server).unwrap(), expected);
+    }
+
+    /// The lease and listener of a daemon that crashed while a child it
+    /// forked had not yet execed: the child's copies, held here, of a lease
+    /// that the exited daemon took and records. With `taker_alive`, this
+    /// process takes the lease instead, as maintenance does.
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    fn crashed_daemon_copies(paths: &RuntimePaths, taker_alive: bool) -> (File, UnixListener) {
+        prepare_runtime_directory(&paths.directory).unwrap();
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(PRIVATE_FILE_MODE)
+            .custom_flags(LOCK_OPEN_FLAGS)
+            .open(&paths.lock)
+            .unwrap();
+        let fd = lock.as_raw_fd();
+        let owner = if taker_alive {
+            // SAFETY: flock receives a live file descriptor and scalar flags.
+            assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0);
+            let mut ended = std::process::Command::new("true").spawn().unwrap();
+            ended.wait().unwrap();
+            ended.id()
+        } else {
+            // SAFETY: the child only takes the lock on the shared description
+            // and exits, both async-signal-safe.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                let status = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+                unsafe { libc::_exit(status) };
+            }
+            let mut status = 0;
+            // SAFETY: status is writable and the pid names this test's child.
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+            child as u32
+        };
+        write_lock_owner_bytes(&lock, &lock_owner_bytes(owner, &proof()).unwrap()).unwrap();
+        // An earlier refusal leaves the previous copies' socket behind.
+        let _ = fs::remove_file(&paths.socket);
+        (lock, crate::descriptor::bind(&paths.socket).unwrap())
+    }
+
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    fn refused_at_once(paths: &RuntimePaths) {
+        let started = Instant::now();
+        assert!(matches!(
+            HostLease::acquire(paths, &proof()),
+            Err(PlatformError::AlreadyRunning { .. })
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    #[test]
+    fn a_crashed_daemons_forked_copies_delay_its_successor_instead_of_refusing_it() {
+        use std::time::Duration;
+        let root = tempdir().unwrap();
+        let paths = paths(root.path().join("runtime"));
+        fn close_after<T: Send + 'static>(
+            copies: T,
+            delay: Duration,
+        ) -> std::thread::JoinHandle<()> {
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                drop(copies);
+            })
+        }
+
+        // Both copies close together, as at the child's exec.
+        let exec = close_after(
+            crashed_daemon_copies(&paths, false),
+            Duration::from_millis(300),
+        );
+        let started = Instant::now();
+        let lease = HostLease::acquire(&paths, &proof()).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        exec.join().unwrap();
+        drop(lease);
+
+        // The lease's copy closes first; the listener's still accepts.
+        let (lock, listener) = crashed_daemon_copies(&paths, false);
+        drop(lock);
+        let exec = close_after(listener, Duration::from_millis(200));
+        let started = Instant::now();
+        let lease = HostLease::acquire(&paths, &proof()).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        exec.join().unwrap();
+        assert!(
+            !paths.socket.exists(),
+            "the stale listener's socket is removed"
+        );
+        drop(lease);
+
+        // A live taker, as maintenance or seeding is, is refused at once even
+        // under an exited daemon's record.
+        let copies = crashed_daemon_copies(&paths, true);
+        refused_at_once(&paths);
+        drop(copies);
+
+        // So is a lease whose recorded owner still runs, or whose record
+        // cannot be read.
+        let copies = crashed_daemon_copies(&paths, false);
+        write_lock_owner_bytes(
+            &copies.0,
+            &lock_owner_bytes(std::process::id(), &proof()).unwrap(),
+        )
+        .unwrap();
+        refused_at_once(&paths);
+        write_lock_owner_bytes(&copies.0, b"unreadable").unwrap();
+        refused_at_once(&paths);
+        drop(copies);
     }
 
     #[cfg(feature = "host")]
