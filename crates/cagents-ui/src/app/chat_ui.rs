@@ -11945,6 +11945,22 @@ impl Cagents {
         }
     }
 
+    /// Whether the focused chat shows one of the pickers
+    /// [`Self::dismiss_chat_picker`] puts away.
+    pub(super) fn chat_picker_is_open(&self) -> bool {
+        self.workspace
+            .focused()
+            .and_then(|card| self.cards.get(&card))
+            .is_some_and(|card| {
+                matches!(card, CardRuntime::Chat(runtime)
+                if runtime.model_picker.is_some()
+                    || runtime.permission_picker
+                    || runtime.account_picker
+                    || runtime.composer_actions
+                    || runtime.branch_picker)
+            })
+    }
+
     pub(super) fn dismiss_chat_picker(&mut self) -> bool {
         let Some(card) = self.workspace.focused() else {
             return false;

@@ -570,8 +570,7 @@ impl Cagents {
 
     /// Hands the reader's keyboard to popup `popup`'s surface, which opened
     /// by itself without it: the window's keys go to it from now on. One
-    /// still opening is asked for afresh, with the keyboard, when it is
-    /// next placed.
+    /// still opening is asked for afresh, with the keyboard, where it was.
     pub(super) fn adopt_chrome_popup_surface(&mut self, popup: Popup) -> Task<Message> {
         match &self.chrome_popup.shown {
             Some(shown) if shown.shows == Shows::Popup(popup) && shown.opened => {
@@ -583,7 +582,11 @@ impl Cagents {
                     ),
                 )
             }
-            Some(shown) if shown.shows == Shows::Popup(popup) => self.destroy_chrome_popup(),
+            Some(shown) if shown.shows == Shows::Popup(popup) => {
+                let anchor = shown.anchor;
+                let destroyed = self.destroy_chrome_popup();
+                destroyed.chain(self.show_chrome_popup(Shows::Popup(popup), anchor))
+            }
             _ => Task::none(),
         }
     }
@@ -1163,6 +1166,25 @@ mod tests {
         drop(app.reconcile_chrome_popup(Task::none()));
     }
 
+    /// Whether `task` hands the window's keys to a popup surface.
+    fn takes_keyboard(task: Task<Message>) -> bool {
+        use cosmic::iced::futures::{StreamExt, executor::block_on};
+        use cosmic::iced::runtime::Action as Runtime;
+        let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else {
+            return false;
+        };
+        let mut took = false;
+        while let Some(action) = block_on(stream.next()) {
+            took |= matches!(
+                action,
+                Runtime::PlatformSpecific(platform_specific::Action::Wayland(
+                    wayland_platform::Action::Popup(wayland_popup::Action::TakeKeyboard { .. }),
+                ))
+            );
+        }
+        took
+    }
+
     fn shown_surface(app: &Cagents) -> Option<(Shows, window::Id)> {
         app.chrome_popup
             .shown
@@ -1561,23 +1583,6 @@ mod tests {
     /// dialog's opening put the focus.
     #[test]
     fn a_dialog_takes_the_windows_keys_once_its_focus_has_moved() {
-        use cosmic::iced::futures::{StreamExt, executor::block_on};
-        use cosmic::iced::runtime::Action as Runtime;
-        let takes_keyboard = |task: Task<Message>| {
-            let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else {
-                return false;
-            };
-            let mut took = false;
-            while let Some(action) = block_on(stream.next()) {
-                took |= matches!(
-                    action,
-                    Runtime::PlatformSpecific(platform_specific::Action::Wayland(
-                        wayland_platform::Action::Popup(wayland_popup::Action::TakeKeyboard { .. }),
-                    ))
-                );
-            }
-            took
-        };
         let _surfaces = WithSurfaces::on();
         let mut app = sized_app();
         open_dialog(&mut app, true);
@@ -1826,6 +1831,37 @@ mod tests {
             crate::app::tests::task_focuses(task, &control),
             (false, true)
         );
+    }
+
+    /// Pressing the control of a popover that opened by itself hands its
+    /// surface the keyboard; one still opening is asked for again at once,
+    /// with the keyboard, rather than left waiting for a placement that
+    /// doesn't come while it stays open.
+    #[test]
+    fn adopting_a_popover_that_opened_itself_gives_its_surface_the_keyboard() {
+        let _surfaces = WithSurfaces::on();
+        for opened in [true, false] {
+            let mut app = sized_app();
+            app.settings.show_status_bar = true;
+            assert!(app.open_chrome_popup_by_itself(Popup::Phone));
+            let opener = shown().anchor;
+            drop(app.update_chrome_popup(Action::Placed(Shows::Popup(Popup::Phone), opener)));
+            let (_, surface) = shown_surface(&app).expect("the popover's surface");
+            if opened {
+                drop(app.chrome_popup_surface_opened(surface));
+            }
+            let task = app.open_chrome_popup(Popup::Phone);
+            assert!(app.chrome_ui.is_open(), "opened: {opened}");
+            let (shows, now) = shown_surface(&app).expect("a surface stays shown");
+            assert_eq!(shows, Shows::Popup(Popup::Phone));
+            if opened {
+                assert_eq!(now, surface);
+                assert!(takes_keyboard(task));
+            } else {
+                assert_ne!(now, surface, "asked for afresh");
+                assert!(app.chrome_popup.shown.as_ref().unwrap().anchor == opener);
+            }
+        }
     }
 
     #[test]

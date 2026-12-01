@@ -1287,6 +1287,8 @@ mod tests {
         assert!(!app.open_chrome_popup_by_itself(chrome_ui::Popup::Phone));
         assert!(app.chat_picker_owns_keyboard());
         assert!(!app.phone_popover_open());
+        app.dismiss_chat_picker();
+        assert!(app.open_chrome_popup_by_itself(chrome_ui::Popup::Phone));
     }
 
     /// Closing the popover any way, here by another popup opening in its

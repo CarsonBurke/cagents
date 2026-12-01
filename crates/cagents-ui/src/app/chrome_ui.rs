@@ -3463,7 +3463,7 @@ impl Cagents {
         if self.chrome_ui.popup.is_some()
             || self.chrome_ui.is_open()
             || self.modal_is_open()
-            || self.chat_picker_owns_keyboard()
+            || self.chat_picker_is_open()
         {
             return false;
         }
