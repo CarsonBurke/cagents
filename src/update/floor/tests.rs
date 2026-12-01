@@ -63,6 +63,8 @@ struct FakeSource {
     never_confirm_interrupts: bool,
     /// What remains pending waits for background agents nothing stops.
     background_wait: bool,
+    /// What the census, read before any interruption, refuses.
+    preflight_refusal: Option<&'static str>,
     interrupt_pending: Vec<TerminalId>,
     change_after_interrupt: bool,
     cancel_on_interrupt: Option<PathBuf>,
@@ -128,6 +130,16 @@ impl FloorSource for FakeSource {
             return Err(invalid("this source has no pane inventory API"));
         }
         Ok(self.inventory.clone())
+    }
+    fn preflight_floor(
+        &mut self,
+        _: &Path,
+        _: &UpdateJob,
+        _: &impact::DaemonImpact,
+    ) -> Result<(), UpdateError> {
+        self.event("census preflight");
+        self.preflight_refusal
+            .map_or(Ok(()), |refusal| Err(invalid(refusal)))
     }
     fn capture_before_floor(
         &mut self,
@@ -546,6 +558,7 @@ fn fixture() -> FakeSource {
         final_queue_empty: false,
         interrupt_polls: 0,
         background_wait: false,
+        preflight_refusal: None,
         never_confirm_interrupts: false,
         interrupt_pending: Vec::new(),
         change_after_interrupt: false,
@@ -1134,6 +1147,38 @@ fn interrupt_settlement_remains_cancellable_before_prepare() {
     source.assert_running_panes_are_unmarked();
 }
 
+/// What the census would refuse is refused before the update interrupts
+/// anything, and a census that would pass is checked before the first
+/// interruption, never after.
+#[test]
+fn a_census_refusal_comes_before_any_interruption() {
+    for refusal in [Some("Close 2 chats before updating"), None] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let (mut source, _) = interrupt_fixture();
+        source.preflight_refusal = refusal;
+        let preview = source.preview.clone();
+        let result = quiesce_source(path, &mut job(path), &preview, true, &mut source);
+        let events = source.events.lock().unwrap().clone();
+        let preflight = events.iter().position(|event| event == "census preflight");
+        let interrupt = events
+            .iter()
+            .position(|event| event.starts_with("Interrupt acknowledged"));
+        match refusal {
+            Some(refusal) => {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(refusal), "{error}");
+                assert!(preflight.is_some() && interrupt.is_none(), "{events:?}");
+                source.assert_running_panes_are_unmarked();
+            }
+            None => assert!(
+                preflight.is_some_and(|preflight| interrupt.is_some_and(|i| preflight < i)),
+                "{events:?}"
+            ),
+        }
+    }
+}
+
 #[test]
 fn partial_interruption_effects_are_reported_without_claiming_daemon_preparation() {
     let (mut source, first) = interrupt_fixture();
@@ -1163,6 +1208,46 @@ fn partial_interruption_effects_are_reported_without_claiming_daemon_preparation
     );
     assert!(!survivors.needs_daemon_recovery());
     assert!(!survivors.source_prepared);
+    assert!(
+        report.contains("These conversations are still open; send one a message to continue it."),
+        "the service they run in still serves them: {report}"
+    );
+    // Nor once the service was asked to end and never said it refused.
+    survivors.service_asked_to_end = true;
+    let report = survivors.prepared_report();
+    assert!(!report.contains("still open"), "{report}");
+    survivors.service_asked_to_end = false;
+    survivors.record_prepared(&source.preview, daemon);
+    let report = survivors.prepared_report();
+    assert!(!report.contains("still open"), "{report}");
+}
+
+/// Only a source's definite refusal of the stop leaves the service that ran
+/// the interrupted turns serving them; the report says they are still open
+/// only then.
+#[test]
+fn only_a_definite_shutdown_refusal_leaves_the_service_running() {
+    for (outcome, running) in [
+        (
+            ShutdownOutcome::Accepted {
+                live_terminals_before: 1,
+                termination_requested: true,
+            },
+            false,
+        ),
+        (ShutdownOutcome::EmptyRequired { current_count: 1 }, true),
+        (ShutdownOutcome::InventoryChanged { current_count: 1 }, true),
+        (ShutdownOutcome::Expired, true),
+        (ShutdownOutcome::DaemonRestarted, false),
+        (ShutdownOutcome::InvalidCapability, true),
+        (ShutdownOutcome::AlreadyShuttingDown, false),
+        (
+            ShutdownOutcome::ConfirmationRequired { current_count: 1 },
+            true,
+        ),
+    ] {
+        assert_eq!(leaves_service_running(&outcome), running, "{outcome:?}");
+    }
 }
 
 fn await_prompt(directory: &Path, predicate: impl Fn(&UpdateConfirmation) -> bool) -> UpdateJob {
