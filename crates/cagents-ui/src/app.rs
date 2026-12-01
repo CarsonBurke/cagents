@@ -5464,11 +5464,15 @@ pub enum Message {
         since: Instant,
         index: usize,
     },
-    /// The pointer is at `at` in row `index` of the switcher held open
-    /// since `since`, before it has been seen to move there.
-    WorkspaceSwitcherPointed {
+    /// The pointer left row `index` of the switcher held open since `since`.
+    WorkspaceSwitcherLeft {
         since: Instant,
         index: usize,
+    },
+    /// The pointer is at `at` over the switcher held open since `since`,
+    /// before it has been seen to move.
+    WorkspaceSwitcherPointed {
+        since: Instant,
         at: iced::Point,
     },
     WorkspaceSwitcherActivate {
@@ -20613,14 +20617,20 @@ impl Cagents {
             }
             Message::WorkspaceSwitcherSelected { since, index } => {
                 if self.chrome_ui.workspace_preview_since == Some(since) {
-                    self.select_workspace_preview(index)
+                    self.workspace_switcher_row_entered(index)
                 } else {
                     Task::none()
                 }
             }
-            Message::WorkspaceSwitcherPointed { since, index, at } => {
+            Message::WorkspaceSwitcherLeft { since, index } => {
                 if self.chrome_ui.workspace_preview_since == Some(since) {
-                    self.workspace_switcher_pointed(index, at)
+                    self.workspace_switcher_row_left(index);
+                }
+                Task::none()
+            }
+            Message::WorkspaceSwitcherPointed { since, at } => {
+                if self.chrome_ui.workspace_preview_since == Some(since) {
+                    self.workspace_switcher_pointed(at)
                 } else {
                     Task::none()
                 }

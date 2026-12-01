@@ -1161,7 +1161,7 @@ mod tests {
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.cycle_right();
         let since = app.chrome_ui.workspace_preview_since.unwrap();
-        drop(app.update(Message::WorkspaceSwitcherSelected { since, index: 19 }));
+        drop(app.select_workspace_preview(19));
         assert!(app.chrome_ui.workspace_switcher_scroll > 0.0);
         drop(app.reconcile_chrome_popup(Task::none()));
         let (_, surface) = shown_surface(&app).expect("the switcher's surface");
