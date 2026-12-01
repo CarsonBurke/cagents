@@ -8646,9 +8646,9 @@ fn cut_short(frame: &Value) -> bool {
 
 /// Whether a failed result is the call being refused or cut short rather
 /// than failing: the person declined it, or it was interrupted before it
-/// finished. A permission rule or mode blocking it is `blocked_by_permissions`,
-/// kept apart so that a stop's record never settles such a call as stopped. Claude Code reports each as
-/// an error, in fixed wording.
+/// finished. Claude Code reports both as an error, in fixed wording. A
+/// permission rule or mode blocking the call is `blocked_by_permissions`,
+/// kept apart so that a stop's record never settles such a call as stopped.
 fn refusal(text: &str, structured: &Value) -> Option<ToolStatus> {
     let text = text.trim_start();
     if text.starts_with("The user doesn't want to proceed with this tool use") {
