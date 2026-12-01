@@ -86,9 +86,8 @@ struct Shown {
     opened: bool,
     /// For a dialog, the size it was asked for, in the window's surface
     /// pixels; and whether the focus its copy in the window had has moved
-    /// to the surface, so the window no longer keeps that copy, and which
-    /// control it moved to, for the window's copy to take back if the
-    /// compositor closes the surface.
+    /// to the surface, and to which control, for the window's copy to take
+    /// back if the compositor closes the surface.
     size: (u32, u32),
     focus_moved: bool,
     focused: Option<widget::Id>,
@@ -251,11 +250,11 @@ impl Cagents {
             _ if self.chrome_popup.modal_in_window => {
                 crate::ui_controls::dialog_in_window(dialog, InWindow::Shown)
             }
-            Some(shown) if shown.focus_moved => {
-                crate::ui_controls::dialog_in_window(iced::widget::Space::new(), InWindow::Hidden)
-            }
             // The window dims itself until the surface, with its own scrim,
-            // is up, so a slow compositor leaves no undimmed wait.
+            // is up, so a slow compositor leaves no undimmed wait. Its copy
+            // stays, undrawn, while the dialog is open: a key that reaches
+            // the window as the surface takes the keyboard over still finds
+            // the control focused there.
             Some(shown) if shown.opened => {
                 crate::ui_controls::dialog_in_window(dialog, InWindow::Hidden)
             }
@@ -363,10 +362,9 @@ impl Cagents {
                 };
                 shown.focus_moved = true;
                 shown.focused.clone_from(&control);
-                // The window's copy is gone by the time this runs, so only
-                // the surface's control takes it; and only then does the
-                // surface take the window's keys, which until now went to
-                // the window's copy and the control focused there.
+                // Only then does the surface take the window's keys, which
+                // until now went to the window's copy and the control
+                // focused there.
                 let focus = control.map_or_else(Task::none, |control| {
                     iced::widget::operation::focus(control).map(cosmic::Action::App)
                 });
@@ -560,14 +558,14 @@ impl Cagents {
         if modal && self.modal_is_surface() {
             // A dialog takes the place of the popup or overlay open with
             // it, which is placed again once no dialog is open.
-            // A dialog open with nothing to show would be an invisible
-            // surface over the window, taking its presses: it is drawn in
-            // the window, which draws nothing for it either.
-            if self.modal_view().is_none() {
-                tracing::warn!("a dialog is open with nothing to show");
-                return Task::batch([task, self.give_up_chrome_popup(Shows::Modal)]);
-            }
             let Some(shown) = shown_modal else {
+                // A dialog open with nothing to show would be an invisible
+                // surface over the window, taking its presses: it is drawn
+                // in the window, which draws nothing for it either.
+                if self.modal_view().is_none() {
+                    tracing::warn!("a dialog is open with nothing to show");
+                    return Task::batch([task, self.give_up_chrome_popup(Shows::Modal)]);
+                }
                 let replaced = self.destroy_chrome_popup();
                 let shown = self.show_chrome_popup(Shows::Modal, iced::Rectangle::default());
                 return Task::batch([task, replaced.chain(shown)]);
