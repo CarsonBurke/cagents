@@ -3419,9 +3419,8 @@ fn start_publishing(
                     // actor proves the identity needed by the durable checkpoint.
                     pending_fresh = Some((handle.clone(), frozen));
                 } else {
-                    let terminal = HostedSession::Terminal(
-                        (**session.terminal.as_ref().expect("proved terminal")).clone(),
-                    );
+                    let source = session.terminal.as_deref().expect("proved terminal");
+                    let terminal = HostedSession::Terminal(source.clone());
                     if let Ok(registry) = super::agent_execution::registry(host) {
                         let managed = registry
                             .lock()
@@ -3431,6 +3430,11 @@ fn start_publishing(
                             .and_then(|agent| agent.session)
                             .is_some_and(|current| current.same_process(&terminal));
                         if managed {
+                            if !super::model::Registry::terminal_resumes_chat(source, &session) {
+                                return Err(unavailable(
+                                    "The managed terminal does not name this chat's exact resume ID",
+                                ));
+                            }
                             managed_handoff = Some((registry, terminal));
                         }
                     }
@@ -6296,6 +6300,11 @@ fn process_inner(
             {
                 let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                 owners.require_locked(&state, &closing)?;
+                if handle.confirmed_session_id() != session.launch.session_id {
+                    return Err(unavailable(
+                        "Provider identity changed before shutdown; retry the exact terminal handoff",
+                    ));
+                }
                 let record = state
                     .chats
                     .get_mut(&chat_id)

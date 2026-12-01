@@ -3003,6 +3003,23 @@ impl Registry {
         self.end_agent_process(source, now_ms, ProcessEnd::Stopped, None)
     }
 
+    pub(in crate::host) fn terminal_resumes_chat(
+        terminal: &crate::model::TerminalSession,
+        chat: &crate::chat::Session,
+    ) -> bool {
+        crate::model::agent_recovery::resume_recipe(&terminal.launch)
+            .and_then(|recipe| crate::upgrade::exact_conversation(&recipe))
+            .is_some_and(|(provider, id)| {
+                provider == chat.launch.provider
+                    && chat
+                        .launch
+                        .session_id
+                        .as_deref()
+                        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                        == Some(id)
+            })
+    }
+
     /// Publish a replacement proved by a completed daemon view handoff.
     /// Keep the agent ID and run history while its canonical pane and process
     /// advance together. A pane differing from the authenticated source has
@@ -3028,7 +3045,7 @@ impl Registry {
             (HostedSession::Terminal(terminal), HostedSession::Chat(chat)) => {
                 terminal.id == chat.id
                     && chat.proof == terminal.continuity.live_proof()
-                    && chat.launch.session_id.is_some()
+                    && Self::terminal_resumes_chat(terminal, chat)
             }
             _ => false,
         };
@@ -5038,6 +5055,14 @@ mod tests {
         wrong.proof.as_mut().unwrap().host_incarnation =
             crate::model::HostIncarnation::new("other-daemon");
         registry.stop_agent_process(&cli, 3).unwrap();
+        assert!(
+            registry
+                .handoff_agent_session(&cli, &HostedSession::Chat(wrong))
+                .is_err()
+        );
+        assert_projection(&registry, &cli);
+        let mut wrong = resumed.clone();
+        wrong.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
         assert!(
             registry
                 .handoff_agent_session(&cli, &HostedSession::Chat(wrong))

@@ -6037,7 +6037,11 @@ fn retained_claude_replaces_terminal(
     recipe: &crate::model::LaunchRecipe,
     continuity: &crate::model::TerminalContinuity,
 ) -> bool {
-    use crate::{agent::Provider, chat::NativeContinuity, model::agent_recovery::resume_recipe};
+    use crate::{
+        agent::Provider,
+        chat::NativeContinuity,
+        model::{TerminalContinuity, agent_recovery::resume_recipe},
+    };
 
     let provider = Provider::Claude;
     if session.launch.provider != provider
@@ -6046,9 +6050,21 @@ fn retained_claude_replaces_terminal(
             NativeContinuity::RetainedClaudeActor { .. }
         )
         || !session.has_valid_native_continuity()
-        || continuity.live_proof() != session.proof
         || Provider::from_program(&recipe.program) != Some(provider)
     {
+        return false;
+    }
+    let source_matches = match continuity {
+        // The exit event can reach the window before the confirmed chat.
+        // The saved terminal still names the exact recipe the chat took over.
+        TerminalContinuity::RelaunchAvailable {
+            recipe: ended,
+            last_exit: Some(_),
+        } => ended == recipe,
+        TerminalContinuity::Exited { .. } => true,
+        _ => continuity.live_proof() == session.proof,
+    };
+    if !source_matches {
         return false;
     }
     let Some((mut expected, mut actual)) =
@@ -13484,6 +13500,52 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .kind,
+            CardKind::Chat(chat)
+        );
+    }
+
+    #[test]
+    fn a_retained_claude_handoff_saves_after_its_terminal_exit() {
+        use crate::{agent::Provider, chat::NativeContinuity, model::TerminalExit};
+
+        let directory = tempdir().unwrap();
+        let store =
+            StateStore::open(directory.path().join("chat.sqlite3"), boot("chat-boot")).unwrap();
+        let (mut workspace, mut chat) = agent_workspace(Provider::Claude);
+        let CardKind::Terminal(mut source) = workspace.cards[0].kind.clone() else {
+            unreachable!()
+        };
+        let proof = source.continuity.live_proof().unwrap();
+        chat.proof = Some(proof.clone());
+        chat.terminal = None;
+        chat.native_continuity = NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        let mut lane = SaveLane::default();
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+        // Before the daemon answers, the terminal's exit is saved by the window.
+        let card = workspace.cards[0].id;
+        source.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: source.launch.clone(),
+            last_exit: Some(TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 1,
+            }),
+        };
+        workspace.cards[0].kind = CardKind::Terminal(source);
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+        let mut other = chat.clone();
+        other.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        workspace.cards[0].kind = CardKind::Chat(other);
+        assert!(matches!(
+            card_refusal(lane.save(&store, &workspace), card),
+            StoreError::InvalidState(_)
+        ));
+        workspace.cards[0].kind = CardKind::Chat(chat.clone());
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+        assert_eq!(
+            store.load_card(card, Some(&proof)).unwrap().unwrap().kind,
             CardKind::Chat(chat)
         );
     }
