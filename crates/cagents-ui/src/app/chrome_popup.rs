@@ -29,6 +29,10 @@ use cosmic::iced::runtime::platform_specific::{
 
 /// Whether chrome popups are surfaces of their own in this session.
 pub(super) fn surfaces() -> bool {
+    #[cfg(test)]
+    if tests::SURFACES.get() {
+        return true;
+    }
     crate::window_system::popups_available()
 }
 
@@ -46,9 +50,14 @@ pub enum Shows {
 #[derive(Default)]
 pub(super) struct State {
     shown: Option<Shown>,
-    /// An overlay's surface failed to open, so overlays are drawn in the
-    /// window for the rest of the session, hiding pages as they did.
+    /// The open overlay's surface couldn't be shown, or the compositor
+    /// closed it, so until it closes the overlay is drawn in the window,
+    /// hiding pages as it did, with what was typed into it kept.
     overlay_in_window: bool,
+    /// The open overlay's surface has opened once, so its field has had
+    /// the keyboard and what it opened with selected: shown again, it gets
+    /// the keyboard back without its draft being selected to be typed over.
+    overlay_was_shown: bool,
 }
 
 struct Shown {
@@ -146,6 +155,12 @@ impl Cagents {
         self.palette.is_open() || self.chrome_ui.is_renaming()
     }
 
+    /// Whether the palette or a rename is open in a surface of its own,
+    /// which the keyboard is in.
+    pub(super) fn window_overlay_holds_surface(&self) -> bool {
+        self.window_overlay_open() && self.window_overlay_is_surface()
+    }
+
     /// Whether the palette and renames are drawn as surfaces of their own,
     /// so the pages beside them stay in view.
     pub(super) fn window_overlay_is_surface(&self) -> bool {
@@ -185,12 +200,9 @@ impl Cagents {
                 }
                 // There is one popup surface at a time, and the palette or a
                 // rename is the one the keyboard is in.
-                if matches!(shows, Shows::Popup(_))
-                    && self.window_overlay_open()
-                    && self.window_overlay_is_surface()
-                {
+                if matches!(shows, Shows::Popup(_)) && self.window_overlay_holds_surface() {
                     self.chrome_ui.close();
-                    return Task::none();
+                    return self.refocus_window_overlay();
                 }
                 if shows == Shows::Overlay && !self.window_overlay_is_surface() {
                     return Task::none();
@@ -224,6 +236,12 @@ impl Cagents {
                             ),
                         )
                     }
+                    // An overlay the reader is typing into opens again where
+                    // its place has gone.
+                    Follow::Closes if shows == Shows::Overlay => {
+                        let closed = self.destroy_chrome_popup();
+                        closed.chain(self.show_chrome_popup(shows, anchor))
+                    }
                     Follow::Closes => self.give_up_chrome_popup(shows),
                 }
             }
@@ -252,7 +270,7 @@ impl Cagents {
                 ])
             }
             Shows::Overlay => {
-                tracing::warn!("the palette's surface couldn't be shown; drawing it in the window");
+                tracing::debug!("the palette's surface isn't shown; drawing it in the window");
                 self.chrome_popup.overlay_in_window = true;
                 destroyed.chain(self.refocus_window_overlay())
             }
@@ -361,6 +379,11 @@ impl Cagents {
     /// opened over the window; and once the interface scale has changed
     /// under it, which closes a popup and places an overlay afresh.
     pub(super) fn reconcile_chrome_popup(&mut self, task: Task<Message>) -> Task<Message> {
+        // Each opening of the overlay tries a surface afresh.
+        if !self.window_overlay_open() {
+            self.chrome_popup.overlay_in_window = false;
+            self.chrome_popup.overlay_was_shown = false;
+        }
         let Some(shown) = &self.chrome_popup.shown else {
             return task;
         };
@@ -394,10 +417,11 @@ impl Cagents {
                     self.chrome_ui.close();
                     crate::ui_controls::return_focus(popup.opener()).map(cosmic::Action::App)
                 }
-                Shows::Overlay if self.palette.is_open() => {
-                    self.update_palette(super::palette_ui::Action::Close)
+                // The reader may be typing into it: it goes on in the window.
+                Shows::Overlay => {
+                    self.chrome_popup.shown = Some(shown);
+                    self.give_up_chrome_popup(Shows::Overlay)
                 }
-                Shows::Overlay => self.update_chrome(chrome_ui::Action::RenameCancel),
             },
             shown => {
                 self.chrome_popup.shown = shown;
@@ -421,14 +445,261 @@ impl Cagents {
         shown.opened = true;
         match shown.shows {
             Shows::Popup(popup) => self.refocus_chrome_popup(popup),
-            Shows::Overlay => self.refocus_window_overlay(),
+            Shows::Overlay => {
+                let refocus = self.refocus_window_overlay();
+                self.chrome_popup.overlay_was_shown = true;
+                refocus
+            }
         }
+    }
+
+    /// Whether the open rename's draft is the reader's own rather than the
+    /// title it opened with: its surface has opened before, or text was
+    /// typed into it before it had.
+    pub(super) fn window_overlay_was_shown(&self) -> bool {
+        self.chrome_popup.overlay_was_shown
+    }
+
+    /// Text typed into the palette's or a rename's field while its surface
+    /// is still opening, which nothing in it can take yet: it goes into the
+    /// field as it would have. The rename's title, selected to be typed
+    /// over, is replaced by the first of it.
+    pub(super) fn window_overlay_type_ahead(
+        &mut self,
+        event: &keyboard::Event,
+    ) -> Option<Task<Message>> {
+        let keyboard::Event::KeyPressed {
+            text: Some(text),
+            modifiers,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        let typed = !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && !text.is_empty()
+            && text.chars().all(|character| !character.is_control());
+        let opening = self.window_overlay_holds_surface()
+            && self
+                .chrome_popup
+                .shown
+                .as_ref()
+                .is_none_or(|shown| shown.shows != Shows::Overlay || !shown.opened);
+        if !typed || !opening {
+            return None;
+        }
+        if let Some(query) = self.palette.query() {
+            let query = format!("{query}{text}");
+            return Some(self.update_palette(super::palette_ui::Action::Query(query)));
+        }
+        if self.palette.is_open() {
+            // A shortcut being recorded reads every key itself.
+            return None;
+        }
+        let draft = self.chrome_ui.rename_draft()?;
+        let draft = if self.chrome_popup.overlay_was_shown {
+            format!("{draft}{text}")
+        } else {
+            self.chrome_popup.overlay_was_shown = true;
+            text.to_string()
+        };
+        Some(self.update_chrome(chrome_ui::Action::RenameChanged(draft)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::palette_ui::{Action as PaletteAction, MessageBox};
+
+    thread_local! {
+        /// Has this thread's tests run as though the window system had
+        /// popups.
+        pub(super) static SURFACES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Surfaces for as long as it lives.
+    struct WithSurfaces;
+
+    impl WithSurfaces {
+        fn on() -> Self {
+            SURFACES.set(true);
+            Self
+        }
+    }
+
+    impl Drop for WithSurfaces {
+        fn drop(&mut self) {
+            SURFACES.set(false);
+        }
+    }
+
+    fn surface_app() -> Cagents {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app
+    }
+
+    fn place() -> iced::Rectangle {
+        iced::Rectangle::new(iced::Point::new(96.0, 96.0), iced::Size::new(1408.0, 0.0))
+    }
+
+    /// The overlay's place is laid out and its surface asked for.
+    fn show_overlay(app: &mut Cagents) -> window::Id {
+        drop(app.update_chrome_popup(Action::Placed(Shows::Overlay, place())));
+        let shown = app
+            .chrome_popup
+            .shown
+            .as_ref()
+            .expect("the overlay's surface");
+        assert_eq!(shown.shows, Shows::Overlay);
+        shown.surface
+    }
+
+    fn open_rename(app: &mut Cagents) {
+        let card = app.workspace.focused().unwrap();
+        drop(app.update_chrome(chrome_ui::Action::Rename(card)));
+    }
+
+    fn typed(text: &str) -> keyboard::Event {
+        match crate::app::tests::KeyPress::character(text).event() {
+            keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                physical_key,
+                location,
+                modifiers,
+                repeat,
+                ..
+            } => keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                physical_key,
+                location,
+                modifiers,
+                text: Some(text.into()),
+                repeat,
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    /// A title-bar popup asked for over the palette's surface doesn't open,
+    /// so it takes neither the surface nor the keyboard from the palette.
+    #[test]
+    fn a_title_bar_popup_stays_closed_while_the_palette_has_the_surface() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        drop(app.update_palette(PaletteAction::Open));
+        let surface = show_overlay(&mut app);
+        drop(app.update_chrome(chrome_ui::Action::ToggleNewTab));
+        assert_eq!(app.chrome_ui.open_popup(), None);
+        let shown = app.chrome_popup.shown.as_ref().unwrap();
+        assert_eq!((shown.shows, shown.surface), (Shows::Overlay, surface));
+        assert!(app.palette.is_open());
+    }
+
+    /// A surface slow to open draws that one opening in the window; the
+    /// next one tries a surface again.
+    #[test]
+    fn a_slow_surface_falls_back_for_that_opening_only() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        drop(app.update_palette(PaletteAction::Open));
+        let surface = show_overlay(&mut app);
+        drop(app.update_chrome_popup(Action::Due(surface)));
+        assert!(app.chrome_popup.shown.is_none());
+        assert!(!app.window_overlay_is_surface());
+        assert!(app.palette.is_open(), "the palette goes on in the window");
+        drop(app.update_palette(PaletteAction::Close));
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(app.window_overlay_is_surface());
+        drop(app.update_palette(PaletteAction::Open));
+        show_overlay(&mut app);
+    }
+
+    /// Where the compositor can't move a popup, an overlay whose place
+    /// moved opens again there, still as a surface.
+    #[test]
+    fn a_moved_overlay_opens_again_where_its_place_went() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        drop(app.update_palette(PaletteAction::Open));
+        let surface = show_overlay(&mut app);
+        let moved = iced::Rectangle::new(iced::Point::new(96.0, 96.0), iced::Size::new(900.0, 0.0));
+        drop(app.update_chrome_popup(Action::Placed(Shows::Overlay, moved)));
+        let shown = app.chrome_popup.shown.as_ref().expect("opened again");
+        assert_ne!(shown.surface, surface);
+        assert_eq!(shown.anchor, moved);
+        assert!(app.window_overlay_is_surface());
+    }
+
+    /// The rename's title is selected to be typed over once: once its
+    /// surface has opened, showing it again keeps the reader's draft, and
+    /// a compositor closing it carries the draft on in the window.
+    #[test]
+    fn a_rename_keeps_its_draft_through_its_surface_closing() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        open_rename(&mut app);
+        let surface = show_overlay(&mut app);
+        assert!(!app.window_overlay_was_shown());
+        drop(app.chrome_popup_surface_opened(surface));
+        assert!(app.window_overlay_was_shown());
+        drop(app.update_chrome(chrome_ui::Action::RenameChanged("Logs".into())));
+        drop(app.chrome_popup_surface_closed(surface));
+        assert_eq!(app.chrome_ui.rename_draft(), Some("Logs"));
+        assert!(!app.window_overlay_is_surface(), "it goes on in the window");
+        assert!(app.window_overlay_was_shown());
+    }
+
+    /// Text typed before the surface has the keyboard goes into the field:
+    /// the rename's first letter replaces the title it opened with.
+    #[test]
+    fn text_typed_while_the_surface_opens_reaches_the_field() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        open_rename(&mut app);
+        let surface = show_overlay(&mut app);
+        for letter in ["L", "o"] {
+            assert!(app.window_overlay_type_ahead(&typed(letter)).is_some());
+        }
+        assert_eq!(app.chrome_ui.rename_draft(), Some("Lo"));
+        drop(app.chrome_popup_surface_opened(surface));
+        assert!(
+            app.window_overlay_type_ahead(&typed("g")).is_none(),
+            "once open, its field takes the text itself"
+        );
+        drop(app.update_chrome(chrome_ui::Action::RenameCancel));
+        drop(app.reconcile_chrome_popup(Task::none()));
+        drop(app.update_palette(PaletteAction::Open));
+        assert!(app.window_overlay_type_ahead(&typed("t")).is_some());
+        assert_eq!(app.palette.query(), Some("t"));
+    }
+
+    /// A palette command that opens a rename keeps the one surface, which
+    /// shows the rename in the palette's place.
+    #[test]
+    fn a_rename_from_the_palette_keeps_its_surface() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        drop(app.update_palette(PaletteAction::Open));
+        let surface = show_overlay(&mut app);
+        drop(app.chrome_popup_surface_opened(surface));
+        let card = app.workspace.focused().unwrap();
+        drop(
+            app.update_palette(PaletteAction::Run(MessageBox(Box::new(Message::ChromeUi(
+                chrome_ui::Action::Rename(card),
+            ))))),
+        );
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(!app.palette.is_open());
+        assert!(app.chrome_ui.is_renaming());
+        let shown = app.chrome_popup.shown.as_ref().expect("the surface stays");
+        assert_eq!(shown.surface, surface);
+    }
 
     fn shown() -> Shown {
         Shown {

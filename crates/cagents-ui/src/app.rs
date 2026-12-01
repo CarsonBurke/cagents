@@ -11398,6 +11398,12 @@ impl Cagents {
         if let Some(task) = self.browser_menu_key(&event) {
             return (task, Projection::Unchanged);
         }
+        // Text typed into the palette or a rename before its surface has the
+        // keyboard goes into its field.
+        #[cfg(feature = "integrated-browser")]
+        if let Some(task) = self.window_overlay_type_ahead(&event) {
+            return (task, Projection::Full);
+        }
         // A held chord copies once, so its repeats must not cancel the
         // copy its first press started.
         if let keyboard::Event::KeyPressed {

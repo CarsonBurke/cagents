@@ -2238,6 +2238,12 @@ impl State {
         self.popup.is_some() || self.rename.is_some()
     }
 
+    /// The rename open now and its draft, if one is.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn rename_draft(&self) -> Option<&str> {
+        self.rename.as_ref().map(|(_, draft)| draft.as_str())
+    }
+
     /// The chrome popup open now, if one is.
     #[cfg(feature = "integrated-browser")]
     pub(super) fn open_popup(&self) -> Option<Popup> {
@@ -3173,6 +3179,12 @@ impl Cagents {
                     Action::ShowNoticesFor(card) => Some(card),
                     _ => None,
                 };
+                // The palette or a rename in a surface of its own holds the
+                // one popup surface and the keyboard, which stays in it.
+                #[cfg(feature = "integrated-browser")]
+                if self.window_overlay_holds_surface() {
+                    return self.refocus_window_overlay();
+                }
                 if popup == Popup::Attention {
                     self.chrome_ui.attention_page = 0;
                 }

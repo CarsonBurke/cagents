@@ -36,6 +36,12 @@ impl State {
         self.query.is_some() || self.recording.is_some() || self.filtering_key
     }
 
+    /// What is typed into the open palette's field, while it has one.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn query(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
+
     /// The results the query matches, best first.
     fn results(&self) -> impl ExactSizeIterator<Item = &Entry> + '_ {
         self.matches.iter().map(|index| &self.entries[*index])
@@ -960,9 +966,16 @@ impl Cagents {
             return Task::none();
         }
         let rename = widget::Id::new(super::chrome_ui::RENAME_INPUT);
-        iced::widget::operation::focus(rename.clone())
-            .chain(iced::widget::operation::select_all(rename))
-            .map(cosmic::Action::App)
+        let focus = iced::widget::operation::focus(rename.clone());
+        // The title it opens with is selected to be typed over, once:
+        // shown again, it keeps the draft as the reader left it.
+        if self.window_overlay_was_shown() {
+            focus.map(cosmic::Action::App)
+        } else {
+            focus
+                .chain(iced::widget::operation::select_all(rename))
+                .map(cosmic::Action::App)
+        }
     }
 
     fn reveal_palette_selection(&self) -> Task<Message> {
