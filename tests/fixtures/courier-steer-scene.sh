@@ -32,6 +32,10 @@
 #             before.)
 #
 # COURIER_SCENE_CASES names the cases to run, "steered prompted" by default.
+# COURIER_SCENE_QUEUE_SECONDS has the synthetic Claude lead say it queued the
+# steered message only that many seconds after it arrives, as a provider slow
+# to acknowledge it does: past the sender's short wait, its row says the
+# message was handed over and arrives at the turn's next step.
 set -euo pipefail
 
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
@@ -194,7 +198,7 @@ spawn() {
 evidence cli project open "$fixture/project" >/dev/null
 sleep 2
 rm -f "$config/fixture-frames.jsonl" "$config/fixture-run-once" "$config/fixture-reply.md" \
-    "$config"/fixture-release.*
+    "$config/fixture-queue-seconds" "$config"/fixture-release.*
 # A send left for a later turn would run there, and a held Claude lead goes
 # on.
 trap 'rm -f "$config/fixture-run-once"; touch "$config/fixture-release.steered" "$config/fixture-release.done"' EXIT
@@ -202,7 +206,10 @@ trap 'rm -f "$config/fixture-run-once"; touch "$config/fixture-release.steered" 
 # into the turn they are working on", "Started their next turn" or "Arrives
 # when they are idle", matched on fragments the reader keeps together, as it
 # splits a line where it likes.
-if [ "$SIDE" = after ]; then
+if [ "$SIDE" = after ] && [ -n "${COURIER_SCENE_QUEUE_SECONDS:-}" ]; then
+    steered='next step|their next|Handed to'
+    prompted='their next|next turn'
+elif [ "$SIDE" = after ]; then
     steered='into the|the turn|working on'
     prompted='their next|next turn'
 else
@@ -262,6 +269,9 @@ evidence drive key Return >/dev/null
 await "$working" 90
 # Only the lead's turn builds; the senders' turns answer.
 rm -f "$config/fixture-frames.jsonl"
+if [ -n "${COURIER_SCENE_QUEUE_SECONDS:-}" ]; then
+    printf '%s\n' "$COURIER_SCENE_QUEUE_SECONDS" >"$config/fixture-queue-seconds"
+fi
 sleep 3
 
 log steered
@@ -272,6 +282,7 @@ spawn release-notes claude 'Release notes' 'Tell the release lead the checks pas
 show 'Release notes'
 await 'checks passed\.$|Told the release' 90
 row_shot steered-sender "$steered"
+rm -f "$config/fixture-queue-seconds"
 touch "$config/fixture-release.steered"
 show 'Release lead'
 if [ "$SIDE" = after ]; then

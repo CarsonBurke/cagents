@@ -1007,10 +1007,23 @@ record_stop() {
     session_idle
 }
 
+# While fixture-queue-seconds holds seconds, a message sent during a turn is
+# said to be queued only that long after it arrives, as a provider slow to
+# acknowledge it does; nothing else is read meanwhile.
 queue_user() {
-    local uuid
+    local uuid delay
     uuid=$(printf '%s' "$1" | jq -r '.uuid')
     queued_frames+=("$1")
+    if [ -s "$config/fixture-queue-seconds" ]; then
+        delay=$(head -n 1 "$config/fixture-queue-seconds")
+        case $delay in
+            '' | *[!0-9.]* | *.*.* | .)
+                printf '%s\n' "fixture: fixture-queue-seconds must hold seconds, such as 5 or 1.5, not '$delay'" >&2
+                exit 2
+                ;;
+        esac
+        sleep "$delay"
+    fi
     jq -cn --arg uuid "$uuid" \
         '{type:"command_lifecycle",command_uuid:$uuid,state:"queued"}'
 }
