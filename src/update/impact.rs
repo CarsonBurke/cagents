@@ -568,6 +568,8 @@ impl DaemonImpact {
                         .map(String::as_str)
                         .collect();
                     // Never tasks the person was told the update waits for.
+                    // Once that wait ends, the row is a plain interruption,
+                    // so a task its turn starts later is stopped with it.
                     let stops_with_turn = stage == Stage::Confirmed
                         && self.policy == Policy::Interrupt
                         && current.disposition == Disposition::Interrupted
@@ -581,9 +583,8 @@ impl DaemonImpact {
                         && previous.reason == SessionCause::BackgroundUnstoppable
                         && matches!(
                             current.reason,
-                            SessionCause::AgentRunUnconfirmed {
-                                queued_prompts: QueuedPrompts::None | QueuedPrompts::Kept
-                            }
+                            SessionCause::AgentRunUnconfirmed { queued_prompts }
+                                if queued_prompts != QueuedPrompts::Withdrawable
                         );
                     previous.identity == current.identity
                         && (previous.permits_agent_run_warning(current, self.policy)
@@ -1001,6 +1002,8 @@ pub(super) mod tests {
             // Once the tasks end, the run it suspends is warned about again,
             // never with a harsher warning about its queue.
             for (queued_prompts, covered) in [
+                (QueuedPrompts::Continues, true),
+                (QueuedPrompts::ContinuesWithQueue, true),
                 (QueuedPrompts::Kept, true),
                 (QueuedPrompts::None, true),
                 (QueuedPrompts::Withdrawable, false),
