@@ -23,6 +23,12 @@
 //! there. Once the surface is open, the focused control's focus moves to
 //! the surface's copy, and only then does the surface take the window's
 //! keys.
+//!
+//! The switcher is held for moments at a time, often less than the
+//! compositor takes to open a surface, so it is shown from the first frame.
+//! With no page in view to keep, the window draws it, as it always did.
+//! With one, the window draws it until its surface is up and then keeps
+//! only what stops keys and presses reaching the panes beneath.
 
 use super::chrome_ui::Popup;
 use super::*;
@@ -59,6 +65,18 @@ pub enum Shows {
     Modal,
 }
 
+/// How the window keeps the workspace switcher: see
+/// [`Cagents::switcher_in_window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SwitcherInWindow {
+    /// Drawn, where there are no surfaces.
+    Drawn,
+    /// Drawn, over everything but a dialog, while it has no surface up.
+    Kept,
+    /// Only stopping keys and presses, under its surface.
+    Covered,
+}
+
 /// The chrome popup or overlay shown as a surface, if one is.
 #[derive(Default)]
 pub(super) struct State {
@@ -72,8 +90,9 @@ pub(super) struct State {
     /// the keyboard back without its draft being selected to be typed over.
     overlay_was_shown: bool,
     /// The open dialog's surface couldn't be shown, or the compositor
-    /// closed it, so until no dialog is open they are drawn in the window,
-    /// hiding pages as they did.
+    /// closed it, or the workspace switcher opened with no page in view to
+    /// keep, so until neither is open they are drawn in the window, hiding
+    /// pages as they did.
     modal_in_window: bool,
 }
 
@@ -233,21 +252,75 @@ impl Cagents {
         })
     }
 
-    /// The workspace switcher, for the window to draw over everything but a
-    /// dialog: as [`Self::window_dialog`] draws a dialog.
-    pub(super) fn window_switcher(&self) -> Option<Element<'_, Message>> {
-        let switcher = self.workspace_switcher()?;
+    /// How the window keeps the workspace switcher while it is held.
+    ///
+    /// Unlike a dialog, it is drawn in the window while its surface opens,
+    /// so a hold shorter than that round trip still shows it. Once the
+    /// surface is up, the window keeps only a layer that takes the keys and
+    /// presses the panes beneath would have had, so the switcher isn't laid
+    /// out twice each frame it is held.
+    pub(super) fn switcher_in_window(&self) -> Option<SwitcherInWindow> {
+        if !self.workspace_switcher_open() {
+            return None;
+        }
         if !surfaces() {
-            return Some(switcher);
+            return Some(SwitcherInWindow::Drawn);
         }
-        // Under a dialog, which the surface shows, the window draws it.
-        if self.modal_is_open() {
-            return Some(crate::ui_controls::dialog_in_window(
-                switcher,
-                crate::ui_controls::InWindow::Shown,
-            ));
+        let surface_up = !self.modal_is_open()
+            && !self.chrome_popup.modal_in_window
+            && self
+                .chrome_popup
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.shows == Shows::Modal && shown.opened);
+        Some(if surface_up {
+            SwitcherInWindow::Covered
+        } else {
+            SwitcherInWindow::Kept
+        })
+    }
+
+    /// The workspace switcher, for the window to draw over everything but a
+    /// dialog: see [`Self::switcher_in_window`].
+    pub(super) fn window_switcher(&self) -> Option<Element<'_, Message>> {
+        use crate::ui_controls::InWindow;
+        Some(match self.switcher_in_window()? {
+            SwitcherInWindow::Drawn => self.workspace_switcher()?,
+            // Kept in one place however it is drawn, so its list keeps its
+            // scroll if its surface is given up before it opens.
+            SwitcherInWindow::Kept => {
+                crate::ui_controls::dialog_in_window(self.workspace_switcher()?, InWindow::Shown)
+            }
+            SwitcherInWindow::Covered => crate::ui_controls::dialog_in_window(
+                crate::interaction::keyboard_modal(
+                    iced::widget::Space::new()
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                ),
+                InWindow::Hidden,
+            ),
+        })
+    }
+
+    /// Whether a browser page's own surface is in view in the window: what
+    /// the window draws over its pane is drawn under it.
+    fn browser_page_in_view(&self) -> bool {
+        #[cfg(test)]
+        if tests::PAGE_IN_VIEW.get() {
+            return true;
         }
-        Some(self.window_layer_kept(switcher))
+        self.cards.iter().any(|(&card, runtime)| {
+            matches!(runtime, CardRuntime::Browser(browser) if browser.document.is_none())
+                && self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+                && self.pane_inspector_layout(card) != Some(InspectorLayout::Overlay)
+        })
+    }
+
+    /// Whether the workspace switcher, opening now, goes on a surface of its
+    /// own: only to keep a browser page in view under it. Otherwise the
+    /// window draws it, on its next frame, as it always did.
+    pub(super) fn workspace_switcher_takes_surface(&self) -> bool {
+        self.modal_is_surface() && !self.modal_is_open() && self.browser_page_in_view()
     }
 
     /// Whether dialogs and the workspace switcher are drawn as surfaces of
@@ -426,6 +499,11 @@ impl Cagents {
     /// it goes back to its opener, as Escape sends it. An overlay, which
     /// the reader is typing into, is drawn in the window instead.
     fn give_up_chrome_popup(&mut self, shows: Shows) -> Task<Message> {
+        let opened = self
+            .chrome_popup
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.shows == shows && shown.opened);
         let moved_focus = self
             .chrome_popup
             .shown
@@ -455,10 +533,18 @@ impl Cagents {
                     "the dialog's or switcher's surface isn't shown; drawing it in the window"
                 );
                 self.chrome_popup.modal_in_window = true;
+                if !opened && !self.modal_is_open() {
+                    self.trace_workspace_switcher_shown();
+                }
                 let refocus = moved_focus.map_or_else(Task::none, |control| {
                     iced::widget::operation::focus(control).map(cosmic::Action::App)
                 });
-                destroyed.chain(refocus)
+                // The switcher's copy in the window, built afresh if its
+                // surface had opened, is scrolled to the selection again.
+                Task::batch([
+                    destroyed.chain(refocus),
+                    self.restore_workspace_switcher_scroll(),
+                ])
             }
         }
     }
@@ -599,6 +685,16 @@ impl Cagents {
             .shown
             .as_ref()
             .filter(|shown| shown.shows == Shows::Modal);
+        // The switcher, opening with no page in view, is drawn in the window
+        // for its hold.
+        if modal
+            && shown_modal.is_none()
+            && !self.modal_is_open()
+            && self.modal_is_surface()
+            && !self.workspace_switcher_takes_surface()
+        {
+            self.chrome_popup.modal_in_window = true;
+        }
         if modal && self.modal_is_surface() {
             // A dialog takes the place of the popup or overlay open with
             // it, which is placed again once no dialog is open.
@@ -720,12 +816,19 @@ impl Cagents {
             // Whatever has the focus now is in the window's copy, the one
             // place it can be: the surface's copy has had none yet. The
             // switcher's list is scrolled where the window's was.
-            Shows::Modal => Task::batch([
-                crate::ui_controls::focused_control()
-                    .map(move |control| Message::ChromePopup(Action::ModalFocused(window, control)))
-                    .map(cosmic::Action::App),
-                self.restore_workspace_switcher_scroll(),
-            ]),
+            Shows::Modal => {
+                if !self.modal_is_open() {
+                    self.trace_workspace_switcher_shown();
+                }
+                Task::batch([
+                    crate::ui_controls::focused_control()
+                        .map(move |control| {
+                            Message::ChromePopup(Action::ModalFocused(window, control))
+                        })
+                        .map(cosmic::Action::App),
+                    self.restore_workspace_switcher_scroll(),
+                ])
+            }
         }
     }
 
@@ -794,6 +897,9 @@ mod tests {
         /// Has this thread's tests run as though the window system had
         /// popups.
         pub(super) static SURFACES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Has this thread's tests run as though a browser page were in
+        /// view in the window.
+        pub(super) static PAGE_IN_VIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Surfaces for as long as it lives.
@@ -804,11 +910,18 @@ mod tests {
             SURFACES.set(true);
             Self
         }
+
+        /// Surfaces, with a browser page in view for them to keep.
+        fn over_a_page() -> Self {
+            PAGE_IN_VIEW.set(true);
+            Self::on()
+        }
     }
 
     impl Drop for WithSurfaces {
         fn drop(&mut self) {
             SURFACES.set(false);
+            PAGE_IN_VIEW.set(false);
         }
     }
 
@@ -1039,7 +1152,7 @@ mod tests {
     /// which leaves the pages in view, and goes once the hold ends.
     #[test]
     fn the_workspace_switcher_is_a_surface_over_the_window() {
-        let _surfaces = WithSurfaces::on();
+        let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.window_width = 1600.0;
@@ -1051,23 +1164,88 @@ mod tests {
         assert_eq!(shows, Shows::Modal);
         assert!(app.window_layer_open() && !app.modal_is_open());
         assert!(!app.pane_page_covered(card), "the page stays in view");
+        assert_eq!(
+            app.switcher_in_window(),
+            Some(SwitcherInWindow::Kept),
+            "the window draws it until the surface is up"
+        );
         drop(app.chrome_popup_surface_opened(surface));
         drop(app.update_chrome_popup(Action::ModalFocused(surface, None)));
         assert!(app.chrome_popup.shown.as_ref().unwrap().focus_moved);
-        assert!(
-            app.window_switcher().is_some(),
-            "the window keeps its copy while it is open"
+        assert_eq!(
+            app.switcher_in_window(),
+            Some(SwitcherInWindow::Covered),
+            "then keeps only what takes the keys and presses, laying it out once"
         );
+        assert!(app.window_switcher().is_some());
         app.cancel_workspace_preview();
         drop(app.reconcile_chrome_popup(Task::none()));
         assert!(app.chrome_popup.shown.is_none());
+        assert_eq!(app.switcher_in_window(), None);
+    }
+
+    /// With no browser page in view, the switcher has nothing to keep in
+    /// view under it, so the window draws it from the hold's first frame,
+    /// as it always did, with no surface to wait for. The next hold over a
+    /// page has a surface again.
+    #[test]
+    fn with_no_page_in_view_the_window_draws_the_switcher_at_once() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.window_width = 1600.0;
+        app.window_height = 1000.0;
+        assert!(!app.workspace_switcher_takes_surface());
+        app.cycle_right();
+        assert!(app.window_layer_open());
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(shown_surface(&app).is_none(), "no surface");
+        assert!(!app.modal_is_surface());
+        assert_eq!(app.switcher_in_window(), Some(SwitcherInWindow::Kept));
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(
+            shown_surface(&app).is_none(),
+            "none for the rest of the hold"
+        );
+
+        app.cancel_workspace_preview();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(app.modal_is_surface());
+        PAGE_IN_VIEW.set(true);
+        assert!(app.workspace_switcher_takes_surface());
+        app.cycle_right();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert_eq!(
+            shown_surface(&app).map(|(shows, _)| shows),
+            Some(Shows::Modal)
+        );
+    }
+
+    /// A switcher whose surface the compositor closes after it opened is
+    /// drawn in the window again for the rest of the hold.
+    #[test]
+    fn a_switcher_whose_surface_closes_is_drawn_in_the_window_again() {
+        let _surfaces = WithSurfaces::over_a_page();
+        let mut app = crate::app::tests::workspace_switcher_test_app(20);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.window_width = 1600.0;
+        app.window_height = 1000.0;
+        app.cycle_right();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        let (_, surface) = shown_surface(&app).expect("the switcher's surface");
+        drop(app.chrome_popup_surface_opened(surface));
+        assert_eq!(app.switcher_in_window(), Some(SwitcherInWindow::Covered));
+        drop(app.chrome_popup_surface_closed(surface));
+        assert!(shown_surface(&app).is_none());
+        assert_eq!(app.switcher_in_window(), Some(SwitcherInWindow::Kept));
+        assert!(app.workspace_switcher_open(), "the hold goes on");
     }
 
     /// Letting go of Alt while the switcher's surface is up opens the
     /// selection, and the surface goes with the switcher.
     #[test]
     fn the_switchers_surface_goes_once_a_release_opens_its_choice() {
-        let _surfaces = WithSurfaces::on();
+        let _surfaces = WithSurfaces::over_a_page();
         let (mut app, _) = crate::app::tests::alt_tab_test_app();
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.window_width = 1600.0;
@@ -1104,7 +1282,7 @@ mod tests {
     /// tries a surface again.
     #[test]
     fn a_switcher_slow_to_open_is_drawn_in_the_window_for_the_hold() {
-        let _surfaces = WithSurfaces::on();
+        let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.window_width = 1600.0;
@@ -1157,7 +1335,7 @@ mod tests {
     #[test]
     fn a_resting_pointer_leaves_the_switchers_selection_to_the_keys() {
         use crate::app::workspace_switcher::Pointer;
-        let _surfaces = WithSurfaces::on();
+        let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app(5);
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.cycle_right();
@@ -1212,7 +1390,7 @@ mod tests {
     /// was handled.
     #[test]
     fn the_workspace_switchers_surface_opens_on_its_selection() {
-        let _surfaces = WithSurfaces::on();
+        let _surfaces = WithSurfaces::over_a_page();
         let mut app = crate::app::tests::workspace_switcher_test_app(20);
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.cycle_right();

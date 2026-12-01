@@ -249,9 +249,15 @@ impl Cagents {
             return self.commit_workspace_preview();
         }
         if first {
-            let since = Instant::now();
-            self.chrome_ui.workspace_preview_since = Some(since);
-            crate::performance::ui_trace::latency_to_next_frame("workspace switcher shown", since);
+            self.chrome_ui.workspace_preview_since = Some(Instant::now());
+            // A switcher on a surface of its own is shown once that opens.
+            #[cfg(feature = "integrated-browser")]
+            let on_surface = self.workspace_switcher_takes_surface();
+            #[cfg(not(feature = "integrated-browser"))]
+            let on_surface = false;
+            if !on_surface {
+                self.trace_workspace_switcher_shown();
+            }
         }
         Task::batch([
             self.workspace_selection_moved(),
@@ -547,6 +553,14 @@ impl Cagents {
     pub(super) fn workspace_switcher_open(&self) -> bool {
         self.chrome_ui.workspace_preview_since.is_some()
             && self.workspace_switcher_selection().is_some()
+    }
+
+    /// Logs, at the next frame, how long the hold has taken to show the
+    /// switcher in full: call it once the next frame does.
+    pub(super) fn trace_workspace_switcher_shown(&self) {
+        if let Some(since) = self.chrome_ui.workspace_preview_since {
+            crate::performance::ui_trace::latency_to_next_frame("workspace switcher shown", since);
+        }
     }
 
     /// Scrolls the list back to the selection, as a surface of its own
