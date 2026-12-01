@@ -226,9 +226,9 @@ fn create_inner(
         .as_deref()
         .map(|id| History::locate(launch, id).map(|place| (place, id)))
         .transpose()?;
-    let stop_marker_root = stop_markers::root();
+    let saved_root = saved::root();
     let (history, history_error) = match transcript
-        .map(|((config, cwd), id)| History::open(&config, &cwd, id, stop_marker_root.as_deref()))
+        .map(|((config, cwd), id)| History::open(&config, &cwd, id, saved_root.as_deref()))
         .transpose()
     {
         Ok(history) => (history, None),
@@ -266,7 +266,7 @@ fn create_inner(
             cwd: launch.recipe.working_directory.clone(),
             history,
             history_error,
-            stop_marker_root,
+            saved_root,
             titles: super::claude_titles::ClaudeTitles::new(launch),
             selected: launch_model(&launch.recipe.arguments),
             plans: config_dir(launch, &launch.recipe.working_directory)
@@ -1098,7 +1098,7 @@ struct Claude {
     confirmed_start_generation: Option<u64>,
     root_message_starts: VecDeque<[u8; 32]>,
     deferred_attention: HashMap<u64, DeferredAttention>,
-    stop_marker_root: Option<PathBuf>,
+    saved_root: Option<PathBuf>,
     turn_carriers: stop_markers::Carriers,
     execution: Option<crate::model::RunId>,
     pending: HashMap<String, Value>,
@@ -1150,6 +1150,9 @@ struct Claude {
     /// failed result is then the block rather than the call failing.
     /// Bounded by `MAX_TOOLS`.
     blocked_calls: VecDeque<ScopedId>,
+    /// The blocked calls saved for the restored conversation, which its
+    /// transcript does not record. Kept whole, as the history is.
+    history_blocked_calls: HashSet<ScopedId>,
     permissions: Option<super::claude_permissions::Snapshot>,
     /// The account's plans directory, the only place a proposed plan's file
     /// is read from; unknown when the launch names no configuration.
@@ -1863,7 +1866,7 @@ impl Claude {
         }
     }
     fn save_stop(&self, session: Option<&str>, stop: &StopReceipt) {
-        if let (Some(root), Some(session)) = (&self.stop_marker_root, session)
+        if let (Some(root), Some(session)) = (&self.saved_root, session)
             && let Err(error) = stop_markers::save(root, session, stop)
         {
             tracing::warn!(%error, "Cannot save Claude stop marker");
@@ -3433,8 +3436,9 @@ impl Claude {
                         // by its advisory or by its result's wording. A stop
                         // is worded as the person declining a call, never as
                         // the check blocking it.
-                        let blocked =
-                            self.blocked_calls.contains(&key) || blocked_by_permissions(&text);
+                        let blocked = self.blocked_calls.contains(&key)
+                            || self.history_blocked_calls.contains(&key)
+                            || blocked_by_permissions(&text);
                         apply_result(
                             &mut item.content,
                             text,
@@ -4959,6 +4963,7 @@ impl Adapter for Claude {
                 )));
             }
             self.history_outcomes = std::mem::take(&mut history.call_outcomes);
+            self.history_blocked_calls = std::mem::take(&mut history.blocked_calls);
             self.background_agents.extend(
                 history
                     .background_agent_tools
@@ -5672,6 +5677,7 @@ impl Claude {
                 self.foreground_tasks.clear();
                 self.task_outcomes.clear();
                 self.history_outcomes.clear();
+                self.history_blocked_calls.clear();
                 self.launches.clear();
                 self.evicted_launches.clear();
                 self.tool_bodies = Bodies::default();
@@ -9267,6 +9273,13 @@ impl Claude {
         let name = required(frame, "tool_name")?;
         let call = ScopedId::new(parent, id);
         if !self.blocked_calls.contains(&call) {
+            // The transcript keeps only the result, which may be just the
+            // reason, so the conversation read back later needs this too.
+            if let (Some(root), Some(session)) = (&self.saved_root, &self.session_id)
+                && let Err(error) = blocked_calls::save(root, session, &call)
+            {
+                tracing::warn!(%error, "Cannot save a Claude blocked call");
+            }
             self.blocked_calls.push_back(call);
             if self.blocked_calls.len() > MAX_TOOLS {
                 self.blocked_calls.pop_front();
@@ -9860,6 +9873,8 @@ struct History {
     offset: usize,
     session_id: String,
     subagent_dir: Option<PathBuf>,
+    /// Calls the permission check blocked, as cagents saved them.
+    blocked_calls: HashSet<ScopedId>,
     /// Each Agent tool call, with the order it was made in.
     agent_tools: HashMap<String, usize>,
     /// Provider IDs for historical call occurrences that needed a scope.
@@ -10425,7 +10440,7 @@ impl History {
         config: &Path,
         cwd: &Path,
         id: &str,
-        stop_marker_root: Option<&Path>,
+        saved_root: Option<&Path>,
     ) -> Result<Self, HistoryUnavailable> {
         let path = crate::agent::claude_transcript_for_start(config, cwd, id).map_err(|error| {
             let error = match error {
@@ -10457,7 +10472,7 @@ impl History {
                 HistoryUnavailable::Unreadable(failure)
             }
         })?;
-        let stops = stop_marker_root
+        let stops = saved_root
             .map(|root| stop_markers::load(root, id))
             .transpose()
             .unwrap_or_else(|error| {
@@ -10468,6 +10483,16 @@ impl History {
         let mut history = Self::index_for_start(file, id, 32 * 1024 * 1024, 200_000, stops)
             .map_err(HistoryUnavailable::Unreadable)?;
         history.subagent_dir = Some(path.with_extension("").join("subagents"));
+        history.blocked_calls = saved_root
+            .map(|root| blocked_calls::load(root, id))
+            .transpose()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "Cannot read saved Claude blocked calls");
+                None
+            })
+            .into_iter()
+            .flatten()
+            .collect();
         Ok(history)
     }
     #[cfg(test)]
@@ -11050,6 +11075,7 @@ impl History {
             offset,
             session_id: id.into(),
             subagent_dir: None,
+            blocked_calls: HashSet::new(),
             agent_tools: HashMap::new(),
             agent_raw_tools: HashMap::new(),
             agent_ids: HashMap::new(),
@@ -11665,11 +11691,13 @@ impl Claude {
     }
 }
 
+mod blocked_calls;
 mod history_branches;
 #[cfg(test)]
 mod history_tests;
 mod narration;
 mod plan;
+mod saved;
 mod stop_markers;
 mod streamed_input;
 mod tool_bodies;
