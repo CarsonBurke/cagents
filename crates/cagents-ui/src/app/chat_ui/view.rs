@@ -5332,15 +5332,18 @@ impl Runtime {
             widget::popover::Position::Top,
             // The footer only places the picker above itself: a press on it,
             // such as on its spend or status, is outside the picker, but for
-            // one on the picker's own chip, which toggles it.
+            // one on the chip or the blocked notice, which toggle it.
             self.picker_close(
                 super::PERMISSION_PICKER_CONTROL,
                 Action::PermissionPicker(target, false),
             )
-            .placed_by_anchor(card_control_id(
-                target.card,
-                super::PERMISSION_PICKER_CONTROL,
-            )),
+            .placed_by_anchor(
+                [
+                    super::PERMISSION_PICKER_CONTROL,
+                    super::PERMISSION_RESOLVE_CONTROL,
+                ]
+                .map(|control| card_control_id(target.card, control)),
+            ),
         );
         let pane = widget::container(super::layout::pane(
             // The first block holds the transcript, which runs on down to
