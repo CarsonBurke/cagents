@@ -3631,16 +3631,7 @@ fn prepare_upgrade_with_carry_policy(
                 paired_codex.insert(source.id, (selected, record.handle.clone()));
             }
             #[cfg(target_os = "macos")]
-            if require_continuity
-                && !source.native_continuity.retains_provider()
-                && super::chat::owns_codex_listener(&source)
-                && source.terminal.is_none()
-                && record.paired_terminal.is_none()
-                && state
-                    .terminals
-                    .get(&id)
-                    .is_none_or(|terminal| terminal.handle.is_completed())
-            {
+            if require_continuity && state.releases_codex_server(id, record) {
                 native_releases.push(record.handle.clone());
             }
             chats.push(Chat {

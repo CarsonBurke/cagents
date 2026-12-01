@@ -212,6 +212,29 @@ pub(in crate::host) fn inspect_fenced(
             }
         }
     }
+    // Preparing refuses a conversation whose app-server it cannot release;
+    // asked here, the update stops the service instead of finding out after
+    // it interrupted turns and closed windows.
+    #[cfg(target_os = "macos")]
+    let unreleasable = {
+        let releases = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .chats
+                .iter()
+                .filter(|&(&id, record)| {
+                    record.handle.owns_work()
+                        && !record.handle.worker_stopped()
+                        && state.releases_codex_server(id, record)
+                })
+                .map(|(&id, record)| (id, record.handle.clone()))
+                .collect::<Vec<_>>()
+        };
+        releases
+            .into_iter()
+            .filter_map(|(id, handle)| Some((id, handle.verify_update_release().err()?)))
+            .collect::<BTreeMap<_, _>>()
+    };
     let mut impact = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -222,6 +245,8 @@ pub(in crate::host) fn inspect_fenced(
             &settling,
             &previews,
         )?;
+    #[cfg(target_os = "macos")]
+    block_unreleasable(&mut impact.sessions, unreleasable);
     for item in &mut impact.sessions {
         if queue_ready.contains(&item.id) {
             mark_ready_queue(item);
@@ -328,6 +353,24 @@ pub(in crate::host) fn clear_carried_agent_runs(host: &SharedHost, runs: &[crate
     }
 }
 
+/// Blocks the conversations in `unreleasable`, with the reason preparing
+/// would give for refusing each, unless something else already blocks it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn block_unreleasable(
+    sessions: &mut [SessionImpact],
+    mut unreleasable: BTreeMap<TerminalId, String>,
+) {
+    for item in sessions {
+        if item.kind == SessionKind::NativeChat
+            && item.disposition != Disposition::Blocked
+            && let Some(reason) = unreleasable.remove(&item.id)
+        {
+            item.disposition = Disposition::Blocked;
+            item.reason = SessionCause::Detail(reason);
+        }
+    }
+}
+
 fn mark_ready_queue(item: &mut SessionImpact) {
     if item.kind == SessionKind::NativeChat
         && item.disposition == Disposition::Resumes
@@ -339,6 +382,25 @@ fn mark_ready_queue(item: &mut SessionImpact) {
 }
 
 impl HostState {
+    /// Whether preparing a preserving update releases this conversation's
+    /// Codex app-server from its native holder to keep its detached work
+    /// running, which only a holder that observed that exact server can do.
+    #[cfg(target_os = "macos")]
+    pub(super) fn releases_codex_server(
+        &self,
+        id: TerminalId,
+        record: &super::super::chat::Record,
+    ) -> bool {
+        !record.handle.native_continuity().retains_provider()
+            && super::super::chat::owns_codex_listener(&record.session)
+            && record.session.terminal.is_none()
+            && record.paired_terminal.is_none()
+            && self
+                .terminals
+                .get(&id)
+                .is_none_or(|terminal| terminal.handle.is_completed())
+    }
+
     /// The Codex process a checkpoint restarts in this conversation's own
     /// terminal, which the update ends rather than `carried`: `None` for any
     /// other conversation. `source` and `launch` are the conversation as it
@@ -852,6 +914,54 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_conversation_whose_server_cannot_be_released_blocks_the_review() {
+        let row = |kind, disposition, reason: &str| SessionImpact {
+            id: TerminalId::new(),
+            kind,
+            title: String::new(),
+            identity: String::new(),
+            disposition,
+            reason: reason.into(),
+            interrupted_subagents: Vec::new(),
+        };
+        let mut sessions = vec![
+            row(
+                SessionKind::NativeChat,
+                Disposition::Interrupted,
+                "interrupted",
+            ),
+            row(
+                SessionKind::NativeChat,
+                Disposition::Blocked,
+                "already blocked",
+            ),
+            row(SessionKind::NativeChat, Disposition::Resumes, "resumes"),
+            row(SessionKind::Terminal, Disposition::Continues, "a terminal"),
+        ];
+        let refusal =
+            "This native holder cannot verify preservation of detached work during an update";
+        let unreleasable = sessions
+            .iter()
+            .take(2)
+            .chain(sessions.get(3))
+            .map(|item| (item.id, refusal.to_owned()))
+            .collect();
+        block_unreleasable(&mut sessions, unreleasable);
+        assert_eq!(
+            (sessions[0].disposition, &sessions[0].reason),
+            (Disposition::Blocked, &SessionCause::Detail(refusal.into()))
+        );
+        // Its first reason stays, and a releasable conversation is untouched.
+        assert_eq!(
+            sessions[1].reason,
+            SessionCause::Detail("already blocked".into())
+        );
+        assert_eq!(sessions[2].disposition, Disposition::Resumes);
+        // Only a conversation's own server is released.
+        assert_eq!(sessions[3].disposition, Disposition::Continues);
     }
 
     #[test]
