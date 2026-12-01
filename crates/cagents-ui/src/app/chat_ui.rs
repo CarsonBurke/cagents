@@ -20928,10 +20928,11 @@ impl Cagents {
                 }
                 let session = runtime.session.clone();
                 if preserve {
-                    // Keep the parked chat's exact pairing for draft recovery.
-                    // Only publish the final switch, so the shared pane still
-                    // matches the native chat the terminal replaces.
-                    self.install_chat_session(target.card, session);
+                    // Save the confirmed thread and console for local conversion.
+                    // The daemon publishes the managed pane's final surface.
+                    if self.install_chat_session(target.card, session).is_some() {
+                        self.save_workspace_with_view_publication(|_| {});
+                    }
                 } else {
                     self.commit_chat_session(target.card, session);
                 }

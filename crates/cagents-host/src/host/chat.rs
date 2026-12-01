@@ -4073,7 +4073,7 @@ pub(super) fn reopen_codex_terminal(
     };
     let ServerResponse::ChatTerminal {
         session: terminal, ..
-    } = codex_terminal_view(host, client, started.id, owners, &closing, session, recipe)?
+    } = codex_terminal_view(host, client, owners, &closing, session, recipe, false)?
     else {
         unreachable!("opening a Codex CLI view returns its paired terminal");
     };
@@ -4160,12 +4160,13 @@ pub(super) fn require_ended_resume_terminal(
 fn codex_terminal_view(
     host: &SharedHost,
     client: ClientId,
-    chat_id: TerminalId,
     mut owners: paired_close::Owners,
     closing: &capacity::Reservation,
     mut session: Session,
     recipe: crate::model::LaunchRecipe,
+    switch_view: bool,
 ) -> Result<ServerResponse, ProtocolError> {
+    let chat_id = session.id;
     let handle = owners.target.handle.clone();
     let registry = super::agent_execution::registry(host).ok();
     let completed = {
@@ -4204,7 +4205,7 @@ fn codex_terminal_view(
             };
             let changed = store
                 .as_mut()
-                .map(|store| store.bind_handoff_console(&session, None, &terminal))
+                .map(|store| store.bind_handoff_console(&session, None, &terminal, switch_view))
                 .transpose()
                 .map_err(unavailable)?
                 .unwrap_or(false);
@@ -4418,6 +4419,7 @@ fn codex_terminal_view(
                     &before,
                     previous_console.as_deref(),
                     &descriptor.session,
+                    switch_view,
                 )
             })
             .transpose()
@@ -6230,9 +6232,7 @@ fn process_inner(
                         .iter()
                         .any(|arg| arg == "--remote" || arg.starts_with("--remote=")))
             {
-                return codex_terminal_view(
-                    host, client, chat_id, owners, &closing, session, recipe,
-                );
+                return codex_terminal_view(host, client, owners, &closing, session, recipe, true);
             }
             if session.launch.provider == Provider::Codex && session.terminal.is_some() {
                 return Err(error(

@@ -1358,6 +1358,12 @@ pub(super) fn rebind_agent_pane(
     let Some(pane) = view.panes.iter_mut().find(|pane| pane.id == id) else {
         return Ok(false);
     };
+    if handoff
+        && matches!((&pane.kind, successor), (CardKind::Terminal(current), HostedSession::Terminal(next))
+            if crate::agent_execution::same_terminal_process(current, next))
+    {
+        return Ok(false);
+    }
     let exact = match (&pane.kind, predecessor) {
         (CardKind::Chat(current), HostedSession::Chat(source)) => {
             crate::agent_execution::same_chat_process(current, source)

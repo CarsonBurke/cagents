@@ -2854,6 +2854,7 @@ impl Registry {
         source: &crate::chat::Session,
         previous: Option<&crate::model::TerminalSession>,
         console: &crate::model::TerminalSession,
+        switch_view: bool,
     ) -> Result<bool, String> {
         let tx = self
             .db
@@ -2872,16 +2873,16 @@ impl Registry {
             // agent. That path owns both changes and this does not precede it.
             return Ok(false);
         }
-        if agent
+        let already_bound = agent
             .console
             .as_ref()
-            .is_some_and(|current| crate::agent_execution::same_terminal_process(current, console))
+            .is_some_and(|current| crate::agent_execution::same_terminal_process(current, console));
+        if !already_bound
+            && agent.console.as_ref().is_some_and(|current| {
+                previous
+                    .is_none_or(|old| !crate::agent_execution::same_terminal_process(current, old))
+            })
         {
-            return Ok(false);
-        }
-        if agent.console.as_ref().is_some_and(|current| {
-            previous.is_none_or(|old| !crate::agent_execution::same_terminal_process(current, old))
-        }) {
             return Err("The managed chat already has another console".into());
         }
         if source.launch.provider != Provider::Codex
@@ -2890,6 +2891,17 @@ impl Registry {
             || !expected.has_complete_proof()
         {
             return Err("The console does not match the chat's exact server owner".into());
+        }
+        let switched = switch_view
+            && super::views::rebind_agent_pane(
+                &tx,
+                agent.id,
+                &expected,
+                &HostedSession::Terminal(console.clone()),
+                true,
+            )?;
+        if already_bound && !switched {
+            return Ok(false);
         }
         agent.console = Some(console.clone());
         Self::save_agent_console(&tx, &agent)?;
@@ -5081,7 +5093,7 @@ mod tests {
         };
         registry
             .apply(&ModelEdit::SeedView {
-                scope,
+                scope: scope.clone(),
                 panes: vec![pane.clone()],
                 closed: vec![],
             })
@@ -5108,17 +5120,17 @@ mod tests {
         };
         assert!(
             registry
-                .bind_handoff_console(&chat, None, &unproved)
+                .bind_handoff_console(&chat, None, &unproved, true)
                 .is_err()
         );
         assert!(
             registry
-                .bind_handoff_console(&chat, None, &console)
+                .bind_handoff_console(&chat, None, &console, false)
                 .unwrap()
         );
         assert!(
             !registry
-                .bind_handoff_console(&chat, None, &console)
+                .bind_handoff_console(&chat, None, &console, false)
                 .unwrap()
         );
         let mut replacement = console.clone();
@@ -5128,12 +5140,12 @@ mod tests {
             .push("--fixture-replacement".into());
         assert!(
             registry
-                .bind_handoff_console(&chat, None, &replacement)
+                .bind_handoff_console(&chat, None, &replacement, false)
                 .is_err()
         );
         assert!(
             registry
-                .bind_handoff_console(&chat, Some(&console), &replacement)
+                .bind_handoff_console(&chat, Some(&console), &replacement, false)
                 .unwrap()
         );
         let model = registry.model().unwrap();
@@ -5148,10 +5160,28 @@ mod tests {
         };
         assert!(!display.permits_projection(&agent, &replaced));
         let terminal = Pane {
-            kind: CardKind::Terminal(replacement),
+            kind: CardKind::Terminal(replacement.clone()),
             ..pane
         };
         assert!(display.permits_projection(&agent, &terminal));
+        assert_eq!(
+            registry.view_snapshot(&scope).unwrap().0.unwrap().panes[0].kind,
+            CardKind::Chat(chat.clone()),
+        );
+        assert!(
+            registry
+                .bind_handoff_console(&chat, None, &replacement, true)
+                .unwrap()
+        );
+        assert!(
+            !registry
+                .bind_handoff_console(&chat, None, &replacement, true)
+                .unwrap()
+        );
+        assert_eq!(
+            registry.view_snapshot(&scope).unwrap().0.unwrap().panes,
+            vec![terminal]
+        );
     }
 
     #[test]
