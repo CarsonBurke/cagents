@@ -56,6 +56,8 @@ pub struct Content {
     // A partially typed table row can temporarily parse as a following
     // paragraph. Keep both items in the unfinished source until separated.
     reparse_items: usize,
+    /// How much of a growing message its scope was last read from.
+    scoped: usize,
     #[cfg(any(test, feature = "test-support"))]
     parsed_bytes: usize,
     #[cfg(any(test, feature = "test-support"))]
@@ -140,6 +142,18 @@ impl Content {
     /// on to name the repository an earlier `#N` was in, so the caller must
     /// parse `body` again.
     pub fn rescope(&mut self, body: &str, growing: bool) -> bool {
+        // What a growing message appends changes its scope only when it, or
+        // the words it ends, can name a repository; a finished message is
+        // read whole, which also catches a body that was not appended to.
+        let scoped = std::mem::replace(&mut self.scoped, body.len());
+        if growing
+            && scoped != 0
+            && scoped <= body.len()
+            && body.is_char_boundary(scoped)
+            && !body[pull_request_links::rescan_from(body, scoped)..].contains(['#', '/'])
+        {
+            return false;
+        }
         let scope = pull_request_links::Scope::of(body, growing);
         if *self.state.scope == scope {
             return false;

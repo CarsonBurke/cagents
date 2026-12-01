@@ -123,8 +123,9 @@ pub struct Labels {
     watched: bool,
     /// The repositories in which the inspector's list says the conversation
     /// named each number, as its tool calls and their output did with
-    /// `gh pr view 339 -R owner/repo` or an address. A bare `#339` in the
-    /// chat may mean any of them.
+    /// `gh pr view 339 -R owner/repo` or an address, and the chat's own
+    /// repository where the conversation worked on that pull request. A bare
+    /// `#339` in the chat may mean any of them.
     numbered: Arc<Numbered>,
 }
 
@@ -135,10 +136,16 @@ pub(crate) struct Numbered(HashMap<u64, Box<[Repository]>>);
 
 impl Numbered {
     fn of_conversation(list: &ConversationPullRequests) -> Self {
+        let own = list.repository.as_ref().map(Repository::of);
         let mut numbered = HashMap::<u64, Vec<Repository>>::new();
         for row in &list.pull_requests {
-            let repositories = numbered.entry(row.number).or_default();
             let repository = Repository::of(&row.repository);
+            // The daemon reads every bare `#N` in prose as the chat's own, so
+            // one it only mentions there says nothing of what `#N` means.
+            if own.as_ref() == Some(&repository) && !row.relation.worked_on() {
+                continue;
+            }
+            let repositories = numbered.entry(row.number).or_default();
             if !repositories.contains(&repository) {
                 repositories.push(repository);
             }
@@ -588,13 +595,14 @@ impl Labels {
     /// The pull request `reference` means in a message of `scope`. A
     /// reference that names its repository means it there. A bare `#N`
     /// means the chat's repository's unless what the agent wrote points
-    /// elsewhere: the message, then the conversation's tool calls, naming
-    /// that number in one repository, which is then meant, or in several,
-    /// when none can be told. A message that names numbers in, or runs `gh`
-    /// against, other repositories but not this number leaves it meaning the
-    /// one other repository whose `#N` is known, and nothing otherwise. `None`
-    /// leaves the reference as written, which is better than another pull
-    /// request's title.
+    /// elsewhere: the message, then the conversation, naming that number in
+    /// one repository, which is then meant, or in several, when none can be
+    /// told. The conversation names it where its tool calls or their output
+    /// did, and in the chat's own repository where it worked on that pull
+    /// request. A message that names numbers in, or runs `gh`
+    /// against, other repositories but not this number leaves it ambiguous.
+    /// `None` leaves the reference as written, which is better than another
+    /// pull request's title.
     fn meant(&self, reference: &Reference, scope: &Scope) -> Option<Id> {
         if reference.repository.is_some() {
             return self.id(reference);
@@ -622,7 +630,6 @@ impl Labels {
             .numbered
             .get(number)
             .iter()
-            .filter(|repository| self.repository.as_ref() != Some(*repository))
             .map(|repository| Id {
                 repository: repository.clone(),
                 number,
@@ -631,20 +638,15 @@ impl Labels {
         if !elsewhere.is_empty() {
             return one(elsewhere);
         }
-        let mut repositories = scope.repositories.iter().filter_map(qualified);
-        let Some(first) = repositories.next() else {
-            return self.id(reference);
-        };
-        let mut others = std::iter::once(first)
-            .chain(repositories)
-            .filter(|id| self.repository.as_ref() != Some(&id.repository));
-        match (others.next(), others.next()) {
-            (None, _) => self.id(reference),
-            (Some(other), None) if scope.repositories.len() == 1 && self.fact(&other).is_some() => {
-                Some(other)
-            }
-            _ => None,
+        let elsewhere = scope
+            .repositories
+            .iter()
+            .filter_map(qualified)
+            .any(|id| self.repository.as_ref() != Some(&id.repository));
+        if elsewhere {
+            return None;
         }
+        self.id(reference)
     }
 
     /// The pull request `reference` names in a message of `scope`, and its
@@ -952,8 +954,9 @@ impl Scope {
         }
         for (at, _) in text.match_indices("github.com/") {
             let host_start = text[..at]
-                .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-')))
-                .map_or(0, |start| start + 1);
+                .char_indices()
+                .rfind(|&(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-')))
+                .map_or(0, |(start, ch)| start + ch.len_utf8());
             let path = &text[at + "github.com/".len()..];
             let path = match &text[host_start..at] {
                 "" | "www." => Some(path),
@@ -970,7 +973,8 @@ impl Scope {
                 scope.add(repository, number);
             }
         }
-        // `gh api repos/owner/repo/...` names its repository without a host.
+        // `gh api repos/owner/repo/...` names its repository without a host;
+        // without a number, only `gh`'s does, not a directory of that name.
         for (at, _) in text.match_indices("repos/") {
             let path = &text[at + "repos/".len()..];
             if text[..at]
@@ -978,6 +982,7 @@ impl Scope {
                 .next_back()
                 .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '('))
                 && let Some((repository, number, end)) = repository_path(path)
+                && (number.is_some() || runs_gh(text, at))
                 && settled(text.len() - path.len() + end)
             {
                 scope.add(repository, number);
@@ -992,16 +997,13 @@ impl Scope {
                     Some(_) if flag == "-R" => after,
                     _ => continue,
                 };
-                let line = &text[text[..at].rfind('\n').map_or(0, |start| start + 1)..at];
                 // Only `gh`'s flag: `ls -R src/app` names a directory.
-                if line
-                    .split_whitespace()
-                    .any(|word| word.trim_start_matches(['`', '$', '(']) == "gh")
-                    && text[..at]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '`' | '"' | '\''))
+                if text[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '`' | '"' | '\''))
                     && let Some((repository, end)) = selector(value)
+                    && runs_gh(text, at)
                     && settled(text.len() - value.len() + end)
                 {
                     scope.add(repository, None);
@@ -1041,19 +1043,31 @@ impl Scope {
     }
 
     /// The references by which what a bare `#number` may mean under this
-    /// scope is known: its number in each repository that could decide it.
+    /// scope is known: its number in each repository that names it.
     fn qualified(&self, number: u64) -> impl Iterator<Item = Reference> + '_ {
-        // A third repository leaves a bare number ambiguous whatever is
-        // known of it, unless the message names that number.
-        let all = (self.repositories.len() <= 2).then_some(self.repositories.iter());
-        self.numbering(number)
-            .chain(all.into_iter().flatten())
-            .map(move |repository| Reference {
-                repository: Some(repository.clone()),
-                number,
-            })
+        self.numbering(number).map(move |repository| Reference {
+            repository: Some(repository.clone()),
+            number,
+        })
     }
 }
+
+/// Whether the line of `text` before `at` runs `gh`, looking back no
+/// further than a command takes, so a long line of flags is never read
+/// whole for each.
+fn runs_gh(text: &str, at: usize) -> bool {
+    let mut start = at.saturating_sub(GH_COMMAND_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let before = &text[start..at];
+    before[before.rfind('\n').map_or(0, |start| start + 1)..]
+        .split_whitespace()
+        .any(|word| word.trim_start_matches(['`', '$', '(']) == "gh")
+}
+
+/// How far before a `-R` or an API path its `gh` is looked for.
+const GH_COMMAND_BYTES: usize = 200;
 
 /// The `owner/repo` that `path` starts with, as an address names it, the
 /// number of the pull request or issue it goes on to name, if any, and where
@@ -1355,6 +1369,24 @@ pub fn named(text: &str) -> Vec<Named> {
     }
     deduplicate(&mut named);
     named
+}
+
+/// Where to read again what a growing message names, once `text` has grown
+/// past `scoped` bytes: from the start of the two words before them, which a
+/// name still being written, or `-R` and its value, may span.
+pub(crate) fn rescan_from(text: &str, scoped: usize) -> usize {
+    let mut floor = scoped.saturating_sub(QUALIFIER_BYTES * 2);
+    while !text.is_char_boundary(floor) {
+        floor += 1;
+    }
+    let mut at = scoped;
+    for _ in 0..2 {
+        at = text[floor..at]
+            .trim_end()
+            .rfind(char::is_whitespace)
+            .map_or(floor, |found| floor + found);
+    }
+    at
 }
 
 /// Whether a bare number in `text` means another pull request in scope
@@ -2369,21 +2401,30 @@ mod tests {
                 "{source}: {plain}"
             );
         }
-        // One other repository, named by another of its numbers or as `gh`'s
-        // `-R`, is what a bare number means when that number is known there,
-        // and leaves it as written otherwise.
+        // Another repository named by another of its numbers, or as `gh`'s
+        // `-R` or API path, leaves a bare number ambiguous, however well the
+        // window knows that repository's pull request by it.
         for source in [
-            "octo/stats#5 led to #7, and #20 is older.",
-            "Ran `gh pr view 5 -R octo/stats`; #7 followed, and #20 is older.",
+            "octo/stats#5 led to #20.",
+            "Ran `gh pr view 5 -R octo/stats` before #20.",
+            "Ran `gh api repos/octo/stats/commits` before #20.",
         ] {
-            let plain = shown(source, with_elsewhere(None));
-            assert!(
-                plain.contains(
-                    "\u{2007}\u{2007}octo/\u{2060}stats#7\u{a0}Count co-authored commits"
-                ),
-                "{source}: {plain}"
-            );
-            assert!(plain.ends_with(", and #20 is older."), "{source}: {plain}");
+            let plain = shown(source, on_the_board());
+            assert!(plain.ends_with("#20."), "{source}: {plain}");
+            assert!(!plain.contains("Twenty"), "{source}: {plain}");
+        }
+        // A directory of that name is not a repository.
+        assert_eq!(
+            shown("See ~/src/ repos/octo/stats and #20.", fixture()),
+            format!("See ~/src/ repos/octo/stats and {OWN_20}.")
+        );
+        // Text before an address need not be ASCII.
+        for text in [
+            "参见github.com/octo/stats/pull/20 与 #20",
+            "（github.com/octo/stats/pull/20）#20",
+            "参见https://github.com/octo/stats/pull/20 #20",
+        ] {
+            let _ = Scope::of(text, false);
         }
     }
 
@@ -2408,6 +2449,26 @@ mod tests {
         assert_eq!(
             shown("As #21 says.", with_elsewhere(Some(None))),
             "As \u{2007}\u{2007}#21\u{a0}Trim sidebar row padding says."
+        );
+        // A pull request of the chat's own that the conversation worked on is
+        // as likely meant as the other repository's, so neither is shown.
+        let mut list = fixture_list();
+        list.pull_requests[0].relation = crate::work::Relation::Created;
+        list.pull_requests.push(row(
+            "octo",
+            "stats",
+            20,
+            Some(("Drop the author filter", PullRequestState::Merged, false)),
+        ));
+        assert_eq!(
+            shown("As #20's own caveats say.", fixture::of(&list)),
+            "As #20's own caveats say."
+        );
+        // One it worked on and nothing else names reads as its own.
+        list.pull_requests.pop();
+        assert_eq!(
+            shown("As #20 says.", fixture::of(&list)),
+            format!("As {OWN_20} says.")
         );
         // What the message itself names comes first.
         assert_eq!(
@@ -2447,11 +2508,6 @@ mod tests {
     #[test]
     fn a_bare_number_named_in_several_repositories_stays_as_written() {
         let labels = on_the_board;
-        // One other repository whose #20 is known decides it.
-        assert!(
-            shown("octo/stats#5 led to #20.", labels())
-                .contains("octo/\u{2060}stats#20\u{a0}Twenty in stats")
-        );
         for source in [
             "octo/stats#20 and Acme/Widgets#20 differ; #20 is the one.",
             "octo/stats#20 and acme/tools#20 differ; #20 is the one.",
@@ -2531,6 +2587,32 @@ mod tests {
     }
 
     #[test]
+    fn a_growing_message_reads_its_scope_again_only_when_it_may_have_changed() {
+        let labels = Arc::new(with_elsewhere(None));
+        let mut body = String::from("#20 retries, and");
+        let scope = Arc::new(Scope::of(&body, true));
+        let mut content = super::super::markdown::Content::parse_scoped(&body, labels, scope);
+        assert!(!content.rescope(&body, true));
+        // Words that cannot name a repository leave the scope as it was.
+        for word in [" then", " it", " stops"] {
+            body.push_str(word);
+            assert!(!content.rescope(&body, true));
+        }
+        assert!(content.scope().repositories.is_empty());
+        // A name split across appends counts once it has ended.
+        body.push_str(" octo/st");
+        assert!(!content.rescope(&body, true));
+        body.push_str("ats#5");
+        assert!(!content.rescope(&body, true), "not ended yet");
+        body.push_str(" led to it.");
+        assert!(content.rescope(&body, true));
+        assert_eq!(content.scope().repositories.len(), 1);
+        // Pathological lines of flags cost a bounded look back each.
+        let flags = "x -R a/b repos/a/b ".repeat(20_000) + "#1";
+        assert!(Scope::of(&flags, false).repositories.is_empty());
+    }
+
+    #[test]
     fn a_bare_number_relabels_when_what_it_may_mean_elsewhere_changes() {
         let bare = Named::Reference(Reference {
             repository: None,
@@ -2544,10 +2626,12 @@ mod tests {
         assert!(known_there.reads_alike(&known_there, &bare));
         // What the message names it in, its links name too.
         assert!(
-            named("octo/stats#5 led to #20.").contains(&Named::Reference(Reference {
-                repository: Some(("octo".into(), "stats".into())),
-                number: 20,
-            }))
+            named("https://github.com/octo/stats/pull/20 led to #20.").contains(&Named::Reference(
+                Reference {
+                    repository: Some(("octo".into(), "stats".into())),
+                    number: 20,
+                }
+            ))
         );
         // Find reads it as shown.
         assert_eq!(
@@ -2673,19 +2757,16 @@ mod tests {
                 number,
             })
         };
-        // A bare number names too what it may mean in the one other
-        // repository the message names.
+        // A bare number names too what it may mean in a repository the
+        // message names it in.
         let tools = Some(("acme", "tools"));
         assert_eq!(
             named("Fixed #20 and acme/tools#4 in `#7`; see #20 again, ##8 and #20abc."),
             [
-                reference(tools, 20),
                 reference(None, 20),
                 reference(tools, 4),
                 reference(None, 4),
-                reference(tools, 7),
                 reference(None, 7),
-                reference(tools, 8),
                 reference(None, 8),
             ]
         );
