@@ -16123,7 +16123,8 @@ impl Cagents {
         let popup_in_window = self.chrome_ui.open_popup().is_some() && !chrome_popup::surfaces();
         let overlay_in_window = (self.palette.is_open() || self.chrome_ui.is_renaming())
             && !self.window_overlay_is_surface();
-        let modal_in_window = self.window_layer_open() && !self.modal_is_surface();
+        let modal_in_window = self.window_layer_open()
+            && (!self.modal_is_surface() || self.switcher_awaits_surface());
         modal_in_window
             || overlay_in_window
             || popup_in_window

@@ -27,8 +27,9 @@
 //! The switcher is held for moments at a time, often less than the
 //! compositor takes to open a surface, so it is shown from the first frame.
 //! With no page in view to keep, the window draws it, as it always did.
-//! With one, the window draws it until its surface is up and then keeps
-//! only what stops keys and presses reaching the panes beneath.
+//! With one, the window draws it, hiding the pages as it did, until its
+//! surface is up; then the pages come back, dimmed, under the surface, and
+//! the window keeps only what stops keys and presses reaching the panes.
 
 use super::chrome_ui::Popup;
 use super::*;
@@ -90,10 +91,12 @@ pub(super) struct State {
     /// the keyboard back without its draft being selected to be typed over.
     overlay_was_shown: bool,
     /// The open dialog's surface couldn't be shown, or the compositor
-    /// closed it, or the workspace switcher opened with no page in view to
-    /// keep, so until neither is open they are drawn in the window, hiding
-    /// pages as they did.
+    /// closed it, so until no dialog is open they are drawn in the window,
+    /// hiding pages as they did.
     modal_in_window: bool,
+    /// The workspace switcher opened with no browser page in view to keep,
+    /// so for its hold the window draws it, as it always did.
+    switcher_in_window: bool,
 }
 
 struct Shown {
@@ -267,7 +270,7 @@ impl Cagents {
             return Some(SwitcherInWindow::Drawn);
         }
         let surface_up = !self.modal_is_open()
-            && !self.chrome_popup.modal_in_window
+            && self.modal_is_surface()
             && self
                 .chrome_popup
                 .shown
@@ -326,7 +329,19 @@ impl Cagents {
     /// Whether dialogs and the workspace switcher are drawn as surfaces of
     /// their own, so the pages under them stay in view.
     pub(super) fn modal_is_surface(&self) -> bool {
-        surfaces() && !self.chrome_popup.modal_in_window
+        surfaces()
+            && !self.chrome_popup.modal_in_window
+            && !(self.chrome_popup.switcher_in_window && !self.modal_is_open())
+    }
+
+    /// Whether the window draws the workspace switcher in full while its
+    /// surface opens. Pages are hidden meanwhile, as a page would draw over
+    /// the panel's middle; a hold shorter than the surface takes to open
+    /// looks as it did before the switcher had one.
+    pub(super) fn switcher_awaits_surface(&self) -> bool {
+        !self.modal_is_open()
+            && self.modal_is_surface()
+            && self.switcher_in_window() == Some(SwitcherInWindow::Kept)
     }
 
     /// The window's size in its surface pixels, which a dialog's surface
@@ -499,11 +514,6 @@ impl Cagents {
     /// it goes back to its opener, as Escape sends it. An overlay, which
     /// the reader is typing into, is drawn in the window instead.
     fn give_up_chrome_popup(&mut self, shows: Shows) -> Task<Message> {
-        let opened = self
-            .chrome_popup
-            .shown
-            .as_ref()
-            .is_some_and(|shown| shown.shows == shows && shown.opened);
         let moved_focus = self
             .chrome_popup
             .shown
@@ -533,9 +543,6 @@ impl Cagents {
                     "the dialog's or switcher's surface isn't shown; drawing it in the window"
                 );
                 self.chrome_popup.modal_in_window = true;
-                if !opened && !self.modal_is_open() {
-                    self.trace_workspace_switcher_shown();
-                }
                 let refocus = moved_focus.map_or_else(Task::none, |control| {
                     iced::widget::operation::focus(control).map(cosmic::Action::App)
                 });
@@ -685,6 +692,9 @@ impl Cagents {
             .shown
             .as_ref()
             .filter(|shown| shown.shows == Shows::Modal);
+        if !self.workspace_switcher_open() {
+            self.chrome_popup.switcher_in_window = false;
+        }
         // The switcher, opening with no page in view, is drawn in the window
         // for its hold.
         if modal
@@ -693,7 +703,7 @@ impl Cagents {
             && self.modal_is_surface()
             && !self.workspace_switcher_takes_surface()
         {
-            self.chrome_popup.modal_in_window = true;
+            self.chrome_popup.switcher_in_window = true;
         }
         if modal && self.modal_is_surface() {
             // A dialog takes the place of the popup or overlay open with
@@ -813,12 +823,18 @@ impl Cagents {
                 self.chrome_popup.overlay_was_shown = true;
                 refocus
             }
-            // Whatever has the focus now is in the window's copy, the one
-            // place it can be: the surface's copy has had none yet. The
-            // switcher's list is scrolled where the window's was.
+            // Whatever has the focus now is in a dialog's copy in the
+            // window, the one place it can be: the surface's copy has had
+            // none yet. The switcher has no control to focus; its list is
+            // scrolled where the window's was.
             Shows::Modal => {
-                if !self.modal_is_open() {
-                    self.trace_workspace_switcher_shown();
+                if let Some(since) = self.chrome_ui.workspace_preview_since
+                    && !self.modal_is_open()
+                {
+                    crate::performance::ui_trace::latency_to_next_frame(
+                        "workspace switcher surface opened",
+                        since,
+                    );
                 }
                 Task::batch([
                     crate::ui_controls::focused_control()
@@ -1148,8 +1164,10 @@ mod tests {
         assert!(app.chrome_popup.shown.is_none());
     }
 
-    /// The workspace switcher is a surface over the window, as a dialog is,
-    /// which leaves the pages in view, and goes once the hold ends.
+    /// Over a page, the workspace switcher is a surface over the window, as
+    /// a dialog is, which leaves the pages in view, and goes once the hold
+    /// ends. Until that surface is up, the window draws it in full and
+    /// hides the pages, which would draw over it.
     #[test]
     fn the_workspace_switcher_is_a_surface_over_the_window() {
         let _surfaces = WithSurfaces::over_a_page();
@@ -1163,13 +1181,15 @@ mod tests {
         let (shows, surface) = shown_surface(&app).expect("the switcher's surface");
         assert_eq!(shows, Shows::Modal);
         assert!(app.window_layer_open() && !app.modal_is_open());
-        assert!(!app.pane_page_covered(card), "the page stays in view");
         assert_eq!(
             app.switcher_in_window(),
             Some(SwitcherInWindow::Kept),
             "the window draws it until the surface is up"
         );
+        // A hidden page takes no input either.
+        assert!(app.pane_page_covered(card), "over the pages, which hide");
         drop(app.chrome_popup_surface_opened(surface));
+        assert!(!app.pane_page_covered(card), "the page is back in view");
         drop(app.update_chrome_popup(Action::ModalFocused(surface, None)));
         assert!(app.chrome_popup.shown.as_ref().unwrap().focus_moved);
         assert_eq!(
@@ -1221,12 +1241,35 @@ mod tests {
         );
     }
 
+    /// A dialog opening over a switcher the window draws still gets its
+    /// own surface, and outlasting the hold leaves it as it is.
+    #[test]
+    fn a_dialog_over_a_switcher_in_the_window_is_a_surface() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.window_width = 1600.0;
+        app.window_height = 1000.0;
+        app.cycle_right();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert!(shown_surface(&app).is_none());
+        open_dialog(&mut app, true);
+        let (shows, dialog) = shown_surface(&app).expect("the dialog's surface");
+        assert_eq!(shows, Shows::Modal);
+        assert!(app.modal_is_surface());
+        app.cancel_workspace_preview();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        assert_eq!(shown_surface(&app), Some((Shows::Modal, dialog)));
+        assert!(app.modal_is_surface());
+    }
+
     /// A switcher whose surface the compositor closes after it opened is
-    /// drawn in the window again for the rest of the hold.
+    /// drawn in the window again for the rest of the hold, over the pages,
+    /// which hide.
     #[test]
     fn a_switcher_whose_surface_closes_is_drawn_in_the_window_again() {
         let _surfaces = WithSurfaces::over_a_page();
-        let mut app = crate::app::tests::workspace_switcher_test_app(20);
+        let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(20);
         app.core.set_main_window_id(Some(window::Id::unique()));
         app.window_width = 1600.0;
         app.window_height = 1000.0;
@@ -1239,6 +1282,8 @@ mod tests {
         assert!(shown_surface(&app).is_none());
         assert_eq!(app.switcher_in_window(), Some(SwitcherInWindow::Kept));
         assert!(app.workspace_switcher_open(), "the hold goes on");
+        assert!(!app.modal_is_surface());
+        assert!(app.pane_page_covered(app.workspace.focused().expect("a pane")));
     }
 
     /// Letting go of Alt while the switcher's surface is up opens the
