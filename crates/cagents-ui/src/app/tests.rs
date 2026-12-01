@@ -7360,7 +7360,7 @@ fn alt_tab_previews_workspace_history_and_commits_only_a_choice() {
 
 impl Cagents {
     /// One step right through the workspace switcher with Alt held.
-    fn cycle_right(&mut self) {
+    pub(super) fn cycle_right(&mut self) {
         drop(self.cycle_workspace(
             crate::workspace::FocusDirection::Right,
             keyboard::Modifiers::ALT,

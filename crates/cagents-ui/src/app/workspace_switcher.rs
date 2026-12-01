@@ -523,6 +523,25 @@ impl Cagents {
             && scroll + view - (top + ROW_HEIGHT) >= fade(content - scroll - view)
     }
 
+    /// Whether the switcher is held open, and so drawn.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn workspace_switcher_open(&self) -> bool {
+        self.chrome_ui.workspace_preview_since.is_some()
+            && self.workspace_switcher_selection().is_some()
+    }
+
+    /// Scrolls the list back to the selection, as a surface of its own
+    /// opening shows it from its top. Its first frame may already have
+    /// reported that top as the list's scroll, so this keeps the selected
+    /// row in view rather than trusting the offset alone.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn restore_workspace_switcher_scroll(&mut self) -> Task<Message> {
+        if !self.workspace_switcher_open() {
+            return Task::none();
+        }
+        self.reveal_workspace_selection()
+    }
+
     pub(super) fn workspace_switcher_selection(&self) -> Option<WorkspaceDestination> {
         self.chrome_ui
             .workspace_preview

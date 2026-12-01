@@ -3308,7 +3308,7 @@ impl Cagents {
                 anchor,
                 // A dialog's surface takes the popup's place while it is
                 // open; the popup is placed again once it closes.
-                (open && !self.modal_is_open()).then(|| {
+                (open && !self.window_layer_open()).then(|| {
                     Box::new(move |at| {
                         Message::ChromePopup(super::chrome_popup::Action::Placed(
                             super::chrome_popup::Shows::Popup(popup),
