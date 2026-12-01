@@ -1069,7 +1069,7 @@ impl Client {
                 card.events
                     .semantic(BrowserEvent::ContextMenu(super::ContextMenu {
                         id,
-                        at: menu_point(&card.placement, card.restore.scale_factor, x, y),
+                        at: menu_point(&card.placement, x, y),
                         link: address(link),
                         image: address(image),
                         selection,
@@ -1334,28 +1334,36 @@ fn attach(text: String) -> std::io::Result<(String, Vec<OwnedFd>)> {
 }
 
 /// Where a point `x`, `y` of a pane's view, in physical pixels, is in the
-/// window, in logical pixels: within the part of the view shown, so a menu
-/// asked for at its edge opens beside what the person sees.
-fn menu_point(placement: &SurfacePlacement, scale: f32, x: u32, y: u32) -> (f32, f32) {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    let along = |point: u32, source: u32, logical: i32, extent: i32| {
-        let offset = (point as f32 - source as f32) / scale;
-        logical as f32 + offset.clamp(0.0, extent.max(0) as f32)
+/// window's surface, in its logical pixels, which are what an xdg popup is
+/// placed in: within the part of the view shown, so a menu asked for at its
+/// edge opens beside what the person sees.
+///
+/// The placement itself relates the view's physical pixels to the surface's
+/// logical ones. The view's scale factor would not: it also carries the
+/// interface scale, which the surface's logical pixels already include.
+fn menu_point(placement: &SurfacePlacement, x: u32, y: u32) -> (f32, f32) {
+    let along = |point: u32, source: u32, source_extent: u32, logical: i32, extent: i32| {
+        let extent = extent.max(0) as f32;
+        let per_pixel = if source_extent > 0 {
+            extent / source_extent as f32
+        } else {
+            1.0
+        };
+        let offset = (point as f32 - source as f32) * per_pixel;
+        logical as f32 + offset.clamp(0.0, extent)
     };
     (
         along(
             x,
             placement.source_x,
+            placement.source_width,
             placement.logical_x,
             placement.logical_width,
         ),
         along(
             y,
             placement.source_y,
+            placement.source_height,
             placement.logical_y,
             placement.logical_height,
         ),
@@ -1403,9 +1411,29 @@ mod tests {
             source_width: 1600,
             source_height: 1200,
         };
-        assert_eq!(super::menu_point(&placement, 2.0, 200, 350), (400.0, 180.0));
+        assert_eq!(super::menu_point(&placement, 200, 350), (400.0, 180.0));
         // A point scrolled out of what is shown opens at its edge.
-        assert_eq!(super::menu_point(&placement, 2.0, 4000, 0), (1100.0, 80.0));
+        assert_eq!(super::menu_point(&placement, 4000, 0), (1100.0, 80.0));
+    }
+
+    #[test]
+    fn a_menu_opens_where_the_page_was_clicked_at_an_interface_scale() {
+        // A display at scale 1 with the interface at 1.5: the view's scale
+        // factor is 1.5, but its physical pixels are the surface's logical
+        // pixels, which the interface scale already enlarged the pane to.
+        let interface_scale = 1.5_f32;
+        let (left, top, width, height) = (200.0, 40.0, 600.0, 400.0);
+        let placement = super::SurfacePlacement {
+            logical_x: (left * interface_scale) as i32,
+            logical_y: (top * interface_scale) as i32,
+            logical_width: (width * interface_scale) as i32,
+            logical_height: (height * interface_scale) as i32,
+            source_x: 0,
+            source_y: 0,
+            source_width: (width * interface_scale) as u32,
+            source_height: (height * interface_scale) as u32,
+        };
+        assert_eq!(super::menu_point(&placement, 300, 150), (600.0, 210.0));
     }
 
     use super::*;

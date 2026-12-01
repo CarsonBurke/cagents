@@ -1919,6 +1919,11 @@ fn menu_work(
     let Some(Menu { frame, .. }) = menu.take() else {
         return (MenuWork::Nothing, None);
     };
+    // An agent's pane does nothing the person chose from a menu: it offers
+    // none, and one opened before the agent took it over is spent.
+    if driven {
+        return (MenuWork::Nothing, None);
+    }
     let key = match command {
         MenuCommand::Dismiss => return (MenuWork::Nothing, None),
         MenuCommand::SelectAll => return (MenuWork::SelectAll, Some(frame)),
@@ -1926,9 +1931,6 @@ fn menu_work(
         MenuCommand::Cut => ClipboardKey::Cut,
         MenuCommand::Paste => ClipboardKey::Paste,
     };
-    if driven {
-        return (MenuWork::Nothing, None);
-    }
     let work = if guarded(&frame) {
         MenuWork::Guarded(key)
     } else {
@@ -1947,23 +1949,28 @@ fn context_menu_command(pane: PaneId, id: u64, command: MenuCommand) {
         let (work, frame) = menu_work(&mut state.menu, id, command, state.driven, |frame| {
             guarded.contains(frame)
         });
-        if work == MenuWork::Guarded(ClipboardKey::Paste) {
-            // The renderer pastes only after a paste key.
-            forget_old_paste_keys(&mut state.paste_keys);
-            state.paste_keys.push_back(Instant::now());
-        }
-        if work != MenuWork::Nothing {
-            // Choosing from the menu is the person's press in the pane.
-            state.last_press = Some(Instant::now());
-        }
         Some((work, frame?))
     });
-    let Some((work, frame)) = work else { return };
+    let Some((work, frame)) = work.filter(|(work, _)| *work != MenuWork::Nothing) else {
+        return;
+    };
     let Some(frame) = browser(pane)
         .and_then(|browser| browser.frame_by_identifier(Some(&CefString::from(frame.as_str()))))
     else {
         return;
     };
+    // Choosing from the menu is the person's press in the pane, and a paste
+    // chosen from it is a paste key the renderer pastes after; neither is
+    // left behind for a frame that is gone.
+    with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        if work == MenuWork::Guarded(ClipboardKey::Paste) {
+            forget_old_paste_keys(&mut state.paste_keys);
+            state.paste_keys.push_back(Instant::now());
+        }
+        state.last_press = Some(Instant::now());
+        Some(())
+    });
     match work {
         MenuWork::Nothing => {}
         MenuWork::SelectAll => frame.select_all(),
@@ -2787,12 +2794,18 @@ mod tests {
     }
 
     #[test]
-    fn a_driven_pane_never_reaches_the_clipboard_from_a_menu() {
-        for command in [MenuCommand::Copy, MenuCommand::Cut, MenuCommand::Paste] {
+    fn a_driven_pane_does_nothing_chosen_from_a_menu() {
+        for command in [
+            MenuCommand::Copy,
+            MenuCommand::Cut,
+            MenuCommand::Paste,
+            MenuCommand::SelectAll,
+        ] {
             for guarded in [true, false] {
                 let mut current = menu(2);
                 let work = menu_work(&mut current, 2, command, true, |_| guarded);
                 assert_eq!(work, (MenuWork::Nothing, None), "{command:?}");
+                assert!(current.is_none(), "the menu is spent");
             }
         }
     }

@@ -16,7 +16,13 @@ use crate::browser::{ContextMenu, ContextMenuCommand};
 use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{
     Anchor, Gravity,
 };
-use cosmic::iced::runtime::platform_specific::wayland::popup::{SctkPopupSettings, SctkPositioner};
+use cosmic::iced::runtime::platform_specific::{
+    self,
+    wayland::{
+        self as wayland_platform,
+        popup::{self as wayland_popup, SctkPopupSettings, SctkPositioner},
+    },
+};
 
 /// What the person can choose from a page's context menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,14 +86,14 @@ pub(super) enum Row {
 /// the page itself. Opening the page in the system browser ends every menu.
 pub(super) fn rows(menu: &ContextMenu, can_go_back: bool, can_go_forward: bool) -> Vec<Row> {
     let mut groups: Vec<Vec<Row>> = Vec::new();
-    if menu.link.is_some() {
+    if openable(menu.link.as_ref()).is_some() {
         groups.push(vec![
             Row::Entry(Entry::OpenLink, true),
             Row::Entry(Entry::OpenLinkInSystem, true),
             Row::Entry(Entry::CopyLink, true),
         ]);
     }
-    if menu.image.is_some() {
+    if openable(menu.image.as_ref()).is_some() {
         groups.push(vec![
             Row::Entry(Entry::OpenImage, true),
             Row::Entry(Entry::CopyImage, true),
@@ -126,6 +132,13 @@ pub(super) fn rows(menu: &ContextMenu, can_go_back: bool, can_go_forward: bool) 
     rows
 }
 
+/// `url`, if it is an address a pane or the system browser opens as a page:
+/// a web or file address, and not a script, a blob only its page can read,
+/// or an address for another application, such as a mail link.
+fn openable(url: Option<&Url>) -> Option<&Url> {
+    url.filter(|url| matches!(url.scheme(), "http" | "https" | "file"))
+}
+
 /// The row the keyboard moves to from `from` by `step` rows, skipping
 /// dividers and rows that can't be chosen, wrapping at either end; the
 /// first or last such row when nothing is highlighted yet.
@@ -145,6 +158,29 @@ pub(super) fn step(rows: &[Row], from: Option<usize>, step: isize) -> Option<usi
     Some(choosable[next])
 }
 
+/// Where a menu opened at `at`, in the window's surface pixels, goes: below
+/// and after the point, slid and then flipped to stay on the output, as a
+/// native menu opened near its edge is. `size`, when given, is the size it
+/// opens at; repositioned, it keeps the size it took.
+fn positioner(at: (f32, f32), size: Option<(u32, u32)>) -> SctkPositioner {
+    SctkPositioner {
+        size,
+        anchor_rect: iced::Rectangle {
+            x: at.0.round() as i32,
+            y: at.1.round() as i32,
+            width: 1,
+            height: 1,
+        },
+        anchor: Anchor::TopLeft,
+        gravity: Gravity::BottomRight,
+        // Slide, then flip.
+        constraint_adjustment: 15,
+        offset: (0, 0),
+        reactive: true,
+        ..Default::default()
+    }
+}
+
 /// A menu open over a page.
 pub(super) struct Open {
     card: CardId,
@@ -152,6 +188,12 @@ pub(super) struct Open {
     menu: ContextMenu,
     rows: Vec<Row>,
     highlight: Option<usize>,
+    /// The interface scale and the strip's scroll the menu was placed at,
+    /// and the scroll it was last placed for: the strip scrolling the page
+    /// moves the menu with it.
+    ui_scale: f32,
+    camera: f32,
+    placed_for: f32,
 }
 
 #[derive(Default)]
@@ -165,6 +207,8 @@ pub enum Action {
     Choose(usize),
     /// The pointer came over the row at this index.
     Highlight(usize),
+    /// The pointer left the row at this index.
+    Unhighlight(usize),
     /// The menu closed with nothing chosen.
     Dismiss,
 }
@@ -190,47 +234,34 @@ impl Cagents {
         };
         let (can_go_back, can_go_forward) = self.browser_menu_history(card);
         let rows = rows(&menu, can_go_back, can_go_forward);
+        // The popup takes the size its rows lay out at; it opens at this
+        // estimate of it, in the window's surface pixels, which the
+        // interface scale enlarges the menu's own pixels to.
         let size = crate::ui_controls::menu_frame_size(&self.browser_menu_items(&rows, None));
+        let scale = self.settings.ui_scale;
+        let size = (
+            (size.width * scale).ceil() as u32,
+            (size.height * scale).ceil() as u32,
+        );
         let popup = window::Id::unique();
-        let (x, y) = menu.at;
+        let at = menu.at;
+        let camera = self.workspace.camera().offset();
         self.browser_menu.open = Some(Open {
             card,
             popup,
             menu,
             rows,
             highlight: None,
+            ui_scale: scale,
+            camera,
+            placed_for: camera,
         });
-        // The popup is sized in the window's surface pixels, which the
-        // interface scale enlarges the menu's own pixels to.
-        let scale = self.settings.ui_scale;
-        let width = (size.width * scale).ceil() as u32;
-        let height = (size.height * scale).ceil() as u32;
         let action = cosmic::surface::action::app_popup::<Cagents>(
             |_| Default::default(),
             move |_| SctkPopupSettings {
                 parent,
                 id: popup,
-                positioner: SctkPositioner {
-                    size: Some((width, height)),
-                    size_limits: cosmic::iced::Limits::NONE
-                        .min_width(1.0)
-                        .min_height(1.0)
-                        .max_width(width as f32)
-                        .max_height(height as f32),
-                    anchor_rect: iced::Rectangle {
-                        x: x.round() as i32,
-                        y: y.round() as i32,
-                        width: 1,
-                        height: 1,
-                    },
-                    anchor: Anchor::TopLeft,
-                    gravity: Gravity::BottomRight,
-                    // Slide, then flip, to stay on the output, as a native
-                    // menu opened near its edge does.
-                    constraint_adjustment: 15,
-                    offset: (0, 0),
-                    reactive: true,
-                },
+                positioner: positioner(at, Some(size)),
                 parent_size: None,
                 grab: false,
                 close_with_children: true,
@@ -272,8 +303,11 @@ impl Cagents {
                     entry.label(),
                     entry.hint(),
                     enabled.then_some(Message::BrowserMenu(Action::Choose(index))),
-                    highlight == Some(index),
-                    enabled.then_some(Message::BrowserMenu(Action::Highlight(index))),
+                    enabled.then(|| crate::ui_controls::Steer {
+                        highlighted: highlight == Some(index),
+                        on_enter: Message::BrowserMenu(Action::Highlight(index)),
+                        on_exit: Message::BrowserMenu(Action::Unhighlight(index)),
+                    }),
                 ),
             })
             .collect()
@@ -341,20 +375,46 @@ impl Cagents {
 
     /// After an update's `task`, closes the menu once its page is no longer
     /// the person's to act on: its pane closed, a dialog or inspector
-    /// covered it, a document replaced it or its agent took it back.
+    /// covered it, a document replaced it or its agent took it back; or once
+    /// the interface scale changed what the menu was placed in. The strip
+    /// scrolling moves the menu with its page.
     pub(super) fn reconcile_browser_menu(&mut self, task: Task<Message>) -> Task<Message> {
-        let Some(card) = self.browser_menu.open.as_ref().map(|open| open.card) else {
+        let Some(open) = self.browser_menu.open.as_ref() else {
             return task;
         };
+        let card = open.card;
         let stands = matches!(
             self.cards.get(&card),
             Some(CardRuntime::Browser(browser)) if !browser.driven && browser.document.is_none()
-        ) && !self.pane_content_inputs_blocked(card);
-        if stands {
-            task
-        } else {
-            Task::batch([task, self.close_browser_menu(ContextMenuCommand::Dismiss)])
+        ) && !self.pane_content_inputs_blocked(card)
+            && open.ui_scale == self.settings.ui_scale;
+        if !stands {
+            return Task::batch([task, self.close_browser_menu(ContextMenuCommand::Dismiss)]);
         }
+        let camera = self.workspace.camera().offset();
+        let Some(open) = self
+            .browser_menu
+            .open
+            .as_mut()
+            .filter(|open| open.placed_for != camera)
+        else {
+            return task;
+        };
+        open.placed_for = camera;
+        let at = (
+            open.menu.at.0 - (camera - open.camera) * open.ui_scale,
+            open.menu.at.1,
+        );
+        let reposition = wayland_popup::Action::Reposition {
+            id: open.popup,
+            positioner: positioner(at, None),
+        };
+        Task::batch([
+            task,
+            cosmic::iced::runtime::task::effect(cosmic::iced::runtime::Action::PlatformSpecific(
+                platform_specific::Action::Wayland(wayland_platform::Action::Popup(reposition)),
+            )),
+        ])
     }
 
     /// A new document came to `card`'s page, so its menu no longer stands
@@ -367,15 +427,17 @@ impl Cagents {
         }
     }
 
-    /// Steers the open menu with `event`: the arrows, Home and End move the
-    /// highlight, Enter or Space chooses it, and Escape closes the menu.
-    /// `None` when no menu is open; every other key does nothing while one
-    /// is, as in a native menu.
+    /// Steers the open menu with a key press `event`: the arrows, Home and
+    /// End move the highlight, Enter or Space chooses it, and Escape closes
+    /// the menu. Every other press does nothing while it is open, as in a
+    /// native menu. `None` when no menu is open, and for anything but a
+    /// press: a key let go of, such as a modifier held as the menu opened,
+    /// is let go of for the window as ever.
     pub(super) fn browser_menu_key(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
         use keyboard::key::Named;
         let open = self.browser_menu.open.as_mut()?;
         let keyboard::Event::KeyPressed { key, .. } = event else {
-            return matches!(event, keyboard::Event::KeyReleased { .. }).then(Task::none);
+            return None;
         };
         let moved = match key {
             keyboard::Key::Named(Named::ArrowDown) => step(&open.rows, open.highlight, 1),
@@ -413,6 +475,17 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Action::Unhighlight(index) => {
+                if let Some(open) = self
+                    .browser_menu
+                    .open
+                    .as_mut()
+                    .filter(|open| open.highlight == Some(index))
+                {
+                    open.highlight = None;
+                }
+                Task::none()
+            }
             Action::Dismiss => self.close_browser_menu(ContextMenuCommand::Dismiss),
             Action::Choose(index) => {
                 let Some(open) = &self.browser_menu.open else {
@@ -422,7 +495,10 @@ impl Cagents {
                     return Task::none();
                 };
                 let card = open.card;
-                let (link, image) = (open.menu.link.clone(), open.menu.image.clone());
+                let (link, image) = (
+                    openable(open.menu.link.as_ref()).cloned(),
+                    openable(open.menu.image.as_ref()).cloned(),
+                );
                 let page_command = match entry {
                     Entry::Cut => ContextMenuCommand::Cut,
                     Entry::Copy => ContextMenuCommand::Copy,
@@ -598,5 +674,207 @@ mod tests {
         assert_eq!(step(&rows, Some(4), 1), Some(1), "wraps past dimmed Back");
         assert_eq!(step(&rows, None, -1), Some(4));
         assert_eq!(step(&rows, Some(1), -1), Some(4));
+    }
+
+    /// The test application with its focused pane a page, and the window
+    /// a menu opens over.
+    fn app_with_page() -> (Cagents, CardId) {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        let card = app.workspace.focused().unwrap();
+        let page = Url::parse("https://example.test/").unwrap();
+        app.cards.insert(
+            card,
+            CardRuntime::Browser(Box::new(BrowserRuntime {
+                handle: crate::browser::BrowserHandle::fixture(),
+                ime: None,
+                lifecycle: BrowserLifecycle::Visible,
+                address: BrowserAddress::location(&page),
+                address_focused: false,
+                address_error: false,
+                cursor: None,
+                progress_phase: 0.0,
+                load_state: None,
+                document: None,
+                profile: None,
+                driven: false,
+                agent_connected: false,
+            })),
+        );
+        (app, card)
+    }
+
+    fn answers(app: &Cagents, card: CardId) -> Vec<(u64, ContextMenuCommand)> {
+        match app.cards.get(&card) {
+            Some(CardRuntime::Browser(browser)) => browser.handle.sent_context_menu_answers(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn open_id(app: &Cagents) -> Option<u64> {
+        app.browser_menu.open.as_ref().map(|open| open.menu.id)
+    }
+
+    fn press(key: keyboard::Key) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }
+    }
+
+    fn named(named: keyboard::key::Named) -> keyboard::Event {
+        press(keyboard::Key::Named(named))
+    }
+
+    #[test]
+    fn a_new_menu_takes_the_place_of_the_open_one_which_its_page_hears_dismissed() {
+        let (mut app, card) = app_with_page();
+        drop(app.open_browser_menu(card, menu()));
+        assert_eq!(open_id(&app), Some(1));
+        drop(app.open_browser_menu(card, ContextMenu { id: 2, ..menu() }));
+        assert_eq!(open_id(&app), Some(2));
+        assert_eq!(answers(&app, card), [(1, ContextMenuCommand::Dismiss)]);
+    }
+
+    #[test]
+    fn a_page_no_longer_the_persons_closes_its_menu() {
+        let changes: [(&str, fn(&mut Cagents, CardId)); 3] = [
+            ("its agent took it back", |app, card| {
+                if let Some(CardRuntime::Browser(browser)) = app.cards.get_mut(&card) {
+                    browser.driven = true;
+                }
+            }),
+            ("the interface scale changed", |app, _| {
+                app.settings.ui_scale += 0.25;
+            }),
+            ("nothing", |_, _| {}),
+        ];
+        for (change, apply) in changes {
+            let (mut app, card) = app_with_page();
+            drop(app.open_browser_menu(card, menu()));
+            apply(&mut app, card);
+            drop(app.reconcile_browser_menu(Task::none()));
+            let closed = change != "nothing";
+            assert_eq!(open_id(&app).is_none(), closed, "{change}");
+            assert_eq!(
+                answers(&app, card),
+                if closed {
+                    vec![(1, ContextMenuCommand::Dismiss)]
+                } else {
+                    Vec::new()
+                },
+                "{change}"
+            );
+        }
+        // Its pane closing takes the menu with it.
+        let (mut app, card) = app_with_page();
+        drop(app.open_browser_menu(card, menu()));
+        app.cards.remove(&card);
+        drop(app.reconcile_browser_menu(Task::none()));
+        assert_eq!(open_id(&app), None);
+    }
+
+    #[test]
+    fn only_the_open_menus_surface_closing_closes_it() {
+        let (mut app, card) = app_with_page();
+        drop(app.open_browser_menu(card, menu()));
+        assert!(!app.browser_menu_surface_closed(window::Id::unique()));
+        assert_eq!(open_id(&app), Some(1));
+        let popup = app.browser_menu.open.as_ref().unwrap().popup;
+        assert!(app.browser_menu_surface_closed(popup));
+        assert_eq!(open_id(&app), None);
+        assert_eq!(answers(&app, card), [(1, ContextMenuCommand::Dismiss)]);
+    }
+
+    #[test]
+    fn the_keyboard_chooses_from_the_menu_and_lets_go_of_keys_as_ever() {
+        use keyboard::key::Named;
+        let field = ContextMenu {
+            editable: true,
+            ..menu()
+        };
+        let (mut app, card) = app_with_page();
+        drop(app.open_browser_menu(card, field.clone()));
+        // Cut and Copy are dimmed: Down comes to Paste.
+        assert!(app.browser_menu_key(&named(Named::ArrowDown)).is_some());
+        assert!(
+            app.browser_menu_key(&press(keyboard::Key::Character("a".into())))
+                .is_some(),
+            "another key does nothing while the menu is open"
+        );
+        let release = keyboard::Event::KeyReleased {
+            key: keyboard::Key::Named(Named::Shift),
+            modified_key: keyboard::Key::Named(Named::Shift),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ShiftLeft),
+            location: keyboard::Location::Left,
+            modifiers: keyboard::Modifiers::empty(),
+        };
+        assert!(
+            app.browser_menu_key(&release).is_none(),
+            "a key let go of is the window's"
+        );
+        drop(app.browser_menu_key(&named(Named::Enter)));
+        assert_eq!(open_id(&app), None);
+        assert_eq!(answers(&app, card), [(1, ContextMenuCommand::Paste)]);
+        assert!(app.browser_menu_key(&named(Named::Escape)).is_none());
+
+        drop(app.open_browser_menu(card, ContextMenu { id: 2, ..field }));
+        drop(app.browser_menu_key(&named(Named::Escape)));
+        assert_eq!(open_id(&app), None);
+        assert_eq!(answers(&app, card), [(2, ContextMenuCommand::Dismiss)]);
+    }
+
+    #[test]
+    fn the_pointer_leaving_a_row_takes_its_highlight_and_no_other() {
+        let (mut app, card) = app_with_page();
+        drop(app.open_browser_menu(card, menu()));
+        let highlight = |app: &Cagents| app.browser_menu.open.as_ref().unwrap().highlight;
+        drop(app.update_browser_menu(Action::Highlight(2)));
+        drop(app.update_browser_menu(Action::Unhighlight(1)));
+        assert_eq!(highlight(&app), Some(2));
+        drop(app.update_browser_menu(Action::Unhighlight(2)));
+        assert_eq!(highlight(&app), None);
+    }
+
+    #[test]
+    fn only_a_web_or_file_address_is_offered_to_open_or_copy() {
+        for (address, offered) in [
+            ("https://example.test/", true),
+            ("http://example.test/", true),
+            ("file:///tmp/page.html", true),
+            ("javascript:alert(1)", false),
+            ("mailto:someone@example.test", false),
+            ("blob:https://example.test/0b1d", false),
+        ] {
+            let url = Url::parse(address).unwrap();
+            let rows = rows(
+                &ContextMenu {
+                    link: Some(url.clone()),
+                    image: Some(url),
+                    ..menu()
+                },
+                false,
+                false,
+            );
+            for entry in [
+                Entry::OpenLink,
+                Entry::CopyLink,
+                Entry::OpenImage,
+                Entry::CopyImage,
+            ] {
+                assert_eq!(
+                    rows.contains(&Row::Entry(entry, true)),
+                    offered,
+                    "{address} {entry:?}"
+                );
+            }
+        }
     }
 }

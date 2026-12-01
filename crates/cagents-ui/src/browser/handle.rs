@@ -717,6 +717,17 @@ impl BrowserHandle {
         self.mailbox.send(Command::ContextMenu { id, command })
     }
 
+    /// The context menu answers sent to the page so far, in order.
+    #[cfg(test)]
+    pub(crate) fn sent_context_menu_answers(&self) -> Vec<(u64, super::ContextMenuCommand)> {
+        std::iter::from_fn(|| self.mailbox.try_recv())
+            .filter_map(|command| match command {
+                Command::ContextMenu { id, command } => Some((id, command)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Sets the full physical size Servo renders at, independently of how much
     /// of it is presented.
     pub fn resize(&self, viewport: PhysicalViewport) -> Result<(), BrowserError> {
