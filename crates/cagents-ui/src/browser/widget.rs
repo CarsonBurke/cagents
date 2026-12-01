@@ -470,14 +470,19 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             return;
         }
 
+        // A scrollable, such as the workspace strip, translates the cursor it
+        // passes down into its content's coordinates, where `bounds` are, but
+        // not the points events carry, which stay in the window's.
+        let in_layout = |position: Point| position + layout.virtual_offset();
         match event {
             Event::Mouse(cosmic::iced::mouse::Event::CursorMoved { position }) => {
-                state.last_cursor = Some(*position);
-                let inside = bounds.contains(*position);
+                let position = in_layout(*position);
+                state.last_cursor = Some(position);
+                let inside = bounds.contains(position);
                 if inside || !state.pointer_capture.is_empty() {
                     self.send(
                         BrowserInput::MouseMove {
-                            point: self.device_point(bounds, *position),
+                            point: self.device_point(bounds, position),
                         },
                         shell,
                     );
@@ -558,7 +563,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             }
             Event::Touch(event) => {
                 let (touch_state, id, position) = match event {
-                    touch::Event::FingerPressed { id, position } if bounds.contains(*position) => {
+                    touch::Event::FingerPressed { id, position }
+                        if bounds.contains(in_layout(*position)) =>
+                    {
                         self.publish_direct_input(shell);
                         state.touch_capture.insert(id.0);
                         (TouchState::Down, id.0, *position)
@@ -585,7 +592,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                         state: touch_state,
                         // Wayland finger IDs are signed i32 values carried as u64 by iced.
                         id: id as i32,
-                        point: self.device_point(bounds, position),
+                        point: self.device_point(bounds, in_layout(position)),
                     },
                     shell,
                 );
@@ -849,6 +856,66 @@ mod tests {
                 .downcast_ref::<WidgetState>()
                 .pointer_capture
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn pointer_moves_in_a_scrolled_strip_land_where_the_pointer_is() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        let mut widget = BrowserWidget::<()>::new(&handle).virtual_offset(600.0);
+        let mut tree = Tree::new(&widget as &dyn Widget<(), Theme, Renderer>);
+        // The pane sits at 800 in the strip, which is scrolled by 600: on
+        // screen it starts at 200.
+        let node = layout::Node::new(Size::new(400.0, 300.0)).move_to(Point::new(800.0, 0.0));
+        let offset = cosmic::iced::Vector::new(600.0, 0.0);
+        let layout = || Layout::new(&node).with_virtual_offset(offset);
+        let clip = Rectangle::new(Point::new(600.0, 0.0), Size::new(1000.0, 300.0));
+        let mut messages = Vec::new();
+        let mut update = |widget: &mut BrowserWidget<'_, ()>, event: Event, window: Point| {
+            widget.update(
+                &mut tree,
+                &event,
+                layout(),
+                mouse::Cursor::Available(window + offset),
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &clip,
+            );
+        };
+        let moved = |x, y| {
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(x, y),
+            })
+        };
+        update(&mut widget, moved(250.0, 40.0), Point::new(250.0, 40.0));
+        assert_eq!(
+            handle.mailbox.drain_coalesced().pointer_motion,
+            Some(BrowserInput::MouseMove {
+                point: super::super::DevicePoint { x: 50.0, y: 40.0 },
+            })
+        );
+        // Over what is on screen to the pane's right, it is outside the pane,
+        // though that point would be inside it before the strip's scroll.
+        update(&mut widget, moved(900.0, 40.0), Point::new(900.0, 40.0));
+        assert!(handle.mailbox.drain_coalesced().pointer_motion.is_none());
+        let commands: Vec<_> = std::iter::from_fn(|| handle.mailbox.try_recv()).collect();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                super::super::handle::Command::Input(BrowserInput::MouseLeave)
+            )),
+            "{commands:?}"
         );
     }
 
