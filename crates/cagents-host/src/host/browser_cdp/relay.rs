@@ -11,7 +11,7 @@ use std::{
 
 use super::{
     Bridge,
-    hub::{Budget, RELAY_QUEUE, RelayId, RelayLink},
+    hub::{Budget, RELAY_QUEUE, RelayId, RelayLink, ToWindow},
 };
 use crate::browser_agent::devtools::{self, Kind, Notice};
 
@@ -23,7 +23,7 @@ pub(super) fn attach(bridge: Arc<Bridge>, socket: UnixStream) -> Result<(), Stri
     let ending = socket
         .try_clone()
         .map_err(|error| format!("could not read the browser relay: {error}"))?;
-    let (sender, messages) = mpsc::sync_channel::<Vec<u8>>(RELAY_QUEUE);
+    let (sender, messages) = mpsc::sync_channel::<ToWindow>(RELAY_QUEUE);
     let (queued, waiting) = (Budget::default(), Budget::default());
     let relay = bridge.hub().add_relay(RelayLink {
         sender,
@@ -50,13 +50,18 @@ pub(super) fn attach(bridge: Arc<Bridge>, socket: UnixStream) -> Result<(), Stri
     Ok(())
 }
 
-fn send(socket: UnixStream, messages: mpsc::Receiver<Vec<u8>>, queued: &Budget, waiting: &Budget) {
+fn send(socket: UnixStream, messages: mpsc::Receiver<ToWindow>, queued: &Budget, waiting: &Budget) {
     let mut writer = BufWriter::new(&socket);
     while let Ok(message) = messages.recv() {
-        queued.give(message.len());
-        waiting.give(1);
-        let written =
-            devtools::write_frame(&mut writer, Kind::Cdp, &message).and_then(|()| writer.flush());
+        let written = match message {
+            ToWindow::Cdp(message) => {
+                queued.give(message.len());
+                waiting.give(1);
+                devtools::write_frame(&mut writer, Kind::Cdp, &message)
+            }
+            ToWindow::Report(report) => devtools::write_report(&mut writer, &report),
+        }
+        .and_then(|()| writer.flush());
         if written.is_err() {
             break;
         }
@@ -74,6 +79,9 @@ fn receive(bridge: &Bridge, relay: RelayId, socket: UnixStream) {
                 Ok(notice) => bridge.hub().notice(relay, notice),
                 Err(error) => tracing::debug!(%error, "ignored a malformed browser notice"),
             },
+            Ok(Some(Kind::Report)) => {
+                tracing::debug!("ignored a report from a window, which sends none");
+            }
             Ok(None) => break,
             Err(error) => {
                 tracing::info!(%error, relay, "a window's browser relay failed");

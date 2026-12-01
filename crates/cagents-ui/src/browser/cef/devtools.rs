@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::{
-    browser_agent::devtools::{self, Kind, Notice, PipeMessages},
+    browser_agent::devtools::{self, Kind, Notice, PipeMessages, Report},
     model::BrowserId,
 };
 
@@ -43,6 +43,10 @@ const RETRY_LAST: Duration = Duration::from_secs(30);
 pub(super) struct Relay {
     shared: Arc<Shared>,
 }
+
+/// Takes the panes an agent is connected to, each time the daemon says, and
+/// none once it is out of reach.
+pub(super) type OnConnected = Box<dyn Fn(Vec<BrowserId>) + Send>;
 
 struct Shared {
     /// What the client thread has to tell the daemon, in order.
@@ -68,7 +72,7 @@ impl Shared {
 impl Relay {
     /// Starts relaying `pipe`. `None`, and the pipe closed, if the thread
     /// can't start: agents then can't drive this host's panes.
-    pub(super) fn start(pipe: DevtoolsPipe) -> Option<Self> {
+    pub(super) fn start(pipe: DevtoolsPipe, connected: OnConnected) -> Option<Self> {
         let started = (|| -> io::Result<Self> {
             for fd in [&pipe.from_browser, &pipe.to_browser] {
                 nonblocking(fd)?;
@@ -87,7 +91,7 @@ impl Relay {
             let thread = shared.clone();
             std::thread::Builder::new()
                 .name("cagents-cef-devtools".into())
-                .spawn(move || Thread::new(pipe, thread).run())?;
+                .spawn(move || Thread::new(pipe, thread, connected).run())?;
             Ok(Self { shared })
         })();
         started
@@ -180,10 +184,13 @@ struct Thread {
     retry: Duration,
     /// Whether the last failure to reach the daemon was logged.
     quiet: bool,
+    connected: OnConnected,
+    /// The daemon said an agent is connected to some pane.
+    any_connected: bool,
 }
 
 impl Thread {
-    fn new(pipe: DevtoolsPipe, shared: Arc<Shared>) -> Self {
+    fn new(pipe: DevtoolsPipe, shared: Arc<Shared>, connected: OnConnected) -> Self {
         Self {
             pipe,
             shared,
@@ -195,6 +202,8 @@ impl Thread {
             retry_at: Instant::now(),
             retry: RETRY_FIRST,
             quiet: false,
+            connected,
+            any_connected: false,
         }
     }
 
@@ -246,6 +255,8 @@ impl Thread {
                         continue;
                     }
                 }
+                // Asked for once each daemon connects.
+                Notice::Reports => continue,
             }
             if let Some(link) = &mut self.link {
                 link.queue_notice(&notice);
@@ -265,6 +276,7 @@ impl Thread {
                     outbound: Vec::new(),
                     sent: 0,
                 };
+                link.queue_notice(&Notice::Reports);
                 for (browser, target) in &self.targets {
                     link.queue_notice(&Notice::Target {
                         browser: *browser,
@@ -303,6 +315,10 @@ impl Thread {
     /// browser until the daemon that connects next detaches them.
     fn disconnect(&mut self, error: Option<io::Error>) {
         if self.link.take().is_some() {
+            // No agent reaches a pane through a daemon out of reach.
+            if std::mem::take(&mut self.any_connected) {
+                (self.connected)(Vec::new());
+            }
             match error {
                 Some(error) => tracing::info!(%error, "the daemon's DevTools relay ended"),
                 None => tracing::info!("the daemon's DevTools relay ended"),
@@ -433,6 +449,18 @@ impl Thread {
                         io::ErrorKind::InvalidData,
                         "the daemon sent a notice",
                     )));
+                }
+                Ok(Some((Kind::Report, body, length))) => {
+                    match serde_json::from_slice::<Report>(body) {
+                        Ok(Report::Connected { browsers }) => {
+                            self.any_connected = !browsers.is_empty();
+                            (self.connected)(browsers);
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "ignored a malformed DevTools report")
+                        }
+                    }
+                    used += length;
                 }
                 Ok(None) => break,
                 Err(error) => return self.disconnect(Some(error)),

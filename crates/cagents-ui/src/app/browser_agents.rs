@@ -338,6 +338,8 @@ pub(super) struct Indicator {
     pub chip: String,
     pub tip: String,
     pub action: Option<HandOver>,
+    /// The agent is connected to the page now, so the chip shows it live.
+    pub live: bool,
 }
 
 /// The button beside the chip.
@@ -370,7 +372,12 @@ pub(super) enum AgentPages {
     NoBrowser,
 }
 
-pub(super) fn indicator(name: &str, control: BrowserControl, pages: AgentPages) -> Indicator {
+pub(super) fn indicator(
+    name: &str,
+    control: BrowserControl,
+    pages: AgentPages,
+    connected: bool,
+) -> Indicator {
     let mut chip: String = name.chars().take(INDICATOR_NAME).collect();
     if name.chars().nth(INDICATOR_NAME).is_some() {
         chip.push('…');
@@ -388,17 +395,24 @@ pub(super) fn indicator(name: &str, control: BrowserControl, pages: AgentPages) 
                 }
             ),
             action: None,
+            live: false,
         },
         BrowserControl::Agent => Indicator {
             chip,
             tip: format!(
-                "{name} opened this page and controls it. It runs signed out, apart from your sign-ins. Use the page or choose Take over to use it yourself."
+                "{name} opened this page and {}. It runs signed out, apart from your sign-ins. Use the page or choose Take over to use it yourself.",
+                if connected {
+                    "is connected to it now"
+                } else {
+                    "controls it"
+                }
             ),
             action: Some(HandOver {
                 label: "Take over",
                 name: format!("Take over this page from {name}"),
                 control: BrowserControl::Person,
             }),
+            live: connected,
         },
         BrowserControl::Person => Indicator {
             chip,
@@ -410,13 +424,32 @@ pub(super) fn indicator(name: &str, control: BrowserControl, pages: AgentPages) 
                 name: format!("Return this page to {name}"),
                 control: BrowserControl::Agent,
             }),
+            live: false,
         },
         BrowserControl::Ended => Indicator {
             chip,
             tip: format!("{name} opened this page. Its session has ended."),
             action: None,
+            live: false,
         },
     }
+}
+
+/// The dot an agent's chip shows while the agent is connected to its page.
+fn live_dot<'a>(tone: design::Tone) -> Element<'a, Message> {
+    const SIZE: f32 = 6.0;
+    widget::container(widget::Space::new().width(SIZE).height(SIZE))
+        .class(cosmic::theme::Container::custom(move |theme| {
+            widget::container::Style {
+                background: Some(cosmic::iced::Background::Color(tone.resolve(theme))),
+                border: cosmic::iced::Border {
+                    radius: (SIZE / 2.0).into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
 }
 
 /// Whether this window runs agents' pages.
@@ -1557,23 +1590,37 @@ impl Cagents {
         browser: BrowserId,
     ) -> Option<Element<'a, Message>> {
         let agent = self.browser_agent(browser)?;
-        let Indicator { chip, tip, action } = indicator(&agent.name, agent.control, agent_pages());
+        let Indicator {
+            chip,
+            tip,
+            action,
+            live,
+        } = indicator(
+            &agent.name,
+            agent.control,
+            agent_pages(),
+            self.browser_agent_connected(card),
+        );
         let tone = match agent.control {
             BrowserControl::Agent => design::Tone::Themed(design::accent_color),
             BrowserControl::Person | BrowserControl::Ended => {
                 design::Tone::Themed(design::muted_color)
             }
         };
+        let mut parts = vec![
+            widget::icon(Icon::Agent.handle()).size(12).into(),
+            design::caption(chip)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .class(cosmic::theme::Text::Default)
+                .into(),
+        ];
+        if live {
+            parts.push(live_dot(tone));
+        }
         let chip = widget::container(
-            widget::row::with_children(vec![
-                widget::icon(Icon::Agent.handle()).size(12).into(),
-                design::caption(chip)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::theme::Text::Default)
-                    .into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(space::XXS),
+            widget::row::with_children(parts)
+                .align_y(Alignment::Center)
+                .spacing(space::XXS),
         )
         .padding([1.0, space::XS + space::XXS])
         .class(cosmic::theme::Container::custom(move |theme| {
@@ -1619,6 +1666,20 @@ impl Cagents {
                 .spacing(space::XXS)
                 .into(),
         )
+    }
+
+    /// Whether an agent's DevTools connection is on card `card`'s page now.
+    pub(super) fn browser_agent_connected(&self, card: CardId) -> bool {
+        #[cfg(feature = "integrated-browser")]
+        return matches!(
+            self.cards.get(&card),
+            Some(super::CardRuntime::Browser(browser)) if browser.agent_connected
+        );
+        #[cfg(not(feature = "integrated-browser"))]
+        {
+            let _ = card;
+            false
+        }
     }
 
     /// What a browser pane shows while it waits for the daemon to say whose

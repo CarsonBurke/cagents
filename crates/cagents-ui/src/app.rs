@@ -5937,6 +5937,8 @@ struct BrowserRuntime {
     profile: Option<crate::browser::Profile>,
     /// Its agent controls it, as the engine was last told.
     driven: bool,
+    /// An agent's DevTools connection is on the page now.
+    agent_connected: bool,
 }
 
 enum CardRuntime {
@@ -13059,6 +13061,11 @@ impl Cagents {
             }
             BrowserEvent::Refused { scheme, popup } => {
                 tasks.push(self.browser_navigation_refused(id, &scheme, popup));
+            }
+            BrowserEvent::AgentConnected(connected) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.agent_connected = connected;
+                }
             }
             BrowserEvent::Ready { .. } => {
                 if self.finish_initial_hydration(id, Ok(())) {
@@ -21942,6 +21949,7 @@ fn spawn_browser(
         .map(|handle| BrowserRuntime {
             profile,
             driven,
+            agent_connected: false,
             progress_phase: 0.0,
             address_focused: false,
             address_error: false,

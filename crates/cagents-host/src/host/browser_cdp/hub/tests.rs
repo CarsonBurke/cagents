@@ -1,7 +1,10 @@
 //! What one agent can reach of a browser that shows the person's pages and
 //! other agents' too.
 
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::{
+    cell::RefCell,
+    sync::mpsc::{Receiver, sync_channel},
+};
 
 use super::*;
 
@@ -14,7 +17,9 @@ const OTHER_PAGE: &str = "OTHER";
 struct World {
     hub: Hub,
     relay: RelayId,
-    browser: Receiver<Vec<u8>>,
+    browser: Receiver<ToWindow>,
+    /// The reports the window was sent, as the calls are read.
+    reports: RefCell<Vec<Report>>,
     /// The relay's count of messages waiting, which its writer gives back.
     waiting: Budget,
     own: Lineage,
@@ -51,6 +56,7 @@ impl World {
             hub,
             relay,
             browser,
+            reports: RefCell::default(),
             waiting,
             own: Lineage(TerminalId::new()),
             other: Lineage(TerminalId::new()),
@@ -66,7 +72,7 @@ impl World {
         hub: &mut Hub,
         capacity: usize,
         ended: Arc<AtomicBool>,
-    ) -> (RelayId, Receiver<Vec<u8>>, Budget) {
+    ) -> (RelayId, Receiver<ToWindow>, Budget) {
         let (sender, browser) = sync_channel(capacity);
         let waiting = Budget::default();
         let relay = hub.add_relay(RelayLink {
@@ -181,7 +187,13 @@ impl World {
         let calls: Vec<Value> = self
             .browser
             .try_iter()
-            .map(|message| serde_json::from_slice(&message).unwrap())
+            .filter_map(|message| match message {
+                ToWindow::Cdp(message) => Some(serde_json::from_slice(&message).unwrap()),
+                ToWindow::Report(report) => {
+                    self.reports.borrow_mut().push(report);
+                    None
+                }
+            })
             .collect();
         self.waiting.give(calls.len());
         calls
@@ -212,6 +224,18 @@ impl World {
         }}));
         self.browser_answers(call, json!({"sessionId": session}));
         answer(&received(agent), id)
+    }
+
+    /// The panes each report since last asked said agents are connected to,
+    /// as the window was told when the hub was let go.
+    fn reported(&mut self) -> Vec<Vec<BrowserId>> {
+        self.hub.report();
+        self.calls();
+        self.reports
+            .take()
+            .into_iter()
+            .map(|Report::Connected { browsers }| browsers)
+            .collect()
     }
 }
 
@@ -546,10 +570,13 @@ fn sessions_a_previous_daemon_left_are_detached_before_any_target_shows() {
         queued: Budget::default(),
         waiting: Budget::default(),
     });
-    let calls = |browser: &Receiver<Vec<u8>>| -> Vec<Value> {
+    let calls = |browser: &Receiver<ToWindow>| -> Vec<Value> {
         browser
             .try_iter()
-            .map(|message| serde_json::from_slice(&message).unwrap())
+            .filter_map(|message| match message {
+                ToWindow::Cdp(message) => Some(serde_json::from_slice(&message).unwrap()),
+                ToWindow::Report(_) => None,
+            })
             .collect()
     };
     let discover = calls(&browser)[0]["id"].as_i64().unwrap();
@@ -1153,5 +1180,62 @@ fn a_take_over_leaves_the_agent_nothing_that_could_see_what_the_person_does() {
             .iter()
             .any(|call| call["method"] == "Runtime.evaluate"),
         "the second connection reaches nothing either"
+    );
+}
+
+#[test]
+fn a_window_that_asks_is_told_which_panes_agents_are_connected_to() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    assert!(
+        world.reported().is_empty(),
+        "a window that never asked is sent no report it can't read"
+    );
+
+    world.hub.notice(world.relay, Notice::Reports);
+    let own = world.own_pane;
+    assert_eq!(
+        world.reported(),
+        [vec![own]],
+        "its connected pane, once asked"
+    );
+    assert!(
+        world.reported().is_empty(),
+        "nothing again until it changes"
+    );
+
+    let second = world.agent(world.own);
+    world.attach(&second, 1, OWN_PAGE, "S2");
+    assert!(
+        world.reported().is_empty(),
+        "a second session on the same pane changes nothing"
+    );
+    world.hub.remove_client(second.key);
+    assert!(world.reported().is_empty(), "nor its leaving");
+
+    world.send(
+        &agent,
+        json!({"id": 2, "method": "Target.detachFromTarget", "params": {"sessionId": "S1"}}),
+    );
+    world.browser_sends(json!({"method": "Target.detachedFromTarget", "params": {
+        "sessionId": "S1", "targetId": OWN_PAGE,
+    }}));
+    assert_eq!(world.reported(), [vec![]], "the last session detaching");
+
+    world.attach(&agent, 3, OWN_PAGE, "S3");
+    assert_eq!(world.reported(), [vec![own]]);
+    world.hub.taken_over(own);
+    assert_eq!(
+        world.reported(),
+        [vec![]],
+        "the person taking the page over"
+    );
+
+    let person = world.connect(Grant::Person, HashSet::new());
+    world.attach(&person, 1, OTHER_PAGE, "S4");
+    assert!(
+        world.reported().is_empty(),
+        "the person's own connection is no agent"
     );
 }
