@@ -1313,20 +1313,43 @@ fn settle_before_window_close(
                 .as_ref()
                 .is_none_or(|daemon| !daemon.ready() && !daemon.settling_terminal_input())
     };
-    for _ in 0..LATE_TURN_PASSES {
+    for pass in 0..=LATE_TURN_PASSES {
         if !unsettled(&settled, &current) {
             break;
         }
         let interrupting = source.observe_policy(impact::Policy::Interrupt)?;
         confirmation::check_cancelled(state, job)?;
-        let late_turn = interrupting.daemon.as_ref().is_some_and(|daemon| {
-            daemon
-                .sessions
-                .iter()
-                .any(|item| item.disposition == impact::Disposition::Interrupted)
-        });
-        if !late_turn || !confirmed.covers(&interrupting) {
+        let Some(daemon) = interrupting.daemon.as_ref() else {
             break;
+        };
+        let late: Vec<_> = daemon
+            .sessions
+            .iter()
+            .filter(|item| item.disposition == impact::Disposition::Interrupted)
+            .map(|item| {
+                confirmed
+                    .labels
+                    .names
+                    .get(&item.id)
+                    .unwrap_or(&item.title)
+                    .clone()
+            })
+            .collect();
+        // Interrupting them must be all the update then waits on, or it
+        // would stop those turns only to refuse anyway.
+        if late.is_empty()
+            || !(daemon.ready() || daemon.settling_terminal_input())
+            || !confirmed.covers(&interrupting)
+        {
+            break;
+        }
+        if pass == LATE_TURN_PASSES {
+            return Err(invalid(format!(
+                "{} kept starting new turns after the update interrupted {}; nothing was changed in the installation. Existing windows were kept open, and the source daemon and panes are still running. Update again once {} idle.",
+                late.join(", "),
+                if late.len() == 1 { "it" } else { "them" },
+                if late.len() == 1 { "it is" } else { "they are" },
+            )));
         }
         settled = settle_interrupts(state, job, interrupting, source, INTERRUPT_SETTLE)?;
         set_phase(

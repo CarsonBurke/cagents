@@ -58,6 +58,9 @@ struct FakeSource {
     late_turns: usize,
     /// The conversation whose turn started that way, until it is stopped.
     late_turn: Option<TerminalId>,
+    /// A conversation left, once interrupted, with background tasks
+    /// nothing the update sends stops, as the windows save.
+    background_after_interrupt: Option<TerminalId>,
     window_close_refused: bool,
     windows_drained: bool,
     close_attempts: usize,
@@ -261,6 +264,14 @@ impl FloorSource for FakeSource {
                 .find(|item| item.kind == impact::SessionKind::NativeChat)
                 .map(|item| item.id);
             self.event("turn started after interrupting");
+            if let Some(id) = self.background_after_interrupt {
+                for item in &mut self.preview.daemon.as_mut().unwrap().sessions {
+                    if item.id == id {
+                        item.disposition = impact::Disposition::WaitsForIdle;
+                        item.reason = impact::SessionCause::BackgroundUnstoppable;
+                    }
+                }
+            }
         }
         if self.windows_drained || self.window_close_refused {
             return self.observe_policy(daemon.policy).map(Some);
@@ -635,6 +646,7 @@ fn fixture() -> FakeSource {
         turn_while_terminal_settles: false,
         late_turns: 0,
         late_turn: None,
+        background_after_interrupt: None,
         window_close_refused: false,
         windows_drained: false,
         close_attempts: 0,
@@ -2658,9 +2670,9 @@ fn a_provider_that_keeps_starting_turns_ends_the_update_before_closing_windows()
     let preview = source.preview.clone();
     let error = quiesce_source(path, &mut job(path), &preview, true, &mut source).unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("Session ownership or work changed before closing windows"),
+        error.to_string().starts_with(
+            "Offline tool rows · alpha kept starting new turns after the update interrupted it;"
+        ),
         "{error}"
     );
     let events = source.events.lock().unwrap().clone();
@@ -2710,6 +2722,70 @@ fn a_turn_started_before_closing_windows_is_not_interrupted_without_consent() {
             .unwrap()
             .iter()
             .any(|event| event.contains("Interrupt") || event.contains("Prepare")),
+    );
+}
+
+/// A conversation the person was told would resume, idle at the review,
+/// that starts a turn as the windows save is interrupted too: interrupting
+/// covers a turn that starts after the review.
+#[test]
+fn a_turn_an_idle_conversation_starts_before_closing_windows_is_interrupted() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, interrupted) = interrupt_fixture();
+    let idle = add_chat(&mut source, impact::Disposition::Resumes, true);
+    // The late turn starts in the first conversation listed, the idle one.
+    let sessions = &mut source.preview.daemon.as_mut().unwrap().sessions;
+    let at = sessions.iter().position(|item| item.id == idle).unwrap();
+    let item = sessions.remove(at);
+    sessions.insert(0, item);
+    source.windows_drained = true;
+    source.late_turns = 1;
+    let preview = source.preview.clone();
+    quiesce_source(path, &mut job(path), &preview, true, &mut source).unwrap();
+    assert_eq!(source.late_turn, None);
+    let events = source.events.lock().unwrap().clone();
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "PrepareConfirmedUpgrade accepted"),
+        "{events:?}"
+    );
+    assert_ne!(idle, interrupted);
+}
+
+/// When interrupting a late turn would still leave the update waiting, as
+/// on background tasks nothing it sends stops, it interrupts nothing more
+/// and ends before it prepares anything.
+#[test]
+fn a_late_turn_is_not_interrupted_when_the_update_would_still_refuse() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, _) = interrupt_fixture();
+    let waiting = add_chat(&mut source, impact::Disposition::Interrupted, true);
+    source.windows_drained = true;
+    source.late_turns = 1;
+    source.background_after_interrupt = Some(waiting);
+    let preview = source.preview.clone();
+    let error = quiesce_source(path, &mut job(path), &preview, true, &mut source).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Session ownership or work changed before closing windows"),
+        "{error}"
+    );
+    let events = source.events.lock().unwrap().clone();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == "Interrupt acknowledged; provider still working")
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| event.contains("Prepare")),
+        "{events:?}"
     );
 }
 
