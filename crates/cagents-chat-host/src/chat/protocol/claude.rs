@@ -1692,6 +1692,13 @@ impl Claude {
         use crate::chat::runtime::Rejection;
         self.settle_awaiting_courier(step);
         if released {
+            // Claude Code 2.1.325 says what it drops before its answer to a
+            // Stop, so this is a later version's: the message stays
+            // delivered, at most once.
+            tracing::warn!(
+                state,
+                "Claude Code dropped a courier message it had let go of at a Stop"
+            );
             return;
         }
         let reset = admitted && state == "cleared";
@@ -1748,6 +1755,12 @@ impl Claude {
                 && !held.iter().any(|uuid| uuid.as_str() == Some(id))
             {
                 submission.released = true;
+                // The turn took it in, so the conversation shows it, and it
+                // no longer counts toward what Claude Code holds.
+                if let Some(items) = submission.deferred.take() {
+                    step.events.extend(items.into_iter().map(Event::Item));
+                }
+                submission.deferred_bytes = 0;
                 self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Unacknowledged(
                     "Claude Code took the message into the turn that was stopped".into(),
                 )));
@@ -5434,7 +5447,11 @@ impl Adapter for Claude {
     }
 
     fn busy_only_for_courier(&self) -> bool {
-        self.awaiting_courier && self.pending.is_empty()
+        // A turn Claude Code started since, of its own or for something
+        // ahead of the message, is one to stop.
+        self.awaiting_courier
+            && self.pending.is_empty()
+            && self.started_generation != Some(self.attention_generation)
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {

@@ -1206,39 +1206,47 @@ fn a_held_steer_is_refused_to_the_courier_when_cagents_closes_the_conversation_f
 }
 
 /// Closing a conversation whose turn ended holding a courier message does
-/// not wait for that message's own turn, nor the 30 s a Stop may take.
+/// not wait for that message's own turn, nor the 30 s a Stop may take. What
+/// the provider wrote last says whether it started the message.
 #[test]
 fn closing_a_conversation_that_holds_a_steer_for_its_next_turn_ends_promptly() {
-    let mut fixture = RequestRaceFixture::holding_steer(AtClose::Holds);
-    fixture.set_state("busy");
-    fixture.set_state("steer-deferred");
-    let answer = fixture
-        .handle
-        .begin_courier_prompt(
-            "into the turn".into(),
-            CourierEntry::Steer,
-            None,
-            Duration::from_millis(200),
-        )
-        .unwrap();
-    assert_eq!(answer.within(Duration::from_millis(200)), None);
-    fixture.set_state("courier-awaited");
-    let closing = Instant::now();
-    fixture.close();
-    let outcome = answer.within(TIMEOUT).expect("answered at close");
-    assert!(
-        closing.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        closing.elapsed()
-    );
-    // Never started, so the courier gives it again after a restart.
-    assert!(
-        matches!(&outcome, Err(Rejection::Refused(error)) if error.contains("before it started")),
-        "{outcome:?}"
-    );
-    assert!(fixture.steered_texts().is_empty());
-    let state = fixture.handle.snapshot(None).unwrap();
-    assert!(state.error.is_none(), "{:?}", state.error);
+    for at_close in [AtClose::Holds, AtClose::Starts] {
+        let mut fixture = RequestRaceFixture::holding_steer(at_close);
+        fixture.set_state("busy");
+        fixture.set_state("steer-deferred");
+        let answer = fixture
+            .handle
+            .begin_courier_prompt(
+                "into the turn".into(),
+                CourierEntry::Steer,
+                None,
+                Duration::from_millis(200),
+            )
+            .unwrap();
+        assert_eq!(answer.within(Duration::from_millis(200)), None);
+        fixture.set_state("courier-awaited");
+        let closing = Instant::now();
+        fixture.close();
+        let outcome = answer.within(TIMEOUT).expect("answered at close");
+        assert!(
+            closing.elapsed() < Duration::from_secs(10),
+            "{at_close:?}: {:?}",
+            closing.elapsed()
+        );
+        if matches!(at_close, AtClose::Starts) {
+            assert_eq!(outcome, Ok(()));
+            assert_eq!(fixture.steered_texts(), ["into the turn"]);
+        } else {
+            // Never started, so the courier gives it again after a restart.
+            assert!(
+                matches!(&outcome, Err(Rejection::Refused(error)) if error.contains("before it started")),
+                "{outcome:?}"
+            );
+            assert!(fixture.steered_texts().is_empty());
+        }
+        let state = fixture.handle.snapshot(None).unwrap();
+        assert!(state.error.is_none(), "{:?}", state.error);
+    }
 }
 
 #[test]
