@@ -723,7 +723,9 @@ impl DaemonImpact {
                     .iter()
                     .all(|id| permitted.contains(id.as_str())))
             {
-                Some(format!("{title} has background tasks beyond those reviewed"))
+                Some(format!(
+                    "{title} has background tasks beyond those reviewed"
+                ))
             } else if !permitted_disposition {
                 Some(format!(
                     "{title} went from \"{}\" to \"{}\": {}",
