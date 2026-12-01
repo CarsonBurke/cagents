@@ -55,6 +55,9 @@ pub(super) struct State {
     pub(super) workspace_switcher_rested: Option<WorkspaceDestination>,
     /// When the selection last moved, while a timer waits to see it rest.
     pub(super) workspace_switcher_moved: Option<Instant>,
+    /// Where the pointer was first found over the switcher's rows, until it
+    /// is seen to move: see [`workspace_switcher::Pointer`].
+    pub(super) workspace_switcher_pointer: workspace_switcher::Pointer,
     /// The pane brought up to be shown live in the switcher, whose
     /// visibility is put back once the switcher no longer shows it.
     pub(super) workspace_switcher_preview: Option<CardId>,

@@ -72,6 +72,23 @@ impl Row {
     }
 }
 
+/// Whether the pointer has moved over the switcher's rows during the hold.
+///
+/// A row is chosen by the pointer only once the pointer moves. The switcher
+/// can come up under a pointer at rest, and its surface, as it opens there,
+/// is told where the pointer is as if it had moved: taken as a choice, that
+/// would replace the workspace the keys selected.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Pointer {
+    /// Not yet found over a row.
+    #[default]
+    Unseen,
+    /// Found at `1` in row `0`, and not seen anywhere else since.
+    Rests(usize, iced::Point),
+    /// Seen to move: the row it enters is chosen.
+    Moved,
+}
+
 /// The pane of the highlighted workspace its preview shows, read when the
 /// selection moves.
 #[derive(Debug, Default)]
@@ -287,6 +304,7 @@ impl Cagents {
         state.workspace_switcher_panes = Panes::default();
         state.workspace_switcher_rested = None;
         state.workspace_switcher_moved = None;
+        state.workspace_switcher_pointer = Pointer::Unseen;
         state.workspace_preview.take()
     }
 
@@ -572,6 +590,28 @@ impl Cagents {
             self.workspace_selection_moved(),
             self.reveal_workspace_selection(),
         ])
+    }
+
+    /// The pointer is at `at` in row `index`, before it has been seen to
+    /// move: the first place it is found is where it rests, and anywhere
+    /// else after shows it moving, which chooses the row it is in.
+    pub(super) fn workspace_switcher_pointed(
+        &mut self,
+        index: usize,
+        at: iced::Point,
+    ) -> Task<Message> {
+        let pointer = &mut self.chrome_ui.workspace_switcher_pointer;
+        match *pointer {
+            Pointer::Unseen => {
+                *pointer = Pointer::Rests(index, at);
+                Task::none()
+            }
+            Pointer::Rests(rests, place) if (rests, place) == (index, at) => Task::none(),
+            Pointer::Rests(..) | Pointer::Moved => {
+                *pointer = Pointer::Moved;
+                self.select_workspace_preview(index)
+            }
+        }
     }
 
     /// Opens row `index` of the hold, as a click or its number does. Nothing
@@ -1060,9 +1100,16 @@ impl Cagents {
             .padding(0)
             .width(Length::Fill)
             .on_press(Message::WorkspaceSwitcherActivate { since, index });
-        widget::mouse_area(button)
-            .on_enter(Message::WorkspaceSwitcherSelected { since, index })
-            .into()
+        let row = widget::mouse_area(button);
+        // Until the pointer is seen to move, each place it is found at is
+        // reported, and entering a row chooses nothing; once it has moved,
+        // the row it enters is chosen, without a message for every step.
+        if self.chrome_ui.workspace_switcher_pointer == Pointer::Moved {
+            row.on_enter(Message::WorkspaceSwitcherSelected { since, index })
+        } else {
+            row.on_move(move |at| Message::WorkspaceSwitcherPointed { since, index, at })
+        }
+        .into()
     }
 
     /// What needs attention in a row's workspace, as its sidebar row shows

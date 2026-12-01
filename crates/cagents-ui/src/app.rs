@@ -5464,6 +5464,13 @@ pub enum Message {
         since: Instant,
         index: usize,
     },
+    /// The pointer is at `at` in row `index` of the switcher held open
+    /// since `since`, before it has been seen to move there.
+    WorkspaceSwitcherPointed {
+        since: Instant,
+        index: usize,
+        at: iced::Point,
+    },
     WorkspaceSwitcherActivate {
         since: Instant,
         index: usize,
@@ -20607,6 +20614,13 @@ impl Cagents {
             Message::WorkspaceSwitcherSelected { since, index } => {
                 if self.chrome_ui.workspace_preview_since == Some(since) {
                     self.select_workspace_preview(index)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::WorkspaceSwitcherPointed { since, index, at } => {
+                if self.chrome_ui.workspace_preview_since == Some(since) {
+                    self.workspace_switcher_pointed(index, at)
                 } else {
                     Task::none()
                 }

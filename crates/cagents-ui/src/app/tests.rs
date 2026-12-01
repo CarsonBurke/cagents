@@ -7387,7 +7387,17 @@ fn assert_on_first_folder(app: &Cagents) {
 }
 
 pub(super) fn workspace_switcher_test_app(count: usize) -> Cagents {
-    let mut app = context_inspector_test_app(false);
+    with_switcher_folders(context_inspector_test_app(false), count)
+}
+
+/// [`workspace_switcher_test_app`] with a focused pane, whose page the
+/// switcher may cover.
+#[cfg(feature = "integrated-browser")]
+pub(super) fn workspace_switcher_test_app_with_pane(count: usize) -> Cagents {
+    with_switcher_folders(context_inspector_test_app(true), count)
+}
+
+fn with_switcher_folders(mut app: Cagents, count: usize) -> Cagents {
     *app.sidebar_model.projects = (0..count)
         .map(|index| {
             SidebarProject::new(
@@ -7403,6 +7413,39 @@ pub(super) fn workspace_switcher_test_app(count: usize) -> Cagents {
         .collect();
     app.active_workspace = Some("/folder-0".into());
     app
+}
+
+/// A pointer resting where the switcher comes up chooses nothing, even when
+/// it is reported there more than once, as a surface opening under it is;
+/// once it moves, the row it is in is chosen, and each row it enters after.
+#[test]
+fn a_resting_pointer_leaves_the_switchers_selection_to_the_keys() {
+    use super::workspace_switcher::Pointer;
+    let mut app = workspace_switcher_test_app(5);
+    app.cycle_right();
+    let since = app.chrome_ui.workspace_preview_since.unwrap();
+    let selected = app.workspace_history.cycle_index();
+    let pointed = |index, x| Message::WorkspaceSwitcherPointed {
+        since,
+        index,
+        at: iced::Point::new(x, 12.0),
+    };
+    drop(app.update(pointed(3, 40.0)));
+    drop(app.update(pointed(3, 40.0)));
+    assert_eq!(app.workspace_history.cycle_index(), selected);
+    assert_eq!(
+        app.chrome_ui.workspace_switcher_pointer,
+        Pointer::Rests(3, iced::Point::new(40.0, 12.0))
+    );
+    drop(app.update(pointed(3, 44.0)));
+    assert_eq!(app.workspace_history.cycle_index(), Some(3));
+    assert_eq!(app.chrome_ui.workspace_switcher_pointer, Pointer::Moved);
+    drop(app.update(Message::WorkspaceSwitcherSelected { since, index: 4 }));
+    assert_eq!(app.workspace_history.cycle_index(), Some(4));
+
+    // The next hold starts again from a pointer at rest.
+    app.cancel_workspace_preview();
+    assert_eq!(app.chrome_ui.workspace_switcher_pointer, Pointer::Unseen);
 }
 
 #[test]
