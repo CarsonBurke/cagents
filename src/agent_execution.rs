@@ -34,6 +34,7 @@ pub const MAX_PARENT_DEPTH: usize = 8;
 /// The identity shown for a delegated agent, before or after its conversation
 /// loads. The accepted task supplies a stable preview, independent of provider
 /// titles; individual surfaces truncate this shared label to their own width.
+/// An agent spawned without a name goes by its task alone.
 pub fn agent_label(name: &str, task: Option<&str>) -> String {
     let (name, task) = agent_label_parts(name, task);
     match task {
@@ -43,6 +44,8 @@ pub fn agent_label(name: &str, task: Option<&str>) -> String {
 }
 
 /// The name and first task line shared by pane titles and coordination rows.
+/// An agent without a name is named by its task's first line, with no task
+/// after it; "an agent" names only an agent with neither.
 pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<String>) {
     fn preview(text: &str, limit: usize) -> Option<String> {
         let text = crate::names::normalize_card_name(text)?;
@@ -54,11 +57,14 @@ pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<Stri
         Some(preview)
     }
 
-    let name = preview(name, 60).unwrap_or_else(|| "an agent".into());
     let task = task
         .and_then(|task| task.trim().lines().next())
         .and_then(|task| preview(task, 160));
-    (name, task)
+    match (preview(name, 60), task) {
+        (Some(name), task) => (name, task),
+        (None, Some(task)) => (task, None),
+        (None, None) => ("an agent".into(), None),
+    }
 }
 /// How the daemon begins refusing a follow-up run for an agent that a usage
 /// limit stops until a known reset; the CLI reports it as `agent_limited`.
@@ -944,6 +950,19 @@ mod tests {
         );
         assert_eq!(agent_label("reviewer", None), "reviewer");
         assert_eq!(agent_label("", Some("\u{202e}")), "an agent");
+        // An unnamed agent, as `cagents agent spawn` without `--name` makes
+        // one, goes by its task rather than "an agent · task".
+        assert_eq!(
+            agent_label(
+                "",
+                Some("Add a regression test for the refresh race.\nThen run it")
+            ),
+            "Add a regression test for the refresh race."
+        );
+        assert_eq!(
+            agent_label_parts("\u{202e}", Some("Review the cards")),
+            ("Review the cards".into(), None)
+        );
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
         assert_eq!(label.chars().count(), 60 + 1 + 3 + 160 + 1);
         assert!(!label.chars().any(char::is_control));
