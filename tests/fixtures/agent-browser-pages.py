@@ -16,8 +16,10 @@ pane with its number on a colour of its own and links, in a new window, to
 The page at /clipboard has text fields to copy, cut and paste between: on the
 page itself and in two sandboxed frames that run no scripts.
 The page at /selection has text to select and a field to middle-click or
-drop it into, on the page and in a sandboxed frame, and links to /doc.pdf,
-a PDF with a line of text to copy.
+drop it into, on the page and in a sandboxed frame, links to /doc.pdf,
+a PDF with a line of text to copy, and has a list to reorder by dragging,
+with a line that shows the drags the page saw: its list's, and any drop
+or drag from elsewhere.
 The page at /framed shows the page at /inner on the server's other name, a
 site of its own, in a frame; /framed?plant shows /inner?plant, which
 registers the service worker at /sw.js in that frame and says so in the
@@ -100,6 +102,62 @@ placeholder="Middle-click or drop here"></textarea>
 <iframe sandbox style="width: 92%; height: 130px; border: 3px solid #b55"
 srcdoc="{html.escape(FRAME_FIELDS.format(text="Selected in the sandboxed frame"))}"></iframe>
 <p><a href="/doc.pdf">Open the PDF</a></p>
+<p style="margin: 0 0 4px">Drag to reorder</p>
+<ol id="list" style="margin: 0; padding-left: 40px; line-height: 34px">
+<li draggable="true">Alpha</li><li draggable="true">Beta</li><li draggable="true">Gamma</li>
+</ol>
+<p id="drops" style="margin: 8px 0">Drag events: none</p>
+""" + """<script>
+const list = document.getElementById("list");
+const events = [];
+function note(event) {
+  events.push(event);
+  document.getElementById("drops").textContent = "Drag events: " + events.slice(-5).join(", ");
+}
+let dragged = null;
+for (const item of list.children) {
+  item.addEventListener("dragstart", event => {
+    dragged = item;
+    event.dataTransfer.setData("text/plain", "item " + item.textContent);
+    event.dataTransfer.effectAllowed = "move";
+    note("start " + item.textContent);
+  });
+  item.addEventListener("dragend", event => {
+    dragged = null;
+    note("end " + event.dataTransfer.dropEffect);
+  });
+  item.addEventListener("dragover", event => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+  });
+  item.addEventListener("drop", event => {
+    event.preventDefault();
+    if (!dragged || dragged === item) return;
+    const after = dragged.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING;
+    list.insertBefore(dragged, after ? item.nextSibling : item);
+    note("moved " + dragged.textContent);
+  });
+}
+// A drag that began on this page, an item's or selected text's, and one
+// that came from anywhere else, which once over the page it announces.
+let local = false;
+let foreign = false;
+document.addEventListener("dragstart", () => { local = true; });
+document.addEventListener("dragend", () => { local = false; });
+document.addEventListener("dragenter", () => {
+  if (local || foreign) return;
+  foreign = true;
+  note("entered from elsewhere");
+});
+document.addEventListener("dragleave", event => {
+  if (!event.relatedTarget) foreign = false;
+});
+document.addEventListener("drop", event => {
+  foreign = false;
+  if (!list.contains(event.target))
+    note("dropped " + JSON.stringify(event.dataTransfer.getData("text/plain")));
+});
+</script>
 </body></html>
 """
 
