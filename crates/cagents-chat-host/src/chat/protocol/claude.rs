@@ -1688,11 +1688,13 @@ impl Claude {
     fn drop_courier_steer(&mut self, admitted: bool, state: &str, step: &mut Step) {
         use crate::chat::runtime::Rejection;
         self.settle_awaiting_courier(step);
-        if !admitted && self.confirmed_start_generation == Some(self.attention_generation) {
-            // Steering the same turn again would only be refused again.
+        let reset = admitted && state == "cleared";
+        if !reset && self.confirmed_start_generation == Some(self.attention_generation) {
+            // Steering the same turn again would only be dropped again, taken
+            // in or not.
             self.courier_refused_turn = Some(self.attention_generation);
         }
-        self.courier_steer = Some(Err(if admitted && state == "cleared" {
+        self.courier_steer = Some(Err(if reset {
             Rejection::Unacknowledged(
                 "Claude Code reset the conversation holding the message".into(),
             )
@@ -6376,10 +6378,13 @@ impl Claude {
                         {
                             self.accept_user_prompt(id, &mut step);
                         }
-                        if self
-                            .submissions
-                            .get(id)
-                            .is_some_and(|submission| submission.courier)
+                        // A courier message is delivered as it starts; one
+                        // dropped is answered below.
+                        if matches!(state, "started" | "completed")
+                            && self
+                                .submissions
+                                .get(id)
+                                .is_some_and(|submission| submission.courier)
                         {
                             self.courier_steer = Some(Ok(()));
                         }

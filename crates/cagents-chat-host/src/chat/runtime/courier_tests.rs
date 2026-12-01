@@ -373,6 +373,37 @@ impl RequestRaceFixture {
         )
     }
 
+    /// A provider that, like Claude Code, holds the courier's steer for
+    /// its turn's next step, and drops it unstarted when cagents closes the
+    /// conversation: having started it as the close reached it when
+    /// `starts_it`.
+    pub fn holding_steer(starts_it: bool) -> Self {
+        // Closing ends its input, then signals it.
+        let script = r#"held=
+            close() { [ "$1" = start ] && [ -n "$held" ] && printf '%s\n' "$held"; exit 0; }
+            trap 'close "$1"' TERM
+            while IFS= read -r line; do
+                case $line in
+                    *courier_fixture_steer*) held=$line ;;
+                    *) printf '%s\n' "$line" ;;
+                esac
+            done
+            close "$1""#;
+        let arguments = [
+            "-c",
+            script,
+            "bash",
+            if starts_it { "start" } else { "hold" },
+        ];
+        Self::launch(
+            false,
+            true,
+            "/bin/bash",
+            arguments.map(Into::into).into(),
+            true,
+        )
+    }
+
     fn start(fail_after_input: bool, compact_supported: bool, exit_on_input: bool) -> Self {
         if exit_on_input {
             let arguments = vec!["-c".into(), "IFS= read -r command; exit 7".into()];
@@ -1095,6 +1126,39 @@ fn a_steer_the_provider_closes_without_starting_is_refused_to_the_courier() {
     assert!(fixture.steered_texts().is_empty());
     let state = fixture.handle.snapshot(None).unwrap();
     assert!(state.error.is_none(), "{:?}", state.error);
+}
+
+/// cagents closing the conversation reads what its provider wrote last
+/// before it answers a held steer.
+#[test]
+fn a_held_steer_is_refused_to_the_courier_when_cagents_closes_the_conversation_first() {
+    for starts_it in [false, true] {
+        let mut fixture = RequestRaceFixture::holding_steer(starts_it);
+        fixture.set_state("busy");
+        fixture.set_state("steer-deferred");
+        let answer = fixture
+            .handle
+            .begin_courier_prompt(
+                "into the turn".into(),
+                CourierEntry::Steer,
+                None,
+                Duration::from_millis(200),
+            )
+            .unwrap();
+        assert_eq!(answer.within(Duration::from_millis(200)), None);
+        fixture.close();
+        let outcome = answer.within(TIMEOUT).expect("answered at close");
+        if starts_it {
+            assert_eq!(outcome, Ok(()));
+            assert_eq!(fixture.steered_texts(), ["into the turn"]);
+        } else {
+            assert!(
+                matches!(&outcome, Err(Rejection::Refused(error)) if error.contains("before it started")),
+                "{outcome:?}"
+            );
+            assert!(fixture.steered_texts().is_empty());
+        }
+    }
 }
 
 #[test]

@@ -3498,9 +3498,11 @@ fn a_courier_message_claude_code_took_is_delivered_only_as_it_starts() {
         Some(Err(Rejection::Refused(_)))
     ));
     assert!(!adapter.courier_steer_unrun_at_close());
+    // That turn would drop another as well, so the next waits for it to end.
+    assert!(!adapter.courier_steers());
 
     // A reset may not have dropped what Claude Code held: it stays
-    // delivered.
+    // delivered, and the turn after the reset takes the next.
     let (mut adapter, _) = held();
     adapter
         .receive(json!({"type":"conversation_reset"}))
@@ -3509,6 +3511,10 @@ fn a_courier_message_claude_code_took_is_delivered_only_as_it_starts() {
         adapter.take_courier_steer(),
         Some(Err(Rejection::Unacknowledged(_)))
     ));
+    assert_ne!(
+        adapter.courier_refused_turn,
+        Some(adapter.attention_generation)
+    );
 
     // Let go of at a Stop, it is not coming once Claude Code starts another,
     // unless that answer was stale: it stays delivered.

@@ -1071,6 +1071,7 @@ impl LocalHandle {
                     first_model_reply: None,
                     courier_reply: None,
                     output_read: false,
+                    stdout_reserve: None,
                     offset: 0,
                     queued: 0,
                     stderr: VecDeque::new(),
@@ -1305,12 +1306,18 @@ impl LocalHandle {
                         .unwrap_or_else(|p| p.into_inner()) =
                         actor.adapter.recovery_queue().map(Arc::from);
                 }
+                let closed = had_provider
+                    && direct_closed
+                    && native_closed
+                    && !preserve_holder
+                    && !shared_websocket;
+                // A provider cagents closed may have started the courier's
+                // message just before it went: what it wrote last says, and
+                // applying it answers the courier as any frame would.
+                if actor.courier_reply.is_some() && closed && !actor.output_read {
+                    actor.read_remaining_output();
+                }
                 if let Some(reply) = actor.courier_reply.take() {
-                    let closed = had_provider
-                        && direct_closed
-                        && native_closed
-                        && !preserve_holder
-                        && !shared_websocket;
                     let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
                         Err(
                             if closed
@@ -1335,6 +1342,7 @@ impl LocalHandle {
                     });
                     let _ = reply.send(outcome);
                 }
+                actor.stdout_reserve = None;
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
                 });
@@ -3212,6 +3220,10 @@ struct QueuedWrite {
     expendable: bool,
 }
 
+/// How long a closed provider's output is read for after it exits, for
+/// whatever it wrote last.
+const REMAINING_OUTPUT_WAIT: Duration = Duration::from_secs(1);
+
 fn nonblocking(fd: &impl AsRawFd) -> Result<(), String> {
     let raw = fd.as_raw_fd();
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
@@ -3270,6 +3282,9 @@ struct Actor {
     /// The provider's output ended and every frame of it was read, so it
     /// said all it will.
     output_read: bool,
+    /// The provider's stdout, kept past the read loop so that what a
+    /// provider cagents closes wrote last can still be read.
+    stdout_reserve: Option<std::fs::File>,
     offset: usize,
     queued: usize,
     stderr: VecDeque<u8>,
@@ -3682,6 +3697,10 @@ impl Actor {
         nonblocking(&stdin)?;
         nonblocking(&stdout)?;
         nonblocking(&stderr)?;
+        self.stdout_reserve = std::os::fd::AsFd::as_fd(&stdout)
+            .try_clone_to_owned()
+            .ok()
+            .map(std::fs::File::from);
         self.step(initial)?;
         let mut stdout_eof = false;
         let mut stderr_eof = false;
@@ -4702,6 +4721,65 @@ impl Actor {
             (self.notify)(Update::Observed { generation });
         }
     }
+    /// Reads what an exited provider wrote after the read loop ended, up to
+    /// its end, and applies its frames. `output_read` once the end is
+    /// reached and every frame was applied; a process the provider left
+    /// holding the pipe keeps it unread past [`REMAINING_OUTPUT_WAIT`].
+    fn read_remaining_output(&mut self) {
+        use std::io::Read;
+        let Some(mut stdout) = self.stdout_reserve.take() else {
+            return;
+        };
+        let deadline = Instant::now() + REMAINING_OUTPUT_WAIT;
+        let mut buffer = [0u8; 64 * 1024];
+        let ended = loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) => break true,
+                Ok(read) if self.output.len() + read <= FRAME_LIMIT => {
+                    self.output.extend_from_slice(&buffer[..read]);
+                }
+                Ok(_) => break false,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break false,
+            }
+        };
+        let output = std::mem::take(&mut self.output);
+        self.scanned = 0;
+        let mut lines = output.split(|byte| *byte == b'\n').peekable();
+        let mut applied = true;
+        while let Some(line) = lines.next() {
+            if lines.peek().is_none() {
+                // What follows the last newline is an unfinished frame.
+                applied &= line.is_empty();
+                break;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(frame) = serde_json::from_slice(line) else {
+                continue;
+            };
+            match self.adapter.receive(frame) {
+                Ok(step) => {
+                    if self.provider_step(step).is_err() {
+                        applied = false;
+                    }
+                }
+                Err(_) => {
+                    applied = false;
+                    break;
+                }
+            }
+        }
+        self.output_read = ended && applied;
+    }
+
     fn provider_step(&mut self, step: Step) -> Result<(), String> {
         // An account report is not output of this conversation, so it does
         // not mark an offscreen pane as having something new to read.
