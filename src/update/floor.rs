@@ -1006,59 +1006,38 @@ fn quiesce_inner(
     // Interrupted is a consented outcome, not a provider receipt. Old sources
     // prepare their checkpoint before attempting interruption during shutdown;
     // settle it while they can still serve, before crossing that boundary.
-    preview = settle_interrupts(state, job, preview, source, Duration::from_secs(30))?;
-    let daemon = preview
+    preview = settle_interrupts(state, job, preview, source, INTERRUPT_SETTLE)?;
+    let mut daemon = preview
         .daemon
-        .as_ref()
+        .clone()
         .ok_or_else(|| invalid("The source disappeared during update review"))?;
     if acknowledged_only && daemon.blocked() {
         return Err(acknowledged_prepare_required());
     }
     // Retain the full original census before any floor action can remove a
     // conversation. A later Ready checkpoint contains only its surviving subset.
-    source.capture_before_floor(state, job, daemon)?;
-    let mut service = needs_service_stop(daemon);
+    source.capture_before_floor(state, job, &daemon)?;
+    let mut service = needs_service_stop(&daemon);
     // With no known ends, prepare itself determines whether the service can
     // checkpoint. A refusal has not ended anything and precedes the one stop list.
     if !daemon.blocked() {
-        source.begin_preparation(state, job, daemon)?;
+        source.begin_preparation(state, job, &daemon)?;
         confirmation::check_cancelled(state, job)?;
-        if let Some(mut current) = source.observe_before_window_close(daemon)? {
-            // A carried terminal given input since the review delays the
-            // update, cancellably, until its program has it. The windows are
-            // saving and cannot reach the terminal, so this waits only as
-            // long as a program reading by itself plausibly takes.
-            if preview.preserves_consent(&current)
-                && current
-                    .daemon
-                    .as_ref()
-                    .is_some_and(impact::DaemonImpact::settling_terminal_input)
-            {
-                current =
-                    confirmation::wait_input_settled(state, job, terminal, current, |policy| {
-                        source.observe_policy(policy)
-                    })?;
-                set_phase(
-                    state,
-                    job,
-                    UpdatePhase::ClosingWindows,
-                    "Saving and closing all application windows",
-                )?;
-            }
-            if !preview.preserves_consent(&current)
-                || current.daemon.as_ref().is_none_or(|daemon| !daemon.ready())
-            {
-                return Err(invalid(
-                    "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
-                ));
-            }
+        if let Some(current) = source.observe_before_window_close(&daemon)? {
+            preview = settle_before_window_close(
+                state, job, confirmed, terminal, preview, current, source,
+            )?;
+            daemon = preview
+                .daemon
+                .clone()
+                .ok_or_else(|| invalid("The source disappeared during update review"))?;
         }
         confirmation::check_cancelled(state, job)?;
         // A mixed-protocol successor cannot start until the old windows
         // release their leases. Prove that while the source still serves.
         let drained_windows = source.close_saved_windows()?;
         confirmation::prepared(state, job)?;
-        match source.prepare(daemon) {
+        match source.prepare(&daemon) {
             Ok(()) => return source.stopped(state, job, false),
             Err(source::PrepareError::Refused(error)) => {
                 if drained_windows || acknowledged_only {
@@ -1074,7 +1053,7 @@ fn quiesce_inner(
         }
     }
     if !service {
-        let inventory = source.inventory(daemon, true)?;
+        let inventory = source.inventory(&daemon, true)?;
         service = source.predict_service(&preview, &inventory)?;
     }
     'review: loop {
@@ -1298,6 +1277,101 @@ fn interrupt_poll() -> Duration {
     } else {
         Duration::from_millis(100)
     }
+}
+
+/// How long the update waits for the turns it interrupts to stop.
+const INTERRUPT_SETTLE: Duration = Duration::from_secs(30);
+
+/// How many turns started after the interruptions the update stops in turn
+/// before closing windows, so a provider that keeps starting them cannot hold
+/// the windows saving indefinitely.
+const LATE_TURN_PASSES: usize = 3;
+
+/// Checks, before the windows close, that the work is still as `settled`,
+/// with every confirmed interruption done, and returns what the update then
+/// prepares. `current` is what the source reports as the windows save.
+///
+/// A turn a provider starts after its interruption, such as one it takes up
+/// on its own or work admitted just before the launch fence, is one the
+/// confirmation covers: it is interrupted as the others were, rather than
+/// refusing the update after they were stopped. A carried terminal given
+/// input meanwhile is waited for. Anything else the confirmation does not
+/// cover ends the update before it prepares anything.
+fn settle_before_window_close(
+    state: &Path,
+    job: &mut UpdateJob,
+    confirmed: &impact::Preview,
+    terminal: bool,
+    mut settled: impact::Preview,
+    mut current: impact::Preview,
+    source: &mut impl FloorSource,
+) -> Result<impact::Preview, UpdateError> {
+    let unsettled = |settled: &impact::Preview, current: &impact::Preview| {
+        !settled.preserves_consent(current)
+            || current
+                .daemon
+                .as_ref()
+                .is_none_or(|daemon| !daemon.ready() && !daemon.settling_terminal_input())
+    };
+    for _ in 0..LATE_TURN_PASSES {
+        if !unsettled(&settled, &current) {
+            break;
+        }
+        let interrupting = source.observe_policy(impact::Policy::Interrupt)?;
+        confirmation::check_cancelled(state, job)?;
+        let late_turn = interrupting.daemon.as_ref().is_some_and(|daemon| {
+            daemon
+                .sessions
+                .iter()
+                .any(|item| item.disposition == impact::Disposition::Interrupted)
+        });
+        if !late_turn || !confirmed.covers(&interrupting) {
+            break;
+        }
+        settled = settle_interrupts(state, job, interrupting, source, INTERRUPT_SETTLE)?;
+        set_phase(
+            state,
+            job,
+            UpdatePhase::ClosingWindows,
+            "Saving and closing all application windows",
+        )?;
+        let daemon = settled
+            .daemon
+            .as_ref()
+            .ok_or_else(|| invalid("The source disappeared during update review"))?;
+        let Some(next) = source.observe_before_window_close(daemon)? else {
+            return Ok(settled);
+        };
+        current = next;
+    }
+    // A carried terminal given input since the review delays the update,
+    // cancellably, until its program has it. The windows are saving and
+    // cannot reach the terminal, so this waits only as long as a program
+    // reading by itself plausibly takes.
+    if settled.preserves_consent(&current)
+        && current
+            .daemon
+            .as_ref()
+            .is_some_and(impact::DaemonImpact::settling_terminal_input)
+    {
+        current = confirmation::wait_input_settled(state, job, terminal, current, |policy| {
+            source.observe_policy(policy)
+        })?;
+        set_phase(
+            state,
+            job,
+            UpdatePhase::ClosingWindows,
+            "Saving and closing all application windows",
+        )?;
+    }
+    if !settled.preserves_consent(&current)
+        || current.daemon.as_ref().is_none_or(|daemon| !daemon.ready())
+    {
+        return Err(invalid(
+            "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
+        ));
+    }
+    Ok(settled)
 }
 
 /// A preparation still refused as busy after the reviewed conversations ended.

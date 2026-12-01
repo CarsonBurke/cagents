@@ -53,6 +53,11 @@ struct FakeSource {
     /// A conversation starts a turn the confirmation did not cover while
     /// the update waits for that terminal's input.
     turn_while_terminal_settles: bool,
+    /// How many times a conversation's provider starts a turn of its own
+    /// after its interruption, each as the windows save.
+    late_turns: usize,
+    /// The conversation whose turn started that way, until it is stopped.
+    late_turn: Option<TerminalId>,
     window_close_refused: bool,
     windows_drained: bool,
     close_attempts: usize,
@@ -159,6 +164,14 @@ impl FloorSource for FakeSource {
     fn observe_policy(&mut self, policy: impact::Policy) -> Result<impact::Preview, UpdateError> {
         let daemon = self.preview.daemon.as_mut().unwrap();
         daemon.policy = policy;
+        for session in &mut daemon.sessions {
+            if Some(session.id) == self.late_turn {
+                session.disposition = match policy {
+                    impact::Policy::Interrupt => impact::Disposition::Interrupted,
+                    impact::Policy::WhenIdle => impact::Disposition::WaitsForIdle,
+                };
+            }
+        }
         if policy == impact::Policy::Interrupt && needs_service_stop(daemon) {
             for session in &mut daemon.sessions {
                 if session.disposition == impact::Disposition::WaitsForIdle {
@@ -236,6 +249,19 @@ impl FloorSource for FakeSource {
         &mut self,
         daemon: &impact::DaemonImpact,
     ) -> Result<Option<impact::Preview>, UpdateError> {
+        if self.late_turns > 0 && self.late_turn.is_none() {
+            self.late_turns -= 1;
+            self.late_turn = self
+                .preview
+                .daemon
+                .as_ref()
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|item| item.kind == impact::SessionKind::NativeChat)
+                .map(|item| item.id);
+            self.event("turn started after interrupting");
+        }
         if self.windows_drained || self.window_close_refused {
             return self.observe_policy(daemon.policy).map(Some);
         }
@@ -312,6 +338,12 @@ impl FloorSource for FakeSource {
                     item.identity.push_str(" replacement owner");
                 }
             }
+        }
+        if self
+            .late_turn
+            .is_some_and(|id| self.interrupt_pending.contains(&id))
+        {
+            self.late_turn = None;
         }
         self.interrupt_pending.clear();
         self.preview.daemon.as_mut().unwrap().policy = impact::Policy::WhenIdle;
@@ -601,6 +633,8 @@ fn fixture() -> FakeSource {
         terminal_input_read_after: None,
         cancel_while_terminal_settles: None,
         turn_while_terminal_settles: false,
+        late_turns: 0,
+        late_turn: None,
         window_close_refused: false,
         windows_drained: false,
         close_attempts: 0,
@@ -2571,6 +2605,112 @@ fn terminal_input_given_after_interrupting_is_waited_for_before_closing_windows(
     assert!(at("terminal given input") < at("terminal input read"));
     assert!(at("terminal input read") < at("PrepareConfirmedUpgrade accepted"));
     assert!(source.observations.load(Ordering::Acquire) >= read_after);
+}
+
+/// A provider that starts a turn of its own after its interruption, as the
+/// windows save, has it interrupted as the confirmation covers, rather than
+/// the update refusing after it already stopped the others.
+#[test]
+fn a_turn_started_after_interrupting_is_interrupted_before_closing_windows() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, _) = interrupt_fixture();
+    source.windows_drained = true;
+    source.late_turns = 1;
+    let preview = source.preview.clone();
+    quiesce_source(path, &mut job(path), &preview, true, &mut source).unwrap();
+    let events = source.events.lock().unwrap().clone();
+    let at = |name: &str| {
+        events
+            .iter()
+            .rposition(|event| event == name)
+            .unwrap_or_else(|| panic!("no {name:?} in {events:?}"))
+    };
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == "Interrupt acknowledged; provider still working")
+            .count(),
+        2,
+        "{events:?}"
+    );
+    assert!(
+        at("turn started after interrupting")
+            < at("Interrupt acknowledged; provider still working")
+    );
+    assert!(
+        at("provider interruption confirmed; run inactive")
+            < at("PrepareConfirmedUpgrade accepted"),
+        "{events:?}"
+    );
+    assert_eq!(source.late_turn, None);
+}
+
+/// A provider that keeps starting turns cannot keep the windows saving: the
+/// update stops a few, then ends before it prepares anything.
+#[test]
+fn a_provider_that_keeps_starting_turns_ends_the_update_before_closing_windows() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, _) = interrupt_fixture();
+    source.windows_drained = true;
+    source.late_turns = usize::MAX;
+    let preview = source.preview.clone();
+    let error = quiesce_source(path, &mut job(path), &preview, true, &mut source).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Session ownership or work changed before closing windows"),
+        "{error}"
+    );
+    let events = source.events.lock().unwrap().clone();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == "Interrupt acknowledged; provider still working")
+            .count(),
+        1 + super::LATE_TURN_PASSES,
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.contains("Prepare") || event.contains("shutdown")),
+        "{events:?}"
+    );
+}
+
+/// An update confirmed to wait for idle conversations interrupts none, so a
+/// turn started as the windows save still ends it before anything is prepared.
+#[test]
+fn a_turn_started_before_closing_windows_is_not_interrupted_without_consent() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let mut source = fixture();
+    source.preview.daemon.as_mut().unwrap().sessions[0].kind = impact::SessionKind::NativeChat;
+    source.preview.daemon.as_mut().unwrap().sessions[0].disposition = impact::Disposition::Resumes;
+    source.windows_drained = true;
+    source.late_turns = 1;
+    let preview = source.preview.clone();
+    assert_eq!(
+        preview.daemon.as_ref().unwrap().policy,
+        impact::Policy::WhenIdle
+    );
+    let error = quiesce_source(path, &mut job(path), &preview, true, &mut source).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Session ownership or work changed before closing windows"),
+        "{error}"
+    );
+    assert!(
+        !source
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.contains("Interrupt") || event.contains("Prepare")),
+    );
 }
 
 /// That wait can be cancelled, which prepares nothing.
