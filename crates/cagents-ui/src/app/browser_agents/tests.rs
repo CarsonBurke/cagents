@@ -685,33 +685,89 @@ fn a_failed_reload_or_a_closed_page_leaves_no_false_all_clear() {
     crate::browser::assume_profiles_separate(None);
 }
 
+/// Browser pane `card` reports its history as `pages` of
+/// `https://example.test/`, at entry `current`.
 #[cfg(feature = "integrated-browser")]
-#[test]
-fn going_back_or_forward_past_what_the_person_loaded_warns_again() {
-    use crate::browser::DocumentArrival::{History, Other, Reload};
+fn history(app: &mut Cagents, card: CardId, pages: &[&str], current: usize) {
+    let entries = pages
+        .iter()
+        .map(|page| Url::parse(&format!("https://example.test/{page}")).unwrap())
+        .collect();
+    drop(app.handle_browser_event(
+        card,
+        crate::browser::BrowserEvent::HistoryChanged { entries, current },
+    ));
+}
+
+/// An agent's page the person took over at its history's entry `current`
+/// of `pages`, and reloaded.
+#[cfg(feature = "integrated-browser")]
+fn reloaded_agent_page(pages: &[&str], current: usize) -> (Cagents, CardId, BrowserId) {
+    use crate::browser::DocumentArrival::Reload;
     let (mut app, card, browser) = running_agent_page();
-    // The agent went through two pages before this one.
-    app.browser_session_mut(card).unwrap().history_index = 2;
+    history(&mut app, card, pages, current);
     set_control(&mut app, BrowserControl::Person);
     drop(app.update(Message::BrowserReload(card)));
     app.browser_document_started(card, Reload);
     assert_eq!(app.agent_code_warning(card, browser), None);
+    (app, card, browser)
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn going_back_or_forward_past_what_the_person_loaded_warns_again() {
+    use crate::browser::DocumentArrival::{History, Other};
+    // The agent went through two pages before this one.
+    let (mut app, card, browser) = reloaded_agent_page(&["a", "b", "c"], 2);
     // The person follows a link and comes back: both pages are theirs.
     app.browser_document_started(card, Other);
-    app.browser_history_moved(card, 3);
-    app.browser_session_mut(card).unwrap().history_index = 3;
+    history(&mut app, card, &["a", "b", "c", "d"], 3);
     app.browser_document_started(card, History);
-    app.browser_history_moved(card, 2);
+    history(&mut app, card, &["a", "b", "c", "d"], 2);
     assert_eq!(app.agent_code_warning(card, browser), None);
     // Further back is the agent's page, which the browser may bring back
     // from its cache, code and all, however the move was asked for.
-    app.browser_history_moved(card, 1);
+    history(&mut app, card, &["a", "b", "c", "d"], 1);
     assert!(app.agent_code_warning(card, browser).is_some());
     // Handed back, the page is the agent's to go about again.
     set_control(&mut app, BrowserControl::Agent);
-    app.browser_history_moved(card, 0);
+    history(&mut app, card, &["a", "b", "c", "d"], 0);
     assert_eq!(app.agent_code_warning(card, browser), None);
     crate::browser::assume_profiles_separate(None);
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn a_frames_navigation_from_what_the_person_loaded_stays_theirs() {
+    // The agent went to "d" and "e" and came back to "c", which the person
+    // reloads: "d" and "e" stay ahead of it.
+    let (mut app, card, browser) = reloaded_agent_page(&["a", "b", "c", "d", "e"], 2);
+    // A link inside a frame adds an entry under the page's own address,
+    // with no new document in the main frame, and drops the agent's.
+    history(&mut app, card, &["a", "b", "c", "c"], 3);
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    history(&mut app, card, &["a", "b", "c", "c", "c"], 4);
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    // Back through the frame's entries to the reloaded page stays theirs.
+    history(&mut app, card, &["a", "b", "c", "c", "c"], 2);
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    // Before the reload is the agent's.
+    history(&mut app, card, &["a", "b", "c", "c", "c"], 1);
+    assert!(app.agent_code_warning(card, browser).is_some());
+    crate::browser::assume_profiles_separate(None);
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn stepping_forward_onto_the_agents_entries_warns_again() {
+    for pages in [&["a", "b", "c", "d", "e"][..], &["a", "b", "c", "c"]] {
+        let (mut app, card, browser) = reloaded_agent_page(pages, 2);
+        // The list stays as the agent left it, even where its next entry
+        // reads like one a frame would add.
+        history(&mut app, card, pages, 3);
+        assert!(app.agent_code_warning(card, browser).is_some(), "{pages:?}");
+        crate::browser::assume_profiles_separate(None);
+    }
 }
 
 #[cfg(feature = "integrated-browser")]
