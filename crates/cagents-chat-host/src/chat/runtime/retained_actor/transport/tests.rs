@@ -157,6 +157,11 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
     use crate::agent_execution::mailbox::{EVIDENCE_CAPABILITY, FRAMES_CAPABILITY};
     assert!(!has_frame_capability(&record, FRAMES_CAPABILITY));
     assert!(!has_frame_capability(&record, EVIDENCE_CAPABILITY));
+    // Every helper shows the prompts cagents sends as its notes itself.
+    assert!(has_frame_capability(
+        &record,
+        crate::agent_execution::mailbox::INTERNAL_PROMPTS_CAPABILITY
+    ));
     let record_path = registry::directory(Kind::Native)
         .unwrap()
         .join(format!("{}.json", record.terminal));

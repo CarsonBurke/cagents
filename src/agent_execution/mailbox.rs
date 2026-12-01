@@ -287,6 +287,11 @@ pub const FRAMES_CAPABILITY: &str = "mailbox-frames-3";
 /// Retained helpers with this capability accept evidence alongside input.
 #[cfg(feature = "host")]
 pub const EVIDENCE_CAPABILITY: &str = "mailbox-digests-1";
+/// Retained helpers with this capability show the prompts cagents itself
+/// sends as its notes ([`crate::chat::internal_prompt`]), so the daemon
+/// recognizes them only in what an older helper shows.
+#[cfg(feature = "host")]
+pub const INTERNAL_PROMPTS_CAPABILITY: &str = "internal-prompts-1";
 const SEAL: &str = " · seal ";
 /// What separates the sealed frames of a prompt that hands over several
 /// messages at once.
