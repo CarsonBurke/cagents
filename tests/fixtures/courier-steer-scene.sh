@@ -39,12 +39,12 @@
 #             the moment the notice waits for. Shoots stopped-working, the
 #             turn before the Stop; stopped-notice, the notice shown while
 #             the answer is still out; and stopped-message, the message gone
-#             in above it. Each
-#             second's reading of the transcript, the notices and the
-#             message in order, is logged and kept in the task's
+#             in above it. A reading of the transcript about every two
+#             seconds, the notices and the message in order, is logged and kept in the task's
 #             logs/stopped-timeline-SIDE.txt. The scene fails if a notice is
-#             ever shown twice, and on the after side if the message ends up
-#             anywhere but above it.
+#             ever shown twice, and on the after side unless the notice
+#             showed alone while the answer was out and the message ended up
+#             above it.
 #
 # COURIER_SCENE_CASES names the cases to run, "steered prompted" by default.
 # COURIER_SCENE_QUEUE_SECONDS has the synthetic Claude lead say it queued the
@@ -252,7 +252,7 @@ print("".join(order))
 # answer says the turn took it, goes in above it, and the notice still shows
 # once.
 stopped_case() {
-    local seconds=${COURIER_SCENE_STOP_ANSWER_SECONDS:-8} timeline started now order final=
+    local seconds=${COURIER_SCENE_STOP_ANSWER_SECONDS:-8} timeline started now order final= alone=false
     timeline=$CAGENTS_EVIDENCE_TASK/logs/stopped-timeline-$SIDE.txt
     mkdir -p "${timeline%/*}"
     : >"$config/fixture-stop-takes-steers"
@@ -267,15 +267,18 @@ stopped_case() {
         evidence drive key Escape >/dev/null
     fi
     started=${EPOCHREALTIME/./}
-    # A shot takes a moment or two, past the notice's wait of 1.5 s but well
-    # before the answer.
-    evidence shot stopped-notice
+    # The notice shows within its wait of 1.5 s, well before the answer.
+    await 'stopped this|You stopped' 6
+    shot stopped-notice
     : >"$timeline"
-    # Each second until the answer has come and gone.
+    # About every two seconds, as each reading takes its own time, until the
+    # answer has come and gone. "?" is a reading that failed.
     while :; do
         now=$(( (${EPOCHREALTIME/./} - started) / 1000 ))
-        order=$(transcript_order)
+        order=$(transcript_order) || order='?'
         printf '%sms: %s\n' "$now" "$order" >>"$timeline"
+        # The notice shown alone while the answer is still out.
+        if [ "$order" = N ] && [ "$now" -lt $(( seconds * 1000 )) ]; then alone=true; fi
         case $order in
             *N*N*)
                 log "the notice shows twice: $order"
@@ -289,9 +292,13 @@ stopped_case() {
         fi
         sleep 1
     done
-    await 'Message|cagents message' 10
+    await 'Message from|from Release|Release notes' 10
     shot stopped-message
     log "timeline: $(tr '\n' ' ' <"$timeline")"
+    if [ "$SIDE" = after ] && [ "$alone" = false ]; then
+        log 'the notice never showed alone while the answer was out'
+        exit 1
+    fi
     case $SIDE:$final in
         after:*M*N*) ;;
         after:*)

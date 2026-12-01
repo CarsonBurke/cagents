@@ -1078,6 +1078,9 @@ struct Claude {
     /// no further one, which the courier delivers after it instead.
     courier_refused_turn: Option<u64>,
     interruption: Option<bool>,
+    /// What Claude Code last reported of a turn being stopped, which it
+    /// goes back to should Claude Code refuse the Stop.
+    stopped_detail: String,
     /// The last turn ended because the reader stopped it, which neither the
     /// idle state Claude reports after its result nor the last decision it
     /// left being answered may turn back into a finished turn. Cleared when
@@ -1876,20 +1879,36 @@ impl Claude {
         self.busy = busy;
         if !busy {
             step.events.push(Event::Waiting(false));
+            // A Stop pressed while no turn ran stops nothing that is left,
+            // and must not stop the next turn.
+            self.interruption = None;
         }
-        step.events.push(self.progress(detail));
+        let event = self.progress(detail);
+        step.events.push(event);
+    }
+    /// Whether a running turn is being stopped: the person pressed Stop, and
+    /// the turn has not ended.
+    fn stopping(&self) -> bool {
+        self.busy
+            && self.interruption.is_some()
+            && self.started_generation == Some(self.attention_generation)
     }
     /// The status of the running turn, which reads as stopping from the
     /// person's Stop until the turn ends, whatever Claude Code reports
-    /// meanwhile.
-    fn progress(&self, detail: impl Into<String>) -> Event {
+    /// meanwhile. What it reported is kept for a Stop Claude Code refuses.
+    fn progress(&mut self, detail: impl Into<String>) -> Event {
+        let detail = detail.into();
+        let detail = if self.stopping() {
+            if detail != chat::TURN_STOPPING {
+                self.stopped_detail = detail;
+            }
+            chat::TURN_STOPPING.into()
+        } else {
+            detail
+        };
         Event::Status {
             busy: self.busy,
-            detail: if self.busy && self.interruption.is_some() {
-                chat::TURN_STOPPING.into()
-            } else {
-                detail.into()
-            },
+            detail,
         }
     }
     fn retire(&mut self, id: String, step: &mut Step) {
@@ -5325,7 +5344,8 @@ impl Adapter for Claude {
                 self.interruption = self.busy.then_some(false);
                 // Until the turn ends it takes nothing more: what is written
                 // meanwhile waits rather than steer into a turn being stopped.
-                if self.busy {
+                if self.stopping() {
+                    self.stopped_detail = "Claude is working".into();
                     self.status(true, chat::TURN_STOPPING, &mut step);
                 }
                 Ok(step)
@@ -5880,10 +5900,12 @@ impl Claude {
                                     return Ok(step);
                                 }
                             } else if generation == self.attention_generation {
+                                // The turn goes on, as Claude Code last said.
+                                let stopping = self.stopping();
                                 self.interruption = None;
-                                // The turn goes on.
-                                if self.busy {
-                                    self.status(true, "Claude is working", &mut step);
+                                if stopping {
+                                    let detail = std::mem::take(&mut self.stopped_detail);
+                                    self.status(true, detail, &mut step);
                                 }
                             }
                         }
