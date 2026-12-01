@@ -121,6 +121,7 @@ pub(super) fn inspects(method: &str) -> bool {
         method,
         "Input.dispatchKeyEvent"
             | "Input.dispatchMouseEvent"
+            | "Input.emulateTouchFromMouseEvent"
             | "DOM.setFileInputFiles"
             | "Page.handleFileChooser"
             | "Input.dispatchDragEvent"
@@ -185,7 +186,9 @@ pub(super) fn page_command(method: &str, params: &Value, directory: Option<&Path
         }
         // A middle click pastes the selection, which the whole browser
         // shares, whoever made it.
-        "Input.dispatchMouseEvent" if middle_button(params) => {
+        "Input.dispatchMouseEvent" | "Input.emulateTouchFromMouseEvent"
+            if middle_button(params) =>
+        {
             return refuse(
                 "The middle button is not available to agents: its click pastes what the person or another agent last selected",
             );
@@ -207,37 +210,54 @@ pub(super) fn page_command(method: &str, params: &Value, directory: Option<&Path
     }
 }
 
-/// Whether a key event is one of the shortcuts Chromium pastes on: Ctrl+V,
-/// with or without Shift, and Shift+Insert. The browser's clipboard holds
-/// what any of its pages copied, the person's included, and the pages'
-/// own guard against reading it is a script an agent can disable.
+/// Whether a key event is one Chromium pastes on: the Paste key, Ctrl+V
+/// with or without Shift, or Shift+Insert. The browser's clipboard holds
+/// what any of its pages copied, and the pages' own guard against reading
+/// it is a script an agent can disable or step around.
 fn pastes(params: &Value) -> bool {
-    const CONTROL: u64 = 2;
-    const META: u64 = 4;
-    const SHIFT: u64 = 8;
-    let modifiers = params.get("modifiers").and_then(Value::as_u64).unwrap_or(0);
-    let names = |key: &str, code: &str, virtual_key: u64| {
+    const CONTROL: i64 = 2;
+    const META: i64 = 4;
+    const SHIFT: i64 = 8;
+    /// The X keysym for the Paste key, which Linux reports natively.
+    const PASTE_KEYSYM: i64 = 0x1008_FF6D;
+    let text = |field: &str, expected: &str| {
         params
-            .get("key")
+            .get(field)
             .and_then(Value::as_str)
-            .is_some_and(|named| named.eq_ignore_ascii_case(key))
-            || params.get("code").and_then(Value::as_str) == Some(code)
-            || ["windowsVirtualKeyCode", "nativeVirtualKeyCode"]
-                .iter()
-                .any(|field| params.get(*field).and_then(Value::as_u64) == Some(virtual_key))
+            .is_some_and(|named| named.eq_ignore_ascii_case(expected))
     };
-    (modifiers & (CONTROL | META) != 0 && names("v", "KeyV", 0x56))
-        || (modifiers & SHIFT != 0 && names("Insert", "Insert", 0x2D))
+    let code = |expected: i64| {
+        ["windowsVirtualKeyCode", "nativeVirtualKeyCode"]
+            .iter()
+            .any(|field| integer(params, field) == Some(expected))
+    };
+    let modifiers = integer(params, "modifiers").unwrap_or(0);
+    text("key", "Paste")
+        || text("code", "Paste")
+        || code(PASTE_KEYSYM)
+        || (modifiers & (CONTROL | META) != 0
+            && (text("key", "v") || text("code", "KeyV") || code(0x56)))
+        || (modifiers & SHIFT != 0
+            && (text("key", "Insert") || text("code", "Insert") || code(0x2D)))
 }
 
 /// Whether a mouse event presses, releases or holds the middle button.
 fn middle_button(params: &Value) -> bool {
-    const MIDDLE: u64 = 4;
+    const MIDDLE: i64 = 4;
     params.get("button").and_then(Value::as_str) == Some("middle")
-        || params
-            .get("buttons")
-            .and_then(Value::as_u64)
-            .is_some_and(|buttons| buttons & MIDDLE != 0)
+        || integer(params, "buttons").is_some_and(|buttons| buttons & MIDDLE != 0)
+}
+
+/// An integer field as Chromium reads it, which takes any number with no
+/// fraction: `2`, `2.0` and `2e0` alike.
+fn integer(params: &Value, field: &str) -> Option<i64> {
+    let number = params.get(field)?;
+    number.as_i64().or_else(|| {
+        number
+            .as_f64()
+            .filter(|value| value.fract() == 0.0 && value.abs() < 2f64.powi(53))
+            .map(|value| value as i64)
+    })
 }
 
 fn disallowed_editing_command(params: &Value) -> Option<String> {
@@ -371,6 +391,14 @@ mod tests {
             json!({"type": "keyDown", "modifiers": 4, "key": "V"}),
             json!({"type": "keyDown", "modifiers": 8, "key": "Insert"}),
             json!({"type": "keyDown", "modifiers": 8, "nativeVirtualKeyCode": 45}),
+            json!({"type": "rawKeyDown", "modifiers": 2.0, "windowsVirtualKeyCode": 86.0}),
+            json!({"type": "rawKeyDown", "modifiers": 2, "windowsVirtualKeyCode": 8.6e1}),
+            json!({"type": "keyDown", "modifiers": 10.0, "windowsVirtualKeyCode": 86}),
+            json!({"type": "rawKeyDown", "modifiers": 8.0, "windowsVirtualKeyCode": 45.0}),
+            json!({"type": "rawKeyDown", "modifiers": -1, "windowsVirtualKeyCode": 86}),
+            json!({"type": "rawKeyDown", "key": "Paste", "code": "Paste"}),
+            json!({"type": "rawKeyDown", "code": "Paste"}),
+            json!({"type": "rawKeyDown", "nativeVirtualKeyCode": 0x1008_FF6D_u32}),
         ] {
             assert!(
                 matches!(
@@ -394,14 +422,17 @@ mod tests {
         for params in [
             json!({"type": "mousePressed", "button": "middle", "x": 1, "y": 1}),
             json!({"type": "mouseMoved", "buttons": 4, "x": 1, "y": 1}),
+            json!({"type": "mouseMoved", "buttons": 4.0, "x": 1, "y": 1}),
         ] {
-            assert!(
-                matches!(
-                    decide("Input.dispatchMouseEvent", params.clone()),
-                    Verdict::Refuse(_)
-                ),
-                "{params}"
-            );
+            for method in [
+                "Input.dispatchMouseEvent",
+                "Input.emulateTouchFromMouseEvent",
+            ] {
+                assert!(
+                    matches!(decide(method, params.clone()), Verdict::Refuse(_)),
+                    "{method} {params}"
+                );
+            }
         }
         let clicked =
             json!({"type": "mousePressed", "button": "left", "buttons": 1, "x": 1, "y": 1});

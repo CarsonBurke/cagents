@@ -32,6 +32,7 @@
   const composedPath = Event.prototype.composedPath;
   const defaultPrevented = getter(Event.prototype, 'defaultPrevented');
   const eventTarget = getter(Event.prototype, 'target');
+  const eventType = getter(Event.prototype, 'type');
   const button = getter(MouseEvent.prototype, 'button');
   const clipboardData = getter(ClipboardEvent.prototype, 'clipboardData');
   const hasFocus = Document.prototype.hasFocus;
@@ -51,18 +52,14 @@
   const getSelection = view.getSelection;
   const selectionText = Selection.prototype.toString;
   const slice = String.prototype.slice;
-  const toLowerCase = String.prototype.toLowerCase;
   const includes = Array.prototype.includes;
   const setData = DataTransfer.prototype.setData;
   const getData = DataTransfer.prototype.getData;
-  const clearData = DataTransfer.prototype.clearData;
   const blobText = Blob.prototype.text;
   const then = Promise.prototype.then;
   const resolve = Promise.resolve.bind(Promise);
   const reject = Promise.reject.bind(Promise);
   const setTimer = view.setTimeout;
-  const weakGet = WeakMap.prototype.get;
-  const weakSet = WeakMap.prototype.set;
   const toString = String;
   const DataTransferClass = DataTransfer;
   const ClipboardEventClass = ClipboardEvent;
@@ -107,76 +104,49 @@
     return selection ? apply(selectionText, selection, []) : '';
   };
 
-  const plain = (type) => {
-    const kind = apply(toLowerCase, toString(type), []);
-    return kind === 'text' || kind === 'text/plain';
-  };
-
-  // Copy and cut. The capture listener runs first, the bubble one after the
-  // page's own listeners on the way, while the event is still being
-  // dispatched: the page may restore an earlier selection once it is over.
-  // Once the event is over, the text goes: the page's own if it cancelled
-  // the event, else the selection.
-  const copies = new WeakMap();
-  const recordOf = (event) => apply(weakGet, copies, [event]);
-  const onCopyStart = (event) => {
+  // Copy and cut. Chromium's own clipboard is the whole browser's, read by
+  // any page's native paste, so nothing a page copies may reach it: the
+  // browser's event stops here, before the page's listeners, and the page
+  // gets one of its own with data only it holds. Its text then goes to the
+  // system clipboard: the page's own if it cancelled the event, else what
+  // was selected once the page's listeners ran, which may have changed the
+  // selection on the way.
+  const onCopy = (event) => {
     if (!event.isTrusted) return;
-    // `set` is the page's text since the last look at the data: undefined
-    // when untouched, null when cleared.
-    const record = { selection: selectedText(), during: undefined, set: undefined, data: undefined };
-    apply(weakSet, copies, [event, record]);
-    const data = get(event, clipboardData);
-    if (data) {
-      // On this event's data only, which no longer reads back once the
-      // event is over.
-      defineProperty(data, 'setData', {
-        configurable: true,
-        value: function setData_(type, value) {
-          const result = apply(setData, this, arguments);
-          if (plain(type)) record.set = toString(value);
-          return result;
-        },
-      });
-      defineProperty(data, 'clearData', {
-        configurable: true,
-        value: function clearData_(type) {
-          const result = apply(clearData, this, arguments);
-          if (type === undefined || plain(type)) record.set = null;
-          return result;
-        },
-      });
-    }
-    apply(setTimer, view, [
-      () => {
-        if (get(event, defaultPrevented)) {
-          const text = record.set !== undefined ? record.set : record.data;
-          if (text) bridge('copy', text, false);
-          return;
-        }
-        // Read while the event was dispatched, or before it when the page
-        // stopped it on the way.
-        const text = record.during !== undefined ? record.during : record.selection;
-        if (text) bridge('copy', text, true);
-      },
-      0,
-    ]);
-  };
-  const onCopyEnd = (event) => {
-    const record = recordOf(event);
-    if (!record) return;
-    record.during = selectedText();
-    const data = get(event, clipboardData);
-    if (data) {
+    apply(stopImmediatePropagation, event, []);
+    apply(preventDefault, event, []);
+    const kind = get(event, eventType);
+    // Chromium writes the cancelled event's data, left empty here, in place
+    // of whatever its clipboard held.
+    const own = get(event, clipboardData);
+    if (own) {
       try {
-        record.data = apply(getData, data, ['text/plain']);
-        record.set = undefined;
+        apply(setData, own, ['text/plain', '']);
       } catch (_) {}
     }
+    const path = apply(composedPath, event, []);
+    const target = path[0] || get(event, eventTarget);
+    const data = new DataTransferClass();
+    const copy = new ClipboardEventClass(kind, {
+      clipboardData: data,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    });
+    if (!apply(dispatch, target, [copy])) {
+      const text = apply(getData, data, ['text/plain']);
+      if (text) bridge('copy', text, false);
+      return;
+    }
+    const text = selectedText();
+    if (!text) return;
+    bridge('copy', text, true);
+    // A cut the page left to the browser removes what it took, where the
+    // selection can be edited.
+    if (kind === 'cut') apply(execCommand, currentDocument(), ['delete', false]);
   };
-  listen('copy', onCopyStart, true);
-  listen('cut', onCopyStart, true);
-  listen('copy', onCopyEnd, false);
-  listen('cut', onCopyEnd, false);
+  listen('copy', onCopy, true);
+  listen('cut', onCopy, true);
 
   // Paste: Chromium's own paste event carries Chromium's clipboard, not the
   // system's, so it stops here and a paste with the system's text follows.
