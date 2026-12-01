@@ -141,11 +141,13 @@ surface was resized back and forth on every event, which held the UI thread
 reconfiguring it. Remove this backport when the pinned dependency sizes the
 surface the same way on both paths.
 
-The shell moved and resized popups with `xdg_popup.reposition`, which came with
-version 3 of xdg_wm_base, whatever version it had bound. On an older
-compositor that request is a protocol error, which ends the connection. The
-shell now records the bound version and sends `reposition` only when it is 3
-or later. Elsewhere a popup keeps its first placement, and
+The shell moved and resized popups with `xdg_popup.reposition`, and marked a
+replaced popup's positioner reactive, both of which came with version 3 of
+xdg_wm_base, whatever version it had bound. On an older compositor either
+request is a protocol error, which ends the connection. The shell now records
+the bound version and sends them only when it is 3 or later. Elsewhere a
+`Reposition` action does nothing, and a resized popup takes its new size where
+it was first placed, without being slid or flipped again;
 `platform_specific::popups_reposition` tells the application so, so it can
 close a popup it would have moved. Remove this backport when the pinned
 dependency checks the version itself.
