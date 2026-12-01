@@ -3691,25 +3691,24 @@ fn prepare_upgrade_with_carry_policy(
     // unread in the original kernel PTY until its exact successor adopts it.
     let mut prepared_input = Vec::with_capacity(carried.len());
     for terminal in &carried {
-        let (handle, reviewed) = {
+        let handle = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             if state.descriptor(0, terminal.source.id)?.session != terminal.source {
                 return Err(upgrade_error(
                     "A carried terminal changed before its input could be verified",
                 ));
             }
-            (
-                state.terminals[&terminal.source.id].handle.clone(),
-                // Only a standalone terminal's input is shown in the review.
-                !state.chats.contains_key(&terminal.source.id),
-            )
+            state.terminals[&terminal.source.id].handle.clone()
         };
-        // Input still reaching a standalone terminal's program, or a reply to
-        // a query it just made, settles in moments or once it reads, as the
-        // review says. The terminal resumed and every earlier cut rolls back
-        // as `prepared_input` drops, so busy asks the update to try again.
+        // Input still reaching a terminal's program, or a reply to a query it
+        // just made, settles in moments or once it reads. The terminal resumed
+        // and every earlier cut rolls back as `prepared_input` drops, so busy
+        // asks the update to try again. That holds for a conversation's own
+        // terminal too, although the review shows only a standalone
+        // terminal's input: refusing would end the update after it
+        // interrupted every turn, over input that is about to settle.
         prepared_input.push(PreparedTerminalInput::prepare(handle).map_err(|refusal| {
-            if reviewed && refusal.is_settling() {
+            if refusal.is_settling() {
                 tracing::info!(%refusal, "update preparation waits for terminal input to settle");
                 terminal_input_busy(refusal.to_string())
             } else {
