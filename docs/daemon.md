@@ -380,7 +380,11 @@ automation prechecks must settle first. While anything blocks the
 update, the application offers no way to confirm it: the update becomes
 available once the blockers clear. Only `daemon upgrade` in a terminal can
 confirm stopping blocked work, and the application's review names the exact
-command for that. Changed ownership or impact requires a fresh
+command for that. Its stop list names what ends and, when the terminal service
+keeps running, which kept conversations have their current turn interrupted.
+Nothing is interrupted before that list is confirmed, so cancelling it leaves
+every turn running. A service stop ends the listed turns with the service
+rather than interrupting them first. Changed ownership or impact requires a fresh
 confirmation. The final check also waits behind previously
 accepted provider commands, so a queued prompt cannot masquerade as idle.
 

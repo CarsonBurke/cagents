@@ -201,11 +201,33 @@ fn stop_list(
         };
         (tasks.len() as u64, identity)
     };
+    // A service stop lists these conversations among what it ends.
+    let interrupted_turns = if service {
+        Vec::new()
+    } else {
+        daemon
+            .sessions
+            .iter()
+            .filter(|item| {
+                item.kind == impact::SessionKind::NativeChat
+                    && item.disposition == impact::Disposition::Interrupted
+            })
+            .map(|item| {
+                preview
+                    .labels
+                    .names
+                    .get(&item.id)
+                    .unwrap_or(&item.title)
+                    .clone()
+            })
+            .collect()
+    };
     Ok(StopList {
         from_version: preview.from_version.clone(),
         background_tasks,
         background_identity,
         items,
+        interrupted_turns,
     })
 }
 
@@ -1004,10 +1026,23 @@ fn quiesce_inner(
         source.preflight_floor(state, job, daemon)?;
         confirmation::check_cancelled(state, job)?;
     }
-    // Interrupted is a consented outcome, not a provider receipt. Old sources
-    // prepare their checkpoint before attempting interruption during shutdown;
-    // settle it while they can still serve, before crossing that boundary.
-    preview = settle_interrupts(state, job, preview, source, INTERRUPT_SETTLE)?;
+    // A blocked source ends something, so its interruptions wait for the
+    // stop list's own consent: confirming the review only asked to see what
+    // stops, and cancelling that list must leave every turn running. The
+    // census preflight above already refused what capturing would refuse.
+    let mut interrupts_after_stop_consent = preview.daemon.as_ref().is_some_and(|daemon| {
+        daemon.blocked()
+            && daemon
+                .sessions
+                .iter()
+                .any(|item| item.disposition == impact::Disposition::Interrupted)
+    });
+    if !interrupts_after_stop_consent {
+        // Interrupted is a consented outcome, not a provider receipt. Old sources
+        // prepare their checkpoint before attempting interruption during shutdown;
+        // settle it while they can still serve, before crossing that boundary.
+        preview = settle_interrupts(state, job, preview, source, INTERRUPT_SETTLE)?;
+    }
     let mut daemon = preview
         .daemon
         .clone()
@@ -1015,9 +1050,11 @@ fn quiesce_inner(
     if acknowledged_only && daemon.blocked() {
         return Err(acknowledged_prepare_required(&daemon));
     }
-    // Retain the full original census before any floor action can remove a
-    // conversation. A later Ready checkpoint contains only its surviving subset.
-    source.capture_before_floor(state, job, &daemon)?;
+    if !interrupts_after_stop_consent {
+        // Retain the full original census before any floor action can remove a
+        // conversation. A later Ready checkpoint contains only its surviving subset.
+        source.capture_before_floor(state, job, &daemon)?;
+    }
     let mut service = needs_service_stop(&daemon);
     // With no known ends, prepare itself determines whether the service can
     // checkpoint. A refusal has not ended anything and precedes the one stop list.
@@ -1075,7 +1112,11 @@ fn quiesce_inner(
             if service {
                 source.preflight(current.daemon.as_ref().unwrap())?;
             }
-            let list = stop_list(&current, &inventory, service)?;
+            let mut list = stop_list(&current, &inventory, service)?;
+            if !interrupts_after_stop_consent {
+                // Turns were settled before this list; a late one is refused.
+                list.interrupted_turns.clear();
+            }
             Ok((current, list))
         })?;
         let current = source.observe()?;
@@ -1090,6 +1131,12 @@ fn quiesce_inner(
         if !reviewed.preserves_stop_consent(&latest) || listed.digest() != latest_list.digest() {
             continue;
         }
+        let latest = if interrupts_after_stop_consent {
+            interrupts_after_stop_consent = false;
+            after_stop_consent(state, job, &preview, latest, service, source)?
+        } else {
+            latest
+        };
         let daemon = latest.daemon.as_ref().unwrap();
         let ending: Vec<_> = inventory
             .chats
@@ -1268,6 +1315,44 @@ fn quiesce_inner(
         }
         return source.stopped(state, job, false);
     }
+}
+
+/// What a blocked source's update does once the person has confirmed its
+/// stop list, before it ends anything: only now does it interrupt the turns
+/// the review said it would, then retain the census of what they left.
+///
+/// A service stop ends those turns with everything else it lists, so it
+/// interrupts none of them. Stopping their background tasks first would also
+/// change the stop list the person just confirmed.
+fn after_stop_consent(
+    state: &Path,
+    job: &mut UpdateJob,
+    reviewed: &impact::Preview,
+    latest: impact::Preview,
+    service: bool,
+    source: &mut impl FloorSource,
+) -> Result<impact::Preview, UpdateError> {
+    let latest = if service {
+        latest
+    } else {
+        // The stop list names only what ends. The conversations this
+        // interrupts keep running, so they must still be those reviewed.
+        let (Some(consent), Some(current)) = (&reviewed.daemon, &latest.daemon) else {
+            return Err(invalid("The source disappeared during stop review"));
+        };
+        if let Some(gap) = consent.uncovered(current) {
+            return Err(invalid(format!(
+                "Session ownership changed before interrupting any conversation: {gap}. Review the update again; nothing was stopped."
+            )));
+        }
+        settle_interrupts(state, job, latest, source, INTERRUPT_SETTLE)?
+    };
+    let daemon = latest
+        .daemon
+        .as_ref()
+        .ok_or_else(|| invalid("The source disappeared during stop review"))?;
+    source.capture_before_floor(state, job, daemon)?;
+    Ok(latest)
 }
 
 /// How long the update pauses between checks that the confirmed

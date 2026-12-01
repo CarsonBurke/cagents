@@ -1707,7 +1707,7 @@ fn read_review_choice_from(
 ) -> io::Result<OrdinaryChoice> {
     loop {
         let prompt = if working && stops {
-            "Enter: review stops when they finish   i: interrupt them now   n: cancel\n"
+            "Enter: review stops when they finish   i: review stops now   n: cancel\n"
         } else if working {
             "Enter: update when they finish   i: interrupt them now   n: cancel\n"
         } else if stops {
@@ -4962,7 +4962,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "Enter: review stops when they finish   i: interrupt them now   n: cancel\n"
+            "Enter: review stops when they finish   i: review stops now   n: cancel\n"
         );
     }
 
