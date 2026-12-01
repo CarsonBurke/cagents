@@ -19,7 +19,7 @@
 #   tests/fixtures/website-scene.sh automations # after live, for the dialog
 #   tests/fixtures/website-scene.sh cli         # after live, for the CLI frames
 #   tests/fixtures/website-scene.sh terminals   # or this, for agent terminals,
-#   tests/fixtures/website-scene.sh terminal-agents # then this
+#   tests/fixtures/website-scene.sh terminal-agents # then this, once per terminal
 #
 # `prepare` seeds the website profile, writes the provider homes, saves the
 # device build-server and switches the offline forge on, so the app finds
@@ -127,21 +127,27 @@ terminals)
         claude 'Run the ignored webhook integration tests and fix what fails.' >/dev/null
     ;;
 terminal-agents)
-    # After `terminals`, with that channel open and two terminals opened in it
-    # (Ctrl+Shift+T): starts Claude Code in one and Codex in the other. A
-    # terminal the window adopts is a pane of no channel, so the CLIs are
-    # typed into shells the channel already holds.
+    # After `terminals`, with that channel open: run once after opening its
+    # first terminal (Ctrl+Shift+T), which starts Claude Code there, and again
+    # after opening the second, which starts Codex. The CLI lists terminals in
+    # no pane order, so taking one shell at a time is what puts Claude Code on
+    # the left. A terminal the window adopts is a pane of no channel, so the
+    # CLIs are typed into shells the channel already holds.
     billing=$fixture/home/projects/billing-service
-    mapfile -t shells < <(evidence cli terminal list |
-        awk -v directory="$billing" '$2 == "running" && $NF == directory && $(NF-1) == "billing-service" && $(NF-2) == "·" { print $1 }')
-    [ "${#shells[@]}" -eq 2 ] || {
-        printf 'website-scene: open exactly two terminals in the billing-service channel first (found %s)\n' "${#shells[@]}" >&2
+    listed=$(evidence cli terminal list)
+    mapfile -t shells < <(awk -v directory="$billing" '$2 == "running" && $NF == directory && $(NF-1) == "billing-service" && $(NF-2) == "·" { print $1 }' <<<"$listed")
+    agents=$(awk -v directory="$billing" '$2 == "running" && $NF == directory && $(NF-2) != "·" { count++ } END { print count + 0 }' <<<"$listed")
+    [ "${#shells[@]}" -eq 1 ] && [ "$agents" -le 1 ] || {
+        printf 'website-scene: open one new terminal in the billing-service channel before each run (found %s shells, %s agents)\n' "${#shells[@]}" "$agents" >&2
         exit 1
     }
-    evidence cli terminal write "${shells[0]}" \
-        "clear; exec claude 'Profile the invoice export and cut its memory use.'"$'\n' >/dev/null
-    evidence cli terminal write "${shells[1]}" \
-        "clear; exec codex 'Add a test that exports 10k invoices and checks the CSV header and totals.'"$'\n' >/dev/null
+    if [ "$agents" -eq 0 ]; then
+        evidence cli terminal write "${shells[0]}" \
+            "clear; exec claude 'Profile the invoice export and cut its memory use.'"$'\n' >/dev/null
+    else
+        evidence cli terminal write "${shells[0]}" \
+            "clear; exec codex 'Add a test that exports 10k invoices and checks the CSV header and totals.'"$'\n' >/dev/null
+    fi
     ;;
 *)
     sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
