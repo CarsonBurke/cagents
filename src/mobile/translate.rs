@@ -174,7 +174,8 @@ fn request(request: &chat::Request) -> api::PendingRequest {
     api::PendingRequest {
         id: request.id.clone(),
         kind: match request.kind {
-            chat::RequestKind::Approval => api::RequestKind::Approval,
+            // The mobile app answers a plan by its actions, as an approval.
+            chat::RequestKind::Approval | chat::RequestKind::Plan => api::RequestKind::Approval,
             chat::RequestKind::Question => api::RequestKind::Question,
             chat::RequestKind::Consent => api::RequestKind::Consent,
         },

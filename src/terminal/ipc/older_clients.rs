@@ -60,7 +60,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 257,
+    proven_at: 258,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -222,6 +222,10 @@ pub const BROWSER_AGENTS: u16 = 256;
 pub fn before_browser_agents<T>(_: &T) -> bool {
     encoding_before(BROWSER_AGENTS)
 }
+
+/// The first protocol whose chat requests can be plans to review. A client
+/// before it is sent a plan as an approval, with the same actions.
+pub const PLAN_REQUESTS: u16 = 258;
 
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
@@ -444,6 +448,7 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
     ("cagents::chat::ToolStatus", "Ended", ENDED_TOOL_STATUS),
     ("cagents::agent::ActivityState", "Approval", WAIT_KINDS),
     ("cagents::agent::ActivityState", "Question", WAIT_KINDS),
+    ("cagents::chat::RequestKind", "Plan", PLAN_REQUESTS),
     (
         "cagents::terminal::ipc::ProtocolErrorCode",
         "store_busy",

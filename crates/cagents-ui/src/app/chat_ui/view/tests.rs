@@ -585,9 +585,15 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             generation: 17,
         };
         let document = Some(PathBuf::from("/producing/worktree/.chat"));
-        let mut element =
-            request_view(target, &request, &answers, true, RequestSurface::Transcript)
-                .map(move |message| capture_document_link(message, target, &document));
+        let mut element = request_view(
+            target,
+            &request,
+            &answers,
+            None,
+            true,
+            RequestSurface::Transcript,
+        )
+        .map(move |message| capture_document_link(message, target, &document));
         let renderer = crate::app::tests::headless_renderer();
         let mut tree = Tree::new(element.as_widget());
         let viewport = Rectangle::with_size(Size::new(520.0, 1000.0));
@@ -721,7 +727,14 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         card: CardId::new(),
         generation: 1,
     };
-    let mut element = request_view(target, &request, &answers, true, RequestSurface::Transcript);
+    let mut element = request_view(
+        target,
+        &request,
+        &answers,
+        None,
+        true,
+        RequestSurface::Transcript,
+    );
     let renderer = crate::app::tests::headless_renderer();
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
     let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
@@ -10571,6 +10584,61 @@ fn the_safe_answer_comes_first_and_enter_never_grants() {
         Some("allow")
     );
     assert_eq!(ordered_answers(&claude)[0].id, "allow");
+}
+
+/// A plan is approved by its primary answer, in the provider's order, with
+/// keeping it planning last. Once the reader says what should change, only
+/// keeping it planning sends that: it becomes primary, Enter sends it, and
+/// approving, which would drop it, is unavailable.
+#[test]
+fn a_plan_is_approved_first_and_what_should_change_keeps_it_planning() {
+    let plan = chat::Request {
+        kind: chat::RequestKind::Plan,
+        id: "plan".into(),
+        title: "Claude proposed a plan".into(),
+        description: "# Plan".into(),
+        fields: vec![chat::Field {
+            id: "feedback".into(),
+            label: "What should change?".into(),
+            description: String::new(),
+            choices: vec![],
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
+        }],
+        actions: vec![
+            choice("approve:acceptEdits"),
+            choice("approve:manual"),
+            choice("deny"),
+        ],
+    };
+    assert_eq!(
+        ordered_answers(&plan)
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect::<Vec<_>>(),
+        ["approve:acceptEdits", "approve:manual", "deny"]
+    );
+    assert_eq!(
+        primary_answer(&plan).map(|choice| choice.id.as_str()),
+        Some("approve:acceptEdits")
+    );
+    assert_eq!(
+        submit_answer(&plan).map(|choice| choice.id.as_str()),
+        Some("deny"),
+        "Enter never approves a plan"
+    );
+    let mut answers = Answers::new();
+    assert!(!plan_revised(&plan, &answers));
+    answers.insert(("plan".into(), "feedback".into()), vec!["  ".into()]);
+    assert!(!plan_revised(&plan, &answers), "blank says nothing");
+    answers.insert(("plan".into(), "feedback".into()), vec!["Smaller".into()]);
+    assert!(plan_revised(&plan, &answers));
+    assert_eq!(
+        keep_planning(&plan).map(|choice| choice.id.as_str()),
+        Some("deny")
+    );
 }
 
 fn model(id: &str, label: &str) -> chat::Model {

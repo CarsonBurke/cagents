@@ -234,6 +234,34 @@ class Provider(unittest.TestCase):
         ids = [record["uuid"] for record in records + later]
         self.assertEqual(len(ids), len(set(ids)), ids)
 
+    def test_a_plan_waits_for_its_answer_and_goes_on_in_the_mode_approved(self):
+        (self.config / "fixture-plan.md").write_text("# Plan\n\n1. Edit\n")
+
+        def answer(turn, response):
+            return {"type": "control_response", "response": {
+                "subtype": "success", "request_id": f"fixture-plan-{turn}", "response": response}}
+        approve = {"behavior": "allow", "updatedInput": {}, "updatedPermissions": [
+            {"type": "setMode", "mode": "acceptEdits", "destination": "session"}]}
+        keep = {"behavior": "deny", "message": "Smaller steps"}
+        result, output, _ = self.run_provider(
+            frames=(prompt(1), answer(1, approve), prompt(2), answer(2, keep)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        asked = [frame["request"] for frame in output if frame.get("type") == "control_request"]
+        self.assertEqual([request["tool_name"] for request in asked], ["ExitPlanMode"] * 2)
+        self.assertTrue(all(request["requires_user_interaction"] for request in asked))
+        self.assertEqual(asked[0]["input"]["plan"], "# Plan\n\n1. Edit\n")
+        self.assertEqual(Path(asked[0]["input"]["planFilePath"]).read_text(), "# Plan\n\n1. Edit\n")
+        modes = [frame["permissionMode"] for frame in output
+                 if frame.get("type") == "system" and "permissionMode" in frame]
+        self.assertEqual(modes, ["plan", "acceptEdits", "plan"])
+        results = [block for frame in output if frame.get("type") == "user"
+                   for block in frame["message"]["content"]
+                   if isinstance(block, dict) and block.get("type") == "tool_result"]
+        self.assertEqual([(block.get("is_error", False), block["content"]) for block in results], [
+            (False, "User has approved your plan. You can now start coding."),
+            (True, "Smaller steps")])
+        self.assertEqual(sum(frame.get("type") == "result" for frame in output), 2)
+
     def test_an_exit_line_ends_the_provider_mid_turn_without_a_result(self):
         self.frames({"type": "assistant", "uuid": "partial-@TURN@",
                      "message": {"id": "partial-@TURN@", "role": "assistant",

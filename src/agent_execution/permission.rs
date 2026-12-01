@@ -455,6 +455,35 @@ impl Ceiling {
         )
     }
 
+    /// Whether the session may approve its child's plan, which `provider`'s
+    /// agent then carries out in `mode`: only into a mode it could start
+    /// that child in, since approving the plan leaves the child in it.
+    pub fn may_approve_plan(&self, provider: Provider, mode: &str) -> bool {
+        Mode::parse(provider, mode).is_some_and(|mode| self.admits(provider, mode))
+    }
+
+    /// The refusal of an agent approving its child's plan into a mode looser
+    /// than its own, naming the approvals it may give, `within`, if any.
+    pub fn plan_approval_refusal(&self, mode: &str, within: &[&str]) -> String {
+        let instead = match within {
+            [] => "It can only keep the child planning (`deny`).".to_owned(),
+            within => format!(
+                "It can approve with {}, or keep the child planning (`deny`).",
+                within
+                    .iter()
+                    .map(|action| format!("`{action}`"))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            ),
+        };
+        format!(
+            "{}, {} it can't approve its child's plan with `{}{mode}`. {instead} Or ask the person to answer it in the child's pane in cagents; the child stays yours.",
+            self.describe(),
+            if self.mode.is_some() { "so" } else { "and" },
+            crate::chat::PLAN_APPROVAL,
+        )
+    }
+
     /// The mode a child of `provider` launches in when this session asks for
     /// `requested`: the request itself when it is within this ceiling, and
     /// otherwise a refusal. An omitted mode is pinned: a child of the same
@@ -1631,6 +1660,39 @@ mod tests {
         assert_eq!(
             Ceiling::confirmed(Provider::Claude, Some("default")).approval_refusal(),
             "This agent runs in default mode, so it can't approve its child's tool requests. Ask the person to answer it in the child's pane in cagents; the child stays yours."
+        );
+    }
+
+    /// Approving a plan leaves the child in the mode the approval names, so
+    /// an agent may give it only a mode it could start that child in.
+    #[test]
+    fn a_plan_is_approved_only_into_a_mode_within_the_ceiling() {
+        let manual = Ceiling::confirmed(Provider::Claude, Some("manual"));
+        assert!(manual.may_approve_plan(Provider::Claude, "manual"));
+        assert!(manual.may_approve_plan(Provider::Claude, "default"));
+        assert!(!manual.may_approve_plan(Provider::Claude, "acceptEdits"));
+        assert!(!manual.may_approve_plan(Provider::Claude, "bypassPermissions"));
+        let edits = Ceiling::confirmed(Provider::Claude, Some("acceptEdits"));
+        assert!(edits.may_approve_plan(Provider::Claude, "acceptEdits"));
+        assert!(!edits.may_approve_plan(Provider::Claude, "auto"));
+        // A planning lead can only keep its child planning too.
+        let planning = Ceiling::confirmed(Provider::Claude, Some("plan"));
+        assert!(!planning.may_approve_plan(Provider::Claude, "manual"));
+        // Across providers the tiers compare; an unranked mode never passes.
+        let codex = Ceiling::confirmed(Provider::Codex, Some("workspaceWrite"));
+        assert!(codex.may_approve_plan(Provider::Claude, "acceptEdits"));
+        assert!(!codex.may_approve_plan(Provider::Claude, "auto"));
+        assert!(
+            !Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"))
+                .may_approve_plan(Provider::Claude, "everything")
+        );
+        assert_eq!(
+            manual.plan_approval_refusal("acceptEdits", &["approve:manual"]),
+            "This agent runs in default mode, so it can't approve its child's plan with `approve:acceptEdits`. It can approve with `approve:manual`, or keep the child planning (`deny`). Or ask the person to answer it in the child's pane in cagents; the child stays yours."
+        );
+        assert_eq!(
+            planning.plan_approval_refusal("manual", &[]),
+            "This agent runs in plan mode, so it can't approve its child's plan with `approve:manual`. It can only keep the child planning (`deny`). Or ask the person to answer it in the child's pane in cagents; the child stays yours."
         );
     }
 

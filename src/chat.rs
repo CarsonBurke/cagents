@@ -3974,7 +3974,7 @@ impl<'de> Deserialize<'de> for Field {
     }
 }
 /// What the provider is asking the reader to do, independent of its RPC envelope.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum RequestKind {
     /// Authorize a tool action or additional permissions. Never submit on Enter.
     #[default]
@@ -3983,13 +3983,56 @@ pub enum RequestKind {
     Question,
     /// Provider-managed elicitation or consent. Explicit decisions remain required.
     Consent,
+    /// Review the plan the agent made in plan mode before it carries it out.
+    /// The description is the plan, in Markdown. Approving it lets the agent
+    /// act, in the permission mode its action names (see
+    /// [`plan_approval_mode`]), so it grants as an approval does; the one
+    /// declining action keeps the agent planning.
+    Plan,
+}
+
+/// As derived, except that a client from before plan requests is sent a plan
+/// as the approval it is, which that client answers the same way.
+impl Serialize for RequestKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let kind = match self {
+            Self::Plan
+                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::PLAN_REQUESTS) =>
+            {
+                Self::Approval
+            }
+            kind => *kind,
+        };
+        let name = match kind {
+            Self::Approval => "Approval",
+            Self::Question => "Question",
+            Self::Consent => "Consent",
+            Self::Plan => "Plan",
+        };
+        serializer.serialize_unit_variant("RequestKind", kind as u32, name)
+    }
+}
+
+/// The prefix of a [plan request](RequestKind::Plan)'s approving actions,
+/// which name the permission mode the agent carries the plan out in, as
+/// `approve:acceptEdits`.
+pub const PLAN_APPROVAL: &str = "approve:";
+
+/// The permission mode a plan request's `action` approves the plan in, as
+/// the provider's mode picker names it, or `None` for an action that does
+/// not approve it.
+pub fn plan_approval_mode(action: &str) -> Option<&str> {
+    action
+        .strip_prefix(PLAN_APPROVAL)
+        .filter(|mode| !mode.is_empty())
 }
 
 impl Request {
     /// What the agent waits on the user for while this request is open.
     pub fn wait(&self) -> ActivityState {
         match self.kind {
-            RequestKind::Approval => ActivityState::Approval,
+            // A plan waits on the person's go-ahead as a permission does.
+            RequestKind::Approval | RequestKind::Plan => ActivityState::Approval,
             RequestKind::Question => ActivityState::Question,
             // Mostly a server's form to fill in (an MCP elicitation): input,
             // not a permission, so it is not named as either.
@@ -5118,6 +5161,7 @@ mod tests {
             super::RequestKind::Approval,
             super::RequestKind::Question,
             super::RequestKind::Consent,
+            super::RequestKind::Plan,
         ] {
             request.kind = kind;
             let bytes = postcard::to_stdvec(&request).unwrap();
@@ -5131,6 +5175,14 @@ mod tests {
                 request
             );
         }
+        // A client from before plan requests is sent a plan as an approval,
+        // with the same actions, which it answers the same way.
+        let older = crate::terminal_ipc::PLAN_REQUESTS - 1;
+        request.kind = super::RequestKind::Plan;
+        let sent =
+            crate::terminal_ipc::encoding_for(older, || postcard::to_stdvec(&request)).unwrap();
+        request.kind = super::RequestKind::Approval;
+        assert_eq!(sent, postcard::to_stdvec(&request).unwrap());
     }
 
     #[test]

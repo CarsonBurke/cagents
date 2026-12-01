@@ -311,6 +311,42 @@ long_history_turn() {
     parent=$(printf '%s\n' "$records" | tail -n 1 | jq -r '.uuid')
 }
 
+# Optional plan: while fixture-plan.md exists, each turn proposes it as
+# Claude does on leaving plan mode, with the ExitPlanMode call and the
+# permission request only a person may answer, and waits for that answer.
+# Approving it switches to the mode the answer names and starts on the plan;
+# keeping it planning stays in plan mode and says what it will revise.
+plan_file=$config/fixture-plan.md
+plan_turn() {
+    local tool=fixture-plan-tool-$turn path=$config/plans/fixture-plan.md input
+    mkdir -p "$config/plans"
+    cp "$plan_file" "$path"
+    input=$(jq -cn --rawfile plan "$plan_file" --arg path "$path" '{plan:$plan,planFilePath:$path}')
+    jq -cn --arg session "$session" '{type:"system",subtype:"status",status:null,permissionMode:"plan",session_id:$session}'
+    emit_record "$(jq -cn --arg turn "$turn" '{type:"assistant",uuid:("fixture-plan-intro-"+$turn),message:{id:("fixture-plan-intro-"+$turn),role:"assistant",content:[{type:"text",text:"I have looked through the code and have a plan."}]}}')"
+    emit_record "$(jq -cn --arg turn "$turn" --arg tool "$tool" --argjson input "$input" '{type:"assistant",uuid:("fixture-plan-call-"+$turn),message:{id:("fixture-plan-call-"+$turn),role:"assistant",content:[{type:"tool_use",id:$tool,name:"ExitPlanMode",input:$input}]}}')"
+    jq -cn --arg turn "$turn" --arg tool "$tool" --argjson input "$input" \
+        '{type:"control_request",request_id:("fixture-plan-"+$turn),request:{subtype:"can_use_tool",tool_name:"ExitPlanMode",tool_use_id:$tool,requires_user_interaction:true,input:$input}}'
+}
+
+# The answer to the plan plan_turn proposed, which ends its turn.
+plan_answered() {
+    local plan_turn=${1#fixture-plan-} answer=$2 tool mode message
+    tool=fixture-plan-tool-$plan_turn
+    if [ "$(printf '%s' "$answer" | jq -r '.behavior')" = allow ]; then
+        mode=$(printf '%s' "$answer" | jq -r '.updatedPermissions[0].mode // "default"')
+        jq -cn --arg session "$session" --arg mode "$mode" '{type:"system",subtype:"status",status:null,permissionMode:$mode,session_id:$session}'
+        emit_record "$(jq -cn --arg turn "$plan_turn" --arg tool "$tool" '{type:"user",uuid:("fixture-plan-result-"+$turn),message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:"User has approved your plan. You can now start coding."}]}}')"
+        message="Plan approved. Starting with the first step."
+    else
+        emit_record "$(jq -cn --arg turn "$plan_turn" --arg tool "$tool" --arg message "$(printf '%s' "$answer" | jq -r '.message')" '{type:"user",uuid:("fixture-plan-result-"+$turn),message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,is_error:true,content:$message}]}}')"
+        message="Understood. I'll stay in plan mode and revise the plan."
+    fi
+    emit_record "$(jq -cn --arg turn "$plan_turn" --arg text "$message" '{type:"assistant",uuid:("fixture-plan-reply-"+$turn),message:{id:("fixture-plan-reply-"+$turn),role:"assistant",content:[{type:"text",text:$text}],usage:{input_tokens:4200,output_tokens:60}}}')"
+    jq -cn --arg session "$session" --arg turn "$plan_turn" \
+        '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,session_id:$session}'
+}
+
 # Optional raw stream: each line of fixture-frames.jsonl is one stream-json
 # frame, emitted in order on every turn before its answer, with "@TURN@" in any
 # string replaced by the turn number so IDs stay unique. Assistant and user
@@ -942,6 +978,13 @@ while next_frame; do
         control_request)
             handle_control "$frame"
             ;;
+        control_response)
+            # Only a proposed plan waits on an answer; see plan_turn.
+            request=$(printf '%s' "$frame" | jq -r '.response.request_id // ""')
+            case $request in
+                fixture-plan-*) plan_answered "$request" "$(printf '%s' "$frame" | jq -c '.response.response // {}')" ;;
+            esac
+            ;;
         user)
             uuid=$(printf '%s' "$frame" | jq -r '.uuid')
             if [ "$busy" = true ]; then
@@ -991,6 +1034,10 @@ while next_frame; do
                     rm -f "$config/fixture-stop-on-prompt"
                     emit_record "$(jq -cn --arg turn "$turn" '{type:"assistant",uuid:("fixture-stopping-"+$turn),message:{id:("fixture-stopping-"+$turn),role:"assistant",content:[{type:"text",text:"Starting the full evaluation run now; this step needs a lot of memory."}]}}')"
                     kill -KILL $$
+                fi
+                if [ -f "$plan_file" ]; then
+                    plan_turn
+                    continue
                 fi
                 if [ "$verbosity" = 1 ]; then verbosity_turn; fi
                 if [ "$subagents" = 1 ]; then subagents_turn; fi

@@ -647,6 +647,14 @@ const REQUEST_CEILING: f32 = 420.0;
 /// answers under it.
 const REQUEST_CONTEXT_CEILING: f32 = 160.0;
 
+/// How tall a proposed plan may grow before it scrolls within its request,
+/// keeping what should change and the answers below it in reach.
+const PROPOSED_PLAN_CEILING: f32 = 320.0;
+
+/// How tall the pending questions may grow while one is a plan: the plan is
+/// what the reader is there to read, so it gets more of the pane.
+const PLAN_REQUEST_CEILING: f32 = 600.0;
+
 /// How close to an end of the transcript counts as having reached it.
 ///
 /// History is asked for by the gesture rather than by a control, so the
@@ -1871,24 +1879,54 @@ fn stake(choice: &chat::Choice) -> Stake {
 
 /// An affirmative question control is visually primary even when skipping is
 /// available. Approval and consent decisions remain explicit secondary controls.
+///
+/// A plan's primary answer approves it, in the first mode the provider
+/// offered, as its own dialog does.
 fn primary_answer(request: &chat::Request) -> Option<&chat::Choice> {
-    (request.kind == chat::RequestKind::Question)
-        .then(|| {
-            request
-                .actions
-                .iter()
-                .find(|choice| stake(choice) == Stake::Once)
+    match request.kind {
+        chat::RequestKind::Question => request
+            .actions
+            .iter()
+            .find(|choice| stake(choice) == Stake::Once),
+        chat::RequestKind::Plan => request
+            .actions
+            .iter()
+            .find(|choice| chat::plan_approval_mode(&choice.id).is_some()),
+        chat::RequestKind::Approval | chat::RequestKind::Consent => None,
+    }
+}
+
+/// Whether the reader has said what a plan should change, which only
+/// keeping it planning sends: approving it then would drop what they wrote.
+fn plan_revised(request: &chat::Request, answers: &Answers) -> bool {
+    request.kind == chat::RequestKind::Plan
+        && request.fields.iter().any(|field| {
+            answers
+                .get(&(request.id.clone(), field.id.clone()))
+                .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty()))
         })
-        .flatten()
+}
+
+/// The answer that keeps a plan in planning.
+fn keep_planning(request: &chat::Request) -> Option<&chat::Choice> {
+    request
+        .actions
+        .iter()
+        .find(|choice| stake(choice) == Stake::Refuse)
 }
 
 /// Enter submits a question form, never a permission, consent, or fieldless
 /// yes/no confirmation. The latter has no edited answer to submit deliberately.
+///
+/// Enter in a plan's feedback keeps it planning with what was typed there.
 fn submit_answer(request: &chat::Request) -> Option<&chat::Choice> {
     if request.fields.is_empty() {
         return None;
     }
-    primary_answer(request)
+    match request.kind {
+        chat::RequestKind::Plan => keep_planning(request),
+        _ => primary_answer(request),
+    }
 }
 
 /// The models `query` names, in the order the provider offered them.
@@ -4584,6 +4622,7 @@ impl Runtime {
                                         self.target,
                                         request,
                                         &self.answers,
+                                        self.plans.get(&request.id).map(|plan| plan.1.as_slice()),
                                         available,
                                         RequestSurface::Transcript,
                                     )
@@ -4602,7 +4641,17 @@ impl Runtime {
                     .height(Length::Shrink),
                     design::base,
                 ))
-                .max_height(REQUEST_CEILING)
+                .max_height(
+                    if snapshot
+                        .requests
+                        .iter()
+                        .any(|request| request.kind == chat::RequestKind::Plan)
+                    {
+                        PLAN_REQUEST_CEILING
+                    } else {
+                        REQUEST_CEILING
+                    },
+                )
                 .into(),
             );
         }
@@ -9125,10 +9174,16 @@ pub(super) fn request_view<'a>(
     target: Target,
     request: &'a chat::Request,
     answers: &'a Answers,
+    plan: Option<&'a [cosmic::widget::markdown::Item]>,
     available: bool,
     surface: RequestSurface,
 ) -> Element<'a, Message> {
-    let (question, context) = question_and_context(&request.description);
+    // A plan is Markdown to read, not a question with material beside it.
+    let (question, context) = if request.kind == chat::RequestKind::Plan {
+        ("", "")
+    } else {
+        question_and_context(&request.description)
+    };
     let mut rows: Vec<Element<'a, Message>> = vec![
         widget::row::with_children(vec![
             // The same mark the status line and the sidebar show while the
@@ -9147,6 +9202,9 @@ pub(super) fn request_view<'a>(
         .align_y(Alignment::Center)
         .into(),
     ];
+    if request.kind == chat::RequestKind::Plan {
+        rows.push(plan_view(request, plan));
+    }
     if !question.is_empty() {
         rows.push(
             widget::container(body(question))
@@ -9179,7 +9237,7 @@ pub(super) fn request_view<'a>(
             uri,
         ));
     }
-    rows.push(answers_view(target, request, available, surface));
+    rows.push(answers_view(target, request, answers, available, surface));
     widget::container(
         widget::column::with_children(rows)
             .spacing(step::GAP_M)
@@ -9191,6 +9249,45 @@ pub(super) fn request_view<'a>(
         true,
     ))
     .padding(step::GAP_M)
+    .width(Length::Fill)
+    .into()
+}
+
+/// The plan a request asks the reader to approve, set as the Markdown it is
+/// from `items`, parsed when it arrived, and in a scroll of its own, so the
+/// answers below it stay in reach however long it runs.
+fn plan_view<'a>(
+    request: &'a chat::Request,
+    items: Option<&'a [cosmic::widget::markdown::Item]>,
+) -> Element<'a, Message> {
+    let plan: Element<'a, Message> = match items {
+        Some(items) => {
+            let theme = cosmic::theme::active();
+            cosmic::widget::markdown::view(
+                items,
+                design::markdown_settings(&theme, design::TEXT_BODY),
+            )
+            .map(|uri| action(Action::OpenUrl(uri.to_string())))
+        }
+        None => body(request.description.trim()),
+    };
+    widget::container(
+        widget::scrollable(
+            widget::container(plan)
+                .max_width(design::READABLE_MEASURE)
+                .padding([step::GAP_S as u16, step::GAP_M as u16]),
+        )
+        .direction(iced::widget::scrollable::Direction::Vertical(
+            design::scrollbar(),
+        ))
+        .height(Length::Shrink),
+    )
+    .class(design::surface(
+        Some(design::base),
+        [design::RADIUS_S; 4],
+        true,
+    ))
+    .max_height(PROPOSED_PLAN_CEILING)
     .width(Length::Fill)
     .into()
 }
@@ -9315,6 +9412,9 @@ fn field_view<'a>(
             crate::ui_controls::field::text(
                 if !field.choices.is_empty() {
                     "Or type an answer"
+                } else if request.kind == chat::RequestKind::Plan {
+                    // The plan's field is already named above it.
+                    "Write what Claude should revise"
                 } else if field.label.is_empty() {
                     "Your answer"
                 } else {
@@ -9337,16 +9437,24 @@ fn field_view<'a>(
                     value,
                 ))
             }))
-            // Enter submits an available question form; permissions and consent
-            // require an explicit choice.
-            .on_submit_maybe(submit_answer(request).filter(|_| available).map(|choice| {
-                let answer = action(Action::Answer(
-                    target,
-                    request.id.clone(),
-                    choice.id.clone(),
-                ));
-                move |_: String| answer.clone()
-            }))
+            // Enter submits an available question form, and keeps a plan
+            // planning with what was typed; permissions and consent require
+            // an explicit choice.
+            .on_submit_maybe(
+                submit_answer(request)
+                    .filter(|_| {
+                        available
+                            && (request.kind != chat::RequestKind::Plan || !typed.trim().is_empty())
+                    })
+                    .map(|choice| {
+                        let answer = action(Action::Answer(
+                            target,
+                            request.id.clone(),
+                            choice.id.clone(),
+                        ));
+                        move |_: String| answer.clone()
+                    }),
+            )
             .into(),
         );
     }
@@ -9497,6 +9605,7 @@ fn cost_estimate_label(estimate: crate::chat::pricing::CostEstimate) -> (String,
 fn answers_view<'a>(
     target: Target,
     request: &'a chat::Request,
+    answers: &Answers,
     available: bool,
     surface: RequestSurface,
 ) -> Element<'a, Message> {
@@ -9511,13 +9620,21 @@ fn answers_view<'a>(
         .class(cosmic::theme::Text::Custom(design::muted_text))
         .into();
     }
-    let answers = ordered_answers(request);
-    let primary = primary_answer(request).map(|choice| &choice.id);
+    // Once the reader says what a plan should change, keeping it planning
+    // is what sends that, and approving it would drop it.
+    let revised = plan_revised(request, answers);
+    let primary = if revised {
+        keep_planning(request)
+    } else {
+        primary_answer(request)
+    }
+    .map(|choice| &choice.id);
     widget::row::with_children(
-        answers
+        ordered_answers(request)
             .into_iter()
             .map(|choice| {
-                let message = available.then_some(action(Action::Answer(
+                let dropped = revised && chat::plan_approval_mode(&choice.id).is_some();
+                let message = (available && !dropped).then_some(action(Action::Answer(
                     target,
                     request.id.clone(),
                     choice.id.clone(),
@@ -9560,8 +9677,12 @@ fn answers_view<'a>(
 
 pub(super) fn ordered_answers(request: &chat::Request) -> Vec<&chat::Choice> {
     let mut answers: Vec<_> = request.actions.iter().collect();
-    // A stable sort keeps equal-stake answers in the provider's order.
-    if request.kind != chat::RequestKind::Question {
+    // A stable sort keeps equal-stake answers in the provider's order. A
+    // plan, like a question, keeps that order: approving it comes first.
+    if !matches!(
+        request.kind,
+        chat::RequestKind::Question | chat::RequestKind::Plan
+    ) {
         answers.sort_by_key(|choice| stake(choice));
     }
     answers

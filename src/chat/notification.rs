@@ -305,6 +305,7 @@ impl Snapshot {
             super::RequestKind::Approval => 0,
             super::RequestKind::Question => 1,
             super::RequestKind::Consent => 2,
+            super::RequestKind::Plan => 3,
         }]);
         // A provider can replace a question or its options under the same RPC ID.
         // This fingerprint is internal, never a preview or serialized evidence;
@@ -348,7 +349,8 @@ impl Snapshot {
             && let Some(request) = self.requests.first()
         {
             content.request = Some(match request.kind {
-                super::RequestKind::Approval => RequestType::Approval,
+                // A plan waits on the person's go-ahead, which is an approval.
+                super::RequestKind::Approval | super::RequestKind::Plan => RequestType::Approval,
                 super::RequestKind::Question => RequestType::Question,
                 super::RequestKind::Consent => RequestType::Consent,
             });

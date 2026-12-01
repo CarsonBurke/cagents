@@ -7416,6 +7416,7 @@ fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
                 runtime.target,
                 &runtime.snapshot.requests[0],
                 &runtime.answers,
+                None,
                 true,
                 view::RequestSurface::Transcript,
             ),

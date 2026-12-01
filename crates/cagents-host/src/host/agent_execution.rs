@@ -2716,7 +2716,7 @@ fn owned_provider(
 /// over.
 pub(super) fn answer_grants(provider: crate::agent::Provider, kind: chat::RequestKind) -> bool {
     match kind {
-        chat::RequestKind::Approval | chat::RequestKind::Consent => true,
+        chat::RequestKind::Approval | chat::RequestKind::Consent | chat::RequestKind::Plan => true,
         chat::RequestKind::Question => provider.approves_through_questions(),
     }
 }
@@ -2893,11 +2893,38 @@ fn control(
             }
             // Only an agent that runs with nothing asking may grant what its
             // child asked for. Any agent may refuse it, as the provider's
-            // adapter reads the action.
-            let ceiling = if answer_grants(agent.spec.provider, request.kind) {
-                caller_ceiling(host, authority)?.filter(|ceiling| !ceiling.may_approve())
+            // adapter reads the action. A plan approved into a mode the agent
+            // could start its child in grants no more than that start would.
+            let provider = agent.spec.provider;
+            let plan_mode = (request.kind == chat::RequestKind::Plan)
+                .then(|| chat::plan_approval_mode(&action).map(str::to_owned))
+                .flatten();
+            let ceiling = if answer_grants(provider, request.kind) {
+                caller_ceiling(host, authority)?.filter(|ceiling| {
+                    !ceiling.may_approve()
+                        && !plan_mode
+                            .as_deref()
+                            .is_some_and(|mode| ceiling.may_approve_plan(provider, mode))
+                })
             } else {
                 None
+            };
+            let refusal = |ceiling: &crate::agent_execution::permission::Ceiling| match plan_mode
+                .as_deref()
+            {
+                Some(mode) => {
+                    let within: Vec<_> = request
+                        .actions
+                        .iter()
+                        .map(|choice| choice.id.as_str())
+                        .filter(|id| {
+                            chat::plan_approval_mode(id)
+                                .is_some_and(|mode| ceiling.may_approve_plan(provider, mode))
+                        })
+                        .collect();
+                    ceiling.plan_approval_refusal(mode, &within)
+                }
+                None => ceiling.approval_refusal(),
             };
             if let Some(answer) = answers
                 .iter()
@@ -2918,9 +2945,7 @@ fn control(
                 handle
                     .decline_answer(command)
                     .map_err(|error| match &ceiling {
-                        Some(ceiling) if error == chat::runtime::NOT_A_DECLINE => {
-                            ceiling.approval_refusal()
-                        }
+                        Some(ceiling) if error == chat::runtime::NOT_A_DECLINE => refusal(ceiling),
                         _ => error,
                     })?;
             } else {

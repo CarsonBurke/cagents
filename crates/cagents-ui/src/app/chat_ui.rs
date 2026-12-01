@@ -4186,6 +4186,9 @@ pub(super) struct Runtime {
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: HashSet<String>,
     answers: view::Answers,
+    /// Each pending plan's Markdown, parsed once when it arrives rather than
+    /// on every frame, with the text it was parsed from.
+    plans: HashMap<String, (String, Vec<cosmic::widget::markdown::Item>)>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
@@ -6271,6 +6274,7 @@ impl Runtime {
             child_unfolded: HashMap::new(),
             unfolded: HashSet::new(),
             answers: HashMap::new(),
+            plans: HashMap::new(),
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,
@@ -8316,6 +8320,28 @@ impl Runtime {
                             vec![field.initial.clone()]
                         }
                     });
+            }
+        }
+        self.plans.retain(|id, _| {
+            snapshot
+                .requests
+                .iter()
+                .any(|request| &request.id == id && request.kind == chat::RequestKind::Plan)
+        });
+        for request in &snapshot.requests {
+            if request.kind == chat::RequestKind::Plan
+                && self
+                    .plans
+                    .get(&request.id)
+                    .is_none_or(|(text, _)| *text != request.description)
+            {
+                self.plans.insert(
+                    request.id.clone(),
+                    (
+                        request.description.clone(),
+                        cosmic::widget::markdown::parse(&request.description).collect(),
+                    ),
+                );
             }
         }
         if snapshot.composer != self.snapshot.composer
