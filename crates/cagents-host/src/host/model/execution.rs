@@ -3778,13 +3778,15 @@ fn advance_agent_run_in(
             // it still owns it at the next daemon, so this sends it twice
             // only if the daemon was lost between that write and recording
             // the start; leaving it ended would lose it, and a message with
-            // it, without anyone asked to look.
+            // it, without anyone asked to look. One its owner interrupted
+            // stays stopped.
             if settler == Settler::Lost
                 && state == State::Interrupted
                 && run.state == State::Accepted
                 && run.provider_key.is_none()
                 && suspension == Some(UpdateSuspension::Stopped)
                 && !carrying_on
+                && !forgone
                 && requeues_unstarted(tx, &run)?
             {
                 return take_back_in(tx, run, false);
@@ -9211,6 +9213,38 @@ mod tests {
         // A later daemon finds it as any queued run.
         registry.interrupt_unproven_agent_runs(15).unwrap();
         assert_eq!(registry.agent_run(head.run.id).unwrap(), requeued);
+    }
+
+    /// Its owner interrupted the agent, and with it a run an update stopped
+    /// before its provider started it, before the daemon was lost. The next
+    /// daemon does not send that run: it ends stopped, and the queue goes on.
+    #[test]
+    fn a_run_its_owner_interrupted_before_the_daemon_was_lost_stays_stopped() {
+        let (mut registry, _directory, spawn) = fixture();
+        let head = registry.submit_agent(&Origin::User, &spawn, 10).unwrap();
+        let agent = head.agent.id;
+        let queued = registry
+            .submit_agent(&Origin::User, &follow_up(agent, "behind"), 11)
+            .unwrap();
+        assert!(registry.claim_agent_dispatch(&head, 12).unwrap());
+        assert_eq!(
+            registry.mark_update_suspension(agent, 13).unwrap(),
+            Some(head.run.id)
+        );
+        assert!(
+            registry
+                .forgo_update_continuations(agent, 14)
+                .unwrap()
+                .stopping
+        );
+
+        registry.interrupt_unproven_agent_runs(15).unwrap();
+        let stopped = registry.agent_run(head.run.id).unwrap();
+        assert_eq!(stopped.state, State::Cancelled, "{stopped:?}");
+        assert!(!registry.agent_run_is_queued(head.run.id).unwrap());
+        assert!(!registry.agent_has_unverified_run(agent).unwrap());
+        assert!(registry.agent_run_is_queued(queued.run.id).unwrap());
+        assert_eq!(registry.run_ahead_of(queued.run.id).unwrap(), None);
     }
 
     /// The provider's own report that the turn stopped says the update did
