@@ -147,11 +147,18 @@ fn accepted(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
+/// How many columns of an account's name a reset confirmation shows, so a
+/// long one can't fill the question with words of its own.
+const CONFIRMED_NAME_WIDTH: usize = 40;
+
 /// The account a confirmation asks about: its whole ID, which no label can
 /// stand in for, then its name as the CLI shows it, unless that is the ID.
 fn confirmed_account(account: &AccountId, name: Option<&str>) -> String {
     match name.filter(|name| *name != account.as_str()) {
-        Some(name) => format!("{account} ({name})"),
+        Some(name) => format!(
+            "{account} ({})",
+            super::super::format::clip(name, CONFIRMED_NAME_WIDTH)
+        ),
         None => account.to_string(),
     }
 }
@@ -976,23 +983,8 @@ mod tests {
             .parse()
             .unwrap();
         let mut info = cagents::account::info::AccountInfo {
-            id: account.clone(),
-            provider: cagents::agent::Provider::Claude,
             label: Some("claude/system\n\u{202E}Work\u{200B}".into()),
-            registered_identity: None,
-            observed_identity: None,
-            identity_conflict: false,
-            selected_by_caller: false,
-            default_for_new_chats: false,
-            archived: false,
-            usage: None,
-            remaining: vec![],
-            credits: None,
-            credits_remaining_fraction: None,
-            credits_remaining: None,
-            age_ms: None,
-            stale: false,
-            detail: None,
+            ..super::super::account_info(account.as_str())
         };
         let prompt = confirmation(
             &account,
@@ -1024,6 +1016,21 @@ mod tests {
             ),
             "{prompt}"
         );
+        // A long one is cut before it can add words of its own.
+        info.label = Some("Work)? This clears every limit on every account now".into());
+        let prompt = confirmation(
+            &account,
+            super::super::display_name(&info).as_deref(),
+            &selection,
+            false,
+        );
+        assert!(
+            prompt.starts_with(
+                "Use an account reset for claude/a84362d7-c93d-4130-af49-34e6fd23b531 (Work)? This clears every limit on every…)?"
+            ),
+            "{prompt}"
+        );
+        info.label = None;
         info.registered_identity = None;
         let prompt = confirmation(
             &account,

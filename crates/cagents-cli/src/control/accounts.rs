@@ -200,25 +200,60 @@ fn human(report: &Report) -> String {
             lines.push(format!("  {detail}"));
         }
     }
-    lines.extend(report.diagnostics.iter().cloned());
+    lines.extend(
+        report
+            .diagnostics
+            .iter()
+            .map(|note| super::format::plain(note)),
+    );
     lines.join("\n")
 }
 
-/// What the CLI calls an account beside its ID: its label, or else the email
-/// it is signed in with, as [`super::format::visible`] shows it, so neither can end
-/// a line or pass for another account's name. `--json` gives both whole.
-fn display_name(account: &cagents::account::info::AccountInfo) -> Option<String> {
-    fn email(identity: &Option<cagents::account::Identity>) -> Option<&str> {
-        identity.as_ref()?.email.as_deref()
+/// What the CLI calls an account beside its ID: its label, or else the
+/// email it is signed in with, the first that shows anything. `--json`
+/// gives it as it is.
+fn raw_name(account: &cagents::account::info::AccountInfo) -> Option<&str> {
+    fn email(identity: Option<&cagents::account::Identity>) -> Option<&str> {
+        identity?.email.as_deref()
     }
     [
         account.label.as_deref(),
-        email(&account.registered_identity),
-        email(&account.observed_identity),
+        email(account.registered_identity.as_ref()),
+        email(account.observed_identity.as_ref()),
     ]
     .into_iter()
     .flatten()
-    .find_map(super::format::shown)
+    .find(|name| super::format::shown(name).is_some())
+}
+
+/// [`raw_name`] as [`super::format::visible`] shows it, so it can neither
+/// end a line nor pass for another account's name.
+fn display_name(account: &cagents::account::info::AccountInfo) -> Option<String> {
+    raw_name(account).and_then(super::format::shown)
+}
+
+/// A Claude account with only its ID known, for tests to fill in.
+#[cfg(test)]
+fn account_info(id: &str) -> cagents::account::info::AccountInfo {
+    cagents::account::info::AccountInfo {
+        id: id.parse().unwrap(),
+        provider: cagents::agent::Provider::Claude,
+        label: None,
+        registered_identity: None,
+        observed_identity: None,
+        identity_conflict: false,
+        selected_by_caller: false,
+        default_for_new_chats: false,
+        archived: false,
+        usage: None,
+        remaining: vec![],
+        credits: None,
+        credits_remaining_fraction: None,
+        credits_remaining: None,
+        age_ms: None,
+        stale: false,
+        detail: None,
+    }
 }
 
 #[cfg(test)]
@@ -286,26 +321,12 @@ mod tests {
     fn an_account_is_named_by_what_its_label_or_email_reads_as() {
         let account = |id: &str, label: Option<&str>, email: Option<&str>| {
             cagents::account::info::AccountInfo {
-                id: id.parse().unwrap(),
-                provider: cagents::agent::Provider::Claude,
                 label: label.map(str::to_owned),
                 registered_identity: email.map(|email| cagents::account::Identity {
                     email: Some(email.into()),
                     ..Default::default()
                 }),
-                observed_identity: None,
-                identity_conflict: false,
-                selected_by_caller: false,
-                default_for_new_chats: false,
-                archived: false,
-                usage: None,
-                remaining: vec![],
-                credits: None,
-                credits_remaining_fraction: None,
-                credits_remaining: None,
-                age_ms: None,
-                stale: false,
-                detail: None,
+                ..account_info(id)
             }
         };
         let report = Report {
@@ -344,6 +365,36 @@ mod tests {
         assert!(rows[2].contains("  me@example.invalid  "), "{}", list.human);
         assert!(rows[3].contains("  identity unknown  "), "{}", list.human);
         assert_eq!(list.data["accounts"][0]["name"], "team\nplan\u{202E}");
+        // A label that shows nothing gives way to the email there too.
+        assert_eq!(
+            list.data["accounts"][1]["name"],
+            "me@exam\u{200B}ple.invalid"
+        );
+    }
+
+    /// The email an account is registered with comes before the one last
+    /// seen, which stands in when none is registered.
+    #[test]
+    fn a_registered_email_names_an_account_before_an_observed_one() {
+        let identity = |email: &str| {
+            Some(cagents::account::Identity {
+                email: Some(email.into()),
+                ..Default::default()
+            })
+        };
+        let mut account = account_info("claude/system");
+        account.observed_identity = identity("seen@example.invalid");
+        assert_eq!(
+            display_name(&account).as_deref(),
+            Some("seen@example.invalid")
+        );
+        account.registered_identity = identity("registered@example.invalid");
+        assert_eq!(
+            display_name(&account).as_deref(),
+            Some("registered@example.invalid")
+        );
+        account.label = Some("Work".into());
+        assert_eq!(display_name(&account).as_deref(), Some("Work"));
     }
 }
 
