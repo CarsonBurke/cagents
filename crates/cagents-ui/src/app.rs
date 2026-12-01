@@ -12,6 +12,8 @@ mod channel_open_workload;
 mod channel_ui;
 mod chat_close;
 mod chat_ui;
+#[cfg(feature = "integrated-browser")]
+mod chrome_popup;
 mod chrome_ui;
 use cagents_ui_transcript::command_text;
 mod context_sections;
@@ -5553,6 +5555,8 @@ pub enum Message {
     BrowserImport(browser_import_ui::Action),
     #[cfg(feature = "integrated-browser")]
     BrowserMenu(browser_menu::Action),
+    #[cfg(feature = "integrated-browser")]
+    ChromePopup(chrome_popup::Action),
     BrowserAgent(browser_agents::Action),
     RetryCard(CardId),
     /// Enter pressed on an ended terminal's final screen.
@@ -6397,6 +6401,9 @@ pub struct Cagents {
     /// The context menu open over a browser page, if any.
     #[cfg(feature = "integrated-browser")]
     browser_menu: browser_menu::State,
+    /// The chrome popup shown as a surface of its own, if one is.
+    #[cfg(feature = "integrated-browser")]
+    chrome_popup: chrome_popup::State,
     terminal_teardowns: Vec<JoinHandle<()>>,
     #[cfg(feature = "integrated-browser")]
     browser_factory: Option<Arc<RawWaylandSubsurfaceFactory>>,
@@ -13572,7 +13579,11 @@ impl Cagents {
                 let page: Element<'_, Message> = BrowserWidget::new(&browser.handle)
                 // A document shown in the page's place covers it, so the
                 // page's native surface must not draw over the document.
-                .obscured(self.pane_content_inputs_blocked(id) || browser.document.is_some())
+                .obscured(self.pane_page_covered(id) || browser.document.is_some())
+                // A popup drawn above the page as a surface of its own
+                // leaves it in view, but its keys and presses aren't the
+                // page's meanwhile.
+                .inert(self.pane_content_inputs_blocked(id))
                 .on_shortcut(move |event| browser_shortcut(id, &event))
                 // Typing in the address bar is not typing in the page, but
                 // the pane's shortcuts, such as reload, still answer there.
@@ -16084,6 +16095,21 @@ impl Cagents {
         self.modal_is_open() || self.palette.is_open()
     }
 
+    /// Whether what the window draws covers pane `card`'s content: a dialog,
+    /// the palette or a rename over the window, an inspector over the pane,
+    /// or a chrome popup drawn in the window rather than as a surface above
+    /// it. A browser page's native surface would draw over any of them, so
+    /// it is hidden while one is open.
+    #[cfg(feature = "integrated-browser")]
+    fn pane_page_covered(&self, card: CardId) -> bool {
+        let popup_in_window = self.chrome_ui.open_popup().is_some() && !chrome_popup::surfaces();
+        self.modal_is_open()
+            || self.palette.is_open()
+            || self.chrome_ui.is_renaming()
+            || popup_in_window
+            || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
+    }
+
     /// A pane's overlay takes input from its covered content, while the other
     /// panes and the inspector's own controls remain usable.
     fn pane_content_inputs_blocked(&self, card: CardId) -> bool {
@@ -17705,6 +17731,8 @@ impl Application for Cagents {
             browser_import: browser_import_ui::State::default(),
             #[cfg(feature = "integrated-browser")]
             browser_menu: browser_menu::State::default(),
+            #[cfg(feature = "integrated-browser")]
+            chrome_popup: chrome_popup::State::default(),
             terminal_teardowns: Vec::new(),
             #[cfg(feature = "integrated-browser")]
             browser_factory: None,
@@ -18929,6 +18957,8 @@ impl Application for Cagents {
         self.dispatching -= 1;
         #[cfg(feature = "integrated-browser")]
         let task = self.reconcile_browser_menu(task);
+        #[cfg(feature = "integrated-browser")]
+        let task = self.reconcile_chrome_popup(task);
         let task = self.resume_deferred_update_review(task);
         let task = self.finish_update(
             task,
@@ -20247,7 +20277,9 @@ impl Cagents {
                 // Closing a popup must not begin main-window shutdown.
                 if self.core.main_window_id() != Some(window) {
                     #[cfg(feature = "integrated-browser")]
-                    self.browser_menu_surface_closed(window);
+                    if !self.browser_menu_surface_closed(window) {
+                        return self.chrome_popup_surface_closed(window);
+                    }
                     return Task::none();
                 }
                 // libcosmic reports the closed window through this same
@@ -20661,6 +20693,9 @@ impl Cagents {
                 // would lay out everything sized from the window, such as
                 // the workspace switcher, in the popup's few hundred pixels.
                 if self.core.main_window_id() != Some(window) {
+                    #[cfg(feature = "integrated-browser")]
+                    return self.chrome_popup_surface_opened(window);
+                    #[cfg(not(feature = "integrated-browser"))]
                     return Task::none();
                 }
                 if size.height.is_finite() && size.height > 0.0 {
@@ -20874,6 +20909,8 @@ impl Cagents {
             Message::BrowserImport(action) => self.update_browser_import(action),
             #[cfg(feature = "integrated-browser")]
             Message::BrowserMenu(action) => self.update_browser_menu(action),
+            #[cfg(feature = "integrated-browser")]
+            Message::ChromePopup(action) => self.update_chrome_popup(action),
             Message::BrowserAgent(action) => self.update_browser_agent(action),
             #[cfg(feature = "integrated-browser")]
             Message::ClipboardRead {

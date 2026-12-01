@@ -21,6 +21,11 @@ pub struct SctkPopupSettings {
     pub parent_size: Option<(u32, u32)>,
     /// whether a grab should be requested for the popup after creation
     pub grab: bool,
+    /// whether the popup takes the keys its toplevel receives while it is
+    /// open, as a grabbing popup does, without asking the compositor for a
+    /// grab: the toplevel keeps the keyboard focus, and the shell hands the
+    /// popup its keys
+    pub takes_keyboard: bool,
     /// whether a popup should close when its child popups close
     pub close_with_children: bool,
     /// input zone

@@ -1306,16 +1306,11 @@ impl Cagents {
         } else {
             crate::interaction::tooltip(button, tooltip)
         };
-        crate::ui_controls::popover(
-            anchor,
-            (open && enabled).then(|| self.waiting_popover(wait)),
-            widget::popover::Position::Bottom,
-            chrome_ui::Popup::Update.close(),
-        )
+        self.chrome_popover(chrome_ui::Popup::Update, anchor, open && enabled)
     }
 
     /// Who the update still waits for and what updating now would interrupt.
-    fn waiting_popover(&self, wait: &IdleWait<'_>) -> Element<'_, Message> {
+    pub(super) fn waiting_popover(&self, wait: &IdleWait<'_>) -> Element<'_, Message> {
         let remaining = wait.remaining();
         let heading = widget::row::with_children(vec![
             design::heading(format!("Update to {} is waiting", wait.job.version))

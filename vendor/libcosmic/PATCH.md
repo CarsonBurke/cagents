@@ -84,3 +84,9 @@ the menu symbols in Apple's order, `⇧⌘T`.
 
 The application's `menu_hints_name_keys_as_their_key_caps_do` regression
 compares each hint with the label of the chord it was built from.
+
+# Popups name whether they take the keyboard without a grab
+
+`SctkPopupSettings` has a `takes_keyboard` field in the vendored runtime (see
+`vendor/iced-runtime/README.cagents.md`). Every popup libcosmic creates sets
+it to false, so they behave as before: they grab, or they don't take keys.

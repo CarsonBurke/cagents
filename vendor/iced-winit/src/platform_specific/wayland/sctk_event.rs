@@ -248,7 +248,8 @@ pub enum WindowEventVariant {
 
 #[derive(Debug, Clone)]
 pub enum PopupEventVariant {
-    /// Popup Created; the flag records whether it took an `xdg_popup` grab.
+    /// Popup Created; the flag records whether it takes its toplevel's keys:
+    /// it took an `xdg_popup` grab, or asked for them without one.
     Created(
         QueueHandle<SctkState>,
         CommonSurface,
@@ -965,13 +966,13 @@ impl SctkEvent {
                         surface_id,
                         common,
                         display,
-                        grab,
+                        takes_keys,
                     ) => {
                         let wl_surface = surface.wl_surface();
                         let wrapper = SurfaceIdWrapper::Popup(surface_id);
                         _ = surface_ids
                             .insert(wl_surface.id(), wrapper.clone());
-                        if grab {
+                        if takes_keys {
                             // A layer surface or session lock surface is an
                             // SCTK surface; a window belongs to winit, whose
                             // window id is its `wl_surface` pointer.

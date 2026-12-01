@@ -129,6 +129,7 @@ pub struct BrowserWidget<'a, Message> {
     /// the address bar, takes the typing: the pane's shortcuts still work.
     shortcuts_focused: bool,
     obscured: bool,
+    inert: bool,
     virtual_offset: f32,
     on_focus: Option<Message>,
     on_direct_input: Option<Message>,
@@ -159,6 +160,7 @@ impl<'a, Message> BrowserWidget<'a, Message> {
             model_focused: false,
             shortcuts_focused: false,
             obscured: false,
+            inert: false,
             on_focus: None,
             on_direct_input: None,
             on_shortcut: None,
@@ -227,6 +229,19 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         self
     }
 
+    /// The page stays shown but takes no input, as while a popup drawn
+    /// above it as a surface of its own has the window's keys and its
+    /// presses close the popup.
+    pub fn inert(mut self, inert: bool) -> Self {
+        self.inert = inert;
+        self
+    }
+
+    /// Whether the page takes no input now: covered, or inert.
+    fn refuses_input(&self) -> bool {
+        self.obscured || self.inert
+    }
+
     fn synchronize_presentation(&self, state: &mut WidgetState) -> Result<(), BrowserError> {
         let presented = state.geometry_presented && !self.obscured;
         if state.last_presented != Some(presented) {
@@ -279,8 +294,8 @@ impl<'a, Message> BrowserWidget<'a, Message> {
     }
 
     fn synchronize_focus(&self, state: &mut WidgetState) -> Result<(), BrowserError> {
-        let focused = self.model_focused && !self.obscured;
-        if self.obscured {
+        let focused = self.model_focused && !self.refuses_input();
+        if self.refuses_input() {
             // A pointer press can request model focus one message before the
             // model grants it. Covering that pending request must release its
             // capture even if the browser had not become focused yet.
@@ -467,7 +482,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             self.publish_error(error, shell);
         }
 
-        if self.obscured {
+        if self.refuses_input() {
+            // The page hears no more of the pointer, so it must not keep
+            // hovering what the pointer was over.
+            if state.cursor_inside {
+                state.cursor_inside = false;
+                self.send(BrowserInput::MouseLeave, shell);
+            }
             return;
         }
 
@@ -1174,6 +1195,30 @@ mod tests {
 
         widget.diff(&mut tree);
         assert_eq!(handle.mailbox.drain_coalesced().presented, Some(true));
+    }
+
+    #[test]
+    fn an_inert_page_stays_shown_but_gives_up_the_keyboard() {
+        let handle = BrowserHandle::fixture();
+        let widget = BrowserWidget::<()>::new(&handle).model_focused(true);
+        let mut tree = Tree::new(&widget as &dyn Widget<(), Theme, Renderer>);
+        {
+            let state = tree.state.downcast_mut::<WidgetState>();
+            state.geometry_presented = true;
+            state.last_presented = Some(true);
+            state.focused = true;
+            state.pointer_capture.insert(Button::Left);
+        }
+        let mut inert = BrowserWidget::<()>::new(&handle)
+            .model_focused(true)
+            .inert(true);
+        inert.diff(&mut tree);
+        let commands = handle.mailbox.drain_coalesced();
+        assert_eq!(commands.presented, None, "the page stays shown");
+        assert_eq!(commands.focused, Some(false));
+        let state = tree.state.downcast_ref::<WidgetState>();
+        assert!(!state.focused);
+        assert!(state.pointer_capture.is_empty());
     }
 
     #[test]

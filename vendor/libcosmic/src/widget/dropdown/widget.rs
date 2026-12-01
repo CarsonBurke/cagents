@@ -703,6 +703,7 @@ pub fn update<
                 },
                 parent_size: None,
                 grab: true,
+                takes_keyboard: false,
                 close_with_children: true,
             }
                 },
