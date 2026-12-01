@@ -2570,9 +2570,29 @@ async fn load_shared_preferences(path: PathBuf) -> Option<AppSettings> {
         .flatten()
 }
 
+/// Which step of arming a watch a test makes fail.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchRefusal {
+    /// No inotify instance, as when the user's instances are exhausted.
+    Create,
+    /// No watch on the directory, as when the user's watches are exhausted.
+    Watch,
+}
+
+/// What a test observes or forces inside the shared-preferences stream.
+#[cfg(test)]
+#[derive(Default)]
+struct SharedPreferencesProbe {
+    load_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Attempts to arm a watch that failed, at either step.
+    arm_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    refuse: Option<WatchRefusal>,
+}
+
 fn shared_preferences_stream_inner(
     path: Option<PathBuf>,
-    #[cfg(test)] load_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    #[cfg(test)] probe: SharedPreferencesProbe,
 ) -> impl cosmic::iced::futures::Stream<Item = AppSettings> {
     use std::sync::{
         Arc,
@@ -2602,7 +2622,7 @@ fn shared_preferences_stream_inner(
         macro_rules! load_and_emit {
             () => {
                 #[cfg(test)]
-                if let Some(load_count) = &load_count {
+                if let Some(load_count) = &probe.load_count {
                     load_count.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(settings) = load_shared_preferences(path.clone()).await {
@@ -2629,24 +2649,49 @@ fn shared_preferences_stream_inner(
             let watched = path.clone();
             let watch_parent = parent.clone();
             let rearm_signal = Arc::clone(&rearm_requested);
-            let watcher = notify::RecommendedWatcher::new(
-                move |event: notify::Result<notify::Event>| {
-                    if let Some(wake) = shared_preferences_wake(&event, &watched, &watch_parent) {
-                        if wake == SharedPreferencesWake::Rearm {
-                            // A directory replacement must not be lost behind
-                            // an already queued reload in this one-slot channel.
-                            rearm_signal.store(true, Ordering::Release);
+            let create = || {
+                notify::RecommendedWatcher::new(
+                    move |event: notify::Result<notify::Event>| {
+                        if let Some(wake) = shared_preferences_wake(&event, &watched, &watch_parent)
+                        {
+                            if wake == SharedPreferencesWake::Rearm {
+                                // A directory replacement must not be lost behind
+                                // an already queued reload in this one-slot channel.
+                                rearm_signal.store(true, Ordering::Release);
+                            }
+                            let _ = changed.try_send(wake);
                         }
-                        let _ = changed.try_send(wake);
-                    }
-                },
-                notify::Config::default().with_event_kinds(SHARED_PREFERENCES_EVENT_KINDS),
-            );
+                    },
+                    notify::Config::default().with_event_kinds(SHARED_PREFERENCES_EVENT_KINDS),
+                )
+            };
+            #[cfg(test)]
+            let watcher = if probe.refuse == Some(WatchRefusal::Create) {
+                Err(notify::Error::generic(
+                    "inotify instance refused by the test",
+                ))
+            } else {
+                create()
+            };
+            #[cfg(not(test))]
+            let watcher = create();
             let watcher = match watcher {
                 Ok(mut watcher) => {
-                    match watcher.watch(&parent, notify::RecursiveMode::NonRecursive) {
+                    #[cfg(test)]
+                    let watching = if probe.refuse == Some(WatchRefusal::Watch) {
+                        Err(notify::Error::generic(
+                            "directory watch refused by the test",
+                        ))
+                    } else {
+                        watcher.watch(&parent, notify::RecursiveMode::NonRecursive)
+                    };
+                    #[cfg(not(test))]
+                    let watching = watcher.watch(&parent, notify::RecursiveMode::NonRecursive);
+                    match watching {
                         Ok(()) => Some(watcher),
                         Err(error) => {
+                            #[cfg(test)]
+                            probe.arm_failures.fetch_add(1, Ordering::Relaxed);
                             if !std::mem::replace(&mut warned, true) {
                                 tracing::warn!(%error, path = %parent.display(), "could not watch shared preferences directory");
                             }
@@ -2655,6 +2700,8 @@ fn shared_preferences_stream_inner(
                     }
                 }
                 Err(error) => {
+                    #[cfg(test)]
+                    probe.arm_failures.fetch_add(1, Ordering::Relaxed);
                     if !std::mem::replace(&mut warned, true) {
                         tracing::warn!(%error, path = %path.display(), "could not watch shared preferences");
                     }
@@ -2696,45 +2743,118 @@ pub(super) fn shared_preferences_stream(
     shared_preferences_stream_inner(
         path,
         #[cfg(test)]
-        None,
+        SharedPreferencesProbe::default(),
     )
-}
-
-#[cfg(test)]
-fn shared_preferences_stream_counting_loads(
-    path: Option<PathBuf>,
-    load_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) -> impl cosmic::iced::futures::Stream<Item = AppSettings> {
-    shared_preferences_stream_inner(path, Some(load_count))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// How long a test waits for the stream to publish. A busy shared host can
+    /// run out of inotify instances; the stream then reads the file again
+    /// after [`SHARED_PREFERENCES_WATCH_RETRY`], and a shorter wait would fail
+    /// that correct, degraded stream.
+    const OBSERVE: Duration = SHARED_PREFERENCES_WATCH_RETRY.saturating_mul(2);
+
+    /// The production stream, with a count of its failed watch arming.
+    fn watched_stream(
+        path: &Path,
+    ) -> (
+        impl cosmic::iced::futures::Stream<Item = AppSettings>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let probe = SharedPreferencesProbe::default();
+        let arm_failures = probe.arm_failures.clone();
+        (
+            shared_preferences_stream_inner(Some(path.to_path_buf()), probe),
+            arm_failures,
+        )
+    }
+
+    /// Says on a timeout whether the watch failed to arm, so a recurrence
+    /// tells a refused watch apart from a stalled process.
+    async fn observe<S>(
+        stream: &mut std::pin::Pin<&mut S>,
+        arm_failures: &std::sync::atomic::AtomicUsize,
+    ) -> AppSettings
+    where
+        S: cosmic::iced::futures::Stream<Item = AppSettings>,
+    {
+        use cosmic::iced::futures::StreamExt;
+        match tokio::time::timeout(OBSERVE, stream.next()).await {
+            Ok(settings) => settings.expect("the stream stays open"),
+            Err(_) => panic!(
+                "the stream published nothing within {OBSERVE:?}; {} attempts to arm its watch failed",
+                arm_failures.load(std::sync::atomic::Ordering::Relaxed)
+            ),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn shared_preferences_read_again_without_an_inotify_instance() {
+        read_again_when_the_watch_cannot_be_armed(WatchRefusal::Create).await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn shared_preferences_read_again_without_a_directory_watch() {
+        read_again_when_the_watch_cannot_be_armed(WatchRefusal::Watch).await;
+    }
+
+    async fn read_again_when_the_watch_cannot_be_armed(refusal: WatchRefusal) {
+        use cosmic::iced::futures::pin_mut;
+        use std::sync::atomic::Ordering;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let initial = AppSettings::default();
+        settings::save(&path, &initial).unwrap();
+        let probe = SharedPreferencesProbe {
+            refuse: Some(refusal),
+            ..SharedPreferencesProbe::default()
+        };
+        let arm_failures = probe.arm_failures.clone();
+        let stream = shared_preferences_stream_inner(Some(path.clone()), probe);
+        pin_mut!(stream);
+        assert_eq!(observe(&mut stream, &arm_failures).await, initial);
+        assert_eq!(arm_failures.load(Ordering::Relaxed), 1);
+
+        let started = tokio::time::Instant::now();
+        let mut changed = initial;
+        changed.account_usage_display = settings::AccountUsageDisplay::Used;
+        settings::save(&path, &changed).unwrap();
+        let observed = observe(&mut stream, &arm_failures).await;
+        assert_eq!(
+            observed.account_usage_display,
+            settings::AccountUsageDisplay::Used
+        );
+        assert!(
+            started.elapsed() >= SHARED_PREFERENCES_WATCH_RETRY,
+            "without a watch, the change is read on the retry"
+        );
+        assert_eq!(
+            arm_failures.load(Ordering::Relaxed),
+            2,
+            "the retry tries to arm the watch again"
+        );
+    }
+
     #[tokio::test]
     async fn shared_preferences_observes_account_usage_display_changes_without_sidebar_changes() {
-        use cosmic::iced::futures::{StreamExt, pin_mut};
+        use cosmic::iced::futures::pin_mut;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.toml");
         let mut settings = AppSettings::default();
         settings::save(&path, &settings).unwrap();
-        let stream = shared_preferences_stream(Some(path.clone()));
+        let (stream, arm_failures) = watched_stream(&path);
         pin_mut!(stream);
-        let initial = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let initial = observe(&mut stream, &arm_failures).await;
         assert_eq!(
             initial.account_usage_display,
             settings::AccountUsageDisplay::Left
         );
         settings.account_usage_display = settings::AccountUsageDisplay::Used;
         settings::save(&path, &settings).unwrap();
-        let observed = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let observed = observe(&mut stream, &arm_failures).await;
         assert_eq!(
             observed.account_usage_display,
             settings::AccountUsageDisplay::Used
@@ -2761,13 +2881,14 @@ mod tests {
         // `read_private_file` restores this to 0600 after the watch is armed.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let load_count = Arc::new(AtomicUsize::new(0));
-        let stream =
-            shared_preferences_stream_counting_loads(Some(path.clone()), load_count.clone());
+        let probe = SharedPreferencesProbe {
+            load_count: Some(load_count.clone()),
+            ..SharedPreferencesProbe::default()
+        };
+        let arm_failures = probe.arm_failures.clone();
+        let stream = shared_preferences_stream_inner(Some(path.clone()), probe);
         pin_mut!(stream);
-        let initial = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let initial = observe(&mut stream, &arm_failures).await;
         assert_eq!(initial, settings);
 
         let metadata = notify::Event::new(notify::EventKind::Modify(
@@ -2799,20 +2920,15 @@ mod tests {
 
     #[tokio::test]
     async fn shared_preferences_rearms_after_parent_directory_replacement() {
-        use cosmic::iced::futures::{StreamExt, pin_mut};
+        use cosmic::iced::futures::pin_mut;
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.toml");
         let initial = AppSettings::default();
         settings::save(&path, &initial).unwrap();
-        let stream = shared_preferences_stream(Some(path.clone()));
+        let (stream, arm_failures) = watched_stream(&path);
         pin_mut!(stream);
-        drop(
-            tokio::time::timeout(Duration::from_secs(5), stream.next())
-                .await
-                .unwrap()
-                .unwrap(),
-        );
+        drop(observe(&mut stream, &arm_failures).await);
 
         let removed_parent =
             notify::Event::new(notify::EventKind::Remove(notify::event::RemoveKind::Folder))
@@ -2827,10 +2943,7 @@ mod tests {
         let mut after_replacement = initial;
         after_replacement.account_usage_display = settings::AccountUsageDisplay::Used;
         settings::save(&path, &after_replacement).unwrap();
-        let observed = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let observed = observe(&mut stream, &arm_failures).await;
         assert_eq!(
             observed.account_usage_display,
             settings::AccountUsageDisplay::Used
@@ -2839,10 +2952,7 @@ mod tests {
         let mut later_edit = after_replacement;
         later_edit.account_usage_display = settings::AccountUsageDisplay::Left;
         settings::save(&path, &later_edit).unwrap();
-        let observed = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let observed = observe(&mut stream, &arm_failures).await;
         assert_eq!(
             observed.account_usage_display,
             settings::AccountUsageDisplay::Left,
@@ -2852,27 +2962,19 @@ mod tests {
 
     #[tokio::test]
     async fn shared_preferences_observes_in_place_settings_writes() {
-        use cosmic::iced::futures::{StreamExt, pin_mut};
+        use cosmic::iced::futures::pin_mut;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.toml");
         let initial = AppSettings::default();
         settings::save(&path, &initial).unwrap();
-        let stream = shared_preferences_stream(Some(path.clone()));
+        let (stream, arm_failures) = watched_stream(&path);
         pin_mut!(stream);
-        drop(
-            tokio::time::timeout(Duration::from_secs(5), stream.next())
-                .await
-                .unwrap()
-                .unwrap(),
-        );
+        drop(observe(&mut stream, &arm_failures).await);
 
         let mut changed = initial;
         changed.account_usage_display = settings::AccountUsageDisplay::Used;
         std::fs::write(&path, toml::to_string(&changed).unwrap()).unwrap();
-        let observed = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let observed = observe(&mut stream, &arm_failures).await;
         assert_eq!(
             observed.account_usage_display,
             settings::AccountUsageDisplay::Used
@@ -2881,28 +2983,20 @@ mod tests {
 
     #[tokio::test]
     async fn shared_preferences_observes_delete_then_recreate() {
-        use cosmic::iced::futures::{StreamExt, pin_mut};
+        use cosmic::iced::futures::pin_mut;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.toml");
         let initial = AppSettings::default();
         settings::save(&path, &initial).unwrap();
-        let stream = shared_preferences_stream(Some(path.clone()));
+        let (stream, arm_failures) = watched_stream(&path);
         pin_mut!(stream);
-        drop(
-            tokio::time::timeout(Duration::from_secs(5), stream.next())
-                .await
-                .unwrap()
-                .unwrap(),
-        );
+        drop(observe(&mut stream, &arm_failures).await);
 
         std::fs::remove_file(&path).unwrap();
         let mut changed = initial;
         changed.account_usage_display = settings::AccountUsageDisplay::Used;
         settings::save(&path, &changed).unwrap();
-        let observed = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let observed = observe(&mut stream, &arm_failures).await;
         assert_eq!(
             observed.account_usage_display,
             settings::AccountUsageDisplay::Used
@@ -2911,17 +3005,14 @@ mod tests {
 
     #[tokio::test]
     async fn sidebar_preferences_observes_global_and_project_changes() {
-        use cosmic::iced::futures::{StreamExt, pin_mut};
+        use cosmic::iced::futures::pin_mut;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.toml");
         let initial = AppSettings::default();
         settings::save(&path, &initial).unwrap();
-        let stream = shared_preferences_stream(Some(path.clone()));
+        let (stream, arm_failures) = watched_stream(&path);
         pin_mut!(stream);
-        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let first = observe(&mut stream, &arm_failures).await;
         assert_eq!(first.sidebar_worktrees, settings::SidebarWorktrees::Hidden);
         let mut changed = initial;
         let project = ProjectId::new();
@@ -2930,10 +3021,7 @@ mod tests {
             .sidebar_worktree_overrides
             .insert(project, settings::SidebarWorktrees::Expanded);
         settings::save(&path, &changed).unwrap();
-        let observed = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let observed = observe(&mut stream, &arm_failures).await;
         assert_eq!(
             observed.sidebar_worktrees,
             settings::SidebarWorktrees::Grouped
