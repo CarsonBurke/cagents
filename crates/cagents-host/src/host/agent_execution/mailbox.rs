@@ -3646,6 +3646,45 @@ mod tests {
     }
 
     #[test]
+    fn a_steer_refused_after_its_recipient_read_it_is_not_given_again() {
+        let mut fixture = Delivering::new(&["First", "Second"]);
+        fixture.actor.set_state("busy");
+        fixture.actor.set_state("steer-late");
+        fixture.pass();
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        // While the provider holds its answer, the recipient reads them in
+        // its inbox's history.
+        let lineage = fixture.messages[0].to.lineage;
+        let read = fixture
+            .registry
+            .lock()
+            .unwrap()
+            .read_messages(
+                lineage,
+                Some(fixture.session),
+                &Inbox {
+                    all: true,
+                    replies_to: None,
+                },
+                super::super::now(),
+            )
+            .unwrap();
+        assert_eq!(read.len(), 2);
+        assert!(read.iter().all(|message| message.state == State::Read));
+        // Read where they were given.
+        let read_where_given = vec![(State::Read, Some(fixture.session)); 2];
+        assert_eq!(fixture.states(), read_where_given);
+        // Refused at last, they are not given again: the recipient has them.
+        fixture.actor.set_state("refuse-steer");
+        await_answers(&fixture);
+        assert_eq!(fixture.states(), read_where_given);
+        fixture.actor.settle();
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_count(), 0, "never given again");
+        fixture.actor.close();
+    }
+
+    #[test]
     fn a_steer_taken_after_the_courier_stopped_waiting_stays_delivered_once() {
         let mut fixture = Delivering::new(&["First"]);
         fixture.actor.set_state("busy");
