@@ -1932,6 +1932,7 @@ impl RemoteActor {
             .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(snapshot));
         self.0.stop.store(true, Ordering::Release);
         self.0.wake.notify();
+        self.abandon_replies();
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         let settled = state.completed_without_work();
         if let Some(mut resident) = resident {
@@ -2708,6 +2709,28 @@ impl RemoteActor {
             steer: entry == super::super::CourierEntry::Steer,
         })
     }
+    /// Gives the courier's prompt to the helper, returning once it has
+    /// admitted it; its outcome follows when the helper's actor gives one.
+    pub(in crate::chat::runtime) fn begin_courier_prompt(
+        &self,
+        text: String,
+        entry: super::super::CourierEntry,
+        evidence: Option<crate::agent_execution::mailbox::FrameEvidence>,
+    ) -> Result<super::super::CourierAnswer, Rejection> {
+        let steer = entry == super::super::CourierEntry::Steer;
+        let payload = match evidence {
+            Some(evidence) => InputPayload::Mailbox {
+                run: None,
+                text,
+                evidence,
+                steer,
+            },
+            None => InputPayload::IdlePrompt { text, steer },
+        };
+        self.enqueue_payload_within(payload, Duration::ZERO)
+            .map(super::super::CourierAnswer)
+            .map_err(Rejection::Refused)
+    }
     pub(crate) fn try_idle_compact(&self, request: Option<uuid::Uuid>) -> Result<(), Rejection> {
         if let Some(request) = request {
             match self.try_idle_input(InputPayload::TrackedCompact(request)) {
@@ -2750,24 +2773,19 @@ impl RemoteActor {
 
     pub(in crate::chat::runtime) fn deliver_mailbox(
         &self,
-        target: super::super::MailboxTarget,
+        run: crate::model::RunId,
         text: String,
         evidence: crate::agent_execution::mailbox::FrameEvidence,
     ) -> Result<(), Rejection> {
-        use super::super::{CourierEntry, MailboxTarget};
-        let (run, steer, wait) = match target {
-            MailboxTarget::Run(run) => (Some(run), false, ACKNOWLEDGEMENT_WAIT),
-            MailboxTarget::Courier(entry) => (None, entry == CourierEntry::Steer, Duration::ZERO),
-        };
         let receiver = self
             .enqueue_payload_within(
                 InputPayload::Mailbox {
-                    run,
+                    run: Some(run),
                     text,
                     evidence,
-                    steer,
+                    steer: false,
                 },
-                wait,
+                ACKNOWLEDGEMENT_WAIT,
             )
             .map_err(Rejection::Refused)?;
         receiver
@@ -2845,7 +2863,17 @@ impl RemoteActor {
         self.0.preserved.store(true, Ordering::Release);
         self.0.stop.store(true, Ordering::Release);
         self.0.wake.notify();
+        self.abandon_replies();
         Ok(())
+    }
+    /// This attachment hears no more outcomes, so whoever still waits on an
+    /// input's is told it is unknown: the input may have run.
+    fn abandon_replies(&self) {
+        for pending in &mut *self.0.pending.lock().unwrap_or_else(|p| p.into_inner()) {
+            if let Some(reply) = pending.reply.take() {
+                let _ = reply.send(Err(Rejection::Unacknowledged(STOPPED_INPUT.into())));
+            }
+        }
     }
     fn close_method(&self, method: &str, args: Value, require_exact: bool) -> Result<(), String> {
         self.publish_close_result(
@@ -4172,6 +4200,7 @@ impl Server {
                             text,
                             entry: courier_entry(steer),
                             mailbox: None,
+                            written: None,
                         },
                         None,
                         None,
@@ -4209,6 +4238,7 @@ impl Server {
                                 text,
                                 entry: courier_entry(steer),
                                 mailbox: Some(evidence),
+                                written: None,
                             },
                             None,
                             None,

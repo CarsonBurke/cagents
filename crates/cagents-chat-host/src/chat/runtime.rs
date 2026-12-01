@@ -197,6 +197,9 @@ enum ActorCommand {
         text: String,
         entry: CourierEntry,
         mailbox: Option<crate::agent_execution::mailbox::FrameEvidence>,
+        /// Told once a steer is written and its answer is left to the
+        /// provider, so the courier need not wait for that answer.
+        written: Option<crossbeam_channel::Sender<()>>,
     },
     IdleCompact(Option<uuid::Uuid>),
     CloseIfIdle {
@@ -265,14 +268,6 @@ pub enum CourierEntry {
     Steer,
 }
 
-/// Where a recorded mailbox prompt goes: the run an agent takes it as, or
-/// the conversation, as the courier gives it messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MailboxTarget {
-    Run(crate::model::RunId),
-    Courier(CourierEntry),
-}
-
 /// Why a provider command may not have taken effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejection {
@@ -306,6 +301,40 @@ impl Rejection {
     pub fn run_busy(&self) -> bool {
         matches!(self, Self::Refused(reason) if reason == RUN_BUSY)
     }
+}
+
+/// A conversation's answer to the courier's prompt. A steer's provider can
+/// give it after the courier has stopped waiting, so the courier may take it
+/// later instead.
+pub struct CourierAnswer(delivery::Reply);
+
+impl CourierAnswer {
+    fn answered(outcome: Result<(), Rejection>) -> Self {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        let _ = reply.send(outcome);
+        Self(answer)
+    }
+
+    /// The answer, if it comes within `wait`.
+    pub fn within(&self, wait: Duration) -> Option<Result<(), Rejection>> {
+        match self.0.recv_timeout(wait) {
+            Ok(outcome) => Some(outcome),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Some(Err(unanswered())),
+        }
+    }
+
+    /// The answer, however long it takes. A conversation that goes without
+    /// giving one may still have taken the prompt.
+    pub fn wait(self) -> Result<(), Rejection> {
+        self.0.recv().unwrap_or_else(|_| Err(unanswered()))
+    }
+}
+
+fn unanswered() -> Rejection {
+    Rejection::Unacknowledged(
+        "The conversation went before it said whether it took the courier's prompt".into(),
+    )
 }
 
 impl From<Rejection> for String {
@@ -1388,11 +1417,38 @@ impl LocalHandle {
         text: String,
         entry: CourierEntry,
     ) -> Result<(), Rejection> {
-        self.submit_actor_command(ActorCommand::CourierPrompt {
+        self.begin_courier_prompt(text, entry)?
+            .within(COMMAND_ACKNOWLEDGEMENT)
+            .unwrap_or_else(|| Err(unacknowledged_command()))
+    }
+    /// Gives the courier's prompt to the actor, returning once the actor has
+    /// answered it or, for a steer whose provider answers later, written it.
+    pub(crate) fn begin_courier_prompt(
+        &self,
+        text: String,
+        entry: CourierEntry,
+    ) -> Result<CourierAnswer, Rejection> {
+        let (written, deferred) = crossbeam_channel::bounded(1);
+        let reply = self.enqueue_actor_command(ActorCommand::CourierPrompt {
             text,
             entry,
             mailbox: None,
-        })
+            written: Some(written),
+        })?;
+        // An answer is sent before the command, and with it `written`, is
+        // dropped, so either way the answer is in hand if there is one.
+        crossbeam_channel::select! {
+            recv(reply) -> outcome => Ok(CourierAnswer::answered(
+                outcome.unwrap_or_else(|_| Err(unacknowledged_command())),
+            )),
+            recv(deferred) -> _ => Ok(CourierAnswer(reply)),
+            // A steer the actor has yet to reach still gets its answer,
+            // which the courier may take later.
+            default(COMMAND_ACKNOWLEDGEMENT) => match entry {
+                CourierEntry::Steer => Ok(CourierAnswer(reply)),
+                CourierEntry::Prompt => Err(unacknowledged_command()),
+            },
+        }
     }
 
     pub(crate) fn try_idle_compact(&self, request: Option<uuid::Uuid>) -> Result<(), Rejection> {
@@ -4103,6 +4159,7 @@ impl Actor {
                     ..
                 }
             );
+            let mut written = None;
             let (run, command) = match command {
                 ActorCommand::RetainedProvider { .. } => {
                     unreachable!("retained inputs normalized above")
@@ -4172,7 +4229,9 @@ impl Actor {
                     text,
                     entry,
                     mailbox: evidence,
+                    written: courier_written,
                 } => {
+                    written = courier_written;
                     let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     let refusal = match entry {
                         CourierEntry::Prompt => (!accepts_courier(&state)).then_some(COURIER_BUSY),
@@ -4478,6 +4537,9 @@ impl Actor {
                         // Delivered only once the provider says it took it.
                         self.courier_reply = Some(reply);
                         self.publish_activity();
+                        if let Some(written) = written.take() {
+                            let _ = written.send(());
+                        }
                     } else {
                         let _ = reply.send(result.clone().map_err(Rejection::Unacknowledged));
                     }

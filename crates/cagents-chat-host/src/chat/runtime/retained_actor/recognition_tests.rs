@@ -458,16 +458,16 @@ print(read(struct.unpack('<I',read(4))[0]).decode())
     );
     let evidence = valid_after.evidence(&signer, source.id);
     let expected_prompt = valid_after.text.clone();
-    adopted
+    // Admitted first; its outcome follows from the helper.
+    let answer = adopted
         .0
-        .deliver_mailbox(
-            crate::chat::runtime::MailboxTarget::Courier(
-                crate::chat::runtime::CourierEntry::Prompt,
-            ),
+        .begin_courier_prompt(
             valid_after.text,
-            evidence,
+            crate::chat::runtime::CourierEntry::Prompt,
+            Some(evidence),
         )
         .unwrap();
+    assert_eq!(answer.within(TIMEOUT), Some(Ok(())));
     wait_idle(&adopted.0);
     let received = std::fs::read_to_string(root.path().join("provider-prompt.txt")).unwrap();
     assert_eq!(received, expected_prompt);

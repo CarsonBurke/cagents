@@ -2,8 +2,8 @@
 use super::retained_actor::journal::OutboxEntry;
 use super::retained_actor::transport::{ActorIdentity, RemoteActor, WeakRemote};
 use super::{
-    CourierEntry, LocalHandle, MailboxTarget, Rejection, Store, TitleUnavailable, Update,
-    UpdateReadiness, UpgradeRestoreQueueBudget,
+    CourierEntry, LocalHandle, Rejection, Store, TitleUnavailable, Update, UpdateReadiness,
+    UpgradeRestoreQueueBudget,
 };
 use crate::chat::{
     self, Command, Snapshot,
@@ -432,24 +432,36 @@ impl Handle {
             Owner::Remote(remote) => remote.try_courier_prompt(text, entry),
         }
     }
+    /// As [`Self::try_courier_prompt`], or [`Self::deliver_mailbox`] with
+    /// `evidence`, but returns once the conversation has the prompt: a
+    /// steer's answer can come later, from its provider.
+    pub fn begin_courier_prompt(
+        &self,
+        text: String,
+        entry: CourierEntry,
+        evidence: Option<crate::agent_execution::mailbox::FrameEvidence>,
+    ) -> Result<super::CourierAnswer, Rejection> {
+        match &self.0 {
+            Owner::Local(local) => local.begin_courier_prompt(text, entry),
+            Owner::Remote(remote) => remote.begin_courier_prompt(text, entry, evidence),
+        }
+    }
     pub fn accepts_mailbox_evidence(&self) -> bool {
         match &self.0 {
             Owner::Local(_) => true,
             Owner::Remote(remote) => remote.accepts_mailbox_evidence(),
         }
     }
+    /// Gives a recorded mailbox prompt to `run`, as the agent takes it.
     pub fn deliver_mailbox(
         &self,
-        target: MailboxTarget,
+        run: crate::model::RunId,
         text: String,
         evidence: crate::agent_execution::mailbox::FrameEvidence,
     ) -> Result<(), Rejection> {
         match &self.0 {
-            Owner::Local(local) => match target {
-                MailboxTarget::Run(run) => local.command_for_run(run, mailbox_command(text)),
-                MailboxTarget::Courier(entry) => local.try_courier_prompt(text, entry),
-            },
-            Owner::Remote(remote) => remote.deliver_mailbox(target, text, evidence),
+            Owner::Local(local) => local.command_for_run(run, mailbox_command(text)),
+            Owner::Remote(remote) => remote.deliver_mailbox(run, text, evidence),
         }
     }
 
