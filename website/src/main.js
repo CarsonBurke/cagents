@@ -38,6 +38,25 @@ function setUpViewer(viewer) {
 
 setUpViewer(document.querySelector(".screenshot-viewer"));
 
+// A comparison shows one view at a time once its switch works. The other is
+// inert, so its expand link leaves the tab order.
+for (const figure of document.querySelectorAll(".compare")) {
+  const buttons = figure.querySelectorAll(".compare-switch button");
+  const views = figure.querySelectorAll(".compare-view");
+  const show = (name) => {
+    for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.view === name));
+    for (const view of views) {
+      const shown = view.dataset.view === name;
+      view.toggleAttribute("data-shown", shown);
+      view.inert = !shown;
+    }
+  };
+  for (const button of buttons) button.addEventListener("click", () => show(button.dataset.view));
+  figure.querySelector(".compare-switch").hidden = false;
+  figure.classList.add("switchable");
+  show(buttons[0].dataset.view);
+}
+
 // The sticky navigation gains its bottom border once the page scrolls under it.
 const nav = document.querySelector(".nav");
 const sentinel = document.querySelector(".scroll-sentinel");

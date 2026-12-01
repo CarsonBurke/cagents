@@ -11,7 +11,8 @@
 // CONFIG/sessions/PID.json, keyed by its start time, and keeps each
 // conversation's transcript in CONFIG/projects/PROJECT/ID.jsonl:
 //
-//   claude --resume ID  resumes that saved conversation, or exits 1 if none
+//   claude --resume ID  resumes that saved conversation, replaying its last two
+//                       prompts with their tool calls, or exits 1 if none
 //   claude --resume     shows the saved conversations to pick from
 //   /clear              switches to a new conversation, which has no
 //                       transcript until its first message
@@ -183,16 +184,6 @@ function shownDirectory(directory) {
     return path.basename(directory) || directory;
 }
 
-// A turn's text as the recap shows it: prose only. A code block is dropped,
-// ending the sentence that introduced it, and inline code loses its backticks
-// as Claude Code renders it.
-function recapText(text) {
-    return text
-        .replace(/:?\s*```[\s\S]*?(?:```|$)\s*/g, (block) => (block.startsWith(':') ? '. ' : ' '))
-        .replace(/`([^`\n]+)`/g, '$1')
-        .trim();
-}
-
 function transcriptPath(id) {
     return requireFixtureHome('CLAUDE_CONFIG_DIR', path.join(projectDirectory, `${id}.jsonl`));
 }
@@ -279,20 +270,115 @@ function banner() {
     out(`${dim(`  ${shownDirectory(cwd)}`)}\n\n`);
 }
 
+// What Claude Code's transcript view names each tool, and the argument it
+// shows beside the name.
+const TOOL_NAMES = { Grep: 'Search', Edit: 'Update', MultiEdit: 'Update' };
+function toolCall(use) {
+    const input = use.input || {};
+    const shown = (file) => (path.isAbsolute(file) ? path.relative(cwd, file) || file : file);
+    const argument = input.command
+        ?? (input.file_path && shown(input.file_path))
+        ?? (input.pattern && `pattern: "${input.pattern}"${input.path ? `, path: "${shown(input.path)}"` : ''}`)
+        ?? input.description
+        ?? '';
+    return `${TOOL_NAMES[use.name] || use.name}(${argument})`;
+}
+
+// A tool result as the transcript view summarizes it: a command's first few
+// lines of output, and one line for anything else.
+function toolResult(use, result) {
+    const text = typeof result === 'string'
+        ? result
+        : Array.isArray(result) ? result.filter((part) => part.type === 'text').map((part) => part.text).join('\n') : '';
+    const lines = text.split('\n').filter((line) => line.trim());
+    const count = (number, noun) => `${number} ${noun}${number === 1 ? '' : /(?:s|ch|sh|x)$/.test(noun) ? 'es' : 's'}`;
+    if (use.name === 'Read') return [`Read ${count(lines.length, 'line')}`];
+    if (use.name === 'Edit' && typeof use.input?.new_string === 'string') {
+        const added = use.input.new_string.split('\n').length;
+        const removed = (use.input.old_string || '').split('\n').length;
+        const file = path.isAbsolute(use.input.file_path) ? path.relative(cwd, use.input.file_path) : use.input.file_path;
+        return [`Updated ${file} with ${count(added, 'addition')} and ${count(removed, 'removal')}`];
+    }
+    if (use.name === 'Grep') return [`Found ${count(lines.length, 'match')}`];
+    const kept = lines.slice(0, use.name === 'Bash' ? 3 : 1);
+    if (lines.length > kept.length) kept.push(`… +${lines.length - kept.length} lines`);
+    return kept;
+}
+
+// The conversation as Claude Code replays it on resume: prompts, replies with
+// their code blocks, and each tool call with its result, from the last two
+// prompts on.
+function history(file) {
+    let lines;
+    try {
+        lines = fs.readFileSync(file, 'utf8').split('\n');
+    } catch {
+        return [];
+    }
+    const entries = [];
+    const results = new Map();
+    for (const line of lines) {
+        let record;
+        try {
+            record = JSON.parse(line);
+        } catch {
+            continue;
+        }
+        const content = record.message && record.message.content;
+        if (record.type === 'user' && typeof content === 'string') {
+            if (!content.trimStart().startsWith('<')) entries.push({ kind: 'prompt', text: content });
+        } else if (Array.isArray(content)) {
+            for (const part of content) {
+                if (part.type === 'tool_result') results.set(part.tool_use_id, part.content);
+                else if (record.type === 'user' && part.type === 'text') entries.push({ kind: 'prompt', text: part.text });
+                else if (record.type === 'assistant' && part.type === 'text') entries.push({ kind: 'reply', text: part.text });
+                else if (record.type === 'assistant' && part.type === 'tool_use') entries.push({ kind: 'tool', use: part });
+            }
+        }
+    }
+    const prompts = entries.flatMap((entry, index) => (entry.kind === 'prompt' ? [index] : []));
+    return entries.slice(prompts.length > 2 ? prompts[prompts.length - 2] : 0)
+        .map((entry) => (entry.kind === 'tool' ? { ...entry, result: results.get(entry.use.id) } : entry));
+}
+
+// Prose wraps at word boundaries; a code block keeps its lines, clipped, and
+// inline code loses its backticks, as Claude Code renders them.
+function reply(text, width) {
+    const lines = [];
+    let code = false;
+    for (const paragraph of text.split('\n')) {
+        if (paragraph.startsWith('```')) {
+            code = !code;
+            continue;
+        }
+        if (code) lines.push(clip(paragraph, width));
+        else if (paragraph.trim()) lines.push(...wrap(paragraph.replace(/`([^`\n]+)`/g, '$1'), width, Infinity));
+        else lines.push('');
+    }
+    return lines;
+}
+
 function describe() {
-    const messages = readTranscript(transcriptPath(session));
-    if (messages === null) {
+    const file = transcriptPath(session);
+    if (readTranscript(file) === null) {
         out(`${dim('New conversation')}\n\n`);
         return;
     }
     out(`${dim('Resumed conversation')}\n\n`);
     const width = columns() - 2;
-    for (const message of messages.slice(-4)) {
-        const mark = message.role === 'user' ? '>' : accent('●');
-        const prose = recapText(message.text);
-        if (!prose) continue;
-        const [first, ...rest] = wrap(prose, width, 6);
-        out(`${mark} ${first}\n${rest.map((line) => `  ${line}\n`).join('')}\n`);
+    for (const entry of history(file)) {
+        if (entry.kind === 'prompt') {
+            const [first, ...rest] = wrap(entry.text, width, Infinity);
+            out(`> ${first}\n${rest.map((line) => `  ${line}\n`).join('')}\n`);
+        } else if (entry.kind === 'reply') {
+            const [first, ...rest] = reply(entry.text, width);
+            out(`${accent('●')} ${first}\n${rest.map((line) => (line ? `  ${line}\n` : '\n')).join('')}\n`);
+        } else {
+            out(`${green('●')} ${bold(clip(toolCall(entry.use), width))}\n`);
+            const result = entry.result === undefined ? [] : toolResult(entry.use, entry.result);
+            result.forEach((line, index) => out(`${index ? '     ' : '  ⎿  '}${dim(clip(line, width - 5))}\n`));
+            out('\n');
+        }
     }
 }
 
@@ -555,7 +641,8 @@ process.stdout.on('resize', () => {
         banner();
         drawTurn(activeTurn.text, activeTurn.turn);
     } else if (!line) {
-        out('\x1b[2J\x1b[H');
+        // Scrollback drawn for the old width goes too, as Claude Code clears it.
+        out('\x1b[2J\x1b[3J\x1b[H');
         banner();
         describe();
         prompt();

@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import test from "node:test";
 import { renderDownloads, SITE, VISITOR_PLATFORMS } from "../lib/downloads.js";
 import { features, GROUPS } from "../lib/features.js";
+import { keepFlagsWhole } from "../lib/html.js";
 import { renderArrowLinks } from "../lib/links.js";
 import { renderSitePage } from "../lib/page.js";
 import { pages } from "../lib/pages.js";
@@ -32,7 +33,8 @@ const otherPages = Object.entries(pages).filter(([name]) => name !== "home").map
 
 test("every screenshot screens.json lists is shown on some page", () => {
   const shown = new Set(Object.values(pages).flatMap(({ source }) =>
-    [...readFileSync(new URL(source, root), "utf8").matchAll(/<!--screenshot:([a-z0-9-]+?)(?::eager)?-->/g)].map(([, name]) => name)));
+    [...readFileSync(new URL(source, root), "utf8").matchAll(/<!--(?:screenshot:([a-z0-9-]+?)(?::eager)?|compare:([a-z0-9-]+?):([a-z0-9-]+?))-->/g)]
+      .flatMap((names) => names.slice(1).filter(Boolean))));
   assert.deepEqual(Object.keys(screens).filter((name) => !shown.has(name)), []);
 });
 
@@ -65,12 +67,15 @@ test("images are sized, described and lazy below the fold", () => {
 });
 
 test("each screenshot links directly to its fallback image", () => {
-  const previews = [...page.matchAll(/<a class="shot-expand" href="([^"]+)">([\s\S]*?)<\/a>/g)];
-  assert.equal(previews.length, Object.keys(screens).length);
-  for (const [, path, content] of previews) {
-    assert.ok(existsSync(new URL(path.slice(1), root)), `${path} is missing`);
-    assert.ok(content.includes(`<img src="${path}"`), `${path} is not the preview's fallback image`);
+  const linked = new Set();
+  for (const html of [page, ...otherPages]) {
+    for (const [, path, content] of html.matchAll(/<a class="shot-expand" href="([^"]+)">([\s\S]*?)<\/a>/g)) {
+      assert.ok(existsSync(new URL(path.slice(1), root)), `${path} is missing`);
+      assert.ok(content.includes(`<img src="${path}"`), `${path} is not the preview's fallback image`);
+      linked.add(path);
+    }
   }
+  assert.equal(linked.size, Object.keys(screens).length);
 });
 
 // GitHub's anchor for a Markdown heading.
@@ -120,12 +125,13 @@ test("install actions lead to project guides or release downloads", () => {
   assert.doesNotMatch(text, /\bv?\d+\.\d+\.\d+\b/, "the page names no release version");
 });
 
-test("every screenshot on the page offers the same themes", () => {
-  const pictures = [...page.matchAll(/<picture[^>]*>([\s\S]*?)<\/picture>/g)].map(([, content]) =>
-    [...content.matchAll(/media="(\(prefers-color-scheme: [^"]+\))"/g)].map(([, media]) => media).join(","),
-  );
-  assert.equal(pictures.length, Object.keys(screens).length);
-  assert.equal(new Set(pictures).size, 1, `screenshots mix theme sets: ${[...new Set(pictures)].join(" | ")}`);
+test("every screenshot on a page offers the same themes", () => {
+  for (const html of [page, ...otherPages]) {
+    const pictures = [...html.matchAll(/<picture[^>]*>([\s\S]*?)<\/picture>/g)].map(([, content]) =>
+      [...content.matchAll(/media="(\(prefers-color-scheme: [^"]+\))"/g)].map(([, media]) => media).join(","),
+    );
+    assert.ok(new Set(pictures).size <= 1, `screenshots mix theme sets: ${[...new Set(pictures)].join(" | ")}`);
+  }
 });
 
 test("the keyboard fact shows Linux shortcuts until the script detects a Mac", () => {
@@ -332,4 +338,23 @@ test("the Features menu lists every feature page with its icon and summary, on e
     assert.match(header, /data-for="linux" href="[^"]+" aria-label="Install on Linux">Install</);
   }
   for (const [, feature] of listed) assert.ok(GROUPS.includes(feature.group), `${feature.name} is in no menu group`);
+});
+
+// A flag or a hyphenated name such as a branch reads wrong split at a hyphen.
+test("inline code wraps between words, never inside a hyphenated one", () => {
+  assert.equal(
+    keepFlagsWhole("<code>cagents device link NAME --allow-agents</code> and <code>wait</code>"),
+    '<code>cagents device link NAME <span class="nowrap">--allow-agents</span></code> and <code>wait</code>',
+  );
+  assert.equal(keepFlagsWhole('<code class="x">git switch feat-a</code>'), '<code class="x">git switch <span class="nowrap">feat-a</span></code>');
+  assert.equal(keepFlagsWhole('<pre><code><span class="prompt">$</span> a --b</code></pre>'), '<pre><code><span class="prompt">$</span> a --b</code></pre>');
+});
+
+test("a framed capture is capped at its natural size, keeping the figure's own style", () => {
+  const screens = fakeScreens({ one: ["dark"] });
+  screens.one.width = 800;
+  const width = (html) => renderPage(html, { screens }).match(/<figure[^>]*>/)[0];
+  assert.equal(width('<figure class="shot pane"><!--screenshot:one--></figure>'), '<figure class="shot pane" style="--natural-width: 400px">');
+  assert.equal(width('<figure class="shot" style="margin: 0"><!--screenshot:one--></figure>'), '<figure class="shot" style="margin: 0; --natural-width: 400px">');
+  assert.equal(width('<figure data-class="shot"><!--screenshot:one--></figure>'), '<figure data-class="shot">');
 });

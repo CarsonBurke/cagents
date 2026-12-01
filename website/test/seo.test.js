@@ -262,5 +262,5 @@ test("a feature page leads with its own screenshot, loaded first, and the rest l
   assert.deepEqual(images, [["agents", 'fetchpriority="high"'], ["editor", 'loading="lazy"']]);
   // The other features follow, the chat page's own group first.
   const related = [...html.matchAll(/<a class="card-link" href="\/([^"]+)">/g)].map(([, path]) => path);
-  assert.deepEqual(related, ["accounts/", "ceditor/"]);
+  assert.deepEqual(related, ["terminals/", "accounts/", "devices/"]);
 });

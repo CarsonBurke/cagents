@@ -117,11 +117,9 @@
               <a class="arrow-link" href="/chat/">More about native chat</a>
             </div>
             <div class="stage">
-              <figure class="shot pane">
-                <!--screenshot:agents-->
-              </figure>
-              <figure class="shot pane">
-                <!--screenshot:agents-terminal-->
+              <figure class="compare">
+                <!--compare:compare-claude-chat:compare-claude-terminal-->
+                <figcaption>The same Claude Code conversation, in chat and in its own terminal.</figcaption>
               </figure>
             </div>
           </article>
@@ -143,6 +141,7 @@
               branches across your projects, with their pull requests and
               checks.
             </p>
+            <a class="arrow-link" href="/worktrees/">More about worktrees</a>
           </li>
           <li>
             <figure class="shot pane">
@@ -153,6 +152,7 @@
               Read diffs, stage files and commit. When you review a pull
               request, files you mark as viewed stay in sync with GitHub.
             </p>
+            <a class="arrow-link" href="/review/">More about code review</a>
           </li>
           <li>
             <figure class="shot pane">
@@ -180,6 +180,7 @@
               Close the window or restart the interface while your agents
               and terminals keep running in the background.
             </p>
+            <a class="arrow-link" href="/terminals/">More about terminals</a>
           </li>
           <li>
             <svg class="fact-icon" viewBox="0 0 16 16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2" width="13" height="5" rx="1.25" /><rect x="1.5" y="9" width="13" height="5" rx="1.25" /><path d="M4.5 4.5h.01M4.5 11.5h.01M8 4.5h3.5M8 11.5h3.5" /></g></svg>
@@ -188,7 +189,7 @@
               Open a remote machine's chats, terminals, files and Git
               worktrees from your local window.
             </p>
-            <a class="arrow-link" href="https://github.com/CarsonBurke/cagents/blob/main/docs/devices.md">Set up SSH devices</a>
+            <a class="arrow-link" href="/devices/">More about remote devices</a>
           </li>
           <li>
             <svg class="fact-icon" viewBox="0 0 16 16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="3.5" width="13" height="9" rx="1.5" /><path d="M4.25 6.5h0M6.75 6.5h0M9.25 6.5h0M11.75 6.5h0M5.5 9.5h5" /></g></svg>
@@ -204,7 +205,7 @@
               Send prompts and read structured results from the CLI, with
               the app window closed.
             </p>
-            <a class="arrow-link" href="https://github.com/CarsonBurke/cagents/blob/main/docs/agent-execution.md">CLI reference</a>
+            <a class="arrow-link" href="/cli/">More about the command line</a>
             <pre><code><span class="prompt">$</span> cagents agent spawn \
     --provider claude --wait \
     "Why is the e2e suite flaky?"
