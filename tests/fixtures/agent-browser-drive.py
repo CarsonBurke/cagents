@@ -17,10 +17,13 @@ find the other agents' pages. It needs nothing beyond the standard library.
 
 It also opens a confirm() dialog in the page and records whether the
 connection hears of it, whether the page's script waits for it, and what
-answering it with Page.handleJavaScriptDialog returns to the page. With
-DIALOG_HOLD set, the dialog stays open that many seconds first, and OUT.dialog
-exists meanwhile, so a screenshot can show whether anything appeared on the
-person's desktop.
+answering it with Page.handleJavaScriptDialog returns to the page; then the
+same for a prompt() answered with text. The page shows each dialog's
+progress. With DIALOG_HOLD set, the confirm() stays open that many seconds
+first, and OUT.dialog exists meanwhile, so a screenshot can show what the
+page and the person's desktop show while it waits. Last, it opens a
+confirm(), disconnects without answering it, connects again and records
+what the page was answered.
 
 With WATCH_SECONDS set, it then watches the page that long, as an agent
 hoping to see what the person does after taking the page over: it waits in
@@ -133,26 +136,52 @@ class Connection:
             self.events.append(message)
 
 
-def dialog(connection, session, out):
-    """Opens a confirm() dialog in the page and answers it, as an agent would."""
-    result = {"enabled": "error" not in connection.call("Page.enable", {}, session)}
+# Shows a dialog's progress on the page, so a screenshot tells whether the
+# page waits for it.
+SHOW = (
+    "window.show = text => { let line = document.getElementById('dialog-status');"
+    " if (!line) { line = document.body.appendChild(document.createElement('p'));"
+    " line.id = 'dialog-status'; line.style.font = '28px sans-serif'; }"
+    " line.textContent = text; };"
+)
+
+
+def open_dialog(connection, session, call, name):
+    """Has the page run `call`, a dialog, after a frame shows that it is
+    about to, keeping its answer as window[name]. It answers the
+    Page.javascriptDialogOpening the connection heard, or an error."""
     connection.call(
         "Runtime.evaluate",
-        {"expression": "setTimeout(() => { window.answer = confirm('Agent dialog'); }); 1"},
+        {
+            "expression": f"{SHOW} show('{call} is open'); setTimeout(() => {{"
+            f" window.{name} = {call}; show('{call} returned ' + window.{name}); }}, 300); 1"
+        },
         session,
     )
-    opening = None
     connection.socket.settimeout(5)
     try:
-        while opening is None:
+        while True:
             event = connection.receive_text()
             if event.get("method") == "Page.javascriptDialogOpening":
-                opening = event["params"]
-            else:
-                connection.events.append(event)
+                return {key: event["params"].get(key) for key in ("type", "message")}
+            connection.events.append(event)
     except OSError as error:
-        result["opening_error"] = str(error)
-    result["opening"] = opening and {key: opening.get(key) for key in ("type", "message")}
+        return {"error": str(error)}
+
+
+def read(connection, session, name):
+    """The page's window[name], as text."""
+    answer = connection.call(
+        "Runtime.evaluate", {"expression": f"String(window.{name})", "returnByValue": True}, session
+    )
+    return answer.get("result", {}).get("result", {}).get("value")
+
+
+def dialog(connection, session, out):
+    """Opens a confirm() and then a prompt() dialog in the page and answers
+    them, as an agent would."""
+    result = {"enabled": "error" not in connection.call("Page.enable", {}, session)}
+    result["opening"] = open_dialog(connection, session, "confirm('Agent dialog')", "answer")
     # While a dialog is open, the page's script waits for it, so this is
     # answered only once the dialog is.
     connection.socket.settimeout(3)
@@ -170,11 +199,35 @@ def dialog(connection, session, out):
     result["handled"] = handled.get("error", {}).get("message", "handled")
     if hold:
         os.remove(f"{out}.dialog")
-    answer = connection.call(
-        "Runtime.evaluate", {"expression": "String(window.answer)", "returnByValue": True}, session
+    result["answer"] = read(connection, session, "answer")
+    result["prompt_opening"] = open_dialog(
+        connection, session, "prompt('Agent prompt', 'default')", "prompted"
     )
-    result["answer"] = answer.get("result", {}).get("result", {}).get("value")
+    connection.socket.settimeout(10)
+    connection.call(
+        "Page.handleJavaScriptDialog", {"accept": True, "promptText": "from the agent"}, session
+    )
+    result["prompt_answer"] = read(connection, session, "prompted")
     return result
+
+
+def dropped_dialog(connection, session, target):
+    """Opens a confirm() and leaves without answering it, then connects
+    again to read what the page was answered: a dialog an agent leaves
+    waiting is dismissed once it goes. It answers the new connection, and
+    what it read."""
+    opening = open_dialog(connection, session, "confirm('Left waiting')", "dropped")
+    connection.socket.close()
+    time.sleep(3)
+    connection = Connection(os.environ["BU_CDP_WS"])
+    attached = connection.call("Target.attachToTarget", {"targetId": target, "flatten": True})
+    session = attached["result"]["sessionId"]
+    connection.socket.settimeout(10)
+    try:
+        answer = read(connection, session, "dropped")
+    except OSError as error:
+        answer = f"no answer: {error}"
+    return connection, {"opening": opening, "answer": answer}
 
 
 def plant(connection, session):
@@ -434,6 +487,8 @@ def main():
             {"type": "keyDown", "key": "c", "commands": ["copy"]},
             session,
         ).get("error", {}).get("message")
+    if url != "-":
+        connection, record["dropped_dialog"] = dropped_dialog(connection, session, target)
     record["foreign"] = {
         target: connection.call("Target.attachToTarget", {"targetId": target, "flatten": True})
         .get("error", {})

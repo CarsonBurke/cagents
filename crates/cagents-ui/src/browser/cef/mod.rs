@@ -213,15 +213,18 @@ impl Card {
         self.closed = true;
     }
 
-    /// Says whether an agent is connected to it, when that changed.
-    fn set_connected(&mut self, connected: &HashSet<BrowserId>) {
+    /// Says whether an agent is connected to it, when that changed, and
+    /// returns whether it did.
+    fn set_connected(&mut self, connected: &HashSet<BrowserId>) -> bool {
         let now = self
             .browser
             .is_some_and(|browser| connected.contains(&browser));
-        if now != self.connected {
+        let changed = now != self.connected;
+        if changed {
             self.connected = now;
             self.events.semantic(BrowserEvent::AgentConnected(now));
         }
+        changed
     }
 
     fn lifecycle_changed(&self) {
@@ -429,6 +432,12 @@ impl Client {
             },
             fds,
         );
+        if card.connected {
+            host.send(Request::SetConnected {
+                pane,
+                connected: true,
+            });
+        }
         card.pane = Some(pane);
         // Requests from a browser the card had before can't be answered.
         card.requests.clear();
@@ -788,10 +797,16 @@ impl Client {
         self.set_connected(browsers.into_iter().collect());
     }
 
+    /// Tells each card, and the host its pane is in, whether an agent is
+    /// connected to it now. The host holds a driven page's dialogs for the
+    /// agent only while one is.
     fn set_connected(&mut self, connected: HashSet<BrowserId>) {
         self.connected = connected;
-        for card in &mut self.cards {
-            card.set_connected(&self.connected);
+        for index in 0..self.cards.len() {
+            if self.cards[index].set_connected(&self.connected) {
+                let connected = self.cards[index].connected;
+                self.send(index, |pane| Request::SetConnected { pane, connected });
+            }
         }
     }
 

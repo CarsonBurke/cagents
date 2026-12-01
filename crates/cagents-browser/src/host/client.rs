@@ -138,6 +138,31 @@ pub fn quit_task() -> Task {
     })
 }
 
+/// A dialog callback the loop lets go of when it runs the task.
+#[derive(Clone)]
+struct Release(Arc<Mutex<Option<JsdialogCallback>>>);
+
+wrap_task! {
+    struct ReleaseBuilder {
+        release: Release,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let callback = self.release.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            drop(callback);
+        }
+    }
+}
+
+/// Lets go of a dialog callback from the message loop rather than from
+/// inside a dialog handler's call: releasing one CEF hasn't run runs it,
+/// which calls back into that handler.
+pub fn drop_later(callback: JsdialogCallback) {
+    let mut task = ReleaseBuilder::new(Release(Arc::new(Mutex::new(Some(callback)))));
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
 /// Which pane a handler serves, and whether it runs in an agent's profile.
 #[derive(Clone, Copy)]
 struct Pane(PaneId, bool);
@@ -555,6 +580,49 @@ wrap_dialog_handler! {
     }
 }
 
+wrap_jsdialog_handler! {
+    struct JsdialogBuilder {
+        pane: Pane,
+    }
+
+    // A page's dialogs in a pane an agent drives never reach the person's
+    // desktop. While the agent is connected they wait, as in any browser
+    // an agent drives over DevTools, for its `Page.handleJavaScriptDialog`;
+    // otherwise CEF dismisses them, as it does in every windowless browser.
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _origin_url: Option<&CefString>,
+            _dialog_type: JsdialogType,
+            _message_text: Option<&CefString>,
+            _default_prompt_text: Option<&CefString>,
+            callback: Option<&mut JsdialogCallback>,
+            _suppress_message: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            callback.is_some_and(|callback| host::hold_dialog(self.pane.0, callback, false)).into()
+        }
+
+        fn on_before_unload_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _message_text: Option<&CefString>,
+            _is_reload: ::std::os::raw::c_int,
+            callback: Option<&mut JsdialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            callback.is_some_and(|callback| host::hold_dialog(self.pane.0, callback, true)).into()
+        }
+
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            host::dialog_gone(self.pane.0);
+        }
+
+        fn on_dialog_closed(&self, _browser: Option<&mut Browser>) {
+            host::dialog_gone(self.pane.0);
+        }
+    }
+}
+
 wrap_permission_handler! {
     struct PermissionBuilder {
         pane: Pane,
@@ -620,6 +688,7 @@ wrap_client! {
         request: RequestHandler,
         frame: FrameHandler,
         dialog: DialogHandler,
+        jsdialog: JsdialogHandler,
         permission: PermissionHandler,
     }
 
@@ -631,6 +700,7 @@ wrap_client! {
         fn request_handler(&self) -> Option<RequestHandler> { Some(self.request.clone()) }
         fn frame_handler(&self) -> Option<FrameHandler> { Some(self.frame.clone()) }
         fn dialog_handler(&self) -> Option<DialogHandler> { Some(self.dialog.clone()) }
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> { Some(self.jsdialog.clone()) }
         fn permission_handler(&self) -> Option<PermissionHandler> { Some(self.permission.clone()) }
 
         fn on_process_message_received(
@@ -685,6 +755,7 @@ pub fn client(pane: PaneId, agent: bool) -> Client {
         RequestBuilder::new(pane),
         FrameBuilder::new(pane),
         DialogBuilder::new(pane),
+        JsdialogBuilder::new(pane),
         PermissionBuilder::new(pane),
     )
 }
