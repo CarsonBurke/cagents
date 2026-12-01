@@ -13031,9 +13031,17 @@ impl Cagents {
                 Some(CardKind::Chat(source)),
                 CardKind::Terminal(terminal),
             ) => {
+                let mut launch = source.launch.clone();
+                if launch.session_id.is_none()
+                    && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+                {
+                    launch.session_id = runtime
+                        .handle()
+                        .and_then(|handle| handle.snapshot().session_id.clone());
+                }
                 source.proof.is_some()
                     && source.proof == terminal.continuity.live_proof()
-                    && source.launch.resumes_in_terminal(&terminal.launch)
+                    && launch.resumes_in_terminal(&terminal.launch)
             }
             (
                 Some(Phase::Starting(attempt)),
@@ -13041,9 +13049,16 @@ impl Cagents {
                 CardKind::Chat(successor),
             ) => {
                 attempt.session.terminal.as_deref().is_some_and(|source| {
-                    crate::agent_execution::same_terminal_process(source, terminal)
+                    source.id == terminal.id
+                        && source.launch == terminal.launch
+                        && source.continuity.live_proof().is_some_and(|proof| {
+                            successor.proof.as_ref() == Some(&proof)
+                                && terminal
+                                    .continuity
+                                    .live_proof()
+                                    .is_none_or(|current| current == proof)
+                        })
                 }) && successor.id == terminal.id
-                    && successor.proof == terminal.continuity.live_proof()
                     && successor.launch.provider == attempt.session.launch.provider
             }
             _ => false,

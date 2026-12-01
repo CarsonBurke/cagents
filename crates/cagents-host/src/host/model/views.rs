@@ -1358,12 +1358,22 @@ pub(super) fn rebind_agent_pane(
     let Some(pane) = view.panes.iter_mut().find(|pane| pane.id == id) else {
         return Ok(false);
     };
-    let current = match &pane.kind {
-        CardKind::Chat(session) => Some(HostedSession::Chat(session.clone())),
-        CardKind::Terminal(session) => Some(HostedSession::Terminal(session.clone())),
-        _ => None,
+    let exact = match (&pane.kind, predecessor) {
+        (CardKind::Chat(current), HostedSession::Chat(source)) => {
+            crate::agent_execution::same_chat_process(current, source)
+        }
+        (CardKind::Terminal(current), HostedSession::Terminal(source)) => {
+            crate::agent_execution::same_terminal_process(current, source)
+                || (handoff
+                    && ended_terminal(current)
+                    && terminal_source(db, id)?.is_some_and(|(previous, ended)| {
+                        ended == *current
+                            && crate::agent_execution::same_terminal_process(&previous, source)
+                    }))
+        }
+        _ => false,
     };
-    if current.is_none_or(|current| !current.same_process(predecessor)) {
+    if !exact {
         return if handoff {
             Err("The agent's pane changed during its view switch".into())
         } else {

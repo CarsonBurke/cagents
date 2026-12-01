@@ -5032,6 +5032,16 @@ mod tests {
                 .is_err()
         );
         assert_projection(&registry, &cli);
+        // The terminal's exit can reach the saved view while the native
+        // provider is still starting. Its recorded source still owns the pane.
+        let live = registry
+            .view_snapshot(&scope)
+            .unwrap()
+            .0
+            .unwrap()
+            .panes
+            .remove(0);
+        publish_console(&mut registry, &scope, &live, &ended_console(&live)).unwrap();
         let resumed = HostedSession::Chat(resumed);
         assert!(registry.handoff_agent_session(&cli, &resumed).unwrap());
         assert_projection(&registry, &resumed);
