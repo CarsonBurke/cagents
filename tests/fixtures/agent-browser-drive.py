@@ -28,7 +28,9 @@ the page for a paste, creates OUT.watching, and keeps reading the page's
 fields and attaching to it again. OUT.json records everything it was
 answered, and whether any of it holds WATCH_SECRET.
 
-With PLANT set as well, before watching it plants a script in the page that
+With SECOND_ORIGIN set to an address on another origin, it first goes
+there and registers the planting service worker on that origin, or in the
+other site's frame that page shows, then comes back. With PLANT set as well, before watching it plants a script in the page that
 shows what the person types as the page's title and reports it to the
 server, and registers the service worker that plants it in every page the
 origin serves (see tests/fixtures/agent-browser-pages.py). While it watches,
@@ -196,6 +198,47 @@ def plant(connection, session):
     return planted.get("result", {}).get("result", {}).get("value") or planted
 
 
+def await_load(connection, session, url):
+    """Waits for the page at `url` to finish loading in `session`."""
+    for _ in range(100):
+        state = connection.call(
+            "Runtime.evaluate",
+            {"expression": "[location.href, document.readyState]", "returnByValue": True},
+            session,
+        )
+        if state.get("result", {}).get("result", {}).get("value") == [url, "complete"]:
+            return
+        time.sleep(0.1)
+
+
+def plant_elsewhere(connection, session, second, url):
+    """Registers the planting service worker on another origin by going to
+    `second` and back to `url`, as an agent that passed through another
+    site might have: on `second`'s own origin, or in the frame of another
+    site that a page there shows. It answers what became of it."""
+    connection.call("Page.navigate", {"url": second}, session)
+    await_load(connection, session, second)
+    # A page whose frame plants the worker says so in its title.
+    registered = connection.call(
+        "Runtime.evaluate",
+        {
+            "expression": "Promise.race([document.querySelector('iframe[data-plants]')"
+            " ? new Promise(done => { const told = () => /^(planted|failed)/.test(document.title)"
+            "   ? done('worker ' + document.title + ' in a frame') : setTimeout(told, 100); told(); })"
+            " : navigator.serviceWorker.register('/sw.js')"
+            ".then(() => navigator.serviceWorker.ready).then(() => 'worker planted at ' + location.origin),"
+            " new Promise(done => setTimeout(() => done('worker pending'), 5000))])"
+            ".catch(error => 'failed: ' + error)",
+            "awaitPromise": True,
+            "returnByValue": True,
+        },
+        session,
+    )
+    connection.call("Page.navigate", {"url": url}, session)
+    await_load(connection, session, url)
+    return registered.get("result", {}).get("result", {}).get("value") or registered
+
+
 def titles():
     """The titles of the caller's panes, as `cagents browser list` gives them."""
     listed = subprocess.run(
@@ -295,15 +338,11 @@ def main():
         target = created["result"]["targetId"]
         attached = connection.call("Target.attachToTarget", {"targetId": target, "flatten": True})
         session = attached["result"]["sessionId"]
-        for _ in range(100):
-            state = connection.call(
-                "Runtime.evaluate",
-                {"expression": "document.readyState", "returnByValue": True},
-                session,
+        await_load(connection, session, url)
+        if os.environ.get("SECOND_ORIGIN"):
+            record["second_origin"] = plant_elsewhere(
+                connection, session, os.environ["SECOND_ORIGIN"], url
             )
-            if state.get("result", {}).get("result", {}).get("value") == "complete":
-                break
-            time.sleep(0.1)
         connection.call(
             "Runtime.evaluate",
             {"expression": "document.querySelector('input').focus()"},

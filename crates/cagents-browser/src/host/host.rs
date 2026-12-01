@@ -81,8 +81,7 @@ struct Pane {
     guarded: HashSet<String>,
     /// The agent profile it runs in; `None` for the person's.
     profile: Option<Profile>,
-    /// An agent drives it: see [`Request::SetDriven`]. An agent's pane
-    /// starts driven, until the UI says otherwise.
+    /// An agent drives it: see [`Request::SetDriven`].
     driven: bool,
     /// Keeps the observer that hears which DevTools target the pane is,
     /// until it has.
@@ -90,6 +89,10 @@ struct Pane {
     /// A fresh load waiting for its origin's service workers to be
     /// forgotten: see [`crate::devtools::forget_workers`].
     forgetting: Option<crate::devtools::Forgetting>,
+    /// Keeps the observer that has the frames and workers of an agent's
+    /// pane load past service workers while the person has it: see
+    /// [`crate::devtools::guard_workers`].
+    workers: Option<Registration>,
 }
 
 /// Input held while a paste finishes: the paste's text arrives from the
@@ -371,7 +374,8 @@ pub fn handle(request: Option<Request>) {
             hidden,
             focused,
             profile,
-        } => open(pane, url, size, scale, hidden, focused, profile),
+            driven,
+        } => open(pane, url, size, scale, hidden, focused, profile, driven),
         Request::Navigate { pane, url, fresh } => {
             let frame = browser(pane).and_then(|browser| browser.main_frame());
             // The address bar's navigation is no gesture CEF sees, so its
@@ -587,12 +591,36 @@ pub fn handle(request: Option<Request>) {
         }
         Request::Ime { pane, ime } => input_method(pane, ime),
         Request::Paste { pane, id, text } => paste(pane, id, text),
-        Request::SetDriven { pane, driven } => with_host(|host| {
-            if let Some(state) = host.panes.get_mut(&pane) {
-                state.driven = driven && state.profile.is_some();
+        Request::SetDriven { pane, driven } => {
+            let changed = with_host(|host| {
+                let state = host.panes.get_mut(&pane)?;
+                let driven = driven && state.profile.is_some();
+                (state.driven != driven).then(|| state.driven = driven)
+            });
+            if changed.is_some() {
+                guard_workers(pane);
             }
-        }),
+        }
     }
+}
+
+/// Has `pane`, if it runs in an agent's profile, load past every service
+/// worker while the person has it, so none the agent registered there, on
+/// any origin and at any time, sees what the person does; its agent's pages
+/// keep theirs.
+fn guard_workers(pane: PaneId) {
+    let Some((guarded, browser)) = with_host(|host| {
+        let state = host.panes.get(&pane)?;
+        state.profile.as_ref()?;
+        Some((!state.driven, state.browser.as_ref()?.host()?))
+    }) else {
+        return;
+    };
+    let workers = crate::devtools::guard_workers(pane, &browser, guarded);
+    // Dropped outside the borrow: unregistering calls into CEF.
+    let replaced =
+        with_host(|host| std::mem::replace(&mut host.panes.get_mut(&pane)?.workers, workers));
+    drop(replaced);
 }
 
 /// Whether an agent drives `pane`: see [`Request::SetDriven`].
@@ -1155,6 +1183,8 @@ fn context(profile: &Profile) -> Option<RequestContext> {
     Some(context)
 }
 
+// The fields of `Request::Open`, one for one.
+#[allow(clippy::too_many_arguments)]
 fn open(
     pane: PaneId,
     url: String,
@@ -1163,6 +1193,7 @@ fn open(
     hidden: bool,
     focused: bool,
     profile: Option<Profile>,
+    driven: bool,
 ) {
     let fresh = with_host(|host| {
         if host.quitting || host.panes.contains_key(&pane) {
@@ -1194,10 +1225,11 @@ fn open(
                 fields: HashMap::new(),
                 field_frame: None,
                 guarded: HashSet::new(),
-                driven: profile.is_some(),
+                driven: driven && profile.is_some(),
                 profile: profile.clone(),
                 devtools: None,
                 forgetting: None,
+                workers: None,
             },
         );
         true
@@ -1750,6 +1782,11 @@ pub fn created(pane: PaneId, created: Browser) {
                 pane.0
             ),
         }
+    }
+    // CEF holds the first page, which a popup the person opened loads at
+    // once, until this returns.
+    if !driven(pane) {
+        guard_workers(pane);
     }
     if let (Some(url), Some(frame)) = (url, created.main_frame()) {
         frame.load_url(Some(&CefString::from(url.as_str())));
