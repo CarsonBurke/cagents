@@ -365,20 +365,33 @@ pub fn overlay_surface<'a, Message: 'static>(
     .into()
 }
 
+/// How the window keeps a dialog drawn as a surface of its own: see
+/// [`dialog_in_window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InWindow {
+    /// The surface can't be shown: the window draws the dialog as it did.
+    Shown,
+    /// The surface is opening: the dialog is laid out but not drawn, and
+    /// the window is dimmed as the dialog's scrim dims it.
+    Opening,
+    /// The surface is up: the dialog is laid out but not drawn.
+    Hidden,
+}
+
 /// A dialog drawn as a surface of its own, as wide and as tall as the
-/// window, for the window to keep in its place: shown, while the surface
-/// can't be, as the window drew it; hidden, while its surface opens, laid
-/// out but not drawn, taking the window's keys and the focus its opening
+/// window, for the window to keep in its place. While it isn't
+/// [`InWindow::Shown`], it takes the window's keys and the focus its opening
 /// gives one of its controls, and none of its presses or reading. The
-/// widget tree is the same either way, so a control focused while hidden
-/// keeps its focus once shown.
+/// widget tree is the same whichever way it is kept, so a control focused
+/// while hidden keeps its focus once shown.
 pub fn dialog_in_window<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-    hidden: bool,
+    kept: InWindow,
 ) -> Element<'a, Message> {
-    Element::new(InWindow {
+    Element::new(WindowDialog {
         content: content.into(),
-        hidden,
+        hidden: kept != InWindow::Shown,
+        scrim: kept == InWindow::Opening,
     })
 }
 
@@ -411,13 +424,14 @@ pub fn focused_control() -> iced::Task<Option<widget::Id>> {
     iced::advanced::widget::operate(Focused(None))
 }
 
-struct InWindow<'a, Message> {
+struct WindowDialog<'a, Message> {
     content: Element<'a, Message>,
     hidden: bool,
+    scrim: bool,
 }
 
 impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
-    for InWindow<'_, Message>
+    for WindowDialog<'_, Message>
 {
     fn children(&self) -> Vec<iced::advanced::widget::Tree> {
         vec![iced::advanced::widget::Tree::new(&self.content)]
@@ -531,6 +545,16 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         viewport: &iced::Rectangle,
     ) {
         if self.hidden {
+            if self.scrim {
+                use iced::advanced::Renderer as _;
+                renderer.fill_quad(
+                    iced::advanced::renderer::Quad {
+                        bounds: layout.bounds(),
+                        ..Default::default()
+                    },
+                    design::modal_scrim(theme),
+                );
+            }
             return;
         }
         self.content.as_widget().draw(
@@ -579,6 +603,32 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         self.content
             .as_widget()
             .a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    fn id(&self) -> Option<widget::Id> {
+        self.content.as_widget().id()
+    }
+
+    fn set_id(&mut self, id: widget::Id) {
+        self.content.as_widget_mut().set_id(id);
+    }
+
+    // Drops land on the surface's copy while it is up.
+    fn drag_destinations(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        destinations: &mut iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        if !self.hidden {
+            self.content.as_widget().drag_destinations(
+                &tree.children[0],
+                layout,
+                renderer,
+                destinations,
+            );
+        }
     }
 }
 

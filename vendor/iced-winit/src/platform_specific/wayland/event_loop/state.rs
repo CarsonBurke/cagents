@@ -1574,6 +1574,20 @@ impl SctkState {
                         );
                     }
                 }
+                platform_specific::wayland::popup::Action::TakeKeyboard { id } => {
+                    if let Some(sctk_popup) = self.popups.iter().find(|s| s.data.id == id) {
+                        _ = send_event(
+                            &self.events_sender,
+                            &self.proxy,
+                            SctkEvent::PopupEvent {
+                                variant: crate::sctk_event::PopupEventVariant::TakesKeyboard,
+                                toplevel_id: sctk_popup.data.toplevel.clone(),
+                                parent_id: sctk_popup.data.parent.wl_surface().clone(),
+                                id: sctk_popup.popup.wl_surface().clone(),
+                            },
+                        );
+                    }
+                }
                 platform_specific::wayland::popup::Action::Reposition { id, positioner } => {
                     // Before xdg_wm_base 3 a shown popup can't be moved, and
                     // its positioner takes no reactive flag.

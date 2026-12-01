@@ -30,4 +30,6 @@ change.
 its toplevel receives while it is open, as a grabbing popup does, without an
 `xdg_popup.grab`. The shell's half is in `vendor/iced-winit/README.cagents.md`,
 "Popups that take their toplevel's keys without a grab"; libcosmic's own
-popups set it to false (`vendor/libcosmic/PATCH.md`).
+popups set it to false (`vendor/libcosmic/PATCH.md`). `popup::Action::TakeKeyboard` starts
+the same routing for a popup that was created without it, once the
+application has moved the focus its content needs into it.

@@ -17,9 +17,11 @@
 //! A dialog is a surface as wide and as tall as the window, laid over it,
 //! with its scrim and its card, so the pages under it stay in view, dimmed
 //! as the rest of the window is. Until the surface opens, the window keeps
-//! the dialog in its place without drawing it, so the focus its opening
-//! gives a control, and any keys typed meanwhile, reach it there; once
-//! open, the focused control's focus moves to the surface's copy.
+//! the dialog in its place without drawing it, dimmed as the scrim dims it,
+//! and keeps the keyboard: the focus the dialog's opening gives a control,
+//! and any keys typed meanwhile, reach it there. Once the surface is open,
+//! the focused control's focus moves to the surface's copy, and only then
+//! does the surface take the window's keys.
 
 use super::chrome_ui::Popup;
 use super::*;
@@ -84,9 +86,12 @@ struct Shown {
     opened: bool,
     /// For a dialog, the size it was asked for, in the window's surface
     /// pixels; and whether the focus its copy in the window had has moved
-    /// to the surface, so the window no longer keeps that copy.
+    /// to the surface, so the window no longer keeps that copy, and which
+    /// control it moved to, for the window's copy to take back if the
+    /// compositor closes the surface.
     size: (u32, u32),
     focus_moved: bool,
+    focused: Option<widget::Id>,
 }
 
 #[derive(Clone, Debug)]
@@ -231,19 +236,30 @@ impl Cagents {
     /// place undrawn; and once open, nothing, but still over everything
     /// beneath, which takes no presses meanwhile.
     pub(super) fn window_dialog(&self) -> Option<Element<'_, Message>> {
+        use crate::ui_controls::InWindow;
         let dialog = self.modal_view()?;
-        if !self.modal_is_surface() {
-            return Some(crate::ui_controls::dialog_in_window(dialog, false));
+        // Without popups, the window draws its dialogs as it always has.
+        if !surfaces() {
+            return Some(dialog);
         }
-        let moved = self
+        let shown = self
             .chrome_popup
             .shown
             .as_ref()
-            .is_some_and(|shown| shown.shows == Shows::Modal && shown.focus_moved);
-        Some(if moved {
-            crate::ui_controls::dialog_in_window(iced::widget::Space::new(), true)
-        } else {
-            crate::ui_controls::dialog_in_window(dialog, true)
+            .filter(|shown| shown.shows == Shows::Modal);
+        Some(match shown {
+            _ if self.chrome_popup.modal_in_window => {
+                crate::ui_controls::dialog_in_window(dialog, InWindow::Shown)
+            }
+            Some(shown) if shown.focus_moved => {
+                crate::ui_controls::dialog_in_window(iced::widget::Space::new(), InWindow::Hidden)
+            }
+            // The window dims itself until the surface, with its own scrim,
+            // is up, so a slow compositor leaves no undimmed wait.
+            Some(shown) if shown.opened => {
+                crate::ui_controls::dialog_in_window(dialog, InWindow::Hidden)
+            }
+            _ => crate::ui_controls::dialog_in_window(dialog, InWindow::Opening),
         })
     }
 
@@ -346,11 +362,21 @@ impl Cagents {
                     return Task::none();
                 };
                 shown.focus_moved = true;
+                shown.focused.clone_from(&control);
                 // The window's copy is gone by the time this runs, so only
-                // the surface's control takes it.
-                control.map_or_else(Task::none, |control| {
+                // the surface's control takes it; and only then does the
+                // surface take the window's keys, which until now went to
+                // the window's copy and the control focused there.
+                let focus = control.map_or_else(Task::none, |control| {
                     iced::widget::operation::focus(control).map(cosmic::Action::App)
-                })
+                });
+                focus.chain(cosmic::iced::runtime::task::effect(
+                    cosmic::iced::runtime::Action::PlatformSpecific(
+                        platform_specific::Action::Wayland(wayland_platform::Action::Popup(
+                            wayland_popup::Action::TakeKeyboard { id: surface },
+                        )),
+                    ),
+                ))
             }
         }
     }
@@ -360,6 +386,12 @@ impl Cagents {
     /// it goes back to its opener, as Escape sends it. An overlay, which
     /// the reader is typing into, is drawn in the window instead.
     fn give_up_chrome_popup(&mut self, shows: Shows) -> Task<Message> {
+        let moved_focus = self
+            .chrome_popup
+            .shown
+            .as_ref()
+            .filter(|shown| shown.shows == Shows::Modal && shown.focus_moved)
+            .and_then(|shown| shown.focused.clone());
         let destroyed = self.destroy_chrome_popup();
         match shows {
             Shows::Popup(popup) => {
@@ -375,11 +407,16 @@ impl Cagents {
                 destroyed.chain(self.refocus_window_overlay())
             }
             // The window's copy, kept in its place, is drawn: until the
-            // surface opened, it had the focus the dialog opened with.
+            // surface took the focus, it had the focus the dialog opened
+            // with; once it had, the copy is built afresh and its control
+            // takes the focus back.
             Shows::Modal => {
                 tracing::debug!("the dialog's surface isn't shown; drawing it in the window");
                 self.chrome_popup.modal_in_window = true;
-                destroyed
+                let refocus = moved_focus.map_or_else(Task::none, |control| {
+                    iced::widget::operation::focus(control).map(cosmic::Action::App)
+                });
+                destroyed.chain(refocus)
             }
         }
     }
@@ -406,6 +443,7 @@ impl Cagents {
             opened: false,
             size: modal_size.unwrap_or_default(),
             focus_moved: false,
+            focused: None,
         });
         // The surface takes the size its content lays out at; it opens at
         // this estimate of it, its width as the content sets it.
@@ -432,7 +470,9 @@ impl Cagents {
                 positioner: positioner(shows, anchor, ui_scale, Some(size)),
                 parent_size: None,
                 grab: false,
-                takes_keyboard: true,
+                // A dialog's surface takes the window's keys once its
+                // focus has moved to it: see `Action::ModalFocused`.
+                takes_keyboard: shows != Shows::Modal,
                 close_with_children: true,
                 input_zone: None,
             },
@@ -520,16 +560,29 @@ impl Cagents {
         if modal && self.modal_is_surface() {
             // A dialog takes the place of the popup or overlay open with
             // it, which is placed again once no dialog is open.
+            // A dialog open with nothing to show would be an invisible
+            // surface over the window, taking its presses: it is drawn in
+            // the window, which draws nothing for it either.
+            if self.modal_view().is_none() {
+                tracing::warn!("a dialog is open with nothing to show");
+                return Task::batch([task, self.give_up_chrome_popup(Shows::Modal)]);
+            }
             let Some(shown) = shown_modal else {
                 let replaced = self.destroy_chrome_popup();
                 let shown = self.show_chrome_popup(Shows::Modal, iced::Rectangle::default());
                 return Task::batch([task, replaced.chain(shown)]);
             };
             // It follows the window's size; anchored at the window's corner,
-            // it stays over it however the compositor resizes it.
+            // it stays over it however the compositor resizes it. A new
+            // interface scale leaves that size, in the window's surface
+            // pixels, as it was, and lays the dialog out afresh in it.
+            let (surface, shown_size) = (shown.surface, shown.size);
+            let ui_scale = self.settings.ui_scale;
+            if let Some(shown) = self.chrome_popup.shown.as_mut() {
+                shown.ui_scale = ui_scale;
+            }
             return match self.modal_size() {
-                Some(size) if size != shown.size => {
-                    let surface = shown.surface;
+                Some(size) if size != shown_size => {
                     if let Some(shown) = self.chrome_popup.shown.as_mut() {
                         shown.size = size;
                     }
@@ -568,7 +621,10 @@ impl Cagents {
                 task,
                 match shows {
                     Shows::Popup(_) => self.give_up_chrome_popup(shows),
-                    Shows::Overlay | Shows::Modal => self.destroy_chrome_popup(),
+                    Shows::Overlay => self.destroy_chrome_popup(),
+                    // Kept above while a dialog is open, and taken down
+                    // above once none is.
+                    Shows::Modal => Task::none(),
                 },
             ]);
         }
@@ -976,6 +1032,105 @@ mod tests {
         assert!(!app.modal_is_surface());
     }
 
+    /// The compositor closing a dialog's surface after the focus moved to
+    /// it gives the focus back to that control in the window's copy, which
+    /// is built afresh.
+    #[test]
+    fn a_dialog_whose_surface_closes_gives_the_window_its_focus() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = sized_app();
+        open_dialog(&mut app, true);
+        let (_, surface) = shown_surface(&app).unwrap();
+        drop(app.chrome_popup_surface_opened(surface));
+        let confirm = widget::Id::new("dialog.reset-settings.confirm");
+        drop(app.update_chrome_popup(Action::ModalFocused(surface, Some(confirm.clone()))));
+        let closed = app.chrome_popup_surface_closed(surface);
+        let dialog = app.window_dialog().expect("the dialog, in the window");
+        assert_eq!(
+            crate::app::tests::focused_element(dialog, closed),
+            Some(confirm)
+        );
+    }
+
+    /// A dialog's surface takes the window's keys only once the focus has
+    /// moved to it: until then they reach the window's copy, where the
+    /// dialog's opening put the focus.
+    #[test]
+    fn a_dialog_takes_the_windows_keys_once_its_focus_has_moved() {
+        use cosmic::iced::futures::{StreamExt, executor::block_on};
+        use cosmic::iced::runtime::Action as Runtime;
+        let takes_keyboard = |task: Task<Message>| {
+            let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else {
+                return false;
+            };
+            let mut took = false;
+            while let Some(action) = block_on(stream.next()) {
+                took |= matches!(
+                    action,
+                    Runtime::PlatformSpecific(platform_specific::Action::Wayland(
+                        wayland_platform::Action::Popup(wayland_popup::Action::TakeKeyboard { .. }),
+                    ))
+                );
+            }
+            took
+        };
+        let _surfaces = WithSurfaces::on();
+        let mut app = sized_app();
+        open_dialog(&mut app, true);
+        let (_, surface) = shown_surface(&app).unwrap();
+        assert!(!takes_keyboard(app.chrome_popup_surface_opened(surface)));
+        let focused = app.update_chrome_popup(Action::ModalFocused(
+            surface,
+            Some(widget::Id::new("dialog.reset-settings.cancel")),
+        ));
+        assert!(takes_keyboard(focused));
+    }
+
+    /// Every open dialog has something to show, so its surface is never an
+    /// invisible one over the window, taking its presses.
+    #[test]
+    fn an_open_dialog_has_a_view() {
+        let opens: [(&str, fn(&mut Cagents)); 4] = [
+            ("settings reset", |app| app.settings_reset_confirm = true),
+            ("device", |app| app.device_ui.open = true),
+            ("daemon health", |app| {
+                app.daemon_health_ui.confirmation = true
+            }),
+            ("transient work close", |app| {
+                app.transient_work_close = Some(window::Id::unique());
+            }),
+        ];
+        let app = sized_app();
+        assert!(!app.modal_is_open() && app.modal_view().is_none());
+        for (name, open) in opens {
+            let mut app = sized_app();
+            open(&mut app);
+            assert!(app.modal_is_open(), "{name} opens a dialog");
+            assert!(app.modal_view().is_some(), "the {name} dialog has a view");
+        }
+    }
+
+    /// A new interface scale keeps a dialog's surface, whose size in the
+    /// window's surface pixels it leaves as it was.
+    #[test]
+    fn a_dialog_keeps_its_surface_at_a_new_interface_scale() {
+        let _surfaces = WithSurfaces::on();
+        let mut app = sized_app();
+        open_dialog(&mut app, true);
+        let (_, surface) = shown_surface(&app).unwrap();
+        // As `synchronize_appearance` adjusts it, in the window's own
+        // coordinates.
+        app.settings.ui_scale = 1.25;
+        app.window_width /= 1.25;
+        app.window_height /= 1.25;
+        drop(app.reconcile_chrome_popup(Task::none()));
+        let shown = app.chrome_popup.shown.as_ref().unwrap();
+        assert_eq!(
+            (shown.surface, shown.size, shown.ui_scale),
+            (surface, (1600, 1000), 1.25)
+        );
+    }
+
     /// A title-bar popup slow to open closes rather than wait.
     #[test]
     fn a_popup_slow_to_open_closes() {
@@ -1090,6 +1245,7 @@ mod tests {
             opened: true,
             size: (0, 0),
             focus_moved: false,
+            focused: None,
         }
     }
 
