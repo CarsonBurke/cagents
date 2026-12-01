@@ -8906,6 +8906,106 @@ fn a_daemon_lost_before_an_update_suspended_run_ends_still_sends_the_queue() {
 /// The daemon is lost after the update's stop ended the run, while the
 /// conversation already holds the next prompt, unsent, for the update. The
 /// daemon that serves next must not take that prompt for lost work.
+/// The update stops an agent whose dispatcher claimed a message's run but
+/// had not sent it yet, and the daemon is lost before anything says whether
+/// the provider got it. The next daemon settles the run as the update's, and
+/// the message waits for the conversation again rather than go unanswered:
+/// it arrives once the update ends (#5760).
+#[test]
+fn a_message_an_update_stopped_before_its_provider_started_it_arrives_after_a_restart() {
+    use crate::agent_execution::{
+        Start,
+        mailbox::{Handoff, State as Delivery},
+    };
+    if isolated(
+        "a_message_an_update_stopped_before_its_provider_started_it_arrives_after_a_restart",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = busy_agent(&host, request, root);
+    let agent = first.agent.id;
+    let chat = chat_of(&host, agent);
+    let handed = deliver(&host, agent.to_string(), "QUEUE_ORDER_7");
+    let Some(Handoff::Run {
+        run,
+        start: Start::Queued { .. },
+        ..
+    }) = handed.agent
+    else {
+        panic!("a busy agent queues the message as a run: {handed:?}");
+    };
+    let message = handed.delivery.sent.message.id;
+    // The update holds new turns, so once the run ahead ends the message's
+    // run waits, unsent.
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    // A dispatcher claims it, and is lost before it sends anything.
+    let store = registry(&host).unwrap();
+    {
+        let mut store = store.lock().unwrap();
+        let claimed = Accepted {
+            agent: store.agent(agent).unwrap(),
+            run: store.agent_run(run).unwrap(),
+            created: true,
+        };
+        assert!(store.claim_agent_dispatch(&claimed, now()).unwrap());
+    }
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+
+    // The next daemon settles what the last one left.
+    Registry::at(&path)
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .message(message)
+            .unwrap()
+            .unwrap()
+            .state,
+        Delivery::Pending,
+        "the message waits for the conversation again"
+    );
+    let stopped = store.lock().unwrap().agent_run(run).unwrap();
+    assert_eq!(stopped.state, State::Cancelled, "{stopped:?}");
+    assert_eq!(
+        stopped.result.diagnostic.as_deref(),
+        Some(crate::host::model::STOPPED_FOR_UPDATE_MESSAGE_RETURNED),
+        "{stopped:?}"
+    );
+    assert!(
+        !store
+            .lock()
+            .unwrap()
+            .agent_has_unverified_run(agent)
+            .unwrap(),
+        "the update's stop needs no acknowledgment"
+    );
+
+    // Once the update ends, the conversation gets the message.
+    let courier = mailbox::Courier::start(&host).unwrap();
+    drop(drain);
+    eventually(
+        || provider_order(root) == [7],
+        "the message never reached the conversation after the update",
+    );
+    courier.wake_and_wait_for_scan();
+    assert_eq!(provider_order(root), [7], "it arrived once");
+    drop(courier);
+}
+
 #[test]
 fn a_daemon_lost_while_the_update_holds_the_next_prompt_keeps_the_queue() {
     if isolated("a_daemon_lost_while_the_update_holds_the_next_prompt_keeps_the_queue").is_some() {

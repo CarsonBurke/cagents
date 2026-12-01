@@ -309,6 +309,12 @@ pub(crate) const STOPPED_FOR_UPDATE_BRIEF: &str = "Stopped by a cagents update";
 /// The same, when the daemon stopped before the provider reported the end of
 /// the turn, so nothing confirms how far it got.
 pub(crate) const STOPPED_FOR_UPDATE_UNCONFIRMED: &str = "Stopped by a cagents update before its provider confirmed the end of the turn, so its effects may be incomplete. Prompts queued behind it are sent after the update, in order";
+/// The same, for a prompt the update stopped before its provider started
+/// it, when the daemon or provider was lost before saying whether it got it.
+pub(crate) const STOPPED_FOR_UPDATE_UNSTARTED: &str = "Stopped by a cagents update before its provider started it, and the provider may not have received it. Inspect the conversation, then send it again if it is missing. Prompts queued behind it are sent after the update, in order";
+/// The same for a run made of a message, which goes back to wait for the
+/// conversation.
+pub(crate) const STOPPED_FOR_UPDATE_MESSAGE_RETURNED: &str = "Stopped by a cagents update before its provider started it. The message waits for the conversation and arrives there after the update; do not send it again";
 /// What a run whose turn went on through an update says: the turn may have
 /// finished, but nothing recorded how.
 pub(crate) const CARRIED_THROUGH_UPDATE: &str = "Its turn went on through a cagents update, which could not record how it ended; the conversation shows its result. Prompts queued behind it are sent after the update, in order";
@@ -3750,14 +3756,23 @@ fn advance_agent_run_in(
             // the turn never gave the provider its prompt, when that is
             // proved. An interrupted one may have, so its message stays given,
             // as does one whose provider started its turn before an update
-            // stopped it.
-            if run.state == State::Accepted
+            // stopped it. One an update stopped before its provider started
+            // it, whose daemon or provider was lost meanwhile, may not have
+            // reached the provider either. Nobody is asked to look at it, as
+            // the update's stop needs no acknowledgment, so its message waits
+            // for the conversation again rather than go unanswered unseen:
+            // the conversation may then get it twice, never not at all.
+            let unstarted_for_update = run.state == State::Accepted
                 && run.provider_key.is_none()
-                && matches!(state, State::Failed | State::Cancelled)
-                && (settler != Settler::Close || run_is_unsent(tx, id)?)
-            {
-                super::mailbox::return_run_message_in(tx, id)?;
-            }
+                && state == State::Interrupted
+                && matches!(settler, Settler::Provider | Settler::Lost)
+                && suspension == Some(UpdateSuspension::Stopped);
+            let returned = run.state == State::Accepted
+                && run.provider_key.is_none()
+                && (matches!(state, State::Failed | State::Cancelled)
+                    && (settler != Settler::Close || run_is_unsent(tx, id)?)
+                    || unstarted_for_update)
+                && super::mailbox::return_run_message_in(tx, id)?;
             // What follows an update's stop is not for it to promise once
             // the agent closes, or its owner interrupted it and withdrew
             // their own queue.
@@ -3782,6 +3797,17 @@ fn advance_agent_run_in(
                 }
                 State::Cancelled if suspension == Some(UpdateSuspension::Stopped) => {
                     result.diagnostic.get_or_insert_with(|| stopped.into());
+                    (State::Cancelled, result)
+                }
+                State::Interrupted if unstarted_for_update => {
+                    result.diagnostic = Some(
+                        if returned {
+                            STOPPED_FOR_UPDATE_MESSAGE_RETURNED
+                        } else {
+                            STOPPED_FOR_UPDATE_UNSTARTED
+                        }
+                        .into(),
+                    );
                     (State::Cancelled, result)
                 }
                 State::Interrupted
@@ -9152,9 +9178,10 @@ mod tests {
         registry.interrupt_unproven_agent_runs(14).unwrap();
         let stopped = registry.agent_run(head.run.id).unwrap();
         assert_eq!(stopped.state, State::Cancelled);
+        // Its provider never started it, so it says it may not have been sent.
         assert_eq!(
             stopped.result.diagnostic.as_deref(),
-            Some(STOPPED_FOR_UPDATE_UNCONFIRMED)
+            Some(STOPPED_FOR_UPDATE_UNSTARTED)
         );
         assert!(!registry.agent_has_unverified_run(agent).unwrap());
         assert!(registry.agent_run_is_queued(queued.run.id).unwrap());

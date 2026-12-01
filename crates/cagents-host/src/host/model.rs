@@ -51,6 +51,8 @@ pub(super) mod floor;
 pub(super) use execution::{AuthorityError, ResidentRelease};
 mod lineage;
 mod mailbox;
+#[cfg(test)]
+pub(super) use execution::STOPPED_FOR_UPDATE_MESSAGE_RETURNED;
 pub(super) use execution::{
     AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
 };
