@@ -17,6 +17,7 @@ use std::{
 
 use cagents_browser::{
     agent::{Due, Profile, Releases, navigation_allowed, page_origin},
+    drag::{self, Drag},
     frames::{Frames, POOL_BUFFERS},
     keys::{self, KeyKind},
     protocol::{self as wire, Event, MouseButton, PaneId, Pointer, Request},
@@ -98,6 +99,23 @@ struct Pane {
     /// pane load past service workers while the person has it: see
     /// [`crate::devtools::guard_workers`].
     workers: Option<Registration>,
+    /// The drag under way in it, from a press of the person's.
+    drag: Option<Dragging>,
+    /// A drag was let go of by Escape while the button that began it is
+    /// still down: until that button is released,
+    /// the page hears no more of the pointer than it would at a drag's end.
+    let_go: bool,
+}
+
+/// A drag in a pane, which the host plays back into that pane's browser
+/// only: see [`cagents_browser::drag`].
+struct Dragging {
+    drag: Drag,
+    /// What its page put in it, which only the drag's own browser is given.
+    data: DragData,
+    /// The pointer shape the page last asked for, which shows again once the
+    /// drag ends. The drag's own shows meanwhile.
+    page_cursor: Option<wire::Cursor>,
 }
 
 /// A page's JavaScript dialog that waits, with nothing shown, for the
@@ -487,8 +505,17 @@ pub fn handle(request: Option<Request>) {
                 }
             }
         }
-        Request::SetHidden { pane, hidden } => set_hidden(pane, hidden),
+        Request::SetHidden { pane, hidden } => {
+            if hidden {
+                cancel_drag(pane, false);
+            }
+            set_hidden(pane, hidden);
+        }
         Request::SetFocus { pane, focused } => {
+            // The button that holds a drag is released elsewhere.
+            if !focused {
+                cancel_drag(pane, false);
+            }
             with_host(|host| {
                 if let Some(state) = host.panes.get_mut(&pane) {
                     state.focused = focused;
@@ -526,6 +553,11 @@ pub fn handle(request: Option<Request>) {
             modifiers,
             repeat,
         } => {
+            // Escape lets go of a drag, as it does in any browser, and goes
+            // no further.
+            if pressed && key == "Escape" && cancel_drag(pane, true) {
+                return;
+            }
             let Some(translated) = with_host(|host| {
                 let state = host.panes.get_mut(&pane)?;
                 if pressed {
@@ -1059,6 +1091,9 @@ fn view_point(state: &Pane, x: f32, y: f32) -> (f32, f32) {
 }
 
 fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
+    if drag_pointer(pane, x, y, action) {
+        return;
+    }
     let Some(event) = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
         if matches!(action, Pointer::Press { .. }) {
@@ -1324,6 +1359,8 @@ fn open(
                 devtools: None,
                 forgetting: None,
                 workers: None,
+                drag: None,
+                let_go: false,
             },
         );
         true
@@ -1416,6 +1453,7 @@ fn set_hidden(pane: PaneId, hidden: bool) {
 }
 
 fn close(pane: PaneId) {
+    cancel_drag(pane, false);
     let browser = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
         state.closing = true;
@@ -1469,6 +1507,18 @@ fn scale_of(state: &Pane) -> f32 {
 // CEF callbacks, on the message loop.
 
 pub fn cursor_changed(pane: PaneId, cursor: wire::Cursor) {
+    // A drag shows its own shape: the page's waits for it to end.
+    let dragging = with_host(|host| {
+        let dragging = host.panes.get_mut(&pane)?.drag.as_mut()?;
+        dragging.page_cursor = Some(cursor);
+        Some(())
+    });
+    if dragging.is_none() {
+        show_cursor(pane, cursor);
+    }
+}
+
+fn show_cursor(pane: PaneId, cursor: wire::Cursor) {
     let changed = with_host(|host| {
         host.panes
             .get_mut(&pane)
@@ -2237,5 +2287,273 @@ fn give_up(
     if !std::mem::replace(&mut state.stopped, true) {
         eprintln!("cagents-browser: {reason}");
         outgoing.push((Event::Terminated { pane, reason }, Vec::new()));
+    }
+}
+
+// Drags within a pane.
+
+fn drag_mask(mask: DragOperationsMask) -> u32 {
+    sys::cef_drag_operations_mask_t::from(mask).0
+}
+
+/// CEF's `start_dragging`: whether the pane takes the drag its page began at
+/// `x`, `y` in DIPs. Only a drag of the person's own, while their button
+/// is down in the pane, is taken: one an agent began over DevTools, with
+/// nobody's button down, is refused as it starts.
+pub fn start_drag(
+    pane: PaneId,
+    data: &DragData,
+    allowed: DragOperationsMask,
+    x: i32,
+    y: i32,
+) -> bool {
+    let Some(data) = ImplDragData::clone(data) else {
+        return false;
+    };
+    // Refusing hands the drag back to CEF, which ends it at once. A second
+    // drag while one is under way would end the first in CEF as well, but a
+    // pane's page starts one drag at a time, from the one press.
+    let started = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        if state.drag.is_some() {
+            return Some(Err("a second drag while one is under way"));
+        }
+        if state.hidden || state.closing {
+            return Some(Err("a drag in a pane that is hidden or closing"));
+        }
+        if !state.input.buttons.contains(&MouseButton::Left) {
+            return Some(Err("a drag that no press of the person's began"));
+        }
+        let (drag, step) = Drag::start(drag_mask(allowed), x as f32, y as f32);
+        state.drag = Some(Dragging {
+            drag,
+            data,
+            page_cursor: state.cursor,
+        });
+        Some(Ok(step))
+    });
+    let step = match started {
+        Some(Ok(step)) => step,
+        Some(Err(refused)) => {
+            eprintln!("cagents-browser: refused {refused}");
+            return false;
+        }
+        None => return false,
+    };
+    play_drag(pane, &[step]);
+    true
+}
+
+/// CEF's `update_drag_cursor`: what a drop where the pointer is would do.
+pub fn drag_operation(pane: PaneId, operation: DragOperationsMask) {
+    let operation = drag_mask(operation);
+    let shown = with_host(|host| {
+        let dragging = host.panes.get_mut(&pane)?.drag.as_mut()?;
+        dragging.drag.set_operation(operation);
+        Some(dragging.drag.operation())
+    });
+    if let Some(operation) = shown {
+        show_cursor(pane, drag_cursor(operation));
+    }
+}
+
+/// The pointer shape for a drag that would do `operation` if dropped.
+fn drag_cursor(operation: u32) -> wire::Cursor {
+    use sys::cef_drag_operations_mask_t as Mask;
+    match operation {
+        drag::NONE => wire::Cursor::NoDrop,
+        operation if operation & Mask::DRAG_OPERATION_MOVE.0 != 0 => wire::Cursor::Grabbing,
+        operation if operation & Mask::DRAG_OPERATION_COPY.0 != 0 => wire::Cursor::Copy,
+        operation if operation & Mask::DRAG_OPERATION_LINK.0 != 0 => wire::Cursor::Alias,
+        _ => wire::Cursor::Grabbing,
+    }
+}
+
+/// Pointer input during a drag, which goes to the drag rather than to the
+/// page as mouse events, as a desktop's drag takes the pointer over, and
+/// after one is let go of, until its button is released. Whether it took
+/// the input.
+fn drag_pointer(pane: PaneId, x: f32, y: f32, action: Pointer) -> bool {
+    let Some((steps, ended, taken)) = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        if state.drag.is_none() {
+            return let_go_pointer(state, action).then(|| (Vec::new(), None, true));
+        }
+        let scale = scale_of(state);
+        let (x, y) = view_point(state, x, y);
+        let over = x >= 0.0
+            && y >= 0.0
+            && x < state.size.width as f32 / scale
+            && y < state.size.height as f32 / scale;
+        if let Pointer::Release { button } = action {
+            state.input.buttons.retain(|held| *held != button);
+        }
+        match action {
+            Pointer::Release {
+                button: MouseButton::Left,
+            } => {
+                let dragging = state.drag.take()?;
+                let steps = dragging.drag.clone().released(x, y, over);
+                Some((steps, Some(dragging), true))
+            }
+            // The release of the drag's button never came, as when the
+            // pane was covered while it was held: the drag is over, with no
+            // drop, and the press is the page's.
+            Pointer::Press {
+                button: MouseButton::Left,
+            } => {
+                let dragging = state.drag.take()?;
+                let steps = dragging.drag.clone().cancelled();
+                state
+                    .input
+                    .buttons
+                    .retain(|held| *held != MouseButton::Left);
+                Some((steps, Some(dragging), false))
+            }
+            Pointer::Move => {
+                let drag = &mut state.drag.as_mut()?.drag;
+                Some((drag.moved(x, y, over).into_iter().collect(), None, true))
+            }
+            Pointer::Leave => {
+                let drag = &mut state.drag.as_mut()?.drag;
+                Some((drag.left().into_iter().collect(), None, true))
+            }
+            Pointer::Press { .. } | Pointer::Release { .. } => Some((Vec::new(), None, true)),
+        }
+    }) else {
+        return false;
+    };
+    match ended {
+        Some(dragging) => end_drag(pane, dragging, &steps),
+        None => play_drag(pane, &steps),
+    }
+    taken
+}
+
+/// Whether the pane, its drag let go of while its button is held, keeps
+/// `action` from the page: moves with the button held and its release,
+/// which would carry on a selection or reach the page as a stray mouseup.
+fn let_go_pointer(state: &mut Pane, action: Pointer) -> bool {
+    if !state.let_go {
+        return false;
+    }
+    match action {
+        Pointer::Release {
+            button: MouseButton::Left,
+        } => {
+            state.let_go = false;
+            state
+                .input
+                .buttons
+                .retain(|held| *held != MouseButton::Left);
+            true
+        }
+        // A press is a new gesture, whatever became of the old one's
+        // release.
+        Pointer::Press { .. } => {
+            state.let_go = false;
+            state
+                .input
+                .buttons
+                .retain(|held| *held != MouseButton::Left);
+            false
+        }
+        Pointer::Leave => false,
+        Pointer::Move | Pointer::Release { .. } => {
+            if let Pointer::Release { button } = action {
+                state.input.buttons.retain(|held| *held != button);
+            }
+            true
+        }
+    }
+}
+
+/// Ends the pane's drag without a drop. Whether one was under way. With
+/// `held`, the button that began it is still down, and what it does until
+/// its release is kept from the page; otherwise the pane's held input is
+/// forgotten anyway, as when it loses focus.
+fn cancel_drag(pane: PaneId, held: bool) -> bool {
+    let Some(dragging) = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let dragging = state.drag.take();
+        // A second Escape, the button still down, leaves the first's
+        // let-go as it was.
+        if dragging.is_some() || !held {
+            state.let_go =
+                dragging.is_some() && held && state.input.buttons.contains(&MouseButton::Left);
+        }
+        dragging
+    }) else {
+        return false;
+    };
+    let steps = dragging.drag.clone().cancelled();
+    end_drag(pane, dragging, &steps);
+    true
+}
+
+/// Plays a drag's last steps, taken out of the pane, and shows the page's
+/// own pointer shape again.
+fn end_drag(pane: PaneId, dragging: Dragging, steps: &[drag::Step]) {
+    apply_drag(pane, &dragging, steps);
+    show_cursor(pane, dragging.page_cursor.unwrap_or_default());
+}
+
+/// Plays steps of the pane's drag under way.
+fn play_drag(pane: PaneId, steps: &[drag::Step]) {
+    if steps.is_empty() {
+        return;
+    }
+    // Kept out of the borrow: the calls go into CEF, which may call back.
+    let Some(dragging) = with_host(|host| {
+        let dragging = host.panes.get(&pane)?.drag.as_ref()?;
+        Some(Dragging {
+            drag: dragging.drag.clone(),
+            data: Clone::clone(&dragging.data),
+            page_cursor: None,
+        })
+    }) else {
+        return;
+    };
+    apply_drag(pane, &dragging, steps);
+}
+
+/// Tells the pane's own browser, and only it, what its drag did.
+fn apply_drag(pane: PaneId, dragging: &Dragging, steps: &[drag::Step]) {
+    let Some(browser) = browser_host(pane) else {
+        return;
+    };
+    let modifiers = with_host(|host| {
+        host.panes.get(&pane).map_or(0, |state| {
+            keys::flags(state.input.modifiers, &state.input.buttons)
+        })
+    });
+    let event = |x: f32, y: f32| MouseEvent {
+        x: x.round() as i32,
+        y: y.round() as i32,
+        modifiers,
+    };
+    let allowed = DragOperationsMask::from(sys::cef_drag_operations_mask_t(dragging.drag.allowed));
+    for step in steps {
+        match *step {
+            drag::Step::Enter { x, y } => {
+                // Each entry gets a copy, as a desktop's drag would bring
+                // its data anew; the pane's own stays as the page left it.
+                let Some(mut data) = ImplDragData::clone(&dragging.data) else {
+                    continue;
+                };
+                browser.drag_target_drag_enter(Some(&mut data), Some(&event(x, y)), allowed);
+            }
+            drag::Step::Over { x, y } => browser.drag_target_drag_over(Some(&event(x, y)), allowed),
+            drag::Step::Leave => browser.drag_target_drag_leave(),
+            drag::Step::Drop { x, y } => browser.drag_target_drop(Some(&event(x, y))),
+            drag::Step::End { x, y, operation } => {
+                browser.drag_source_ended_at(
+                    x.round() as i32,
+                    y.round() as i32,
+                    DragOperationsMask::from(sys::cef_drag_operations_mask_t(operation)),
+                );
+                browser.drag_source_system_drag_ended();
+            }
+        }
     }
 }

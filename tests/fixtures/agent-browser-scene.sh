@@ -40,10 +40,19 @@
 # that frame, then copies the text of the frame its parent reached into and
 # pastes it on the page. Each paste should show what was copied last.
 # `selection`, after `live /selection` in a 1600x1000 window, takes the page
-# over from bea and, as the person, middle-clicks and drags selected words
-# into the page's fields and the sandboxed frame's, right-clicks the page's
-# text and opens the PDF, shooting middle-click, dragged, context-menu and
-# pdf. Nothing should be pasted or dropped, and no menu should open.
+# over from bea and, as the person, middle-clicks selected words into the
+# page's fields and the sandboxed frame's, then drags them into the page's
+# field, shooting middle-click and dragged: nothing should be pasted, and
+# the dragged words should land. It reorders the page's list by dragging
+# its first item onto its last, and drags the new first item out of the
+# pane onto bea's terminal, shooting reordered: the first should move and
+# the second should drop nowhere. It right-clicks the page's text, shooting
+# context-menu, where no menu should open. Then the agent cy opens
+# /selection too, and with cy's terminal closed, which leaves its page to the
+# person beside bea's, the person drags a list item and a selected word from each
+# page into the other's list and field, shooting across: neither page should
+# take anything from the other. Last it opens the PDF in cy's page, shooting
+# pdf.
 # `watch NAME X,Y` starts agent NAME, whose first turn opens /clipboard over
 # CDP and watches it (see `drive`, with WATCH_SECONDS, default 25) while the
 # person takes the page over, types a secret into the field at X,Y and copies
@@ -446,12 +455,39 @@ selection)
     evidence drive drag 1000,358 1200,198 --steps 20 >/dev/null
     sleep 1
     evidence shot dragged >/dev/null
+    # Alpha dragged onto Gamma, which puts it last, then Beta, now first,
+    # dragged out of the pane onto bea's terminal.
+    evidence drive drag 1005,534 1005,604 --steps 20 >/dev/null
+    evidence drive drag 1005,534 300,534 --steps 30 >/dev/null
+    sleep 1
+    evidence shot reordered >/dev/null
     # A right click on the page's text, for a menu that would copy or paste
     # past the clipboard script.
     evidence drive click 985,152 --button right >/dev/null
     sleep 1
     evidence shot context-menu >/dev/null
     keys Escape
+    # cy's page beside bea's: its terminal closed by its tab's button, which
+    # ends cy and leaves its page to the person, and its page shown by its
+    # tab, which puts bea's on the left, 664 points along from where it was.
+    start_agent cy /selection
+    sleep 2
+    evidence drive click 600,22 >/dev/null
+    sleep 1
+    evidence drive click 1034,575 >/dev/null
+    sleep 1
+    evidence drive click 930,22 >/dev/null
+    sleep 2
+    # Each page's first item dragged onto the other's last, and a word
+    # selected on each dragged into the other's field.
+    evidence drive drag 341,534 1005,604 --steps 30 >/dev/null
+    evidence drive click 321,152 --double >/dev/null
+    evidence drive drag 321,152 1200,198 --steps 30 >/dev/null
+    evidence drive drag 1005,534 341,604 --steps 30 >/dev/null
+    evidence drive click 985,152 --double >/dev/null
+    evidence drive drag 985,152 536,198 --steps 30 >/dev/null
+    sleep 1
+    evidence shot across >/dev/null
     # The PDF, which an agent's pane doesn't open in Chromium's viewer.
     evidence drive click 1010,452 >/dev/null
     sleep 5
