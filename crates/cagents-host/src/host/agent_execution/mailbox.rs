@@ -1876,14 +1876,14 @@ impl Handle {
                     Some((session, Taken::Unconfirmed))
                 }
                 // A courier pass claimed it first, and may be handing it
-                // over still.
+                // over still; the recipient may have read it since.
                 Delivered::Taken => self
                     .0
                     .registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .message(message.id)?
-                    .filter(|stored| stored.state == State::Delivered)
+                    .filter(|stored| stored.state != State::Pending)
                     .and_then(|stored| stored.to.session)
                     .map(|session| (session, Taken::Unconfirmed)),
                 Delivered::Yields(_) | Delivered::Elsewhere | Delivered::Failed => None,
@@ -3643,6 +3643,63 @@ mod tests {
         fixture.pass();
         assert_eq!(fixture.actor.prompt_count(), 1, "once");
         fixture.actor.close();
+    }
+
+    #[test]
+    fn a_steer_refused_after_its_recipient_read_it_is_not_given_again() {
+        // Read in one call, or as `cagents inbox` reads: a peek, then a
+        // receipt for what it has yet to read.
+        for receipted in [false, true] {
+            let mut fixture = Delivering::new(&["First", "Second"]);
+            fixture.actor.set_state("busy");
+            fixture.actor.set_state("steer-late");
+            fixture.pass();
+            assert_eq!(fixture.states(), fixture.all(State::Delivered));
+            // While the provider holds its answer, the recipient reads them
+            // in its inbox's history.
+            let lineage = fixture.messages[0].to.lineage;
+            let query = Inbox {
+                all: true,
+                replies_to: None,
+            };
+            let mut registry = fixture.registry.lock().unwrap();
+            if receipted {
+                let peeked = registry.peek_messages(lineage, &query).unwrap();
+                assert!(
+                    peeked
+                        .iter()
+                        .all(|message| message.state == State::Delivered)
+                );
+                let ids = peeked.iter().map(|message| message.id).collect();
+                registry
+                    .acknowledge_messages(
+                        lineage,
+                        Some(fixture.session),
+                        &Receipt { ids },
+                        super::super::now(),
+                    )
+                    .unwrap();
+            } else {
+                let read = registry
+                    .read_messages(lineage, Some(fixture.session), &query, super::super::now())
+                    .unwrap();
+                assert_eq!(read.len(), 2);
+                assert!(read.iter().all(|message| message.state == State::Read));
+            }
+            drop(registry);
+            // Read where they were given.
+            let read_where_given = vec![(State::Read, Some(fixture.session)); 2];
+            assert_eq!(fixture.states(), read_where_given, "receipted {receipted}");
+            // Refused at last, they are not given again: the recipient has
+            // them.
+            fixture.actor.set_state("refuse-steer");
+            await_answers(&fixture);
+            assert_eq!(fixture.states(), read_where_given, "receipted {receipted}");
+            fixture.actor.settle();
+            fixture.pass();
+            assert_eq!(fixture.actor.prompt_count(), 0, "never given again");
+            fixture.actor.close();
+        }
     }
 
     #[test]

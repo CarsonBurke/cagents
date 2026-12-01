@@ -71,6 +71,21 @@ pub(super) fn return_run_message_in(
     .map_err(|error| error.to_string())
 }
 
+/// Marks message `?1` read by session `?2` at `?3`. One still pending is
+/// settled by the read; one already handed to a conversation keeps where and
+/// when it was given, and is read there: should that hand-over be refused
+/// afterwards, the courier must not give it again. Read before it arrived, a
+/// message a run was made of is returned to no queue either.
+const READ_UPDATE: &str = "UPDATE messages SET state = 'read',
+         delivered_session = CASE state WHEN 'pending' THEN ?2 ELSE delivered_session END,
+         settled_ms = CASE state WHEN 'pending' THEN ?3 ELSE settled_ms END
+     WHERE id = ?1 AND state IN ('pending', 'delivered')";
+/// [`READ_UPDATE`] for a message of recipient `?4` only.
+const READ_UPDATE_IN_LINEAGE: &str = "UPDATE messages SET state = 'read',
+         delivered_session = CASE state WHEN 'pending' THEN ?2 ELSE delivered_session END,
+         settled_ms = CASE state WHEN 'pending' THEN ?3 ELSE settled_ms END
+     WHERE id = ?1 AND state IN ('pending', 'delivered') AND recipient_lineage IS ?4";
+
 /// Whether message `m` already became an agent run once, which ended unsent
 /// and gave it back: it then arrives as a message, out of the order runs keep.
 /// The prefix condition lets SQLite seek by the computed key in the partial index.
@@ -780,7 +795,8 @@ impl Registry {
     }
 
     /// Atomically validates the whole receipt against its recipient before
-    /// settling pending messages. Already settled or pruned IDs are harmless.
+    /// marking its messages read, pending or handed to a conversation, as
+    /// [`Self::read_messages`] does. Already read or pruned IDs are harmless.
     pub(crate) fn acknowledge_messages(
         &mut self,
         recipient: Option<Lineage>,
@@ -807,8 +823,7 @@ impl Registry {
         super::pause(super::Pause::MailboxRead);
         for id in &receipt.ids {
             tx.execute(
-                "UPDATE messages SET state = 'read', delivered_session = ?2, settled_ms = ?3
-                 WHERE id = ?1 AND state = 'pending' AND recipient_lineage IS ?4",
+                READ_UPDATE_IN_LINEAGE,
                 params![
                     id.to_string(),
                     session.map(|id| id.to_string()),
@@ -822,7 +837,9 @@ impl Registry {
     }
 
     /// The messages `recipient` asks for, oldest first. Those it had not yet
-    /// received are marked read, so the courier no longer delivers them.
+    /// received are marked read, so the courier no longer delivers them, and
+    /// so are those handed to its conversation, so that a hand-over refused
+    /// afterwards does not give them again.
     pub(crate) fn read_messages(
         &mut self,
         recipient: Option<Lineage>,
@@ -838,12 +855,11 @@ impl Registry {
         #[cfg(test)]
         super::pause(super::Pause::MailboxRead);
         for message in &mut messages {
-            if message.state != State::Pending {
+            if !matches!(message.state, State::Pending | State::Delivered) {
                 continue;
             }
             tx.execute(
-                "UPDATE messages SET state = 'read', delivered_session = ?2, settled_ms = ?3
-                 WHERE id = ?1 AND state = 'pending'",
+                READ_UPDATE,
                 params![
                     message.id.to_string(),
                     session.map(|id| id.to_string()),
@@ -851,8 +867,10 @@ impl Registry {
                 ],
             )
             .map_err(store_error)?;
+            if message.state == State::Pending {
+                message.to.session = session;
+            }
             message.state = State::Read;
-            message.to.session = session;
         }
         tx.commit().map_err(store_error)?;
         Ok(messages)
@@ -1786,6 +1804,9 @@ mod tests {
         assert_eq!(unread[0].state, State::Read);
         assert!(!registry.deliver_message(second.id, session, 14).unwrap());
         assert_eq!(ids(&registry, 15), [other.id]);
+        // Reading everything marks one delivered earlier read as well, so a
+        // courier that cannot tell whether it got there does not give it again,
+        // and it keeps the session it was delivered to.
         let all = registry
             .read_messages(
                 Some(b),
@@ -1799,7 +1820,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             all.iter().map(|m| (m.id, m.state)).collect::<Vec<_>>(),
-            [(first.id, State::Delivered), (second.id, State::Read)]
+            [(first.id, State::Read), (second.id, State::Read)]
         );
         assert_eq!(
             registry.message(first.id).unwrap().unwrap().to.session,

@@ -2875,7 +2875,7 @@ mod tests {
     }
 
     #[test]
-    fn inbox_receipts_chunk_pending_ids_and_preserve_historical_state_and_session() {
+    fn inbox_receipts_chunk_unread_ids_and_preserve_read_state_and_session() {
         use cagents::agent_execution::mailbox::{Inbox, MAX_PENDING, State};
         let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
         let mut messages: Vec<_> = (0..MAX_PENDING + 6)
@@ -2883,14 +2883,18 @@ mod tests {
             .collect();
         messages.insert(3, inbox_message(State::Read));
         messages.insert(9, inbox_message(State::Delivered));
+        // Pending messages, and one handed to the conversation whose
+        // hand-over may yet be refused, are acknowledged; one already read is
+        // not.
+        let unread = |state| matches!(state, State::Pending | State::Delivered);
         let ids: Vec<_> = messages
             .iter()
-            .filter(|message| message.state == State::Pending)
+            .filter(|message| unread(message.state))
             .map(|message| message.id)
             .collect();
         let mut expected = messages.clone();
         for message in &mut expected {
-            if message.state == State::Pending {
+            if unread(message.state) {
                 message.state = State::Read;
             }
         }
@@ -2923,7 +2927,7 @@ mod tests {
                 read_frame::<ClientEnvelope>(&mut server_stream)
                     .unwrap()
                     .is_none(),
-                "historical messages must not generate receipts"
+                "read messages must not generate receipts"
             );
         });
         let mut client = ControlClient::from_stream(client_stream).unwrap();
