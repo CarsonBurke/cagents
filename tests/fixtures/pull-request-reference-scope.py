@@ -16,7 +16,8 @@ The next Claude turn then replays a conversation that
   gh-stats pull request, not the chat repository's #339.
 
 With --tool-only, the report names no other repository, so only the tool
-call says which #339 it means:
+call says which #339 it means, and the turn waits 15 seconds before it
+starts, so the inspector can be closed before it lists the conversation:
     scripts/native-evidence env python3 tests/fixtures/pull-request-reference-scope.py --tool-only
 
 Every Claude turn in the fixture replays the same frames until
@@ -85,7 +86,7 @@ VIEW_OUTPUT = (
 
 
 def frames(tool_only):
-    return [
+    return [{"_sleep": 15}] * tool_only + [
         text("scope-plan", "#340 needs co-authors counted too, so I'll check how the upstream "
                            "counter treats them first."),
         {"type": "assistant", "uuid": "scope-view-@TURN@-call",

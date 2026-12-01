@@ -152,7 +152,6 @@ fn script(
     }
 }
 
-/// A tool call other than a shell command, such as a forge MCP server's.
 /// What a shell command or tool call among a conversation's items points
 /// at, read as [`command`] and [`tool`] read one, or `None` while it has not
 /// settled or when `content` is no call. A command is read with its output,
@@ -212,6 +211,7 @@ pub fn shell_quote(word: &str) -> String {
     }
 }
 
+/// A tool call other than a shell command, such as a forge MCP server's.
 pub fn tool(name: &str, input: &str, output: &str) -> Vec<Signal> {
     let lower = name.to_ascii_lowercase();
     let mut signals = Vec::new();

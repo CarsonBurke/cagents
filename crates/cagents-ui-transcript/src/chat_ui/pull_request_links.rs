@@ -188,13 +188,16 @@ impl Numbered {
 /// output is read again. What a call named stays named for the conversation,
 /// as it does in the daemon's list, though the chat lets the call itself go.
 /// Only the calls the chat has held count: those of a long conversation's
-/// earlier turns the chat never loaded wait for the inspector's list.
+/// earlier turns the chat never loaded wait for the inspector's list. A call
+/// on a branch, as a bare `gh pr merge` is, names nothing here: which pull
+/// request a branch heads is the forge's to say, and so the inspector's.
 #[derive(Debug, Default)]
 pub struct Tooled {
     /// The conversation the calls are of.
     conversation: Option<crate::model::TerminalId>,
-    /// How much of each settled call was read, by item.
-    read: HashMap<Box<str>, Extent>,
+    /// How much of each settled call was read, by agent, the conversation's
+    /// own calls under `""`, and item.
+    read: HashMap<Box<str>, HashMap<Box<str>, Extent>>,
     numbered: Arc<Numbered>,
     /// What of `numbered` the calls worked on rather than only mentioned.
     worked: Numbered,
@@ -205,33 +208,46 @@ pub struct Tooled {
     revision: u64,
 }
 
-/// How much of a settled call was read: its status and the length of what
-/// it ran and printed, which grows when a call comes again in full.
+/// How much of a settled call was read: how it ended and the length of
+/// what it ran and printed, which grows when a call comes again in full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Extent {
     status: crate::chat::ToolStatus,
+    exit_code: Option<i32>,
     length: usize,
 }
 
 impl Extent {
     fn of(content: &crate::chat::ItemContent) -> Option<Self> {
         use crate::chat::ItemContent;
-        let (status, length) = match content {
+        let (status, exit_code, length) = match content {
             ItemContent::Command {
                 command,
                 output,
                 status,
+                exit_code,
                 ..
-            } => (*status, command.len() + output.len()),
+            } => (*status, *exit_code, command.len() + output.len()),
             ItemContent::Tool {
                 input,
                 output,
                 status,
                 ..
-            } => (*status, input.len() + output.len()),
+            } => (*status, None, input.len() + output.len()),
             _ => return None,
         };
-        (!status.is_live()).then_some(Self { status, length })
+        (!status.is_live()).then_some(Self {
+            status,
+            exit_code,
+            length,
+        })
+    }
+
+    /// Whether reading a call as far as `self` read all of it at `now`: it
+    /// ended the same way and has no more to read, as when the chat holds
+    /// its excerpt again.
+    fn covers(&self, now: &Self) -> bool {
+        self.status == now.status && self.exit_code == now.exit_code && self.length >= now.length
     }
 }
 
@@ -307,14 +323,17 @@ impl Tooled {
             let Some(extent) = Extent::of(&item.content) else {
                 continue;
             };
-            let key: Box<str> = match agent {
-                Some(agent) => format!("{agent}\u{0}{}", item.id).into(),
-                None => item.id.as_str().into(),
-            };
-            if self.read.get(&key) == Some(&extent) {
+            let read = self.read.get(agent.unwrap_or_default());
+            if read
+                .and_then(|read| read.get(item.id.as_str()))
+                .is_some_and(|read| read.covers(&extent))
+            {
                 continue;
             }
-            self.read.insert(key, extent);
+            self.read
+                .entry(agent.unwrap_or_default().into())
+                .or_default()
+                .insert(item.id.as_str().into(), extent);
             for signal in pull_request_signals::call(&item.content).unwrap_or_default() {
                 let worked = signal.relation.worked_on();
                 let (repository, number) = match signal.reference {
@@ -2924,17 +2943,17 @@ mod tests {
     #[test]
     fn a_tool_call_is_read_as_the_daemon_reads_it() {
         use crate::chat::ToolStatus::{Failed, Succeeded};
-        let worked_own = |item: Arc<crate::chat::Item>| {
+        let ambiguous = |item: Arc<crate::chat::Item>| {
             let mut tooled = Tooled::default();
             let items = [succeeded("there", "gh pr view 20 -R octo/stats"), item];
             tooled.observe(conversation(1), &snapshot(&[]), &snapshot(&items));
             shown_20(&tooled) != THERE_20
         };
         let checkout = "gh pr checkout 20 -R acme/widgets";
-        assert!(worked_own(ran("own", checkout, "", Succeeded, Some(0))));
+        assert!(ambiguous(ran("own", checkout, "", Succeeded, Some(0))));
         // A command that failed did no work, whatever status it ended with.
-        assert!(!worked_own(ran("own", checkout, "", Succeeded, Some(1))));
-        assert!(!worked_own(ran("own", checkout, "", Failed, None)));
+        assert!(!ambiguous(ran("own", checkout, "", Succeeded, Some(1))));
+        assert!(!ambiguous(ran("own", checkout, "", Failed, None)));
         // A read or search names files, not work.
         let mut read = succeeded("read", "gh pr view 20 -R octo/stats");
         if let crate::chat::ItemContent::Command { action, .. } =
@@ -2961,6 +2980,8 @@ mod tests {
         )]);
         assert!(tooled.observe(conversation(1), &excerpt, &whole));
         assert_eq!(shown_20(&tooled), THERE_20);
+        // Its excerpt again has nothing more to read.
+        assert!(!tooled.observe(conversation(1), &whole, &excerpt));
     }
 
     #[test]
