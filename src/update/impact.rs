@@ -503,8 +503,6 @@ impl DaemonImpact {
         notices
     }
 
-    /// Whether something has to be resolved by hand before the update can
-    /// install. A conversation the update waits on is not that.
     /// Whether something holds the update back that waiting never clears,
     /// so it installs only by stopping the terminal service.
     pub fn needs_service_stop_to_install(&self) -> bool {
@@ -513,6 +511,8 @@ impl DaemonImpact {
             .any(|blocker| CLEARED_ONLY_BY_SERVICE_STOP.contains(&blocker.as_str()))
     }
 
+    /// Whether something has to be resolved by hand before the update can
+    /// install. A conversation the update waits on is not that.
     pub fn blocked(&self) -> bool {
         !self.blockers.is_empty()
             || self
