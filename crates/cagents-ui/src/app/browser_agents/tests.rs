@@ -755,6 +755,12 @@ fn a_frames_navigation_from_what_the_person_loaded_stays_theirs() {
     history(&mut app, card, &["a", "b", "c", "c", "c"], 1);
     assert!(app.agent_code_warning(card, browser).is_some());
     crate::browser::assume_profiles_separate(None);
+    // With nothing ahead of the reloaded page, the frame's entry grows the
+    // list.
+    let (mut app, card, browser) = reloaded_agent_page(&["a", "b", "c"], 2);
+    history(&mut app, card, &["a", "b", "c", "c"], 3);
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    crate::browser::assume_profiles_separate(None);
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -766,6 +772,15 @@ fn stepping_forward_onto_the_agents_entries_warns_again() {
         // reads like one a frame would add.
         history(&mut app, card, pages, 3);
         assert!(app.agent_code_warning(card, browser).is_some(), "{pages:?}");
+        crate::browser::assume_profiles_separate(None);
+    }
+    // With one entry ahead, the agent's page may rewrite its address as it
+    // comes back, before the window hears of the step: the list then reads
+    // as a frame's new entry would, so the page warns either way.
+    for after in ["d2", "c"] {
+        let (mut app, card, browser) = reloaded_agent_page(&["a", "b", "c", "d"], 2);
+        history(&mut app, card, &["a", "b", "c", after], 3);
+        assert!(app.agent_code_warning(card, browser).is_some(), "{after}");
         crate::browser::assume_profiles_separate(None);
     }
 }

@@ -1385,10 +1385,11 @@ impl Cagents {
     ///
     /// A frame's navigation adds an entry without the main frame starting a
     /// document, so only the history tells it from a step forward. A new
-    /// entry drops those after the one it came from, so the list changes
-    /// and ends with it. Stepping forward leaves the list as it was, which
-    /// keeps its warning even when the agent's entries happen to read the
-    /// same as a new one would.
+    /// entry drops those after the one it came from and ends the list:
+    /// with none after it, the list grows by one; with two or more, it
+    /// shrinks, which a step never does. With exactly one, a step forward
+    /// whose page then rewrote its address with `replaceState` would read
+    /// the same, so that page warns again, as stepping onto it should.
     #[cfg(feature = "integrated-browser")]
     pub(super) fn browser_history_moved(&mut self, card: CardId, entries: &[Url], current: usize) {
         let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
@@ -1399,7 +1400,9 @@ impl Cagents {
             return;
         };
         let (before, from) = (session.history.as_slice(), session.history_index);
+        let ahead = before.len().saturating_sub(from + 1);
         let added = current == from + 1
+            && ahead != 1
             && current + 1 == entries.len()
             && (first..=last).contains(&from)
             && before.get(..current) == Some(&entries[..current])
