@@ -20929,7 +20929,9 @@ impl Cagents {
                         match &outcome {
                             WorktreeCreationOutcome::Created { worktree, .. } =>
                                 worktree.path.display().to_string(),
-                            _ => repository.display().to_string(),
+                            _ => crate::workspace_model::primary_checkout(&repository)
+                                .display()
+                                .to_string(),
                         }
                     )));
                     return Task::none();

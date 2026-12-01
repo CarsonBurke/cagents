@@ -894,6 +894,14 @@ impl SidebarProject {
         self
     }
 
+    /// The folder a person knows this project by, to show in place of its
+    /// key: a Git project's key is its common Git directory, which ends in
+    /// `.git` for an ordinary checkout. See
+    /// [`crate::workspace_model::primary_checkout`].
+    pub fn folder(&self) -> &Path {
+        crate::workspace_model::primary_checkout(&self.repository)
+    }
+
     /// The folder browser reuses the existing directory binding key without
     /// manufacturing a Git worktree row or durable WorktreeState.
     pub fn folder_key(&self) -> Option<ActiveWorktreeKey> {
@@ -7741,7 +7749,9 @@ fn project_identity_row(
     let tip: Cow<'static, str> = if compact {
         Cow::Owned(chrome.compact_open_name.to_string())
     } else {
-        Cow::Owned(project.repository.display().to_string())
+        crate::ui_controls::display_path(project.folder())
+            .into_owned()
+            .into()
     };
     grid.mount(crate::interaction::tooltip(control, tip))
 }
@@ -8492,9 +8502,7 @@ fn project_view<'a>(
 }
 
 pub fn is_primary_worktree(repository: &Path, worktree: &Path) -> bool {
-    repository == worktree
-        || (repository.file_name().is_some_and(|name| name == ".git")
-            && repository.parent() == Some(worktree))
+    crate::workspace_model::primary_checkout(repository) == worktree
 }
 
 /// Stable identity independent of process hashes, theme, load order, and IDs.

@@ -695,7 +695,7 @@ fn same_project(
     };
     Err(refused(format!(
         "Channel \"{title}\" is in {}, and this pane works in {}. A pane moves only between channels of its own project{instead}",
-        channel.repository.display(),
+        crate::workspace_model::primary_checkout(&channel.repository).display(),
         pane.display()
     )))
 }

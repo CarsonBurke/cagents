@@ -3472,7 +3472,9 @@ fn launch_description<'a>(
                 AUTOMATION_PROVIDERS[index].label()
             }),
         account,
-        crate::ui_controls::display_path(&definition.agent.target.repository),
+        crate::ui_controls::display_path(crate::workspace_model::primary_checkout(
+            &definition.agent.target.repository,
+        )),
         crate::ui_controls::display_path(&definition.agent.target.directory),
         definition
             .agent

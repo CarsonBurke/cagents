@@ -197,7 +197,9 @@ fn approval_summary(
         definition.name,
         definition.agent.provider.label(),
         account,
-        display_path(&definition.agent.target.repository),
+        display_path(crate::workspace_model::primary_checkout(
+            &definition.agent.target.repository,
+        )),
         display_path(&definition.agent.target.directory),
         placement_description(proposal),
         definition

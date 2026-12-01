@@ -12243,7 +12243,10 @@ fn primary_worktree_matches_repository_root_or_git_directory() {
     assert!(!is_primary_worktree(
         &root.join(".git"),
         Path::new("/repo/cagents-worktree")
-    ));
+    )); // A bare repository has no checkout of its own to be the primary one.
+    let bare = Path::new("/repo/mirror.git");
+    assert!(is_primary_worktree(bare, bare));
+    assert!(!is_primary_worktree(bare, Path::new("/repo")));
 }
 
 #[test]

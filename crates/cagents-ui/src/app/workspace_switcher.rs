@@ -390,13 +390,14 @@ impl Cagents {
                         repository,
                     } => {
                         let project = self.sidebar_model.project(*project_id);
+                        let folder = crate::workspace_model::primary_checkout(repository);
                         (
                             project.map(|project| project.id),
                             project.map_or_else(
-                                || display_path(repository).into_owned(),
+                                || display_path(folder).into_owned(),
                                 |project| project.name.clone(),
                             ),
-                            display_path(repository).into_owned(),
+                            display_path(folder).into_owned(),
                         )
                     }
                     SidebarAction::OpenWorktree { worktree_id, .. } => {
