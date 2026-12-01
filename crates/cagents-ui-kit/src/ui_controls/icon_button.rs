@@ -20,8 +20,6 @@ enum Scale {
     /// A control that belongs to a message rather than to a toolbar, drawn at
     /// caption scale.
     Compact,
-    /// A control at the end of a quiet tab, above its accent line.
-    Tab,
 }
 
 impl Scale {
@@ -29,14 +27,13 @@ impl Scale {
         match self {
             Self::Regular => design::PRIMARY_CONTROL_SIZE,
             Self::Compact => design::COMPACT_CONTROL_SIZE,
-            Self::Tab => crate::ui_controls::TAB_END,
         }
     }
 
     fn glyph(self) -> u16 {
         match self {
             Self::Regular => design::ROW_ICON_SIZE,
-            Self::Compact | Self::Tab => design::COMPACT_ICON_SIZE,
+            Self::Compact => design::COMPACT_ICON_SIZE,
         }
     }
 }
@@ -93,13 +90,6 @@ impl<'a, Message> IconButton<'a, Message> {
     /// message rather than to a toolbar.
     pub fn compact(mut self) -> Self {
         self.scale = Scale::Compact;
-        self
-    }
-
-    /// Sizes the control for the end of a quiet tab; see
-    /// [`TabEnd::Control`](crate::ui_controls::TabEnd::Control).
-    pub fn in_tab(mut self) -> Self {
-        self.scale = Scale::Tab;
         self
     }
 

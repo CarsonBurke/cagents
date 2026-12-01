@@ -18887,6 +18887,25 @@ impl Cagents {
                     runtime.fork_requested = true;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
                 }
+                // Stopped from the keyboard, focus moves to the subagent's
+                // tab, which outlasts its Stop control, rather than being
+                // lost with it.
+                if let Command::StopSubagent { id } = &command {
+                    let tab = card_control_id(target.card, &format!("chat-subagent-tab-{id}"));
+                    let keep = iced::widget::operation::is_focused(card_control_id(
+                        target.card,
+                        child_navigation::STOP_CONTROL,
+                    ))
+                    .then(move |focused| {
+                        if focused {
+                            iced::widget::operation::focus(tab.clone())
+                        } else {
+                            iced::Task::none()
+                        }
+                    })
+                    .map(cosmic::Action::App);
+                    return Task::batch([self.chat_send(target, command, false), keep]);
+                }
                 return self.chat_send(target, command, false);
             }
             Action::Dictate(target) => return self.dictation_toggle(target, None),
@@ -19748,17 +19767,6 @@ impl Cagents {
                         runtime.find_matches.clear();
                         runtime.find_index = 0;
                         runtime.selected_subagent = selected;
-                        // Chosen under the pointer, the tab widens where it
-                        // is and keeps that width until the pointer leaves,
-                        // as the tab it leaves does; see `Hold`.
-                        if let Some(child) = runtime.selected_child()
-                            && runtime.child_strip_hold.is_some()
-                        {
-                            let (id, stops) = (child.id.clone(), runtime.stoppable(child));
-                            if let Some(hold) = runtime.child_strip_hold.as_mut() {
-                                hold.widen(&id, stops);
-                            }
-                        }
                         runtime.row_owners.clear();
                         runtime.child_cache.clear();
                         runtime.child_cache_context = None;

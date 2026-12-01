@@ -6780,7 +6780,9 @@ fn recorded_current_agent_scene_counts_only_direct_current_work() {
         include_str!("../../../../../../tests/fixtures/live-agent-status-live.jsonl").lines()
     {
         let mut frame: Value = serde_json::from_str(line).unwrap();
-        if frame["_end"] == true {
+        // The synthetic provider's own directives, such as `_end` and
+        // `_sleep`, are not frames.
+        if frame["_end"] == true || frame.get("_sleep").is_some() {
             continue;
         }
         frame.as_object_mut().unwrap().remove("_live");

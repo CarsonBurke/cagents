@@ -104,16 +104,20 @@ pub const QUIET_TAB_UNDERLINE: f32 = 2.0;
 pub enum TabEnd<'a, Message> {
     /// A control of the tab's own, such as Stop, [`TAB_END`] square: a
     /// target of its own that the keyboard reaches after the tab, as a
-    /// browser tab's close button.
+    /// browser tab's close button. Pass a
+    /// [`compact`](crate::ui_controls::IconButton::compact) icon button, the
+    /// size of the strip's other compact controls.
     Control(Element<'a, Message>),
     /// The room such a control took, left empty, so a tab whose control has
     /// just gone keeps its width while the pointer is on its strip.
     Room,
 }
 
-/// The side of the square a [`TabEnd`] takes: the tab's height above its
-/// accent line, so a control at its end never makes the strip taller.
-pub const TAB_END: f32 = design::COMPACT_CONTROL_SIZE - QUIET_TAB_UNDERLINE;
+/// The side of the square a [`TabEnd`] takes: the tab's whole height, so a
+/// control at its end is as large a target as the strip's other compact
+/// controls and never makes the strip taller. Its accent line is drawn over
+/// the control's foot.
+pub const TAB_END: f32 = design::COMPACT_CONTROL_SIZE;
 
 /// A quiet tab, with an optional leading status mark: plain caption text
 /// with no surface of its own, so a strip of them reads as words rather than
@@ -154,20 +158,17 @@ pub fn quiet_tab_with_end<'a, Message: Clone + 'a>(
         content =
             content.push(design::caption(suffix).wrapping(iced::widget::text::Wrapping::None));
     }
-    // The accent line runs under the tab and under its end control alike.
-    let underline = move |width: Length| {
-        widget::container(widget::Space::new())
-            .width(width)
-            .height(QUIET_TAB_UNDERLINE)
-            .class(if selected {
-                cosmic::theme::Container::custom(|theme| widget::container::Style {
-                    background: Some(iced::Background::Color(design::accent_color(theme))),
-                    ..Default::default()
-                })
-            } else {
-                design::transparent()
+    let underline = widget::container(widget::Space::new())
+        .width(Length::Fill)
+        .height(QUIET_TAB_UNDERLINE)
+        .class(if selected {
+            cosmic::theme::Container::custom(|theme| widget::container::Style {
+                background: Some(iced::Background::Color(design::accent_color(theme))),
+                ..Default::default()
             })
-    };
+        } else {
+            design::transparent()
+        });
     let mut content: Element<'a, Message> = widget::container(content)
         .padding([0.0, space::S])
         .center_y(Length::Fill)
@@ -185,16 +186,43 @@ pub fn quiet_tab_with_end<'a, Message: Clone + 'a>(
             .into();
         }
         Some(TabEnd::Control(end)) => {
+            // The line is drawn beneath the control, along its foot, so the
+            // whole square stays its target while the line runs on under it
+            // unbroken. (A stack would lay the line over it, but publishes
+            // nothing to assistive technology.)
+            let line = QUIET_TAB_UNDERLINE / TAB_END;
             control = Some(
-                widget::column::with_children(vec![
-                    widget::container(end).width(TAB_END).height(TAB_END).into(),
-                    underline(Length::Fixed(TAB_END)).into(),
-                ])
-                .into(),
+                widget::container(end)
+                    .width(TAB_END)
+                    .height(TAB_END)
+                    .class(if selected {
+                        cosmic::theme::Container::custom(move |theme| {
+                            let accent = design::accent_color(theme);
+                            widget::container::Style {
+                                // Upward from the foot: the line, then clear.
+                                background: Some(iced::Background::Gradient(
+                                    iced::Gradient::Linear(
+                                        iced::gradient::Linear::new(iced::Radians(0.0))
+                                            .add_stop(0.0, accent)
+                                            .add_stop(line, accent)
+                                            .add_stop(
+                                                line + f32::EPSILON.sqrt(),
+                                                iced::Color::TRANSPARENT,
+                                            )
+                                            .add_stop(1.0, iced::Color::TRANSPARENT),
+                                    ),
+                                )),
+                                ..Default::default()
+                            }
+                        })
+                    } else {
+                        design::transparent()
+                    })
+                    .into(),
             );
         }
     }
-    let body = widget::column::with_children(vec![content, underline(Length::Fill).into()]);
+    let body = widget::column::with_children(vec![content, underline.into()]);
     let mut button = widget::button::custom(body)
         .class(quiet_tab_style(selected))
         .name(description.clone())
@@ -480,7 +508,7 @@ mod tests {
         let plain = size(None);
         let control = size(Some(TabEnd::Control(
             crate::ui_controls::icon_button(crate::ui_controls::Icon::Stop, "Stop Worker")
-                .in_tab()
+                .compact()
                 .on_press(())
                 .into(),
         )));

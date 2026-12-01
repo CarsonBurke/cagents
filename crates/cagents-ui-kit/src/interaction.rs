@@ -474,6 +474,25 @@ pub fn overflow_fade_x<'a, Message: 'a>(
         axis: Axis::Horizontal,
         fill: Box::new(crate::design::base),
         headers: false,
+        labels: false,
+    })
+}
+
+/// As [`overflow_fade_x`], for a strip of bare labels with no surface of
+/// their own, such as quiet tabs: where an edge cuts a label, what still
+/// shows of it fades out with it, so the edge never leaves a readable tail of
+/// letters, such as the "er 1" of a "Worker 1" scrolled past. A label is the
+/// run of focusable controls laid edge to edge, as a tab and its own Stop
+/// control are.
+pub fn overflow_fade_x_labels<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(OverflowFade {
+        content: content.into(),
+        axis: Axis::Horizontal,
+        fill: Box::new(crate::design::base),
+        headers: false,
+        labels: true,
     })
 }
 
@@ -488,6 +507,7 @@ pub fn overflow_fade_x_over<'a, Message: 'a>(
         axis: Axis::Horizontal,
         fill: Box::new(fill),
         headers: false,
+        labels: false,
     })
 }
 
@@ -515,6 +535,7 @@ pub fn overflow_fade_y<'a, Message: 'a>(
         axis: Axis::Vertical,
         fill: Box::new(fill),
         headers: false,
+        labels: false,
     })
 }
 
@@ -536,6 +557,7 @@ pub fn overflow_fade_y_under_headers<'a, Message: 'a>(
         axis: Axis::Vertical,
         fill: Box::new(fill),
         headers: true,
+        labels: false,
     })
 }
 
@@ -1750,6 +1772,9 @@ struct OverflowFade<'a, Message> {
     fill: Box<dyn Fn(&Theme) -> Color + 'a>,
     /// Whether the content is a list whose headers pin to its leading edge.
     headers: bool,
+    /// Whether the content is a strip of bare labels; see
+    /// [`overflow_fade_x_labels`].
+    labels: bool,
 }
 
 /// How far the fade reaches at the start and the end of the strip.
@@ -1760,6 +1785,10 @@ struct OverflowState {
     /// How far the start's edge lies from the nearest group of a list whose
     /// headers pin there, when it has any: none while one spans the edge.
     header_room: Option<f32>,
+    /// How much of a label cut by each edge the fade covers in full before
+    /// its ramp begins; see [`label_cuts`].
+    start_solid: f32,
+    end_solid: f32,
 }
 
 struct OverflowProbe {
@@ -1768,6 +1797,12 @@ struct OverflowProbe {
     found: bool,
     /// Whether to look inside the scrollable for [`PinnedHeaders`].
     headers: bool,
+    /// The extents of the strip's focusable controls, in its content's
+    /// coordinates, when it is a strip of bare labels.
+    labels: Option<Vec<(f32, f32)>>,
+    /// Where the strip's content starts, how far it is scrolled, and how wide
+    /// its viewport is.
+    strip: (f32, f32, f32),
     /// The strip's start, where the scrollable lays its content out.
     edge: f32,
     /// How far below the scrollable, or once inside the list below it, the
@@ -1790,12 +1825,14 @@ enum Seek {
 }
 
 impl OverflowProbe {
-    fn new(axis: Axis, headers: bool) -> Self {
+    fn new(axis: Axis, headers: bool, labels: bool) -> Self {
         Self {
             axis,
             state: OverflowState::default(),
             found: false,
             headers,
+            labels: labels.then(Vec::new),
+            strip: (0.0, 0.0, 0.0),
             edge: 0.0,
             depth: 0,
             seek: Seek::Looking,
@@ -1807,7 +1844,7 @@ impl<T> Operation<T> for OverflowProbe {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
         // The strip is found near the root; every row beneath it would
         // otherwise be walked on each event and layout for nothing.
-        if !self.found {
+        if !self.found || self.labels.is_some() {
             operate(self);
             return;
         }
@@ -1834,6 +1871,20 @@ impl<T> Operation<T> for OverflowProbe {
             Seek::Group => self.seek = Seek::Groups,
             Seek::Groups => descend(self, PINNED_GROUP_DEPTH),
             Seek::Done => {}
+        }
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        _state: &mut dyn operation::Focusable,
+    ) {
+        if self.found
+            && let Some(labels) = self.labels.as_mut()
+        {
+            let start = bounds.x - self.strip.0;
+            labels.push((start, start + bounds.width));
         }
     }
 
@@ -1874,6 +1925,7 @@ impl<T> Operation<T> for OverflowProbe {
         // The content is laid out from the viewport's start and drawn
         // shifted back by the scroll.
         self.edge = bounds.y + translation.y;
+        self.strip = (content_bounds.x, translation.x, bounds.width);
         let (start, end) = match self.axis {
             Axis::Horizontal => overflow_fades(translation.x, bounds.width, content_bounds.width),
             Axis::Vertical => overflow_fades(translation.y, bounds.height, content_bounds.height),
@@ -1881,24 +1933,62 @@ impl<T> Operation<T> for OverflowProbe {
         self.state = OverflowState {
             start,
             end,
-            header_room: None,
+            ..OverflowState::default()
         };
     }
 }
 
 fn read_overflow<Message>(
     axis: Axis,
-    headers: bool,
+    (headers, labels): (bool, bool),
     content: &mut Element<'_, Message>,
     tree: &mut Tree,
     layout: Layout<'_>,
     renderer: &Renderer,
 ) -> OverflowState {
-    let mut probe = OverflowProbe::new(axis, headers);
+    let mut probe = OverflowProbe::new(axis, headers, labels);
     content
         .as_widget_mut()
         .operate(tree, layout, renderer, &mut probe);
-    probe.state
+    let mut state = probe.state;
+    if let Some(mut labels) = probe.labels {
+        let (_, offset, viewport) = probe.strip;
+        (state.start_solid, state.end_solid) = label_cuts(&mut labels, offset, viewport);
+    }
+    state
+}
+
+/// The most of a cut label an overflow fade covers in full: about the width
+/// of a short name. Past it, the rest of a long name shows on through the
+/// fade's ramp, where it reads as a sentence cut off rather than as stray
+/// letters.
+const LABEL_CUT_HIDE: f32 = 3.0 * OVERFLOW_FADE;
+
+/// How much of the label cut by each edge of a strip of bare labels the
+/// fade covers in full, given each control's extent, how far the strip has
+/// scrolled and how wide its viewport is. Controls laid edge to edge make one
+/// label.
+///
+/// It is what still shows of the label, up to [`LABEL_CUT_HIDE`], and never
+/// more than the label has lost past the edge, so the cover grows from
+/// nothing as the edge starts to cut a label rather than blanking a whole
+/// one the moment the strip moves.
+fn label_cuts(controls: &mut [(f32, f32)], offset: f32, viewport: f32) -> (f32, f32) {
+    controls.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut labels: Vec<(f32, f32)> = Vec::with_capacity(controls.len());
+    for &(start, end) in controls.iter() {
+        match labels.last_mut() {
+            Some(label) if start <= label.1 + 0.5 => label.1 = label.1.max(end),
+            _ => labels.push((start, end)),
+        }
+    }
+    let cover = |shown: f32, lost: f32| shown.min(lost).clamp(0.0, LABEL_CUT_HIDE);
+    let edge = offset + viewport;
+    let cut = |at: f32| labels.iter().find(|(start, end)| *start < at && *end > at);
+    (
+        cut(offset).map_or(0.0, |(start, end)| cover(end - offset, offset - start)),
+        cut(edge).map_or(0.0, |(start, end)| cover(edge - start, end - edge)),
+    )
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
@@ -1938,7 +2028,7 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
             .layout(&mut tree.children[0], renderer, limits);
         let overflow = read_overflow(
             self.axis,
-            self.headers,
+            (self.headers, self.labels),
             &mut self.content,
             &mut tree.children[0],
             Layout::new(&node),
@@ -1985,7 +2075,7 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
         );
         let overflow = read_overflow(
             self.axis,
-            self.headers,
+            (self.headers, self.labels),
             &mut self.content,
             &mut tree.children[0],
             child_layout,
@@ -2060,19 +2150,19 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
             Axis::Horizontal => {
                 if state.start > 0.0 {
                     let fade = Rectangle {
-                        width: state.start.min(bounds.width),
+                        width: (state.start + state.start_solid).min(bounds.width),
                         ..bounds
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Left, color);
+                    fill_solid_overflow_fade(renderer, fade, Edge::Left, color, state.start_solid);
                 }
                 if state.end > 0.0 {
-                    let width = state.end.min(bounds.width);
+                    let width = (state.end + state.end_solid).min(bounds.width);
                     let fade = Rectangle {
                         x: bounds.x + bounds.width - width,
                         width,
                         ..bounds
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Right, color);
+                    fill_solid_overflow_fade(renderer, fade, Edge::Right, color, state.end_solid);
                 }
             }
             Axis::Vertical => {
@@ -2378,7 +2468,28 @@ fn overflow_fade_quad(fade: Rectangle, edge: Edge) -> (Rectangle, Radians, f32) 
 }
 
 fn fill_overflow_fade(renderer: &mut Renderer, fade: Rectangle, edge: Edge, color: Color) {
+    fill_solid_overflow_fade(renderer, fade, edge, color, 0.0);
+}
+
+/// [`fill_overflow_fade`], at full strength over the last `solid` of `fade`
+/// before its edge.
+fn fill_solid_overflow_fade(
+    renderer: &mut Renderer,
+    fade: Rectangle,
+    edge: Edge,
+    color: Color,
+    solid: f32,
+) {
     let (bounds, angle, opaque) = overflow_fade_quad(fade, edge);
+    let depth = match edge {
+        Edge::Left | Edge::Right => fade.width,
+        Edge::Top | Edge::Bottom => fade.height,
+    };
+    let opaque = if depth > 0.0 {
+        opaque * ((depth - solid) / depth).clamp(0.0, 1.0)
+    } else {
+        opaque
+    };
     renderer.fill_quad(
         renderer::Quad {
             bounds,
@@ -4804,6 +4915,23 @@ mod tests {
         assert!((bottom_end(quad) - quad.height * opaque - fade.y).abs() < 1e-4);
     }
 
+    /// #5712: where an edge cuts a bare label, the fade covers what still
+    /// shows of it, growing from nothing as the cut begins, up to a short
+    /// name's width; a tab and its own Stop control cut together.
+    #[test]
+    fn a_label_an_edge_cuts_fades_out_with_it() {
+        let strip = || vec![(0.0, 60.0), (64.0, 124.0), (128.0, 148.0), (148.0, 168.0)];
+        assert_eq!(label_cuts(&mut strip(), 0.0, 200.0), (0.0, 0.0));
+        // "Worker 1" scrolled 40 past: its last 20 would show; the tab and
+        // Stop at the far edge lose 28 and show 12.
+        assert_eq!(label_cuts(&mut strip(), 40.0, 100.0), (20.0, 12.0));
+        assert_eq!(label_cuts(&mut strip(), 2.0, 100.0).0, 2.0);
+        // Between labels, nothing is cut.
+        assert_eq!(label_cuts(&mut strip(), 62.0, 64.0), (0.0, 0.0));
+        let mut long = vec![(0.0, 400.0)];
+        assert_eq!(label_cuts(&mut long, 300.0, 50.0), (LABEL_CUT_HIDE, 50.0));
+    }
+
     #[test]
     fn overflow_fades_are_clear_when_content_fits() {
         assert_eq!(overflow_fades(0.0, 200.0, 180.0), (0.0, 0.0));
@@ -4849,7 +4977,7 @@ mod tests {
                 == OverflowState {
                     start: 0.0,
                     end: OVERFLOW_FADE,
-                    header_room: None,
+                    ..OverflowState::default()
                 }
         );
         let bounds = node.bounds();
@@ -4872,7 +5000,7 @@ mod tests {
                 == OverflowState {
                     start: OVERFLOW_FADE,
                     end: OVERFLOW_FADE,
-                    header_room: None,
+                    ..OverflowState::default()
                 }
         );
     }

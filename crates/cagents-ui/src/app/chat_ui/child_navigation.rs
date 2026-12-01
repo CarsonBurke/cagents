@@ -122,32 +122,26 @@ pub(super) fn status_mark<'a>(child: &chat::Subagent) -> Element<'a, Message> {
 ///
 /// The selected tab is wider than the rest, for its whole name and its Stop
 /// control. Choosing another tab under the pointer would narrow the one it
-/// leaves and slide every tab after that one, the one just chosen among
-/// them, so while held a tab that was selected keeps its width, and the
-/// room its Stop control took, until the pointer leaves.
+/// leaves and widen the one chosen, sliding the tabs after them, and could
+/// put the chosen tab's new Stop control where the next tab was, under the
+/// next click. So while held, the tab that was selected keeps its width and
+/// its Stop control's room, and a tab chosen there takes its width and its
+/// Stop control only once the pointer leaves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Hold {
     order: crate::interaction::hover_hold::Held<String>,
-    /// Each tab selected while held, and whether it showed a Stop control.
-    wide: Vec<(String, bool)>,
+    /// The tab selected when the pointer arrived, and whether it showed a
+    /// Stop control.
+    wide: Option<(String, bool)>,
 }
 
 impl Hold {
-    /// Keeps `child`'s tab at the selected width while held, with the room
-    /// of a Stop control when `stops`.
-    pub(super) fn widen(&mut self, child: &str, stops: bool) {
-        match self.wide.iter_mut().find(|(id, _)| id == child) {
-            Some((_, kept)) => *kept |= stops,
-            None => self.wide.push((child.to_owned(), stops)),
-        }
-    }
-
     /// Whether `child`'s tab keeps the selected width, and whether it keeps
     /// a Stop control's room.
     fn kept(&self, child: &str) -> Option<bool> {
         self.wide
-            .iter()
-            .find_map(|(id, stops)| (id == child).then_some(*stops))
+            .as_ref()
+            .and_then(|(id, stops)| (id == child).then_some(*stops))
     }
 }
 
@@ -691,7 +685,7 @@ impl Runtime {
     /// The tabs the strip shows now, held as they stand; see [`Hold`].
     pub(super) fn child_strip_now(&self) -> Hold {
         let focused = self.child_tab_focus.borrow();
-        let mut hold = Hold {
+        Hold {
             order: crate::interaction::hover_hold::Held::new(
                 direct_tabs(
                     &self.snapshot.subagents,
@@ -702,12 +696,10 @@ impl Runtime {
                 .into_iter()
                 .map(|child| child.id.clone()),
             ),
-            wide: Vec::new(),
-        };
-        if let Some(child) = self.selected_child() {
-            hold.widen(&child.id, self.stoppable(child));
+            wide: self
+                .selected_child()
+                .map(|child| (child.id.clone(), self.stoppable(child))),
         }
-        hold
     }
 
     /// The child whose transcript is shown, while one is.
@@ -757,14 +749,14 @@ impl Runtime {
                 let label = self.child_label(child, super::view::CHILD_LABEL_CHARS);
                 let description = self.child_description(child, &label);
                 let ordinal = self.child_ordinal(child);
-                let end = if chosen && self.stoppable(child) {
-                    Some(crate::ui_controls::TabEnd::Control(
+                let stop = || {
+                    crate::ui_controls::TabEnd::Control(
                         crate::ui_controls::icon_button(
                             Icon::Stop,
                             crate::interaction::RichTip::new(format!("Stop {label}"))
                                 .note("The conversation and its other subagents carry on"),
                         )
-                        .in_tab()
+                        .compact()
                         .id(card_control_id(target.card, STOP_CONTROL))
                         .on_press_maybe(available.then(|| {
                             action(Action::Command(
@@ -775,20 +767,30 @@ impl Runtime {
                             ))
                         }))
                         .into(),
-                    ))
-                } else {
-                    (kept == Some(true)).then_some(crate::ui_controls::TabEnd::Room)
+                    )
+                };
+                // While held, only the tab that was selected when the
+                // pointer arrived is wide, and keeps its Stop's room; see
+                // `Hold`.
+                let (wide, end) = match hold {
+                    None => (chosen, (chosen && self.stoppable(child)).then(stop)),
+                    Some(_) => (
+                        kept.is_some(),
+                        (kept == Some(true)).then(|| {
+                            if chosen && self.stoppable(child) {
+                                stop()
+                            } else {
+                                crate::ui_controls::TabEnd::Room
+                            }
+                        }),
+                    ),
                 };
                 let tab = crate::ui_controls::quiet_tab_with_end(
                     crate::ui_controls::QuietTab {
                         // Whole, to fade past the tab's budget; the number
                         // that tells namesakes apart stays whole after it.
                         label: Self::native_child_name(child).into(),
-                        limit: Some(if chosen || kept.is_some() {
-                            wide_chars
-                        } else {
-                            TAB_CHARS
-                        }),
+                        limit: Some(if wide { wide_chars } else { TAB_CHARS }),
                         suffix: (ordinal > 1).then(|| ordinal.to_string().into()),
                         description: description.into(),
                         selected: chosen,
@@ -831,6 +833,7 @@ impl Runtime {
             scroll_id,
             hold.is_some(),
             selected.map(|id| card_control_id(target.card, &format!("chat-subagent-tab-{id}"))),
+            card_control_id(target.card, STOP_CONTROL),
         );
 
         let working = self.snapshot.subagent_activity().working;
@@ -913,7 +916,9 @@ impl Runtime {
                     },
                     mark,
                 ),
-                crate::interaction::overflow_fade_x(crate::interaction::horizontal_wheel(tabs)),
+                crate::interaction::overflow_fade_x_labels(crate::interaction::horizontal_wheel(
+                    tabs,
+                )),
             ])
             .push_maybe(done)
             .push(crate::interaction::tooltip(trigger, "All subagents"))
@@ -2246,11 +2251,11 @@ mod tests {
     }
 
     /// #5712: the selected tab widens for its whole name and its Stop
-    /// control. Chosen under the pointer, it widens where it is, and the
-    /// tab it leaves keeps its width and its Stop's room until the pointer
-    /// leaves, so nothing slides under a second click.
+    /// control. Chosen under the pointer, a tab takes neither until the
+    /// pointer leaves, and the tab it leaves keeps its width and its Stop's
+    /// room, so no tab moves and no Stop appears where a second click lands.
     #[test]
-    fn choosing_a_tab_under_the_pointer_moves_no_tab_before_it() {
+    fn choosing_a_tab_under_the_pointer_moves_no_tab() {
         use chat::ToolStatus::*;
         let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
         let mut app = crate::app::tests::context_inspector_test_app(true);
@@ -2286,26 +2291,28 @@ mod tests {
         drop(app.handle_chat_ui(Action::SubagentStripHover(target, true)));
         drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("b".into()))));
         let chosen = places(&mut app);
-        // Audit keeps its width and its Stop's room; Benchmark widens where
-        // it is, with its own Stop, and only what follows it moves along.
-        assert_eq!(chosen["a"], settled["a"]);
-        assert_eq!(chosen["b"], settled["b"]);
-        assert!(chosen["stop"] > chosen["b"] && chosen["stop"] < chosen["c"]);
-        assert!(chosen["c"] > settled["c"]);
+        // Audit keeps its width and its Stop's room, and Benchmark waits to
+        // widen: every tab stays put, and no Stop sits where one was not.
+        assert_eq!(chosen.get("stop"), None);
+        for id in ["a", "b", "c"] {
+            assert_eq!(chosen[id], settled[id], "{id} stays under the pointer");
+        }
+        // Back on Audit, its Stop returns to the room it kept.
+        drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("a".into()))));
+        assert_eq!(places(&mut app), settled);
+        drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("b".into()))));
 
-        // Benchmark finishes under the pointer: its Stop goes, its room stays.
+        // Audit finishes under the pointer: its room stays.
         let runtime = app.chat_runtime_mut(target).unwrap();
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[1].status = Succeeded;
-        let finished = places(&mut app);
-        assert_eq!(finished.get("stop"), None);
-        assert_eq!(finished["b"], chosen["b"]);
-        assert_eq!(finished["c"], chosen["c"]);
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0].status = Succeeded;
+        assert_eq!(places(&mut app), chosen);
 
-        // Once the pointer leaves, the strip settles: Audit narrows.
+        // Once the pointer leaves, the strip settles: Benchmark, still
+        // going, comes first with its whole name and its Stop.
         drop(app.handle_chat_ui(Action::SubagentStripHover(target, false)));
         let left = places(&mut app);
-        assert_eq!(left["a"], settled["a"]);
-        assert!(left["b"] < chosen["b"], "Benchmark moves up once free");
+        assert!(left["b"] < left["stop"] && left["stop"] < left["c"]);
+        assert!(left["b"] < settled["b"], "Benchmark moves up once free");
     }
 
     #[test]

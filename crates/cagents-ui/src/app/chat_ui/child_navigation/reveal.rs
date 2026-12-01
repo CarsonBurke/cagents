@@ -1,8 +1,10 @@
 //! Keep an explicitly selected or moving focused tab inside its native viewport.
 //! Manual scroll changes are not reveal triggers, even while a tab has focus.
-//! While the pointer holds the strip, a tab chosen there that is already in
-//! view is not scrolled further into it, which would slide the tabs under
-//! the pointer; it is revealed whole once the pointer leaves.
+//! The selected tab is revealed with its Stop control, and clear of the fade
+//! at an edge the strip continues past.
+//! While the pointer holds the strip, a tab already in view is not scrolled
+//! further into it, which would slide the tabs under the pointer; it is
+//! revealed whole once the pointer leaves.
 use crate::app::Message;
 use cosmic::iced::{
     self, Event, Length, Rectangle, Size, Vector,
@@ -19,12 +21,14 @@ pub(super) fn view<'a>(
     scroll: Id,
     held: bool,
     selected: Option<Id>,
+    stop: Id,
 ) -> Element<'a, Message> {
     Element::new(Reveal {
         content: content.into(),
         scroll,
         held,
         selected,
+        stop,
     })
 }
 
@@ -33,6 +37,15 @@ struct Reveal<'a> {
     scroll: Id,
     held: bool,
     selected: Option<Id>,
+    /// The selected tab's Stop control, beside it, revealed with it.
+    stop: Id,
+}
+
+/// What a reveal held back while the pointer was on the strip.
+#[derive(Clone, Copy)]
+enum Pending {
+    Selected,
+    Focused,
 }
 
 #[derive(Default)]
@@ -41,9 +54,9 @@ struct Memory {
     selected_at: Option<f32>,
     focused: Option<(Id, f32, f32)>,
     width: Option<f32>,
-    /// A tab chosen while the pointer held the strip, which is revealed
-    /// once the pointer leaves.
-    deferred: bool,
+    /// A reveal held back while the pointer was on the strip, made once it
+    /// leaves.
+    deferred: Option<Pending>,
 }
 
 #[derive(Clone, Copy)]
@@ -56,9 +69,31 @@ struct Scroll {
 struct Measure<'a> {
     scroll_id: &'a Id,
     selected_id: Option<&'a Id>,
+    stop_id: Option<&'a Id>,
     scroll: Option<Scroll>,
     selected: Option<Rectangle>,
+    stop: Option<Rectangle>,
     focused: Option<(Id, Rectangle)>,
+}
+
+impl<'a> Measure<'a> {
+    fn new(scroll_id: &'a Id, selected_id: Option<&'a Id>, stop_id: Option<&'a Id>) -> Self {
+        Self {
+            scroll_id,
+            selected_id,
+            stop_id,
+            scroll: None,
+            selected: None,
+            stop: None,
+            focused: None,
+        }
+    }
+
+    /// The selected tab's bounds, with its Stop control's when it has one.
+    fn selected(&self) -> Option<Rectangle> {
+        let tab = self.selected?;
+        Some(self.stop.map_or(tab, |stop| tab.union(&stop)))
+    }
 }
 impl Operation for Measure<'_> {
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
@@ -88,6 +123,9 @@ impl Operation for Measure<'_> {
     ) {
         if id.is_some() && id == self.selected_id {
             self.selected = Some(bounds);
+        }
+        if id.is_some() && id == self.stop_id {
+            self.stop = Some(bounds);
         }
         if state.is_focused()
             && let Some(id) = id
@@ -121,19 +159,14 @@ impl Operation for Offset<'_> {
 
 impl Reveal<'_> {
     fn reconcile(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) {
-        let mut measure = Measure {
-            scroll_id: &self.scroll,
-            selected_id: self.selected.as_ref(),
-            scroll: None,
-            selected: None,
-            focused: None,
-        };
+        let mut measure = Measure::new(&self.scroll, self.selected.as_ref(), Some(&self.stop));
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut measure);
         let Some(scroll) = measure.scroll else {
             return;
         };
+        let selected = measure.selected();
         let focused = measure.focused.map(|(id, bounds)| {
             let position = (id, bounds.x - scroll.content.x, bounds.width);
             (position, bounds)
@@ -145,30 +178,50 @@ impl Reveal<'_> {
         // the strip back to its start, so it reads from its first tab rather
         // than from wherever the last one left it.
         let home = self.selected.is_none() && memory.selected.is_some() && scroll.offset > 0.0;
-        // A tab chosen under the pointer shows at least in part, since it
-        // was pressed; one chosen from elsewhere, as from the chooser, may not.
-        let in_view = |bounds: &Rectangle| {
-            let left = bounds.x - scroll.content.x;
-            left < scroll.offset + scroll.viewport.width && left + bounds.width > scroll.offset
-        };
-        let target = if self.selected != memory.selected {
-            let defer = self.held && measure.selected.as_ref().is_some_and(in_view);
-            memory.deferred = defer;
-            measure.selected.filter(|_| !defer)
-        } else if memory.deferred && !self.held {
-            memory.deferred = false;
-            measure.selected
+        let (pending, target) = if self.selected != memory.selected {
+            (Some(Pending::Selected), selected)
+        } else if !self.held
+            && let Some(pending) = memory.deferred.take()
+        {
+            let target = match pending {
+                Pending::Selected => selected,
+                Pending::Focused => focused.as_ref().map(|(_, bounds)| *bounds),
+            };
+            (None, target)
         } else if focused
             .as_ref()
             .is_some_and(|(position, _)| Some(position) != memory.focused.as_ref() || resized)
         {
-            focused.as_ref().map(|(_, bounds)| *bounds)
+            (
+                Some(Pending::Focused),
+                focused.as_ref().map(|(_, bounds)| *bounds),
+            )
         } else if selected_at.is_some() && (selected_at != memory.selected_at || resized) {
             // A re-sort can carry the selected tab past the edge; bring it
             // back, but leave manual browsing alone while it stays put.
-            measure.selected
+            (Some(Pending::Selected), selected)
         } else {
-            None
+            (None, None)
+        };
+        // Under the pointer, a tab that shows at least in part, as one just
+        // pressed does, waits to be revealed until the pointer leaves; one
+        // chosen from elsewhere, as from the chooser, may not show at all.
+        let in_view = |bounds: &Rectangle| {
+            let left = bounds.x - scroll.content.x;
+            left < scroll.offset + scroll.viewport.width && left + bounds.width > scroll.offset
+        };
+        let target = match pending {
+            Some(pending) if self.held && target.as_ref().is_some_and(in_view) => {
+                memory.deferred = Some(pending);
+                None
+            }
+            // A reveal made now, or a new selection, supersedes one held.
+            _ => {
+                if target.is_some() || self.selected != memory.selected {
+                    memory.deferred = None;
+                }
+                target
+            }
         };
         memory.selected.clone_from(&self.selected);
         memory.selected_at = selected_at;
@@ -184,8 +237,11 @@ impl Reveal<'_> {
         } else if let Some(bounds) = target {
             // Focusable bounds use unscrolled content coordinates. Native
             // translation, not text length or tab index, supplies the offset.
-            let left = bounds.x - scroll.content.x;
-            let right = left + bounds.width;
+            // Kept clear of the fade at an edge the strip continues past;
+            // at its own ends there is none, and the clamp lets it reach.
+            let margin = crate::interaction::OVERFLOW_FADE.min(scroll.viewport.width / 4.0);
+            let left = bounds.x - scroll.content.x - margin;
+            let right = bounds.x - scroll.content.x + bounds.width + margin;
             let offset = if left < scroll.offset {
                 left
             } else if right > scroll.offset + scroll.viewport.width {
@@ -395,20 +451,19 @@ mod tests {
         renderer: &Renderer,
         target: Target,
     ) -> Scroll {
-        let mut measure = Measure {
-            scroll_id: &card_control_id(target.card, "chat-subagent-tabs"),
-            selected_id: None,
-            scroll: None,
-            selected: None,
-            focused: None,
-        };
+        let scroll_id = card_control_id(target.card, "chat-subagent-tabs");
+        let mut measure = Measure::new(&scroll_id, None, None);
         ui.operate(renderer, &mut measure);
         measure.scroll.expect("actual horizontal viewport")
     }
 
-    fn assert_visible(ui: &UserInterface<'_, Message, Theme, Renderer>, scroll: Scroll, id: &Id) {
+    /// Where the native button `id` is, if it is mounted.
+    fn native_bounds(
+        ui: &UserInterface<'_, Message, Theme, Renderer>,
+        id: &Id,
+    ) -> Option<iced_accessibility::accesskit::Rect> {
         let accessible = ui.a11y_nodes(mouse::Cursor::Unavailable);
-        let bounds = accessible
+        accessible
             .root()
             .iter()
             .chain(accessible.children())
@@ -416,10 +471,11 @@ mod tests {
                 node.id() == &iced_accessibility::A11yId::Widget(id.clone())
                     && node.node().role() == iced_accessibility::accesskit::Role::Button
             })
-            .expect("the exact native tab is accessible")
-            .node()
-            .bounds()
-            .expect("native tab bounds");
+            .and_then(|node| node.node().bounds())
+    }
+
+    fn assert_visible(ui: &UserInterface<'_, Message, Theme, Renderer>, scroll: Scroll, id: &Id) {
+        let bounds = native_bounds(ui, id).expect("the exact native tab is accessible");
         assert!(
             bounds.x0 >= f64::from(scroll.viewport.x) - 0.5
                 && bounds.x1 <= f64::from(scroll.viewport.x + scroll.viewport.width) + 0.5,
@@ -618,13 +674,7 @@ mod tests {
             runtime.child_tab_focus.borrow().as_deref(),
             Some("child-20")
         );
-        let mut native_focus = Measure {
-            scroll_id: &scroll_id,
-            selected_id: None,
-            scroll: None,
-            selected: None,
-            focused: None,
-        };
+        let mut native_focus = Measure::new(&scroll_id, None, None);
         ui.operate(&renderer, &mut native_focus);
         assert_eq!(native_focus.focused.map(|(id, _)| id), Some(focused));
         let mut messages = Vec::new();
@@ -696,6 +746,76 @@ mod tests {
             measure(&mut ui, &renderer, target).offset,
             0.0,
             "manual browsing away from a settled selection does not snap back"
+        );
+    }
+
+    /// #5712: a tab chosen under the pointer where the strip's edge cuts it
+    /// waits, so the strip does not slide under the pointer, and once the
+    /// pointer leaves it is revealed whole with its Stop control, clear of
+    /// the fade at the edge the strip continues past.
+    #[test]
+    fn a_tab_chosen_under_the_pointer_is_revealed_with_its_stop_once_the_pointer_leaves() {
+        let (mut runtime, _handle) = runtime();
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .stop_subagent = true;
+        let target = runtime.target;
+        let tab = |id: &str| card_control_id(target.card, &format!("chat-subagent-tab-{id}"));
+        let stop = card_control_id(target.card, super::super::STOP_CONTROL);
+        let mut renderer = crate::app::tests::headless_renderer();
+        let viewport = Size::new(360.0, 100.0);
+        let mut ui = UserInterface::build(
+            runtime.child_navigation(360.0, true),
+            viewport,
+            Cache::new(),
+            &mut renderer,
+        );
+        let start = measure(&mut ui, &renderer, target);
+        assert_eq!(start.offset, 0.0);
+        let edge = f64::from(start.viewport.x + start.viewport.width);
+        let cut = runtime
+            .snapshot
+            .subagents
+            .iter()
+            .map(|child| child.id.clone())
+            .find(|id| native_bounds(&ui, &tab(id)).is_some_and(|b| b.x0 < edge && b.x1 > edge))
+            .expect("a tab the strip's edge cuts");
+        let cache = ui.into_cache();
+
+        runtime.child_strip_hold = Some(runtime.child_strip_now());
+        runtime.selected_subagent = Some(cut.clone());
+        let mut ui = UserInterface::build(
+            runtime.child_navigation(360.0, true),
+            viewport,
+            cache,
+            &mut renderer,
+        );
+        assert_eq!(
+            measure(&mut ui, &renderer, target).offset,
+            0.0,
+            "the strip holds still under the pointer"
+        );
+        assert_eq!(native_bounds(&ui, &stop), None, "no Stop appears under it");
+        let cache = ui.into_cache();
+
+        runtime.child_strip_hold = None;
+        let mut ui = UserInterface::build(
+            runtime.child_navigation(360.0, true),
+            viewport,
+            cache,
+            &mut renderer,
+        );
+        let after = measure(&mut ui, &renderer, target);
+        assert!(after.offset > 0.0, "revealed once the pointer leaves");
+        assert_visible(&ui, after, &tab(&cut));
+        let stop = native_bounds(&ui, &stop).expect("its Stop, now it is free to widen");
+        assert!(
+            stop.x1
+                <= f64::from(
+                    after.viewport.x + after.viewport.width - crate::interaction::OVERFLOW_FADE
+                ) + 0.5,
+            "its Stop {stop:?} is clear of the fade at {:?}",
+            after.viewport
         );
     }
 }
