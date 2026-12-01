@@ -134,6 +134,14 @@ pub enum Action {
         /// positioner of the popup
         positioner: SctkPositioner,
     },
+    /// from now on, give the popup the keys its toplevel receives, as
+    /// `SctkPopupSettings::takes_keyboard` does from its creation: for a
+    /// popup whose toplevel holds the keyboard focus its content needs
+    /// until the popup has opened and taken that focus over
+    TakeKeyboard {
+        /// id of the popup
+        id: Id,
+    },
 }
 
 impl fmt::Debug for Action {
@@ -155,6 +163,9 @@ impl fmt::Debug for Action {
                 "Action::Reposition {{ id: {:?}, positioner: {:?} }}",
                 id, positioner
             ),
+            Action::TakeKeyboard { id } => {
+                write!(f, "Action::TakeKeyboard {{ id: {:?} }}", id)
+            }
         }
     }
 }

@@ -3306,7 +3306,9 @@ impl Cagents {
         if super::chrome_popup::surfaces() {
             return crate::ui_controls::surface_popover(
                 anchor,
-                open.then(|| {
+                // A dialog's surface takes the popup's place while it is
+                // open; the popup is placed again once it closes.
+                (open && !self.modal_is_open()).then(|| {
                     Box::new(move |at| {
                         Message::ChromePopup(super::chrome_popup::Action::Placed(
                             super::chrome_popup::Shows::Popup(popup),

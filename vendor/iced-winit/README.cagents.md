@@ -162,6 +162,9 @@ compositor grab, through `SctkPopupSettings::takes_keyboard` (see
 still held or of a key, and a button acts as its press is let go of, so a
 popup a button opens can't grab reliably; cagents' chrome popups take the
 keyboard this way instead. The toplevel keeps the keyboard focus and still
-sees modifier changes. `platform_specific::popups_available` tells the
+sees modifier changes. `popup::Action::TakeKeyboard` (`commands::popup::take_keyboard`)
+starts the routing for a popup created without it: cagents' dialogs, whose
+copy in the toplevel holds the focus until the popup has opened and the
+focus has moved to it, so no key typed meanwhile is lost. `platform_specific::popups_available` tells the
 application whether the shell bound xdg_wm_base, and so can show popups at
 all. Remove this when the pinned dependency offers equivalent routing.

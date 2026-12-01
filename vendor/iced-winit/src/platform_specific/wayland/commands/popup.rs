@@ -47,6 +47,16 @@ pub fn reposition<Message>(
     ))
 }
 
+/// Gives the popup the keys its toplevel receives from now on, as
+/// `SctkPopupSettings::takes_keyboard` does from its creation.
+pub fn take_keyboard<Message>(id: SurfaceId) -> Task<Message> {
+    task::effect(Action::PlatformSpecific(
+        platform_specific::Action::Wayland(wayland::Action::Popup(
+            wayland::popup::Action::TakeKeyboard { id },
+        )),
+    ))
+}
+
 /// <https://wayland.app/protocols/xdg-shell#xdg_popup:request:destroy>
 pub fn destroy_popup<Message>(id: SurfaceId) -> Task<Message> {
     task::effect(Action::PlatformSpecific(
