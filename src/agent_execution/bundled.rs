@@ -34,6 +34,10 @@ const BUNDLED: &[&str] = &[
     "e05a572452f157e3addfbf78eb8333e28a1c3830638f0e566d02617e0ca23d38",
     "ced1bf0581de6fb603c760cd32a1b3558a00268134d2e64be23118d3b591361b",
     "b46e789d825f5b1c652340d78f3ff74611f2aa992560da82a1021a53a2f793c6",
+    // #5797: browser panes can't be driven on macOS yet.
+    "3db35d58e69af96255e56f847f14d1f6b11fb8e556c4598c5b39fe2545fcd77f",
+    // #5823: a page taken from an agent warns until it loads anew.
+    "d5a7304406f9bb5bb569c3be50298ea502f22033b0ff44297dba0d8a2dcf3625",
 ];
 
 /// Recognized copies of the retired cagents-agents skill, used only for cleanup.
