@@ -30,7 +30,10 @@ impl RemoteActor {
             .map(|response| match self.0.frames.get() {
                 Some(frames) => frames.recognize_presentation(response),
                 None => response,
-            });
+            })
+            // A helper from before cagents recognized its own prompts shows
+            // them as the person's.
+            .map(crate::agent_execution::mailbox::present_internal_prompts);
         // A read due after another reader's failure stays due after this one
         // succeeds: that reader still needs it.
         if let Err(failure) = &read

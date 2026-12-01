@@ -1329,18 +1329,21 @@ impl Store {
 
     fn apply_event(&mut self, mut event: Event) -> Result<Vec<Event>, StoreError> {
         self.diagnostics.observe(&mut event);
-        if let Some(seal) = &self.messages {
-            match &mut event {
-                Event::Item(item) => {
-                    seal.recognize(item);
-                }
-                Event::History { items, .. } | Event::LatestHistory { items, .. } => {
-                    items.iter_mut().for_each(|item| {
-                        seal.recognize(item);
-                    });
-                }
-                _ => {}
+        // What the daemon or the courier sent in the user's slot reads as
+        // theirs, not as the person's message.
+        let recognize = |item: &mut crate::chat::Item| {
+            if !crate::chat::recognize_internal_prompt(item)
+                && let Some(seal) = &self.messages
+            {
+                seal.recognize(item);
             }
+        };
+        match &mut event {
+            Event::Item(item) => recognize(item),
+            Event::History { items, .. } | Event::LatestHistory { items, .. } => {
+                items.iter_mut().for_each(recognize);
+            }
+            _ => {}
         }
         if matches!(
             event,
@@ -3505,6 +3508,56 @@ mod tests {
             .into_iter()
             .map(|item| item.id.clone())
             .collect()
+    }
+
+    /// The prompt the daemon sends to carry on a turn an update stopped is
+    /// stored as cagents' note, whether it arrives live or as history, so
+    /// no reader shows it as the person's message. The person's own prompt
+    /// beside it stays theirs.
+    #[test]
+    fn the_prompt_cagents_sent_is_kept_as_its_note() {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        store
+            .apply(Event::History {
+                items: vec![
+                    opening_item("asked", "Fix the login bug"),
+                    opening_item("replayed", crate::chat::CONTINUE_AFTER_UPDATE),
+                ],
+                has_earlier: false,
+                unfetched: None,
+            })
+            .unwrap();
+        store
+            .apply(Event::Item(opening_item(
+                "live",
+                crate::chat::CONTINUE_AFTER_UPDATE,
+            )))
+            .unwrap();
+        let items = store.window().unwrap().items;
+        let content = |id: &str| {
+            items
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| item.content.clone())
+                .unwrap()
+        };
+        assert!(matches!(
+            content("asked"),
+            ItemContent::Text { text, .. } if text == "Fix the login bug"
+        ));
+        for id in ["replayed", "live"] {
+            assert_eq!(
+                content(id),
+                ItemContent::Delivery {
+                    kind: crate::chat::DeliveryKind::Notice,
+                    from: String::new(),
+                    sender: String::new(),
+                    summary: crate::chat::CONTINUED_AFTER_UPDATE_NOTICE.into(),
+                    body: crate::chat::CONTINUE_AFTER_UPDATE.into(),
+                },
+                "{id}"
+            );
+        }
     }
 
     /// Paging slides the window by half: the half a reader paging that way

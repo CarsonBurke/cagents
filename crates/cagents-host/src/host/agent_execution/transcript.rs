@@ -93,7 +93,12 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
         .rollouts
         .clone();
     let (modified, (entries, earlier)) = source.page(&rollouts, &query, |item| {
-        recognizer.as_ref().and_then(|seal| seal.recognized(item))
+        crate::chat::internal_prompt(item)
+            .map(|content| crate::chat::Item {
+                content,
+                ..item.clone()
+            })
+            .or_else(|| recognizer.as_ref().and_then(|seal| seal.recognized(item)))
     })?;
     session.active_at = modified;
     Ok(Page {

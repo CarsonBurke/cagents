@@ -52,6 +52,7 @@ host = [
     "dep:hmac",
     "dep:image",
     "dep:ksni",
+    "dep:memchr",
     "dep:percent-encoding",
     "dep:rusqlite",
     "dep:tokio",
@@ -116,6 +117,9 @@ glob = "0.3.4"
 # Seals the messages the daemon delivers between sessions, so a conversation
 # can tell them apart from text that merely looks like one. Daemon only.
 hmac = { version = "0.12", optional = true }
+# Finds what the daemon recognizes in a transcript it relays still encoded,
+# without decoding one that holds none. Daemon only.
+memchr = { version = "2.8", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 iced_accessibility = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", optional = true }
 libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["a11y", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"], optional = true }

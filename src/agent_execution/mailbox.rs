@@ -1035,50 +1035,110 @@ impl Recognizer {
         &self,
         response: crate::terminal_ipc::PreparedResponse,
     ) -> crate::terminal_ipc::PreparedResponse {
-        use crate::terminal_ipc::{PreparedResponse, ServerResponse};
-        let mut response = match response {
-            PreparedResponse::EncodedChat { chat_id, bytes } => {
-                if !bytes
-                    .windows(OPENING.len())
-                    .any(|window| window == OPENING.as_bytes())
-                {
+        recognize_presented(response, OPENING.as_bytes(), |item| self.recognized(item))
+    }
+}
+
+/// Recognizes, with `recognized`, the items of a transcript read or its
+/// update on its way to a window. One still encoded is decoded only if its
+/// bytes hold `needle`, which every item `recognized` replaces holds, and
+/// passes as it came if it does not decode. A recognized item keeps no copy
+/// source: its source would copy back what it stood for.
+#[cfg(feature = "host")]
+fn recognize_presented(
+    response: crate::terminal_ipc::PreparedResponse,
+    needle: &[u8],
+    recognized: impl Fn(&crate::chat::Item) -> Option<crate::chat::Item>,
+) -> crate::terminal_ipc::PreparedResponse {
+    use crate::terminal_ipc::{PreparedResponse, ServerResponse};
+    let mut response = match response {
+        PreparedResponse::EncodedChat { chat_id, bytes } => {
+            if memchr::memmem::find(&bytes, needle).is_none() {
+                return PreparedResponse::EncodedChat { chat_id, bytes };
+            }
+            match postcard::from_bytes::<ServerResponse>(&bytes) {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::warn!(%error, "a retained transcript read did not decode; its items stay as they came");
                     return PreparedResponse::EncodedChat { chat_id, bytes };
                 }
-                match postcard::from_bytes::<ServerResponse>(&bytes) {
-                    Ok(response) => response,
-                    Err(error) => {
-                        tracing::warn!(%error, "a retained transcript read did not decode; its frames stay closed");
-                        return PreparedResponse::EncodedChat { chat_id, bytes };
-                    }
-                }
             }
-            PreparedResponse::Decoded(response) => response,
-        };
-        match &mut response {
-            ServerResponse::ChatSnapshot {
-                snapshot: Some(snapshot),
-                ..
-            } => self.recognize_snapshot(snapshot),
-            ServerResponse::ChatUpdate { update, .. } => {
-                for change in &mut update.changes {
-                    // A prompt arrives whole; only a reply streams.
-                    if let crate::chat::presentation::ItemChange::Replace(item) = change
-                        && self.recognize(item)
-                        && let Some(index) = update.order.iter().position(|id| id == &item.id)
-                        && let Some(source) = update
-                            .metadata
-                            .text_copy_sources
-                            .conversation
-                            .get_mut(index)
-                    {
+        }
+        PreparedResponse::Decoded(response) => response,
+    };
+    match &mut response {
+        ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        } => {
+            for (index, item) in snapshot.items.iter_mut().enumerate() {
+                if let Some(opened) = recognized(item) {
+                    *item = std::sync::Arc::new(opened);
+                    if let Some(source) = snapshot.text_copy_sources.conversation.get_mut(index) {
                         *source = None;
                     }
                 }
             }
-            _ => {}
         }
-        PreparedResponse::Decoded(response)
+        ServerResponse::ChatUpdate { update, .. } => {
+            for change in &mut update.changes {
+                // A prompt arrives whole; only a reply streams.
+                let crate::chat::presentation::ItemChange::Replace(item) = change else {
+                    continue;
+                };
+                let Some(opened) = recognized(item) else {
+                    continue;
+                };
+                *item = opened;
+                if let Some(index) = update.order.iter().position(|id| id == &item.id)
+                    && let Some(source) = update
+                        .metadata
+                        .text_copy_sources
+                        .conversation
+                        .get_mut(index)
+                {
+                    *source = None;
+                }
+            }
+        }
+        _ => {}
     }
+    PreparedResponse::Decoded(response)
+}
+
+/// The prompts cagents itself sent among `snapshot`'s items, as
+/// [`crate::chat::internal_prompt`] shows them, for a snapshot from a
+/// retained actor that may predate that recognition.
+#[cfg(feature = "host")]
+pub fn recognize_internal_prompts(snapshot: &mut crate::chat::Snapshot) {
+    for (index, item) in snapshot.items.iter_mut().enumerate() {
+        if let Some(opened) = internal_prompt_item(item) {
+            *item = std::sync::Arc::new(opened);
+            if let Some(source) = snapshot.text_copy_sources.conversation.get_mut(index) {
+                *source = None;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "host")]
+fn internal_prompt_item(item: &crate::chat::Item) -> Option<crate::chat::Item> {
+    crate::chat::internal_prompt(item).map(|content| crate::chat::Item {
+        content,
+        ..item.clone()
+    })
+}
+
+/// As [`recognize_internal_prompts`], for a transcript read or its update.
+#[cfg(feature = "host")]
+pub fn present_internal_prompts(
+    response: crate::terminal_ipc::PreparedResponse,
+) -> crate::terminal_ipc::PreparedResponse {
+    recognize_presented(
+        response,
+        crate::chat::CONTINUE_AFTER_UPDATE.as_bytes(),
+        internal_prompt_item,
+    )
 }
 
 /// Whether `item` is shaped as a frame the daemon seals: a user prompt that
@@ -1760,6 +1820,106 @@ mod tests {
                     content: crate::chat::ItemContent::Delivery { from, .. },
                     ..
                 }) if from == "Fix login bug"
+            )),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A retained helper from before cagents recognized its own prompts
+    /// shows the update's carry-on prompt as the person's; the daemon reads
+    /// it as cagents' note on its way to a window, in a snapshot or an
+    /// update, encoded or not, and relays a read without one untouched.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_retained_read_shows_the_prompt_cagents_sent_as_its_note() {
+        use crate::chat::presentation::{ItemChange, Presentation};
+        use crate::chat::{
+            CONTINUE_AFTER_UPDATE, CONTINUED_AFTER_UPDATE_NOTICE, ItemContent, Role,
+        };
+        use crate::terminal_ipc::{PreparedResponse, ServerResponse};
+        let chat_id = TerminalId::new();
+        let window = crate::chat::Snapshot {
+            items: vec![
+                prompt("person", Role::User, "Fix the build"),
+                prompt("carry-on", Role::User, CONTINUE_AFTER_UPDATE),
+            ],
+            text_copy_sources: crate::chat::TextCopySources {
+                conversation: vec![None, None],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let read = |snapshot| ServerResponse::ChatSnapshot {
+            chat_id,
+            snapshot: Some(snapshot),
+        };
+        let note = |content: &ItemContent| {
+            matches!(content, ItemContent::Delivery { summary, body, .. }
+                if summary == CONTINUED_AFTER_UPDATE_NOTICE && body == CONTINUE_AFTER_UPDATE)
+        };
+        let shown = |response: PreparedResponse| match response.decode().unwrap() {
+            ServerResponse::ChatSnapshot {
+                snapshot: Some(snapshot),
+                ..
+            } => snapshot
+                .items
+                .iter()
+                .map(|item| note(&item.content))
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let bytes = postcard::to_allocvec(&read(window.clone())).unwrap();
+        assert_eq!(
+            shown(present_internal_prompts(PreparedResponse::EncodedChat {
+                chat_id,
+                bytes
+            })),
+            [false, true]
+        );
+        assert_eq!(
+            shown(present_internal_prompts(PreparedResponse::Decoded(read(
+                window.clone()
+            )))),
+            [false, true]
+        );
+        let mut snapshot = window;
+        recognize_internal_prompts(&mut snapshot);
+        assert!(!note(&snapshot.items[0].content) && note(&snapshot.items[1].content));
+        // Bytes holding no such prompt are relayed as they came, undecoded.
+        let plain = crate::chat::Snapshot {
+            items: vec![prompt("person", Role::User, "Fix the build")],
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&read(plain)).unwrap();
+        match present_internal_prompts(PreparedResponse::EncodedChat {
+            chat_id,
+            bytes: bytes.clone(),
+        }) {
+            PreparedResponse::EncodedChat { bytes: relayed, .. } => assert_eq!(relayed, bytes),
+            PreparedResponse::Decoded(_) => panic!("a read without the prompt was decoded"),
+        }
+        let update = ServerResponse::ChatUpdate {
+            chat_id,
+            update: Presentation {
+                base_generation: 1,
+                file_changes_unchanged: true,
+                metadata: Default::default(),
+                order: vec!["carry-on".into()],
+                changes: vec![ItemChange::Replace(crate::chat::Item::clone(&prompt(
+                    "carry-on",
+                    Role::User,
+                    CONTINUE_AFTER_UPDATE,
+                )))],
+                children: Vec::new(),
+            },
+        };
+        match present_internal_prompts(PreparedResponse::Decoded(update))
+            .decode()
+            .unwrap()
+        {
+            ServerResponse::ChatUpdate { update, .. } => assert!(matches!(
+                &update.changes[0],
+                ItemChange::Replace(item) if note(&item.content)
             )),
             other => panic!("{other:?}"),
         }

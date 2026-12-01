@@ -783,6 +783,48 @@ fn an_update_stopped_turn_carries_on_after_its_daemon_is_killed() {
         "original\ncontinue\n1\n2\n",
         "the turn carries on once, ahead of the queue, which follows in order, each once"
     );
+    // The conversation shows the prompt that carried the turn on as cagents'
+    // note, not as something the person typed.
+    let mut wire = ChatWire::connect(&fixture.socket_path());
+    let ServerResponse::ChatListed { sessions } = wire.request(ClientRequest::ChatList) else {
+        panic!("expected the private daemon's chat inventory");
+    };
+    let [session] = sessions.as_slice() else {
+        panic!("expected one conversation: {sessions:?}");
+    };
+    wire.attach_visible(session.clone());
+    let ServerResponse::ChatSnapshot {
+        snapshot: Some(snapshot),
+        ..
+    } = wire.request(ClientRequest::ChatRead {
+        chat_id: session.id,
+        after_generation: None,
+    })
+    else {
+        panic!("expected the carried-on conversation");
+    };
+    assert!(
+        !snapshot.items.iter().any(
+            |item| matches!(&item.content, cagents::chat::ItemContent::Text { text, .. }
+            if text.contains("carry on with the task from where you left off"))
+        ),
+        "{:?}",
+        snapshot.items
+    );
+    assert_eq!(
+        snapshot
+            .items
+            .iter()
+            .filter(
+                |item| matches!(&item.content, cagents::chat::ItemContent::Delivery { summary, body, .. }
+                if summary == cagents::chat::CONTINUED_AFTER_UPDATE_NOTICE
+                    && body == cagents::chat::CONTINUE_AFTER_UPDATE)
+            )
+            .count(),
+        1,
+        "{:?}",
+        snapshot.items
+    );
     assert_eq!(
         fs::read_to_string(root.join("spawns")).unwrap(),
         "spawn\n",

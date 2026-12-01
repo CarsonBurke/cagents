@@ -1276,6 +1276,7 @@ dependencies = [
  "ksni",
  "libc",
  "libcosmic",
+ "memchr",
  "notify",
  "object",
  "p256",

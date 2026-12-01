@@ -3657,6 +3657,54 @@ pub fn stopped_notice(id: String) -> Item {
     }
 }
 
+/// What the daemon asks a conversation, in place of a run's own prompt, to
+/// carry on the turn a cagents update stopped. The provider records it in
+/// the user's slot, as it records any prompt.
+pub const CONTINUE_AFTER_UPDATE: &str = "cagents was updated while you were working on this, and the update stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off.";
+
+/// The summary of the notice that stands for [`CONTINUE_AFTER_UPDATE`].
+pub const CONTINUED_AFTER_UPDATE_NOTICE: &str = "Carried on after the cagents update";
+
+/// A prompt cagents itself sent a conversation, as the notice a reader sees
+/// in its place: the person did not write it, so it must not read as their
+/// message. Its words stay in the notice's body for whoever opens it.
+///
+/// Messages between agents are the courier's, which seals them, so this
+/// recognizes only prompts that name no sender. A person who types one of
+/// these prompts word for word sees it as cagents' own, which claims
+/// nothing about anyone else.
+pub fn internal_prompt(item: &Item) -> Option<ItemContent> {
+    let ItemContent::Text {
+        text,
+        thinking: false,
+        ..
+    } = &item.content
+    else {
+        return None;
+    };
+    if item.role != Role::User || text.trim() != CONTINUE_AFTER_UPDATE {
+        return None;
+    }
+    Some(ItemContent::Delivery {
+        kind: DeliveryKind::Notice,
+        from: String::new(),
+        sender: String::new(),
+        summary: CONTINUED_AFTER_UPDATE_NOTICE.into(),
+        body: CONTINUE_AFTER_UPDATE.into(),
+    })
+}
+
+/// As [`internal_prompt`], in place. Whether `item` was one.
+pub fn recognize_internal_prompt(item: &mut Item) -> bool {
+    match internal_prompt(item) {
+        Some(content) => {
+            item.content = content;
+            true
+        }
+        None => false,
+    }
+}
+
 /// Whether `content` is the marker [`stopped_notice`] makes.
 pub fn is_stopped_notice(content: &ItemContent) -> bool {
     matches!(
@@ -5038,6 +5086,57 @@ mod retained_native_pair_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The prompt the daemon sends to carry on a turn an update stopped
+    /// reads as cagents' note, its words on demand, and nothing else does.
+    #[test]
+    fn only_the_prompt_cagents_sent_reads_as_its_note() {
+        use super::{
+            CONTINUE_AFTER_UPDATE, CONTINUED_AFTER_UPDATE_NOTICE, DeliveryKind, Item, ItemContent,
+            Phase, Role, internal_prompt, recognize_internal_prompt,
+        };
+        let item = |role, text: &str, thinking| Item {
+            id: "prompt".into(),
+            role,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking,
+                phase: Phase::default(),
+            },
+            started_at: None,
+            at: Some(7),
+        };
+        let mut sent = item(Role::User, &format!("{CONTINUE_AFTER_UPDATE}\n"), false);
+        assert!(recognize_internal_prompt(&mut sent));
+        assert_eq!(
+            sent.content,
+            ItemContent::Delivery {
+                kind: DeliveryKind::Notice,
+                from: String::new(),
+                sender: String::new(),
+                summary: CONTINUED_AFTER_UPDATE_NOTICE.into(),
+                body: CONTINUE_AFTER_UPDATE.into(),
+            }
+        );
+        assert_eq!(
+            (sent.id.as_str(), sent.role, sent.at),
+            ("prompt", Role::User, Some(7))
+        );
+        // Recognizing it again changes nothing.
+        assert!(!recognize_internal_prompt(&mut sent));
+        for other in [
+            item(Role::Assistant, CONTINUE_AFTER_UPDATE, false),
+            item(Role::User, CONTINUE_AFTER_UPDATE, true),
+            item(
+                Role::User,
+                &format!("Quote: {CONTINUE_AFTER_UPDATE}"),
+                false,
+            ),
+            item(Role::User, "Carry on", false),
+        ] {
+            assert_eq!(internal_prompt(&other), None, "{other:?}");
+        }
+    }
+
     #[test]
     fn a_side_answer_is_bounded_before_publication() {
         use super::{SideAnswer, SideOutcome};

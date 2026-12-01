@@ -2803,8 +2803,13 @@ impl RemoteActor {
             }
             None => self.call("snapshot", json!([after])).ok().flatten(),
         };
-        if let (Some(frames), Some(snapshot)) = (self.0.frames.get(), snapshot.as_mut()) {
-            frames.recognize_snapshot(snapshot);
+        if let Some(snapshot) = snapshot.as_mut() {
+            if let Some(frames) = self.0.frames.get() {
+                frames.recognize_snapshot(snapshot);
+            }
+            // As a helper from before cagents recognized its own prompts
+            // would not.
+            crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
         }
         snapshot
     }
