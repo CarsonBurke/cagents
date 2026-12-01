@@ -2244,7 +2244,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_member_reaped_while_it_is_stopped_has_vanished() {
+    fn a_member_reaped_before_it_is_stopped_has_vanished() {
         // Read running, so the stop is sent, and read exited, so only the
         // identity re-read can find it gone.
         for state in [b'S', b'Z'] {
