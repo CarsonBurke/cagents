@@ -3243,7 +3243,7 @@ pub(in crate::host) mod paired_close_fault {
         ARMED.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
     }
 
-    pub(super) fn take(id: TerminalId) -> bool {
+    pub(in crate::host) fn take(id: TerminalId) -> bool {
         ARMED.lock().unwrap_or_else(|p| p.into_inner()).remove(&id)
     }
 }

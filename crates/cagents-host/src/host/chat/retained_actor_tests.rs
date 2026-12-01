@@ -4305,10 +4305,16 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     };
     if retry {
         assert!(
+            !retained_actor::paired_close_fault::take(id),
+            "startup's finish must reach the paired close the fault fails"
+        );
+        assert!(
             left_for_cleanup,
             "a failed startup finish keeps its cleanup attachment"
         );
     } else if left_for_cleanup {
+        // A healthy exit was retired by its own daemon; nothing is finished.
+        assert!(interrupted, "a retired actor must leave no attachment");
         eprintln!("startup's finish of the interrupted exit failed; the resume retries it");
     }
     let resumed = left_for_cleanup.then(resume);
