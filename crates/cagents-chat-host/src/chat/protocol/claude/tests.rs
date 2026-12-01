@@ -4734,7 +4734,9 @@ fn colliding_edit_inputs_and_permission_fallback_keep_their_scope() {
             serde_json::from_str::<Value>(input).unwrap()["file_path"],
             file
         );
-        assert_eq!(*status, ToolStatus::Failed);
+        // Each scope's advisory blocked its own call, so its failure is the
+        // block.
+        assert_eq!(*status, ToolStatus::Denied);
     }
 }
 
@@ -8847,6 +8849,48 @@ fn an_unforwarded_command_named_by_a_script_keeps_the_whole_script() {
     ));
 }
 
+/// A call Claude Code's permission check blocked, as auto mode's classifier
+/// reports in an advisory before the call's result, never ran: its failure
+/// is the block, whatever the result says, so the row says what it tried.
+/// A wrapped rule denial is the same, and another call's failure is not.
+#[test]
+fn a_call_the_permission_check_blocked_is_denied_rather_than_failed() {
+    let mut adapter = Claude::default();
+    adapter.receive(json!({"type":"assistant","uuid":"call","message":{"id":"m","content":[
+        {"type":"tool_use","id":"push","name":"Bash","input":{"command":"git push"}},
+        {"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"/w/a.rs","old_string":"a","new_string":"b"}},
+        {"type":"tool_use","id":"test","name":"Bash","input":{"command":"cargo test"}}
+    ]}})).unwrap();
+    adapter.receive(json!({"type":"system","subtype":"permission_denied","uuid":"advisory","tool_use_id":"push","tool_name":"Bash","decision_reason_type":"classifier","decision_reason":"Pushing needs your approval"})).unwrap();
+    for (id, text) in [
+        ("push", "Pushing needs your approval"),
+        (
+            "edit",
+            "<tool_use_error>Permission to use Edit has been denied by your rule Edit(/w/**).</tool_use_error>",
+        ),
+        ("test", "Exit code 101\ntest failed"),
+    ] {
+        adapter.receive(json!({"type":"user","uuid":format!("result-{id}"),"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"is_error":true,"content":text}]}})).unwrap();
+    }
+    let status = |adapter: &Claude, id| {
+        adapter
+            .tool_item(&ScopedId::new(None, id))
+            .and_then(|item| item.content.status())
+    };
+    assert_eq!(status(&adapter, "push"), Some(ToolStatus::Denied));
+    assert_eq!(status(&adapter, "edit"), Some(ToolStatus::Denied));
+    assert_eq!(status(&adapter, "test"), Some(ToolStatus::Failed));
+    // A stop's record that follows settles the person's refusals as
+    // stopped, but a block was never the person's.
+    let stop = adapter.receive(json!({"type":"user","uuid":"stop","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}})).unwrap();
+    assert_eq!(
+        status(&adapter, "push"),
+        Some(ToolStatus::Denied),
+        "{:?}",
+        stop.events
+    );
+}
+
 /// Claude Code reports a refused or interrupted call as an error in fixed
 /// wording; the row says what happened instead of that it failed, and a
 /// failed command keeps the exit status its output begins with.
@@ -8873,6 +8917,14 @@ fn refused_interrupted_and_failed_commands_say_how_they_ended() {
             ToolStatus::Stopped,
             None,
             "Command was aborted before completion",
+        ),
+        // A permission rule or mode blocked it, so it never ran.
+        (
+            "Permission to use Bash has been denied because Claude Code is running in don't ask mode.",
+            json!({}),
+            ToolStatus::Denied,
+            None,
+            "Permission to use Bash has been denied because Claude Code is running in don't ask mode.",
         ),
     ] {
         let mut adapter = Claude::default();

@@ -1146,6 +1146,10 @@ struct Claude {
     tool_inputs: HashMap<ScopedId, String>,
     tool_input_order: VecDeque<ScopedId>,
     dismissed_denials: VecDeque<String>,
+    /// Calls Claude Code's permission check blocked, from its advisory, whose
+    /// failed result is then the block rather than the call failing.
+    /// Bounded by `MAX_TOOLS`.
+    blocked_calls: VecDeque<ScopedId>,
     permissions: Option<super::claude_permissions::Snapshot>,
     /// The account's plans directory, the only place a proposed plan's file
     /// is read from; unknown when the launch names no configuration.
@@ -3422,10 +3426,15 @@ impl Claude {
                             .is_some()
                             .then(|| plan::answered(&item.content))
                             .flatten();
+                        let blocked = self.blocked_calls.contains(&key);
+                        // A stop is worded as the person declining a call,
+                        // never as the permission check blocking it.
+                        let checked = blocked || blocked_by_permissions(&text);
                         apply_result(
                             &mut item.content,
                             text,
                             failed,
+                            blocked,
                             self.edit_tools
                                 .get(&ScopedId::new(child, &tool_id))
                                 .map(String::as_str),
@@ -3585,7 +3594,10 @@ impl Claude {
                                 }));
                             }
                         }
-                        if track_refusals && item.content.status() == Some(ToolStatus::Denied) {
+                        if track_refusals
+                            && !checked
+                            && item.content.status() == Some(ToolStatus::Denied)
+                        {
                             self.refused_calls.push(ScopedId::new(child, &item.id));
                         }
                         if patch_only {
@@ -5645,6 +5657,7 @@ impl Claude {
                 self.tool_inputs.clear();
                 self.tool_input_order.clear();
                 self.dismissed_denials.clear();
+                self.blocked_calls.clear();
                 self.permissions = None;
                 self.tool_order.clear();
                 self.tasks.clear();
@@ -8346,9 +8359,13 @@ fn command_exit_code(text: &str) -> Option<i32> {
         .and_then(|code| code.parse().ok())
 }
 
-fn tool_result_status(failed: bool, text: &str, structured: &Value) -> ToolStatus {
+/// `blocked` is whether Claude Code's permission check reported blocking the
+/// call, so that its failing is the block.
+fn tool_result_status(failed: bool, blocked: bool, text: &str, structured: &Value) -> ToolStatus {
     if failed {
-        refusal(text, structured).unwrap_or(ToolStatus::Failed)
+        refusal(text, structured)
+            .or(blocked.then_some(ToolStatus::Denied))
+            .unwrap_or(ToolStatus::Failed)
     } else {
         ToolStatus::Succeeded
     }
@@ -8364,11 +8381,12 @@ fn apply_result(
     content: &mut ItemContent,
     text: String,
     failed: bool,
+    blocked: bool,
     edit: Option<&str>,
     input: Option<&str>,
     structured: &Value,
 ) {
-    let result = tool_result_status(failed, &text, structured);
+    let result = tool_result_status(failed, blocked, &text, structured);
     let text = harness_framing(text);
     let text = if failed { harness_error(text) } else { text };
     match content {
@@ -8625,11 +8643,14 @@ fn cut_short(frame: &Value) -> bool {
 }
 
 /// Whether a failed result is the call being refused or cut short rather
-/// than failing: the person declined it, or it was interrupted before it
-/// finished. Claude Code reports both as errors, in fixed wording.
+/// than failing: the person declined it, a permission rule or mode blocked
+/// it, or it was interrupted before it finished. Claude Code reports each as
+/// an error, in fixed wording.
 fn refusal(text: &str, structured: &Value) -> Option<ToolStatus> {
     let text = text.trim_start();
-    if text.starts_with("The user doesn't want to proceed with this tool use") {
+    if text.starts_with("The user doesn't want to proceed with this tool use")
+        || blocked_by_permissions(text)
+    {
         Some(ToolStatus::Denied)
     } else if structured["interrupted"].as_bool() == Some(true)
         || text.starts_with("<error>Command was aborted before completion")
@@ -8640,6 +8661,17 @@ fn refusal(text: &str, structured: &Value) -> Option<ToolStatus> {
     } else {
         None
     }
+}
+
+/// Whether a failed result is Claude Code's permission check refusing the
+/// call, by a rule or the permission mode, rather than the person: "Permission
+/// to use Bash has been denied ...".
+fn blocked_by_permissions(text: &str) -> bool {
+    let text = text.trim_start();
+    text.strip_prefix("<tool_use_error>")
+        .unwrap_or(text)
+        .strip_prefix("Permission to use ")
+        .is_some_and(|rest| rest.contains(" has been denied"))
 }
 
 /// The harness's complete terminal outcome, excluding its quoted subject.
@@ -9205,7 +9237,7 @@ impl Claude {
     }
 
     fn permission_denied(
-        &self,
+        &mut self,
         parent: Option<&str>,
         frame: &Value,
         step: &mut Step,
@@ -9220,6 +9252,13 @@ impl Claude {
             return Ok(());
         }
         let name = required(frame, "tool_name")?;
+        let call = ScopedId::new(parent, id);
+        if !self.blocked_calls.contains(&call) {
+            self.blocked_calls.push_back(call);
+            if self.blocked_calls.len() > MAX_TOOLS {
+                self.blocked_calls.pop_front();
+            }
+        }
         let input = if frame["tool_input"].is_object() {
             Some(frame["tool_input"].to_string())
         } else if parent.is_some() || string(frame, "agent_id").is_empty() {
