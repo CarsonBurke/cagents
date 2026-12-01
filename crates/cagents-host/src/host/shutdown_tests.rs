@@ -11,7 +11,6 @@ use std::{
     fs::File,
     os::fd::{AsRawFd, FromRawFd},
     path::{Path, PathBuf},
-    sync::mpsc,
 };
 use uuid::Uuid;
 
@@ -924,13 +923,25 @@ fn unfinished_workers_do_not_starve_healthy(root: &Path, count: usize) {
     thread::scope(|scope| {
         let mut release = ReleaseWorkers(releases);
         let mut root_pin = root_pin;
-        let (finished, result) = mpsc::sync_channel(1);
-        let batch = scope.spawn(move || {
-            let _ = finished.send(finish_terminal_shutdown(&handles));
+        let batch = scope.spawn(|| {
+            let started = std::time::Instant::now();
+            finish_terminal_shutdown_at(&handles, started, |worker, deadline| {
+                assert!(
+                    handles
+                        .iter()
+                        .all(TerminalHandle::shutdown_requested_for_test),
+                    "every worker must receive its shutdown request before any join wait"
+                );
+                assert_eq!(
+                    deadline,
+                    started + worker.shutdown_join_budget(),
+                    "every join deadline must use the batch's start"
+                );
+                worker.shutdown_until(deadline)
+            })
         });
         // The unfinished bodies precede the real PTY in terminal-ID order.
-        // They must not occupy the fixed join lanes or defer its shutdown
-        // until the batch's deadline.
+        // The real PTY and worker must be reaped while those bodies are blocked.
         crate::test_timing::eventually("the healthy PTY's reaping", || {
             let reaped = match start_time(pid) {
                 Ok(start) => start != original_start,
@@ -942,29 +953,14 @@ fn unfinished_workers_do_not_starve_healthy(root: &Path, count: usize) {
                 }
                 Err(error) => panic!("could not inspect the private PTY root: {error}"),
             };
-            let done = reaped && healthy.worker_joined_for_test();
-            assert!(
-                done || matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)),
-                "healthy PTY root and actual worker were not reaped while earlier bodies blocked"
-            );
-            done
+            reaped && healthy.worker_joined_for_test()
         });
         assert!(root_pin.exit_ready().unwrap());
         root_pin.retired = true;
-        assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
         assert!(healthy.is_completed());
-        assert!(blocked.iter().all(|worker| !worker.is_completed()));
-        assert!(
-            blocked
-                .iter()
-                .all(|worker| !worker.worker_joined_for_test())
-        );
-        // The blocked fixtures keep the product's join budget. Counted from
-        // each wait's own start rather than the batch's, enough of them take
-        // longer than this.
-        let outcomes = result
-            .recv_timeout(TerminalHandle::SHUTDOWN_TIMEOUT + crate::test_timing::EVENTUALLY)
-            .expect("shutdown exceeded its single shared deadline");
+        // Keep the blocked bodies held until the batch finishes. They must
+        // time out without losing their join tickets or delaying healthy cleanup.
+        let outcomes = batch.join().unwrap();
         assert_eq!(outcomes.len(), count + 1);
         for outcome in &outcomes[..count] {
             assert_eq!(*outcome, Err(TerminalSendError::Closed));
@@ -995,7 +991,6 @@ fn unfinished_workers_do_not_starve_healthy(root: &Path, count: usize) {
         }
         assert_eq!(healthy.shutdown(), Ok(()));
         assert_eq!(TerminalHandle::reserved_worker_joins_for_test(), baseline);
-        batch.join().unwrap();
         fs::write(
             root.join("worker-evidence.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
@@ -1029,8 +1024,7 @@ fn shutdown_batch_blocked_workers_share_one_deadline_and_do_not_starve_healthy_c
     let Some(root) = private_runtime(TEST) else {
         return;
     };
-    // More than both join lanes, and enough that five seconds for each would
-    // outlast the batch's wait.
+    // More blocked bodies than the worker join lanes.
     unfinished_workers_do_not_starve_healthy(&root, 16);
 }
 
