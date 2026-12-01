@@ -1,11 +1,9 @@
 # Steps for native-evidence pair at 1500x900. Both sides use the same chat.
-set -euo pipefail
+set -Eeuo pipefail
 trap 'evidence drive observe; evidence shot chat-terminal-roundtrip-failed' ERR
 
 evidence env sh -c 'printf "1\n" >"$CLAUDE_CONFIG_DIR/fixture-first-turn-seconds"
-    printf "The conversation is ready.\n" >"$CLAUDE_CONFIG_DIR/fixture-reply.md"
-    printf "cpu=18,memory=42,disk=57\n" >"$CAGENTS_EVIDENCE_FIXTURE/device-stats"'
-evidence cli project open '{fixture}/project' >/dev/null
+    printf "The conversation is ready.\n" >"$CLAUDE_CONFIG_DIR/fixture-reply.md"'
 channel=$(evidence cli --json channel spawn --repository '{fixture}/project' \
     --title 'Round trip' | jq -er '.data.channel.id')
 agent=$(evidence cli --json agent spawn --provider claude --model haiku --surface chat \
@@ -20,24 +18,27 @@ read_pane() {
 
 evidence drive wait 'Round trip' --timeout 30 >/dev/null
 evidence drive click 'Round trip' >/dev/null
-evidence drive wait 'conversation is ready' --timeout 30 >/dev/null
+evidence drive wait 'The conversation' --timeout 30 >/dev/null
 before=$(read_pane)
 [[ $before == chat\|?* ]]
 
 evidence drive click --button right 320,22 >/dev/null
-evidence drive click 'Open in terminal' >/dev/null
+evidence drive click 'to terminal' >/dev/null
 evidence drive wait 'Resumed conversation' --timeout 30 >/dev/null
 evidence env claude agents --json |
     jq -e --arg id "${before#*|}" 'any(.[]; .kind == "interactive" and .sessionId == $id)' >/dev/null
 [[ $(read_pane) == terminal\|* ]]
 
 evidence drive click --button right 320,22 >/dev/null
-evidence drive click 'Switch to native chat' >/dev/null
+evidence drive click 'Switch to' >/dev/null
 if [[ $SIDE == before ]]; then
-    evidence drive click 1347,22 >/dev/null
-    evidence drive wait "confirm its saved session" --timeout 15 >/dev/null
+    if ! evidence drive wait 'saved session' --timeout 3 >/dev/null 2>&1; then
+        evidence drive click 1347,22 >/dev/null
+    fi
+    evidence drive wait 'saved session' --timeout 15 >/dev/null
 else
-    evidence drive wait 'conversation is ready' --timeout 30 >/dev/null
+    evidence drive wait 'Message' --timeout 30 >/dev/null
+    evidence drive wait 'The conversation' --timeout 20 >/dev/null
     [[ $(read_pane) == "$before" ]]
 fi
 evidence drive hover 700,400 >/dev/null

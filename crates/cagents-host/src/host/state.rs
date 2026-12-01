@@ -6123,9 +6123,12 @@ pub(super) fn spawn_handoff_terminal(
     client_id: ClientId,
     session: TerminalSession,
     options: TerminalSpawnOptions,
-    environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    mut environment: crate::terminal_ipc::ChatExecutionEnvironment,
     directory: Option<ManagedTerminalDirectory>,
 ) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
+    // Keep the old provider's execution settings. The new terminal gets
+    // its own capability when the daemon registers its process.
+    environment.0.remove(crate::agent_execution::AUTHORITY_ENV);
     start_terminal_view_owned_reserved(
         shared,
         client_id,

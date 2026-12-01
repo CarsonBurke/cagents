@@ -1359,9 +1359,10 @@ fn preserved_native_environment(
         {
             return Err("The source environment contains conflicting duplicate variables".into());
         }
-        if crate::agent::is_session_variable(name) {
-            // The source's parent session, or one an older recipe recorded;
-            // never the converted conversation's own.
+        if name == crate::agent_execution::AUTHORITY_ENV || crate::agent::is_session_variable(name)
+        {
+            // Each replacement receives its capability from the daemon.
+            // Provider session variables also belong to the old process.
             continue;
         }
         if native_runtime_environment_key(name) {
@@ -2247,6 +2248,20 @@ mod tests {
         assert!(!unset.contains_key("ANTHROPIC_API_KEY"));
         assert!(!unset.contains_key("ANTHROPIC_BASE_URL"));
         assert!(!unset.contains_key("SSL_CERT_DIR"));
+        let retired = BTreeMap::from([(
+            crate::agent_execution::AUTHORITY_ENV.into(),
+            "retired-chat-authority".into(),
+        )]);
+        let (durable, execution) = native_environment_parts(
+            b"HOME=/source\0CAGENTS_AGENT_AUTHORITY=terminal-authority\0ANTHROPIC_API_KEY=explicit-key\0",
+            Provider::Claude,
+            &explicit,
+            Some(&retired),
+        )
+        .unwrap();
+        assert!(!durable.contains_key(crate::agent_execution::AUTHORITY_ENV));
+        assert!(!execution.contains_key(crate::agent_execution::AUTHORITY_ENV));
+        assert_eq!(execution["ANTHROPIC_API_KEY"], "explicit-key");
         let new_secret = preserved_native_environment(
             b"HOME=/source\0ANTHROPIC_API_KEY=new-shell-secret\0",
             Provider::Claude,
