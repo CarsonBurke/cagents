@@ -3493,10 +3493,10 @@ fn close_verified_unattached(
 /// same process. `persist_identity` rebinds the agent to the projection of the
 /// conversation an outcome followed before the census row and the outcome
 /// commit; a failure or restart in between leaves the agent on that projection,
-/// and its runs stay protected for the helper's outcome.
-pub(in crate::host) fn retained_runs(
-    host: &SharedHost,
-) -> Vec<(crate::model::RunId, crate::agent_execution::HostedSession)> {
+/// and its runs stay protected for the helper's outcome. Every adopted helper's
+/// descriptors are listed too, whether or not it owns a run, so a conversation
+/// whose helper is missing from them is one this daemon did not adopt.
+pub(in crate::host) fn retained_runs(host: &SharedHost) -> super::super::model::Retained {
     let actors = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         state
@@ -3510,44 +3510,45 @@ pub(in crate::host) fn retained_runs(
             .collect::<Vec<_>>()
     };
     let registry = super::super::agent_execution::registry(host).ok();
-    actors
-        .into_iter()
-        .flat_map(|(handle, source)| {
-            let bound = registry.as_ref().and_then(|registry| {
-                match registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .agent_for_session(source.id)
-                    .ok()??
-                    .session?
-                {
-                    crate::agent_execution::HostedSession::Chat(bound)
-                        if crate::agent_execution::same_chat_process(&bound, &source) =>
-                    {
-                        Some(bound)
-                    }
-                    _ => None,
-                }
-            });
-            let mut aliases = vec![source.clone()];
-            for alias in confirmed_projection(&handle, &source)
-                .into_iter()
-                .chain(bound)
+    let mut retained = super::super::model::Retained::default();
+    for (handle, source) in actors {
+        let bound = registry.as_ref().and_then(|registry| {
+            match registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent_for_session(source.id)
+                .ok()??
+                .session?
             {
-                if !aliases.contains(&alias) {
-                    aliases.push(alias);
+                crate::agent_execution::HostedSession::Chat(bound)
+                    if crate::agent_execution::same_chat_process(&bound, &source) =>
+                {
+                    Some(bound)
                 }
+                _ => None,
             }
-            let aliases = aliases
-                .into_iter()
-                .map(crate::agent_execution::HostedSession::Chat)
-                .collect::<Vec<_>>();
-            handle
-                .retained_runs()
-                .into_iter()
-                .flat_map(move |run| aliases.clone().into_iter().map(move |alias| (run, alias)))
-        })
-        .collect()
+        });
+        let mut aliases = vec![source.clone()];
+        for alias in confirmed_projection(&handle, &source)
+            .into_iter()
+            .chain(bound)
+        {
+            if !aliases.contains(&alias) {
+                aliases.push(alias);
+            }
+        }
+        let aliases = aliases
+            .into_iter()
+            .map(crate::agent_execution::HostedSession::Chat)
+            .collect::<Vec<_>>();
+        for run in handle.retained_runs() {
+            retained
+                .runs
+                .extend(aliases.iter().map(|alias| (run, alias.clone())));
+        }
+        retained.actors.extend(aliases);
+    }
+    retained
 }
 
 /// Boot records each known loss before deciding which accepted runs remain
