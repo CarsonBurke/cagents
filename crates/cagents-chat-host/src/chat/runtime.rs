@@ -308,7 +308,7 @@ impl Rejection {
 /// later instead.
 pub struct CourierAnswer {
     reply: delivery::Reply,
-    written: bool,
+    admitted: bool,
 }
 
 impl CourierAnswer {
@@ -317,20 +317,22 @@ impl CourierAnswer {
         let _ = reply.send(outcome);
         Self {
             reply: answer,
-            written: true,
+            admitted: true,
         }
     }
 
-    /// An answer still to come, from a conversation that has `written` the
-    /// prompt to its provider or has yet to reach it.
-    pub(crate) fn pending(reply: delivery::Reply, written: bool) -> Self {
-        Self { reply, written }
+    /// An answer still to come, from a conversation that has `admitted` the
+    /// prompt or has yet to reach it.
+    pub(crate) fn pending(reply: delivery::Reply, admitted: bool) -> Self {
+        Self { reply, admitted }
     }
 
-    /// Whether the conversation gave the prompt to its provider, which has
-    /// yet to answer, rather than having yet to reach it.
-    pub fn written(&self) -> bool {
-        self.written
+    /// Whether the conversation took the prompt in for its provider, whose
+    /// answer is to come, rather than having yet to reach it: a local actor
+    /// wrote it to the provider, or a retained conversation's helper
+    /// admitted it.
+    pub fn admitted(&self) -> bool {
+        self.admitted
     }
 
     /// The answer, if it comes within `wait`.

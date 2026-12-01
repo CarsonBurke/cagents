@@ -621,7 +621,7 @@ fn courier_prompt_rechecks_request_published_after_idle_observation() {
 }
 
 /// A courier that stops waiting before the actor reaches its prompt learns
-/// that it was not yet given to the provider, and still gets the answer.
+/// that it was not yet admitted, and still gets the answer.
 #[test]
 fn a_courier_prompt_the_actor_has_yet_to_reach_is_answered_later_as_unwritten() {
     let mut fixture = RequestRaceFixture::new();
@@ -635,7 +635,7 @@ fn a_courier_prompt_the_actor_has_yet_to_reach_is_answered_later_as_unwritten() 
             std::time::Duration::from_millis(50),
         )
         .unwrap();
-    assert!(!answer.written());
+    assert!(!answer.admitted());
     fixture.release_request();
     refused(answer.within(TIMEOUT).unwrap());
     assert_eq!(fixture.prompt_count(), 0);

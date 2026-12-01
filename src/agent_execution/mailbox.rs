@@ -160,7 +160,8 @@ pub struct Sent {
 }
 
 /// A sent message and what its recipient can do with it now.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Delivery {
     pub sent: Sent,
     /// The recipient's session as a listing reports it: a usage limit holds
@@ -170,7 +171,10 @@ pub struct Delivery {
     pub recipient: Option<super::directory::Member>,
     /// How the live conversation that has the message took it, when the
     /// daemon handed it over as it was sent.
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_conversation_taking"
+    )]
     pub taken: Option<Taken>,
 }
 
@@ -181,41 +185,33 @@ pub struct Delivery {
 /// its conversation has yet to confirm as still waiting.
 impl Serialize for Delivery {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        #[serde(rename = "Delivery")]
-        struct Fields<'a> {
-            sent: &'a Sent,
-            recipient: &'a Option<super::directory::Member>,
-            #[serde(skip_serializing_if = "crate::terminal_ipc::before_conversation_taking")]
-            taken: &'a Option<Taken>,
-        }
         let older = crate::terminal_ipc::encoding_before(crate::terminal_ipc::CONVERSATION_TAKING);
         let (Some(taken), true) = (self.taken, older) else {
-            return Fields {
-                sent: &self.sent,
-                recipient: &self.recipient,
-                taken: &self.taken,
-            }
-            .serialize(serializer);
+            return Self::serialize(self, serializer);
         };
-        let mut sent = self.sent.clone();
-        let mut recipient = self.recipient.clone();
+        let mut delivery = self.clone();
         let mut recipient_is = |state| {
-            if let Some(member) = &mut recipient {
+            if let Some(member) = &mut delivery.recipient {
                 member.session.state = state;
             }
         };
         match taken {
             Taken::Steered | Taken::NextStep => recipient_is(crate::agent::ActivityState::Working),
             Taken::Prompted => recipient_is(crate::agent::ActivityState::Idle),
-            Taken::Unconfirmed => sent.message.state = State::Pending,
+            Taken::Unconfirmed => delivery.sent.message.state = State::Pending,
         }
-        Fields {
-            sent: &sent,
-            recipient: &recipient,
-            taken: &self.taken,
+        Self::serialize(&delivery, serializer)
+    }
+}
+
+/// A receipt from a daemon from before protocol 261 says nothing of how the
+/// conversation took the message.
+impl<'de> Deserialize<'de> for Delivery {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::CONVERSATION_TAKING) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
         }
-        .serialize(serializer)
+        Self::deserialize(deserializer)
     }
 }
 

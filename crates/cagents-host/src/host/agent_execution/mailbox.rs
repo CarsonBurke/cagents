@@ -1870,7 +1870,7 @@ impl Handle {
                 Delivered::Answering {
                     session,
                     entry: chat::runtime::CourierEntry::Steer,
-                    written: true,
+                    admitted: true,
                 } => Some((session, Taken::NextStep)),
                 Delivered::Answering { session, .. } | Delivered::Unconfirmed { session } => {
                     Some((session, Taken::Unconfirmed))
@@ -2000,10 +2000,10 @@ impl Handle {
                 session: chat.id,
                 entry,
             },
-            HandOver::Answering { written } => Delivered::Answering {
+            HandOver::Answering { admitted } => Delivered::Answering {
                 session: chat.id,
                 entry,
-                written,
+                admitted,
             },
             HandOver::Unconfirmed => Delivered::Unconfirmed { session: chat.id },
             HandOver::Taken => Delivered::Taken,
@@ -2149,9 +2149,9 @@ impl Handle {
         };
         // What handing it over took counts toward the wait.
         let Some(outcome) = answer.within(wait.saturating_sub(began.elapsed())) else {
-            let written = answer.written();
+            let admitted = answer.admitted();
             self.answer_later(answer, work, claimed, session, entry, recorded);
-            return Ok((HandOver::Answering { written }, subject));
+            return Ok((HandOver::Answering { admitted }, subject));
         };
         work.finish(!matches!(outcome, Err(Rejection::Refused(_))));
         if matches!(outcome, Err(Rejection::Refused(_)))
@@ -2301,9 +2301,9 @@ enum HandOver {
     /// them, so they stay delivered.
     Unconfirmed,
     /// The conversation has them, and has yet to say whether it took them.
-    /// They stay delivered unless it refuses them. `written` when it gave
-    /// them to its provider, rather than having yet to reach them.
-    Answering { written: bool },
+    /// They stay delivered unless it refuses them. `admitted` when it took
+    /// them in for its provider, rather than having yet to reach them.
+    Answering { admitted: bool },
     /// Something else claimed them first.
     Taken,
     /// The conversation refused them; an edge reports when it may take them.
@@ -2321,11 +2321,11 @@ enum Delivered {
         entry: chat::runtime::CourierEntry,
     },
     /// That conversation has it, as `entry` says, and has yet to say whether
-    /// it took it; `written` as in [`HandOver::Answering`].
+    /// it took it; `admitted` as in [`HandOver::Answering`].
     Answering {
         session: TerminalId,
         entry: chat::runtime::CourierEntry,
-        written: bool,
+        admitted: bool,
     },
     /// That conversation did not say whether it took it.
     Unconfirmed { session: TerminalId },

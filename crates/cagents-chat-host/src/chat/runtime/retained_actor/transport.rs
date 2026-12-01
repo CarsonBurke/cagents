@@ -2727,10 +2727,9 @@ impl RemoteActor {
             },
             None => InputPayload::IdlePrompt { text, steer },
         };
-        // The helper admitted it; whether its actor has given it to the
-        // provider is not known here.
+        // The helper admitted it, for its actor to give the provider.
         self.enqueue_payload_within(payload, Duration::ZERO)
-            .map(|reply| super::super::CourierAnswer::pending(reply, false))
+            .map(|reply| super::super::CourierAnswer::pending(reply, true))
             .map_err(Rejection::Refused)
     }
     pub(crate) fn try_idle_compact(&self, request: Option<uuid::Uuid>) -> Result<(), Rejection> {
