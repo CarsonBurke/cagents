@@ -41,22 +41,15 @@ struct Reveal<'a> {
     stop: Id,
 }
 
-/// What a reveal held back while the pointer was on the strip.
-#[derive(Clone, Copy)]
-enum Pending {
-    Selected,
-    Focused,
-}
-
 #[derive(Default)]
 struct Memory {
     selected: Option<Id>,
     selected_at: Option<f32>,
     focused: Option<(Id, f32, f32)>,
     width: Option<f32>,
-    /// A reveal held back while the pointer was on the strip, made once it
-    /// leaves.
-    deferred: Option<Pending>,
+    /// Whether the selected tab's reveal was held back while the pointer
+    /// was on the strip, to be made once it leaves.
+    deferred: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -74,6 +67,8 @@ struct Measure<'a> {
     selected: Option<Rectangle>,
     stop: Option<Rectangle>,
     focused: Option<(Id, Rectangle)>,
+    /// Every tab's horizontal extent, in window coordinates.
+    tabs: Vec<(f32, f32)>,
 }
 
 impl<'a> Measure<'a> {
@@ -86,6 +81,7 @@ impl<'a> Measure<'a> {
             selected: None,
             stop: None,
             focused: None,
+            tabs: Vec::new(),
         }
     }
 
@@ -126,6 +122,8 @@ impl Operation for Measure<'_> {
         }
         if id.is_some() && id == self.stop_id {
             self.stop = Some(bounds);
+        } else {
+            self.tabs.push((bounds.x, bounds.x + bounds.width));
         }
         if state.is_focused()
             && let Some(id) = id
@@ -178,30 +176,24 @@ impl Reveal<'_> {
         // the strip back to its start, so it reads from its first tab rather
         // than from wherever the last one left it.
         let home = self.selected.is_none() && memory.selected.is_some() && scroll.offset > 0.0;
-        let (pending, target) = if self.selected != memory.selected {
-            (Some(Pending::Selected), selected)
-        } else if !self.held
-            && let Some(pending) = memory.deferred.take()
-        {
-            let target = match pending {
-                Pending::Selected => selected,
-                Pending::Focused => focused.as_ref().map(|(_, bounds)| *bounds),
-            };
-            (None, target)
+        // Whether the reveal is of the selection, which may wait for the
+        // pointer, rather than of keyboard focus, which the reader moved
+        // there themselves and so never waits.
+        let (selection, target) = if self.selected != memory.selected {
+            (true, selected)
+        } else if !self.held && std::mem::take(&mut memory.deferred) {
+            (false, selected)
         } else if focused
             .as_ref()
             .is_some_and(|(position, _)| Some(position) != memory.focused.as_ref() || resized)
         {
-            (
-                Some(Pending::Focused),
-                focused.as_ref().map(|(_, bounds)| *bounds),
-            )
+            (false, focused.as_ref().map(|(_, bounds)| *bounds))
         } else if selected_at.is_some() && (selected_at != memory.selected_at || resized) {
             // A re-sort can carry the selected tab past the edge; bring it
             // back, but leave manual browsing alone while it stays put.
-            (Some(Pending::Selected), selected)
+            (true, selected)
         } else {
-            (None, None)
+            (false, None)
         };
         // Under the pointer, a tab that shows at least in part, as one just
         // pressed does, waits to be revealed until the pointer leaves; one
@@ -210,18 +202,15 @@ impl Reveal<'_> {
             let left = bounds.x - scroll.content.x;
             left < scroll.offset + scroll.viewport.width && left + bounds.width > scroll.offset
         };
-        let target = match pending {
-            Some(pending) if self.held && target.as_ref().is_some_and(in_view) => {
-                memory.deferred = Some(pending);
-                None
-            }
+        let target = if selection && self.held && target.as_ref().is_some_and(in_view) {
+            memory.deferred = true;
+            None
+        } else {
             // A reveal made now, or a new selection, supersedes one held.
-            _ => {
-                if target.is_some() || self.selected != memory.selected {
-                    memory.deferred = None;
-                }
-                target
+            if target.is_some() || self.selected != memory.selected {
+                memory.deferred = false;
             }
+            target
         };
         memory.selected.clone_from(&self.selected);
         memory.selected_at = selected_at;
@@ -252,6 +241,29 @@ impl Reveal<'_> {
                 scroll.offset
             }
             .clamp(0.0, (scroll.content.width - scroll.viewport.width).max(0.0));
+            let tabs: Vec<(f32, f32)> = measure
+                .tabs
+                .iter()
+                .map(|(start, end)| (start - scroll.content.x, end - scroll.content.x))
+                .collect();
+            let target = (
+                bounds.x - scroll.content.x,
+                bounds.x - scroll.content.x + bounds.width,
+            );
+            let moved = (offset - scroll.offset).abs() > f32::EPSILON;
+            let offset = if moved {
+                whole_neighbour(
+                    offset,
+                    offset < scroll.offset,
+                    &tabs,
+                    target,
+                    margin,
+                    scroll.viewport.width,
+                )
+                .clamp(0.0, (scroll.content.width - scroll.viewport.width).max(0.0))
+            } else {
+                offset
+            };
             if (offset - scroll.offset).abs() > f32::EPSILON {
                 self.content.as_widget_mut().operate(
                     &mut tree.children[0],
@@ -262,6 +274,37 @@ impl Reveal<'_> {
             }
         }
     }
+}
+
+/// `offset`, moved so the edge it brought next to `target` shows the tab
+/// beside it whole, rather than across its label, where `target` still fits
+/// clear of the fade. A reveal toward the start (`leftward`) shows the
+/// previous tab from its start, one toward the end the next tab to its end.
+/// The far edge falls where it must; the fade covers a label it cuts.
+/// Positions are in the strip's content coordinates.
+fn whole_neighbour(
+    offset: f32,
+    leftward: bool,
+    tabs: &[(f32, f32)],
+    target: (f32, f32),
+    margin: f32,
+    viewport: f32,
+) -> f32 {
+    let snapped = if leftward {
+        tabs.iter()
+            .map(|(start, _)| *start)
+            .filter(|start| *start <= offset)
+            .max_by(f32::total_cmp)
+            .filter(|start| start + viewport >= target.1 + margin)
+    } else {
+        tabs.iter()
+            .map(|(_, end)| *end)
+            .filter(|end| *end >= offset + viewport)
+            .min_by(f32::total_cmp)
+            .map(|end| end - viewport)
+            .filter(|snapped| *snapped <= target.0 - margin)
+    };
+    snapped.unwrap_or(offset)
 }
 
 impl Widget<Message, Theme, Renderer> for Reveal<'_> {
@@ -816,6 +859,37 @@ mod tests {
                 ) + 0.5,
             "its Stop {stop:?} is clear of the fade at {:?}",
             after.viewport
+        );
+    }
+
+    /// A reveal shows the tab beside the one it brings in whole, where both
+    /// fit, rather than cutting that tab's label at the edge.
+    #[test]
+    fn a_reveal_shows_the_neighbouring_tab_whole() {
+        // Tabs of 60 with 4 between them.
+        let tabs: Vec<(f32, f32)> = (0..10)
+            .map(|n| (n as f32 * 64.0, n as f32 * 64.0 + 60.0))
+            .collect();
+        // Toward the end: bringing in the tab at 320..380 with 24 of margin
+        // would end at 404, across the next tab; it ends at that tab's end.
+        let offset = 404.0 - 200.0;
+        assert_eq!(
+            whole_neighbour(offset, false, &tabs, (320.0, 380.0), 24.0, 200.0),
+            444.0 - 200.0
+        );
+        // Toward the start: from 296 back to the previous tab's start.
+        assert_eq!(
+            whole_neighbour(296.0, true, &tabs, (320.0, 380.0), 24.0, 200.0),
+            256.0
+        );
+        // Where the neighbour and the tab together don't fit, it stays.
+        assert_eq!(
+            whole_neighbour(296.0, true, &tabs, (320.0, 380.0), 24.0, 120.0),
+            296.0
+        );
+        assert_eq!(
+            whole_neighbour(284.0, false, &tabs, (320.0, 380.0), 24.0, 120.0),
+            284.0
         );
     }
 }

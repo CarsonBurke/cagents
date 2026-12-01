@@ -93,7 +93,10 @@ pub struct QuietTab<'a, Message> {
     pub description: Cow<'a, str>,
     pub selected: bool,
     pub id: Option<widget::Id>,
-    /// What choosing the tab raises. The selected tab publishes nothing.
+    /// What choosing the tab raises. The selected tab raises it too: it stays
+    /// a focus stop, an available control and a tooltip's target, so the
+    /// keyboard and the pointer both reach what its description says about
+    /// the view it heads. Choosing it again should change nothing.
     pub on_press: Option<Message>,
 }
 
@@ -229,7 +232,7 @@ pub fn quiet_tab_with_end<'a, Message: Clone + 'a>(
         .selected(selected)
         .padding(0)
         .height(view_tab_height(true))
-        .on_press_maybe(if selected { None } else { on_press });
+        .on_press_maybe(on_press);
     if let Some(id) = id {
         button = button.id(id);
     }
@@ -244,9 +247,9 @@ pub fn quiet_tab_with_end<'a, Message: Clone + 'a>(
     }
 }
 
-/// A quiet tab has no surface until it is hovered, and the selected one none
-/// at all: its accent line says it is the one shown. Keyboard focus rings a
-/// tab inside its bounds, as a view tab does.
+/// A quiet tab has no surface until it is hovered or pressed, and the
+/// selected one none at all: its accent line says it is the one shown.
+/// Keyboard focus rings a tab inside its bounds, as a view tab does.
 fn quiet_tab_style(selected: bool) -> cosmic::theme::Button {
     let appearance = move |focused: bool, theme: &cosmic::Theme| widget::button::Style {
         text_color: Some(if selected {
@@ -270,10 +273,11 @@ fn quiet_tab_style(selected: bool) -> cosmic::theme::Button {
             text_color: Some(theme.current_container().component.on.into()),
             ..appearance(focused, theme)
         }),
+        // Pressing the selected tab chooses nothing, so it does not give way.
         pressed: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(iced::Background::Color(
-                theme.current_container().component.pressed.into(),
-            )),
+            background: (!selected).then(|| {
+                iced::Background::Color(theme.current_container().component.pressed.into())
+            }),
             text_color: Some(theme.current_container().component.on.into()),
             ..appearance(focused, theme)
         }),
@@ -562,7 +566,7 @@ mod tests {
     use crate::ui_controls::{accessibility_probe::headless_renderer, activity_spinner};
 
     #[test]
-    fn compact_status_tabs_select_only_an_inactive_view() {
+    fn the_selected_quiet_tab_stays_a_control_and_a_focus_stop() {
         use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
         use cosmic::iced::{Event, Point, Rectangle, Size};
 
@@ -589,22 +593,31 @@ mod tests {
             );
             assert_eq!(node.size().height, design::COMPACT_CONTROL_SIZE);
             let cursor = mouse::Cursor::Available(node.bounds().center());
-            // A tab that can be chosen says so under the pointer; the one
-            // already shown is inert.
-            assert_eq!(
-                tab.as_widget().mouse_interaction(
-                    &tree,
-                    Layout::new(&node),
-                    cursor,
-                    &viewport,
-                    &renderer,
-                ),
-                if selected {
-                    mouse::Interaction::None
-                } else {
-                    mouse::Interaction::Pointer
+            // The selected tab heads the view it shows, so it stays a focus
+            // stop and an available control: its tooltip and accessible
+            // name are how the keyboard and the pointer reach the rest of
+            // what it says.
+            struct Stops(usize);
+            impl cosmic::iced::advanced::widget::Operation for Stops {
+                fn traverse(
+                    &mut self,
+                    visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+                ) {
+                    visit(self);
                 }
-            );
+                fn focusable(
+                    &mut self,
+                    _: Option<&cosmic::iced::advanced::widget::Id>,
+                    _: Rectangle,
+                    state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+                ) {
+                    self.0 += usize::from(state.is_focus_stop());
+                }
+            }
+            let mut stops = Stops(0);
+            tab.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut stops);
+            assert_eq!(stops.0, 1, "selected: {selected}");
             let mut messages = Vec::new();
             for event in [
                 mouse::Event::ButtonPressed(mouse::Button::Left),
@@ -621,7 +634,8 @@ mod tests {
                     &viewport,
                 );
             }
-            assert_eq!(messages.len(), usize::from(!selected));
+            // Its press is the caller's, which changes nothing for it.
+            assert_eq!(messages.len(), 1, "selected: {selected}");
         }
     }
 }

@@ -18887,12 +18887,12 @@ impl Cagents {
                     runtime.fork_requested = true;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
                 }
-                // Stopped from the keyboard, focus moves back to the Main
-                // tab rather than being lost with the Stop control. The
-                // subagent's own tab, selected, is no focus stop, so Main is
-                // the one before Stop, where Shift+Tab would have gone.
-                if matches!(command, Command::StopSubagent { .. }) {
-                    let tab = card_control_id(target.card, "chat-subagent-main");
+                // Stopped from the keyboard, focus moves back to the
+                // subagent's tab, the control just before Stop, rather than
+                // being lost with Stop. A press with the pointer leaves no
+                // focus on Stop, so it moves nothing.
+                if let Command::StopSubagent { id } = &command {
+                    let tab = card_control_id(target.card, &child_navigation::tab_control(id));
                     let keep = iced::widget::operation::is_focused(card_control_id(
                         target.card,
                         child_navigation::STOP_CONTROL,
@@ -19761,6 +19761,17 @@ impl Cagents {
             Action::SelectSubagent(target, selected) => {
                 text_copy::invalidate();
                 if let Some(runtime) = self.chat_runtime_mut(target) {
+                    // The selected tab stays a control, so that its tooltip
+                    // and focus reach what it says; choosing it again, with
+                    // no chooser to close, keeps the reader's place, find
+                    // and text selection as they were.
+                    if selected == runtime.selected_subagent && runtime.child_picker.is_none() {
+                        return if selected.is_none() {
+                            self.resume_history_navigation(target)
+                        } else {
+                            Task::none()
+                        };
+                    }
                     runtime.find_navigation.cancel_all();
                     runtime.child_picker = None;
                     if selected != runtime.selected_subagent {

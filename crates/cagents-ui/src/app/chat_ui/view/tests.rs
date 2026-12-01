@@ -13845,6 +13845,14 @@ fn a_selected_subagent_is_headed_by_its_tab_alone() {
     agent.items = vec![Arc::new(step), Arc::new(last)];
     let child = runtime.snapshot.subagents[0].clone();
     assert_eq!(runtime.child_outcome(&child), "Finished after 3m 12s");
+    // Stopped, its last step is not when it ended, so no time is guessed
+    // from it.
+    Arc::make_mut(&mut runtime.snapshot).subagents[0].status = chat::ToolStatus::Stopped;
+    let child = runtime.snapshot.subagents[0].clone();
+    assert_eq!(
+        runtime.child_outcome(&child),
+        runtime.native_child_status(&child)
+    );
 }
 
 /// Unloaded history is space the scrollbar spans. Pages are fetched ahead of

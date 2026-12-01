@@ -2623,11 +2623,27 @@ impl Runtime {
     }
 
     /// How a child that is no longer going ended, for the stamp closing its
-    /// transcript: `Finished after 3m 12s`, or its state alone where its
-    /// transcript carries no times.
+    /// transcript: `Finished after 3m 12s`, or its state alone.
+    ///
+    /// A child's transcript times its own steps, not when it was ended, so a
+    /// duration is given only where its last step is its end: its report, or
+    /// the error it failed on. One stopped, or failed from outside, after a
+    /// quiet spell would otherwise read as having lasted only until its last
+    /// step.
     pub(super) fn child_outcome(&self, agent: &chat::Subagent) -> String {
         let status = self.native_child_status(agent);
-        match agent_elapsed_ms(agent, None).and_then(disclosure::shown_duration) {
+        let ended_by_its_last_step = match agent.status {
+            chat::ToolStatus::Succeeded => true,
+            chat::ToolStatus::Failed => agent.items.last().is_some_and(|item| {
+                chat::failure::provider_error_text(self.session.launch.provider, item).is_some()
+            }),
+            _ => false,
+        };
+        let elapsed = ended_by_its_last_step
+            .then(|| agent_elapsed_ms(agent, None))
+            .flatten()
+            .and_then(disclosure::shown_duration);
+        match elapsed {
             Some(time) => format!("{status} after {time}"),
             None => status.to_owned(),
         }

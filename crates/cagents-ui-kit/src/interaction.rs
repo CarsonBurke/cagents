@@ -1991,6 +1991,17 @@ fn label_cuts(controls: &mut [(f32, f32)], offset: f32, viewport: f32) -> (f32, 
     )
 }
 
+/// The pointer as the strip's content sees it: lifted off it where the fade
+/// covers a cut label in full, which hides that label and so must not take
+/// its hover or press either.
+fn uncovered(state: &OverflowState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Cursor {
+    let covered = cursor.position_over(bounds).is_some_and(|point| {
+        point.x < bounds.x + state.start_solid
+            || point.x > bounds.x + bounds.width - state.end_solid
+    });
+    if covered { cursor.levitate() } else { cursor }
+}
+
 impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<OverflowState>()
@@ -2063,6 +2074,12 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
         viewport: &Rectangle,
     ) {
         let child_layout = layout.with_virtual_offset(layout.virtual_offset());
+        // A wheel there still scrolls the strip, to bring the label back.
+        let cursor = if matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. })) {
+            cursor
+        } else {
+            uncovered(tree.state.downcast_ref(), layout.bounds(), cursor)
+        };
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -2098,7 +2115,7 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
         self.content.as_widget().mouse_interaction(
             &tree.children[0],
             layout.with_virtual_offset(layout.virtual_offset()),
-            cursor,
+            uncovered(tree.state.downcast_ref(), layout.bounds(), cursor),
             viewport,
             renderer,
         )
@@ -2119,7 +2136,7 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
             theme,
             style,
             layout.with_virtual_offset(layout.virtual_offset()),
-            cursor,
+            uncovered(tree.state.downcast_ref(), layout.bounds(), cursor),
             viewport,
         );
         let mut state = *tree.state.downcast_ref::<OverflowState>();
@@ -4930,6 +4947,34 @@ mod tests {
         assert_eq!(label_cuts(&mut strip(), 62.0, 64.0), (0.0, 0.0));
         let mut long = vec![(0.0, 400.0)];
         assert_eq!(label_cuts(&mut long, 300.0, 50.0), (LABEL_CUT_HIDE, 50.0));
+    }
+
+    /// What the fade covers in full takes no pointer: the hidden label under
+    /// it can be neither hovered nor pressed there, only beside it.
+    #[test]
+    fn a_covered_label_takes_no_pointer() {
+        let state = OverflowState {
+            start: OVERFLOW_FADE,
+            end: OVERFLOW_FADE,
+            start_solid: 20.0,
+            end_solid: 12.0,
+            ..OverflowState::default()
+        };
+        let bounds = Rectangle::new(Point::new(100.0, 0.0), Size::new(200.0, 20.0));
+        let at = |x: f32| {
+            uncovered(
+                &state,
+                bounds,
+                mouse::Cursor::Available(Point::new(x, 10.0)),
+            )
+        };
+        assert!(at(110.0).is_levitating());
+        assert!(at(295.0).is_levitating());
+        assert!(!at(125.0).is_levitating());
+        assert!(!at(280.0).is_levitating());
+        let clear = OverflowState::default();
+        let cursor = mouse::Cursor::Available(Point::new(101.0, 10.0));
+        assert!(!uncovered(&clear, bounds, cursor).is_levitating());
     }
 
     #[test]

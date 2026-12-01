@@ -227,6 +227,11 @@ pub(super) const FINISHED_CONTROL: &str = "chat-subagent-finished";
 /// The control ID of the selected tab's Stop control.
 pub(super) const STOP_CONTROL: &str = "chat-subagent-stop";
 
+/// The control ID of the tab for the child `id`.
+pub(super) fn tab_control(id: &str) -> String {
+    format!("chat-subagent-tab-{id}")
+}
+
 /// How many characters of its name a child's tab shows.
 pub(super) const TAB_CHARS: usize = 24;
 /// The most the selected tab shows, in a pane wide enough for it: the whole
@@ -794,10 +799,7 @@ impl Runtime {
                         suffix: (ordinal > 1).then(|| ordinal.to_string().into()),
                         description: description.into(),
                         selected: chosen,
-                        id: Some(card_control_id(
-                            target.card,
-                            &format!("chat-subagent-tab-{}", child.id),
-                        )),
+                        id: Some(card_control_id(target.card, &tab_control(&child.id))),
                         on_press: Some(action(Action::SelectSubagent(
                             target,
                             Some(child.id.clone()),
@@ -832,7 +834,7 @@ impl Runtime {
             tabs,
             scroll_id,
             hold.is_some(),
-            selected.map(|id| card_control_id(target.card, &format!("chat-subagent-tab-{id}"))),
+            selected.map(|id| card_control_id(target.card, &tab_control(id))),
             card_control_id(target.card, STOP_CONTROL),
         );
 
