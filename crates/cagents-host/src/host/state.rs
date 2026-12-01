@@ -3452,7 +3452,7 @@ fn prepare_upgrade_with_carry_policy(
     require_continuity: bool,
     discover: impl FnOnce() -> Result<crate::upgrade::handoff::Store, String>,
 ) -> Result<(u64, u64), ProtocolError> {
-    use crate::upgrade::handoff::{Carried, Chat, Checkpoint, Phase, Terminal};
+    use crate::upgrade::handoff::{Carried, Chat, Checkpoint, Terminal};
     // What can stop a carry is checked now, while the upgrade can still be
     // refused: past this point a terminal that fails to carry is lost if a
     // restart cannot stand in for its running job.
@@ -3718,14 +3718,7 @@ fn prepare_upgrade_with_carry_policy(
         })?);
     }
     let store = discover().map_err(upgrade_error)?;
-    if let Some(previous) = store.load().map_err(upgrade_error)?
-        && (previous.proof != proof || previous.phase != Phase::Prepared)
-    {
-        return Err(upgrade_error(format!(
-            "An unresolved upgrade checkpoint exists at {}; it will not be overwritten",
-            store.path.display()
-        )));
-    }
+    unresolved_checkpoint(&store, &proof).map_err(upgrade_error)?;
     store
         .preflight_recovered(&mut chats)
         .map_err(upgrade_error)?;
@@ -3918,6 +3911,35 @@ fn upgrade_recipe(
         });
     }
     crate::upgrade::checkpoint_recipe(source, relaunches).map(Some)
+}
+
+/// Refuses `store` holding a checkpoint an earlier update left unresolved,
+/// which preparing would overwrite: another daemon's, or one past Prepared.
+pub(super) fn unresolved_checkpoint(
+    store: &crate::upgrade::handoff::Store,
+    proof: &HostSessionProof,
+) -> Result<(), String> {
+    match store.load()? {
+        Some(previous)
+            if previous.proof != *proof
+                || previous.phase != crate::upgrade::handoff::Phase::Prepared =>
+        {
+            Err(format!(
+                "An unresolved upgrade checkpoint exists at {}; it will not be overwritten",
+                store.path.display()
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Refuses an update that keeps its terminals running when their holders
+/// have no private directory to wait in for the next daemon.
+pub(super) fn preservation_directory_refusal() -> Result<(), String> {
+    let holders = holder_directory()?;
+    crate::secure_file::prepare_private_directory(&holders).map_err(|error| {
+        format!("Cannot prepare terminal preservation: {error}; update was not committed")
+    })
 }
 
 /// Where carried terminals' holders wait for the next daemon: this daemon's

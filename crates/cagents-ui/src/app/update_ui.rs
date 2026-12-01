@@ -277,6 +277,13 @@ fn attention_summary(daemon: &crate::update::impact::DaemonImpact) -> Option<Str
         (Some(sessions), true) => format!("{sessions} is"),
         (Some(sessions), false) => format!("{sessions} and the terminal service are"),
     };
+    // Waiting never clears what only a service stop resolves, which a
+    // terminal reviews: say so rather than promise the update comes by itself.
+    if daemon.needs_service_stop_to_install() {
+        return Some(format!(
+            "{subject} holding this update back, and waiting will not clear it."
+        ));
+    }
     // The worker observes the daemon again twice a second, so resolving
     // these is all there is to do: there is nothing to retry, and the update
     // becomes available by itself.
@@ -3431,6 +3438,14 @@ pub(in crate::app) mod tests {
                 .unwrap()
                 .starts_with("1 session and the terminal service are holding this update back.")
         );
+        daemon
+            .blockers
+            .push(crate::update::impact::UNRESOLVED_CHECKPOINT.into());
+        assert_eq!(
+            attention_summary(daemon).unwrap(),
+            "1 session and the terminal service are holding this update back, and waiting will not clear it."
+        );
+        daemon.blockers.pop();
         daemon.sessions[1].disposition = Disposition::WaitsForIdle;
         let details = preview_details(&confirmation.preview);
         assert!(details.starts_with("Update to 9.8.7\n"));

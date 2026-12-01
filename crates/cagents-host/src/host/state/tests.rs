@@ -13,6 +13,70 @@ fn test_host() -> HostState {
     test_host_with_incarnation("test-incarnation")
 }
 
+/// The review reports what would make preparing refuse whatever the update
+/// carries, so the update takes a service stop before it interrupts anything:
+/// an earlier update's unresolved checkpoint, which the stop archives, and a
+/// preservation directory that cannot be made. This daemon's own Prepared
+/// checkpoint is prepared again and holds nothing back.
+#[test]
+fn an_update_review_reports_what_keeps_preparation_from_starting() {
+    use crate::host::fixture_test;
+    use crate::process::CommandSpec;
+    use crate::update::impact::Policy;
+    use crate::upgrade::handoff::{Checkpoint, Phase, Store};
+
+    const MODE: &str = "CAGENTS_UPDATE_REVIEW_PREPARATION_TEST";
+    let test = std::thread::current().name().unwrap().to_owned();
+    if std::env::var(MODE).as_deref() != Ok(test.as_str()) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let command = fixture_test::retain_env(
+            CommandSpec::new(std::env::current_exe().unwrap()),
+            &["PATH"],
+        );
+        let command = fixture_test::private_paths(command, root, &root.join("run"));
+        let command = fixture_test::exact(command, &test)
+            .env(MODE, &test)
+            .timeout(Duration::from_secs(60));
+        fixture_test::run(&command);
+        return;
+    }
+    let host = Arc::new(HostLock::new(test_host_with_incarnation("own")));
+    let blockers = || {
+        update::inspect(&host, Policy::Interrupt, false)
+            .unwrap()
+            .blockers
+    };
+    let unresolved =
+        |blockers: &[String]| blockers == [crate::update::impact::UNRESOLVED_CHECKPOINT.to_owned()];
+    assert_eq!(blockers(), Vec::<String>::new());
+
+    let store = Store::discover().unwrap();
+    let own = host.lock().unwrap().proof().clone();
+    let mut checkpoint = Checkpoint::new(own, Vec::new(), Vec::new(), Vec::new());
+    checkpoint.phase = Phase::Prepared;
+    store.save(&checkpoint).unwrap();
+    assert_eq!(blockers(), Vec::<String>::new());
+    checkpoint.phase = Phase::Ready;
+    store.save(&checkpoint).unwrap();
+    assert!(unresolved(&blockers()), "{:?}", blockers());
+    let other = test_host_with_incarnation("other").proof().clone();
+    store
+        .save(&Checkpoint::new(other, Vec::new(), Vec::new(), Vec::new()))
+        .unwrap();
+    assert!(unresolved(&blockers()), "{:?}", blockers());
+    std::fs::remove_file(&store.path).unwrap();
+
+    let holders = crate::terminal::holder::directory().unwrap();
+    // Each review made it, as preparing would; something else takes its place.
+    std::fs::remove_dir(&holders).unwrap();
+    std::fs::write(&holders, b"").unwrap();
+    assert_eq!(
+        blockers(),
+        [crate::update::impact::PRESERVATION_UNAVAILABLE.to_owned()]
+    );
+}
+
 #[test]
 fn restore_keeps_the_checkpoint_until_ready_publication_is_finalized() {
     use crate::upgrade::handoff::{Checkpoint, Phase, Store};
@@ -4022,7 +4086,17 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         (Policy::WhenIdle, Disposition::WaitsForIdle),
     ] {
         let impact = update::inspect(&host, policy, false).unwrap();
-        assert!(impact.blockers.is_empty(), "{:?}", impact.blockers);
+        // This runs in this machine's own runtime and data directories, where
+        // only a service stop may be able to install an update.
+        assert!(
+            impact.blockers.iter().all(|blocker| [
+                crate::update::impact::UNRESOLVED_CHECKPOINT,
+                crate::update::impact::PRESERVATION_UNAVAILABLE,
+            ]
+            .contains(&blocker.as_str())),
+            "{:?}",
+            impact.blockers
+        );
         assert_eq!(impact.sessions[0].disposition, disposition);
         assert_eq!(
             impact.sessions[0].reason,
