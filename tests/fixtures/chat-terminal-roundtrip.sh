@@ -40,6 +40,17 @@ else
     evidence drive wait 'Message' --timeout 30 >/dev/null
     evidence drive wait 'The conversation' --timeout 20 >/dev/null
     [[ $(read_pane) == "$before" ]]
+    # Verify both the shared owner and the window's independent saved card.
+    evidence env sh -c '
+        db="$XDG_DATA_HOME/cagents-development/sessions.sqlite3"
+        for attempt in $(seq 1 15); do
+            if [ "$(sqlite3 -readonly "$db" "SELECT kind_tag FROM cards WHERE card_id = '\''$1'\''")" = chat ]; then
+                exit 0
+            fi
+            sleep 1
+        done
+        exit 1
+    ' check-window "$agent"
 fi
 evidence drive hover 700,400 >/dev/null
 evidence shot chat-terminal-roundtrip
