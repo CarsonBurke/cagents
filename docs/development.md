@@ -2901,8 +2901,8 @@ harness, it provides:
   and refuses compilation under the native lock. The session's private bus,
   which its daemon, portal and notification recorder use, lasts until `stop`
   rather than ending with the first window, so the relaunched app joins it.
-  `relaunch` stays in the foreground until that UI exits; run measurements from another shell and
-  finish with `stop`. This preserves the daemon and live providers, whereas
+  `relaunch` stays in the foreground until that UI exits; run measurements
+  from another shell and finish with `stop`. This preserves the daemon and live providers, whereas
   `stop` ends them. Add `--chat-stages` to record UI-thread chat stage timings
   under `logs/` on normal close; these measure synchronous work rather than
   compositor presentation. Add `--ui-trace` to `start` for a live log of

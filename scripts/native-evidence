@@ -1858,7 +1858,8 @@ record_notifications() {
         kill -0 "$recorder" 2>/dev/null || break
         sleep 0.1
     done
-    printf 'native-evidence: notifications will not be recorded this session; see %s\n' "$diagnostics" >&2
+    # start reports it with the session.
+    printf 'notifications will not be recorded this session; see %s\n' "$diagnostics" >>"$state/notice"
 }
 
 cmd_notification() {

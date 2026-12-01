@@ -182,9 +182,10 @@ def serve(record: Path) -> None:
         elif method == "CloseNotification":
             (number,) = parameters.unpack()
             append({"event": "close", "id": number, "reason": CLOSED_BY_SENDER})
-            invocation.return_value(None)
+            # Answered last, so a failure before it is answered once, as an error.
             connection.emit_signal(None, PATH, NAME, "NotificationClosed",
                                    GLib.Variant("(uu)", (number, CLOSED_BY_SENDER)))
+            invocation.return_value(None)
         elif method == "GetCapabilities":
             invocation.return_value(GLib.Variant("(as)", (["actions", "body", "persistence"],)))
         elif method == "GetServerInformation":
