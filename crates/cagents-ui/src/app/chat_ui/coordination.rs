@@ -2365,7 +2365,7 @@ impl Runtime {
                         design::caption(if item.content.status() == Some(ToolStatus::Running) {
                             "The plan waits for your answer at the end of the conversation."
                         } else {
-                            "Claude didn't include the plan in this call."
+                            "The plan wasn't kept with this conversation."
                         })
                         .class(cosmic::theme::Text::Custom(design::muted_text))
                         .into(),

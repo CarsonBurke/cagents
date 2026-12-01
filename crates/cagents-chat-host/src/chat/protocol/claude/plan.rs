@@ -207,8 +207,8 @@ pub(super) fn response(raw: &Value, action: &str, answers: &[Answer]) -> Result<
 /// as `text` and `structured`, to show its plan and how the person answered
 /// it. `proposal` is what was asked, when this session asked it; a history
 /// read back afterwards has only the result. A result that is neither an
-/// approval nor a request to keep planning, such as an interrupt, stays as
-/// reported.
+/// approval nor a request to keep planning, such as an interrupt, shows the
+/// plan but stays as reported.
 pub(super) fn settle(
     content: &mut ItemContent,
     text: &str,
@@ -224,16 +224,7 @@ pub(super) fn settle(
     else {
         return;
     };
-    let outcome = match status {
-        ToolStatus::Succeeded => {
-            Outcome::Approved(proposal.and_then(|proposal| proposal.approved.as_deref()))
-        }
-        ToolStatus::Failed | ToolStatus::Denied => match kept_planning(text) {
-            Some(feedback) => Outcome::KeptPlanning(feedback),
-            None => return,
-        },
-        _ => return,
-    };
+    // Whatever became of it, the call shows the plan it proposed.
     let mut call = serde_json::from_str::<Value>(input).unwrap_or_else(|_| json!({}));
     if call.is_object()
         && call["plan"]
@@ -250,9 +241,30 @@ pub(super) fn settle(
             *input = call.to_string();
         }
     }
+    let outcome = match status {
+        ToolStatus::Succeeded => {
+            Outcome::Approved(proposal.and_then(|proposal| proposal.approved.as_deref()))
+        }
+        ToolStatus::Failed | ToolStatus::Denied => match kept_planning(text) {
+            Some(feedback) => Outcome::KeptPlanning(feedback),
+            None => return,
+        },
+        _ => return,
+    };
     *output = outcome.record();
     // Keeping it planning is an answer, not a failure of the call.
     *status = ToolStatus::Succeeded;
+}
+
+/// The `ExitPlanMode` call `content`, when [`settle`] has already recorded
+/// how its plan was answered.
+pub(super) fn answered(content: &ItemContent) -> Option<ItemContent> {
+    matches!(
+        content,
+        ItemContent::Tool { name, output, status: ToolStatus::Succeeded, .. }
+            if name == TOOL && Outcome::read(output).is_some()
+    )
+    .then(|| content.clone())
 }
 
 /// Settle Claude's `EnterPlanMode` call `content` to what Claude Code
@@ -548,6 +560,21 @@ mod tests {
                 None
             ),
             (json!({}), String::new(), ToolStatus::Stopped)
+        );
+        // An interrupted proposal still shows its plan.
+        assert_eq!(
+            settled(
+                "{}",
+                "[Request interrupted by user]",
+                ToolStatus::Stopped,
+                Value::Null,
+                Some(&keeping)
+            ),
+            (
+                json!({"plan": "# Plan\n\n1. Edit"}),
+                String::new(),
+                ToolStatus::Stopped
+            )
         );
         assert_eq!(
             settled(

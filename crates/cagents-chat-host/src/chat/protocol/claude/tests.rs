@@ -3852,6 +3852,23 @@ fn an_answered_plan_keeps_its_plan_and_answer_in_the_transcript() {
             ToolStatus::Succeeded
         )
     );
+
+    // Read again once the proposal is forgotten, the plan keeps its answer.
+    adapter.proposals.clear();
+    let mut again = result(
+        "approved",
+        &format!(
+            "User has approved your plan. You can now start coding.\n\n## Approved Plan:\n{plan}"
+        ),
+        false,
+        json!({"plan": plan, "isAgent": false, "filePath": "/nowhere/plan.md"}),
+    );
+    again["uuid"] = json!("u-approved-again");
+    again["message"]["id"] = json!("n-approved-again");
+    assert_eq!(
+        tool(&adapter.receive(again).unwrap()).1,
+        "Approved · auto-accept edits"
+    );
 }
 
 /// A session that bypassed permissions or used auto mode before it planned

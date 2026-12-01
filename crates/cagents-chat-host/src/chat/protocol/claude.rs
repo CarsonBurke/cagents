@@ -3293,6 +3293,13 @@ impl Claude {
                             ItemContent::Tool { name, .. } if name == plan::TOOL
                         )
                         .then(|| text.clone());
+                        // A plan already settled keeps its answer when its
+                        // result is read again, after what this session
+                        // asked may be forgotten.
+                        let answered = proposed
+                            .is_some()
+                            .then(|| plan::answered(&item.content))
+                            .flatten();
                         apply_result(
                             &mut item.content,
                             text,
@@ -3318,6 +3325,9 @@ impl Claude {
                                 structured,
                                 self.proposals.iter().find(|known| known.call == tool_id),
                             );
+                        }
+                        if let Some(answered) = answered {
+                            item.content = answered;
                         }
                         if let (
                             Some(instructions),
