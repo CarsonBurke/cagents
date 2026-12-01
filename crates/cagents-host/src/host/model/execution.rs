@@ -2730,7 +2730,7 @@ impl Registry {
             Ok((
                 agent.id,
                 crate::agent_execution::agent_label(
-                    agent.name.as_deref().unwrap_or("an agent"),
+                    agent.name.as_deref().unwrap_or_default(),
                     request.as_ref().map(|request| request.prompt.as_str()),
                 ),
             ))
@@ -8613,6 +8613,23 @@ mod tests {
         assert!(registry.agents(None).unwrap().is_empty());
         request.name = Some("reviewer-2_api".into());
         assert!(registry.submit_agent(&Origin::User, &request, 2).is_ok());
+    }
+
+    #[test]
+    fn an_unnamed_agent_is_labelled_by_its_task_alone() {
+        // `cagents agent spawn` without `--name`, as the website scene's
+        // Codex chat is started: its panes and chips read as its task, not
+        // as the placeholder "an agent · task".
+        let (mut registry, _directory, mut request) = fixture();
+        request.prompt = "Add a regression test for the refresh race.\nThen run it".into();
+        let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+        assert_eq!(
+            registry.agent_labels().unwrap(),
+            vec![(
+                accepted.agent.id,
+                "Add a regression test for the refresh race.".into()
+            )]
+        );
     }
 
     #[test]
