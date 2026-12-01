@@ -48,7 +48,10 @@
 # what the person types as the page's title and report it to the server; the
 # person types a secret, reloads with F5 and types another, and the agent
 # reads its panes' titles with `cagents browser list` throughout. `requests`
-# then shows, as /seen, what the planted code reported.
+# then shows, as /seen, what the planted code reported. With LOAD_ANEW=back
+# and ADDRESS_POINT=X,Y and BACK_POINT=X,Y, where the address bar and the
+# Back button are, the person instead opens an
+# address there and goes back to the agent's page before typing again.
 # `serve` only starts the server and prints its address, for pages the
 # person opens. `stop` stops the server, which stops itself after 30 minutes
 # anyway.
@@ -245,10 +248,26 @@ person_types_across_reload() {
     evidence drive type Before-reload-4217 >/dev/null
     sleep 2
     evidence shot typed-before-reload >/dev/null
-    loads=$(requests_for /clipboard)
-    keys F5
-    reloaded() { [ "$(requests_for /clipboard)" -gt "$loads" ]; }
-    await reloaded || echo "agent-browser-scene: the page did not reload" >&2
+    if [ "${LOAD_ANEW:-reload}" = back ]; then
+        # An address in the address bar, then back to the agent's page.
+        loads=$(requests_for /typed)
+        evidence drive click "$ADDRESS_POINT" >/dev/null
+        sleep 0.5
+        keys ctrl+a
+        evidence drive type "$(page /typed)" >/dev/null
+        keys Return
+        reloaded() { [ "$(requests_for /typed)" -gt "$loads" ]; }
+        await reloaded || echo "agent-browser-scene: the address did not load" >&2
+        sleep 2
+        evidence shot typed-address >/dev/null
+        evidence drive click "${BACK_POINT:-Back}" >/dev/null
+        sleep 3
+    else
+        loads=$(requests_for /clipboard)
+        keys F5
+        reloaded() { [ "$(requests_for /clipboard)" -gt "$loads" ]; }
+        await reloaded || echo "agent-browser-scene: the page did not reload" >&2
+    fi
     in_fixture 'touch "$pages/drive-$1.reloaded"' "$2"
     sleep 3
     evidence shot reloaded >/dev/null
