@@ -342,10 +342,11 @@ pub(super) fn reconnect_selected_codex(host: &SharedHost) -> Result<(), String> 
 /// supplies exact run evidence, never authorize a resend, except of a run a
 /// confirmed update stopped before its provider started it, which goes back
 /// to its queue as the update's stop of its turns does, unless its
-/// conversation's retained helper was not adopted and so may already have it. With every earlier
-/// run settled, an agent whose pane records an unadopted in-place reopen from
-/// an earlier boot follows its pane, so that pane's view can open again; that
-/// repair is best effort and never holds back startup.
+/// conversation's retained helper was not adopted and so may already have
+/// it. With every earlier run settled, an agent whose pane records an
+/// unadopted in-place reopen from an earlier boot follows its pane, so that
+/// pane's view can open again; that repair is best effort and never holds
+/// back startup.
 fn settle_agents(host: &SharedHost, retained_runs: &super::model::Retained) -> Result<(), String> {
     let boot = host
         .lock()
