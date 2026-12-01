@@ -34,6 +34,12 @@ struct GatedAdapter {
     /// Whether the provider refuses a steer the actor sends it, as one
     /// reaching a turn the provider has not yet named is.
     refuses_steer: bool,
+    /// Whether the provider answers a steer only after receiving it, as
+    /// Codex answers `turn/steer`, and whether that answer refuses it.
+    defers_steer: Option<bool>,
+    /// A deferred steer the provider has yet to answer.
+    steer_pending: bool,
+    steer_outcome: Option<Result<(), String>>,
 }
 
 impl Adapter for GatedAdapter {
@@ -139,9 +145,16 @@ impl Adapter for GatedAdapter {
                 // An agent that takes messages mid-turn, as ACP's
                 // Antigravity does, and one that holds a steer in the
                 // person's queue until it admits it, as Claude does.
-                "steerable" | "steer-held" | "steer-refused" => {
+                "steerable"
+                | "steer-held"
+                | "steer-refused"
+                | "steer-deferred"
+                | "steer-deferred-refused" => {
                     self.steerable = model != "steer-held";
                     self.refuses_steer = model == "steer-refused";
+                    self.defers_steer = model
+                        .strip_prefix("steer-deferred")
+                        .map(|refused| !refused.is_empty());
                     vec![Event::Capabilities(chat::Capabilities {
                         compact: self.compact_supported,
                         steer: true,
@@ -208,11 +221,44 @@ impl Adapter for GatedAdapter {
     }
 
     fn courier_steers(&self) -> bool {
-        self.steerable
+        self.steerable && !self.steer_pending
+    }
+
+    fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+        let Some(_) = self.defers_steer else {
+            return self.command(command);
+        };
+        let Command::Prompt { text, .. } = command else {
+            return Err("unsupported fixture courier steer".into());
+        };
+        self.steer_pending = true;
+        Ok(Step {
+            writes: vec![json!({"courier_fixture_steer": text})],
+            ..Step::default()
+        })
+    }
+
+    fn courier_steer_pending(&self) -> bool {
+        self.steer_pending
+    }
+
+    fn take_courier_steer(&mut self) -> Option<Result<(), String>> {
+        self.steer_outcome.take()
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         if frame["courier_fixture_compaction"] == true {
+            return Ok(Step::default());
+        }
+        // The provider's answer, once the steer has reached it.
+        if let Some(text) = frame["courier_fixture_steer"].as_str() {
+            self.steer_pending = false;
+            self.steer_outcome = Some(if self.defers_steer == Some(true) {
+                Err("fixture refuses the steer it received".into())
+            } else {
+                self.observed.steered.lock().unwrap().push(text.into());
+                Ok(())
+            });
             return Ok(Step::default());
         }
         let text = frame["courier_fixture_prompt"]
@@ -292,6 +338,9 @@ impl RequestRaceFixture {
             compaction_pending: false,
             steerable: false,
             refuses_steer: false,
+            defers_steer: None,
+            steer_pending: false,
+            steer_outcome: None,
         };
         let mut initial = adapter.initialize().unwrap();
         // Follow real preflight. Its cfg(test) Store owns a unique private
@@ -855,4 +904,51 @@ fn courier_steers_no_turn_that_answers_a_correlated_run() {
     assert!(fixture.steered_texts().is_empty());
     assert_eq!(fixture.provider_write_count(), 0);
     fixture.close();
+}
+
+#[test]
+fn a_steer_the_provider_answers_later_is_delivered_only_once_it_is_taken() {
+    let mut fixture = RequestRaceFixture::new();
+    fixture.set_state("busy");
+    fixture.set_state("steer-deferred");
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    // The courier hears back only after the provider received the steer
+    // and said it took it.
+    fixture
+        .handle
+        .try_courier_prompt("into the turn".into(), CourierEntry::Steer)
+        .unwrap();
+    assert_eq!(fixture.steered_texts(), ["into the turn"]);
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+
+    // One it refuses on receipt is refused to the courier, quietly.
+    fixture.set_state("steer-deferred-refused");
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("refused".into(), CourierEntry::Steer),
+    );
+    assert_eq!(fixture.steered_texts(), ["into the turn"]);
+    let state = fixture.handle.snapshot(None).unwrap();
+    assert!(state.error.is_none(), "{:?}", state.error);
+    fixture.close();
+}
+
+#[test]
+fn a_steer_the_provider_exits_without_answering_is_unacknowledged_not_refused() {
+    // The provider reads the steer and exits before it answers.
+    let fixture = RequestRaceFixture::start(false, true, true);
+    fixture.set_state("busy");
+    fixture.set_state("steer-deferred");
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    let result = fixture
+        .handle
+        .try_courier_prompt("into the turn".into(), CourierEntry::Steer);
+    // It was written, so it may have been taken: the courier must not give
+    // it again, as it would after a refusal.
+    assert!(
+        matches!(&result, Err(Rejection::Unacknowledged(error)) if error.contains("closed")),
+        "{result:?}"
+    );
+    assert!(fixture.steered_texts().is_empty());
 }

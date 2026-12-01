@@ -508,12 +508,29 @@ pub trait Adapter: Send {
     fn compaction_pending(&self) -> bool {
         false
     }
-    /// Whether a message the courier steers into the running turn is taken
-    /// into it as it is sent, so that handing it over delivers it. Providers
-    /// that hold a steer in the person's queue until they admit it, or refuse
-    /// one after accepting it, keep the courier waiting for the turn to end.
+    /// Whether the courier may steer a message into the running turn now: the
+    /// provider either takes it into the turn as it is sent, or says whether
+    /// it took it (see [`Self::courier_steer_pending`]) before the courier
+    /// counts it delivered. Providers that hold a steer in the person's queue
+    /// until they admit it keep the courier waiting for the turn to end.
     fn courier_steers(&self) -> bool {
         false
+    }
+    /// Steers the courier's `command`, a steering [`Command::Prompt`], into
+    /// the running turn. Unlike the person's steer, a provider's refusal is
+    /// the courier's to act on, not the conversation's error.
+    fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+        self.command(command)
+    }
+    /// The provider has yet to answer whether it took the courier's steer;
+    /// [`Self::take_courier_steer`] gives the answer once it has.
+    fn courier_steer_pending(&self) -> bool {
+        false
+    }
+    /// The provider's answer to the courier's steer, once: taken, or refused
+    /// and why.
+    fn take_courier_steer(&mut self) -> Option<Result<(), String>> {
+        None
     }
     /// An earlier provider operation can still start work before this
     /// compaction. Recheck at dispatch, since the resident can look idle.
