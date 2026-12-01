@@ -374,13 +374,15 @@ fn numbers_appear_only_once_github_says_they_are_pull_requests() {
 #[test]
 fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere() {
     let facts = facts("/w/app");
-    let bare = |number, message: &[&str]| Reference::Bare {
+    let numbered_bare = |number, message: &[&str], numbered| Reference::Bare {
         number,
         message: message
             .iter()
             .map(|owner| RepoKeyOrd::from(&repo(owner)))
             .collect(),
+        numbered,
     };
+    let bare = |number, message: &[&str]| numbered_bare(number, message, false);
     let watched = watched(&[
         // A tool call named octo's #339, so the report's bare #339 is it.
         (
@@ -401,9 +403,17 @@ fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere(
             false,
         ),
         (bare(50, &[]), Relation::Mentioned, false),
+        // A message naming the chat's own #60 means it, though octo's #60
+        // was named elsewhere.
+        (
+            Reference::PullRequest(key("octo", 60)),
+            Relation::Mentioned,
+            false,
+        ),
+        (numbered_bare(60, &["me"], true), Relation::Mentioned, false),
     ]);
     let mut observed = BTreeMap::new();
-    for number in [339, 40, 41, 42, 50] {
+    for number in [339, 40, 41, 42, 50, 60] {
         observed.insert(
             key("me", number),
             observed_now(&listed(number, "x", "OPEN")),
@@ -426,7 +436,14 @@ fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere(
     listed.sort();
     assert_eq!(
         listed,
-        vec![("me", 41), ("me", 42), ("me", 50), ("octo", 339)]
+        vec![
+            ("me", 41),
+            ("me", 42),
+            ("me", 50),
+            ("me", 60),
+            ("octo", 60),
+            ("octo", 339)
+        ]
     );
 }
 

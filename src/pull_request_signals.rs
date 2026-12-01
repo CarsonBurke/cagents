@@ -32,8 +32,11 @@ pub enum Reference {
         number: u64,
         /// The first two repositories the message names, by `owner/repo#N`,
         /// a pull request's or issue's address or API path, or `gh -R`, as
-        /// [`scope::Scope`] reads them.
+        /// [`scope::Scope`] reads them; or, when `numbered`, the first two it
+        /// names number `N` in, which it then means whatever the rest of the
+        /// conversation named.
         message: Box<[RepoKeyOrd]>,
+        numbered: bool,
     },
     /// The pull request whose head is this branch.
     Branch {
@@ -270,22 +273,27 @@ pub fn prose(text: &str) -> Vec<Signal> {
         .iter()
         .any(|signal| matches!(signal.reference, Reference::Number(_)))
     {
-        // Only whether every repository the message names is the chat's
-        // own counts, which two that differ already answer.
-        let message: Box<[RepoKeyOrd]> = scope::Scope::of(text, false)
-            .repositories
-            .iter()
-            .take(2)
-            .filter_map(|(owner, name)| {
-                GitHubRepoKey::new("github.com", None, &**owner, &**name).ok()
-            })
-            .map(|repository| RepoKeyOrd::from(&repository))
-            .collect();
+        let scope = scope::Scope::of(text, false);
+        // Only whether every repository counted is the chat's own matters,
+        // which two that differ already answer.
+        let first_two = |repositories: &mut dyn Iterator<Item = &scope::Qualifier>| {
+            repositories
+                .filter_map(|(owner, name)| {
+                    GitHubRepoKey::new("github.com", None, &**owner, &**name).ok()
+                })
+                .map(|repository| RepoKeyOrd::from(&repository))
+                .take(2)
+                .collect::<Box<[RepoKeyOrd]>>()
+        };
+        let named = first_two(&mut scope.repositories.iter());
         for signal in &mut signals {
             if let Reference::Number(number) = signal.reference {
+                let numbering = first_two(&mut scope.numbering(number));
+                let numbered = !numbering.is_empty();
                 signal.reference = Reference::Bare {
                     number,
-                    message: message.clone(),
+                    message: if numbered { numbering } else { named.clone() },
+                    numbered,
                 };
             }
         }

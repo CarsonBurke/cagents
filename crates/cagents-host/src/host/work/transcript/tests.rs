@@ -19,6 +19,7 @@ fn bare(number: u64, message: &[RepoKeyOrd]) -> Reference {
     Reference::Bare {
         number,
         message: message.into(),
+        numbered: false,
     }
 }
 

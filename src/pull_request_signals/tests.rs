@@ -24,10 +24,18 @@ fn branch(repository: Option<(&str, &str)>, name: &str) -> Reference {
     }
 }
 
-/// A bare `#number` in prose whose message names `message`.
+/// A bare `#number` in prose whose message names `message`, none of them
+/// with this number.
 fn bare(number: u64, message: &[(&str, &str)]) -> Reference {
+    numbered_bare(number, message, false)
+}
+
+/// A bare `#number` in prose whose message names `message`, which name this
+/// number when `numbered`.
+fn numbered_bare(number: u64, message: &[(&str, &str)], numbered: bool) -> Reference {
     Reference::Bare {
         number,
+        numbered,
         message: message
             .iter()
             .map(|(owner, name)| RepoKeyOrd {
@@ -385,32 +393,45 @@ fn a_bare_number_in_prose_carries_the_repositories_its_message_names() {
     // The repositories a message names a number in, code included, or runs
     // `gh` against, say which repository its bare numbers mean; the first
     // two say whether any is another than the chat's.
-    for (text, number, message) in [
+    for (text, number, message, numbered) in [
         (
             "Merged `octo/stats#339`; #339 fixed it.",
             339,
             &[("octo", "stats")][..],
+            true,
         ),
         (
             "Ran `gh pr list -R me/app,` and #12 is open.",
             12,
             &[("me", "app")],
+            false,
         ),
         (
             "See https://github.com/other/x/issues/12 (#12).",
             12,
             &[("other", "x")],
+            true,
         ),
         (
             "c/d#1 and a/b#2, then e/f#3; #4 is ours.",
             4,
             &[("c", "d"), ("a", "b")],
+            false,
         ),
-        ("`ls -R src/app` lists #5.", 5, &[]),
+        (
+            "c/d#4 and a/b#2, then e/f#4; #4 is theirs.",
+            4,
+            &[("c", "d"), ("e", "f")],
+            true,
+        ),
+        ("`ls -R src/app` lists #5.", 5, &[], false),
     ] {
         let found = of(&prose(text));
         assert!(
-            found.contains(&(bare(number, message), Relation::Mentioned)),
+            found.contains(&(
+                numbered_bare(number, message, numbered),
+                Relation::Mentioned
+            )),
             "{text}: {found:?}"
         );
     }

@@ -1650,7 +1650,9 @@ fn resolve(
         },
         // A message pointing at another repository leaves its bare number
         // ambiguous, or means that repository's, which it names already.
-        Reference::Bare { number, message } => match repository {
+        Reference::Bare {
+            number, message, ..
+        } => match repository {
             Some(repository)
                 if message
                     .iter()
@@ -1715,9 +1717,10 @@ fn numbered_elsewhere(
 }
 
 /// Whether `reference` is a bare number in prose that means another
-/// repository's pull request, given what [`numbered_elsewhere`] found.
+/// repository's pull request, given what [`numbered_elsewhere`] found. One
+/// whose own message names it in a repository means that one.
 fn bare_elsewhere(reference: &Reference, elsewhere: &BTreeSet<u64>) -> bool {
-    matches!(reference, Reference::Bare { number, .. } if elsewhere.contains(number))
+    matches!(reference, Reference::Bare { number, numbered: false, .. } if elsewhere.contains(number))
 }
 
 /// Whether `named`, as a message or command names a repository, is `own`.

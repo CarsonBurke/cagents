@@ -158,8 +158,8 @@ the chat's work from cagents' own record of the chat, not from a transcript
 file. `host::work::items::tests` and `chat::runtime::store::unread::tests`
 check that reading.
 
-Mentioned pull requests are listed only once **Show mentioned pull requests**
-is on in Settings; it is off by default.
+Mentioned pull requests are listed only once the **Mentioned pull
+requests** setting is on; it is off by default.
 
 To see the list arrive late, set a [forge delay](#an-offline-github) of
 3 seconds right after preparing the fixture, before the project is opened, so
@@ -183,8 +183,8 @@ field = min((r for r in runs if "earch" in r["text"] or r["text"].strip() == "se
 print("{},{}".format(round(field["x"] + field["width"] / 2), round(field["y"] + field["height"] / 2)))')
 evidence drive click "$search" >/dev/null
 evidence drive type Mentioned >/dev/null
-evidence drive wait 'Show mentioned pull requests' --timeout 10 >/dev/null
-evidence drive click 'Show mentioned pull requests' >/dev/null
+evidence drive wait 'Mentioned pull requests' --timeout 10 >/dev/null
+evidence drive click 'Mentioned pull requests' >/dev/null
 # Settings are saved in the background.
 evidence env sh -c 'for _ in $(seq 10); do grep -qsx "show_mentioned_pull_requests = true" "$XDG_CONFIG_HOME"/cagents-development*/settings.toml && exit 0; sleep 1; done; exit 1'
 
