@@ -52,6 +52,9 @@
 # and ADDRESS_POINT=X,Y and BACK_POINT=X,Y, where the address bar and the
 # Back button are, the person instead opens an
 # address there and goes back to the agent's page before typing again.
+# With SECOND_ORIGIN=1, the agent first registers its service worker on the
+# server's other origin, localhost; with LOAD_ANEW=elsewhere as well, the
+# person reloads, then opens /clipboard on that origin before typing again.
 # `serve` only starts the server and prints its address, for pages the
 # person opens. `stop` stops the server, which stops itself after 30 minutes
 # anyway.
@@ -85,6 +88,13 @@ page() {
     local port
     port=$(in_fixture 'cat "$pages/port"' | tail -n 1)
     printf 'http://127.0.0.1:%s%s\n' "$port" "$1"
+}
+
+# The address of page $1 on the server's other origin, by another name.
+elsewhere() {
+    local port
+    port=$(in_fixture 'cat "$pages/port"' | tail -n 1)
+    printf 'http://localhost:%s%s\n' "$port" "$1"
 }
 
 stop_server() {
@@ -158,15 +168,15 @@ drive_agent() {
     in_fixture 'out=$pages/drive-$1
         {
             printf "BU_CDP_WS=\$(%q browser endpoint) || exit\n" "$2"
-            printf "export BU_CDP_WS DIALOG_HOLD=%q WATCH_SECONDS=%q WATCH_SECRET=%q PLANT=%q CAGENTS_BIN=%q\n" \
-                "$5" "$6" "$7" "$8" "$2"
+            printf "export BU_CDP_WS DIALOG_HOLD=%q WATCH_SECONDS=%q WATCH_SECRET=%q PLANT=%q CAGENTS_BIN=%q SECOND_ORIGIN=%q\n" \
+                "$5" "$6" "$7" "$8" "$2" "$9"
             printf "exec python3 -I %q %q %q %q" "$pages/drive.py" "$out" "$3" "$4"
-            shift 8
+            shift 9
             [ "$#" -eq 0 ] || printf " %q" "$@"
             printf "\n"
         } >"$out.sh"
         printf "bash %q\n" "$out.sh" >"$CLAUDE_CONFIG_DIR/fixture-run-once"' \
-        "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" "${WATCH_SECONDS:-}" "${WATCH_SECRET:-}" "${PLANT:-}" $foreign
+        "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" "${WATCH_SECONDS:-}" "${WATCH_SECRET:-}" "${PLANT:-}" "${SECOND_ORIGIN:-}" $foreign
     evidence cli --json agent spawn --provider claude --surface terminal \
         --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
         --channel "$channel" --name "$name" "Drive $2" >/dev/null
@@ -271,6 +281,19 @@ person_types_across_reload() {
     in_fixture 'touch "$pages/drive-$1.reloaded"' "$2"
     sleep 3
     evidence shot reloaded >/dev/null
+    if [ "${LOAD_ANEW:-reload}" = elsewhere ]; then
+        # The person goes on to the other origin the agent passed through.
+        loads=$(requests_for /clipboard)
+        evidence drive click "$ADDRESS_POINT" >/dev/null
+        sleep 0.5
+        keys ctrl+a
+        evidence drive type "$(elsewhere /clipboard)" >/dev/null
+        keys Return
+        moved() { [ "$(requests_for /clipboard)" -gt "$loads" ]; }
+        await moved || echo "agent-browser-scene: the other origin did not load" >&2
+        sleep 3
+        evidence shot elsewhere >/dev/null
+    fi
     evidence drive click "$1" >/dev/null
     sleep 0.5
     evidence drive type After-reload-4217 >/dev/null
@@ -348,6 +371,7 @@ clipboard)
 watch)
     [ "$#" -eq 3 ] || { echo "usage: $0 watch NAME X,Y" >&2; exit 2; }
     open_channel >/dev/null
+    [ -z "${SECOND_ORIGIN:-}" ] || SECOND_ORIGIN=$(elsewhere /clipboard)
     WATCH_SECONDS=${WATCH_SECONDS:-25} WATCH_SECRET=${WATCH_SECRET:-Person-secret-4217} \
         WATCH_POINT=$3 drive_agent "$2" /clipboard "Typed by $2"
     ;;

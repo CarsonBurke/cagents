@@ -587,11 +587,31 @@ pub fn handle(request: Option<Request>) {
         }
         Request::Ime { pane, ime } => input_method(pane, ime),
         Request::Paste { pane, id, text } => paste(pane, id, text),
-        Request::SetDriven { pane, driven } => with_host(|host| {
-            if let Some(state) = host.panes.get_mut(&pane) {
-                state.driven = driven && state.profile.is_some();
+        Request::SetDriven { pane, driven } => {
+            let changed = with_host(|host| {
+                let state = host.panes.get_mut(&pane)?;
+                let driven = driven && state.profile.is_some();
+                (state.driven != driven).then(|| state.driven = driven)
+            });
+            if changed.is_some() {
+                guard_workers(pane);
             }
-        }),
+        }
+    }
+}
+
+/// Has `pane`, if it runs in an agent's profile, load past every service
+/// worker while the person has it, so none the agent registered there, on
+/// any origin and at any time, sees what the person does; its agent's pages
+/// keep theirs.
+fn guard_workers(pane: PaneId) {
+    let guarded = with_host(|host| {
+        let state = host.panes.get(&pane)?;
+        state.profile.as_ref()?;
+        Some(!state.driven)
+    });
+    if let (Some(guarded), Some(browser)) = (guarded, browser_host(pane)) {
+        crate::devtools::bypass_workers(pane, &browser, guarded);
     }
 }
 
@@ -1750,6 +1770,10 @@ pub fn created(pane: PaneId, created: Browser) {
                 pane.0
             ),
         }
+    }
+    // Before its first page, which a popup the person opened loads at once.
+    if !driven(pane) {
+        guard_workers(pane);
     }
     if let (Some(url), Some(frame)) = (url, created.main_frame()) {
         frame.load_url(Some(&CefString::from(url.as_str())));

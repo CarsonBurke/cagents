@@ -256,6 +256,28 @@ fn run(pane: PaneId, mut steps: Vec<Step>, then: Then) {
     }
 }
 
+/// Has the pages of `pane` load past any service worker, or no longer. The
+/// pane's own DevTools session holds the setting, for its page's requests
+/// and the first load of each frame in it.
+pub fn bypass_workers(pane: PaneId, browser: &BrowserHost, bypass: bool) {
+    let Some(mut params) = dictionary_value_create() else {
+        return;
+    };
+    params.set_bool(Some(&CefString::from("bypass")), bypass.into());
+    let id = NEXT_FORGET.fetch_add(1, Ordering::Relaxed);
+    let sent = browser.execute_dev_tools_method(
+        id,
+        Some(&CefString::from("Network.setBypassServiceWorker")),
+        Some(&mut params),
+    );
+    if sent != id {
+        eprintln!(
+            "cagents-browser: pane {} could not set whether it loads past service workers",
+            pane.0
+        );
+    }
+}
+
 /// Does `then` in `pane`; a reload, past the cache.
 fn load(pane: PaneId, then: Then) {
     let Some(browser) = crate::host::browser(pane) else {
