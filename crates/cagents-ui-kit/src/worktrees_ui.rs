@@ -732,7 +732,7 @@ impl<'a> View<'a> {
             design::heading(project.name.as_str())
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
-            crate::ui_controls::fade_text(crate::ui_controls::display_path(&project.repository))
+            crate::ui_controls::fade_text(crate::ui_controls::display_path(project.folder()))
                 .edge(crate::ui_controls::FadeEdge::Start)
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .width(Length::Fill)
@@ -832,7 +832,7 @@ impl<'a> View<'a> {
                 popover_item(
                     Icon::CopyPath.handle(),
                     "Copy path",
-                    crate::ui_controls::display_path(&project.repository),
+                    crate::ui_controls::display_path(project.folder()),
                     command(ProjectCommand::CopyPath),
                 )
                 .into(),
@@ -1617,6 +1617,77 @@ mod tests {
             width,
             &[FILTER_ID, FILTER_TOGGLE_ID],
         )
+    }
+
+    /// #5703: a Git project's key is its common Git directory. Its heading
+    /// names the folder a person opened, and a bare repository, which has no
+    /// checkout, keeps its own path. The project menu's Copy path item names
+    /// the same [`SidebarProject::folder`]; this renders only the heading.
+    #[test]
+    fn a_project_is_shown_by_its_folder_not_its_git_directory() {
+        use cosmic::iced::advanced::{layout, mouse, widget::Tree};
+
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        // Git lists a bare repository itself as its first worktree.
+        for (key, first, folder) in [
+            ("/src/acme-api/.git", "/src/acme-api", "/src/acme-api"),
+            ("/src/mirror.git", "/src/mirror.git", "/src/mirror.git"),
+        ] {
+            let mut entity = project(
+                "acme-api",
+                vec![
+                    worktree(first, "main", 0),
+                    worktree("/src/acme-api-fix", "fix", 0),
+                ],
+            );
+            entity.repository = key.into();
+            assert_eq!(entity.folder(), std::path::Path::new(folder));
+            let projects = [entity];
+            let state = State::default();
+            let view = View {
+                state: &state,
+                projects: &projects,
+                editors: &[],
+                device: None,
+                current: None,
+                modal_open: false,
+                shortcuts: &shortcuts,
+            };
+            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut element = view.project_heading(&projects[0], true);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 2000.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                layout::Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let text: Vec<String> = nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .flat_map(|node| {
+                    let node = node.node();
+                    [node.label(), node.description(), node.value()]
+                })
+                .flatten()
+                .map(str::to_owned)
+                .collect();
+            assert!(
+                text.iter().any(|text| text.contains(folder)),
+                "{key}: {text:?}"
+            );
+            if key.ends_with("/.git") {
+                assert!(
+                    !text.iter().any(|text| text.contains(".git")),
+                    "{key}: {text:?}"
+                );
+            }
+        }
     }
 
     /// The checkouts' filter rests as a search button on the title's line,

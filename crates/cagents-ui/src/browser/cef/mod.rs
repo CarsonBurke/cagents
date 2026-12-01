@@ -37,8 +37,8 @@ use crate::{browser_agent::devtools::Notice, model::BrowserId};
 
 use super::{
     AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
-    BrowserRestoreState, DelegateRequest, DelegateRequestId, InputMethodState, PhysicalViewport,
-    SurfacePlacement,
+    BrowserRestoreState, DelegateRequest, DelegateRequestId, DocumentArrival, InputMethodState,
+    PhysicalViewport, SurfacePlacement,
     fallback::WaylandSubsurfaceFactory,
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
@@ -457,12 +457,15 @@ impl Client {
     }
 
     fn command(&mut self, index: usize, command: Command) {
+        let fresh = matches!(command, Command::FreshNavigate(_) | Command::FreshReload);
         match command {
             Command::WakeCoalesced => {
                 let coalesced = self.cards[index].mailbox.drain_coalesced();
                 self.apply_coalesced(index, coalesced);
             }
-            Command::Navigate(url) if url.as_str().len() > wire::MAX_ATTACHED_URL => {
+            Command::Navigate(url) | Command::FreshNavigate(url)
+                if url.as_str().len() > wire::MAX_ATTACHED_URL =>
+            {
                 self.cards[index]
                     .events
                     .semantic(BrowserEvent::Error(BrowserError::Host(format!(
@@ -470,7 +473,7 @@ impl Client {
                         wire::MAX_ATTACHED_URL / (1024 * 1024)
                     ))));
             }
-            Command::Navigate(url) => {
+            Command::Navigate(url) | Command::FreshNavigate(url) => {
                 let card = &mut self.cards[index];
                 if card.pane.is_none() {
                     card.restore
@@ -488,7 +491,7 @@ impl Client {
                 match address(&url) {
                     Ok((url, fds)) => {
                         if let (Some(pane), Some(host)) = (card.pane, &mut self.host) {
-                            host.send_with(Request::Navigate { pane, url }, fds);
+                            host.send_with(Request::Navigate { pane, url, fresh }, fds);
                         }
                     }
                     Err(error) => {
@@ -499,7 +502,9 @@ impl Client {
             }
             Command::Back => self.send(index, |pane| Request::Back { pane }),
             Command::Forward => self.send(index, |pane| Request::Forward { pane }),
-            Command::Reload => self.send(index, |pane| Request::Reload { pane }),
+            Command::Reload | Command::FreshReload => {
+                self.send(index, |pane| Request::Reload { pane, fresh })
+            }
             Command::Stop => self.send(index, |pane| Request::Stop { pane }),
             Command::Hibernate => self.hibernate(index),
             Command::Restore => self.restore(index),
@@ -854,6 +859,15 @@ impl Client {
             }
             Event::Title { title, .. } => {
                 card.events.semantic(BrowserEvent::TitleChanged(title));
+            }
+            Event::Document { arrival, .. } => {
+                let arrival = match arrival {
+                    wire::Arrival::Reload => DocumentArrival::Reload,
+                    wire::Arrival::Typed => DocumentArrival::Typed,
+                    wire::Arrival::History => DocumentArrival::History,
+                    wire::Arrival::Other => DocumentArrival::Other,
+                };
+                card.events.semantic(BrowserEvent::DocumentStarted(arrival));
             }
             Event::Loading { loading, .. } => {
                 let state = if loading { "Started" } else { "Complete" };

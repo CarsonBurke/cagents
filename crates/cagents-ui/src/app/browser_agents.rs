@@ -27,6 +27,8 @@
 use super::*;
 #[cfg(feature = "integrated-browser")]
 mod owners;
+#[cfg(feature = "integrated-browser")]
+use crate::browser::DocumentArrival;
 #[cfg(any(test, feature = "integrated-browser"))]
 use crate::{
     agent_execution::Lineage,
@@ -78,6 +80,19 @@ pub(super) struct State {
     /// one's.
     #[cfg(feature = "integrated-browser")]
     last_notice: u64,
+    /// Agent pages the window saw leave their agent's control, to the
+    /// person or by the agent ending, and that haven't loaded a new document
+    /// the person asked for since: code the agent ran in one may still run
+    /// there. Each holds how the document the person last asked for, by a
+    /// reload or an address, will arrive, which ends that code.
+    #[cfg(feature = "integrated-browser")]
+    lingering: HashMap<BrowserId, Option<DocumentArrival>>,
+    /// Pages taken from their agent that no longer warn: the span of their
+    /// history, first and last entry, that the person loaded since. Going
+    /// back or forward outside it may bring back a document the agent's code
+    /// still runs in, from the browser's cache, so the page warns again.
+    #[cfg(feature = "integrated-browser")]
+    clean: HashMap<BrowserId, (usize, usize)>,
     /// Whose browser sessions the window knows for certain, from this run's
     /// model or a record an earlier run saved.
     #[cfg(feature = "integrated-browser")]
@@ -112,6 +127,9 @@ struct Notice {
     text: String,
     /// Its number, as [`State::last_notice`] gave it.
     number: u64,
+    /// It says the person took the page over, which the warning about the
+    /// agent's code then begins with.
+    took_over: bool,
 }
 
 impl State {
@@ -878,6 +896,8 @@ impl Cagents {
             });
             #[cfg(feature = "integrated-browser")]
             self.remember_agents_browsers(&agents);
+            #[cfg(feature = "integrated-browser")]
+            self.settle_lingering(&agents);
             self.browser_agents.seen = agents;
             #[cfg(feature = "integrated-browser")]
             if self.reopen_agent_pages() | self.settle_driven_browsers() {
@@ -1133,8 +1153,8 @@ impl Cagents {
                     && control == BrowserControl::Person
                     && let Some(agent) = self.browser_agent(browser)
                 {
-                    let notice = format!("You took over from {}", agent.name);
-                    return self.show_notice(browser, notice);
+                    let notice = format!("You took over from {}.", agent.name);
+                    return self.show_notice_of(browser, notice, true);
                 }
                 #[cfg(not(feature = "integrated-browser"))]
                 let _ = pressed;
@@ -1191,11 +1211,28 @@ impl Cagents {
     /// longer, so a page that repeats what was refused adds nothing.
     #[cfg(feature = "integrated-browser")]
     pub(super) fn show_notice(&mut self, browser: BrowserId, text: String) -> Task<Message> {
+        self.show_notice_of(browser, text, false)
+    }
+
+    /// [`Self::show_notice`], saying the person took the page over when
+    /// `took_over`.
+    #[cfg(feature = "integrated-browser")]
+    fn show_notice_of(
+        &mut self,
+        browser: BrowserId,
+        text: String,
+        took_over: bool,
+    ) -> Task<Message> {
         self.browser_agents.last_notice += 1;
         let number = self.browser_agents.last_notice;
-        self.browser_agents
-            .notices
-            .insert(browser, Notice { text, number });
+        self.browser_agents.notices.insert(
+            browser,
+            Notice {
+                text,
+                number,
+                took_over,
+            },
+        );
         cosmic::task::future(async move {
             tokio::time::sleep(NOTICE).await;
             Message::BrowserAgent(Action::NoticeExpired { browser, number })
@@ -1285,18 +1322,232 @@ impl Cagents {
         cosmic::task::message(Message::LifecycleSweep)
     }
 
-    /// The notice under browser pane `browser`'s toolbar, while one shows.
+    /// Marks each agent page that has left its agent's control since the
+    /// window last looked, given `agents`, the model's list now: the agent's
+    /// code may run on in it. A page back in its agent's control, or gone,
+    /// is no longer marked. A page that had already left when the window
+    /// first saw it was loaded anew in this run, and isn't marked, unless
+    /// it opened as a popup beside one that is.
     #[cfg(feature = "integrated-browser")]
-    pub(super) fn browser_agent_notice<'a>(
+    fn settle_lingering(&mut self, agents: &[BrowserAgent]) {
+        let state = &mut self.browser_agents;
+        let seen = &state.seen;
+        for agent in agents {
+            let was_driven = seen.iter().any(|before| {
+                before.browser == agent.browser && before.control == BrowserControl::Agent
+            });
+            match agent.control {
+                BrowserControl::Agent => {
+                    state.lingering.remove(&agent.browser);
+                    state.clean.remove(&agent.browser);
+                }
+                BrowserControl::Person | BrowserControl::Ended if was_driven => {
+                    state.lingering.entry(agent.browser).or_insert(None);
+                    state.clean.remove(&agent.browser);
+                }
+                BrowserControl::Person | BrowserControl::Ended => {}
+            }
+        }
+        let open: HashSet<BrowserId> = self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open())
+            .filter_map(|card| match &card.kind {
+                CardKind::Browser(session) => Some(session.id),
+                _ => None,
+            })
+            .collect();
+        let kept = |browser: &BrowserId| {
+            open.contains(browser) && agents.iter().any(|agent| agent.browser == *browser)
+        };
+        state.lingering.retain(|browser, _| kept(browser));
+        state.clean.retain(|browser, _| kept(browser));
+        // A page opens as the person's only as a popup of a page the person
+        // has. One that opens beside a page that warns may be the warning
+        // page's, whose code can reach into it, so it warns too.
+        let warning: HashSet<Lineage> = agents
+            .iter()
+            .filter(|agent| state.lingering.contains_key(&agent.browser))
+            .map(|agent| agent.lineage)
+            .collect();
+        for agent in agents {
+            let new = !seen.iter().any(|before| before.browser == agent.browser);
+            if new && agent.control != BrowserControl::Agent && warning.contains(&agent.lineage) {
+                state.lingering.entry(agent.browser).or_insert(None);
+            }
+        }
+    }
+
+    /// Browser pane `card` is at entry `current` of its history now: outside
+    /// what the person loaded since its warning ended, it warns again.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn browser_history_moved(&mut self, card: CardId, current: usize) {
+        let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
+            return;
+        };
+        let browser = session.id;
+        if let Some(&(first, last)) = self.browser_agents.clean.get(&browser)
+            && !(first..=last).contains(&current)
+        {
+            self.browser_agents.clean.remove(&browser);
+            self.browser_agents.lingering.insert(browser, None);
+        }
+    }
+
+    /// Whether page `browser` carries the warning about its agent's code:
+    /// while the window asks to take it over, so the row is in place before
+    /// the page moves under the person's pointer, and once it left the
+    /// agent's control until a load the person asked for.
+    #[cfg(feature = "integrated-browser")]
+    fn warns_of_agent_code(&self, browser: BrowserId) -> bool {
+        self.browser_agents.lingering.contains_key(&browser)
+            || (self.browser_agents.requested.get(&browser) == Some(&BrowserControl::Person)
+                && self
+                    .browser_agent(browser)
+                    .is_some_and(|agent| agent.control == BrowserControl::Agent))
+    }
+
+    /// The rows under browser pane `browser`'s toolbar, in card `card`: the
+    /// latest notice, and the warning about its agent's code, which takes
+    /// in the notice that the person took the page over.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn browser_agent_notices<'a>(
         &'a self,
+        card: CardId,
         browser: BrowserId,
-    ) -> Option<Element<'a, Message>> {
-        let notice = self.browser_agents.notices.get(&browser)?;
-        Some(
-            widget::container(design::caption(notice.text.as_str()))
-                .padding([space::XXS, space::S])
+    ) -> Vec<Element<'a, Message>> {
+        let notice = self.browser_agents.notices.get(&browser);
+        let warning = self.agent_code_warning(card, browser);
+        let mut rows = Vec::new();
+        if let Some(notice) = notice.filter(|notice| !(notice.took_over && warning.is_some())) {
+            rows.push(
+                widget::container(design::caption(notice.text.as_str()))
+                    .padding([space::XXS, space::S])
+                    .into(),
+            );
+        }
+        if let Some(warning) = warning {
+            let text = match notice.filter(|notice| notice.took_over) {
+                Some(notice) => format!("{} {warning}", notice.text),
+                None => warning,
+            };
+            let icon = widget::icon(Icon::Warning.handle())
+                .size(design::ROW_ICON_SIZE)
+                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+                    iced::widget::svg::Style {
+                        color: Some(design::warning_color(theme)),
+                    }
+                })));
+            rows.push(
+                widget::container(
+                    widget::row::with_children(vec![
+                        icon.into(),
+                        design::body(text).width(Length::Fill).into(),
+                        crate::ui_controls::button::secondary("Reload page")
+                            .id(card_control_id(card, "browser.reload-agent-code"))
+                            .name("Reload this page")
+                            .on_press(Message::BrowserReload(card))
+                            .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(space::S),
+                )
+                .padding([space::XS, space::S])
                 .into(),
-        )
+            );
+        }
+        rows
+    }
+
+    /// What browser pane `card`, showing page `browser`, says about code
+    /// its agent ran there, while it may still run: see
+    /// [`Self::warns_of_agent_code`].
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn agent_code_warning(&self, card: CardId, browser: BrowserId) -> Option<String> {
+        if !self.warns_of_agent_code(browser) || self.browser_agent_unsupported(card) {
+            return None;
+        }
+        let agent = self.browser_agent(browser)?;
+        let name = &agent.name;
+        Some(match agent.control {
+            BrowserControl::Ended => format!(
+                "{name} has finished, but code it ran on this page may still be running and could see what you type. Reload before entering anything private."
+            ),
+            BrowserControl::Agent | BrowserControl::Person => format!(
+                "Code {name} ran on this page may still be running and could see what you type. Reload before entering anything private."
+            ),
+        })
+    }
+
+    /// Loads in browser pane `card` what the person asked for with `load`,
+    /// a reload or an address: freshly, forgetting what its agent may have
+    /// left for it, on a page that warns of its agent's code. That warning
+    /// ends when the new document arrives as `arrival`. A load the window
+    /// couldn't ask for leaves it.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn person_load(
+        &mut self,
+        card: CardId,
+        arrival: DocumentArrival,
+        plain: impl FnOnce(&crate::browser::BrowserHandle) -> Result<(), crate::browser::BrowserError>,
+        fresh: impl FnOnce(&crate::browser::BrowserHandle) -> Result<(), crate::browser::BrowserError>,
+    ) -> Task<Message> {
+        let lingering = match self.card_state(card).map(|card| &card.kind) {
+            Some(CardKind::Browser(session)) => self
+                .browser_agents
+                .lingering
+                .contains_key(&session.id)
+                .then_some(session.id),
+            _ => None,
+        };
+        let Some(browser) = lingering else {
+            return super::browser_command(&self.cards, card, plain, &mut self.status);
+        };
+        let Some(CardRuntime::Browser(runtime)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        match fresh(&runtime.handle) {
+            Ok(()) => {
+                self.browser_agents.lingering.insert(browser, Some(arrival));
+            }
+            Err(error) => {
+                tracing::warn!(?card, %error, "browser command failed");
+                self.status = Some(TransientNotice::error(
+                    "A browser operation failed".to_owned(),
+                ));
+            }
+        }
+        Task::none()
+    }
+
+    /// Browser pane `card` began loading a document that came as `arrival`:
+    /// the one the person asked for ends the warning about its agent's code.
+    /// Its history then says whether it went back or forward out of what
+    /// the person loaded: see [`Self::browser_history_moved`].
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn browser_document_started(&mut self, card: CardId, arrival: DocumentArrival) {
+        let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
+            return;
+        };
+        let (browser, at) = (session.id, session.history_index);
+        let state = &mut self.browser_agents;
+        // The entry the document takes: a reload keeps its own, and back
+        // or forward lands where the history will say.
+        let entry = match arrival {
+            DocumentArrival::Reload => at,
+            DocumentArrival::Typed | DocumentArrival::Other => at + 1,
+            DocumentArrival::History => return,
+        };
+        if state.lingering.get(&browser) == Some(&Some(arrival)) {
+            state.lingering.remove(&browser);
+            state.clean.insert(browser, (entry, entry));
+        } else if let Some((first, last)) = state.clean.get_mut(&browser)
+            && (*first..=*last).contains(&at)
+        {
+            // A new entry from a clean one drops those after it.
+            *last = entry;
+        }
     }
 
     /// The indicator for an agent's browser pane, beside its address bar.

@@ -2448,8 +2448,7 @@ const CHOOSER_FOLDER_ID: &str = "device.project-chooser.folder";
 fn project_name(key: &Path, path: &Path, kind: ProjectKind) -> String {
     let named = match kind {
         ProjectKind::Folder => key,
-        _ if key.file_name().is_some_and(|name| name == ".git") => key.parent().unwrap_or(key),
-        _ => key,
+        _ => crate::workspace_model::primary_checkout(key),
     };
     named
         .file_name()

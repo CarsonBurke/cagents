@@ -1070,6 +1070,8 @@ impl LocalHandle {
                     pending: VecDeque::new(),
                     first_model_reply: None,
                     courier_reply: None,
+                    output_read: false,
+                    stdout_reserve: None,
                     offset: 0,
                     queued: 0,
                     stderr: VecDeque::new(),
@@ -1157,6 +1159,15 @@ impl LocalHandle {
                 let cancelled = actor.stop.load(Ordering::Acquire);
                 draining.store(true, Ordering::Release);
                 let unexpected_loss = result.is_err() && !cancelled;
+                // Only a run that ended in order left its output consistent,
+                // and only a courier still waiting needs what followed it.
+                // Anything else lets go of the pipe, so a provider that keeps
+                // writing as it closes is not held up by an unread reader.
+                let read_late_output =
+                    result.is_ok() && actor.courier_reply.is_some() && !actor.output_read;
+                if !read_late_output {
+                    actor.stdout_reserve = None;
+                }
                 let preserve_holder = actor
                     .native_holder
                     .as_ref()
@@ -1259,6 +1270,19 @@ impl LocalHandle {
                 } else {
                     true
                 };
+                let closed = had_provider
+                    && direct_closed
+                    && native_closed
+                    && !preserve_holder
+                    && !shared_websocket;
+                // A provider cagents closed may have started the courier's
+                // message just before it went: what it wrote last says, and
+                // applying it answers the courier as any frame would. Applied
+                // before the exit's cleanup, which then covers it too.
+                if read_late_output && closed {
+                    actor.read_remaining_output();
+                }
+                actor.stdout_reserve = None;
                 #[cfg(target_os = "linux")]
                 let deferred_native_exit = (preserve_holder || !native_closed)
                     && !actor.stop.load(Ordering::Acquire)
@@ -1305,11 +1329,29 @@ impl LocalHandle {
                         actor.adapter.recovery_queue().map(Arc::from);
                 }
                 if let Some(reply) = actor.courier_reply.take() {
-                    // The steer was written, so the provider may have taken
-                    // it: a message reaches a conversation at most once.
-                    let _ = reply.send(Err(Rejection::Unacknowledged(
-                        "The provider closed before it said whether it took the message".into(),
-                    )));
+                    let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
+                        Err(
+                            if closed
+                                && actor.output_read
+                                && actor.adapter.courier_steer_unrun_at_close()
+                            {
+                                // The provider is gone and said everything
+                                // it did: it never started the message.
+                                Rejection::Refused(
+                                    "The provider closed before it started the message".into(),
+                                )
+                            } else {
+                                // The steer was written, so the provider may
+                                // have taken it: a message reaches a
+                                // conversation at most once.
+                                Rejection::Unacknowledged(
+                                    "The provider closed before it said whether it took the message"
+                                        .into(),
+                                )
+                            },
+                        )
+                    });
+                    let _ = reply.send(outcome);
                 }
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
@@ -3188,6 +3230,10 @@ struct QueuedWrite {
     expendable: bool,
 }
 
+/// How long a closed provider's output is read for after it exits, for
+/// whatever it wrote last.
+const REMAINING_OUTPUT_WAIT: Duration = Duration::from_secs(1);
+
 fn nonblocking(fd: &impl AsRawFd) -> Result<(), String> {
     let raw = fd.as_raw_fd();
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
@@ -3243,6 +3289,12 @@ struct Actor {
     first_model_reply: Option<CommandReply>,
     /// The courier waiting to hear whether the provider took its steer.
     courier_reply: Option<CommandReply>,
+    /// The provider's output ended and every frame of it was read, so it
+    /// said all it will.
+    output_read: bool,
+    /// The provider's stdout, kept past the read loop so that what a
+    /// provider cagents closes wrote last can still be read.
+    stdout_reserve: Option<std::fs::File>,
     offset: usize,
     queued: usize,
     stderr: VecDeque<u8>,
@@ -3655,6 +3707,10 @@ impl Actor {
         nonblocking(&stdin)?;
         nonblocking(&stdout)?;
         nonblocking(&stderr)?;
+        self.stdout_reserve = std::os::fd::AsFd::as_fd(&stdout)
+            .try_clone_to_owned()
+            .ok()
+            .map(std::fs::File::from);
         self.step(initial)?;
         let mut stdout_eof = false;
         let mut stderr_eof = false;
@@ -3675,8 +3731,11 @@ impl Actor {
                 if closing.is_none() {
                     closing = Some(Instant::now());
                 }
+                // A provider that holds only a courier message, for a turn
+                // it has yet to start, is closed as it is: no turn to stop.
+                let courier_only = self.adapter.busy_only_for_courier();
                 let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-                if busy && !interrupt_sent && self.pending.is_empty() {
+                if busy && !courier_only && !interrupt_sent && self.pending.is_empty() {
                     match self.adapter.command(Command::Interrupt) {
                         Ok(step) => {
                             // A provider that names a turn only once it has
@@ -3695,7 +3754,7 @@ impl Actor {
                 // settles the turn, but only that acknowledgement says whether
                 // it was cancelled. Returning before it drops the outcome.
                 let settled = self.pending.is_empty()
-                    && !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+                    && (courier_only || !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy);
                 if settled && !self.adapter.outcome_pending() {
                     return Ok(());
                 }
@@ -3836,6 +3895,7 @@ impl Actor {
                         &last_ignored,
                     ));
                 }
+                self.output_read = true;
                 if let Some(status) = self
                     .child
                     .as_mut()
@@ -4674,6 +4734,65 @@ impl Actor {
             (self.notify)(Update::Observed { generation });
         }
     }
+    /// Reads what an exited provider wrote after the read loop ended, up to
+    /// its end, and applies its frames. `output_read` once the end is
+    /// reached and every frame was applied; a process the provider left
+    /// holding the pipe keeps it unread past [`REMAINING_OUTPUT_WAIT`].
+    fn read_remaining_output(&mut self) {
+        use std::io::Read;
+        let Some(mut stdout) = self.stdout_reserve.take() else {
+            return;
+        };
+        let deadline = Instant::now() + REMAINING_OUTPUT_WAIT;
+        let mut buffer = [0u8; 64 * 1024];
+        let ended = loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) => break true,
+                Ok(read) if self.output.len() + read <= FRAME_LIMIT => {
+                    self.output.extend_from_slice(&buffer[..read]);
+                }
+                Ok(_) => break false,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break false,
+            }
+        };
+        let output = std::mem::take(&mut self.output);
+        self.scanned = 0;
+        let mut lines = output.split(|byte| *byte == b'\n').peekable();
+        let mut applied = true;
+        while let Some(line) = lines.next() {
+            if lines.peek().is_none() {
+                // What follows the last newline is an unfinished frame.
+                applied &= line.is_empty();
+                break;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(frame) = serde_json::from_slice(line) else {
+                continue;
+            };
+            match self.adapter.receive(frame) {
+                Ok(step) => {
+                    if self.provider_step(step).is_err() {
+                        applied = false;
+                    }
+                }
+                Err(_) => {
+                    applied = false;
+                    break;
+                }
+            }
+        }
+        self.output_read = ended && applied;
+    }
+
     fn provider_step(&mut self, step: Step) -> Result<(), String> {
         // An account report is not output of this conversation, so it does
         // not mark an offscreen pane as having something new to read.
@@ -5265,13 +5384,13 @@ impl Actor {
             // The courier stopped waiting, so it counts the message delivered.
             if let Err(error) = outcome {
                 tracing::warn!(
-                    %error,
+                    ?error,
                     "the provider refused a courier steer after the courier stopped waiting"
                 );
             }
             return None;
         };
-        Some((reply, outcome.map_err(Rejection::Refused)))
+        Some((reply, outcome))
     }
     /// Whether the courier may steer messages into the running turn: the
     /// snapshot allows it, the provider takes them into this turn, the turn

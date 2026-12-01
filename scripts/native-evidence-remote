@@ -66,10 +66,12 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   --integrated builds the UI with the embedded browser, on
                   HOST, as it does for both sides of a pair. --cef also builds
                   the CEF browser host there, and the side runs CEF panes.
-  shot NAME [--lossless]
+  shot NAME [--lossless] [--notification]
                   Capture on HOST and bring back shots/SIDE-NAME.webp;
-                  --lossless keeps every pixel. Exits 4 when that shot was
-                  edited here and so kept; the capture is in raw/.
+                  --lossless keeps every pixel, and --notification draws the
+                  last notification waited for, or the newest, over the app. Exits 4 when
+                  that shot was edited here and so kept; the capture is in
+                  raw/.
   fetch           Bring back every shot and the manifest. The host's copies
                   go to DIR/raw/; a shot in DIR/shots/ edited since it was
                   brought back is kept, never overwritten.
@@ -77,7 +79,7 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
   clean           Remove the task's session, checkouts, refs and directory
                   from HOST; the shots here are kept.
   start, relaunch, open-window, stop, status, cli, env, drive, nested,
-  save-seed, seed
+  notification, save-seed, seed
                   As in native-evidence, run on HOST. In cli and env
                   arguments, {fixture} stands for the fixture's root there.
 
@@ -740,7 +742,7 @@ case $command in
             :
         '
         ;;
-    start | relaunch | open-window | stop | status | cli | env | drive | nested | save-seed | seed) forward "$command" "$@" ;;
+    start | relaunch | open-window | stop | status | cli | env | drive | nested | notification | save-seed | seed) forward "$command" "$@" ;;
     *) usage >&2; exit 2 ;;
 esac
 exit

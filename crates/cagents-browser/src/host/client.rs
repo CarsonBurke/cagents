@@ -340,6 +340,33 @@ wrap_load_handler! {
                 send_history(pane, &browser);
             }
         }
+
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            transition_type: TransitionType,
+        ) {
+            if frame.is_some_and(|frame| frame.is_main() == 1) {
+                let arrival = arrival(transition_type);
+                host::send(Event::Document { pane: self.pane.0, arrival }, Vec::new());
+            }
+        }
+    }
+}
+
+/// How a main frame's new document came, from the navigation's transition.
+/// Back and forward are neither a reload nor a typed address, though they
+/// repeat one.
+fn arrival(transition: TransitionType) -> wire::Arrival {
+    let raw = transition.get_raw();
+    if raw & TransitionType::FORWARD_BACK_FLAG.get_raw() != 0 {
+        return wire::Arrival::History;
+    }
+    match raw & TransitionType::SOURCE_MASK.get_raw() {
+        core if core == TransitionType::RELOAD.get_raw() => wire::Arrival::Reload,
+        core if core == TransitionType::EXPLICIT.get_raw() => wire::Arrival::Typed,
+        _ => wire::Arrival::Other,
     }
 }
 

@@ -2840,8 +2840,10 @@ impl Adapter for Codex {
             .any(|pending| matches!(pending, Pending::CourierSteer { .. }))
     }
 
-    fn take_courier_steer(&mut self) -> Option<Result<(), String>> {
-        self.courier_steer.take()
+    fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
+        self.courier_steer
+            .take()
+            .map(|outcome| outcome.map_err(crate::chat::runtime::Rejection::Refused))
     }
 
     fn compaction_admission_pending(&self) -> bool {

@@ -338,6 +338,7 @@ mod tests {
                 Request::Navigate {
                     pane: wire::PaneId(1),
                     url: "a".repeat(wire::MAX_MESSAGE),
+                    fresh: false,
                 },
                 Vec::new(),
             ),

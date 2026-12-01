@@ -527,10 +527,23 @@ pub trait Adapter: Send {
     fn courier_steer_pending(&self) -> bool {
         false
     }
-    /// The provider's answer to the courier's steer, once: taken, or refused
-    /// and why.
-    fn take_courier_steer(&mut self) -> Option<Result<(), String>> {
+    /// The provider's answer to the courier's steer, once: taken, refused
+    /// and why, or let go of in a way that leaves unknown whether it ran.
+    fn take_courier_steer(&mut self) -> Option<Result<(), super::runtime::Rejection>> {
         None
+    }
+    /// Whether the courier's steer, still unanswered when the provider's
+    /// output ended and it exited, never ran: Claude Code drops what it has
+    /// yet to start as it closes, and says when it starts one.
+    fn courier_steer_unrun_at_close(&self) -> bool {
+        false
+    }
+    /// Whether the conversation is busy only because the provider holds a
+    /// courier message to start a turn of its own, the one it was meant for
+    /// having ended. Closing need not wait for that turn, nor stop it: the
+    /// message is answered as the provider closes.
+    fn busy_only_for_courier(&self) -> bool {
+        false
     }
     /// An earlier provider operation can still start work before this
     /// compaction. Recheck at dispatch, since the resident can look idle.

@@ -81,8 +81,8 @@ pub fn navigation_allowed(url: &str, main_frame: bool, current: Option<&str>) ->
 }
 
 /// The web origin of the page at `url`: that of a `blob:` page is the
-/// origin that made it.
-fn page_origin(url: &str) -> Option<String> {
+/// origin that made it. `None` for a page with no web origin.
+pub fn page_origin(url: &str) -> Option<String> {
     match url.split_once(':') {
         Some((scheme, inner)) if scheme.eq_ignore_ascii_case("blob") => web_origin(inner),
         _ => web_origin(url),

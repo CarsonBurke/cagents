@@ -894,6 +894,26 @@ impl SidebarProject {
         self
     }
 
+    /// The folder a person knows this project by, to show and copy in place
+    /// of its key, which for a Git project is its common Git directory.
+    ///
+    /// An ordinary checkout's key ends in `.git` and names its folder; see
+    /// [`crate::workspace_model::primary_checkout`]. A submodule's or a
+    /// `--separate-git-dir` checkout's key is a Git directory kept elsewhere,
+    /// which names none of its rows, so the main checkout is the first row,
+    /// as `git worktree list` names it first. A bare repository lists itself
+    /// there, and a folder, or a project whose rows aren't read yet, is its
+    /// own key.
+    pub fn folder(&self) -> &Path {
+        let checkout = crate::workspace_model::primary_checkout(&self.repository);
+        if self.kind == ProjectKind::Folder || checkout != self.repository {
+            return checkout;
+        }
+        self.worktrees
+            .first()
+            .map_or(checkout, |worktree| worktree.path.as_path())
+    }
+
     /// The folder browser reuses the existing directory binding key without
     /// manufacturing a Git worktree row or durable WorktreeState.
     pub fn folder_key(&self) -> Option<ActiveWorktreeKey> {
@@ -7741,7 +7761,7 @@ fn project_identity_row(
     let tip: Cow<'static, str> = if compact {
         Cow::Owned(chrome.compact_open_name.to_string())
     } else {
-        Cow::Owned(project.repository.display().to_string())
+        Cow::Owned(project.folder().display().to_string())
     };
     grid.mount(crate::interaction::tooltip(control, tip))
 }
@@ -8492,9 +8512,7 @@ fn project_view<'a>(
 }
 
 pub fn is_primary_worktree(repository: &Path, worktree: &Path) -> bool {
-    repository == worktree
-        || (repository.file_name().is_some_and(|name| name == ".git")
-            && repository.parent() == Some(worktree))
+    crate::workspace_model::primary_checkout(repository) == worktree
 }
 
 /// Stable identity independent of process hashes, theme, load order, and IDs.

@@ -48,6 +48,12 @@ struct GatedAdapter {
     /// it refuses it.
     held_answer: Option<bool>,
     steer_outcome: Option<Result<(), String>>,
+    /// Whether the provider, like Claude Code, drops at close a steer it has
+    /// yet to answer, having never started it.
+    unrun_at_close: bool,
+    /// The turn ended before taking the steer, which the provider holds to
+    /// start a turn of its own: busy, with no turn a Stop could end.
+    awaiting_courier: bool,
 }
 
 impl Adapter for GatedAdapter {
@@ -108,6 +114,8 @@ impl Adapter for GatedAdapter {
             {
                 vec![Event::RequestResolved { id: request_id }]
             }
+            // No turn runs to be stopped.
+            Command::Interrupt if self.awaiting_courier => Vec::new(),
             Command::Interrupt => vec![
                 Event::Status {
                     busy: false,
@@ -135,6 +143,10 @@ impl Adapter for GatedAdapter {
                     });
                 }
                 "waiting" => vec![Event::Waiting(true)],
+                "courier-awaited" => {
+                    self.awaiting_courier = true;
+                    Vec::new()
+                }
                 // A turn that answers a correlated run, such as a delegated
                 // agent's prompt.
                 "correlated" => vec![Event::Execution {
@@ -264,8 +276,18 @@ impl Adapter for GatedAdapter {
         self.steer_pending
     }
 
-    fn take_courier_steer(&mut self) -> Option<Result<(), String>> {
-        self.steer_outcome.take()
+    fn take_courier_steer(&mut self) -> Option<Result<(), Rejection>> {
+        self.steer_outcome
+            .take()
+            .map(|outcome| outcome.map_err(Rejection::Refused))
+    }
+
+    fn courier_steer_unrun_at_close(&self) -> bool {
+        self.unrun_at_close && self.steer_pending
+    }
+
+    fn busy_only_for_courier(&self) -> bool {
+        self.awaiting_courier && self.steer_pending
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
@@ -314,6 +336,15 @@ impl GatedAdapter {
     }
 }
 
+/// What [`RequestRaceFixture::holding_steer`] writes of the steer it holds
+/// as cagents closes it.
+#[derive(Clone, Copy, Debug)]
+pub enum AtClose {
+    Holds,
+    Starts,
+    Cut,
+}
+
 /// Reusable by the HOST mailbox fixture. The fixture owns only its own
 /// request/idle-command workers; callers must retain their mailbox worker.
 pub struct RequestRaceFixture {
@@ -343,7 +374,98 @@ impl RequestRaceFixture {
         Self::start(false, false, false)
     }
 
+    /// A provider that, like Claude Code, drops at close a steer it has not
+    /// started, and exits on reading the courier's steer: having started it
+    /// first when `starts_it`, as a close that races the start does.
+    pub fn closing_at_steer(starts_it: bool) -> Self {
+        let script = r#"while IFS= read -r line; do
+            case $line in *courier_fixture_steer*)
+                [ "$1" = start ] && printf '%s\n' "$line"
+                exit 0
+            esac
+            printf '%s\n' "$line"
+        done"#;
+        let arguments = ["-c", script, "sh", if starts_it { "start" } else { "hold" }];
+        Self::launch(
+            false,
+            true,
+            "/bin/sh",
+            arguments.map(Into::into).into(),
+            true,
+        )
+    }
+
+    /// A provider that, like Claude Code, holds the courier's steer for
+    /// its turn's next step, and drops it unstarted when cagents closes the
+    /// conversation. As the close reaches it, it says it started the steer
+    /// for [`AtClose::Starts`], or only begins to for [`AtClose::Cut`].
+    pub fn holding_steer(at_close: AtClose) -> Self {
+        // Closing ends its input, then signals it.
+        let script = r#"held=
+            close() {
+                if [ -n "$held" ]; then
+                    case $1 in
+                        start) printf '%s\n' "$held" ;;
+                        cut) printf '%s' "$held" ;;
+                    esac
+                fi
+                exit 0
+            }
+            trap 'close "$1"' TERM
+            while IFS= read -r line; do
+                case $line in
+                    *courier_fixture_steer*) held=$line ;;
+                    *) printf '%s\n' "$line" ;;
+                esac
+            done
+            close "$1""#;
+        let arguments = [
+            "-c",
+            script,
+            "bash",
+            match at_close {
+                AtClose::Holds => "hold",
+                AtClose::Starts => "start",
+                AtClose::Cut => "cut",
+            },
+        ];
+        Self::launch(
+            false,
+            true,
+            "/bin/bash",
+            arguments.map(Into::into).into(),
+            true,
+        )
+    }
+
     fn start(fail_after_input: bool, compact_supported: bool, exit_on_input: bool) -> Self {
+        if exit_on_input {
+            let arguments = vec!["-c".into(), "IFS= read -r command; exit 7".into()];
+            Self::launch(
+                fail_after_input,
+                compact_supported,
+                "/bin/sh",
+                arguments,
+                false,
+            )
+        } else {
+            Self::launch(
+                fail_after_input,
+                compact_supported,
+                "/bin/cat",
+                Vec::new(),
+                false,
+            )
+        }
+    }
+
+    fn launch(
+        fail_after_input: bool,
+        compact_supported: bool,
+        program: &str,
+        arguments: Vec<String>,
+        unrun_at_close: bool,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("home");
         let cache = directory.path().join("cache");
@@ -356,12 +478,8 @@ impl RequestRaceFixture {
             messages: None,
             unset_environment: Default::default(),
             transport: TransportSpec::JsonLines,
-            program: if exit_on_input { "/bin/sh" } else { "/bin/cat" }.into(),
-            arguments: if exit_on_input {
-                vec!["-c".into(), "IFS= read -r command; exit 7".into()]
-            } else {
-                Vec::new()
-            },
+            program: program.into(),
+            arguments,
             working_directory: directory.path().into(),
             environment: BTreeMap::from([
                 ("HOME".into(), home.to_string_lossy().into_owned()),
@@ -389,6 +507,8 @@ impl RequestRaceFixture {
             held_steer: None,
             held_answer: None,
             steer_outcome: None,
+            unrun_at_close,
+            awaiting_courier: false,
         };
         let mut initial = adapter.initialize().unwrap();
         // Follow real preflight. Its cfg(test) Store owns a unique private
@@ -1022,4 +1142,122 @@ fn a_steer_the_provider_exits_without_answering_is_unacknowledged_not_refused() 
         "{result:?}"
     );
     assert!(fixture.steered_texts().is_empty());
+}
+
+#[test]
+fn a_steer_the_provider_closes_without_starting_is_refused_to_the_courier() {
+    // Its output read to the end, the provider never said it started the
+    // steer, which it drops as it closes: the courier delivers it again.
+    let fixture = RequestRaceFixture::closing_at_steer(false);
+    fixture.set_state("busy");
+    fixture.set_state("steer-deferred");
+    let result = fixture
+        .handle
+        .try_courier_prompt("into the turn".into(), CourierEntry::Steer);
+    assert!(
+        matches!(&result, Err(Rejection::Refused(error)) if error.contains("before it started")),
+        "{result:?}"
+    );
+    assert!(fixture.steered_texts().is_empty());
+    let state = fixture.handle.snapshot(None).unwrap();
+    assert!(state.error.is_none(), "{:?}", state.error);
+}
+
+/// cagents closing the conversation reads what its provider wrote last
+/// before it answers a held steer, and redelivers only one it knows never
+/// started.
+#[test]
+fn a_held_steer_is_refused_to_the_courier_when_cagents_closes_the_conversation_first() {
+    for at_close in [AtClose::Holds, AtClose::Starts, AtClose::Cut] {
+        let mut fixture = RequestRaceFixture::holding_steer(at_close);
+        fixture.set_state("busy");
+        fixture.set_state("steer-deferred");
+        let answer = fixture
+            .handle
+            .begin_courier_prompt(
+                "into the turn".into(),
+                CourierEntry::Steer,
+                None,
+                Duration::from_millis(200),
+            )
+            .unwrap();
+        assert_eq!(answer.within(Duration::from_millis(200)), None);
+        fixture.close();
+        let outcome = answer.within(TIMEOUT).expect("answered at close");
+        match at_close {
+            AtClose::Starts => {
+                assert_eq!(outcome, Ok(()));
+                assert_eq!(fixture.steered_texts(), ["into the turn"]);
+            }
+            AtClose::Holds => {
+                assert!(
+                    matches!(&outcome, Err(Rejection::Refused(error)) if error.contains("before it started")),
+                    "{outcome:?}"
+                );
+                assert!(fixture.steered_texts().is_empty());
+            }
+            // An unfinished last frame may have said it started.
+            AtClose::Cut => assert!(
+                matches!(&outcome, Err(Rejection::Unacknowledged(_))),
+                "{outcome:?}"
+            ),
+        }
+    }
+}
+
+/// Closing a conversation whose turn ended holding a courier message does
+/// not wait for that message's own turn, nor the 30 s a Stop may take. What
+/// the provider wrote last says whether it started the message.
+#[test]
+fn closing_a_conversation_that_holds_a_steer_for_its_next_turn_ends_promptly() {
+    for at_close in [AtClose::Holds, AtClose::Starts] {
+        let mut fixture = RequestRaceFixture::holding_steer(at_close);
+        fixture.set_state("busy");
+        fixture.set_state("steer-deferred");
+        let answer = fixture
+            .handle
+            .begin_courier_prompt(
+                "into the turn".into(),
+                CourierEntry::Steer,
+                None,
+                Duration::from_millis(200),
+            )
+            .unwrap();
+        assert_eq!(answer.within(Duration::from_millis(200)), None);
+        fixture.set_state("courier-awaited");
+        let closing = Instant::now();
+        fixture.close();
+        let outcome = answer.within(TIMEOUT).expect("answered at close");
+        assert!(
+            closing.elapsed() < Duration::from_secs(10),
+            "{at_close:?}: {:?}",
+            closing.elapsed()
+        );
+        if matches!(at_close, AtClose::Starts) {
+            assert_eq!(outcome, Ok(()));
+            assert_eq!(fixture.steered_texts(), ["into the turn"]);
+        } else {
+            // Never started, so the courier gives it again after a restart.
+            assert!(
+                matches!(&outcome, Err(Rejection::Refused(error)) if error.contains("before it started")),
+                "{outcome:?}"
+            );
+            assert!(fixture.steered_texts().is_empty());
+        }
+        let state = fixture.handle.snapshot(None).unwrap();
+        assert!(state.error.is_none(), "{:?}", state.error);
+    }
+}
+
+#[test]
+fn a_steer_the_provider_starts_as_it_closes_is_taken_once() {
+    // The start reaches the actor ahead of the close: taken, not refused.
+    let fixture = RequestRaceFixture::closing_at_steer(true);
+    fixture.set_state("busy");
+    fixture.set_state("steer-deferred");
+    fixture
+        .handle
+        .try_courier_prompt("into the turn".into(), CourierEntry::Steer)
+        .unwrap();
+    assert_eq!(fixture.steered_texts(), ["into the turn"]);
 }

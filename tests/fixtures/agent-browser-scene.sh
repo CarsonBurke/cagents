@@ -39,6 +39,19 @@
 # scripts and pastes it on the page, copies the page's text and pastes it in
 # that frame, then copies the text of the frame its parent reached into and
 # pastes it on the page. Each paste should show what was copied last.
+# `watch NAME X,Y` starts agent NAME, whose first turn opens /clipboard over
+# CDP and watches it (see `drive`, with WATCH_SECONDS, default 25) while the
+# person takes the page over, types a secret into the field at X,Y and copies
+# it into the next field. It prints what the agent was answered, which must
+# not hold the secret, and shoots taken-over and watched-NAME. With PLANT=1,
+# the agent first plants a script and a service worker in the page that show
+# what the person types as the page's title and report it to the server; the
+# person types a secret, reloads with F5 and types another, and the agent
+# reads its panes' titles with `cagents browser list` throughout. `requests`
+# then shows, as /seen, what the planted code reported. With LOAD_ANEW=back
+# and ADDRESS_POINT=X,Y and BACK_POINT=X,Y, where the address bar and the
+# Back button are, the person instead opens an
+# address there and goes back to the agent's page before typing again.
 # `serve` only starts the server and prints its address, for pages the
 # person opens. `stop` stops the server, which stops itself after 30 minutes
 # anyway.
@@ -145,14 +158,15 @@ drive_agent() {
     in_fixture 'out=$pages/drive-$1
         {
             printf "BU_CDP_WS=\$(%q browser endpoint) || exit\n" "$2"
-            printf "export BU_CDP_WS DIALOG_HOLD=%q\n" "$5"
+            printf "export BU_CDP_WS DIALOG_HOLD=%q WATCH_SECONDS=%q WATCH_SECRET=%q PLANT=%q CAGENTS_BIN=%q\n" \
+                "$5" "$6" "$7" "$8" "$2"
             printf "exec python3 -I %q %q %q %q" "$pages/drive.py" "$out" "$3" "$4"
-            shift 5
-            printf " %q" "$@"
+            shift 8
+            [ "$#" -eq 0 ] || printf " %q" "$@"
             printf "\n"
         } >"$out.sh"
         printf "bash %q\n" "$out.sh" >"$CLAUDE_CONFIG_DIR/fixture-run-once"' \
-        "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" $foreign
+        "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" "${WATCH_SECONDS:-}" "${WATCH_SECRET:-}" "${PLANT:-}" $foreign
     evidence cli --json agent spawn --provider claude --surface terminal \
         --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
         --channel "$channel" --name "$name" "Drive $2" >/dev/null
@@ -164,13 +178,124 @@ drive_agent() {
             echo "agent-browser-scene: $name's page opened no dialog" >&2
         fi
     fi
+    if [ -n "${WATCH_SECONDS:-}" ]; then
+        watching() { in_fixture '[ -e "$pages/drive-$1.watching" ]' "$name" >/dev/null 2>&1; }
+        if await watching; then
+            if [ -n "${PLANT:-}" ]; then
+                person_types_across_reload "$WATCH_POINT" "$name"
+            else
+                person_pastes "$WATCH_POINT" "$WATCH_SECRET"
+            fi
+            in_fixture 'touch "$pages/drive-$1.pasted"' "$name"
+            evidence shot "watched-$name" >/dev/null
+        else
+            echo "agent-browser-scene: $name never watched its page" >&2
+            in_fixture 'cat "$pages/drive-$1.err" 2>/dev/null' "$name" >&2 || true
+        fi
+    fi
     driven() { in_fixture '[ -s "$pages/drive-$1.json" ]' "$name" >/dev/null 2>&1; }
     await driven || {
         echo "agent-browser-scene: $name did not finish driving its pane" >&2
+        in_fixture 'cat "$pages/drive-$1.err" 2>/dev/null' "$name" >&2 || true
         return 1
     }
     in_fixture 'cat "$pages/drive-$1.json"' "$name"
     in_fixture 'base64 -w0 "$pages/drive-$1.png"' "$name" | tail -n 1 | base64 -d >"drive-$name.png"
+}
+
+# Takes the page in view over from its agent, by its button.
+take_over() {
+    local taken=false label clicked
+    for _ in $(seq 10); do
+        # The reader may split the button's label into words.
+        for label in 'Take over' 'Take'; do
+            clicked=$(evidence drive click "$label" 2>&1) && { taken=true; break 2; }
+        done
+        sleep 2
+    done
+    [ "$taken" = true ] || {
+        echo "agent-browser-scene: could not take the page over: $clicked" >&2
+        return 1
+    }
+    sleep 1
+}
+
+keys() { evidence drive key "$@" >/dev/null && sleep 0.5; }
+
+# As the person, takes the /clipboard page in view over, types secret $2 into
+# the field at point $1, and copies it into the next field. It shoots the
+# page as taken over, before anything is typed.
+person_pastes() {
+    take_over
+    evidence shot taken-over >/dev/null
+    evidence drive click "$1" >/dev/null
+    sleep 0.5
+    evidence drive type "$2" >/dev/null
+    keys ctrl+a ctrl+c Tab ctrl+v
+    sleep 1
+}
+
+# As the person, takes the page in view over from agent $2, types a secret
+# into the field at point $1, reloads the page with F5, and types another.
+# It shoots the page as taken over, as typed before the reload, as reloaded
+# and as typed after it, and marks drive-$2.reloaded for the agent.
+person_types_across_reload() {
+    local loads
+    take_over
+    evidence shot taken-over >/dev/null
+    evidence drive click "$1" >/dev/null
+    sleep 0.5
+    evidence drive type Before-reload-4217 >/dev/null
+    sleep 2
+    evidence shot typed-before-reload >/dev/null
+    if [ "${LOAD_ANEW:-reload}" = back ]; then
+        # An address in the address bar, then back to the agent's page.
+        loads=$(requests_for /typed)
+        evidence drive click "$ADDRESS_POINT" >/dev/null
+        sleep 0.5
+        keys ctrl+a
+        evidence drive type "$(page /typed)" >/dev/null
+        keys Return
+        reloaded() { [ "$(requests_for /typed)" -gt "$loads" ]; }
+        await reloaded || echo "agent-browser-scene: the address did not load" >&2
+        sleep 2
+        evidence shot typed-address >/dev/null
+        evidence drive click "${BACK_POINT:-Back}" >/dev/null
+        sleep 3
+    else
+        loads=$(requests_for /clipboard)
+        keys F5
+        reloaded() { [ "$(requests_for /clipboard)" -gt "$loads" ]; }
+        await reloaded || echo "agent-browser-scene: the page did not reload" >&2
+    fi
+    in_fixture 'touch "$pages/drive-$1.reloaded"' "$2"
+    sleep 3
+    evidence shot reloaded >/dev/null
+    evidence drive click "$1" >/dev/null
+    sleep 0.5
+    evidence drive type After-reload-4217 >/dev/null
+    sleep 3
+    evidence shot typed-after-reload >/dev/null
+}
+
+# Opens the fixture's project and a channel named "Agent pages", and shows
+# it.
+open_channel() {
+    local project channel shown=false
+    serve
+    project=$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)
+    evidence cli project open "$project" >/dev/null
+    channel=$(evidence cli --json channel spawn --repository "$project" --title 'Agent pages' |
+        jq -er '.data.channel.id')
+    in_fixture 'printf "%s\n" "$1" >"$pages/channel"' "$channel"
+    # A pane loads only in a channel the window shows, so show this one
+    # by its sidebar row before an agent opens pages in it.
+    for _ in $(seq 15); do
+        evidence drive click 'Agent pages' >/dev/null 2>&1 && { shown=true; break; }
+        sleep 2
+    done
+    [ "$shown" = true ] || { echo "agent-browser-scene: could not show the channel" >&2; return 1; }
+    echo "$channel"
 }
 
 serve() {
@@ -197,20 +322,7 @@ serve)
     page /
     ;;
 live)
-    serve
-    project=$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)
-    evidence cli project open "$project" >/dev/null
-    channel=$(evidence cli --json channel spawn --repository "$project" --title 'Agent pages' |
-        jq -er '.data.channel.id')
-    in_fixture 'printf "%s\n" "$1" >"$pages/channel"' "$channel"
-    # A pane loads only in a channel the window shows, so show this one
-    # by its sidebar row before an agent opens pages in it.
-    shown=false
-    for _ in $(seq 15); do
-        evidence drive click 'Agent pages' >/dev/null 2>&1 && { shown=true; break; }
-        sleep 2
-    done
-    [ "$shown" = true ] || { echo "agent-browser-scene: could not show the channel" >&2; exit 1; }
+    channel=$(open_channel | tail -n 1)
     path=${2:-/set}
     start_agent bea "$path"
     # bea's page sits beside its pane, in view: wait for it to load.
@@ -219,22 +331,9 @@ live)
     echo "$channel"
     ;;
 clipboard)
-    taken=false
-    for _ in $(seq 10); do
-        # The reader may split the button's label into words.
-        for label in 'Take over this page from bea' 'Take over' 'Take'; do
-            clicked=$(evidence drive click "$label" 2>&1) && { taken=true; break 2; }
-        done
-        sleep 2
-    done
-    [ "$taken" = true ] || {
-        echo "agent-browser-scene: could not take the page over: $clicked" >&2
-        exit 1
-    }
-    sleep 1
+    take_over
     # Tab order: the page's copy field and two paste fields, then each
     # frame's paste field and copy field.
-    keys() { evidence drive key "$@" >/dev/null && sleep 0.5; }
     # The screen reader may not see into the page: a point can be given.
     evidence drive click "${2:-Copied from the page}" >/dev/null
     sleep 0.5
@@ -245,6 +344,12 @@ clipboard)
     keys Tab Tab Tab ctrl+a ctrl+c
     keys shift+Tab shift+Tab shift+Tab shift+Tab shift+Tab ctrl+v
     sleep 1
+    ;;
+watch)
+    [ "$#" -eq 3 ] || { echo "usage: $0 watch NAME X,Y" >&2; exit 2; }
+    open_channel >/dev/null
+    WATCH_SECONDS=${WATCH_SECONDS:-25} WATCH_SECRET=${WATCH_SECRET:-Person-secret-4217} \
+        WATCH_POINT=$3 drive_agent "$2" /clipboard "Typed by $2"
     ;;
 agent)
     [ "$#" -ge 3 ] || { echo "usage: $0 agent NAME PATH [COUNT]" >&2; exit 2; }
@@ -264,7 +369,7 @@ stop)
     stop_server
     ;;
 *)
-    echo "usage: $0 serve | live [PATH] | clipboard [X,Y] | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
+    echo "usage: $0 serve | live [PATH] | clipboard [X,Y] | watch NAME X,Y | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
     exit 2
     ;;
 esac

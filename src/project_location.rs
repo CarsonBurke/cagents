@@ -489,6 +489,90 @@ mod tests {
         }
     }
 
+    /// #5703: a Git project is keyed by its common Git directory, which is
+    /// not what a person opened. Wherever the project is shown, it is named by
+    /// the checkout that directory belongs to, reached from any of its
+    /// worktrees; a bare repository has no checkout and is its own folder.
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[test]
+    fn a_git_project_is_shown_as_the_folder_its_key_belongs_to() {
+        if isolated_git_case(concat!(
+            module_path!(),
+            "::a_git_project_is_shown_as_the_folder_its_key_belongs_to"
+        )) {
+            return;
+        }
+        use crate::workspace_model::primary_checkout;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let run = |at: &Path, arguments: &[&str]| {
+            let arguments: Vec<&std::ffi::OsStr> = arguments.iter().map(|a| a.as_ref()).collect();
+            git(at, &arguments);
+        };
+        let main = root.join("acme-api");
+        fs::create_dir_all(main.join("src")).unwrap();
+        run(&main, &["init", "--quiet", "--template="]);
+        run(
+            &main,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "root",
+            ],
+        );
+        run(
+            &main,
+            &["worktree", "add", "--quiet", "--detach", "../acme-api-fix"],
+        );
+        let bare = root.join("mirror.git");
+        run(
+            &root,
+            &["init", "--quiet", "--bare", "--template=", "mirror.git"],
+        );
+        // A Git directory kept apart from its checkout names no folder of its
+        // own, so only the project's rows can show one (#5810).
+        let metadata = root.join("meta");
+        run(
+            &root,
+            &[
+                "init",
+                "--quiet",
+                "--template=",
+                "--separate-git-dir",
+                "meta",
+                "apart",
+            ],
+        );
+
+        for (opened, folder) in [
+            (main.clone(), &main),
+            (main.join("src"), &main),
+            (root.join("acme-api-fix"), &main),
+            (bare.clone(), &bare),
+            (root.join("apart"), &metadata),
+        ] {
+            let key = discover(&opened).unwrap().key;
+            assert_eq!(
+                primary_checkout(&key),
+                folder,
+                "opened {}",
+                opened.display()
+            );
+            assert_eq!(
+                crate::workspace_model::repository_display_name(&key),
+                folder.file_name().unwrap().to_string_lossy(),
+            );
+        }
+        assert_eq!(discover(&main).unwrap().key, main.join(".git"));
+        assert_eq!(discover(&bare).unwrap().key, bare);
+    }
+
     #[test]
     fn plain_folders_have_canonical_folder_identity() {
         let root = tempfile::tempdir().unwrap();

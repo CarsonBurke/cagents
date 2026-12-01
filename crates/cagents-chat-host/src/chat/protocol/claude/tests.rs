@@ -3250,8 +3250,9 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
             .any(|event| matches!(event, Event::QueueChanged(_) | Event::Item(_)))
     );
     let id = sent.writes[0]["uuid"].clone();
-    // Delivered only once Claude Code says it holds the message; one at a
-    // time until then.
+    // Delivered only once Claude Code starts the message; one at a time
+    // until then. Holding it is no promise: it drops it should it close
+    // first.
     assert!(adapter.courier_steer_pending());
     assert!(!adapter.courier_steers());
     assert_eq!(adapter.take_courier_steer(), None);
@@ -3263,9 +3264,10 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
             .iter()
             .any(|event| matches!(event, Event::QueueChanged(queue) if !queue.is_empty()))
     );
-    assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
-    assert!(!adapter.courier_steer_pending());
-    assert!(adapter.courier_steers());
+    assert_eq!(adapter.take_courier_steer(), None);
+    assert!(adapter.courier_steer_pending());
+    assert!(adapter.courier_steer_unrun_at_close());
+    assert!(!adapter.courier_steers());
     // It is not the person's to remove, nor to get back in their composer.
     assert!(
         adapter
@@ -3279,7 +3281,10 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     let started = adapter.receive(lifecycle(&id, "started")).unwrap();
     assert!(started.events.iter().any(|event| matches!(event, Event::Item(item) if matches!(&item.content, ItemContent::Text { text, .. } if text == "[Message from Release notes]"))));
     assert!(adapter.submissions.is_empty());
-    assert_eq!(adapter.take_courier_steer(), None);
+    assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+    assert!(!adapter.courier_steer_pending());
+    assert!(!adapter.courier_steer_unrun_at_close());
+    assert!(adapter.courier_steers());
 
     let next_turn = |adapter: &mut Claude| {
         adapter.attention_generation += 1;
@@ -3351,16 +3356,33 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
         adapter
     };
     // Held when the turn ends: the next turn is the message's, so the
-    // conversation is not free for a run, a compaction or closing.
+    // conversation is not free for a run or a compaction. Closing need not
+    // wait for that turn, though.
     let mut adapter = running();
     let id = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
     adapter.receive(lifecycle(&id, "queued")).unwrap();
+    assert!(!adapter.busy_only_for_courier());
     adapter
         .receive(json!({"type":"result","is_error":false}))
         .unwrap();
     assert!(adapter.busy);
+    assert!(adapter.busy_only_for_courier());
     assert!(!adapter.courier_steers());
     let started = adapter.receive(lifecycle(&id, "started")).unwrap();
+    assert!(!adapter.busy_only_for_courier());
+    // A turn Claude Code starts of its own while it holds the message is one
+    // a close stops.
+    let mut own_turn = running();
+    let held = own_turn.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
+    own_turn.receive(lifecycle(&held, "queued")).unwrap();
+    own_turn
+        .receive(json!({"type":"result","is_error":false}))
+        .unwrap();
+    assert!(own_turn.busy_only_for_courier());
+    own_turn
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"working"}))
+        .unwrap();
+    assert!(!own_turn.busy_only_for_courier());
     assert!(
         started
             .events
@@ -3396,6 +3418,7 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
 
 #[test]
 fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
+    use crate::chat::runtime::Rejection;
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     // Whether Claude Code's answer to the Stop or the turn's end comes first,
     // and whether it still holds the message.
@@ -3418,7 +3441,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             .writes[0]["uuid"]
             .clone();
         adapter.receive(lifecycle(&id, "queued")).unwrap();
-        assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+        assert_eq!(adapter.take_courier_steer(), None);
         let stop = adapter.command(Command::Interrupt).unwrap();
         let request = stop.writes[0]["request_id"].clone();
         let still_queued = if keeps { json!([id]) } else { json!([]) };
@@ -3434,7 +3457,34 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             events.extend(adapter.receive(frame).unwrap().events);
         }
         assert_eq!(adapter.busy, keeps, "{case}");
-        if !keeps {
+        // One Claude Code no longer holds left its queue for the stopped
+        // turn: the courier counts it delivered now, unconfirmed, rather
+        // than wait on a start nothing may report.
+        let shown = |events: &[Event]| {
+            events.iter().any(|event| {
+                matches!(event, Event::Item(item) if matches!(&item.content,
+                    ItemContent::Text { text, .. } if text.contains("Release notes")))
+            })
+        };
+        if keeps {
+            assert_eq!(adapter.take_courier_steer(), None, "{case}");
+            assert!(adapter.courier_steer_unrun_at_close(), "{case}");
+            // Closing need not wait for the message's own turn.
+            assert!(adapter.busy_only_for_courier(), "{case}");
+            assert!(!shown(&events), "{case}");
+        } else {
+            // The stopped turn took it in, so the conversation shows it.
+            assert!(shown(&events), "{case}: {events:?}");
+            assert!(
+                matches!(
+                    adapter.take_courier_steer(),
+                    Some(Err(Rejection::Unacknowledged(_)))
+                ),
+                "{case}"
+            );
+            // Never given again, not even on a close.
+            assert!(!adapter.courier_steer_unrun_at_close(), "{case}");
+            assert!(!adapter.courier_steer_pending(), "{case}");
             assert!(
                 matches!(events.iter().rev().find_map(|event| match event {
                     Event::Status { detail, .. } => Some(detail.as_str()),
@@ -3443,18 +3493,163 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
                 "{case}: {events:?}"
             );
         }
-        // Should Claude Code start it after all, it is still shown.
+        // Should Claude Code start it after all, it is shown once.
         let started = adapter.receive(lifecycle(&id, "started")).unwrap();
-        assert!(
-            started
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::Item(_))),
-            "{case}"
-        );
+        assert_eq!(shown(&started.events), keeps, "{case}");
         assert!(adapter.busy, "{case}");
         assert!(adapter.submissions.is_empty(), "{case}");
+        // Answered once only.
+        let answer = adapter.take_courier_steer();
+        assert_eq!(answer, keeps.then_some(Ok(())), "{case}");
     }
+}
+
+/// After Claude Code lets one go at a Stop, the courier may steer the next
+/// message in; whatever Claude Code says later of the first answers only
+/// the second, and only once.
+#[test]
+fn a_courier_message_let_go_at_a_stop_does_not_answer_for_the_next() {
+    use crate::chat::runtime::Rejection;
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let steer = || Command::Prompt {
+        text: "[Message from Release notes]".into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Steer,
+    };
+    for later in ["started", "cancelled", "reset"] {
+        let mut adapter = Claude {
+            ready: true,
+            busy: true,
+            async_input: true,
+            ..Default::default()
+        };
+        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        let first = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
+        adapter.receive(lifecycle(&first, "queued")).unwrap();
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        adapter
+            .receive(
+                json!({"type":"control_response","response":{"subtype":"success",
+                "request_id":stop.writes[0]["request_id"],"response":{"still_queued":[]}}}),
+            )
+            .unwrap();
+        assert!(matches!(
+            adapter.take_courier_steer(),
+            Some(Err(Rejection::Unacknowledged(_)))
+        ));
+        // The next turn takes the next message.
+        adapter.interruption = None;
+        adapter.attention_generation += 1;
+        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        assert!(adapter.courier_steers(), "{later}");
+        let second = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
+        adapter.receive(lifecycle(&second, "queued")).unwrap();
+        match later {
+            "reset" => {
+                adapter
+                    .receive(json!({"type":"conversation_reset"}))
+                    .unwrap();
+                // Only the second is answered.
+                assert!(matches!(
+                    adapter.take_courier_steer(),
+                    Some(Err(Rejection::Unacknowledged(_)))
+                ));
+                assert_eq!(adapter.take_courier_steer(), None);
+                continue;
+            }
+            state => {
+                adapter.receive(lifecycle(&first, state)).unwrap();
+            }
+        }
+        assert_eq!(adapter.take_courier_steer(), None, "{later}");
+        assert!(adapter.courier_steer_pending(), "{later}");
+        adapter.receive(lifecycle(&second, "started")).unwrap();
+        assert_eq!(adapter.take_courier_steer(), Some(Ok(())), "{later}");
+        assert_eq!(adapter.take_courier_steer(), None, "{later}");
+    }
+}
+
+#[test]
+fn a_courier_message_claude_code_took_is_delivered_only_as_it_starts() {
+    use crate::chat::runtime::Rejection;
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let held = || {
+        let mut adapter = Claude {
+            ready: true,
+            busy: true,
+            async_input: true,
+            ..Default::default()
+        };
+        adapter.confirmed_start_generation = Some(adapter.attention_generation);
+        let id = adapter
+            .courier_steer(Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap()
+            .writes[0]["uuid"]
+            .clone();
+        adapter.receive(lifecycle(&id, "queued")).unwrap();
+        assert_eq!(adapter.take_courier_steer(), None);
+        (adapter, id)
+    };
+
+    // Dropped after Claude Code held it, it never ran: the courier gives it
+    // again.
+    let (mut adapter, id) = held();
+    adapter.receive(lifecycle(&id, "discarded")).unwrap();
+    assert!(matches!(
+        adapter.take_courier_steer(),
+        Some(Err(Rejection::Refused(_)))
+    ));
+    assert!(!adapter.courier_steer_unrun_at_close());
+    // That turn would drop another as well, so the next waits for it to end.
+    assert!(!adapter.courier_steers());
+
+    // A reset may not have dropped what Claude Code held: it stays
+    // delivered, and the turn after the reset takes the next.
+    let (mut adapter, _) = held();
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert!(matches!(
+        adapter.take_courier_steer(),
+        Some(Err(Rejection::Unacknowledged(_)))
+    ));
+    assert_ne!(
+        adapter.courier_refused_turn,
+        Some(adapter.attention_generation)
+    );
+
+    // Let go of at a Stop, it stays delivered: it is answered at once, and
+    // neither a close nor Claude Code starting another answers it again.
+    let (mut adapter, id) = held();
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    adapter
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"success",
+            "request_id":stop.writes[0]["request_id"],"response":{"still_queued":[]}}}),
+        )
+        .unwrap();
+    adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"}))
+        .unwrap();
+    assert!(matches!(
+        adapter.take_courier_steer(),
+        Some(Err(Rejection::Unacknowledged(_)))
+    ));
+    assert!(!adapter.courier_steer_unrun_at_close());
+    // The courier may steer the next message in meanwhile.
+    assert!(!adapter.courier_steer_pending());
+    let next = adapter
+        .send_prompt("mine".into(), Vec::new(), PromptMode::Send)
+        .unwrap()
+        .writes[0]["uuid"]
+        .clone();
+    adapter.receive(lifecycle(&next, "started")).unwrap();
+    assert_eq!(adapter.take_courier_steer(), None);
+    assert!(!adapter.submissions.contains_key(id.as_str().unwrap()));
 }
 
 #[test]

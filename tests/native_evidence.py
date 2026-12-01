@@ -109,6 +109,8 @@ STUBS = {
         done
         if [ "$1" = start ] && [ "${#program[@]}" -gt 0 ]; then
             [ -z "${STUB_APP_FAILS:-}" ] || exit 3
+            # The last session's window is no window of this one.
+            rm -f "$STUB_LOG/ui-ran"
             mkdir -p "$root"
             # Like the real harness, a portal session runs the app on its own bus.
             [ -z "${portal:-}" ] || export DBUS_SESSION_BUS_ADDRESS=stub-portal-bus XDG_CONFIG_HOME=$root/xdg-config
@@ -499,6 +501,55 @@ class Evidence(unittest.TestCase):
         self.assertIn("size=900,800", rules)
         self.assertIn("sizerule=2", rules)
         self.assertIn("--width 900 --height 800", (self.logs / "kwin").read_text())
+        self.run_tool("stop")
+
+    def test_notifications_are_waited_for_in_order_and_drawn_over_the_app(self) -> None:
+        self.built()
+        self.run_tool("start", "after", "--portal", "gtk")
+        # The recorder starts with the app, on the app's bus.
+        diagnostics = self.task / "logs/notifications-after.log"
+        self.wait_for(diagnostics.exists, "the notification recorder to start")
+        record = self.task / "logs/notifications-after.jsonl"
+
+        def arrive(sequence: int, summary: str, body: str) -> None:
+            with record.open("a") as output:
+                output.write(json.dumps({
+                    "sequence": sequence, "event": "notify", "id": sequence, "app": "cagents",
+                    "summary": summary, "body": body,
+                    "actions": [["default", ""], ["app.open-notification", "Open"]], "hints": {},
+                }) + "\n")
+
+        arrive(1, "Tidy the settings loader", "Claude finished")
+        self.assertEqual(self.run_tool("notification", "wait").stdout,
+                         "title: Tidy the settings loader\nbody: Claude finished\nfrom: cagents\nbuttons: Open\n")
+        waited = self.run_tool("notification", "wait", "--timeout", "1", check=False)
+        self.assertEqual(waited.returncode, 1)
+        self.assertIn("no new notification within 1 seconds (1 arrived before)", waited.stderr)
+        arrive(2, "Review the parser", "Claude needs your input")
+        self.assertIn("title: Review the parser\n", self.run_tool("notification", "wait").stdout)
+        refused = self.run_tool("notification", "wait", "--timeout", "601", check=False)
+        self.assertEqual(refused.returncode, 2)
+
+        if notification_drawing_unavailable():
+            self.skipTest(notification_drawing_unavailable())
+        (self.logs / "shot-text").write_bytes(plain_png(900, 600))
+        self.run_tool("shot", "alert", "--notification")
+        self.assertEqual(sorted(path.name for path in (self.task / "shots").iterdir()),
+                         ["after-alert.webp", "manifest.tsv"])
+        # The stub encoder copies its input, so the shot is the drawn capture.
+        top_right, bottom_left = corner_pixels(self.task / "shots/after-alert.webp")
+        self.assertNotEqual(top_right, bottom_left)
+        self.run_tool("shot", "plain")
+        self.assertEqual(len(set(corner_pixels(self.task / "shots/after-plain.webp"))), 1)
+        self.run_tool("stop")
+
+        # After stop, list still reads that session's notifications.
+        listed = [json.loads(line) for line in self.run_tool("notification", "list").stdout.splitlines()]
+        self.assertEqual([entry["summary"] for entry in listed], ["Tidy the settings loader", "Review the parser"])
+        self.run_tool("start", "after", "--portal", "gtk")
+        self.assertEqual(self.run_tool("notification", "list").stdout, "")
+        waited = self.run_tool("notification", "wait", "--timeout", "1", check=False)
+        self.assertIn("(0 arrived before)", waited.stderr)
         self.run_tool("stop")
 
     def test_shot_refuses_a_window_cropped_by_its_viewport(self):
@@ -1453,9 +1504,13 @@ class Evidence(unittest.TestCase):
     def test_scoped_ui_fixture_applies_to_additional_windows(self) -> None:
         self.assert_open_window_uses_built_products(scoped=True)
 
-    def assert_open_window_uses_built_products(self, scoped=False) -> None:
+    def test_additional_windows_stay_on_the_apps_bus(self) -> None:
+        self.assert_open_window_uses_built_products(portal=True)
+
+    def assert_open_window_uses_built_products(self, scoped=False, portal=False) -> None:
         self.built()
-        self.run_tool("start", "after", "--workspace-trace", *(["--ui-scoped-fixture"] if scoped else []))
+        self.run_tool("start", "after", "--workspace-trace", *(["--ui-scoped-fixture"] if scoped else []),
+                      *(["--portal", "gtk"] if portal else []))
         primary = int((self.logs / "ui-pid").read_text())
         cargo_before = (self.logs / "cargo").read_text()
         receipt = self.task / "session/window-window-2"
@@ -1486,6 +1541,10 @@ class Evidence(unittest.TestCase):
                     self.assertNotIn(f"{name}=", (self.logs / "daemon-start-env").read_text())
                     self.assertNotIn(f"{name}=", self.run_tool("cli", "print-env").stdout)
             self.assertIn(str(self.task / "logs/ui-after-window-2.log"), (self.logs / "runner").read_text())
+            if portal:
+                # A relaunch after it, and nested, still join the app's bus.
+                self.assertIn("DBUS_SESSION_BUS_ADDRESS=stub-portal-bus\n", (self.logs / "ui-env").read_text())
+                self.assertIn("DBUS_SESSION_BUS_ADDRESS=stub-portal-bus\n", (self.task / "session/app-env").read_text())
             os.kill(primary, 0)
             self.assertFalse((self.task / "session/replaying").exists())
             self.assertFalse(self.lock_is_free(self.native_lock))
@@ -1565,6 +1624,39 @@ class Evidence(unittest.TestCase):
                 finally:
                     failed.unlink()
         self.run_tool("stop")
+
+    def test_the_sessions_bus_outlives_its_first_window(self) -> None:
+        self.built()
+        self.run_tool("start", "after", "--portal", "gtk")
+
+        def first_app() -> list[int]:
+            found = []
+            for entry in Path("/proc").iterdir():
+                try:
+                    arguments = (entry / "cmdline").read_bytes().split(b"\0")
+                except (OSError, ValueError):
+                    continue
+                if b"__app" in arguments and os.fsencode(self.task) in arguments:
+                    found.append(int(entry.name))
+            return found
+
+        os.kill(int((self.logs / "ui-pid").read_text()), 15)
+        (self.logs / "ui-absent").touch()
+        self.wait_for((self.task / "session/app-exited").exists, "the first app to report its exit")
+        # The harness's program, which its private bus lasts as long as,
+        # still runs, and relaunch needs no word from the harness.
+        self.assertTrue(first_app())
+        self.assertFalse((self.task / "niri" / "session.rc").exists())
+        relaunched = subprocess.Popen([str(SCRIPT), "relaunch"], env=self.env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.wait_for(lambda: not (self.logs / "ui-absent").exists(), "the relaunched app")
+            self.assertEqual(self.run_tool("nested", "sh", "-c", 'printf %s "$DBUS_SESSION_BUS_ADDRESS"').stdout,
+                             "stub-portal-bus")
+        finally:
+            self.run_tool("stop")
+            relaunched.wait(timeout=HANG_GUARD)
+        self.assertEqual(first_app(), [])
 
     def test_relaunch_keeps_the_session_and_replays_only_the_built_products(self) -> None:
         self.assert_relaunch_keeps_built_products()
@@ -3767,6 +3859,92 @@ class RemoteEvidence(unittest.TestCase):
         result = self.run_tool("status", check=False)
         self.assertEqual(result.returncode, 2)
         self.assertFalse((self.logs / "ssh").exists())
+
+
+NOTIFIER = REPOSITORY / "tests" / "fixtures" / "notification-server.py"
+
+
+def notification_drawing_unavailable() -> str | None:
+    probe = subprocess.run(
+        ["/usr/bin/python3", "-I", "-c",
+         "import cairo, gi; gi.require_version('PangoCairo', '1.0'); from gi.repository import PangoCairo"],
+        capture_output=True)
+    return "the host has no cairo or PangoCairo for Python" if probe.returncode else None
+
+
+def plain_png(width: int, height: int) -> bytes:
+    script = ("import cairo, sys; s = cairo.ImageSurface(cairo.FORMAT_RGB24, int(sys.argv[1]), int(sys.argv[2])); "
+              "c = cairo.Context(s); c.set_source_rgb(0.9, 0.9, 0.9); c.paint(); s.write_to_png(sys.stdout.buffer)")
+    return subprocess.run(["/usr/bin/python3", "-I", "-c", script, str(width), str(height)],
+                          check=True, capture_output=True).stdout
+
+
+def corner_pixels(image: Path) -> tuple[bytes, bytes]:
+    """The pixel where a desktop draws a notification, and one it never covers."""
+    script = ("import cairo, sys; s = cairo.ImageSurface.create_from_png(sys.argv[1]); d = s.get_data(); "
+              "w, h, r = s.get_width(), s.get_height(), s.get_stride(); "
+              "at = lambda x, y: d[y * r + x * 4:y * r + x * 4 + 3].hex(); print(at(w - 60, 40), at(10, h - 10))")
+    first, second = subprocess.run(["/usr/bin/python3", "-I", "-c", script, str(image)],
+                                   check=True, capture_output=True, text=True).stdout.split()
+    return bytes.fromhex(first), bytes.fromhex(second)
+
+
+@unittest.skipUnless(shutil.which("dbus-run-session") and shutil.which("gdbus"), "needs dbus-run-session and gdbus")
+class NotificationRecorder(unittest.TestCase):
+    """The recorder on a real private bus, as the notification portal reaches it."""
+
+    def setUp(self) -> None:
+        probe = subprocess.run(["/usr/bin/python3", "-I", "-c", "from gi.repository import Gio"], capture_output=True)
+        if probe.returncode:
+            self.skipTest("the host has no PyGObject")
+        self.root = Path(tempfile.mkdtemp(prefix="ne-notify-", dir="/var/tmp"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+
+    def test_records_what_was_sent_and_leaves_a_second_recorder_idle(self) -> None:
+        record, cursor = self.root / "notifications.jsonl", self.root / "seen"
+        recorder = shlex.join(["/usr/bin/python3", "-I", str(NOTIFIER), "serve", str(record)])
+        call = "gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications"
+        session = textwrap.dedent(f"""
+            {recorder} 2>"$ROOT/first.log" &
+            for _ in $(seq 100); do
+                gdbus introspect --session --dest org.freedesktop.Notifications --object-path / >/dev/null 2>&1 && break
+                sleep 0.05
+            done
+            {recorder} 2>"$ROOT/second.log"; echo "second: $?"
+            {call} --method org.freedesktop.Notifications.Notify -- cagents 0 '' 'Tidy the settings loader' \
+                'Claude finished' "['default', '', 'app.open-notification', 'Open']" \
+                "{{'desktop-entry': <'dev.cagents.Cagents.Development'>, 'image-data': <'large'>}}" -1
+            {call} --method org.freedesktop.Notifications.CloseNotification 1
+            {call} --method org.freedesktop.Notifications.GetServerInformation
+        """)
+        result = subprocess.run(["dbus-run-session", "--", "bash", "-c", session], env={**os.environ, "ROOT": str(self.root)},
+                                capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("second: 0", result.stdout)
+        self.assertIn("(uint32 1,)", result.stdout)
+        self.assertIn("evidence-notifications", result.stdout)
+        self.assertIn("already being recorded", (self.root / "second.log").read_text())
+        notify, close = [json.loads(line) for line in record.read_text().splitlines()]
+        self.assertEqual((notify["event"], notify["summary"], notify["body"]),
+                         ("notify", "Tidy the settings loader", "Claude finished"))
+        self.assertEqual(notify["actions"], [["default", ""], ["app.open-notification", "Open"]])
+        # Only small hints are kept.
+        self.assertEqual(notify["hints"], {"desktop-entry": "dev.cagents.Cagents.Development"})
+        self.assertEqual((close["event"], close["id"]), ("close", 1))
+        waited = subprocess.run(["/usr/bin/python3", "-I", str(NOTIFIER), "wait", str(record), str(cursor), "--timeout", "1"],
+                                capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual(waited.stdout, "title: Tidy the settings loader\nbody: Claude finished\nfrom: cagents\nbuttons: Open\n")
+        if notification_drawing_unavailable():
+            return
+        image = self.root / "shot.png"
+        image.write_bytes(plain_png(1200, 800))
+        drawn = subprocess.run(["/usr/bin/python3", "-I", str(NOTIFIER), "draw", str(record), str(cursor), str(image),
+                                "--output-width", "600"], capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual(drawn.returncode, 0, drawn.stderr)
+        # It was closed since, which a desktop would no longer show.
+        self.assertIn("was withdrawn or replaced since", drawn.stderr)
+        top_right, bottom_left = corner_pixels(image)
+        self.assertNotEqual(top_right, bottom_left)
 
 
 class SeedRestore(unittest.TestCase):

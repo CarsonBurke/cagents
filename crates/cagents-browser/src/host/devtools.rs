@@ -7,9 +7,14 @@
 //! DevTools endpoint on it. The UI relays it to the daemon, which confines
 //! each agent to its own panes. This module only names those panes: once an
 //! agent pane's browser exists, its own DevTools session is asked for the
-//! target it is, and the answer goes to the UI as [`Event::Target`].
+//! target it is, and the answer goes to the UI as [`Event::Target`]. A
+//! fresh load of a page the person took over from its agent asks that
+//! session, too, to forget the origin's service workers first.
 
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicI32, Ordering},
+};
 
 use cagents_browser::protocol::{self as wire, Event, PaneId};
 use cef::*;
@@ -97,4 +102,171 @@ pub fn ask_target(pane: PaneId, browser: &BrowserHost) -> Option<Registration> {
         None,
     );
     (sent == TARGET_INFO).then_some(registration)
+}
+
+/// What a pane does once its origins' service workers are forgotten.
+pub enum Then {
+    Reload,
+    Load(String),
+}
+
+/// A DevTools call a fresh load makes before it loads.
+enum Step {
+    /// Forgets an origin's service workers and the caches they serve from.
+    Forget(String),
+    /// Empties the profile's HTTP cache, which a reload otherwise bypasses.
+    EmptyCache,
+}
+
+/// A fresh load waiting on one of the DevTools calls it makes first, and
+/// the observer that hears that call's answer.
+pub struct Forgetting {
+    id: i32,
+    rest: Vec<Step>,
+    then: Then,
+    _registration: Registration,
+}
+
+impl Forgetting {
+    pub fn id(&self) -> i32 {
+        self.id
+    }
+
+    /// Makes the next call, or the load once there is none, letting this
+    /// call's observer go.
+    pub fn finish(self, pane: PaneId) {
+        let Self { rest, then, .. } = self;
+        run(pane, rest, then);
+    }
+}
+
+/// Method ids of the fresh loads' calls, after [`TARGET_INFO`]: each
+/// observer hears every call's answer on its browser, and keeps only its
+/// own.
+static NEXT_FORGET: AtomicI32 = AtomicI32::new(TARGET_INFO + 1);
+
+#[derive(Clone, Copy)]
+struct Forget {
+    pane: PaneId,
+    id: i32,
+}
+
+wrap_dev_tools_message_observer! {
+    struct ForgetBuilder {
+        forget: Forget,
+    }
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_method_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            message_id: ::std::os::raw::c_int,
+            success: ::std::os::raw::c_int,
+            result: Option<&[u8]>,
+        ) {
+            if message_id != self.forget.id {
+                return;
+            }
+            if success != 1 {
+                let result = result.map(String::from_utf8_lossy).unwrap_or_default();
+                eprintln!(
+                    "cagents-browser: pane {} could not forget what its agent left: {result}",
+                    self.forget.pane.0
+                );
+            }
+            crate::host::forgot(self.forget.pane, message_id);
+        }
+    }
+}
+
+/// Does `then` in `pane` once the service workers, and the caches they
+/// serve from, are gone for each of `origins`: those of the page it leaves
+/// and the page it loads. A service worker an agent left there would
+/// otherwise outlive the agent's scripts and serve the page again as the
+/// agent chose. A reload then bypasses the HTTP cache, and with it any
+/// service worker still there; an address loads once the profile's HTTP
+/// cache is emptied, which is the agent's alone. A call that can't be made
+/// or fails is passed over.
+pub fn forget_workers(pane: PaneId, origins: impl IntoIterator<Item = String>, then: Then) {
+    let mut steps: Vec<Step> = Vec::new();
+    for origin in origins {
+        if !steps
+            .iter()
+            .any(|step| matches!(step, Step::Forget(known) if *known == origin))
+        {
+            steps.push(Step::Forget(origin));
+        }
+    }
+    if matches!(then, Then::Load(_)) {
+        steps.push(Step::EmptyCache);
+    }
+    run(pane, steps, then);
+}
+
+/// Makes the first of `steps` in `pane`, waiting for its answer to make the
+/// rest; with none left, does `then`.
+fn run(pane: PaneId, mut steps: Vec<Step>, then: Then) {
+    let Some(browser) = crate::host::browser_host(pane) else {
+        return;
+    };
+    if steps.is_empty() {
+        return load(pane, then);
+    }
+    let step = steps.remove(0);
+    let id = NEXT_FORGET.fetch_add(1, Ordering::Relaxed);
+    let mut observer = ForgetBuilder::new(Forget { pane, id });
+    let (Some(registration), Some(mut params)) = (
+        browser.add_dev_tools_message_observer(Some(&mut observer)),
+        dictionary_value_create(),
+    ) else {
+        return run(pane, steps, then);
+    };
+    let method = match &step {
+        Step::Forget(origin) => {
+            params.set_string(
+                Some(&CefString::from("origin")),
+                Some(&CefString::from(origin.as_str())),
+            );
+            params.set_string(
+                Some(&CefString::from("storageTypes")),
+                Some(&CefString::from("service_workers,cache_storage")),
+            );
+            "Storage.clearDataForOrigin"
+        }
+        Step::EmptyCache => "Network.clearBrowserCache",
+    };
+    // Kept before the call, which may answer before it returns.
+    crate::host::forgetting(
+        pane,
+        Forgetting {
+            id,
+            rest: steps,
+            then,
+            _registration: registration,
+        },
+    );
+    let sent =
+        browser.execute_dev_tools_method(id, Some(&CefString::from(method)), Some(&mut params));
+    if sent != id {
+        eprintln!(
+            "cagents-browser: pane {} could not ask {method} to forget what its agent left",
+            pane.0
+        );
+        crate::host::forgot(pane, id);
+    }
+}
+
+/// Does `then` in `pane`; a reload, past the cache.
+fn load(pane: PaneId, then: Then) {
+    let Some(browser) = crate::host::browser(pane) else {
+        return;
+    };
+    match then {
+        Then::Reload => browser.reload_ignore_cache(),
+        Then::Load(url) => {
+            if let Some(frame) = browser.main_frame() {
+                frame.load_url(Some(&CefString::from(url.as_str())));
+            }
+        }
+    }
 }

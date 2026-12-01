@@ -12235,6 +12235,70 @@ fn sidebar_width_uses_compact_rail_and_clamped_persisted_expansion() {
     );
 }
 
+/// #5703: a project is shown and copied as the folder a person knows it by,
+/// whatever Git directory keys it.
+#[test]
+fn a_project_folder_is_its_checkout_whatever_git_directory_keys_it() {
+    let row = |path: &str| SidebarWorktree::from_durable(WorktreeId::new(), path.into(), None);
+    let project = |key: &str, kind, rows: Vec<SidebarWorktree>| {
+        SidebarProject::new(
+            project_id(1),
+            RepositoryId(Uuid::from_u128(10)),
+            "lib".into(),
+            key.into(),
+            rows,
+            vec![],
+        )
+        .with_kind(kind)
+    };
+    for (key, kind, rows, folder) in [
+        // An ordinary checkout, with its rows read or not.
+        ("/src/api/.git", ProjectKind::Git, vec![], "/src/api"),
+        (
+            "/src/api/.git",
+            ProjectKind::Git,
+            vec![row("/src/api-fix"), row("/src/api")],
+            "/src/api",
+        ),
+        // A submodule's Git directory names none of its rows, so the main
+        // checkout is the first row `git worktree list` gives.
+        (
+            "/src/app/.git/modules/lib",
+            ProjectKind::Git,
+            vec![row("/src/app/vendor/lib"), row("/src/lib-fix")],
+            "/src/app/vendor/lib",
+        ),
+        // Git 2.56 lists the Git directory itself there, which shows the
+        // key (#5810), as it does before the rows are read.
+        (
+            "/src/app/.git/modules/lib",
+            ProjectKind::Git,
+            vec![row("/src/app/.git/modules/lib"), row("/src/lib-fix")],
+            "/src/app/.git/modules/lib",
+        ),
+        (
+            "/src/app/.git/modules/lib",
+            ProjectKind::Git,
+            vec![],
+            "/src/app/.git/modules/lib",
+        ),
+        // A bare repository lists itself first, and is its own folder.
+        (
+            "/src/mirror.git",
+            ProjectKind::Git,
+            vec![row("/src/mirror.git"), row("/src/mirror-fix")],
+            "/src/mirror.git",
+        ),
+        ("/src/notes", ProjectKind::Folder, vec![], "/src/notes"),
+    ] {
+        assert_eq!(
+            project(key, kind, rows).folder(),
+            Path::new(folder),
+            "{key}"
+        );
+    }
+}
+
 #[test]
 fn primary_worktree_matches_repository_root_or_git_directory() {
     let root = Path::new("/repo/cagents");
@@ -12244,6 +12308,10 @@ fn primary_worktree_matches_repository_root_or_git_directory() {
         &root.join(".git"),
         Path::new("/repo/cagents-worktree")
     ));
+    // A bare repository has no checkout of its own to be the primary one.
+    let bare = Path::new("/repo/mirror.git");
+    assert!(is_primary_worktree(bare, bare));
+    assert!(!is_primary_worktree(bare, Path::new("/repo")));
 }
 
 #[test]

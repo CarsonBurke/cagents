@@ -337,15 +337,17 @@ fn check_scope(
     consent: &impact::DaemonImpact,
     observed: &impact::DaemonImpact,
 ) -> Result<(), UpdateError> {
-    if consent.policy != impact::Policy::Interrupt
-        || observed.policy != consent.policy
-        || !consent.covers(observed)
-    {
-        return Err(invalid(
-            "Source ownership or interruption scope changed; review the update again",
-        ));
+    let gap = if consent.policy != impact::Policy::Interrupt {
+        Some("the confirmed update does not interrupt".to_owned())
+    } else {
+        consent.uncovered(observed)
+    };
+    match gap {
+        Some(gap) => Err(invalid(format!(
+            "Source ownership or interruption scope changed ({gap}); review the update again"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn fence(

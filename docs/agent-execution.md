@@ -280,9 +280,9 @@ work      6% of Weekly   in 3 days
 hint: `cagents transcript SESSION` reads one; `cagents send SESSION MESSAGE` messages one; `cagents ls --all` lists every project
 ```
 
-A row shows a session or agent ID by its shortest prefix that is unique in the listing, at least eight characters. `send`, `ask`, `transcript` and the `agent` commands accept that prefix. A plain shell's ID is shown in full, because only the `terminal` commands take it and they need the whole ID. When every row is in one project, the listing names it once, with its primary checkout, and shows directories relative to that checkout. Rows from several projects name their own and show directories in full. Each account is listed once, below the rows, with what is left of it. An account is named by its label, without characters that show nothing and cut to 24 columns, or else by its key, shortened as IDs are. A label that would read as another account's name keeps its key beside it, as in `work (a84362d7)`, both together in 24 columns. `--json` names each by its full ID. The last line suggests what to run next.
+A row shows a session or agent ID by its shortest prefix that is unique in the listing, at least eight characters. `send`, `ask`, `transcript` and the `agent` commands accept that prefix. A plain shell's ID is shown in full, because only the `terminal` commands take it and they need the whole ID. A shell, a terminal where no agent has been observed, has no state, so its STATE reads `-` unless it has exited. When every row is in one project, the listing names it once, with its primary checkout, and shows directories relative to that checkout. Rows from several projects name their own and show directories in full. Each account is listed once, below the rows, with what is left of it. An account is named by its label, without characters that show nothing and cut to 24 columns, or else by its key, shortened as IDs are. A label that would read as another account's name keeps its key beside it, as in `work (a84362d7)`, both together in 24 columns. `--json` names each by its full ID. The last line suggests what to run next.
 
-`--json` reports the same listing as compact rows in `data.sessions`, the caller first with `relation` `me`, beside `data.scope`, and every ID in full. A row leaves out what it lacks or what is the default: a peer has no `relation`, a chat no `surface`, a session in its checkout's root no `worktree`, an agent the caller owns no `owner`, and `lineage` appears only where it is not the session's own ID. `state` is the one the text shows, including `exited` and `limited`, and `waiting` for any wait on the user; `project` is the open project's name; `account` names an entry of `data.accounts`, which describes each account once, with each usage window's whole `left_percent` and `resets_at`. Enumerations are lowercase words, and times are Unix seconds. `--fields id,state` prints only the rows, each with every field named and nothing else: a field a row has nothing for reads `null`, `false` or `0`, and one the listing would leave out as the default is stated, so a peer's `relation` is `peer` and a chat's `surface` is `chat`. It implies `--json`; `ls`, `whoami`, `transcript`, `work` and `agent list` take it, and refuse an unknown field with the list of valid ones.
+`--json` reports the same listing as compact rows in `data.sessions`, the caller first with `relation` `me`, beside `data.scope`, and every ID in full. A row leaves out what it lacks or what is the default: a peer has no `relation`, a chat no `surface`, a session in its checkout's root no `worktree`, an agent the caller owns no `owner`, and `lineage` appears only where it is not the session's own ID. `state` is the one the text shows, including `exited` and `limited`, and `waiting` for any wait on the user, and a live shell has none; `unknown` means an agent's provider has not reported what it is doing; `project` is the open project's name; `account` names an entry of `data.accounts`, which describes each account once, with each usage window's whole `left_percent` and `resets_at`. Enumerations are lowercase words, and times are Unix seconds. `--fields id,state` prints only the rows, each with every field named and nothing else: a field a row has nothing for reads `null`, `false` or `0`, and one the listing would leave out as the default is stated, so a peer's `relation` is `peer` and a chat's `surface` is `chat`. It implies `--json`; `ls`, `whoami`, `transcript`, `work` and `agent list` take it, and refuse an unknown field with the list of valid ones.
 
 Each entry carries the live session ID, provider, `idle`/`working`/`waiting` state, working directory, checkout (repository or linked worktree), project, and, for delegated agents, the owner and latest run. `relation` places it relative to the caller: `me`, `parent` (a session of the lineage that owns the caller), `child` (an agent the caller may control; one started by a CLI outside cagents is shown as a user agent, because every such caller shares it), or a peer. A plain shell appears only as the caller or as the owner of a listed agent. `whoami` reports the calling session, its relatives, and peers working in the same checkout, which are the sessions most likely to collide with its edits.
 
@@ -392,9 +392,22 @@ no input method, and refuses file choosers, permission prompts and clipboard
 writes. When the person takes it over, every agent session on it is
 detached at once, commands sent on those sessions answer "Session with given
 id not found: the person took over this page", and the page shows again
-once it is handed back. A pane taken over stays in the
-agent's profile, and scripts its page already runs keep running, so the
-person should not sign in to their own accounts in it. When the lineage
+once it is handed back. While the person has a pane, or after its agent
+has ended, `cagents browser list` reports it as `about:blank` with no title,
+so the agent cannot read what the page shows.
+
+A pane taken over stays in the agent's profile: there, the person is
+signed in to the agent's browser profile, not to their own, and should not
+sign in to their own accounts. Scripts the agent ran on the page keep
+running after the take-over, so the pane warns that they could see what the
+person types until the page is loaded anew. Its Reload page button, a
+reload, or an address typed in its address bar loads it anew, first
+removing the service workers of the page's origin, and of the address's,
+and bypassing or emptying the profile's cache. A link click keeps the
+warning, as does a reload the browser never starts. Going back or forward
+to a page from before that load warns again, since the browser can bring it
+back with the agent's code still running, and a popup opened beside a page
+that warns warns too. When the lineage
 ends, its unused endpoint URLs stop working and its connections close, as do
 a session's within a second of the person limiting its approvals.
 

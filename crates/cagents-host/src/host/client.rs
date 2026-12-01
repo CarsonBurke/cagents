@@ -2375,7 +2375,22 @@ fn process_admitted_request(
             impact,
             relaunch_agents,
         } => {
-            let current = super::state::update::inspect(host, impact.policy, true)?;
+            let (current, unsettled) =
+                super::state::update::inspect_fenced(host, impact.policy, true)?;
+            // A provider still taking in work it accepted, as the last output
+            // of a turn the update just interrupted, settles in moments.
+            // Nothing is prepared yet: busy asks the update to try again, as
+            // it does for any busy source, rather than refuse after it
+            // interrupted that turn. Whatever else changed is still refused.
+            if !unsettled.is_empty() && impact.preserves_consent(&current) {
+                tracing::info!(
+                    ?unsettled,
+                    "update preparation waits for providers to settle"
+                );
+                return Err(ProtocolError::daemon_busy());
+            }
+            let mut current = current;
+            current.blockers.extend(unsettled);
             // A carried terminal given input since the update last looked
             // settles it in moments, or when the person lets its program
             // read it. Nothing is prepared yet: busy asks the update to try
@@ -2411,6 +2426,7 @@ fn process_admitted_request(
             let carried = super::state::update::mark_carried_agent_runs(host, &current)?;
             let (terminals, chats) =
                 super::state::prepare_preserving_upgrade(host, current.capability, relaunch_agents)
+                    .map_err(super::state::confirmed_preparation_refusal)
                     .inspect_err(|_| {
                         super::state::update::clear_carried_agent_runs(host, &carried)
                     })?;

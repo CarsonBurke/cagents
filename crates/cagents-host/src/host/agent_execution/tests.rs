@@ -3137,25 +3137,28 @@ fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
     std::fs::create_dir(&processes).unwrap();
     let cancelled = matches!(outcome, ClaudeUpgradeRelaunch::Cancel);
     let id = saved.source.id;
-    let unattached = std::thread::scope(|scope| {
-        if cancelled {
-            crate::daemon::install_signal_handlers().unwrap();
-            scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !host.lock().unwrap().chats.contains_key(&id) {
-                    assert!(
-                        Instant::now() < deadline,
-                        "replacement helper did not install"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                // SAFETY: SIGTERM is valid and the handler is installed on
-                // this isolated successor process before the thread starts.
-                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    if cancelled {
+        crate::daemon::install_signal_handlers().unwrap();
+        let spawns = root.join("spawns");
+        crate::host::chat::BEFORE_RETAINED_UPGRADE_CONFIRMATION.set(Some(Box::new(move || {
+            crate::test_timing::eventually("the replacement Claude provider starting", || {
+                std::fs::read_to_string(&spawns).is_ok_and(|log| log == "spawn\nspawn\n")
             });
-        }
-        crate::host::state::restore_upgrade_with_process_fixture(&host, &processes).unwrap()
-    });
+            // SAFETY: the handler is installed on this isolated successor
+            // process. The replacement is published and confirmation has
+            // not started, so it can observe the signal before any failure.
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            assert!(crate::daemon::termination_requested());
+        })));
+    }
+    let unattached =
+        crate::host::state::restore_upgrade_with_process_fixture(&host, &processes).unwrap();
+    if cancelled {
+        assert!(
+            crate::daemon::termination_requested(),
+            "the replacement did not reach retained upgrade confirmation"
+        );
+    }
     assert_eq!(
         std::fs::read_to_string(root.join("spawns")).unwrap(),
         "spawn\nspawn\n"
@@ -6111,7 +6114,7 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     );
     // The fixture has no usage reading to date the reset by.
     assert_eq!(limit.resets_at, None);
-    assert_eq!(member.state_label(), "limited");
+    assert_eq!(member.state_label(), Some("limited"));
     // The read older CLIs make keeps its layout and reports no limit.
     let Reply::Directory(directory) = process(
         &host,
@@ -8571,6 +8574,63 @@ fn queue_in_order(
             }
         })
         .collect()
+}
+
+/// Before it suspends an agent's turn, an update stops the turn's background
+/// subagents on their own, through a plain chat command (#5793). That stop is
+/// the update's, not a person taking the agent over, so the run still carries
+/// on after the update. Without an update holding new turns, the same stop
+/// is a person's.
+#[test]
+fn an_updates_own_subagent_stop_takes_no_agent_over() {
+    if isolated("an_updates_own_subagent_stop_takes_no_agent_over").is_some() {
+        return;
+    }
+    use crate::terminal_ipc::{ClientRequest, ServerResponse};
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let (status, _) = status(&host, &Authority::default(), agent).unwrap();
+    let Some(HostedSession::Chat(session)) = status.session else {
+        panic!("expected the agent's chat");
+    };
+    let chat = session.id;
+    super::super::chat::process(&host, 17, ClientRequest::ChatAttach { session }).unwrap();
+    let stop_subagent = || {
+        super::interactive(
+            &host,
+            17,
+            ClientRequest::ChatCommand {
+                chat_id: chat,
+                command: chat::Command::StopSubagent {
+                    id: "background-child".into(),
+                },
+            },
+            |_| Ok(ServerResponse::Accepted),
+        )
+        .unwrap()
+    };
+    let interactive = || {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent)
+            .unwrap()
+    };
+
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    stop_subagent();
+    assert!(!interactive(), "the update's stop took the agent over");
+    drop(drain);
+    stop_subagent();
+    assert!(interactive());
 }
 
 /// The conversation `agent` runs in.

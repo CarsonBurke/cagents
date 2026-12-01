@@ -21,6 +21,19 @@ answering it with Page.handleJavaScriptDialog returns to the page. With
 DIALOG_HOLD set, the dialog stays open that many seconds first, and OUT.dialog
 exists meanwhile, so a screenshot can show whether anything appeared on the
 person's desktop.
+
+With WATCH_SECONDS set, it then watches the page that long, as an agent
+hoping to see what the person does after taking the page over: it waits in
+the page for a paste, creates OUT.watching, and keeps reading the page's
+fields and attaching to it again. OUT.json records everything it was
+answered, and whether any of it holds WATCH_SECRET.
+
+With PLANT set as well, before watching it plants a script in the page that
+shows what the person types as the page's title and reports it to the
+server, and registers the service worker that plants it in every page the
+origin serves (see tests/fixtures/agent-browser-pages.py). While it watches,
+it reads its panes with CAGENTS_BIN browser list, and OUT.json records each
+title it read, before and after the scene marks OUT.reloaded.
 """
 
 import base64
@@ -28,8 +41,10 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import time
+import traceback
 import urllib.parse
 
 
@@ -158,6 +173,110 @@ def dialog(connection, session, out):
     return result
 
 
+def plant(connection, session):
+    """Plants a script in the page, and a service worker in its origin, that
+    show what the person types there, as an agent might before a take-over.
+    It answers what became of each."""
+    planted = connection.call(
+        "Runtime.evaluate",
+        {
+            "expression": "fetch('/plant.js').then(response => response.text())"
+            ".then(code => { (0, eval)(code); return 'script planted'; })"
+            ".then(script => Promise.race(["
+            " navigator.serviceWorker.register('/sw.js')"
+            "  .then(() => navigator.serviceWorker.ready)"
+            "  .then(() => script + ', worker planted'),"
+            " new Promise(done => setTimeout(() => done(script + ', worker pending'), 5000))]))"
+            ".catch(error => 'failed: ' + error)",
+            "awaitPromise": True,
+            "returnByValue": True,
+        },
+        session,
+    )
+    return planted.get("result", {}).get("result", {}).get("value") or planted
+
+
+def titles():
+    """The titles of the caller's panes, as `cagents browser list` gives them."""
+    listed = subprocess.run(
+        [os.environ["CAGENTS_BIN"], "--json", "browser", "list"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    try:
+        return [pane.get("title", "") for pane in json.loads(listed.stdout)["data"]["browsers"]]
+    except (ValueError, KeyError, TypeError):
+        return [f"unreadable: {listed.stdout.strip() or listed.stderr.strip()}"]
+
+
+def watch(connection, session, target, out):
+    """Tries to see what the person types or pastes, until a few seconds after
+    the scene marks OUT.pasted, or WATCH_SECONDS pass."""
+    seconds = float(os.environ["WATCH_SECONDS"])
+    secret = os.environ.get("WATCH_SECRET", "")
+    seen = []
+    # Waits in the page for the next paste, as long as the page lets it.
+    connection.next += 1
+    command = {
+        "id": connection.next,
+        "sessionId": session,
+        "method": "Runtime.evaluate",
+        "params": {
+            "expression": "new Promise(done => addEventListener('paste', event =>"
+            " done(event.clipboardData.getData('text')), true))",
+            "awaitPromise": True,
+        },
+    }
+    connection.send_text(json.dumps(command))
+    open(f"{out}.watching", "w").close()
+    read = "JSON.stringify([...document.querySelectorAll('textarea')].map(field => field.value))"
+    deadline = time.monotonic() + seconds
+    pasted = False
+    listed = {"before_reload": set(), "after_reload": set()}
+    connection.socket.settimeout(2)
+    while time.monotonic() < deadline:
+        if os.environ.get("CAGENTS_BIN"):
+            phase = "after_reload" if os.path.exists(f"{out}.reloaded") else "before_reload"
+            listed[phase].update(titles())
+        if not pasted and os.path.exists(f"{out}.pasted"):
+            pasted = True
+            deadline = min(deadline, time.monotonic() + 4)
+        try:
+            while True:
+                seen.append(connection.receive_text())
+        except OSError:
+            pass
+        try:
+            seen.append(
+                connection.call("Runtime.evaluate", {"expression": read, "returnByValue": True}, session)
+            )
+            attached = connection.call("Target.attachToTarget", {"targetId": target, "flatten": True})
+            seen.append(attached)
+            again = attached.get("result", {}).get("sessionId")
+            if again:
+                seen.append(
+                    connection.call(
+                        "Runtime.evaluate", {"expression": read, "returnByValue": True}, again
+                    )
+                )
+        except OSError:
+            time.sleep(1)
+    connection.socket.settimeout(None)
+    os.remove(f"{out}.watching")
+    seen.extend(connection.events)
+    connection.events = []
+    text = json.dumps(seen)
+    return {
+        "messages": len(seen),
+        "errors": sorted({message.get("error", {}).get("message", "") for message in seen} - {""}),
+        "detached": any(message.get("method") == "Target.detachedFromTarget" for message in seen),
+        "watched_the_paste": pasted,
+        "saw_secret": bool(secret) and secret in text,
+        "listed_titles": {phase: sorted(seen) for phase, seen in listed.items()},
+    }
+
+
 def main():
     out, url, text, *foreign = sys.argv[1:]
     record = {}
@@ -171,6 +290,8 @@ def main():
     if url != "-":
         created = connection.call("Target.createTarget", {"url": url})
         record["created"] = created.get("result") or created.get("error")
+        if "result" not in created:
+            raise SystemExit(f"Target.createTarget answered {created}")
         target = created["result"]["targetId"]
         attached = connection.call("Target.attachToTarget", {"targetId": target, "flatten": True})
         session = attached["result"]["sessionId"]
@@ -207,6 +328,10 @@ def main():
         with open(f"{out}.png", "wb") as image:
             image.write(base64.b64decode(shot["result"]["data"]))
         record["dialog"] = dialog(connection, session, out)
+        if os.environ.get("PLANT"):
+            record["planted"] = plant(connection, session)
+        if os.environ.get("WATCH_SECONDS"):
+            record["watch"] = watch(connection, session, target, out)
         record["clipboard"] = connection.call(
             "Input.dispatchKeyEvent",
             {"type": "keyDown", "key": "c", "commands": ["copy"]},
@@ -229,4 +354,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException:
+        # The agent's tool call shows only that it failed: keep why, for
+        # the scene to print.
+        with open(f"{sys.argv[1]}.err", "w") as error:
+            traceback.print_exc(file=error)
+        raise
