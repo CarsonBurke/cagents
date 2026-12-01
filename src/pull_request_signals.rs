@@ -152,6 +152,65 @@ fn script(
     }
 }
 
+/// What a shell command or tool call among a conversation's items points
+/// at, read as [`command`] and [`tool`] read one, or `None` while it has not
+/// settled or when `content` is no call. A command is read with its output,
+/// and as failed when it exited nonzero; one that only read, searched or
+/// listed files names no work.
+pub fn call(content: &crate::chat::ItemContent) -> Option<Vec<Signal>> {
+    use crate::chat::{CommandAction, ItemContent, ToolStatus};
+    match content {
+        ItemContent::Command {
+            command,
+            working_directory,
+            action,
+            status,
+            exit_code,
+            output,
+            ..
+        } => {
+            if status.is_live() {
+                return None;
+            }
+            // Reads, searches and listings name files, not work.
+            if *action != CommandAction::Run {
+                return Some(Vec::new());
+            }
+            let script = if working_directory.is_empty() {
+                command.clone()
+            } else {
+                format!("cd {} && {command}", shell_quote(working_directory))
+            };
+            let succeeded = match status {
+                ToolStatus::Succeeded => Some(exit_code.is_none_or(|code| code == 0)),
+                ToolStatus::Failed => Some(false),
+                _ => exit_code.map(|code| code == 0),
+            };
+            Some(self::command(&script, output, succeeded))
+        }
+        ItemContent::Tool {
+            name,
+            input,
+            output,
+            status,
+        } => (!status.is_live()).then(|| tool(name, input, output)),
+        _ => None,
+    }
+}
+
+/// `word` as one shell word.
+pub fn shell_quote(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&byte))
+    {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
 /// A tool call other than a shell command, such as a forge MCP server's.
 pub fn tool(name: &str, input: &str, output: &str) -> Vec<Signal> {
     let lower = name.to_ascii_lowercase();

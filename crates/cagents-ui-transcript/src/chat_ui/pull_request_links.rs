@@ -127,6 +127,10 @@ pub struct Labels {
     /// repository where the conversation worked on that pull request. A bare
     /// `#339` in the chat may mean any of them.
     numbered: Arc<Numbered>,
+    /// The same, from the conversation's tool calls the chat holds, which
+    /// say it before the inspector has listed the conversation, or when it
+    /// never does.
+    tooled: Arc<Numbered>,
 }
 
 /// Each number a conversation names a pull request by, with the
@@ -160,6 +164,254 @@ impl Numbered {
 
     fn get(&self, number: u64) -> &[Repository] {
         self.0.get(&number).map_or(&[], |repositories| repositories)
+    }
+
+    fn name(&mut self, repository: Repository, number: u64) {
+        let repositories = self.0.entry(number).or_default();
+        if !repositories.contains(&repository) {
+            let mut grown = std::mem::take(repositories).into_vec();
+            grown.push(repository);
+            *repositories = grown.into();
+        }
+    }
+}
+
+/// The pull requests a chat's own tool calls name by repository and number,
+/// as `gh pr view 339 -R owner/repo`, a pull request's address in a command,
+/// or a forge tool's arguments do: read with the daemon's own reading of a
+/// call (see [`crate::pull_request_signals::call`]), so a bare `#339` in the
+/// chat means what its tool calls meant before the inspector has listed the
+/// conversation. Its agents' calls count, as they do in the daemon's list.
+///
+/// Each call is read once it has settled, as its output is then whole; one
+/// still running says nothing yet, and one that comes again with more of its
+/// output is read again. What a call named stays named for the conversation,
+/// as it does in the daemon's list, though the chat lets the call itself go.
+/// Only the calls the chat has held count: those of a long conversation's
+/// earlier turns the chat never loaded wait for the inspector's list. A call
+/// on a branch, as a bare `gh pr merge` is, names nothing here: which pull
+/// request a branch heads is the forge's to say, and so the inspector's.
+#[derive(Debug, Default)]
+pub struct Tooled {
+    /// The conversation the calls are of.
+    conversation: Option<crate::model::TerminalId>,
+    /// How much of each settled call was read, by agent, the conversation's
+    /// own calls under `""`, and item.
+    read: HashMap<Box<str>, HashMap<Box<str>, Extent>>,
+    numbered: Arc<Numbered>,
+    /// What of `numbered` the calls worked on rather than only mentioned.
+    worked: Numbered,
+    /// Numbers the calls worked on without naming a repository, as `gh pr
+    /// merge 20` does, which the daemon takes for the chat's own.
+    worked_own: std::collections::HashSet<u64>,
+    /// Counts the changes to what the calls name.
+    revision: u64,
+}
+
+/// How much of a settled call was read: how it ended and the length of
+/// what it ran and printed, which grows when a call comes again in full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Extent {
+    status: crate::chat::ToolStatus,
+    exit_code: Option<i32>,
+    length: usize,
+}
+
+impl Extent {
+    fn of(content: &crate::chat::ItemContent) -> Option<Self> {
+        use crate::chat::ItemContent;
+        let (status, exit_code, length) = match content {
+            ItemContent::Command {
+                command,
+                output,
+                status,
+                exit_code,
+                ..
+            } => (*status, *exit_code, command.len() + output.len()),
+            ItemContent::Tool {
+                input,
+                output,
+                status,
+                ..
+            } => (*status, None, input.len() + output.len()),
+            _ => return None,
+        };
+        (!status.is_live()).then_some(Self {
+            status,
+            exit_code,
+            length,
+        })
+    }
+
+    /// Whether reading a call as far as `self` read all of it at `now`: it
+    /// ended the same way and has no more to read, as when the chat holds
+    /// its excerpt again.
+    fn covers(&self, now: &Self) -> bool {
+        self.status == now.status && self.exit_code == now.exit_code && self.length >= now.length
+    }
+}
+
+impl Tooled {
+    /// Reads what `conversation`'s settled tool calls in `now`, its own and
+    /// its agents', name that has not been read, and reports whether what
+    /// they name changed. The items each transcript shares with `previous`,
+    /// the snapshot observed last, from its start are not looked at again.
+    /// Another conversation's calls start afresh.
+    pub fn observe(
+        &mut self,
+        conversation: crate::model::TerminalId,
+        previous: &crate::chat::Snapshot,
+        now: &crate::chat::Snapshot,
+    ) -> bool {
+        let fresh = self.conversation != Some(conversation);
+        let mut changed = false;
+        if fresh {
+            changed = !self.numbered.0.is_empty() || !self.worked_own.is_empty();
+            *self = Self {
+                conversation: Some(conversation),
+                revision: self.revision,
+                ..Self::default()
+            };
+        }
+        let mut numbered = None;
+        changed |= self.read_items(
+            None,
+            if fresh { &[] } else { &previous.items },
+            &now.items,
+            &mut numbered,
+        );
+        for agent in &now.subagents {
+            let earlier = (!fresh)
+                .then(|| {
+                    previous
+                        .subagents
+                        .iter()
+                        .find(|earlier| earlier.id == agent.id)
+                })
+                .flatten()
+                .map_or(&[][..], |earlier| &earlier.items);
+            changed |= self.read_items(Some(&agent.id), earlier, &agent.items, &mut numbered);
+        }
+        if let Some(numbered) = numbered {
+            self.numbered = Arc::new(numbered);
+            changed = true;
+        }
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+
+    /// Reads one transcript's calls, those of `agent` or the conversation's
+    /// own, naming what is new in `numbered`, taken from `self.numbered`
+    /// once something is. Reports whether work was newly recorded.
+    fn read_items(
+        &mut self,
+        agent: Option<&str>,
+        previous: &[Arc<crate::chat::Item>],
+        items: &[Arc<crate::chat::Item>],
+        numbered: &mut Option<Numbered>,
+    ) -> bool {
+        use crate::pull_request_signals::{self, Reference};
+        let unchanged = previous
+            .iter()
+            .zip(items)
+            .take_while(|(before, now)| Arc::ptr_eq(before, now))
+            .count();
+        let mut changed = false;
+        for item in &items[unchanged..] {
+            let Some(extent) = Extent::of(&item.content) else {
+                continue;
+            };
+            let read = self.read.get(agent.unwrap_or_default());
+            if read
+                .and_then(|read| read.get(item.id.as_str()))
+                .is_some_and(|read| read.covers(&extent))
+            {
+                continue;
+            }
+            self.read
+                .entry(agent.unwrap_or_default().into())
+                .or_default()
+                .insert(item.id.as_str().into(), extent);
+            for signal in pull_request_signals::call(&item.content).unwrap_or_default() {
+                let worked = signal.relation.worked_on();
+                let (repository, number) = match signal.reference {
+                    Reference::PullRequest(key) => (
+                        Repository::of(&GitHubRepoKey::from(&key.repository)),
+                        key.number,
+                    ),
+                    Reference::Number(number) => {
+                        changed |= worked && self.worked_own.insert(number);
+                        continue;
+                    }
+                    Reference::Branch { .. } | Reference::CurrentBranch { .. } => continue,
+                };
+                if worked && !self.worked.get(number).contains(&repository) {
+                    // Work counts in the chat's own repository, where a
+                    // mention does not.
+                    self.worked.name(repository.clone(), number);
+                    changed = true;
+                }
+                let current = numbered.as_ref().unwrap_or(&self.numbered);
+                if current.get(number).contains(&repository) {
+                    continue;
+                }
+                numbered
+                    .get_or_insert_with(|| Numbered(self.numbered.0.clone()))
+                    .name(repository, number);
+            }
+        }
+        changed
+    }
+
+    /// Counts the changes to what the calls name, so the labels built from
+    /// them can tell they are stale.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// What the calls name for a chat of `own` repository. As the daemon
+    /// reads every bare `#N` in prose as the chat's own, a pull request of
+    /// its own the calls only mentioned says nothing of what `#N` means, as
+    /// one the inspector lists only as mentioned does not; one they worked
+    /// on by number alone is its own.
+    fn numbered(&self, own: Option<&Repository>) -> Arc<Numbered> {
+        let Some(own) = own else {
+            return self.numbered.clone();
+        };
+        let kept = |number: u64, repository: &Repository| {
+            repository != own || self.worked.get(number).contains(repository)
+        };
+        let as_is = self.numbered.0.iter().all(|(number, repositories)| {
+            repositories
+                .iter()
+                .all(|repository| kept(*number, repository))
+        }) && self
+            .worked_own
+            .iter()
+            .all(|number| self.numbered.get(*number).contains(own));
+        if as_is {
+            return self.numbered.clone();
+        }
+        let mut numbered = Numbered(
+            self.numbered
+                .0
+                .iter()
+                .filter_map(|(number, repositories)| {
+                    let kept: Box<[Repository]> = repositories
+                        .iter()
+                        .filter(|repository| kept(*number, repository))
+                        .cloned()
+                        .collect();
+                    (!kept.is_empty()).then_some((*number, kept))
+                })
+                .collect(),
+        );
+        for number in &self.worked_own {
+            numbered.name(own.clone(), *number);
+        }
+        Arc::new(numbered)
     }
 }
 
@@ -337,17 +589,20 @@ impl Board {
         &self,
         project: Option<ProjectId>,
         inspected: &Inspected,
+        tooled: &Tooled,
         watched: bool,
     ) -> Labels {
+        let repository = project
+            .and_then(|project| {
+                self.repositories
+                    .iter()
+                    .find(|(listed, _)| *listed == project)
+            })
+            .and_then(|(_, repository)| repository.clone())
+            .or_else(|| inspected.repository.clone());
         Labels {
-            repository: project
-                .and_then(|project| {
-                    self.repositories
-                        .iter()
-                        .find(|(listed, _)| *listed == project)
-                })
-                .and_then(|(_, repository)| repository.clone())
-                .or_else(|| inspected.repository.clone()),
+            tooled: tooled.numbered(repository.as_ref()),
+            repository,
             board: self.facts.clone(),
             conversation: inspected.facts.clone(),
             watched,
@@ -493,8 +748,8 @@ impl Labels {
                 // [`named`]), so that reads alike apart.
                 if reference.repository.is_none() {
                     let number = reference.number;
-                    let elsewhere = self.numbered.get(number);
-                    if elsewhere != other.numbered.get(number)
+                    let elsewhere = self.elsewhere(number);
+                    if elsewhere != other.elsewhere(number)
                         || !elsewhere.iter().all(|repository| {
                             self.id_reads_alike(
                                 other,
@@ -557,6 +812,23 @@ impl Labels {
             }
         }
         true
+    }
+
+    /// The repositories the conversation named pull request `number` in:
+    /// what the inspector listed, and what the chat's tool calls named.
+    fn elsewhere(&self, number: u64) -> std::borrow::Cow<'_, [Repository]> {
+        let (listed, tooled) = (self.numbered.get(number), self.tooled.get(number));
+        if tooled.iter().all(|repository| listed.contains(repository)) {
+            return listed.into();
+        }
+        let mut both = listed.to_vec();
+        both.extend(
+            tooled
+                .iter()
+                .filter(|repository| !listed.contains(repository))
+                .cloned(),
+        );
+        both.into()
     }
 
     /// Whether no source lists any pull request, so no reference by number
@@ -626,7 +898,7 @@ impl Labels {
         if !named.is_empty() {
             return one(named);
         }
-        let conversation = self.numbered.get(number);
+        let conversation = self.elsewhere(number);
         // A repository the message points at, other than the chat's, in
         // which the conversation never named this number, leaves it
         // ambiguous whatever the conversation named.
@@ -1529,6 +1801,7 @@ pub mod fixture {
             conversation: Arc::new(Facts::of_conversation(list)),
             watched: true,
             numbered: Arc::new(Numbered::of_conversation(list)),
+            tooled: Arc::default(),
         }
     }
 
@@ -1746,7 +2019,7 @@ mod tests {
         let board = Board::default();
         let title = |inspected: &Inspected| {
             board
-                .labels(None, inspected, true)
+                .labels(None, inspected, &Tooled::default(), true)
                 .label(&key("https://github.com/acme/widgets/pull/20"))
                 .text
         };
@@ -1789,7 +2062,7 @@ mod tests {
         let mut board = Board::default();
         let none = |_| None;
         assert!(board.refresh(&projects, none));
-        let before = board.labels(None, &Inspected::default(), false);
+        let before = board.labels(None, &Inspected::default(), &Tooled::default(), false);
 
         // A poll of the first project that saw #21 open and nothing else.
         let first = projects[0].id;
@@ -1802,7 +2075,7 @@ mod tests {
             ],
         ));
         assert!(board.refresh(&projects, none));
-        let after = board.labels(None, &Inspected::default(), false);
+        let after = board.labels(None, &Inspected::default(), &Tooled::default(), false);
         assert!(Arc::ptr_eq(&before.board[1], &after.board[1]), "tools kept");
         let widgets = |number| key(&format!("https://github.com/acme/widgets/pull/{number}"));
         assert!(before.reads_alike(&after, &widgets(20).into()));
@@ -1827,7 +2100,7 @@ mod tests {
                 .collect(),
         );
         assert!(board.refresh(&projects, none));
-        let shadowed = board.labels(None, &Inspected::default(), false);
+        let shadowed = board.labels(None, &Inspected::default(), &Tooled::default(), false);
         assert!(after.reads_alike(&shadowed, &widgets(20).into()));
         assert_eq!(
             shadowed.label(&widgets(20)).glyph,
@@ -1904,18 +2177,23 @@ mod tests {
         let mut inspected = Inspected::default();
         inspected.accept(CONVERSATION, 1, true, &Arc::new(fixture_list()));
         let label = board
-            .labels(Some(project), &inspected, true)
+            .labels(Some(project), &inspected, &Tooled::default(), true)
             .label(&key(url));
         assert_eq!(label.glyph, Some(WorktreePullRequestState::Merged));
         assert_eq!(label.text, "#20\u{a0}Retry stalled daemon handshakes");
         // A pull request only the inspector listed still reads from it.
         let only_listed = board
-            .labels(Some(project), &inspected, true)
+            .labels(Some(project), &inspected, &Tooled::default(), true)
             .label(&key("https://github.com/acme/widgets/pull/21"));
         assert_eq!(only_listed.glyph, Some(WorktreePullRequestState::Merged));
         // One neither holds is its reference alone.
         let unknown = board
-            .labels(Some(project), &Inspected::default(), false)
+            .labels(
+                Some(project),
+                &Inspected::default(),
+                &Tooled::default(),
+                false,
+            )
             .label(&key("https://github.com/acme/widgets/pull/77"));
         assert_eq!((unknown.glyph, unknown.text.as_str()), (None, "#77"));
     }
@@ -1926,8 +2204,8 @@ mod tests {
         inspected.accept(CONVERSATION, 1, true, &Arc::new(fixture_list()));
         let board = Board::default();
         let url = "https://github.com/acme/widgets/pull/20";
-        let watched = board.labels(None, &inspected, true);
-        let unwatched = board.labels(None, &inspected, false);
+        let watched = board.labels(None, &inspected, &Tooled::default(), true);
+        let unwatched = board.labels(None, &inspected, &Tooled::default(), false);
         let label = unwatched.label(&key(url));
         assert_eq!(label.glyph, None);
         assert_eq!(label.text, watched.label(&key(url)).text);
@@ -1937,7 +2215,10 @@ mod tests {
             label.tip(url)
         );
         assert!(!watched.reads_alike(&unwatched, &key(url).into()));
-        assert!(watched.reads_alike(&board.labels(None, &inspected, true), &key(url).into()));
+        assert!(watched.reads_alike(
+            &board.labels(None, &inspected, &Tooled::default(), true),
+            &key(url).into()
+        ));
         // One no source names reads the same either way.
         let unknown = key("https://github.com/acme/widgets/pull/77");
         assert!(watched.reads_alike(&unwatched, &unknown.into()));
@@ -2520,6 +2801,210 @@ mod tests {
             board: Arc::new([Arc::new(facts)]),
             ..fixture()
         }
+    }
+
+    /// A shell command the chat ran, `id` among its items, that exited with
+    /// `exit` once it settled.
+    fn ran(
+        id: &str,
+        command: &str,
+        output: &str,
+        status: crate::chat::ToolStatus,
+        exit: Option<i32>,
+    ) -> Arc<crate::chat::Item> {
+        Arc::new(crate::chat::Item {
+            started_at: None,
+            id: id.into(),
+            role: crate::chat::Role::Assistant,
+            content: crate::chat::ItemContent::Command {
+                label: String::new(),
+                command: command.into(),
+                working_directory: String::new(),
+                action: crate::chat::CommandAction::Run,
+                status,
+                exit_code: exit,
+                duration_ms: None,
+                output: output.into(),
+            },
+            at: None,
+        })
+    }
+
+    /// A settled command that succeeded.
+    fn succeeded(id: &str, command: &str) -> Arc<crate::chat::Item> {
+        ran(id, command, "", crate::chat::ToolStatus::Succeeded, Some(0))
+    }
+
+    fn snapshot(items: &[Arc<crate::chat::Item>]) -> crate::chat::Snapshot {
+        crate::chat::Snapshot {
+            items: items.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn conversation(n: u128) -> crate::model::TerminalId {
+        crate::model::TerminalId::from_uuid(uuid::Uuid::from_u128(n))
+    }
+
+    /// [`on_the_board`]'s labels, with what `tooled`'s calls named.
+    fn tooled_on_the_board(tooled: &Tooled) -> Labels {
+        let labels = on_the_board();
+        Labels {
+            tooled: tooled.numbered(labels.repository.as_ref()),
+            ..labels
+        }
+    }
+
+    const THERE_20: &str = "As \u{2007}\u{2007}octo/\u{2060}stats#20\u{a0}Twenty in stats says.";
+
+    fn shown_20(tooled: &Tooled) -> String {
+        shown("As #20 says.", tooled_on_the_board(tooled))
+    }
+
+    #[test]
+    fn a_bare_number_a_tool_call_named_in_another_repository_reads_there_before_the_inspector_lists_it()
+     {
+        use crate::chat::ToolStatus::{Running, Succeeded, Waiting};
+        let mut tooled = Tooled::default();
+        let none = snapshot(&[]);
+        let viewing = snapshot(&[ran(
+            "view",
+            "gh pr view 20 -R octo/stats",
+            "",
+            Running,
+            None,
+        )]);
+        assert!(!tooled.observe(conversation(1), &none, &viewing));
+        // One still running, or waiting, says nothing yet.
+        assert_eq!(shown_20(&tooled), format!("As {OWN_20} says."));
+        let waiting = snapshot(&[ran(
+            "view",
+            "gh pr view 20 -R octo/stats",
+            "",
+            Waiting,
+            None,
+        )]);
+        assert!(!tooled.observe(conversation(1), &viewing, &waiting));
+        let viewed = snapshot(&[ran(
+            "view",
+            "gh pr view 20 -R octo/stats",
+            "title:\tDrop the author filter",
+            Succeeded,
+            Some(0),
+        )]);
+        assert!(tooled.observe(conversation(1), &waiting, &viewed));
+        assert_eq!(tooled.revision(), 1);
+        assert_eq!(shown_20(&tooled), THERE_20);
+        assert!(
+            !on_the_board().reads_alike(
+                &tooled_on_the_board(&tooled),
+                &Named::Reference(Reference {
+                    repository: None,
+                    number: 20,
+                })
+            ),
+            "so a message showing #20 relabels"
+        );
+        // What it named stays named once the chat lets the call go, and calls
+        // it has read, or that name nothing new, change nothing.
+        let later = snapshot(&[succeeded("ls", "ls")]);
+        assert!(!tooled.observe(conversation(1), &viewed, &viewed));
+        assert!(!tooled.observe(conversation(1), &viewed, &later));
+        assert_eq!(tooled.revision(), 1);
+        assert_eq!(shown_20(&tooled), THERE_20);
+        // Another conversation's calls start afresh.
+        assert!(tooled.observe(conversation(2), &later, &later));
+        assert_eq!(tooled.revision(), 2);
+        assert_eq!(shown_20(&tooled), format!("As {OWN_20} says."));
+    }
+
+    #[test]
+    fn a_tool_call_only_mentioning_the_chats_own_pull_request_leaves_a_bare_number_elsewhere() {
+        let mut tooled = Tooled::default();
+        let viewed = [
+            succeeded("there", "gh pr view 20 -R octo/stats"),
+            succeeded("own", "gh pr view 20 -R acme/widgets"),
+        ];
+        assert!(tooled.observe(conversation(1), &snapshot(&[]), &snapshot(&viewed)));
+        assert_eq!(shown_20(&tooled), THERE_20);
+        // Work on the chat's own makes it as likely meant, so neither is
+        // shown, whether the call names the repository or only the number.
+        for work in [
+            "gh pr checkout 20 -R acme/widgets",
+            "gh pr merge 20 --squash",
+        ] {
+            let mut worked = Tooled::default();
+            let items = [viewed.as_slice(), &[succeeded("work", work)]].concat();
+            assert!(worked.observe(conversation(1), &snapshot(&[]), &snapshot(&items)));
+            assert_eq!(shown_20(&worked), "As #20 says.", "{work}");
+        }
+    }
+
+    #[test]
+    fn a_tool_call_is_read_as_the_daemon_reads_it() {
+        use crate::chat::ToolStatus::{Failed, Succeeded};
+        let ambiguous = |item: Arc<crate::chat::Item>| {
+            let mut tooled = Tooled::default();
+            let items = [succeeded("there", "gh pr view 20 -R octo/stats"), item];
+            tooled.observe(conversation(1), &snapshot(&[]), &snapshot(&items));
+            shown_20(&tooled) != THERE_20
+        };
+        let checkout = "gh pr checkout 20 -R acme/widgets";
+        assert!(ambiguous(ran("own", checkout, "", Succeeded, Some(0))));
+        // A command that failed did no work, whatever status it ended with.
+        assert!(!ambiguous(ran("own", checkout, "", Succeeded, Some(1))));
+        assert!(!ambiguous(ran("own", checkout, "", Failed, None)));
+        // A read or search names files, not work.
+        let mut read = succeeded("read", "gh pr view 20 -R octo/stats");
+        if let crate::chat::ItemContent::Command { action, .. } =
+            &mut Arc::make_mut(&mut read).content
+        {
+            *action = crate::chat::CommandAction::Search;
+        }
+        let mut tooled = Tooled::default();
+        assert!(!tooled.observe(conversation(1), &snapshot(&[]), &snapshot(&[read])));
+    }
+
+    #[test]
+    fn a_call_that_comes_again_in_full_is_read_again() {
+        use crate::chat::ToolStatus::Succeeded;
+        let mut tooled = Tooled::default();
+        let excerpt = snapshot(&[ran("create", "gh pr create --fill", "", Succeeded, Some(0))]);
+        assert!(!tooled.observe(conversation(1), &snapshot(&[]), &excerpt));
+        let whole = snapshot(&[ran(
+            "create",
+            "gh pr create --fill",
+            "https://github.com/octo/stats/pull/20\n",
+            Succeeded,
+            Some(0),
+        )]);
+        assert!(tooled.observe(conversation(1), &excerpt, &whole));
+        assert_eq!(shown_20(&tooled), THERE_20);
+        // Its excerpt again has nothing more to read.
+        assert!(!tooled.observe(conversation(1), &whole, &excerpt));
+    }
+
+    #[test]
+    fn an_agents_tool_calls_name_what_the_conversations_bare_numbers_mean() {
+        let agent = |items: &[Arc<crate::chat::Item>]| crate::chat::Subagent {
+            id: "explore".into(),
+            kind: "Explore".into(),
+            description: String::new(),
+            status: crate::chat::ToolStatus::Running,
+            model: None,
+            waiting: false,
+            detail: String::new(),
+            background: false,
+            items: items.to_vec(),
+        };
+        let mut tooled = Tooled::default();
+        let mut exploring = snapshot(&[]);
+        exploring.subagents = vec![agent(&[])];
+        assert!(!tooled.observe(conversation(1), &snapshot(&[]), &exploring));
+        let mut explored = snapshot(&[]);
+        explored.subagents = vec![agent(&[succeeded("view", "gh pr view 20 -R octo/stats")])];
+        assert!(tooled.observe(conversation(1), &exploring, &explored));
+        assert_eq!(shown_20(&tooled), THERE_20);
     }
 
     #[test]

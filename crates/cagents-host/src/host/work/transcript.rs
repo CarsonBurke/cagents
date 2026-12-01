@@ -5,7 +5,7 @@
 //! or its Store taking part. Only the fields that name commands, tool calls
 //! and prose are read; everything else in a line is ignored.
 
-use crate::pull_request_signals::{self, Reference, Relation, Signal};
+use crate::pull_request_signals::{self, Reference, Relation, Signal, shell_quote};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -346,18 +346,6 @@ fn codex_script(arguments: &Value) -> Option<String> {
             None => script,
         },
     )
-}
-
-pub(super) fn shell_quote(word: &str) -> String {
-    if !word.is_empty()
-        && word
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&byte))
-    {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
 }
 
 /// A Codex call's output text and whether it succeeded: structured as

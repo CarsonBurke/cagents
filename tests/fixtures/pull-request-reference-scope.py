@@ -15,6 +15,11 @@ The next Claude turn then replays a conversation that
   filter ignores co-authors "as #339's own caveats say", meaning the
   gh-stats pull request, not the chat repository's #339.
 
+With --tool-only, the report names no other repository, so only the tool
+call says which #339 it means, and the turn waits 15 seconds before it
+starts, so the inspector can be closed before it lists the conversation:
+    scripts/native-evidence env python3 tests/fixtures/pull-request-reference-scope.py --tool-only
+
 Every Claude turn in the fixture replays the same frames until
 fixture-frames.jsonl is removed. Nothing here reaches the network or a real
 provider home.
@@ -79,24 +84,27 @@ VIEW_OUTPUT = (
     "Caveat: the REST commits?author= filter matches only a commit's author, so "
     "co-authors are counted from the trailers instead.")
 
-FRAMES = [
-    text("scope-plan", "#340 needs co-authors counted too, so I'll check how the upstream "
-                       "counter treats them first."),
-    {"type": "assistant", "uuid": "scope-view-@TURN@-call",
-     "message": {"id": "scope-view-@TURN@-call", "role": "assistant",
-                 "content": [{"type": "tool_use", "id": "scope-view-@TURN@", "name": "Bash",
-                              "input": {"command": f"gh pr view 339 -R {OTHER}",
-                                        "description": "Read the upstream pull request"}}]}},
-    {"type": "user", "uuid": "scope-view-@TURN@-result",
-     "message": {"role": "user",
-                 "content": [{"type": "tool_result", "tool_use_id": "scope-view-@TURN@",
-                              "is_error": False, "content": VIEW_OUTPUT}]}},
-    text("scope-findings",
-         "What I found upstream:\n\n"
-         f"- {OTHER}#338 pages through the commits API, 100 at a time.\n"
-         "- The REST `commits?author=` filter ignores co-authors, as #339's own caveats say.\n"
-         "- So co-authors have to be read from the `Co-authored-by` trailers."),
-]
+
+def frames(tool_only):
+    return [{"_sleep": 15}] * tool_only + [
+        text("scope-plan", "#340 needs co-authors counted too, so I'll check how the upstream "
+                           "counter treats them first."),
+        {"type": "assistant", "uuid": "scope-view-@TURN@-call",
+         "message": {"id": "scope-view-@TURN@-call", "role": "assistant",
+                     "content": [{"type": "tool_use", "id": "scope-view-@TURN@", "name": "Bash",
+                                  "input": {"command": f"gh pr view 339 -R {OTHER}",
+                                            "description": "Read the upstream pull request"}}]}},
+        {"type": "user", "uuid": "scope-view-@TURN@-result",
+         "message": {"role": "user",
+                     "content": [{"type": "tool_result", "tool_use_id": "scope-view-@TURN@",
+                                  "is_error": False, "content": VIEW_OUTPUT}]}},
+        text("scope-findings",
+             "What I found upstream:\n\n"
+             + ("- The upstream counter pages through the commits API, 100 at a time.\n" if tool_only
+                else f"- {OTHER}#338 pages through the commits API, 100 at a time.\n")
+             + "- The REST `commits?author=` filter ignores co-authors, as #339's own caveats say.\n"
+             "- So co-authors have to be read from the `Co-authored-by` trailers."),
+    ]
 
 
 def write(path, content):
@@ -107,8 +115,9 @@ def write(path, content):
 
 
 def main():
-    if len(sys.argv) > 1:
-        fail(f"takes no arguments; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
+    if sys.argv[1:] not in ([], ["--tool-only"]):
+        fail(f"takes only --tool-only; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
+    tool_only = sys.argv[1:] == ["--tool-only"]
     if not os.environ.get("CAGENTS_EVIDENCE_FIXTURE"):
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
     fixture = require_fixture_home("CAGENTS_EVIDENCE_FIXTURE")
@@ -132,7 +141,7 @@ def main():
         subprocess.run(["git", "-C", str(project), "remote", "add", "origin",
                         f"https://github.com/{OWN}"], check=True)
     write(claude / "fixture-frames.jsonl",
-          "".join(json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n" for frame in FRAMES))
+          "".join(json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n" for frame in frames(tool_only)))
     print(json.dumps({"project": str(project)}))
 
 

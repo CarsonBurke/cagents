@@ -4109,6 +4109,9 @@ pub(super) struct Runtime {
     pull_request_labels: Arc<pull_request_links::Labels>,
     /// What the inspector last listed for this conversation.
     pull_request_inspected: pull_request_links::Inspected,
+    /// The pull requests the conversation's tool calls named, which say what
+    /// a bare `#N` means before the inspector lists the conversation.
+    pull_request_tooled: pull_request_links::Tooled,
     /// What the labels were last built from.
     pull_request_labels_built_from: Option<LabelSources>,
     /// The snapshot's items grouped into stretches of work, rebuilt only when
@@ -6249,6 +6252,7 @@ impl Runtime {
             syntax_theme,
             pull_request_labels: Arc::default(),
             pull_request_inspected: Default::default(),
+            pull_request_tooled: Default::default(),
             pull_request_labels_built_from: None,
             turns: Revised::default(),
             selected_subagent: None,
@@ -7910,6 +7914,8 @@ impl Runtime {
         // whose work is already named.
         if !Arc::ptr_eq(&self.snapshot, &snapshot) {
             self.agent_work.observe(&snapshot.subagents);
+            self.pull_request_tooled
+                .observe(self.session.id, &self.snapshot, &snapshot);
         }
         self.install_presented_snapshot(snapshot, source_clock);
     }
@@ -9766,6 +9772,8 @@ struct LabelSources {
     worktrees: u64,
     conversation: TerminalId,
     watched: bool,
+    /// The revision of what the chat's tool calls named.
+    tooled: u64,
 }
 
 impl Cagents {
@@ -9806,6 +9814,7 @@ impl Cagents {
                         worktrees,
                         conversation,
                         watched: watched.contains(&conversation),
+                        tooled: runtime.pull_request_tooled.revision(),
                     };
                     (runtime.pull_request_labels_built_from != Some(built_from))
                         .then_some((*card, built_from))
@@ -9856,6 +9865,7 @@ impl Cagents {
         let labels = self.pull_request_board.labels(
             project,
             &runtime.pull_request_inspected,
+            &runtime.pull_request_tooled,
             built_from.watched,
         );
         runtime.pull_request_labels_built_from = Some(built_from);
@@ -9879,12 +9889,11 @@ impl Cagents {
         };
         // A list just sent is current, though the inspector takes it only
         // after this.
-        let built_from = LabelSources {
-            board: self.pull_request_board.generation(),
-            worktrees: self.worktree_paths.generation(),
-            conversation: *conversation,
-            watched: self.inspector_watches(*conversation),
-        };
+        let (board, worktrees) = (
+            self.pull_request_board.generation(),
+            self.worktree_paths.generation(),
+        );
+        let watched = self.inspector_watches(*conversation);
         let changed = self
             .cards
             .iter_mut()
@@ -9892,11 +9901,20 @@ impl Cagents {
                 CardRuntime::Chat(runtime) if runtime.session.id == *conversation => runtime
                     .pull_request_inspected
                     .accept(*conversation, *revision, *first, list)
-                    .then_some(*card),
+                    .then_some((
+                        *card,
+                        LabelSources {
+                            board,
+                            worktrees,
+                            conversation: *conversation,
+                            watched,
+                            tooled: runtime.pull_request_tooled.revision(),
+                        },
+                    )),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        for card in changed {
+        for (card, built_from) in changed {
             self.relabel_chat(card, built_from);
         }
     }
