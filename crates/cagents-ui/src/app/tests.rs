@@ -7415,58 +7415,15 @@ fn with_switcher_folders(mut app: Cagents, count: usize) -> Cagents {
     app
 }
 
-/// A pointer resting where the switcher comes up chooses nothing, even when
-/// it is reported there more than once, as a surface opening under it is;
-/// once it moves, the row it is in is chosen, and each row it enters after.
+/// Drawn in the window, the switcher hears of the pointer only once it
+/// moves, so the first row the pointer enters is chosen.
 #[test]
-fn a_resting_pointer_leaves_the_switchers_selection_to_the_keys() {
-    use super::workspace_switcher::Pointer;
+fn the_window_switchers_first_row_entered_is_chosen() {
     let mut app = workspace_switcher_test_app(5);
     app.cycle_right();
     let since = app.chrome_ui.workspace_preview_since.unwrap();
-    let selected = app.workspace_history.cycle_index();
-    let pointed = |x| Message::WorkspaceSwitcherPointed {
-        since,
-        at: iced::Point::new(x, 12.0),
-    };
-    let entered = |index| Message::WorkspaceSwitcherSelected { since, index };
-
-    // The switcher comes up under the pointer, in row 3.
-    drop(app.update(entered(3)));
-    drop(app.update(pointed(40.0)));
-    drop(app.update(pointed(40.0)));
-    assert_eq!(app.workspace_history.cycle_index(), selected);
-    assert_eq!(
-        app.chrome_ui.workspace_switcher_pointer,
-        Pointer::Rests(iced::Point::new(40.0, 12.0))
-    );
-
-    // It moves within that row.
-    drop(app.update(pointed(44.0)));
+    drop(app.update(Message::WorkspaceSwitcherSelected { since, index: 3 }));
     assert_eq!(app.workspace_history.cycle_index(), Some(3));
-    assert_eq!(app.chrome_ui.workspace_switcher_pointer, Pointer::Moved);
-    drop(app.update(entered(4)));
-    assert_eq!(app.workspace_history.cycle_index(), Some(4));
-
-    // The next hold starts again from a pointer at rest, which a first step
-    // into another row moves.
-    app.cancel_workspace_preview();
-    assert_eq!(app.chrome_ui.workspace_switcher_pointer, Pointer::Unseen);
-    app.cycle_right();
-    let since = app.chrome_ui.workspace_preview_since.unwrap();
-    let selected = app.workspace_history.cycle_index();
-    let at = |x| Message::WorkspaceSwitcherPointed {
-        since,
-        at: iced::Point::new(x, 12.0),
-    };
-    drop(app.update(Message::WorkspaceSwitcherSelected { since, index: 1 }));
-    drop(app.update(at(40.0)));
-    assert_eq!(app.workspace_history.cycle_index(), selected);
-    drop(app.update(Message::WorkspaceSwitcherLeft { since, index: 1 }));
-    drop(app.update(Message::WorkspaceSwitcherSelected { since, index: 2 }));
-    assert_eq!(app.workspace_history.cycle_index(), selected);
-    drop(app.update(at(41.0)));
-    assert_eq!(app.workspace_history.cycle_index(), Some(2));
 }
 
 #[test]
@@ -7489,12 +7446,6 @@ fn workspace_switcher_home_end_hover_and_stale_actions_use_the_frozen_hold() {
     drop(app.update(key(keyboard::key::Named::Home)));
     assert_eq!(app.workspace_history.cycle_index(), Some(0));
     assert_eq!(app.chrome_ui.workspace_switcher_scroll, 0.0);
-    for x in [10.0, 20.0] {
-        drop(app.update(Message::WorkspaceSwitcherPointed {
-            since: first_hold,
-            at: iced::Point::new(x, 10.0),
-        }));
-    }
     drop(app.update(Message::WorkspaceSwitcherSelected {
         since: first_hold,
         index: 15,

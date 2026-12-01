@@ -1151,6 +1151,62 @@ mod tests {
         assert!(!app.pane_page_covered(card));
     }
 
+    /// A pointer resting where the switcher's surface comes up chooses nothing, even when
+    /// it is reported there more than once, as a surface opening under it is;
+    /// once it moves, the row it is in is chosen, and each row it enters after.
+    #[test]
+    fn a_resting_pointer_leaves_the_switchers_selection_to_the_keys() {
+        use crate::app::workspace_switcher::Pointer;
+        let _surfaces = WithSurfaces::on();
+        let mut app = crate::app::tests::workspace_switcher_test_app(5);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.cycle_right();
+        let since = app.chrome_ui.workspace_preview_since.unwrap();
+        let selected = app.workspace_history.cycle_index();
+        let pointed = |x| Message::WorkspaceSwitcherPointed {
+            since,
+            at: iced::Point::new(x, 12.0),
+        };
+        let entered = |index| Message::WorkspaceSwitcherSelected { since, index };
+
+        // The switcher comes up under the pointer, in row 3.
+        drop(app.update(entered(3)));
+        drop(app.update(pointed(40.0)));
+        drop(app.update(pointed(40.0)));
+        assert_eq!(app.workspace_history.cycle_index(), selected);
+        assert_eq!(
+            app.chrome_ui.workspace_switcher_pointer,
+            Pointer::Rests(iced::Point::new(40.0, 12.0))
+        );
+
+        // It moves within that row.
+        drop(app.update(pointed(44.0)));
+        assert_eq!(app.workspace_history.cycle_index(), Some(3));
+        assert_eq!(app.chrome_ui.workspace_switcher_pointer, Pointer::Moved);
+        drop(app.update(entered(4)));
+        assert_eq!(app.workspace_history.cycle_index(), Some(4));
+
+        // The next hold starts again from a pointer at rest, which a first step
+        // into another row moves.
+        app.cancel_workspace_preview();
+        assert_eq!(app.chrome_ui.workspace_switcher_pointer, Pointer::Unseen);
+        app.cycle_right();
+        let since = app.chrome_ui.workspace_preview_since.unwrap();
+        let selected = app.workspace_history.cycle_index();
+        let at = |x| Message::WorkspaceSwitcherPointed {
+            since,
+            at: iced::Point::new(x, 12.0),
+        };
+        drop(app.update(Message::WorkspaceSwitcherSelected { since, index: 1 }));
+        drop(app.update(at(40.0)));
+        assert_eq!(app.workspace_history.cycle_index(), selected);
+        drop(app.update(Message::WorkspaceSwitcherLeft { since, index: 1 }));
+        drop(app.update(Message::WorkspaceSwitcherSelected { since, index: 2 }));
+        assert_eq!(app.workspace_history.cycle_index(), selected);
+        drop(app.update(at(41.0)));
+        assert_eq!(app.workspace_history.cycle_index(), Some(2));
+    }
+
     /// The switcher's surface opens on its selection, even when the list's
     /// first frame there reported its top as the scroll before the opening
     /// was handled.

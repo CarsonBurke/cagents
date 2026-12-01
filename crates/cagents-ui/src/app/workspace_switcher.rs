@@ -72,12 +72,12 @@ impl Row {
     }
 }
 
-/// Whether the pointer has moved over the switcher during the hold.
+/// Whether the pointer has moved over the switcher's surface during the hold.
 ///
-/// The pointer chooses a row only once it has moved. The switcher can come
-/// up under a pointer at rest, and its surface, opening there, is told where
-/// the pointer is as if it had moved: taken as a choice, that would replace
-/// the workspace the keys selected.
+/// There the pointer chooses a row only once it has moved. The switcher can
+/// come up under a pointer at rest, and its surface, opening there, is told
+/// where the pointer is as if it had moved: taken as a choice, that would
+/// replace the workspace the keys selected.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum Pointer {
     /// Not yet found over the switcher.
@@ -613,10 +613,21 @@ impl Cagents {
         }
     }
 
+    /// Whether the pointer has yet to be seen moving over the switcher's
+    /// surface. Drawn in the window, the switcher hears of the pointer only
+    /// when it moves, so a first report there is movement already.
+    fn workspace_switcher_pointer_unmoved(&self) -> bool {
+        #[cfg(feature = "integrated-browser")]
+        let on_surface = self.modal_is_surface();
+        #[cfg(not(feature = "integrated-browser"))]
+        let on_surface = false;
+        on_surface && self.chrome_ui.workspace_switcher_pointer != Pointer::Moved
+    }
+
     /// The pointer entered row `index`, which it chooses once it has moved.
     pub(super) fn workspace_switcher_row_entered(&mut self, index: usize) -> Task<Message> {
         self.chrome_ui.workspace_switcher_hovered = Some(index);
-        if self.chrome_ui.workspace_switcher_pointer == Pointer::Moved {
+        if !self.workspace_switcher_pointer_unmoved() {
             self.select_workspace_preview(index)
         } else {
             Task::none()
@@ -1045,10 +1056,10 @@ impl Cagents {
         // the switcher is reported; after, its steps are not. The area stays
         // either way, so the rows under it keep their state.
         let layer = widget::mouse_area(crate::interaction::layer(scrim, centered.into()));
-        let layer = if self.chrome_ui.workspace_switcher_pointer == Pointer::Moved {
-            layer
-        } else {
+        let layer = if self.workspace_switcher_pointer_unmoved() {
             layer.on_move(move |at| Message::WorkspaceSwitcherPointed { since, at })
+        } else {
+            layer
         };
         Some(crate::interaction::keyboard_modal(layer))
     }
