@@ -2663,6 +2663,47 @@ fn verify_agent_run_warning(
     // back to the head of its agent's queue, to carry on its turn, and every
     // prompt and message queued behind it waits for the next daemon.
     let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    // First the update stops the turn's background subagents on their own,
+    // with a plain chat command from a client attached to the conversation.
+    // That is the update's stop, not a person taking the agent over, so the
+    // run's warning and the scope the person confirmed are unchanged (#5793).
+    let confirmed = super::update::inspect(host, Policy::Interrupt, false).unwrap();
+    const UPDATER: u64 = 23;
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&id)
+        .unwrap()
+        .subscribers
+        .insert(UPDATER, false);
+    execution::interactive(
+        host,
+        UPDATER,
+        crate::terminal_ipc::ClientRequest::ChatCommand {
+            chat_id: id,
+            command: crate::chat::Command::StopSubagent {
+                id: "background-child".into(),
+            },
+        },
+        |_| Ok(crate::terminal_ipc::ServerResponse::Accepted),
+    )
+    .unwrap();
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&id)
+        .unwrap()
+        .subscribers
+        .remove(&UPDATER);
+    assert!(
+        !registry
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent)
+            .unwrap()
+    );
+    let observed = super::update::inspect(host, Policy::Interrupt, false).unwrap();
+    assert_eq!(confirmed.uncovered(&observed), None);
     assert!(matches!(
         suspend().unwrap(),
         crate::agent_execution::Reply::Requests(requests) if requests.is_empty()
