@@ -44,6 +44,10 @@ struct Observation {
     /// The update waits for background subagents here that nothing it
     /// sends can stop, as the review said or the source now says.
     waits_for_background: bool,
+    /// The review said the update waits for this conversation's background
+    /// subagents. It stops none of them, and its turn only once they end,
+    /// even if a turn started since could take them with it.
+    waited: bool,
 }
 
 /// How many passes, of about [`super::super::floor`]'s interruption poll
@@ -110,6 +114,12 @@ impl Activity {
 }
 
 impl Observation {
+    /// Whether the background subagents the review said the update waits
+    /// for are still live here.
+    fn holds_for_background(&self) -> bool {
+        self.waited && !self.activity.stops.subagents.is_empty()
+    }
+
     /// Observe a conversation the confirmed scope interrupts.
     fn begin(
         client: &mut ControlClient,
@@ -140,6 +150,7 @@ impl Observation {
             stopped_children: BTreeMap::new(),
             late_turn: false,
             waits_for_background: false,
+            waited: false,
         };
         observed.project(snapshot, true)?;
         Ok(observed)
@@ -554,6 +565,10 @@ fn issue(
 ) -> Result<(), UpdateError> {
     let suspension = client.protocol() >= crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL;
     for (id, observed) in observations {
+        if observed.holds_for_background() {
+            observed.waits_for_background = true;
+            continue;
+        }
         let separate = observed.activity.separate_children();
         for passes in observed.stopped_children.values_mut() {
             *passes += 1;
@@ -594,13 +609,14 @@ fn issue(
                     .as_ref()
                     .is_some_and(|run| run.owner == directory::Owner::User && run.run.is_some());
             // The owner's interrupt takes the turn's background subagents
-            // with it, which the confirmed scope covers, so it goes in the
-            // same pass as any stopped on their own. Only a guarded run whose
-            // subagents can be stopped first keeps to its guard.
+            // with it, which the confirmed scope covers. Where they can be
+            // stopped first, the source's suspension, which keeps everything
+            // queued, or an older source's guard is asked once they end;
+            // elsewhere the owner's interrupt goes in the same pass.
             let owners = interrupt
                 && observed.activity.stopped_with_turn()
                 && !agent_run
-                && !(user_run && observed.activity.stops.separately);
+                && !(observed.activity.stops.separately && (suspension || user_run));
             let suspended = interrupt && !owners && suspension;
             let guarded = interrupt && !owners && user_run;
             // The source's suspension, like an older source's guard,
@@ -697,7 +713,8 @@ fn poll_with(
             observation.project(snapshot, false)?;
         }
         let reported = observed.sessions.iter().find(|item| item.id == *id);
-        observation.waits_for_background = waits_for_background(observation, reported, suspension);
+        observation.waits_for_background = observation.holds_for_background()
+            || waits_for_background(observation, reported, suspension);
     }
     // A turn its provider started since, in a conversation reviewed as idle,
     // is work under way that the confirmed interruption stops too.
@@ -713,6 +730,8 @@ fn poll_with(
         });
         if let Some(observed) = observations.get_mut(id) {
             observed.late_turn = !waited;
+            observed.waited = waited;
+            observed.waits_for_background |= observed.holds_for_background();
         }
     }
     issue(client, consent, observations, deadline)?;
@@ -944,6 +963,7 @@ mod tests {
             stopped_children: BTreeMap::new(),
             late_turn: false,
             waits_for_background: false,
+            waited: false,
         };
         observed.project(snapshot(session, 0), true).unwrap();
         observed
@@ -1794,27 +1814,36 @@ mod tests {
     }
 
     /// Where the turn's own interrupt takes its background subagents, as a
-    /// Claude turn's does, the update sends it in the same pass as the
-    /// stops it asks of them, rather than one subagent at a time first.
+    /// Claude turn's does, an older source with no guarded run to keep is
+    /// sent it in the same pass as the stops it asks of them. A source that
+    /// suspends turns for the update is asked for that instead, which keeps
+    /// everything queued, once the subagents stopped on their own end.
     #[test]
-    fn an_interrupt_that_takes_its_subagents_goes_with_their_stops() {
-        let (session, consent, entry) = fixture();
-        let mut observed = observation(&session, &entry);
-        observed
-            .project(with_child(&session, 2, true, true), false)
-            .unwrap();
-        let mut observations = BTreeMap::from([(session.id, observed)]);
-        let mut source = FakeSource::serve(
-            crate::terminal_ipc::PROTOCOL_VERSION,
-            &session,
-            consent.clone(),
-            Snapshot::default(),
-            entry,
-        );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
-        assert_eq!(source.received(), (vec!["child".to_owned()], 1, 0));
-        source.finish();
+    fn an_interrupt_that_takes_its_subagents_goes_with_their_stops_where_nothing_suspends() {
+        let (session, consent, mut entry) = fixture();
+        entry.delegation = None;
+        for (protocol, interrupts) in [(156, 1), (crate::terminal_ipc::PROTOCOL_VERSION, 0)] {
+            let mut observed = observation(&session, &entry);
+            observed
+                .project(with_child(&session, 2, true, true), false)
+                .unwrap();
+            let mut observations = BTreeMap::from([(session.id, observed)]);
+            let mut source = FakeSource::serve(
+                protocol,
+                &session,
+                consent.clone(),
+                Snapshot::default(),
+                entry.clone(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+            assert_eq!(
+                source.received(),
+                (vec!["child".to_owned()], interrupts, 0),
+                "protocol {protocol}"
+            );
+            source.finish();
+        }
     }
 
     /// A conversation the review said the update waits for is interrupted
@@ -1859,5 +1888,31 @@ mod tests {
             assert_eq!(source.received().1, 1, "the adopted turn is interrupted");
             source.finish();
         }
+    }
+
+    /// The review said the update waits for these background subagents, so
+    /// it stops none of them, even once a new turn could take them along,
+    /// and interrupts the turn only after they end.
+    #[test]
+    fn a_reviewed_wait_for_background_tasks_stops_none_of_them() {
+        let (session, consent, entry) = fixture();
+        let mut reviewed = consent.clone();
+        reviewed.sessions[0].disposition = impact::Disposition::WaitsForIdle;
+        reviewed.sessions[0].reason = impact::SessionCause::BackgroundUnstoppable;
+        let mut source = FakeSource::serve(
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            &session,
+            consent.clone(),
+            with_child(&session, 0, true, true),
+            entry,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut observations = BTreeMap::new();
+        let (pending, _) =
+            poll_with(&mut source.client, &reviewed, &mut observations, deadline).unwrap();
+        assert_eq!(pending, [session.id]);
+        assert!(observations[&session.id].waits_for_background);
+        assert_eq!(source.received(), (Vec::new(), 0, 0));
+        source.finish();
     }
 }

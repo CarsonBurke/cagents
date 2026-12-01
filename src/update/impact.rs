@@ -337,12 +337,8 @@ impl SessionImpact {
                         || "Its background tasks".into(),
                         |names| format!("{} ({names})", capitalized(&its_background_tasks(held.len()))),
                     );
-                    let (keeps, them, tabs) = if one {
-                        ("keeps", "it", "it from its tab")
-                    } else {
-                        ("keep", "them", "them from their tabs")
-                    };
-                    format!("{subject} {keeps} running, and its provider cannot stop {them} for the update; the update waits for {them} to finish, then interrupts its turn if it is still running. Stop {tabs} to update sooner.")
+                    let (keeps, them) = if one { ("keeps", "it") } else { ("keep", "them") };
+                    format!("{subject} {keeps} running; the update leaves {them} running, waits for {them} to finish, then interrupts its turn if it is still running.")
                 } else if tasks == 0 {
                     "Finishing its turn; the update waits.".into()
                 } else {
@@ -550,8 +546,22 @@ impl DaemonImpact {
                     let stops_with_turn = stage == Stage::Confirmed
                         && self.policy == Policy::Interrupt
                         && current.disposition == Disposition::Interrupted;
+                    // A wait for background tasks stands in place of the
+                    // source's warning about the agent's run it would then
+                    // suspend, which keeps its queue; once confirmed, the
+                    // warning may come back as those tasks end.
+                    let suspends_after_wait = stage == Stage::Confirmed
+                        && self.policy == Policy::Interrupt
+                        && previous.reason == SessionCause::BackgroundUnstoppable
+                        && matches!(
+                            current.reason,
+                            SessionCause::AgentRunUnconfirmed {
+                                queued_prompts: QueuedPrompts::None | QueuedPrompts::Kept
+                            }
+                        );
                     previous.identity == current.identity
-                        && previous.permits_agent_run_warning(current, self.policy)
+                        && (previous.permits_agent_run_warning(current, self.policy)
+                            || suspends_after_wait)
                         && (stops_with_turn
                             || current
                                 .interrupted_subagents
@@ -962,6 +972,18 @@ pub(super) mod tests {
             let mut replaced = current.clone();
             replaced.sessions[0].identity.push_str(" replacement owner");
             assert!(!confirmed.covers(&replaced), "{reviewed:?}");
+            // Once the tasks end, the run it suspends is warned about again,
+            // never with a harsher warning about its queue.
+            for (queued_prompts, covered) in [
+                (QueuedPrompts::Kept, true),
+                (QueuedPrompts::None, true),
+                (QueuedPrompts::Withdrawable, false),
+            ] {
+                let mut back = confirmed.clone();
+                back.sessions[0].reason = SessionCause::AgentRunUnconfirmed { queued_prompts };
+                assert_eq!(current.covers(&back), covered, "{queued_prompts:?}");
+                assert!(!current.preserves_consent(&back), "{queued_prompts:?}");
+            }
         }
         confirmed.policy = Policy::WhenIdle;
         current.policy = Policy::WhenIdle;

@@ -1079,7 +1079,7 @@ fn unstoppable_background_agents_are_named_when_the_interrupt_bound_passes() {
             "{error}"
         );
         assert_eq!(
-            error.contains("Stop those tasks from the conversation's tab"),
+            error.contains("Update again once those tasks finish"),
             background_wait,
             "{error}"
         );

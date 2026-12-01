@@ -99,6 +99,9 @@ impl TurnActivity {
     /// `suspends` says whether the source stops this conversation's agent
     /// run with its own suspension, which never takes a background subagent.
     fn review(&self, item: &mut impact::SessionImpact, suspends: bool) {
+        if item.reason == impact::SessionCause::BackgroundUnstoppable {
+            return;
+        }
         if item.disposition == impact::Disposition::Interrupted {
             // The update stops these on its own, with the turn, or, as a
             // Codex parent interruption spares them, one by one. Disclose
@@ -147,11 +150,14 @@ impl TurnReview {
                     // The exact delivery must settle before provider activity
                     // can determine whether a stop review is needed.
                     && item.reason != impact::SessionCause::PendingDelivery
-                    && matches!(
+                    && (matches!(
                         (daemon.policy, item.disposition),
                         (impact::Policy::WhenIdle, impact::Disposition::WaitsForIdle)
                             | (impact::Policy::Interrupt, impact::Disposition::Interrupted)
                     )
+                        // A source that waits for them itself is observed
+                        // only to name its tasks.
+                        || item.reason == impact::SessionCause::BackgroundUnstoppable)
             })
             .map(|item| (item.id, item.identity.clone()))
             .collect();
@@ -213,7 +219,7 @@ impl TurnReview {
                 let suspends = suspension && item.reason.unconfirmed_agent_run();
                 observed.activity.review(item, suspends);
                 // A wait for tasks nothing stops names them all, so the
-                // person knows what to stop from their tabs.
+                // person knows which work the update waits for.
                 if !item.interrupted_subagents.is_empty()
                     || item.reason == impact::SessionCause::BackgroundUnstoppable
                 {
@@ -502,6 +508,19 @@ mod tests {
         TurnActivity::from(snapshot).review(&mut impact, false);
         assert_eq!(impact.disposition, impact::Disposition::Interrupted);
         assert_eq!(impact.interrupted_subagents, ["background-child"]);
+        // A source that already waits for them is observed only for their
+        // names; its finished turn's work is not mistaken for a blocker.
+        let mut waits = item();
+        waits.disposition = impact::Disposition::WaitsForIdle;
+        waits.reason = impact::SessionCause::BackgroundUnstoppable;
+        let expected = waits.clone();
+        TurnActivity::from(Snapshot {
+            ready: true,
+            subagents: vec![child(ToolStatus::Running)],
+            ..Default::default()
+        })
+        .review(&mut waits, true);
+        assert_eq!(waits, expected);
     }
 
     #[test]

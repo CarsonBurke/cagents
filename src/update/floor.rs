@@ -1310,7 +1310,7 @@ fn settle_interrupts(
             if background.is_empty() {
                 ""
             } else {
-                " Stop those tasks from the conversation's tab, or update again once they finish."
+                " Update again once those tasks finish."
             }
         ))
     };

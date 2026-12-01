@@ -649,8 +649,8 @@ fn drain_expired(preview: &impact::Preview, limit: Duration, held: bool) -> Upda
     } else {
         format!("{minutes} minutes")
     };
-    // Updating again interrupts a turn, but not background tasks its
-    // provider cannot stop: those end from their own tabs.
+    // Updating again interrupts a turn, but not background tasks nothing
+    // the update sends can stop: it can only wait for those again.
     let unstoppable = preview.daemon.as_ref().is_some_and(|daemon| {
         daemon.sessions.iter().any(|session| {
             session.disposition == impact::Disposition::WaitsForIdle
@@ -665,7 +665,7 @@ fn drain_expired(preview: &impact::Preview, limit: Duration, held: bool) -> Upda
             ""
         },
         if unstoppable {
-            "Stop the background tasks it waited for from their tabs, then update again."
+            "Update again once the background tasks it waited for finish."
         } else {
             "Update again to interrupt them, or once they finish."
         }
@@ -1305,7 +1305,7 @@ mod tests {
             impact::SessionCause::BackgroundUnstoppable;
         let unstoppable = drain_expired(&waits, DRAIN_LIMIT, false).to_string();
         assert!(
-            unstoppable.contains("Stop the background tasks it waited for from their tabs")
+            unstoppable.contains("Update again once the background tasks it waited for finish")
                 && !unstoppable.contains("to interrupt them"),
             "{unstoppable}"
         );

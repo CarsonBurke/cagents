@@ -1222,9 +1222,9 @@ mod tests {
     }
 
     /// A wait for background tasks the update cannot stop names them, and
-    /// says what happens after them and how to update sooner.
+    /// says what happens once they finish.
     #[test]
-    fn a_wait_for_unstoppable_background_tasks_names_them_and_how_to_end_it() {
+    fn a_wait_for_unstoppable_background_tasks_names_them_and_what_follows() {
         let held = |name: &str| crate::chat::HeldSubagent {
             name: name.into(),
             waiting: false,
@@ -1232,7 +1232,7 @@ mod tests {
         for (names, expected) in [
             (
                 vec![("toolu_1", "Index the docs")],
-                "its background task (\u{201c}Index the docs\u{201d}) keeps running, and its provider cannot stop it for the update; the update waits for it to finish, then interrupts its turn if it is still running. Stop it from its tab to update sooner",
+                "its background task (\u{201c}Index the docs\u{201d}) keeps running; the update leaves it running, waits for it to finish, then interrupts its turn if it is still running",
             ),
             (
                 vec![("toolu_1", "Index the docs"), ("toolu_2", "Lint")],
@@ -1256,7 +1256,7 @@ mod tests {
             preview.daemon.as_mut().unwrap().sessions.push(waiting);
             let review = render_review(&preview);
             assert!(review.contains(expected), "{review}");
-            assert!(review.contains("to update sooner"), "{review}");
+            assert!(review.contains("then interrupts its turn"), "{review}");
         }
     }
 
