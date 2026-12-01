@@ -113,6 +113,12 @@ pub(in crate::host) fn browser(
             "A browser relay is handed over with its socket, from the person's window",
         )),
         Request::Endpoint => {
+            // Its connections are admitted by asking Linux whose they are.
+            if !cfg!(target_os = "linux") {
+                return Err(refused(
+                    "Driving browser panes over CDP isn't available on macOS yet",
+                ));
+            }
             let grant = match caller {
                 Some((lineage, session)) => browser_cdp::Grant::Lineage { lineage, session },
                 None => browser_cdp::Grant::Person,
