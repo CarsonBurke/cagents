@@ -340,6 +340,14 @@ scripts/native-evidence --remote fw16 --task /var/tmp/cev/chat-roundtrip pair \
     --before BEFORE_REVISION --after . --steps tests/fixtures/chat-terminal-roundtrip.sh
 ```
 
+For Codex, the [round-trip steps](../tests/fixtures/codex-terminal-roundtrip.sh)
+show the same fixture thread and transcript in the terminal and the restored chat.
+
+```sh
+scripts/native-evidence --remote fw16 --task /var/tmp/cev/codex-roundtrip pair \
+    --before BEFORE_REVISION --after . --steps tests/fixtures/codex-terminal-roundtrip.sh --codex tool-rows
+```
+
 ## Many projects on the Work board
 
 A long-lived installation has many projects open, most of them on GitHub
