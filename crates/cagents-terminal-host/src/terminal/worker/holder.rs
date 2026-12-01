@@ -23,7 +23,9 @@
 //! ignored by a holder that predates it, and descriptors travel as
 //! `SCM_RIGHTS` on a message's first byte.
 
+mod orphans;
 mod watch;
+use orphans::Orphans;
 use watch::Watch;
 
 use std::{
@@ -155,6 +157,11 @@ enum Report {
         /// See [`RootPin`]; Linux leaves it out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_started: Option<u64>,
+        /// Whether the holder adopts its root's descendants' orphans, so the
+        /// terminal's family stays within its process tree. Older holders
+        /// leave it out.
+        #[serde(default)]
+        adopts_orphans: bool,
     },
     Failed(String),
     /// The root's raw wait status, reported once, after the holder reaps it.
@@ -190,6 +197,9 @@ enum Report {
         /// See [`RootPin`]; Linux leaves it out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_started: Option<u64>,
+        /// As in [`Report::Started`].
+        #[serde(default)]
+        adopts_orphans: bool,
     },
 }
 
@@ -479,13 +489,14 @@ pub(super) fn spawn_reserved(
     })
     .map_err(|error| format!("start terminal holder: {error}"))?;
     let (report, descriptors) = started;
-    let (pid, launch_directory, root_started) = match report {
+    let (pid, launch_directory, root_started, adopts_orphans) = match report {
         Report::Started {
             protocol,
             pid,
             launch_directory,
             root_started,
-        } if protocol == PROTOCOL => (pid, launch_directory, root_started),
+            adopts_orphans,
+        } if protocol == PROTOCOL => (pid, launch_directory, root_started, adopts_orphans),
         Report::Started { protocol, .. } => {
             return Err(format!(
                 "terminal holder speaks protocol {protocol}, expected {PROTOCOL}"
@@ -524,6 +535,7 @@ pub(super) fn spawn_reserved(
         None,
         exits,
         launch_directory,
+        adopts_orphans,
     )
 }
 
@@ -714,6 +726,7 @@ fn attach_with_replay_protection(
         screen_lost,
         launch_directory,
         root_started,
+        adopts_orphans,
     } = report
     else {
         return Err(format!(
@@ -758,6 +771,7 @@ fn attach_with_replay_protection(
         exited,
         exits,
         launch_directory,
+        adopts_orphans,
     )?;
     held.holder.detached = false;
     let parkable = held.holder.registered && protocol >= PARKABLE;
@@ -783,6 +797,7 @@ fn watched(
     exited: Option<libc::c_int>,
     exits: Sender<ChildExit>,
     launch_directory: Option<crate::agent_execution::DirectoryIdentity>,
+    adopts_orphans: bool,
 ) -> Result<Held, String> {
     let (master, root, launch_directory) = decode_held_descriptors(
         holder.protocol,
@@ -817,9 +832,32 @@ fn watched(
     )?;
     holder.release = Some(release);
     holder.watch = Some(watch);
+    // Only a holder that adopts its terminal's orphans bounds the family by
+    // its process tree; any other keeps the host-wide census.
+    #[cfg(target_os = "linux")]
+    let reaper = match holder.pin.as_ref().filter(|_| adopts_orphans) {
+        Some(pin) => pin
+            .process()
+            .try_clone()
+            .and_then(super::close_processes::FamilyReaper::new)
+            .map_err(
+                |error| tracing::warn!(%error, "terminal holder's process tree is unavailable"),
+            )
+            .ok(),
+        None => None,
+    };
+    #[cfg(target_os = "macos")]
+    let reaper = {
+        let _ = adopts_orphans;
+        None
+    };
     Ok(Held {
         master: PtyMaster(master),
-        child: HeldChild { pid, pin: root },
+        child: HeldChild {
+            pid,
+            pin: root,
+            reaper,
+        },
         holder,
         launch_directory,
     })
@@ -1286,11 +1324,17 @@ impl AsRawFd for PtyMaster {
 pub(super) struct HeldChild {
     pid: libc::pid_t,
     pin: PinnedProcess,
+    /// The holder, when the terminal's family is confined to its tree.
+    reaper: Option<super::close_processes::FamilyReaper>,
 }
 
 impl HeldChild {
     pub(super) fn pid(&self) -> libc::pid_t {
         self.pid
+    }
+
+    pub(super) fn reaper(&self) -> Option<&super::close_processes::FamilyReaper> {
+        self.reaper.as_ref()
     }
 
     #[cfg(target_os = "macos")]
@@ -1460,6 +1504,8 @@ struct PtyRoot {
     pin: PinnedChild,
     exit: Option<libc::c_int>,
     private_tmp: Option<crate::daemon::codex_temp::PrivateDir>,
+    /// The terminal's orphans, which this holder reaps.
+    orphans: Option<Orphans>,
 }
 
 impl PtyRoot {
@@ -1476,7 +1522,25 @@ impl PtyRoot {
         let status = reap(self.pid)?;
         self.exit = Some(status);
         drop(self.private_tmp.take());
+        // An exited root waiting to be reaped can hide exited orphans.
+        self.reap_orphans();
         Some(status)
+    }
+
+    /// Readable when a child of this holder may have exited.
+    fn orphans_fd(&self) -> RawFd {
+        self.orphans.as_ref().map_or(-1, Orphans::readiness)
+    }
+
+    fn reap_orphans(&self) {
+        if let Some(orphans) = &self.orphans {
+            // Once reaped, the root's pid can name an adopted orphan.
+            orphans.reap(self.exit.is_none().then_some(self.pid));
+        }
+    }
+
+    fn adopts_orphans(&self) -> bool {
+        self.orphans.as_ref().is_some_and(Orphans::adopted)
     }
 }
 
@@ -1494,6 +1558,18 @@ fn serve(control: UnixStream) -> i32 {
         libc::fcntl(control.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
     }
     crate::process::set_name(PROCESS_NAME);
+    // Before any thread starts, so every thread leaves child exits to it.
+    // Darwin has no subreaper, so a holder there adopts nothing to reap.
+    #[cfg(target_os = "linux")]
+    let mut orphans = match Orphans::watch() {
+        Ok(orphans) => Some(orphans),
+        Err(error) => {
+            tracing::warn!(%error, "terminal holder cannot watch for exited children");
+            None
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let mut orphans: Option<Orphans> = None;
     let fail = |message: String| {
         let _ = send(&control, &Report::Failed(message), &[]);
         1
@@ -1573,6 +1649,10 @@ fn serve(control: UnixStream) -> i32 {
     if let Err(error) = crate::daemon::process_scope::enroll_hosted_holder() {
         return fail(format!("Cannot isolate hosted terminal: {error}"));
     }
+    // Before the root starts, so all its descendants have this subreaper.
+    if let Some(orphans) = &mut orphans {
+        orphans.adopt();
+    }
     let pair = match native_pty_system().openpty(size) {
         Ok(pair) => pair,
         Err(error) => return fail(format!("open PTY: {error:#}")),
@@ -1646,6 +1726,7 @@ fn serve(control: UnixStream) -> i32 {
         pid,
         launch_directory: Some(launch_directory.0),
         root_started: RootPin::started(pin.process()),
+        adopts_orphans: orphans.as_ref().is_some_and(Orphans::adopted),
     };
     // SAFETY: pair.master owns this exact live descriptor through the send.
     let master_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(master) };
@@ -1669,6 +1750,7 @@ fn serve(control: UnixStream) -> i32 {
         pin,
         exit: None,
         private_tmp,
+        orphans,
     };
     let mut cached_screen = None;
     let mut pending_replay: Option<Replay> = None;
@@ -1826,13 +1908,21 @@ fn attend(
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: root.orphans_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        // SAFETY: both pollfds live for the duration of the call.
-        if unsafe { libc::poll(targets.as_mut_ptr(), 2, -1) } == -1 {
+        // SAFETY: all three pollfds live for the duration of the call.
+        if unsafe { libc::poll(targets.as_mut_ptr(), 3, -1) } == -1 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Attendance::Lost;
+        }
+        if targets[2].revents != 0 {
+            root.reap_orphans();
         }
         if targets[1].revents != 0 {
             // A root this holder cannot reap leaves nothing to report: ending
@@ -1935,16 +2025,24 @@ fn await_successor(
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: root.orphans_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         let timeout = remaining.map_or(-1, |remaining| {
             remaining.as_millis().min(libc::c_int::MAX as u128) as libc::c_int
         });
-        // SAFETY: all three pollfds live for the duration of the call.
-        if unsafe { libc::poll(targets.as_mut_ptr(), 3, timeout) } == -1 {
+        // SAFETY: all four pollfds live for the duration of the call.
+        if unsafe { libc::poll(targets.as_mut_ptr(), 4, timeout) } == -1 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return None;
+        }
+        if targets[3].revents != 0 {
+            root.reap_orphans();
         }
         if targets[1].revents != 0 {
             // As when attended: nothing to hand over is better than a spin.
@@ -1974,6 +2072,7 @@ fn await_successor(
                 record,
                 recovery,
                 launch_directory,
+                root.adopts_orphans(),
             )
         {
             replay.protective = protective;
@@ -1998,6 +2097,7 @@ fn hand_over(
     record: Option<&Record>,
     recovery: &mut Option<Recovery>,
     launch_directory: &LaunchDirectoryPin,
+    adopts_orphans: bool,
 ) -> io::Result<Option<bool>> {
     // SAFETY: getuid cannot fail.
     let peer = peer_credentials(successor)?;
@@ -2138,6 +2238,7 @@ fn hand_over(
         screen_lost: replay.screen_lost,
         launch_directory: Some(launch_directory.0),
         root_started: RootPin::started(root),
+        adopts_orphans,
     };
     // SAFETY: the caller owns this live master for the whole bounded send.
     let master = unsafe { std::os::fd::BorrowedFd::borrow_raw(master) };
@@ -2507,6 +2608,7 @@ mod tests {
             pin: reaped_child_pin(),
             exit: Some(0),
             private_tmp: None,
+            orphans: None,
         };
         let result = attend(&holder, &mut root, &mut None, &mut replay);
         assert!(matches!(result, Attendance::Lost));
@@ -2579,6 +2681,7 @@ mod tests {
                 None,
                 &mut None,
                 &directory,
+                false,
             )
             .unwrap_err()
             .to_string()
@@ -2702,6 +2805,7 @@ mod tests {
                 pid: 7,
                 launch_directory: None,
                 root_started: None,
+                adopts_orphans: false,
             },
             &[write.as_raw_fd()],
         )
@@ -3018,6 +3122,7 @@ mod tests {
                     screen_lost: false,
                     launch_directory: Some(expected),
                     root_started: RootPin::started(&root),
+                    adopts_orphans: false,
                 },
                 &[master.as_fd()]
                     .into_iter()
@@ -3495,7 +3600,7 @@ mod tests {
         assert_eq!(reaper.free(), 0);
         // Normal worker shutdown waits for the holder's post-reap root report
         // before releasing the holder. Raw Held drop only promises a hangup.
-        let root_identity = super::super::RootIdentity::capture(root.pid, None).unwrap();
+        let root_identity = super::super::RootIdentity::capture(root.pid, None, None).unwrap();
         super::super::shutdown_child_exit(
             &held.child,
             Some(&root_identity),

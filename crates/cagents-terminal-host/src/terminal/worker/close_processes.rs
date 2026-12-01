@@ -15,6 +15,24 @@ use crate::pinned_process::PinnedProcess;
 #[cfg(target_os = "linux")]
 use std::{io::Read, os::fd::AsRawFd, os::unix::fs::DirEntryExt};
 
+#[cfg(target_os = "linux")]
+mod tree;
+#[cfg(target_os = "linux")]
+pub(super) use tree::FamilyReaper;
+#[cfg(all(target_os = "linux", test))]
+pub(super) use tree::outcomes_for_test as family_tree_outcomes_for_test;
+
+/// A holder that adopts its terminal's orphans. Darwin has no subreaper.
+#[cfg(target_os = "macos")]
+pub(super) enum FamilyReaper {}
+
+#[cfg(target_os = "macos")]
+impl FamilyReaper {
+    pub(super) fn try_clone(&self) -> io::Result<Self> {
+        match *self {}
+    }
+}
+
 const MAX_FAMILY_PASSES: usize = 16;
 const MAX_PROCESSES: usize = 65_536;
 const CENSUS_UNSTABLE: &str =
@@ -51,10 +69,17 @@ pub(super) struct RootIdentity {
     pidfd: PinnedProcess,
     executable: Option<File>,
     kill_receipt: Arc<Mutex<bool>>,
+    /// The holder, when the family is confined to its process tree.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    reaper: Option<FamilyReaper>,
 }
 
 impl RootIdentity {
-    pub(super) fn capture(pid: libc::pid_t, executable: Option<File>) -> io::Result<Self> {
+    pub(super) fn capture(
+        pid: libc::pid_t,
+        executable: Option<File>,
+        reaper: Option<&FamilyReaper>,
+    ) -> io::Result<Self> {
         let process = read_process(pid)?;
         let pidfd = open_target(&process)?;
         if !same_identity(&process, &read_process(pid)?) {
@@ -65,6 +90,14 @@ impl RootIdentity {
             pidfd,
             executable,
             kill_receipt: Arc::new(Mutex::new(false)),
+            // Without its own handle on the holder, a close still has the
+            // census; losing the root's identity would lose far more.
+            reaper: reaper.and_then(|reaper| {
+                reaper
+                    .try_clone()
+                    .map_err(|error| tracing::warn!(%error, "terminal holder handle unavailable"))
+                    .ok()
+            }),
         })
     }
 
@@ -165,6 +198,12 @@ pub(super) struct FrozenFamily {
 
 impl FrozenFamily {
     pub(super) fn capture(root: &RootIdentity, deadline: Instant) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(reaper) = &root.reaper
+            && let Some(family) = tree::capture(root, reaper, deadline)?
+        {
+            return Ok(family);
+        }
         #[cfg(target_os = "linux")]
         let read = |deadline, previous: Option<&ProcessCensus>| {
             prepare_census(deadline)?;
@@ -301,19 +340,25 @@ impl FrozenFamily {
                 census_backoff = (census_backoff * 2).min(Duration::from_millis(24));
                 continue;
             }
-            for target in &mut family.targets {
-                let process =
-                    reread_process(&target.identity).map_err(|error| error.to_string())?;
-                if !same_identity(&process, &target.identity)
-                    || !quiescent(process.state)
-                    || !threads_quiescent(&process, deadline)?
-                {
-                    return Err("Terminal process changed while its family was stopped".into());
-                }
-                target.identity.state = process.state;
-            }
+            family.confirm_stopped(deadline)?;
             return Ok(family);
         }
+    }
+
+    /// Confirms, once the family is established, that every member is still
+    /// the same process and still stopped or exited.
+    fn confirm_stopped(&mut self, deadline: Instant) -> Result<(), String> {
+        for target in &mut self.targets {
+            let process = reread_process(&target.identity).map_err(|error| error.to_string())?;
+            if !same_identity(&process, &target.identity)
+                || !quiescent(process.state)
+                || !threads_quiescent(&process, deadline)?
+            {
+                return Err("Terminal process changed while its family was stopped".into());
+            }
+            target.identity.state = process.state;
+        }
+        Ok(())
     }
 
     fn freeze(
@@ -784,8 +829,17 @@ pub(super) enum SessionStatus {
 /// it never grants authority to signal a process discovered after that exit.
 pub(super) fn session_status(
     session: libc::pid_t,
+    reaper: Option<&FamilyReaper>,
     deadline: Instant,
 ) -> Result<SessionStatus, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(reaper) = reaper
+        && let Some(status) = tree::session_status(session, reaper, deadline)?
+    {
+        return Ok(status);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = reaper;
     #[cfg(target_os = "linux")]
     let census = census(deadline)?;
     #[cfg(target_os = "macos")]
@@ -1749,7 +1803,7 @@ mod tests {
     #[test]
     fn frozen_family_requires_a_stable_census_even_without_new_targets() {
         let child = isolated_child("exec sleep 60");
-        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None).unwrap();
+        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None, None).unwrap();
         // First model a live PID hidden from procfs. Then model complete
         // stat reads followed by an unclassified PID in the directory.
         for (pids, expected_errors) in [
@@ -2089,7 +2143,8 @@ mod tests {
         let expected = RootIdentity::launch_executable(&command).unwrap();
         let child = isolated_child("kill -STOP $$; exec /bin/sleep 60");
         wait_child_state(&child, libc::WSTOPPED);
-        let root = RootIdentity::capture(child.0.id() as libc::pid_t, Some(expected)).unwrap();
+        let root =
+            RootIdentity::capture(child.0.id() as libc::pid_t, Some(expected), None).unwrap();
         assert!(
             !root.original_executable(),
             "the intermediate shell is not the launch image"
@@ -2111,7 +2166,7 @@ mod tests {
     #[test]
     fn dropping_frozen_family_releases_its_stops_but_preserves_existing_stopped_jobs() {
         let running = isolated_child("exec sleep 60");
-        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None).unwrap();
+        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None).unwrap();
         let family =
             FrozenFamily::freeze_root(&root, Instant::now() + Duration::from_secs(2)).unwrap();
         assert_eq!(read_process(root.process.pid).unwrap().state, b'T');
@@ -2120,7 +2175,7 @@ mod tests {
 
         let stopped = isolated_child("kill -STOP $$; exec sleep 60");
         wait_child_state(&stopped, libc::WSTOPPED);
-        let root = RootIdentity::capture(stopped.0.id() as libc::pid_t, None).unwrap();
+        let root = RootIdentity::capture(stopped.0.id() as libc::pid_t, None, None).unwrap();
         let family =
             FrozenFamily::freeze_root(&root, Instant::now() + Duration::from_secs(2)).unwrap();
         drop(family);
@@ -2130,7 +2185,7 @@ mod tests {
     #[test]
     fn expired_census_does_not_leave_its_child_stopped() {
         let child = isolated_child("exec sleep 60");
-        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None).unwrap();
+        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None, None).unwrap();
         assert!(FrozenFamily::capture(&root, Instant::now()).is_err());
         assert!(!quiescent(read_process(root.process.pid).unwrap().state));
     }
@@ -2139,7 +2194,7 @@ mod tests {
     fn kill_receipt_requires_a_live_root_and_a_successful_signal() {
         let child = isolated_child("kill -STOP $$; exec sleep 60");
         wait_child_state(&child, libc::WSTOPPED);
-        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None).unwrap();
+        let root = RootIdentity::capture(child.0.id() as libc::pid_t, None, None).unwrap();
         let mut family =
             FrozenFamily::freeze_root(&root, Instant::now() + Duration::from_secs(2)).unwrap();
         assert!(family.kill(Instant::now()).is_err());
@@ -2151,7 +2206,7 @@ mod tests {
 
         let exited = isolated_child("kill -STOP $$; exec sleep 60");
         wait_child_state(&exited, libc::WSTOPPED);
-        let root = RootIdentity::capture(exited.0.id() as libc::pid_t, None).unwrap();
+        let root = RootIdentity::capture(exited.0.id() as libc::pid_t, None, None).unwrap();
         // An unrelated killer wins before close inspection. Leave the child
         // unreaped, so pidfd SIGKILL may succeed without causing its exit.
         signal(&root.pidfd, libc::SIGKILL).unwrap();

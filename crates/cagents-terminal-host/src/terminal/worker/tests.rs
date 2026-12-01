@@ -3522,7 +3522,7 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
             }
         }
         assert_eq!(&ready, b"ready");
-        let root = RootIdentity::capture(held.child.pid(), None).unwrap();
+        let root = RootIdentity::capture(held.child.pid(), None, held.child.reaper()).unwrap();
         let started = std::time::Instant::now();
         let shutdown = || shutdown_child_exit(&held.child, Some(&root), &exits, false, budget);
         #[cfg(target_os = "macos")]
@@ -3550,7 +3550,7 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
                 "shutdown with expected exit {expected_code:?} failed after {:?}: {error}; root exited {:?}; session census {:?}",
                 started.elapsed(),
                 held.child.exited_within(Duration::ZERO),
-                close_processes::session_status(held.child.pid(), Instant::now() + Duration::from_secs(2)),
+                close_processes::session_status(held.child.pid(), held.child.reaper(), Instant::now() + Duration::from_secs(2)),
             );
         });
         // Escalation follows the hangup grace, long before the deadline's
@@ -3598,6 +3598,100 @@ fn shutdown_does_not_fabricate_completion_when_holder_reporting_fails() {
         Some(TerminalEvent::Error { .. })
     ));
     let _ = exits.recv_timeout(CHILD_SHUTDOWN_DEADLINE);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_adopts_and_reaps_its_terminals_orphans() {
+    struct Cleanup<'a>(&'a holder::HeldChild);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.force_kill();
+        }
+    }
+    let status_field = |pid: libc::pid_t, name: &str| -> Option<String> {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(|value| value.trim().to_owned())
+    };
+    let wait_for = |what: &str, ready: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let release = directory.path().join("release");
+    let fifo = std::ffi::CString::new(release.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the path is NUL-terminated.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    // The orphan waits on the fifo, so it outlives its parent for as long as
+    // the test needs.
+    command.args([
+        "-c",
+        r#"(sh -c 'read _ < "$DIR/release"' & echo $! > "$DIR/orphan.tmp"; mv "$DIR/orphan.tmp" "$DIR/orphan"); exec sleep 30"#,
+    ]);
+    command.env("DIR", directory.path());
+    let (sender, _exits) = crossbeam_channel::bounded(1);
+    let held = holder::spawn(
+        command,
+        portable_pty::PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+        sender,
+    )
+    .unwrap();
+    let _cleanup = Cleanup(&held.child);
+    assert!(
+        held.child.reaper().is_some(),
+        "the holder reports adopting its terminal's orphans"
+    );
+    let root = held.child.pid();
+    let holder: libc::pid_t = status_field(root, "PPid:").unwrap().parse().unwrap();
+    let path = directory.path().join("orphan");
+    wait_for("the orphan's pid", &mut || path.exists());
+    let orphan: u32 = std::fs::read_to_string(&path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let pin = crate::pinned_process::PinnedProcess::open(orphan).unwrap();
+    // Its parent exited: the holder, not the user's service manager, adopts it.
+    wait_for("the holder to adopt the orphan", &mut || {
+        status_field(orphan as libc::pid_t, "PPid:") == Some(holder.to_string())
+    });
+    assert!(!pin.exited().unwrap());
+    // The holder's signalfd blocks SIGCHLD in the holder; the root's spawn
+    // has to unblock it, or the terminal's programs never hear their own
+    // children exit. A shell blocks it itself while it waits for a
+    // subshell, so read the mask of the program it finally runs.
+    wait_for("the root to run its last program", &mut || {
+        std::fs::read_to_string(format!("/proc/{root}/comm"))
+            .is_ok_and(|comm| comm.trim() == "sleep")
+    });
+    let blocked = u64::from_str_radix(&status_field(root, "SigBlk:").unwrap(), 16).unwrap();
+    assert_eq!(
+        blocked & (1 << (libc::SIGCHLD - 1)),
+        0,
+        "the root blocks SIGCHLD"
+    );
+    // And reaps it once it exits, rather than keeping a zombie.
+    drop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&release)
+            .unwrap(),
+    );
+    wait_for("the holder to reap the orphan", &mut || {
+        pin.reaped().unwrap()
+    });
 }
 
 #[test]
