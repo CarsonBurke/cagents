@@ -502,7 +502,7 @@ impl Cagents {
         let matched = self.worktree_scope_for(&directory);
         // Where a user would look for it: the worktree that owns the launch
         // directory, and otherwise the workspace they are looking at.
-        let scope = matched.or_else(|| self.active_workspace.clone());
+        let scope = matched.clone().or_else(|| self.active_workspace.clone());
         let card_id = CardId::new();
         let card = CardState {
             id: card_id,
@@ -523,11 +523,13 @@ impl Cagents {
         // is expected rather than news (#5832), and no window publishes it
         // where another would show it beside the card it adopted itself.
         //
-        // With no shared view to remember where it was filed, the filing is
-        // recorded here. Discovery alone would refile it when no worktree
-        // owns the directory, or when a folder inside the one that does opens
-        // as its own project, and the user would find it somewhere else.
-        if let Some(scope) = &scope {
+        // When no worktree owns the directory, discovery cannot re-derive the
+        // filing, so it is recorded, or the user finds the card somewhere else
+        // after a restart. An owning worktree's filing stays derived: a folder
+        // later opened inside it, where the terminal runs, is its owner then.
+        if matched.is_none()
+            && let Some(scope) = &scope
+        {
             durable.card_scopes.insert(card_id, scope.clone());
         }
         self.retain_local_pane(card_id);

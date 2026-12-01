@@ -5547,7 +5547,7 @@ fn first_message(task: Task<Message>) -> Option<Message> {
 }
 
 #[test]
-fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_filed_under_its_folder() {
+fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_folders_channel() {
     use crate::agent::{Activity, ActivityState, Provider};
     use crate::workspace_model::views::{Change, Scope, View};
 
@@ -5717,9 +5717,13 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_filed_under
         .collect::<Vec<_>>();
     assert_eq!(cards.len(), 1);
     let card = cards[0];
+    assert!(
+        !app.durable.card_scopes.contains_key(&card),
+        "an owning Folder's filing stays derived"
+    );
     assert_eq!(
-        app.durable.card_scopes.get(&card),
-        Some(&parent),
+        app.card_worktree(app.card_state(card).unwrap()),
+        Some(parent.as_path()),
         "adoption files the pane under the Folder that owns it, not the active control"
     );
     let working = Activity {
@@ -5828,7 +5832,6 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_filed_under
         !app.sidebar_state
             .has_agent_update(nested_key.project_id, nested_key.worktree_id)
     );
-    assert_eq!(app.durable.card_scopes.get(&card), Some(&parent));
     assert_eq!(app.active_workspace.as_ref(), Some(&control));
     assert_eq!(app.workspace.focused(), focused);
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);
