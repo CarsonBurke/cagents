@@ -181,7 +181,7 @@ fn prepare_reply(reply: Result<(u64, u64), ControlError>) -> Result<(u64, u64), 
                 reason if reason != crate::terminal_ipc::DAEMON_BUSY => format!(
                     "{reason}, so the source daemon did not checkpoint and stopped nothing. Update again once that input has been read."
                 ),
-                _ => "The source daemon stayed busy finishing another operation, so it did not checkpoint and nothing was stopped. Retry the update.".to_owned(),
+                _ => "The source daemon stayed busy finishing another operation, so it did not checkpoint and the update was not installed. Retry the update.".to_owned(),
             }))
         } else if matches!(error, ControlError::Remote { .. }) {
             PrepareError::Refused(invalid(error.to_string()))

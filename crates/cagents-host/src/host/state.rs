@@ -3245,9 +3245,6 @@ impl HostState {
     }
 }
 
-/// Busy, retried by the update, because a carried terminal's input has yet
-/// to reach its program; `refusal` says which terminal, should the update
-/// stop retrying.
 /// What [`HostState::validate_upgrade_capability`] answers once the inventory
 /// moved since the capability was minted.
 const INVENTORY_CHANGED: &str = "Daemon inventory changed; obtain a new upgrade preflight";
@@ -3266,6 +3263,9 @@ pub(super) fn confirmed_preparation_refusal(error: ProtocolError) -> ProtocolErr
     }
 }
 
+/// Busy, retried by the update, because a carried terminal's input has yet
+/// to reach its program; `refusal` says which terminal, should the update
+/// stop retrying.
 pub(super) fn terminal_input_busy(refusal: String) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::DaemonBusy, refusal, true)
 }

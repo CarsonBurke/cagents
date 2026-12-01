@@ -17,11 +17,12 @@ pub(in crate::host) fn inspect(
     Ok(impact)
 }
 
-/// The impact, apart from what fencing the conversations' providers finds
-/// still settling, which it returns beside it. Under the confirmed
-/// preparation, a provider still taking in an interrupted turn's last output
-/// settles in moments, so the caller can ask the update to try again rather
-/// than refuse after it interrupted that turn.
+/// The impact, apart from the blockers fencing the conversations' providers
+/// finds, which it returns beside it: work a provider accepted and has yet to
+/// take in, or, for an update that waits for idle conversations, accepted
+/// work still under way. Under the confirmed preparation these settle in
+/// moments, as an interrupted turn's last output does, so the caller can ask
+/// the update to try again rather than refuse after it interrupted that turn.
 pub(in crate::host) fn inspect_fenced(
     host: &SharedHost,
     policy: Policy,

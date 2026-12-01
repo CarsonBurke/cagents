@@ -840,17 +840,23 @@ fn a_confirmed_preparation_is_busy_while_a_provider_settles_accepted_output() {
         false,
     )
     .unwrap();
-    let error = super::super::client::process_request(
-        &fixture.host,
-        0,
-        ClientRequest::PrepareConfirmedUpgrade {
-            impact: confirmed,
-            relaunch_agents: false,
-        },
-    )
-    .unwrap_err();
+    let prepare = |impact| {
+        super::super::client::process_request(
+            &fixture.host,
+            0,
+            ClientRequest::PrepareConfirmedUpgrade {
+                impact,
+                relaunch_agents: false,
+            },
+        )
+        .unwrap_err()
+    };
+    // Settling does not cover a change the person did not confirm.
+    let mut changed = confirmed.clone();
+    changed.sessions[0].identity.push_str(" replaced");
+    assert_eq!(prepare(changed).code, ProtocolErrorCode::InvalidRequest);
     assert_eq!(
-        error,
+        prepare(confirmed),
         ProtocolError::daemon_busy(),
         "a settling provider refused the preparation"
     );
