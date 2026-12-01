@@ -75,14 +75,23 @@ pub fn task_line(task: &str) -> Option<String> {
     crate::workspace_model::first_title_line(task).or_else(|| {
         task.lines().take(32).find_map(|line| {
             let line = line.trim();
+            if line.starts_with("```") || line.starts_with("~~~") {
+                return None;
+            }
             let unmarked = line.trim_start_matches('#');
             let line = if line.len() - unmarked.len() <= 6
                 && (unmarked.is_empty() || unmarked.starts_with(char::is_whitespace))
             {
-                unmarked
+                unmarked.trim()
             } else {
                 line
             };
+            let line = ["**", "__"]
+                .iter()
+                .find_map(|marker| line.strip_prefix(marker)?.strip_suffix(marker))
+                .unwrap_or(line)
+                .trim_end_matches(':')
+                .trim();
             line.chars()
                 .any(char::is_alphanumeric)
                 .then(|| crate::workspace_model::channel_title(line))
@@ -1019,6 +1028,9 @@ mod tests {
             ),
             ("Steps:\n1. Fix the race\n2. Test it", Some("Fix the race")),
             ("Task: fix the race", Some("fix the race")),
+            ("**Task:**", Some("Task")),
+            ("```rust\n```", None),
+            ("Instructions:", Some("Instructions")),
             ("```\nlet x = 1;\n```\nFix the race", Some("Fix the race")),
             (
                 "---\n# Context\n## Goal\nShip it today",
