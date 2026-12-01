@@ -65,16 +65,17 @@ const BROWSER_TARGET: &str = "cagents-browser";
 /// Connections one lineage may hold at once.
 const CONNECTIONS_PER_LINEAGE: usize = 8;
 
-/// Requests one connection may have in flight to the browser.
-const CALLS_PER_CLIENT: usize = 1024;
+/// Requests one lineage may have in flight to the browser, across its
+/// connections; the person's connections share another such allowance.
+const CALLS_PER_LINEAGE: usize = 1024;
 /// Messages that may wait for a window to read them before its relay is
 /// ended as stuck.
 pub(super) const RELAY_QUEUE: usize = 4096;
-/// Agents' requests a relay may have in flight, across its connections. The
-/// rest of [`RELAY_QUEUE`] is the hub's own, for the detaches that keep the
+/// Agents' messages that may wait for a window to read them. The rest of
+/// [`RELAY_QUEUE`] is the hub's own, for the detaches that keep the
 /// browser's sessions in step with the hub, so agents filling theirs are
 /// refused rather than ending the relay for everyone.
-const RELAY_AGENT_CALLS: usize = RELAY_QUEUE - 1024;
+const RELAY_AGENT_MESSAGES: usize = RELAY_QUEUE - 1024;
 /// Panes one connection may be opening or closing at once.
 const OPERATIONS_PER_CLIENT: usize = 4;
 /// Sessions an agent's detached sessions are remembered for, per connection.
@@ -154,6 +155,9 @@ pub(super) struct RelayLink {
     pub(super) end: Box<dyn Fn() + Send>,
     /// The bytes queued for the window.
     pub(super) queued: Budget,
+    /// The messages queued for the window, given back as its writer takes
+    /// each.
+    pub(super) waiting: Budget,
 }
 
 /// Work the caller runs outside the hub's lock, then reports with
@@ -193,6 +197,11 @@ pub(super) struct Hub {
     clients: HashMap<ClientKey, Client>,
     /// Every agent pane, and who controls it, as the model lists them.
     owners: HashMap<BrowserId, (Lineage, BrowserControl)>,
+    /// The panes the person took over, each with the [`Hub::epoch`] it
+    /// happened at: an owners read begun before then may predate it, so the
+    /// take-over holds until a read begun after.
+    taken: HashMap<BrowserId, u64>,
+    epoch: u64,
     next: u64,
 }
 
@@ -200,6 +209,9 @@ struct Relay {
     link: RelayLink,
     next_call: i64,
     calls: HashMap<i64, Call>,
+    /// The calls in `calls` each connection asked for, itself or through its
+    /// auto-attach.
+    in_flight: HashMap<ClientKey, usize>,
     targets: HashMap<String, Target>,
     /// Which agent pane each page target is, as the window says.
     panes: HashMap<String, BrowserId>,
@@ -259,6 +271,16 @@ enum Call {
     Ignored,
 }
 
+impl Call {
+    /// The connection the call is for, when one asked for it.
+    fn asker(&self) -> Option<ClientKey> {
+        match self {
+            Self::Client { client, .. } | Self::Attach { client, .. } => Some(*client),
+            Self::Discover | Self::Version | Self::Leftover { .. } | Self::Ignored => None,
+        }
+    }
+}
+
 struct Client {
     grant: Grant,
     directory: Option<PathBuf>,
@@ -270,8 +292,9 @@ struct Client {
     /// The targets it was last told of, or could see.
     visible: HashSet<(RelayId, String)>,
     tombstones: VecDeque<(String, &'static str)>,
-    calls: usize,
     operations: usize,
+    /// It was told to close, and its thread has yet to remove it.
+    closing: bool,
 }
 
 /// A message from an agent.
@@ -382,6 +405,7 @@ impl Relay {
             link,
             next_call: FIRST_CALL + i64::from(u32::from_le_bytes(seed) % (1 << 28)),
             calls: HashMap::new(),
+            in_flight: HashMap::new(),
             targets: HashMap::new(),
             panes: HashMap::new(),
             sessions: HashMap::new(),
@@ -406,10 +430,18 @@ impl Relay {
         if self.gone {
             return false;
         }
-        // Every message waiting for the window is a call awaiting its
-        // answer, so bounding the agents' calls leaves the hub room.
-        let asked = matches!(call, Call::Client { .. } | Call::Attach { id: Some(_), .. });
-        if asked && self.calls.len() >= RELAY_AGENT_CALLS {
+        let asker = call.asker();
+        let limit = if asker.is_some() {
+            RELAY_AGENT_MESSAGES
+        } else {
+            RELAY_QUEUE
+        };
+        if !self.link.waiting.take(1, limit) {
+            // The window stopped reading even the hub's own calls: the
+            // relay ends, and its reader removes it.
+            if asker.is_none() {
+                (self.link.end)();
+            }
             return false;
         }
         let id = self.next_call;
@@ -421,28 +453,31 @@ impl Relay {
             session,
         };
         let Ok(message) = serde_json::to_vec(&message) else {
+            self.link.waiting.give(1);
             return false;
         };
         let bytes = message.len();
         if !self.link.queued.take(bytes, RELAY_BYTES) {
+            self.link.waiting.give(1);
             return false;
         }
         match self.link.sender.try_send(message) {
             Ok(()) => {
+                if let Some(asker) = asker {
+                    *self.in_flight.entry(asker).or_default() += 1;
+                }
                 self.calls.insert(id, call);
                 true
             }
             Err(TrySendError::Full(_)) => {
                 self.link.queued.give(bytes);
-                // The window stopped reading even the hub's own calls: the
-                // relay ends, and its reader removes it.
-                if !asked {
-                    (self.link.end)();
-                }
+                self.link.waiting.give(1);
+                (self.link.end)();
                 false
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.link.queued.give(bytes);
+                self.link.waiting.give(1);
                 false
             }
         }
@@ -477,7 +512,44 @@ impl Relay {
             self.emulation.retain(|_, owner| *owner != id);
             removed.push((id, found));
         }
+        // The browser may never answer what was waiting on them: their
+        // answers, if any come, find no call and are dropped.
+        self.forget_calls(|call| {
+            matches!(call, Call::Client { session: Some(session), .. }
+                if removed.iter().any(|(id, _)| id == session))
+        });
         removed
+    }
+
+    /// The call answered as `id`, no longer in flight.
+    fn take_call(&mut self, id: i64) -> Option<Call> {
+        let call = self.calls.remove(&id)?;
+        self.landed(&call);
+        Some(call)
+    }
+
+    /// Stops awaiting the calls `matches` picks, whose answers no one needs.
+    fn forget_calls(&mut self, matches: impl Fn(&Call) -> bool) {
+        let forgotten: Vec<i64> = self
+            .calls
+            .iter()
+            .filter(|(_, call)| matches(call))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in forgotten {
+            self.take_call(id);
+        }
+    }
+
+    fn landed(&mut self, call: &Call) {
+        if let Some(asker) = call.asker()
+            && let Some(count) = self.in_flight.get_mut(&asker)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.in_flight.remove(&asker);
+            }
+        }
     }
 }
 
@@ -539,9 +611,6 @@ impl Hub {
                 } => (client, id, None),
                 _ => continue,
             };
-            if let Some(found) = self.clients.get_mut(&client) {
-                found.calls = found.calls.saturating_sub(1);
-            }
             self.answer(client, error(id, session.as_deref(), "The browser closed"));
         }
     }
@@ -581,8 +650,8 @@ impl Hub {
                 auto_attach: false,
                 visible: HashSet::new(),
                 tombstones: VecDeque::new(),
-                calls: 0,
                 operations: 0,
+                closing: false,
             },
         );
         for (relay, target) in self.visible_targets(key) {
@@ -616,13 +685,9 @@ impl Hub {
                 );
             }
             // An attach still under way stays: its answer finds the client
-            // gone and detaches the session. Its other calls are still
-            // awaited, as the relay's queue counts them, but answer no one.
-            for call in relay.calls.values_mut() {
-                if matches!(call, Call::Client { client, .. } if *client == key) {
-                    *call = Call::Ignored;
-                }
-            }
+            // gone and detaches the session.
+            relay
+                .forget_calls(|call| matches!(call, Call::Client { client, .. } if *client == key));
         }
     }
 
@@ -637,18 +702,31 @@ impl Hub {
             .collect()
     }
 
-    /// Takes the model's agent panes, which lineages each connection
-    /// controls, and the connections that must close, with why.
+    /// When an owners read begins, to give [`Hub::set_owners`].
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Takes the model's agent panes as read from `read_at`, which lineages
+    /// each connection controls, and the connections that must close, with
+    /// why.
     pub(super) fn set_owners(
         &mut self,
         owners: &[BrowserAgent],
         controls: HashMap<ClientKey, HashSet<Lineage>>,
         ended: &[(ClientKey, &str)],
+        read_at: u64,
     ) {
         self.owners = owners
             .iter()
             .map(|agent| (agent.browser, (agent.lineage, agent.control)))
             .collect();
+        self.taken.retain(|_, at| *at > read_at);
+        for browser in self.taken.keys() {
+            if let Some((_, control)) = self.owners.get_mut(browser) {
+                *control = BrowserControl::Person;
+            }
+        }
         for (key, controls) in controls {
             if let Some(client) = self.clients.get_mut(&key) {
                 client.controls = controls;
@@ -661,7 +739,9 @@ impl Hub {
     /// from it at once.
     pub(super) fn end(&mut self, ended: &[(ClientKey, &str)]) {
         for (key, reason) in ended {
-            if let Some(client) = self.clients.get_mut(key) {
+            if let Some(client) = self.clients.get_mut(key)
+                && !std::mem::replace(&mut client.closing, true)
+            {
                 client.controls.clear();
                 client.link.send(Outgoing::Close((*reason).to_owned()));
             }
@@ -673,6 +753,8 @@ impl Hub {
     /// rather than at the next reconcile, which a quick return of the pane
     /// could otherwise leave unaware it was ever taken.
     pub(super) fn taken_over(&mut self, browser: BrowserId) {
+        self.epoch += 1;
+        self.taken.insert(browser, self.epoch);
         if let Some((_, control)) = self.owners.get_mut(&browser) {
             *control = BrowserControl::Person;
             self.refresh();
@@ -944,7 +1026,7 @@ impl Hub {
         let Some(found) = self.relays.get_mut(&relay) else {
             return;
         };
-        let Some(call) = found.calls.remove(&id) else {
+        let Some(call) = found.take_call(id) else {
             return;
         };
         match call {
@@ -953,9 +1035,6 @@ impl Hub {
                 id,
                 session,
             } => {
-                if let Some(found) = self.clients.get_mut(&client) {
-                    found.calls = found.calls.saturating_sub(1);
-                }
                 let answer = Answer {
                     id,
                     result: incoming.result,
@@ -1036,11 +1115,6 @@ impl Hub {
         target: String,
         incoming: &Incoming<'_>,
     ) {
-        if id.is_some()
-            && let Some(found) = self.clients.get_mut(&client)
-        {
-            found.calls = found.calls.saturating_sub(1);
-        }
         let session = incoming
             .result
             .and_then(|result| serde_json::from_str::<Value>(result.get()).ok())
@@ -1257,8 +1331,8 @@ impl Hub {
                 return None;
             }
         };
-        let client = self.clients.get(&key)?;
-        if client.calls >= CALLS_PER_CLIENT {
+        self.clients.get(&key)?;
+        if self.lineage_calls(key) >= CALLS_PER_LINEAGE {
             let session = command.session.as_deref();
             self.answer(
                 key,
@@ -1377,11 +1451,7 @@ impl Hub {
             id,
             session: Some(session.to_owned()),
         };
-        if found.call(call, &method, params, Some(session)) {
-            if let Some(client) = self.clients.get_mut(&key) {
-                client.calls += 1;
-            }
-        } else {
+        if !found.call(call, &method, params, Some(session)) {
             refuse(self, "The browser is not keeping up");
         }
     }
@@ -1516,9 +1586,7 @@ impl Hub {
                     json!({ "targetId": target, "flatten": true }),
                     None,
                 );
-                if sent {
-                    self.clients.get_mut(&key)?.calls += 1;
-                } else {
+                if !sent {
                     refuse(self, "The browser is not keeping up");
                 }
             }
@@ -1554,14 +1622,12 @@ impl Hub {
                     id,
                     session: None,
                 };
-                if self.relays.get_mut(&relay)?.call_value(
+                if !self.relays.get_mut(&relay)?.call_value(
                     call,
                     "Target.detachFromTarget",
                     json!({ "sessionId": session }),
                     None,
                 ) {
-                    self.clients.get_mut(&key)?.calls += 1;
-                } else {
                     refuse(self, "The browser is not keeping up");
                 }
             }
@@ -1669,6 +1735,24 @@ impl Hub {
             session,
             url,
         })
+    }
+
+    /// The calls in flight for every connection of `key`'s lineage, or of
+    /// the person's when it is theirs.
+    fn lineage_calls(&self, key: ClientKey) -> usize {
+        let lineage = |key: &ClientKey| {
+            self.clients.get(key).map(|client| match client.grant {
+                Grant::Lineage { lineage, .. } => Some(lineage),
+                Grant::Person => None,
+            })
+        };
+        let mine = lineage(&key);
+        self.relays
+            .values()
+            .flat_map(|relay| &relay.in_flight)
+            .filter(|(other, _)| lineage(other) == mine)
+            .map(|(_, count)| count)
+            .sum()
     }
 
     fn find_visible(&self, key: ClientKey, target: &str) -> Option<(RelayId, String)> {

@@ -15,6 +15,8 @@ struct World {
     hub: Hub,
     relay: RelayId,
     browser: Receiver<Vec<u8>>,
+    /// The relay's count of messages waiting, which its writer gives back.
+    waiting: Budget,
     own: Lineage,
     other: Lineage,
     own_pane: BrowserId,
@@ -44,11 +46,12 @@ impl World {
     /// `ended` set if the hub ends the relay.
     fn with_relay(capacity: usize, ended: Arc<AtomicBool>) -> Self {
         let mut hub = Hub::default();
-        let (relay, browser) = Self::relay(&mut hub, capacity, ended);
+        let (relay, browser, waiting) = Self::relay(&mut hub, capacity, ended);
         let mut world = Self {
             hub,
             relay,
             browser,
+            waiting,
             own: Lineage(TerminalId::new()),
             other: Lineage(TerminalId::new()),
             own_pane: BrowserId::new(),
@@ -63,20 +66,22 @@ impl World {
         hub: &mut Hub,
         capacity: usize,
         ended: Arc<AtomicBool>,
-    ) -> (RelayId, Receiver<Vec<u8>>) {
+    ) -> (RelayId, Receiver<Vec<u8>>, Budget) {
         let (sender, browser) = sync_channel(capacity);
+        let waiting = Budget::default();
         let relay = hub.add_relay(RelayLink {
             sender,
             end: Box::new(move || ended.store(true, Ordering::Release)),
             queued: Budget::default(),
+            waiting: waiting.clone(),
         });
-        (relay, browser)
+        (relay, browser, waiting)
     }
 
     /// The window relays its browser again, as after its socket ended.
     fn relay_again(&mut self) {
-        let (relay, browser) = Self::relay(&mut self.hub, 1024, Arc::default());
-        (self.relay, self.browser) = (relay, browser);
+        let (relay, browser, waiting) = Self::relay(&mut self.hub, 1024, Arc::default());
+        (self.relay, self.browser, self.waiting) = (relay, browser, waiting);
         self.show_targets();
     }
 
@@ -128,7 +133,8 @@ impl World {
                 control: other,
             },
         ];
-        self.hub.set_owners(&owners, HashMap::new(), &[]);
+        let read_at = self.hub.epoch();
+        self.hub.set_owners(&owners, HashMap::new(), &[], read_at);
     }
 
     fn agent(&mut self, lineage: Lineage) -> Agent {
@@ -169,12 +175,16 @@ impl World {
         self.browser_sends(json!({"id": id, "result": result}));
     }
 
-    /// What the hub sent the browser since last asked.
+    /// What the hub sent the browser since last asked, which the window
+    /// has then read.
     fn calls(&self) -> Vec<Value> {
-        self.browser
+        let calls: Vec<Value> = self
+            .browser
             .try_iter()
             .map(|message| serde_json::from_slice(&message).unwrap())
-            .collect()
+            .collect();
+        self.waiting.give(calls.len());
+        calls
     }
 
     fn expect_call(&self, method: &str) -> i64 {
@@ -448,7 +458,7 @@ fn an_ended_session_closes_its_connection() {
     let agent = world.agent(world.own);
     world
         .hub
-        .set_owners(&[], HashMap::new(), &[(agent.key, SESSION_ENDED)]);
+        .set_owners(&[], HashMap::new(), &[(agent.key, SESSION_ENDED)], 0);
     assert!(
         received(&agent)
             .iter()
@@ -534,6 +544,7 @@ fn sessions_a_previous_daemon_left_are_detached_before_any_target_shows() {
         sender,
         end: Box::new(|| {}),
         queued: Budget::default(),
+        waiting: Budget::default(),
     });
     let calls = |browser: &Receiver<Vec<u8>>| -> Vec<Value> {
         browser
@@ -572,6 +583,7 @@ fn sessions_a_previous_daemon_left_are_detached_before_any_target_shows() {
         }],
         HashMap::new(),
         &[],
+        0,
     );
     let (agent_sender, inbox) = sync_channel(64);
     let key = hub
@@ -846,14 +858,26 @@ fn a_relay_that_ends_takes_its_targets_and_a_new_one_shows_them_once() {
 fn agents_filling_the_relay_are_refused_and_the_relay_keeps_room_for_the_hub() {
     let ended = Arc::new(AtomicBool::new(false));
     let mut world = World::with_relay(RELAY_QUEUE, ended.clone());
-    let agents: Vec<Agent> = (0..4).map(|_| world.agent(world.own)).collect();
+    // Four lineages that each control the agent's own.
+    let own = world.own;
+    let agents: Vec<Agent> = (0..4)
+        .map(|_| {
+            world.connect(
+                Grant::Lineage {
+                    lineage: Lineage(TerminalId::new()),
+                    session: Some(TerminalId::new()),
+                },
+                [own].into(),
+            )
+        })
+        .collect();
     for (index, agent) in agents.iter().enumerate() {
         world.attach(agent, 1, OWN_PAGE, &format!("S{index}"));
     }
-    // The browser answers nothing more while three agents fill their share.
+    // The window reads nothing more while three lineages fill their share.
     let mut id = 10;
     for (index, agent) in agents[..3].iter().enumerate() {
-        for _ in 0..CALLS_PER_CLIENT {
+        for _ in 0..CALLS_PER_LINEAGE {
             id += 1;
             world.send(
                 agent,
@@ -904,4 +928,78 @@ fn a_take_over_detaches_at_once_even_if_the_pane_is_returned_before_a_reconcile(
     world.set_control(BrowserControl::Agent, BrowserControl::Agent);
     let attached = world.attach(&agent, 3, OWN_PAGE, "S2");
     assert_eq!(attached["result"]["sessionId"], "S2");
+}
+
+#[test]
+fn a_lineage_waiting_on_the_browser_is_held_back_until_its_calls_land() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    let sibling = world.agent(world.own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    let other = world.agent(world.other);
+    world.attach(&other, 1, OTHER_PAGE, "S9");
+    for id in 0..CALLS_PER_LINEAGE as i64 {
+        world.send(
+            &agent,
+            json!({"id": 10 + id, "sessionId": "S1", "method": "Runtime.evaluate", "params": {}}),
+        );
+        world.calls();
+    }
+    // The lineage's other connection shares its allowance; another
+    // lineage has its own.
+    world.send(
+        &sibling,
+        json!({"id": 2, "method": "Target.getTargets", "params": {}}),
+    );
+    assert_eq!(
+        error_message(&answer(&received(&sibling), 2)),
+        "Too many commands are waiting for the browser"
+    );
+    world.send(
+        &other,
+        json!({"id": 2, "sessionId": "S9", "method": "Runtime.evaluate", "params": {}}),
+    );
+    world.expect_call("Runtime.evaluate");
+
+    // Taking the page over ends the session its calls were on: answers
+    // that may never come no longer count against the lineage.
+    world.hub.taken_over(world.own_pane);
+    world.calls();
+    world.set_control(BrowserControl::Agent, BrowserControl::Agent);
+    world.attach(&agent, 3, OWN_PAGE, "S2");
+    world.send(
+        &agent,
+        json!({"id": 4, "sessionId": "S2", "method": "Runtime.evaluate", "params": {}}),
+    );
+    world.expect_call("Runtime.evaluate");
+}
+
+#[test]
+fn a_reconcile_that_read_the_model_before_a_take_over_does_not_undo_it() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    let read_before = world.hub.epoch();
+    world.hub.taken_over(world.own_pane);
+    world.calls();
+    let owners = [BrowserAgent {
+        browser: world.own_pane,
+        lineage: world.own,
+        name: "own".into(),
+        control: BrowserControl::Agent,
+    }];
+    world
+        .hub
+        .set_owners(&owners, HashMap::new(), &[], read_before);
+    world.send(
+        &agent,
+        json!({"id": 1, "method": "Target.attachToTarget", "params": {"targetId": OWN_PAGE, "flatten": true}}),
+    );
+    assert_eq!(error_message(&answer(&received(&agent), 1)), NO_TARGET);
+    // A read begun after the take-over sees the pane as the model has it.
+    let read_after = world.hub.epoch();
+    world
+        .hub
+        .set_owners(&owners, HashMap::new(), &[], read_after);
+    let attached = world.attach(&agent, 2, OWN_PAGE, "S1");
+    assert_eq!(attached["result"]["sessionId"], "S1");
 }

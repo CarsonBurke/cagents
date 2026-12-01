@@ -171,7 +171,10 @@ impl Bridge {
         let Some(host) = self.host.upgrade() else {
             return Ok(());
         };
-        let clients = self.hub().lineages();
+        let (clients, read_at) = {
+            let hub = self.hub();
+            (hub.lineages(), hub.epoch())
+        };
         let mut lineages: Vec<Lineage> = clients.iter().map(|(_, lineage)| *lineage).collect();
         lineages.extend(self.service.lineages());
         lineages.sort_unstable();
@@ -225,7 +228,7 @@ impl Bridge {
             .iter()
             .filter_map(|(key, lineage)| Some((*key, controls.get(lineage)?.clone())))
             .collect();
-        self.hub().set_owners(&owners, per_client, &ended);
+        self.hub().set_owners(&owners, per_client, &ended, read_at);
         Ok(())
     }
 
