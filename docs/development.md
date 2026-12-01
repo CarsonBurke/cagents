@@ -3467,12 +3467,18 @@ there afterwards.
 `--expect-continued-run` requires the seeded Codex agent's run, which the
 update stops (#5571), to carry on as the same run. Its run must end Succeeded,
 and its conversation must start a new turn after confirmation.
+
 `--background-agents` also seeds `chat-subagents`. It is a Claude chat whose
 busy first turn starts two background agents: the fake's `fixture-subagents`
-switch is present only while that chat's provider starts. The update's review
-must name the chat, and no update output may refuse its background agents or
-a pending terminal. If the update interrupts the chat's turn, its review must
-have said so. All three record what they found in `records/after/carried.json`.
+switch is present only while that chat's provider starts. No update output may
+refuse its background agents or a pending terminal. The review must do one of
+two things:
+- Name the chat. If the update interrupts the chat's turn, the review must
+  have said so.
+- Carry the chat on. The review counts it under Keep running, its turn is not
+  interrupted, and the same run is still running after the update.
+
+All three options record what they found in `records/after/carried.json`.
 
 Use `--codex-pause 90` to keep the offline Codex turn active at the update
 prompt. `--codex-never-confirm-interrupt` acknowledges interruption without a
