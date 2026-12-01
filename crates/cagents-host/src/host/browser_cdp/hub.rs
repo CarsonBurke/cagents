@@ -27,7 +27,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{SyncSender, TrySendError},
     },
 };
@@ -52,10 +52,18 @@ pub(super) const TAKEN_OVER: &str =
 /// session ended, or the pane closed.
 const NO_LONGER_YOURS: &str = "Session with given id not found: this page is no longer yours";
 const NO_SESSION: &str = "Session with given id not found.";
+/// Why a connection closes when its lineage's last session ended.
+pub(super) const SESSION_ENDED: &str = "The agent session this endpoint was minted for ended";
+/// Why a connection closes when its session may no longer drive browsers.
+pub(super) const APPROVALS_LIMITED: &str =
+    "This agent's approvals are now limited, so it can no longer drive browser panes";
 const NO_TARGET: &str = "No target with given id found";
 
 /// The target id of each agent's virtual browser.
 const BROWSER_TARGET: &str = "cagents-browser";
+
+/// Connections one lineage may hold at once.
+const CONNECTIONS_PER_LINEAGE: usize = 8;
 
 /// Requests one connection may have in flight to the browser.
 const CALLS_PER_CLIENT: usize = 1024;
@@ -65,6 +73,33 @@ const OPERATIONS_PER_CLIENT: usize = 4;
 const TOMBSTONES: usize = 256;
 /// Root attach events kept while their attach's answer is awaited.
 const UNCLAIMED: usize = 64;
+
+/// Bytes that may wait for an agent's connection to read them before it is
+/// closed as too slow: room for many screenshots.
+const CLIENT_BYTES: usize = 256 << 20;
+/// Bytes that may wait for a window to read them; a command beyond them is
+/// refused until the window catches up.
+const RELAY_BYTES: usize = 128 << 20;
+
+/// The bytes a queue holds, taken as a message is queued and given back as
+/// its reader writes it out.
+#[derive(Clone, Default)]
+pub(super) struct Budget(Arc<AtomicUsize>);
+
+impl Budget {
+    /// Takes `bytes`, unless the queue would then hold more than `limit`.
+    fn take(&self, bytes: usize, limit: usize) -> bool {
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(bytes).filter(|total| *total <= limit)
+            })
+            .is_ok()
+    }
+
+    pub(super) fn give(&self, bytes: usize) {
+        self.0.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
 
 /// The error code CDP uses for a refused command.
 const SERVER_ERROR: i64 = -32000;
@@ -84,11 +119,20 @@ pub(super) struct ClientLink {
     pub(super) overflow: Arc<AtomicBool>,
     /// Wakes the connection's thread to send what was queued.
     pub(super) wake: Box<dyn Fn() + Send>,
+    /// The bytes of text queued for it.
+    pub(super) queued: Budget,
 }
 
 impl ClientLink {
     fn send(&self, message: Outgoing) {
-        if let Err(TrySendError::Full(_)) = self.sender.try_send(message) {
+        let bytes = match &message {
+            Outgoing::Text(text) => text.len(),
+            Outgoing::Close(_) => 0,
+        };
+        if !self.queued.take(bytes, CLIENT_BYTES) {
+            self.overflow.store(true, Ordering::Release);
+        } else if self.sender.try_send(message).is_err() {
+            self.queued.give(bytes);
             self.overflow.store(true, Ordering::Release);
         }
         (self.wake)();
@@ -100,6 +144,8 @@ pub(super) struct RelayLink {
     pub(super) sender: SyncSender<Vec<u8>>,
     /// Ends the relay's socket, so both its threads stop.
     pub(super) end: Box<dyn Fn() + Send>,
+    /// The bytes queued for the window.
+    pub(super) queued: Budget,
 }
 
 /// Work the caller runs outside the hub's lock, then reports with
@@ -122,6 +168,15 @@ pub(super) enum Work {
         lineage: Option<Lineage>,
         browser: BrowserId,
     },
+}
+
+impl Work {
+    /// The connection that asked for it, and the id of its command.
+    pub(super) fn asker(&self) -> (ClientKey, i64) {
+        match self {
+            Self::Open { client, id, .. } | Self::Close { client, id, .. } => (*client, *id),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -186,7 +241,9 @@ enum Call {
     Version,
     /// A detach of a session a previous daemon left on `target`, repeated
     /// until none is left.
-    Leftover { target: String },
+    Leftover {
+        target: String,
+    },
     /// A detach whose answer no one waits for.
     Ignored,
 }
@@ -286,6 +343,20 @@ fn parsed(params: Option<&RawValue>) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+/// An agent's `params`, which must be an object if present. Commands whose
+/// params don't parse are refused rather than read as empty, so the browser
+/// is never sent parameters other than those the hub checked.
+fn strict(params: Option<&RawValue>) -> Result<Value, String> {
+    let Some(params) = params else {
+        return Ok(json!({}));
+    };
+    match serde_json::from_str::<Value>(params.get()) {
+        Ok(value @ Value::Object(_)) => Ok(value),
+        Ok(_) => Err("params must be an object".into()),
+        Err(error) => Err(format!("params could not be read: {error}")),
+    }
+}
+
 fn string<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
     params.get(key).and_then(Value::as_str)
 }
@@ -331,22 +402,36 @@ impl Relay {
         let Ok(message) = serde_json::to_vec(&message) else {
             return false;
         };
+        let bytes = message.len();
+        if !self.link.queued.take(bytes, RELAY_BYTES) {
+            return false;
+        }
         match self.link.sender.try_send(message) {
             Ok(()) => {
                 self.calls.insert(id, call);
                 true
             }
             Err(TrySendError::Full(_)) => {
+                self.link.queued.give(bytes);
                 // The window stopped reading: the relay ends, and its reader
                 // removes it.
                 (self.link.end)();
                 false
             }
-            Err(TrySendError::Disconnected(_)) => false,
+            Err(TrySendError::Disconnected(_)) => {
+                self.link.queued.give(bytes);
+                false
+            }
         }
     }
 
-    fn call_value(&mut self, call: Call, method: &str, params: Value, session: Option<&str>) -> bool {
+    fn call_value(
+        &mut self,
+        call: Call,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> bool {
         let params = serde_json::value::to_raw_value(&params).ok();
         self.call(call, method, params.as_deref(), session)
     }
@@ -433,13 +518,26 @@ impl Hub {
     }
 
     /// Adds an agent's connection, which reaches the panes of `controls`.
+    /// `None` when its lineage already holds as many connections as it may.
     pub(super) fn add_client(
         &mut self,
         grant: Grant,
         directory: Option<PathBuf>,
         controls: HashSet<Lineage>,
         link: ClientLink,
-    ) -> ClientKey {
+    ) -> Option<ClientKey> {
+        if let Grant::Lineage { lineage, .. } = grant {
+            let held = self
+                .clients
+                .values()
+                .filter(|client| {
+                    matches!(client.grant, Grant::Lineage { lineage: theirs, .. } if theirs == lineage)
+                })
+                .count();
+            if held >= CONNECTIONS_PER_LINEAGE {
+                return None;
+            }
+        }
         self.next += 1;
         let key = self.next;
         let mut visible = HashSet::new();
@@ -464,7 +562,7 @@ impl Hub {
         if let Some(client) = self.clients.get_mut(&key) {
             client.visible = visible;
         }
-        key
+        Some(key)
     }
 
     /// Forgets a connection that closed, detaching its sessions.
@@ -488,8 +586,10 @@ impl Hub {
                     None,
                 );
             }
+            // An attach still under way stays: its answer finds the client
+            // gone and detaches the session.
             relay.calls.retain(|_, call| match call {
-                Call::Client { client, .. } | Call::Attach { client, .. } => *client != key,
+                Call::Client { client, .. } => *client != key,
                 _ => true,
             });
         }
@@ -507,12 +607,12 @@ impl Hub {
     }
 
     /// Takes the model's agent panes, which lineages each connection
-    /// controls, and the connections whose session ended, which close.
+    /// controls, and the connections that must close, with why.
     pub(super) fn set_owners(
         &mut self,
         owners: &[BrowserAgent],
         controls: HashMap<ClientKey, HashSet<Lineage>>,
-        ended: &[ClientKey],
+        ended: &[(ClientKey, &str)],
     ) {
         self.owners = owners
             .iter()
@@ -523,15 +623,31 @@ impl Hub {
                 client.controls = controls;
             }
         }
-        for key in ended {
+        for (key, reason) in ended {
             if let Some(client) = self.clients.get_mut(key) {
                 client.controls.clear();
-                client.link.send(Outgoing::Close(
-                    "The agent session this endpoint was minted for ended".into(),
-                ));
+                client.link.send(Outgoing::Close((*reason).to_owned()));
             }
         }
         self.refresh();
+    }
+
+    /// Hides every pane from every connection, until the next reconcile
+    /// reads who controls them.
+    pub(super) fn forget_owners(&mut self) {
+        self.owners.clear();
+        for client in self.clients.values_mut() {
+            client.controls.clear();
+        }
+        self.refresh();
+    }
+
+    /// The grant each connection was admitted with.
+    pub(super) fn grants(&self) -> Vec<(ClientKey, Grant)> {
+        self.clients
+            .iter()
+            .map(|(key, client)| (*key, client.grant))
+            .collect()
     }
 
     /// A [`Notice`] from relay `relay`'s window.
@@ -788,7 +904,9 @@ impl Hub {
                     self.answer(client, answer);
                 }
             }
-            Call::Attach { client, id, target } => self.attached(relay, client, id, target, incoming),
+            Call::Attach { client, id, target } => {
+                self.attached(relay, client, id, target, incoming)
+            }
             Call::Discover => self.discovered(relay),
             Call::Version => {
                 found.version = incoming
@@ -967,7 +1085,9 @@ impl Hub {
                         self.answer(client, raw.to_owned());
                     }
                     None => {
-                        found.unclaimed.push_back((session.to_owned(), raw.to_owned()));
+                        found
+                            .unclaimed
+                            .push_back((session.to_owned(), raw.to_owned()));
                         if found.unclaimed.len() > UNCLAIMED {
                             found.unclaimed.pop_front();
                         }
@@ -1026,7 +1146,9 @@ impl Hub {
                 "attachedToTarget" => {
                     let (Some(child), Some(target)) = (
                         string(&params, "sessionId"),
-                        params.pointer("/targetInfo/targetId").and_then(Value::as_str),
+                        params
+                            .pointer("/targetInfo/targetId")
+                            .and_then(Value::as_str),
                     ) else {
                         return;
                     };
@@ -1078,7 +1200,11 @@ impl Hub {
             let session = command.session.as_deref();
             self.answer(
                 key,
-                error(command.id, session, "Too many commands are waiting for the browser"),
+                error(
+                    command.id,
+                    session,
+                    "Too many commands are waiting for the browser",
+                ),
             );
             return None;
         }
@@ -1111,6 +1237,10 @@ impl Hub {
         }) else {
             return refuse(self, NO_SESSION);
         };
+        let checked = match strict(params) {
+            Ok(checked) => checked,
+            Err(message) => return refuse(self, &message),
+        };
         let mut rewritten = None;
         match method.as_str() {
             // A page session's discovery would report the whole browser.
@@ -1118,16 +1248,14 @@ impl Hub {
                 return self.answer(key, reply(id, Some(session), &json!({})));
             }
             "Target.getTargetInfo" => {
-                let params = parsed(params);
-                if let Some(other) = string(&params, "targetId")
+                if let Some(other) = string(&checked, "targetId")
                     && !self.visible(key, relay, other)
                 {
                     return refuse(self, NO_TARGET);
                 }
             }
             "Target.detachFromTarget" => {
-                let params = parsed(params);
-                let child = string(&params, "sessionId");
+                let child = string(&checked, "sessionId");
                 let found = &self.relays[&relay];
                 if !child.is_some_and(|child| {
                     found
@@ -1139,11 +1267,13 @@ impl Hub {
                 }
             }
             "Target.setAutoAttach" => {
-                let params = parsed(params);
-                if params.get("autoAttach") == Some(&Value::Bool(true))
-                    && params.get("flatten") != Some(&Value::Bool(true))
+                if checked.get("autoAttach") == Some(&Value::Bool(true))
+                    && checked.get("flatten") != Some(&Value::Bool(true))
                 {
-                    return refuse(self, "Only flattened sessions are served: pass flatten: true");
+                    return refuse(
+                        self,
+                        "Only flattened sessions are served: pass flatten: true",
+                    );
                 }
             }
             method if method.starts_with("Emulation.") => {
@@ -1160,18 +1290,15 @@ impl Hub {
             }
             _ => {}
         }
-        let decision = {
-            let needs_params = matches!(
-                method.as_str(),
-                "Input.dispatchKeyEvent"
-                    | "DOM.setFileInputFiles"
-                    | "Page.handleFileChooser"
-                    | "Input.dispatchDragEvent"
-            );
-            let value = if needs_params { parsed(params) } else { Value::Null };
-            policy::page_command(&method, &value, client.directory.as_deref())
-        };
+        let decision = policy::page_command(&method, &checked, client.directory.as_deref());
+        // What the hub read is what the browser gets: a command the policy
+        // or the hub inspects is sent as parsed, so neither duplicate keys
+        // nor anything the parse dropped reach the browser unchecked.
+        let inspected = policy::inspects(&method) || method.starts_with("Target.");
         match decision {
+            policy::Verdict::Forward if inspected => {
+                rewritten = serde_json::value::to_raw_value(&checked).ok();
+            }
             policy::Verdict::Forward => {}
             policy::Verdict::Rewrite(value) => {
                 rewritten = serde_json::value::to_raw_value(&value).ok();
@@ -1203,10 +1330,19 @@ impl Hub {
         } = command;
         let answer = |hub: &Self, result: Value| hub.answer(key, reply(id, None, &result));
         let refuse = |hub: &Self, message: &str| hub.answer(key, error(id, None, message));
-        let params = parsed(params);
+        let params = match strict(params) {
+            Ok(params) => params,
+            Err(message) => {
+                refuse(self, &message);
+                return None;
+            }
+        };
         match method.as_str() {
             "Browser.getVersion" => {
-                let real = self.relays.values().find_map(|relay| relay.version.clone());
+                let real = self
+                    .relays
+                    .values()
+                    .find_map(|relay| relay.version.clone().filter(Value::is_object));
                 let product = real
                     .as_ref()
                     .and_then(|version| string(version, "product"))
@@ -1223,7 +1359,10 @@ impl Hub {
                     .visible_targets(key)
                     .iter()
                     .filter_map(|(relay, target)| {
-                        self.relays[relay].targets.get(target).map(|t| t.info.clone())
+                        self.relays[relay]
+                            .targets
+                            .get(target)
+                            .map(|t| t.info.clone())
                     })
                     .collect();
                 answer(self, json!({ "targetInfos": infos }));
@@ -1259,7 +1398,10 @@ impl Hub {
             "Target.setAutoAttach" => {
                 let on = params.get("autoAttach") == Some(&Value::Bool(true));
                 if on && params.get("flatten") != Some(&Value::Bool(true)) {
-                    refuse(self, "Only flattened sessions are served: pass flatten: true");
+                    refuse(
+                        self,
+                        "Only flattened sessions are served: pass flatten: true",
+                    );
                     return None;
                 }
                 let client = self.clients.get_mut(&key)?;
@@ -1284,7 +1426,10 @@ impl Hub {
                     return None;
                 };
                 if params.get("flatten") != Some(&Value::Bool(true)) {
-                    refuse(self, "Only flattened sessions are served: pass flatten: true");
+                    refuse(
+                        self,
+                        "Only flattened sessions are served: pass flatten: true",
+                    );
                     return None;
                 }
                 let Some((relay, kind)) = self.find_visible(key, target) else {
@@ -1292,7 +1437,10 @@ impl Hub {
                     return None;
                 };
                 if kind != "page" {
-                    refuse(self, "Attach to a frame or worker through its page's Target.setAutoAttach");
+                    refuse(
+                        self,
+                        "Attach to a frame or worker through its page's Target.setAutoAttach",
+                    );
                     return None;
                 }
                 let call = Call::Attach {
@@ -1320,7 +1468,9 @@ impl Hub {
                         relay
                             .sessions
                             .iter()
-                            .find(|(_, s)| s.client == key && s.target == target && s.parent.is_none())
+                            .find(|(_, s)| {
+                                s.client == key && s.target == target && s.parent.is_none()
+                            })
                             .map(|(id, _)| id.clone())
                     })
                 });
@@ -1349,6 +1499,8 @@ impl Hub {
                     None,
                 ) {
                     self.clients.get_mut(&key)?.calls += 1;
+                } else {
+                    refuse(self, "The browser is not keeping up");
                 }
             }
             "Target.activateTarget" => match string(&params, "targetId")

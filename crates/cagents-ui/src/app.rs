@@ -21909,13 +21909,11 @@ fn spawn_browser(
         viewport: PhysicalViewport::new(1280, 800),
     };
     let driven = driven && profile.is_some();
-    let agent = profile
-        .clone()
-        .map(|profile| crate::browser::AgentPane {
-            profile,
-            browser: session.id,
-            driven,
-        });
+    let agent = profile.clone().map(|profile| crate::browser::AgentPane {
+        profile,
+        browser: session.id,
+        driven,
+    });
     BrowserHandle::spawn(restore, agent, visible, fallback)
         .map(|handle| BrowserRuntime {
             profile,

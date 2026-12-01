@@ -16,11 +16,15 @@ use tungstenite::protocol::WebSocketConfig;
 use super::endpoint::{self, Grant, Tokens};
 use crate::agent_execution::Lineage;
 
-/// Connections served at once, handshakes included. Each holds a thread.
+/// Admitted connections served at once. Each holds a thread.
 const CONNECTIONS: usize = 32;
 
+/// Handshakes under way at once, apart from admitted connections, so
+/// connections that never present a token can't keep agents' out.
+const HANDSHAKES: usize = 16;
+
 /// How long a client has to complete its handshake.
-const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The largest CDP message either side may send: a full-page screenshot of
 /// a large page is tens of megabytes of base64.
@@ -32,6 +36,7 @@ pub(in crate::host) type Serve =
 
 pub(in crate::host) struct Service {
     state: Mutex<State>,
+    handshaking: AtomicUsize,
     serving: AtomicUsize,
     serve: Serve,
 }
@@ -46,6 +51,7 @@ impl Service {
     pub(in crate::host) fn new(serve: Serve) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
+            handshaking: AtomicUsize::new(0),
             serving: AtomicUsize::new(0),
             serve,
         })
@@ -86,8 +92,9 @@ impl Service {
     }
 
     fn listen(self: &Arc<Self>) -> Result<u16, String> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|error| format!("listen on a loopback port for browser connections: {error}"))?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| {
+            format!("listen on a loopback port for browser connections: {error}")
+        })?;
         let port = listener
             .local_addr()
             .map_err(|error| format!("read the browser endpoint's port: {error}"))?
@@ -118,21 +125,32 @@ fn accept(listener: TcpListener, port: u16, service: Weak<Service>) {
         let Ok(stream) = stream else {
             continue;
         };
-        if service.serving.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
-            service.serving.fetch_sub(1, Ordering::AcqRel);
+        if service.handshaking.fetch_add(1, Ordering::AcqRel) >= HANDSHAKES {
+            service.handshaking.fetch_sub(1, Ordering::AcqRel);
             continue;
         }
-        let spawned = thread::Builder::new()
-            .name("browser-cdp".into())
-            .spawn({
-                let service = service.clone();
-                move || {
-                    handshake(&service, stream, port);
-                    service.serving.fetch_sub(1, Ordering::AcqRel);
+        let spawned = thread::Builder::new().name("browser-cdp".into()).spawn({
+            let service = service.clone();
+            move || {
+                let admitted = handshake(&service, stream, port);
+                service.handshaking.fetch_sub(1, Ordering::AcqRel);
+                let Some((grant, mut socket)) = admitted else {
+                    return;
+                };
+                if service.serving.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
+                    let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
+                        code: tungstenite::protocol::frame::coding::CloseCode::Again,
+                        reason: "Too many agents are driving browser panes; try again later".into(),
+                    }));
+                    let _ = socket.flush();
+                } else {
+                    (service.serve)(grant, socket);
                 }
-            });
+                service.serving.fetch_sub(1, Ordering::AcqRel);
+            }
+        });
         if spawned.is_err() {
-            service.serving.fetch_sub(1, Ordering::AcqRel);
+            service.handshaking.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -145,23 +163,23 @@ fn config() -> WebSocketConfig {
     config
 }
 
-fn handshake(service: &Service, stream: TcpStream, port: u16) {
+/// The grant and socket of a connection whose handshake presented a token.
+fn handshake(
+    service: &Service,
+    stream: TcpStream,
+    port: u16,
+) -> Option<(Grant, tungstenite::WebSocket<TcpStream>)> {
     let deadline = Some(HANDSHAKE_DEADLINE);
     if stream.set_read_timeout(deadline).is_err() || stream.set_write_timeout(deadline).is_err() {
-        return;
+        return None;
     }
     let mut admitted = None;
     let callback = endpoint::callback(port, |token| service.redeem(token), &mut admitted);
-    let Ok(socket) = tungstenite::accept_hdr_with_config(stream, callback, Some(config())) else {
-        return;
-    };
-    let Some(grant) = admitted else {
-        return;
-    };
-    if socket.get_ref().set_read_timeout(None).is_err() {
-        return;
-    }
-    (service.serve)(grant, socket);
+    let socket = tungstenite::accept_hdr_with_config(stream, callback, Some(config())).ok()?;
+    let grant = admitted?;
+    socket.get_ref().set_read_timeout(None).ok()?;
+    socket.get_ref().set_write_timeout(None).ok()?;
+    Some((grant, socket))
 }
 
 #[cfg(test)]
@@ -209,7 +227,10 @@ mod tests {
         assert_eq!(port(&first), port(&second));
 
         let mut socket = connect(&first).unwrap();
-        assert_eq!(grants.recv_timeout(Duration::from_secs(5)).unwrap(), Grant::Person);
+        assert_eq!(
+            grants.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Grant::Person
+        );
         socket.send(Message::text("{\"id\":1}")).unwrap();
         assert_eq!(socket.read().unwrap(), Message::text("{\"id\":1}"));
 

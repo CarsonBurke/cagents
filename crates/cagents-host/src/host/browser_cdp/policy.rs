@@ -114,6 +114,18 @@ fn refuse(message: impl Into<String>) -> Verdict {
     Verdict::Refuse(message.into())
 }
 
+/// Whether [`page_command`] reads `method`'s parameters, so the browser must
+/// be sent them exactly as it read them.
+pub(super) fn inspects(method: &str) -> bool {
+    matches!(
+        method,
+        "Input.dispatchKeyEvent"
+            | "DOM.setFileInputFiles"
+            | "Page.handleFileChooser"
+            | "Input.dispatchDragEvent"
+    )
+}
+
 /// Decides a command sent on a session attached to an agent's page, frame
 /// or worker. `directory` is the agent session's working directory, the
 /// only place files may be given to a page from.
@@ -132,16 +144,27 @@ pub(super) fn page_command(method: &str, params: &Value, directory: Option<&Path
         }
         method if PAGE_TARGET_METHODS.contains(&method) => return Verdict::Forward,
         "Network.clearBrowserCache" | "Network.loadNetworkResource" => {
-            return refuse(format!("{method} reaches beyond this page; it is not available to agents"));
+            return refuse(format!(
+                "{method} reaches beyond this page; it is not available to agents"
+            ));
         }
         // The person takes a page over by pressing or typing in it; a page
         // ignoring their input would keep them from doing so.
         "Input.setIgnoreInputEvents" => {
-            return refuse("Input.setIgnoreInputEvents would keep the person from taking this page over");
+            return refuse(
+                "Input.setIgnoreInputEvents would keep the person from taking this page over",
+            );
         }
         "Page.close" | "Page.crash" => {
             return refuse(format!(
                 "{method} is not available to agents: close the page with Target.closeTarget or `cagents browser close`"
+            ));
+        }
+        // Modes the whole browser process shares, the person's profile
+        // included.
+        "Page.setRPHRegistrationMode" | "Page.setSPCTransactionMode" => {
+            return refuse(format!(
+                "{method} sets a mode for the whole browser; it is not available to agents"
             ));
         }
         "Page.setDownloadBehavior" => {
@@ -196,6 +219,15 @@ fn files_verdict(params: &Value, pointer: &str, directory: Option<&Path>) -> Ver
     let Some(directory) = directory.and_then(|directory| directory.canonicalize().ok()) else {
         return refuse("This session has no working directory to give files from");
     };
+    // A session working from the root or the home directory would reach
+    // every file there, keys and credentials included.
+    let home = std::env::var_os("HOME").and_then(|home| Path::new(&home).canonicalize().ok());
+    if directory.parent().is_none() || home.as_deref() == Some(directory.as_path()) {
+        return refuse(format!(
+            "Pages are not given files from {}; work in a project directory to upload its files",
+            directory.display()
+        ));
+    }
     let mut resolved = Vec::with_capacity(files.len());
     for file in files {
         let Some(file) = file.as_str() else {
@@ -213,7 +245,9 @@ fn files_verdict(params: &Value, pointer: &str, directory: Option<&Path>) -> Ver
         resolved.push(Value::from(path));
     }
     let mut params = params.clone();
-    *params.pointer_mut(pointer).expect("the files were read from it") = Value::Array(resolved);
+    *params
+        .pointer_mut(pointer)
+        .expect("the files were read from it") = Value::Array(resolved);
     Verdict::Rewrite(params)
 }
 
@@ -273,21 +307,43 @@ mod tests {
             "Page.setDownloadBehavior",
             "nonsense",
         ] {
-            assert!(matches!(decide(method, json!({})), Verdict::Refuse(_)), "{method}");
+            assert!(
+                matches!(decide(method, json!({})), Verdict::Refuse(_)),
+                "{method}"
+            );
         }
     }
 
     #[test]
     fn key_events_carry_only_editing_commands() {
-        let typed = json!({"type": "keyDown", "commands": ["selectAll", "moveWordLeftAndModifySelection"]});
+        let typed =
+            json!({"type": "keyDown", "commands": ["selectAll", "moveWordLeftAndModifySelection"]});
         assert_eq!(decide("Input.dispatchKeyEvent", typed), Verdict::Forward);
-        assert_eq!(decide("Input.dispatchKeyEvent", json!({"type": "char", "text": "a"})), Verdict::Forward);
-        for command in ["paste", "pasteAndMatchStyle", "copy", "cut", "pasteAndModifySelection"] {
+        assert_eq!(
+            decide(
+                "Input.dispatchKeyEvent",
+                json!({"type": "char", "text": "a"})
+            ),
+            Verdict::Forward
+        );
+        for command in [
+            "paste",
+            "pasteAndMatchStyle",
+            "copy",
+            "cut",
+            "pasteAndModifySelection",
+        ] {
             let params = json!({"type": "keyDown", "commands": [command]});
-            assert!(matches!(decide("Input.dispatchKeyEvent", params), Verdict::Refuse(_)), "{command}");
+            assert!(
+                matches!(decide("Input.dispatchKeyEvent", params), Verdict::Refuse(_)),
+                "{command}"
+            );
         }
         let malformed = json!({"type": "keyDown", "commands": "paste"});
-        assert!(matches!(decide("Input.dispatchKeyEvent", malformed), Verdict::Refuse(_)));
+        assert!(matches!(
+            decide("Input.dispatchKeyEvent", malformed),
+            Verdict::Refuse(_)
+        ));
     }
 
     #[test]
@@ -304,25 +360,65 @@ mod tests {
         let inside = inside.canonicalize().unwrap();
         let resolved = json!({"files": [inside.to_str().unwrap(), inside.to_str().unwrap()]});
         let allowed = json!({"files": [inside.to_str().unwrap(), "nested/upload.txt"]});
-        assert_eq!(decide("DOM.setFileInputFiles", allowed), Verdict::Rewrite(resolved));
-        assert_eq!(decide("DOM.setFileInputFiles", json!({"files": []})), Verdict::Forward);
+        assert_eq!(
+            decide("DOM.setFileInputFiles", allowed),
+            Verdict::Rewrite(resolved)
+        );
+        assert_eq!(
+            decide("DOM.setFileInputFiles", json!({"files": []})),
+            Verdict::Forward
+        );
         for file in [
             root.path().join("secret.txt").to_str().unwrap().to_owned(),
             work.join("link.txt").to_str().unwrap().to_owned(),
             "../secret.txt".to_owned(),
-            work.join("nested/../../secret.txt").to_str().unwrap().to_owned(),
+            work.join("nested/../../secret.txt")
+                .to_str()
+                .unwrap()
+                .to_owned(),
             work.join("missing.txt").to_str().unwrap().to_owned(),
             work.join("nested").to_str().unwrap().to_owned(),
         ] {
             let params = json!({"files": [file]});
-            assert!(matches!(decide("DOM.setFileInputFiles", params), Verdict::Refuse(_)), "{file}");
+            assert!(
+                matches!(decide("DOM.setFileInputFiles", params), Verdict::Refuse(_)),
+                "{file}"
+            );
         }
         let dragged = json!({"type": "drop", "x": 1, "y": 1, "data": {"items": [], "dragOperationsMask": 1, "files": ["/etc/passwd"]}});
-        assert!(matches!(decide("Input.dispatchDragEvent", dragged), Verdict::Refuse(_)));
+        assert!(matches!(
+            decide("Input.dispatchDragEvent", dragged),
+            Verdict::Refuse(_)
+        ));
         let chooser = json!({"action": "accept", "files": ["nested/upload.txt"]});
         let accepted = json!({"action": "accept", "files": [inside.to_str().unwrap()]});
-        assert_eq!(decide("Page.handleFileChooser", chooser), Verdict::Rewrite(accepted));
+        assert_eq!(
+            decide("Page.handleFileChooser", chooser),
+            Verdict::Rewrite(accepted)
+        );
         let no_directory = json!({"files": ["/etc/passwd"]});
-        assert!(matches!(page_command("DOM.setFileInputFiles", &no_directory, None), Verdict::Refuse(_)));
+        assert!(matches!(
+            page_command("DOM.setFileInputFiles", &no_directory, None),
+            Verdict::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn a_session_working_from_the_root_gives_pages_no_files() {
+        let params = json!({"files": ["/etc/hostname"]});
+        assert!(matches!(
+            page_command("DOM.setFileInputFiles", &params, Some(Path::new("/"))),
+            Verdict::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn browser_wide_page_modes_are_refused() {
+        for method in ["Page.setRPHRegistrationMode", "Page.setSPCTransactionMode"] {
+            assert!(matches!(
+                page_command(method, &json!({"mode": "autoAccept"}), None),
+                Verdict::Refuse(_)
+            ));
+        }
     }
 }

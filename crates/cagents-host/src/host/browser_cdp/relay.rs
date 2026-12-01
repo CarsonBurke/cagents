@@ -11,7 +11,7 @@ use std::{
 
 use super::{
     Bridge,
-    hub::{RelayId, RelayLink},
+    hub::{Budget, RelayId, RelayLink},
 };
 use crate::browser_agent::devtools::{self, Kind, Notice};
 
@@ -28,15 +28,17 @@ pub(super) fn attach(bridge: Arc<Bridge>, socket: UnixStream) -> Result<(), Stri
         .try_clone()
         .map_err(|error| format!("could not read the browser relay: {error}"))?;
     let (sender, messages) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
+    let queued = Budget::default();
     let relay = bridge.hub().add_relay(RelayLink {
         sender,
         end: Box::new(move || {
             let _ = ending.shutdown(Shutdown::Both);
         }),
+        queued: queued.clone(),
     });
     let write = thread::Builder::new()
         .name("browser-cdp-relay-out".into())
-        .spawn(move || send(socket, messages));
+        .spawn(move || send(socket, messages, &queued));
     let read = write.and_then(|_| {
         let bridge = bridge.clone();
         thread::Builder::new()
@@ -51,11 +53,12 @@ pub(super) fn attach(bridge: Arc<Bridge>, socket: UnixStream) -> Result<(), Stri
     Ok(())
 }
 
-fn send(socket: UnixStream, messages: mpsc::Receiver<Vec<u8>>) {
+fn send(socket: UnixStream, messages: mpsc::Receiver<Vec<u8>>, queued: &Budget) {
     let mut writer = BufWriter::new(&socket);
     while let Ok(message) = messages.recv() {
-        let written = devtools::write_frame(&mut writer, Kind::Cdp, &message)
-            .and_then(|()| writer.flush());
+        queued.give(message.len());
+        let written =
+            devtools::write_frame(&mut writer, Kind::Cdp, &message).and_then(|()| writer.flush());
         if written.is_err() {
             break;
         }

@@ -156,7 +156,8 @@ pub(in crate::host) enum Refusal {
     Gone,
 }
 
-pub(in crate::host) const SPENT: &str = "This endpoint was already used or has expired; run `cagents browser endpoint` again";
+pub(in crate::host) const SPENT: &str =
+    "This endpoint was already used or has expired; run `cagents browser endpoint` again";
 
 impl Refusal {
     pub(in crate::host) fn response(&self) -> ErrorResponse {
@@ -177,7 +178,9 @@ impl Refusal {
 pub(in crate::host) fn admit(request: &Request, port: u16) -> Result<Token, Refusal> {
     let headers = request.headers();
     if headers.contains_key(tungstenite::http::header::ORIGIN) {
-        return Err(Refusal::Forbidden("Web pages may not connect to this endpoint"));
+        return Err(Refusal::Forbidden(
+            "Web pages may not connect to this endpoint",
+        ));
     }
     let host = headers
         .get(tungstenite::http::header::HOST)
@@ -235,9 +238,15 @@ mod tests {
     fn a_token_admits_one_connection_within_its_lifetime() {
         let mut tokens = Tokens::default();
         let start = Instant::now();
-        let grant = Grant::Lineage { lineage: lineage(), session: None };
+        let grant = Grant::Lineage {
+            lineage: lineage(),
+            session: None,
+        };
         let token = tokens.mint(grant, start).unwrap();
-        assert_eq!(tokens.redeem(token, start + Duration::from_secs(59)), Some(grant));
+        assert_eq!(
+            tokens.redeem(token, start + Duration::from_secs(59)),
+            Some(grant)
+        );
         assert_eq!(tokens.redeem(token, start + Duration::from_secs(59)), None);
 
         let token = tokens.mint(grant, start).unwrap();
@@ -248,14 +257,25 @@ mod tests {
     fn minting_past_the_bound_expires_the_oldest() {
         let mut tokens = Tokens::default();
         let start = Instant::now();
-        let grant = Grant::Lineage { lineage: lineage(), session: None };
+        let grant = Grant::Lineage {
+            lineage: lineage(),
+            session: None,
+        };
         let minted: Vec<_> = (0..=UNSPENT_PER_CALLER as u64)
-            .map(|step| tokens.mint(grant, start + Duration::from_millis(step)).unwrap())
+            .map(|step| {
+                tokens
+                    .mint(grant, start + Duration::from_millis(step))
+                    .unwrap()
+            })
             .collect();
         let person = tokens.mint(Grant::Person, start).unwrap();
         let now = start + Duration::from_secs(1);
         assert_eq!(tokens.redeem(minted[0], now), None);
-        assert!(minted[1..].iter().all(|token| tokens.redeem(*token, now) == Some(grant)));
+        assert!(
+            minted[1..]
+                .iter()
+                .all(|token| tokens.redeem(*token, now) == Some(grant))
+        );
         assert_eq!(tokens.redeem(person, now), Some(Grant::Person));
     }
 
@@ -263,12 +283,34 @@ mod tests {
     fn revoking_a_lineage_expires_only_its_tokens() {
         let mut tokens = Tokens::default();
         let now = Instant::now();
-        let own = tokens.mint(Grant::Lineage { lineage: lineage(), session: None }, now).unwrap();
+        let own = tokens
+            .mint(
+                Grant::Lineage {
+                    lineage: lineage(),
+                    session: None,
+                },
+                now,
+            )
+            .unwrap();
         let other = Lineage(crate::model::TerminalId::new());
-        let theirs = tokens.mint(Grant::Lineage { lineage: other, session: None }, now).unwrap();
+        let theirs = tokens
+            .mint(
+                Grant::Lineage {
+                    lineage: other,
+                    session: None,
+                },
+                now,
+            )
+            .unwrap();
         tokens.revoke(lineage());
         assert_eq!(tokens.redeem(own, now), None);
-        assert_eq!(tokens.redeem(theirs, now), Some(Grant::Lineage { lineage: other, session: None }));
+        assert_eq!(
+            tokens.redeem(theirs, now),
+            Some(Grant::Lineage {
+                lineage: other,
+                session: None
+            })
+        );
     }
 
     #[test]
@@ -284,7 +326,10 @@ mod tests {
     #[test]
     fn web_pages_and_other_hosts_are_refused() {
         let path = format!("{PATH}{}", "ab".repeat(32));
-        let page = request(&path, &[("host", "127.0.0.1:9"), ("origin", "https://example.com")]);
+        let page = request(
+            &path,
+            &[("host", "127.0.0.1:9"), ("origin", "https://example.com")],
+        );
         assert!(matches!(admit(&page, 9), Err(Refusal::Forbidden(_))));
         let rebound = request(&path, &[("host", "attacker.example:9")]);
         assert!(matches!(admit(&rebound, 9), Err(Refusal::Forbidden(_))));
@@ -300,7 +345,11 @@ mod tests {
     fn only_the_endpoint_path_is_served() {
         let host = [("host", "127.0.0.1:9")];
         for path in ["/json/version", "/json", "/devtools/page/x", "/"] {
-            assert_eq!(admit(&request(path, &host), 9), Err(Refusal::NotFound), "{path}");
+            assert_eq!(
+                admit(&request(path, &host), 9),
+                Err(Refusal::NotFound),
+                "{path}"
+            );
         }
         let short = format!("{PATH}abc");
         assert_eq!(admit(&request(&short, &host), 9), Err(Refusal::Gone));
@@ -314,12 +363,13 @@ mod tests {
         let now = Instant::now();
         let token = tokens.mint(Grant::Person, now).unwrap();
         let path = format!("{PATH}{token}");
-        let page = request(&path, &[("host", "127.0.0.1:9"), ("origin", "https://a.test")]);
-        let mut admitted = None;
-        let refused = callback(9, |token| tokens.redeem(token, now), &mut admitted)(
-            &page,
-            Response::new(()),
+        let page = request(
+            &path,
+            &[("host", "127.0.0.1:9"), ("origin", "https://a.test")],
         );
+        let mut admitted = None;
+        let refused =
+            callback(9, |token| tokens.redeem(token, now), &mut admitted)(&page, Response::new(()));
         assert_eq!(refused.unwrap_err().status(), 403);
         assert_eq!(admitted, None);
         assert_eq!(tokens.redeem(token, now), Some(Grant::Person));

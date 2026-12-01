@@ -101,7 +101,10 @@ fn parse_header(header: [u8; 5]) -> io::Result<(usize, Kind)> {
         ));
     }
     let kind = Kind::from_byte(header[4]).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "DevTools frame of an unknown kind")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DevTools frame of an unknown kind",
+        )
     })?;
     Ok((length - 1, kind))
 }
@@ -227,7 +230,7 @@ mod tests {
         assert!(split_frame(&stream[..4]).unwrap().is_none());
         assert!(split_frame(&stream[..7]).unwrap().is_none());
         let (kind, body, used) = split_frame(&stream).unwrap().unwrap();
-        assert_eq!((kind, body, used), (Kind::Cdp, &b"abc"[..], 9));
+        assert_eq!((kind, body, used), (Kind::Cdp, &b"abc"[..], 8));
         let (kind, body, _) = split_frame(&stream[used..]).unwrap().unwrap();
         assert_eq!((kind, body), (Kind::Notice, &b"{}"[..]));
         assert!(split_frame(&[0, 0, 0, 0, 0]).is_err());

@@ -20,7 +20,7 @@ use tungstenite::{
 use super::{
     Bridge,
     endpoint::Grant,
-    hub::{ClientLink, Outgoing},
+    hub::{Budget, ClientLink, Outgoing},
 };
 
 /// Messages that may wait for the agent to read them before its connection
@@ -34,14 +34,22 @@ pub(super) fn serve(bridge: &Arc<Bridge>, grant: Grant, mut socket: WebSocket<Tc
             Ok(controls) => controls,
             Err(error) => {
                 tracing::warn!(%error, "could not read which browser panes an agent controls");
-                close(&mut socket, CloseCode::Error, "The daemon could not read your browser panes");
+                close(
+                    &mut socket,
+                    CloseCode::Error,
+                    "The daemon could not read your browser panes",
+                );
                 return;
             }
         },
         Grant::Person => Default::default(),
     };
     let Ok(wake) = Wake::new() else {
-        close(&mut socket, CloseCode::Error, "The daemon could not serve this connection");
+        close(
+            &mut socket,
+            CloseCode::Error,
+            "The daemon could not serve this connection",
+        );
         return;
     };
     let wake = Arc::new(wake);
@@ -52,6 +60,7 @@ pub(super) fn serve(bridge: &Arc<Bridge>, grant: Grant, mut socket: WebSocket<Tc
     let overflow = Arc::new(AtomicBool::new(false));
     let directory = bridge.directory(grant);
     let waking = wake.clone();
+    let queued = Budget::default();
     let key = bridge.hub().add_client(
         grant,
         directory,
@@ -60,12 +69,29 @@ pub(super) fn serve(bridge: &Arc<Bridge>, grant: Grant, mut socket: WebSocket<Tc
             sender,
             overflow: overflow.clone(),
             wake: Box::new(move || waking.wake()),
+            queued: queued.clone(),
         },
     );
+    let Some(key) = key else {
+        close(
+            &mut socket,
+            CloseCode::Again,
+            "This agent already holds as many browser connections as it may; close one first",
+        );
+        return;
+    };
     // Its view of who controls each pane is read again, now that it waits.
     bridge.owners_changed();
     tracing::info!(client = key, "an agent connected to drive browser panes");
-    let ended = run(bridge, key, &mut socket, &outgoing, &wake, &overflow);
+    let ended = run(
+        bridge,
+        key,
+        &mut socket,
+        &outgoing,
+        &wake,
+        &overflow,
+        &queued,
+    );
     bridge.hub().remove_client(key);
     if let Some(reason) = ended {
         close(&mut socket, CloseCode::Policy, &reason);
@@ -82,6 +108,7 @@ fn run(
     outgoing: &mpsc::Receiver<Outgoing>,
     wake: &Wake,
     overflow: &AtomicBool,
+    queued: &Budget,
 ) -> Option<String> {
     let mut flushing = false;
     loop {
@@ -90,18 +117,20 @@ fn run(
             return Some("This connection fell too far behind the browser".into());
         }
         loop {
-            match outgoing.try_recv() {
-                Ok(Outgoing::Text(text)) => match socket.write(Message::text(text)) {
-                    Ok(()) => flushing = true,
-                    Err(tungstenite::Error::WriteBufferFull(_)) => {
-                        return Some("This connection fell too far behind the browser".into());
-                    }
-                    Err(error) if would_block(&error) => flushing = true,
-                    Err(_) => return None,
-                },
+            let text = match outgoing.try_recv() {
+                Ok(Outgoing::Text(text)) => text,
                 Ok(Outgoing::Close(reason)) => return Some(reason),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return None,
+            };
+            queued.give(text.len());
+            match socket.write(Message::text(text)) {
+                Ok(()) => flushing = true,
+                Err(tungstenite::Error::WriteBufferFull(_)) => {
+                    return Some("This connection fell too far behind the browser".into());
+                }
+                Err(error) if would_block(&error) => flushing = true,
+                Err(_) => return None,
             }
         }
         if flushing {

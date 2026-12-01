@@ -364,15 +364,22 @@ fn require_full_terminal_access(
         .get(&client_id)
         .cloned()
         .ok_or_else(|| denied("This connection's agent authority is no longer recorded"))?;
-    super::caller(host, &authority).map_err(denied)?;
-    if super::caller_ceiling(host, &authority)
-        .map_err(denied)?
-        .is_some_and(|ceiling| ceiling.may_approve())
-    {
+    if full_access(host, &authority).map_err(denied)? {
         Ok(())
     } else {
         Err(denied(refusal()))
     }
+}
+
+/// Whether `authority`'s session still has the Full approvals driving a
+/// browser pane needs, as minting its endpoint required.
+pub(in crate::host) fn may_drive_browsers(host: &SharedHost, authority: &Authority) -> bool {
+    full_access(host, authority).unwrap_or(false)
+}
+
+fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String> {
+    super::caller(host, authority)?;
+    Ok(super::caller_ceiling(host, authority)?.is_some_and(|ceiling| ceiling.may_approve()))
 }
 
 fn typing_into(

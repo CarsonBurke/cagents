@@ -23,12 +23,12 @@ use std::{
 };
 
 pub(in crate::host) use endpoint::Grant;
-use hub::{ClientKey, Hub, Work};
+use hub::{APPROVALS_LIMITED, ClientKey, Hub, SESSION_ENDED, Work};
 use service::Service;
 
 use super::state::{HostLock, SharedHost};
 use crate::{
-    agent_execution::Lineage,
+    agent_execution::{Authority, Lineage},
     browser_agent::{BrowserAgent, BrowserControl},
 };
 
@@ -43,6 +43,9 @@ pub(in crate::host) struct Bridge {
     hub: Mutex<Hub>,
     host: Weak<HostLock>,
     reconcile: mpsc::SyncSender<()>,
+    /// The authority each agent grant was last minted with, through which
+    /// its connections' approvals are read again.
+    authorities: Mutex<HashMap<Grant, Authority>>,
 }
 
 impl Bridge {
@@ -71,6 +74,20 @@ impl Bridge {
         let Some(host) = self.host.upgrade() else {
             return;
         };
+        let (client, id) = work.asker();
+        let grant = self
+            .hub()
+            .grants()
+            .into_iter()
+            .find_map(|(key, grant)| (key == client).then_some(grant));
+        if let Some(grant @ Grant::Lineage { .. }) = grant
+            && !self.may_drive(&host, grant)
+        {
+            self.hub()
+                .reply(client, Hub::reply_error(id, APPROVALS_LIMITED), true);
+            self.owners_changed();
+            return;
+        }
         match work {
             Work::Open {
                 client,
@@ -79,7 +96,8 @@ impl Bridge {
                 session,
                 url,
             } => {
-                let answer = match super::workspace::open_browser_for(&host, lineage, session, url) {
+                let answer = match super::workspace::open_browser_for(&host, lineage, session, url)
+                {
                     Ok(browser) => {
                         self.owners_changed();
                         self.await_target(client, browser).map_or_else(
@@ -131,7 +149,16 @@ impl Bridge {
 
     /// Reads who controls each pane, which lineages each connection
     /// controls, and whose sessions ended, and gives the hub the result.
+    /// When any of it can't be read, every pane is hidden until it can.
     fn reconcile(&self) -> Result<(), String> {
+        let result = self.read_owners();
+        if result.is_err() {
+            self.hub().forget_owners();
+        }
+        result
+    }
+
+    fn read_owners(&self) -> Result<(), String> {
         let Some(host) = self.host.upgrade() else {
             return Ok(());
         };
@@ -154,7 +181,9 @@ impl Bridge {
             if alive {
                 controls.insert(
                     *lineage,
-                    super::agent_execution::terminals::controlled_lineages(&host, *lineage, &owning)?,
+                    super::agent_execution::terminals::controlled_lineages(
+                        &host, *lineage, &owning,
+                    )?,
                 );
             }
         }
@@ -163,17 +192,44 @@ impl Bridge {
                 self.service.revoke(*lineage);
             }
         }
-        let ended: Vec<ClientKey> = clients
+        let mut ended: Vec<(ClientKey, &str)> = clients
             .iter()
             .filter(|(_, lineage)| live.get(lineage) == Some(&false))
-            .map(|(key, _)| *key)
+            .map(|(key, _)| (*key, SESSION_ENDED))
             .collect();
+        // Approvals are read again for every connection, since the person
+        // may have limited a session's after its endpoint was minted.
+        for (key, grant) in self.hub().grants() {
+            if matches!(grant, Grant::Lineage { .. })
+                && !ended.iter().any(|(ended, _)| *ended == key)
+                && !self.may_drive(&host, grant)
+            {
+                ended.push((key, APPROVALS_LIMITED));
+            }
+        }
+        self.authorities().retain(|grant, _| match grant {
+            Grant::Lineage { lineage, .. } => live.get(lineage) != Some(&false),
+            Grant::Person => false,
+        });
         let per_client = clients
             .iter()
             .filter_map(|(key, lineage)| Some((*key, controls.get(lineage)?.clone())))
             .collect();
         self.hub().set_owners(&owners, per_client, &ended);
         Ok(())
+    }
+
+    fn authorities(&self) -> MutexGuard<'_, HashMap<Grant, Authority>> {
+        self.authorities.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether `grant`'s session may still drive browser panes, as minting
+    /// its endpoint required.
+    fn may_drive(&self, host: &SharedHost, grant: Grant) -> bool {
+        let authority = self.authorities().get(&grant).cloned();
+        authority.is_some_and(|authority| {
+            super::agent_execution::terminals::may_drive_browsers(host, &authority)
+        })
     }
 
     /// Which lineages `lineage` controls among those owning panes, read for a
@@ -220,6 +276,7 @@ pub(in crate::host) fn bridge(host: &SharedHost) -> Arc<Bridge> {
             hub: Mutex::new(Hub::default()),
             host: Arc::downgrade(host),
             reconcile,
+            authorities: Mutex::default(),
         }
     });
     let reconciling = Arc::downgrade(&bridge);
@@ -243,8 +300,18 @@ pub(in crate::host) fn bridge(host: &SharedHost) -> Arc<Bridge> {
 }
 
 /// A one-use endpoint URL for `grant`, starting the endpoint the first time.
-pub(in crate::host) fn mint(host: &SharedHost, grant: Grant) -> Result<String, String> {
-    bridge(host).service.mint(grant)
+/// An agent's `authority` is kept to read its approvals again while its
+/// connections last.
+pub(in crate::host) fn mint(
+    host: &SharedHost,
+    grant: Grant,
+    authority: Option<Authority>,
+) -> Result<String, String> {
+    let bridge = bridge(host);
+    if let (Grant::Lineage { .. }, Some(authority)) = (grant, authority) {
+        bridge.authorities().insert(grant, authority);
+    }
+    bridge.service.mint(grant)
 }
 
 /// Relays a window's browser through `socket`, until either side ends it.

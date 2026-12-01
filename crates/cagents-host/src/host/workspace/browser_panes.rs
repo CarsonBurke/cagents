@@ -117,7 +117,14 @@ pub(in crate::host) fn browser(
                 Some((lineage, session)) => browser_cdp::Grant::Lineage { lineage, session },
                 None => browser_cdp::Grant::Person,
             };
-            browser_cdp::mint(host, grant)
+            let authority = caller.and_then(|_| {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agent_client_authorities
+                    .get(&origin)
+                    .cloned()
+            });
+            browser_cdp::mint(host, grant, authority)
                 .map(Reply::Endpoint)
                 .map_err(unavailable)
         }
@@ -171,7 +178,10 @@ pub(in crate::host) fn browser_agents(
 
 /// Whether a session of `lineage` still lives, as its panes' ending reads
 /// it.
-pub(in crate::host) fn lineage_live(host: &SharedHost, lineage: Lineage) -> Result<bool, ProtocolError> {
+pub(in crate::host) fn lineage_live(
+    host: &SharedHost,
+    lineage: Lineage,
+) -> Result<bool, ProtocolError> {
     with_registry(host, |registry| registry.lineage_live(lineage))
 }
 

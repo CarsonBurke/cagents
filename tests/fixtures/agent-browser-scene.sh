@@ -13,6 +13,7 @@
 #   scripts/native-evidence start after --width 1600 --height 900
 #   tests/fixtures/agent-browser-scene.sh live
 #   tests/fixtures/agent-browser-scene.sh agent cy /check 8
+#   tests/fixtures/agent-browser-scene.sh drive dee /pane/1 "Typed by dee"
 #   tests/fixtures/agent-browser-scene.sh requests
 #   tests/fixtures/agent-browser-scene.sh stop
 #   scripts/native-evidence stop
@@ -24,6 +25,12 @@
 # channel that opens PATH COUNT times (default 1); 8 is all an agent may have
 # open, so a popup from its pages is refused. `requests` prints what the
 # server saw, `url PATH` the address of a page, for opening one as the person.
+# `drive NAME PATH TEXT` starts an agent whose first turn drives a pane over
+# CDP with its own endpoint (tests/fixtures/agent-browser-drive.py): it opens
+# PATH with Target.createTarget, types TEXT into the page and screenshots it,
+# and tries to attach to every page the person's endpoint lists, which are
+# the other agents'. It prints what the agent saw and was answered, and copies
+# the page's own screenshot to drive-NAME.png here.
 # `serve` only starts the server and prints its address, for pages the
 # person opens. `stop` stops the server, which stops itself after 30 minutes
 # anyway.
@@ -108,6 +115,45 @@ start_agent() {
     }
 }
 
+# Starts agent $1, whose first turn drives a pane at page $2 over CDP and
+# types $3 into it, and prints what its connection saw.
+drive_agent() {
+    local name=$1 url driver cagents channel foreign
+    url=$(page "$2")
+    driver=$(<"$here/tests/fixtures/agent-browser-drive.py")
+    in_fixture 'printf "%s" "$1" >"$pages/drive.py"; rm -f "$pages/drive-$2".*' "$driver" "$name"
+    cagents=$(in_fixture 'printf "%s\n" "$CARGO_TARGET_DIR/dev-runtime/cagents"' | tail -n 1)
+    channel=$(in_fixture 'cat "$pages/channel"' | tail -n 1)
+    # Every agent page the person's connection sees, all of them another
+    # agent's to the new one.
+    foreign=$(in_fixture 'BU_CDP_WS=$1 python3 -I "$pages/drive.py" "$pages/person" - - &&
+        jq -r "[.targets[] | select(.type == \"page\") | .targetId] | join(\" \")" "$pages/person.json"' \
+        "$(evidence cli browser endpoint | tail -n 1)" | tail -n 1)
+    # The synthetic Claude runs this script as a Bash tool call in its first
+    # turn, with the authority the daemon gave its session.
+    in_fixture 'out=$pages/drive-$1
+        {
+            printf "BU_CDP_WS=\$(%q browser endpoint) || exit\n" "$2"
+            printf "export BU_CDP_WS\n"
+            printf "exec python3 -I %q %q %q %q" "$pages/drive.py" "$out" "$3" "$4"
+            shift 4
+            printf " %q" "$@"
+            printf "\n"
+        } >"$out.sh"
+        printf "bash %q\n" "$out.sh" >"$CLAUDE_CONFIG_DIR/fixture-run-once"' \
+        "$name" "$cagents" "$url" "$3" $foreign
+    evidence cli --json agent spawn --provider claude --surface terminal \
+        --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
+        --channel "$channel" --name "$name" "Drive $2" >/dev/null
+    driven() { in_fixture '[ -s "$pages/drive-$1.json" ]' "$name" >/dev/null 2>&1; }
+    await driven || {
+        echo "agent-browser-scene: $name did not finish driving its pane" >&2
+        return 1
+    }
+    in_fixture 'cat "$pages/drive-$1.json"' "$name"
+    in_fixture 'base64 -w0 "$pages/drive-$1.png"' "$name" | tail -n 1 | base64 -d >"drive-$name.png"
+}
+
 serve() {
     local server
     server=$(<"$here/tests/fixtures/agent-browser-pages.py")
@@ -156,6 +202,10 @@ agent)
     [ "$#" -ge 3 ] || { echo "usage: $0 agent NAME PATH [COUNT]" >&2; exit 2; }
     start_agent "$2" "$3" "${4:-1}"
     ;;
+drive)
+    [ "$#" -eq 4 ] || { echo "usage: $0 drive NAME PATH TEXT" >&2; exit 2; }
+    drive_agent "$2" "$3" "$4"
+    ;;
 url)
     page "${2:?usage: $0 url PATH}"
     ;;
@@ -166,7 +216,7 @@ stop)
     stop_server
     ;;
 *)
-    echo "usage: $0 serve | live | agent NAME PATH [COUNT] | url PATH | requests | stop" >&2
+    echo "usage: $0 serve | live | agent NAME PATH [COUNT] | drive NAME PATH TEXT | url PATH | requests | stop" >&2
     exit 2
     ;;
 esac

@@ -386,8 +386,11 @@ While an agent drives a pane, the pane does not hibernate, takes no input
 method, and refuses file choosers, permission prompts and clipboard writes.
 When the person takes it over, every agent session on it is detached with
 "Session with given id not found: the person took over this page", and the
-page shows again once it is handed back. When the lineage ends, its unused
-endpoint URLs stop working and its connections close.
+page shows again once it is handed back. A pane taken over stays in the
+agent's profile, and scripts its page already runs keep running, so the
+person should not sign in to their own accounts in it. When the lineage
+ends, its unused endpoint URLs stop working and its connections close, as do
+a session's once the person limits its approvals.
 
 ## Reading your channel
 
