@@ -3383,6 +3383,21 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
         .receive(json!({"type":"system","subtype":"session_state_changed","state":"working"}))
         .unwrap();
     assert!(!own_turn.busy_only_for_courier());
+    // Stopping that turn, Claude Code lets the message go into it: the
+    // turn still runs until its result, so the conversation stays busy.
+    let stop = own_turn.command(Command::Interrupt).unwrap();
+    let request = stop.writes[0]["request_id"].clone();
+    own_turn
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"success",
+            "request_id":request,"response":{"still_queued":[]}}}),
+        )
+        .unwrap();
+    assert!(own_turn.busy);
+    own_turn
+        .receive(json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"}))
+        .unwrap();
+    assert!(!own_turn.busy);
     assert!(
         started
             .events
@@ -3517,7 +3532,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
                 })
                 .collect();
             assert!(
-                replayed_ids.iter().all(|id| shown_ids.contains(id)),
+                !replayed_ids.is_empty() && replayed_ids.iter().all(|id| shown_ids.contains(id)),
                 "{case}: shown {shown_ids:?}, replayed {replayed_ids:?}"
             );
             assert!(

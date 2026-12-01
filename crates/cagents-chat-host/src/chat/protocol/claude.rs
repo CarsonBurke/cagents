@@ -1723,13 +1723,14 @@ impl Claude {
             .any(|submission| submission.courier && !submission.released)
     }
     /// Frees a conversation whose ended turn waited only on courier
-    /// messages, once none is left.
+    /// messages, once none is left. A turn Claude Code started since frees
+    /// it with its own result.
     fn settle_awaiting_courier(&mut self, step: &mut Step) {
         if !self.awaiting_courier || self.courier_held() {
             return;
         }
         self.awaiting_courier = false;
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.started_generation != Some(self.attention_generation) {
             let detail = if self.ended_interrupted {
                 chat::TURN_INTERRUPTED
             } else {
