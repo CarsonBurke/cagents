@@ -312,11 +312,13 @@ scene instead. A few things only settle after a step of their own:
 - The accounts linked by `live` appear after the first relaunch.
 - For `terminals`, run `tests/fixtures/website-scene.sh terminals` instead of
   `live`, open the **Cut the invoice export's memory** channel in
-  billing-service, open two terminals in it with
-  <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>, and run
+  billing-service, open a terminal in it with
+  <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> and run
   `tests/fixtures/website-scene.sh terminal-agents`, which starts Claude Code
-  in one and Codex in the other. A terminal started from the CLI is a pane of
-  no channel, so the agents are typed into shells the channel already holds.
+  in it, then open a second and run `terminal-agents` again, which starts
+  Codex. One terminal at a time keeps Claude Code on the left. A terminal
+  started from the CLI is a pane of no channel, so the agents are typed into
+  shells the channel already holds.
   Switch **App theme** in Settings between the frames: a relaunch would end
   the agents' turns.
 - Reset times count down, so press each account's refresh button just before
