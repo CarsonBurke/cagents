@@ -124,6 +124,7 @@ icons! {
     PartlyFailed => "partly-failed",
     Permission => "permission",
     Phone => "phone",
+    Plan => "plan",
     Plus => "plus",
     PopOut => "pop-out",
     Preview => "preview",

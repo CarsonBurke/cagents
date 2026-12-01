@@ -13322,7 +13322,8 @@ impl Cagents {
                     crate::agent::ActivityState::Working
                     | crate::agent::ActivityState::Waiting
                     | crate::agent::ActivityState::Approval
-                    | crate::agent::ActivityState::Question => true,
+                    | crate::agent::ActivityState::Question
+                    | crate::agent::ActivityState::Plan => true,
                     crate::agent::ActivityState::Unknown => return None,
                     // The provider says nothing of what it has not been handed.
                     crate::agent::ActivityState::Idle if runtime.message_on_its_way() => true,

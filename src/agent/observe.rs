@@ -569,7 +569,10 @@ fn add(census: &mut Census, cwd: &str, state: ActivityState) -> ProbeResult<()> 
     // Unknown poisons a worktree rather than hiding an unsupported live status.
     let rank = |state| match state {
         ActivityState::Idle => 0,
-        ActivityState::Waiting | ActivityState::Approval | ActivityState::Question => 1,
+        ActivityState::Waiting
+        | ActivityState::Approval
+        | ActivityState::Question
+        | ActivityState::Plan => 1,
         ActivityState::Working => 2,
         ActivityState::Unknown => 3,
     };

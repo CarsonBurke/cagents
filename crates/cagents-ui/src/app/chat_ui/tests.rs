@@ -28733,6 +28733,108 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
     );
 }
 
+/// What is written in a plan's feedback box is what Keep planning sends:
+/// every edit updates the answer, an empty box sends none, and a plan that
+/// is no longer asked about takes its box and answer with it.
+#[test]
+fn a_plan_s_feedback_box_keeps_its_answer_in_step() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some("plan-feedback"));
+    let target = chat_runtime(&app, card).target;
+    let plan = |id: &str| chat::Request {
+        kind: chat::RequestKind::Plan,
+        id: id.into(),
+        title: "Claude proposed a plan".into(),
+        description: "# Plan\n\n1. Edit".into(),
+        fields: vec![chat::Field {
+            id: "feedback".into(),
+            label: "What should change?".into(),
+            description: String::new(),
+            choices: Vec::new(),
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
+        }],
+        actions: ["approve:acceptEdits", "deny"]
+            .map(|id| chat::Choice {
+                id: id.into(),
+                label: id.into(),
+                description: String::new(),
+            })
+            .to_vec(),
+    };
+    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.requests = vec![plan("first")];
+    show_chat_snapshot_for_test(&mut app, card, snapshot.clone());
+    let edit = |app: &mut Cagents, edit: text_editor::Action| {
+        drop(app.update(Message::ChatUi(Action::PlanFeedback(
+            target,
+            "first".into(),
+            "feedback".into(),
+            edit,
+        ))));
+    };
+    let answer = |app: &Cagents| {
+        chat_runtime(app, card)
+            .answers
+            .get(&("first".to_owned(), "feedback".to_owned()))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let feedback = |app: &Cagents| {
+        chat_runtime(app, card)
+            .plans
+            .get("first")
+            .map(|plan| plan.feedback.text())
+    };
+    assert_eq!(feedback(&app).as_deref(), Some(""));
+    assert!(answer(&app).is_empty());
+
+    edit(
+        &mut app,
+        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+            "Smaller steps\nwith tests  \n".into(),
+        ))),
+    );
+    assert_eq!(answer(&app), ["Smaller steps\nwith tests"]);
+    assert_eq!(
+        feedback(&app).as_deref(),
+        Some("Smaller steps\nwith tests  \n"),
+        "the box keeps what was typed; only the answer is trimmed"
+    );
+
+    // Moving the cursor or selecting changes nothing that is sent.
+    edit(&mut app, text_editor::Action::SelectAll);
+    assert_eq!(answer(&app), ["Smaller steps\nwith tests"]);
+    edit(
+        &mut app,
+        text_editor::Action::Edit(text_editor::Edit::Backspace),
+    );
+    assert!(answer(&app).is_empty(), "an emptied box sends no feedback");
+
+    edit(
+        &mut app,
+        text_editor::Action::Edit(text_editor::Edit::Insert('F')),
+    );
+    assert_eq!(answer(&app), ["F"]);
+    snapshot.generation += 1;
+    snapshot.requests = vec![plan("second")];
+    show_chat_snapshot_for_test(&mut app, card, snapshot);
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.plans.contains_key("first"));
+    assert!(
+        !runtime
+            .answers
+            .contains_key(&("first".to_owned(), "feedback".to_owned()))
+    );
+    assert_eq!(
+        runtime.plans.get("second").map(|plan| plan.feedback.text()),
+        Some(String::new()),
+        "the next plan starts with an empty box"
+    );
+}
+
 /// A question that ended unanswered keeps its question in sight: its output
 /// is a record of every question only once the agent's form recorded them,
 /// and a bare status, as Claude's skipped question has, says nothing of
@@ -28793,6 +28895,58 @@ fn an_unanswered_question_s_row_still_shows_what_it_asked() {
             shows_input,
             "{name} {output}: {shown:?}"
         );
+    }
+}
+
+/// Opening the row where Claude entered plan mode says what plan mode means
+/// for the person, not the instructions its call returned to the model,
+/// and not the call's input. A call that failed keeps its output in sight.
+#[test]
+fn entering_plan_mode_s_row_says_what_plan_mode_is() {
+    for (status, says_plan_mode) in [
+        (chat::ToolStatus::Succeeded, true),
+        (chat::ToolStatus::Failed, false),
+    ] {
+        let (mut app, card, target) = live_app(Some("entered-plan-mode"));
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.items = vec![
+            item("prompt", chat::Role::User, text("Plan the retry")),
+            item(
+                "enter",
+                chat::Role::Assistant,
+                ItemContent::Tool {
+                    name: "EnterPlanMode".into(),
+                    input: "{}".into(),
+                    output: "Entered plan mode. You should now focus on exploring the codebase."
+                        .into(),
+                    status,
+                },
+            ),
+        ];
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        drop(app.handle_chat_ui(Action::Toggle(target, "enter".into())));
+        let shown = texts(
+            chat_runtime(&app, card).find_turn_view_for_test(),
+            iced::Size::new(640.0, 4000.0),
+        );
+        assert_eq!(
+            shown
+                .iter()
+                .any(|text| text == super::step::ENTERED_PLAN_MODE),
+            says_plan_mode,
+            "{status:?}: {shown:?}"
+        );
+        // The model's instructions are the call's output, which a failed
+        // call keeps in sight.
+        assert_eq!(
+            shown.iter().any(|text| text == "Output"),
+            !says_plan_mode,
+            "{status:?}: {shown:?}"
+        );
+        if says_plan_mode {
+            assert!(!shown.iter().any(|text| text == "Input"), "{shown:?}");
+        }
     }
 }
 

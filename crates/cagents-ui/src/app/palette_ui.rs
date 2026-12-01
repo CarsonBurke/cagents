@@ -1084,6 +1084,10 @@ impl Cagents {
                 "◌ Waiting for permission · Unread"
             }
             Some(crate::agent::ActivityState::Approval) => "◌ Waiting for permission",
+            Some(crate::agent::ActivityState::Plan) if unread => {
+                "◌ Waiting for you to review a plan · Unread"
+            }
+            Some(crate::agent::ActivityState::Plan) => "◌ Waiting for you to review a plan",
             Some(crate::agent::ActivityState::Question) if unread => {
                 "◌ Waiting for an answer · Unread"
             }

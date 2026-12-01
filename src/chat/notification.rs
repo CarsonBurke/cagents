@@ -392,8 +392,8 @@ impl Snapshot {
             && let Some(request) = self.requests.first()
         {
             content.request = Some(match request.kind {
-                // A plan waits on the person's go-ahead, which is an approval.
-                super::RequestKind::Approval | super::RequestKind::Plan => RequestType::Approval,
+                super::RequestKind::Approval => RequestType::Approval,
+                super::RequestKind::Plan => RequestType::Plan,
                 super::RequestKind::Question => RequestType::Question,
                 super::RequestKind::Consent => RequestType::Consent,
             });
@@ -418,6 +418,30 @@ impl Snapshot {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// A plan's notice says a plan waits for review, and shows where it starts.
+    #[test]
+    fn a_plan_notice_names_the_plan() {
+        use crate::chat::{Request, RequestKind};
+        let snapshot = Snapshot {
+            requests: vec![Request {
+                kind: RequestKind::Plan,
+                id: "plan".into(),
+                title: "Claude proposed a plan".into(),
+                description: "# Retry failed uploads\n\nThe worker gives up.".into(),
+                fields: vec![],
+                actions: vec![],
+            }],
+            ..Default::default()
+        };
+        let content = snapshot.notification_content(Kind::Waiting);
+        assert_eq!(content.request, Some(RequestType::Plan));
+        assert!(
+            content.preview.starts_with("Retry failed uploads"),
+            "{}",
+            content.preview
+        );
+    }
 
     #[test]
     fn notification_question_context_uses_public_metadata_without_answer_values() {

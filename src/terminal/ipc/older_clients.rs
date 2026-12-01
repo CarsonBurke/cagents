@@ -60,7 +60,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 261,
+    proven_at: 262,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -237,6 +237,11 @@ pub const CONVERSATION_TAKING: u16 = 261;
 pub fn before_conversation_taking<T>(_: &T) -> bool {
     encoding_before(CONVERSATION_TAKING)
 }
+
+/// The first protocol whose agent activity and notifications say that an
+/// agent waits for its plan to be reviewed. An older client is told it waits
+/// for permission, as it was before.
+pub const PLAN_WAITS: u16 = 262;
 
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
@@ -465,6 +470,8 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
     ("cagents::agent::ActivityState", "Approval", WAIT_KINDS),
     ("cagents::agent::ActivityState", "Question", WAIT_KINDS),
     ("cagents::chat::RequestKind", "Plan", PLAN_REQUESTS),
+    ("cagents::agent::ActivityState", "Plan", PLAN_WAITS),
+    ("cagents::notifications::RequestType", "Plan", PLAN_WAITS),
     (
         "cagents::terminal::ipc::ProtocolErrorCode",
         "store_busy",
@@ -1376,6 +1383,7 @@ mod tests {
             ActivityState::Waiting,
             ActivityState::Approval,
             ActivityState::Question,
+            ActivityState::Plan,
         ] {
             let encoded = encode(state);
             assert_eq!(
@@ -1394,6 +1402,43 @@ mod tests {
                 encode(ActivityState::Waiting)
             );
             assert_eq!(encoding_for(WAIT_KINDS, || encode(state)), encode(state));
+        }
+        // A plan reached a client from before plan waits as the permission
+        // it was, and one from before the kinds of wait as a wait.
+        assert_eq!(encode(ActivityState::Plan), [6]);
+        assert_eq!(
+            encoding_for(PLAN_WAITS - 1, || encode(ActivityState::Plan)),
+            encode(ActivityState::Approval)
+        );
+        assert_eq!(
+            encoding_for(WAIT_KINDS - 1, || encode(ActivityState::Plan)),
+            encode(ActivityState::Waiting)
+        );
+        assert_eq!(
+            encoding_for(PLAN_WAITS, || encode(ActivityState::Plan)),
+            [6]
+        );
+
+        use crate::notifications::RequestType;
+        let notice = |request: RequestType| postcard::to_stdvec(&request).unwrap();
+        assert_eq!(notice(RequestType::Plan), [3]);
+        assert_eq!(
+            encoding_for(PLAN_WAITS - 1, || notice(RequestType::Plan)),
+            notice(RequestType::Approval)
+        );
+        for request in [
+            RequestType::Approval,
+            RequestType::Question,
+            RequestType::Consent,
+            RequestType::Plan,
+        ] {
+            let json = serde_json::to_string(&request).unwrap();
+            assert_eq!(json, format!("\"{request:?}\""));
+            assert_eq!(serde_json::from_str::<RequestType>(&json).unwrap(), request);
+            assert_eq!(
+                postcard::from_bytes::<RequestType>(&notice(request)).unwrap(),
+                request
+            );
         }
     }
 

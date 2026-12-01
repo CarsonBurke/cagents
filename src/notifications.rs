@@ -150,11 +150,33 @@ pub struct Evidence {
     pub kind: Kind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum RequestType {
     Approval,
     Question,
     Consent,
+    /// A plan the agent made, to approve or keep planning.
+    Plan,
+}
+
+/// As derived, except that a client from before plan waits is sent a plan as
+/// the approval it was told of.
+impl Serialize for RequestType {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let request = match self {
+            Self::Plan if crate::terminal_ipc::encoding_before(crate::terminal_ipc::PLAN_WAITS) => {
+                Self::Approval
+            }
+            request => *request,
+        };
+        let name = match request {
+            Self::Approval => "Approval",
+            Self::Question => "Question",
+            Self::Consent => "Consent",
+            Self::Plan => "Plan",
+        };
+        serializer.serialize_unit_variant("RequestType", request as u32, name)
+    }
 }
 
 /// Opt-in semantic context; the broker removes this before notification-journal
