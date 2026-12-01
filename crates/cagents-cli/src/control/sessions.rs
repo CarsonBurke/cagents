@@ -484,10 +484,16 @@ pub(super) fn limit_phrase(limit: &UsageLimit, now: u64) -> String {
 }
 
 /// An account and what is left of it, in a phrase:
-/// "claude/system: 17% of Weekly left, resets in 3 days".
+/// "claude/system: 17% of Weekly left, resets in 3 days". The account is
+/// named by its whole ID, which commands take, with its label as a listing
+/// shows it.
 pub(super) fn account_phrase(account: &SessionAccount, now: u64) -> String {
-    let name = match &account.label {
-        Some(label) => format!("{} ({label})", account.id),
+    let name = match shown_label(account) {
+        Some(label) => format!(
+            "{} ({})",
+            account.id,
+            super::format::clip(&label, LABEL_WIDTH)
+        ),
         None => account.id.to_string(),
     };
     format!("{name}: {}", allowance_phrase(account, now))
@@ -858,14 +864,21 @@ const TITLE_WIDTH: usize = 60;
 /// whole label.
 const LABEL_WIDTH: usize = 24;
 
-/// A label as a listing shows it: without the characters that show nothing,
-/// such as zero-width spaces and direction overrides, which would let two
-/// labels look alike yet differ, and with each run of whitespace or control
-/// characters as one space, which could otherwise read as a column's gap.
-fn shown_label(label: &str) -> String {
+/// An account's label as the CLI shows it, uncut: without the characters
+/// that show nothing, such as zero-width spaces and direction overrides,
+/// which would let two labels look alike yet differ, and with each run of
+/// whitespace or control characters as one space, which could otherwise
+/// read as a column's gap or end a line. None for a label that shows nothing.
+fn shown_label(account: &SessionAccount) -> Option<String> {
+    Some(visible_text(account.label.as_deref()?)).filter(|label| !label.is_empty())
+}
+
+/// `text` without the characters that show nothing, with each run of
+/// whitespace or control characters as one space; see [`shown_label`].
+fn visible_text(text: &str) -> String {
     use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
     use unicode_width::UnicodeWidthChar;
-    let visible: String = label
+    let visible: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .filter(|&c| {
@@ -913,9 +926,7 @@ impl AccountNames {
             .collect();
         let labels: Vec<Option<String>> = accounts
             .iter()
-            .map(|account| {
-                Some(shown_label(account.label.as_deref()?)).filter(|label| !label.is_empty())
-            })
+            .map(|account| shown_label(account))
             .collect();
         let shared = |names: &[String], index: usize| {
             names
@@ -1451,6 +1462,30 @@ pub(super) mod tests {
         assert_eq!(account_phrase(&unknown, 0), "claude/system: needs sign-in");
     }
 
+    /// A phrase shows a label as a listing does, beside the whole ID: a
+    /// newline or direction override in it neither ends the line nor turns
+    /// what follows around, and a long one is cut.
+    #[test]
+    fn an_account_phrase_shows_its_label_as_a_listing_does() {
+        let mut labelled = account(0.42, false);
+        labelled.remaining.clear();
+        labelled.label = Some("team\n\u{202E}plan\u{200B}".into());
+        assert_eq!(
+            account_phrase(&labelled, 0),
+            "claude/system (team plan): allowance unknown"
+        );
+        labelled.label = Some("Team plan shared with the design group".into());
+        assert_eq!(
+            account_phrase(&labelled, 0),
+            "claude/system (Team plan shared with t…): allowance unknown"
+        );
+        labelled.label = Some("\u{200B} \t".into());
+        assert_eq!(
+            account_phrase(&labelled, 0),
+            "claude/system: allowance unknown"
+        );
+    }
+
     #[test]
     fn each_account_is_listed_once_after_the_rows_that_run_on_it() {
         let opaque = "claude/a84362d7-c93d-4130-af49-34e6fd23b531";
@@ -1572,13 +1607,13 @@ pub(super) mod tests {
     /// between columns.
     #[test]
     fn a_label_is_shown_as_it_reads() {
-        assert_eq!(shown_label("team\r\nplan"), "team plan");
-        assert_eq!(shown_label("  team \t plan  "), "team plan");
-        assert_eq!(shown_label("\u{202E}krow\u{2066}"), "krow");
-        assert_eq!(shown_label("wo\u{200B}rk\u{FEFF}"), "work");
+        assert_eq!(visible_text("team\r\nplan"), "team plan");
+        assert_eq!(visible_text("  team \t plan  "), "team plan");
+        assert_eq!(visible_text("\u{202E}krow\u{2066}"), "krow");
+        assert_eq!(visible_text("wo\u{200B}rk\u{FEFF}"), "work");
         // A combining accent stays on its letter.
-        assert_eq!(shown_label("e\u{301}quipe"), "e\u{301}quipe");
-        assert_eq!(shown_label("\u{200B}\u{200D}"), "");
+        assert_eq!(visible_text("e\u{301}quipe"), "e\u{301}quipe");
+        assert_eq!(visible_text("\u{200B}\u{200D}"), "");
 
         let with = |id: &str, label: &str| {
             let mut account = account(0.5, false);
