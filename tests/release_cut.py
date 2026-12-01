@@ -966,7 +966,8 @@ exec /usr/bin/git "$@"
         summaries = '[{"tag": "v0.2.4", "date": "2026-11-29", "headline": "Main\'s summary.", "new": ["A."]}]\n'
         (other / "website/releases.json").write_text(summaries)
         self.git("add", ".", cwd=other)
-        self.git("commit", "-q", "-m", "docs(website): summarize 0.2.4", cwd=other)
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                 "commit", "-q", "-m", "docs(website): summarize 0.2.4", cwd=other)
         self.git("push", "-q", "origin", "main", cwd=other)
         result = self.release("publish", "0.2.4", stdin="0.2.4\n")
         self.assertEqual(result.returncode, 0, result.stderr)

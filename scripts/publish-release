@@ -119,7 +119,7 @@ if [[ -z $SUMMARIES && -f $ROOT_DIR/website/releases.json ]]; then SUMMARIES=$RO
 SUMMARY=
 if [[ -n $SUMMARIES ]]; then
     [[ -f $SUMMARIES ]] || fail "release summaries not found: $SUMMARIES"
-    SUMMARY=$(python3 -I "$ROOT_DIR/scripts/release-metadata" summary --releases "$SUMMARIES" --version "$VERSION") \
+    SUMMARY=$("$ROOT_DIR/scripts/release-metadata" summary --releases "$SUMMARIES" --version "$VERSION") \
         || fail "cannot read the summary of $TAG from $SUMMARIES"
 fi
 SOURCE_COMMIT=$(checkout_git rev-parse --verify "refs/tags/$TAG^{commit}") \
