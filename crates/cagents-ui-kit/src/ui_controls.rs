@@ -67,9 +67,9 @@ pub use placeholder::{Placeholder, placeholder};
 pub(crate) use popover::focuses;
 pub use popover::{
     Close, MenuItem, SCROLLING_FRAME, Steer, escape_dismisses, focus_and_reveal, menu_anchor,
-    menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item, menu_rows, popover,
-    popover_item, popover_menu, popover_scroll, popover_surface, return_focus, scrolling_popover,
-    scrolling_width, surface_popover,
+    menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item, menu_rows, overlay_surface,
+    popover, popover_item, popover_menu, popover_scroll, popover_surface, return_focus,
+    scrolling_popover, scrolling_width, surface_overlay_anchor, surface_popover,
 };
 pub use pull_request_state::{
     ChecksSummary, UNPUSHED_LABEL, WorktreePullRequestState, check_state_glyph, check_state_label,

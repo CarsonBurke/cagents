@@ -326,6 +326,45 @@ pub fn popover_surface<'a, Message: Clone + 'static>(
     .into()
 }
 
+/// Where an overlay drawn as its own surface goes, such as the command
+/// palette: `anchor` takes the place in the window it would be drawn at,
+/// and while the overlay is open, `placed` is told where that is, in the
+/// window's coordinates, when it opens and whenever it moves after, as
+/// [`surface_popover`] tells its own. Unlike a popover, a press beyond it
+/// doesn't close it: the overlay ends as it did in the window.
+pub fn surface_overlay_anchor<'a, Message: Clone + 'a>(
+    anchor: impl Into<Element<'a, Message>>,
+    placed: Option<Box<dyn Fn(iced::Rectangle) -> Message + 'a>>,
+) -> Element<'a, Message> {
+    Element::new(Dismissal {
+        content: anchor.into(),
+        outside: None,
+        closes: Outside::BeyondAnchor,
+        holds_keys: false,
+        placed,
+    })
+}
+
+/// A [`surface_overlay_anchor`]'s overlay, `content` framed as it frames
+/// itself, for the view of the surface it is drawn in, which the interface
+/// scale `scale` enlarges: the surface takes the size it lays out at, made
+/// a whole number of its pixels.
+pub fn overlay_surface<'a, Message: 'static>(
+    content: impl Into<Element<'a, Message>>,
+    scale: f32,
+) -> Element<'a, Message> {
+    static AUTOSIZE: std::sync::LazyLock<widget::Id> =
+        std::sync::LazyLock::new(|| widget::Id::new("cagents-overlay-surface"));
+    cosmic::widget::autosize::autosize(
+        Element::new(WholePixels {
+            content: content.into(),
+            scale,
+        }),
+        AUTOSIZE.clone(),
+    )
+    .into()
+}
+
 /// [`design::elevated`] without its shadow, which a surface of its own
 /// can't draw beyond its edge.
 fn popover_surface_style(theme: &cosmic::Theme) -> widget::container::Style {

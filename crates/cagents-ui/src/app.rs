@@ -16096,16 +16096,17 @@ impl Cagents {
     }
 
     /// Whether what the window draws covers pane `card`'s content: a dialog,
-    /// the palette or a rename over the window, an inspector over the pane,
-    /// or a chrome popup drawn in the window rather than as a surface above
-    /// it. A browser page's native surface would draw over any of them, so
-    /// it is hidden while one is open.
+    /// an inspector over the pane, or the palette, a rename or a chrome
+    /// popup drawn in the window rather than as a surface above it. A
+    /// browser page's native surface would draw over any of them, so it is
+    /// hidden while one is open.
     #[cfg(feature = "integrated-browser")]
     fn pane_page_covered(&self, card: CardId) -> bool {
         let popup_in_window = self.chrome_ui.open_popup().is_some() && !chrome_popup::surfaces();
+        let overlay_in_window = (self.palette.is_open() || self.chrome_ui.is_renaming())
+            && !self.window_overlay_is_surface();
         self.modal_is_open()
-            || self.palette.is_open()
-            || self.chrome_ui.is_renaming()
+            || overlay_in_window
             || popup_in_window
             || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
     }
@@ -18865,9 +18866,15 @@ impl Application for Cagents {
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
+        // Where they are surfaces of their own, the window only lays out the
+        // palette's or rename's place.
+        #[cfg(feature = "integrated-browser")]
+        let overlay_place = self.window_overlay_anchor();
+        #[cfg(not(feature = "integrated-browser"))]
+        let overlay_place = None;
         // The workspace switcher places itself, over a scrim of its own.
-        let switcher = self
-            .palette_surface()
+        let switcher = overlay_place
+            .or_else(|| self.palette_surface())
             .or_else(|| self.pane_rename_surface())
             .map(|surface| {
                 widget::container(surface)
