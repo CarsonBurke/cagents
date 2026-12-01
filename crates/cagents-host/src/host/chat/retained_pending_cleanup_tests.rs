@@ -437,7 +437,14 @@ fn cleanup_after_publication(installed: bool, unknown_installed: bool) {
     });
     let (successor, _notifications) = host(&root, third.clone());
     let refusal = super::native_recovery::restore(&successor, 0, &after_ack.source).unwrap_err();
-    assert!(!refusal.is_empty());
+    assert_eq!(
+        refusal,
+        if installed {
+            "A retired agent cannot regain process authority"
+        } else {
+            "The captured provider home was replaced; its retained launch identity is unavailable"
+        }
+    );
     assert!(successor.lock().unwrap().chats.is_empty());
     if installed {
         retained_actor::close_unattached(
