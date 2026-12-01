@@ -402,14 +402,16 @@ impl PrivateHostFixture {
         // holds a copy of every descriptor the daemon did, its listener and
         // lease among them, until it execs. Under load that outlasts the
         // daemon, and a daemon started meanwhile finds the socket served and
-        // the lease held, so it refuses to start. A restart waits for the
-        // dead daemon's listener to go.
+        // the lease held, so it refuses to start. A restart waits for both
+        // to go.
         let socket = self.socket_path();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Self::socket_accepts(&socket) {
+        while Self::socket_accepts(&socket)
+            || cagents::daemon::HostLease::is_held_at(&socket).unwrap()
+        {
             assert!(
                 Instant::now() < deadline,
-                "the killed daemon's listener is still held\n{}",
+                "the killed daemon's listener or lease is still held\n{}",
                 Self::listener_holders(&socket, self.daemon_pid())
             );
             thread::sleep(Duration::from_millis(10));
