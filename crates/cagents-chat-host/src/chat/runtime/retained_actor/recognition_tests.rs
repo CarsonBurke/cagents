@@ -460,7 +460,13 @@ print(read(struct.unpack('<I',read(4))[0]).decode())
     let expected_prompt = valid_after.text.clone();
     adopted
         .0
-        .deliver_mailbox(None, valid_after.text, evidence)
+        .deliver_mailbox(
+            crate::chat::runtime::MailboxTarget::Courier(
+                crate::chat::runtime::CourierEntry::Prompt,
+            ),
+            valid_after.text,
+            evidence,
+        )
         .unwrap();
     wait_idle(&adopted.0);
     let received = std::fs::read_to_string(root.path().join("provider-prompt.txt")).unwrap();

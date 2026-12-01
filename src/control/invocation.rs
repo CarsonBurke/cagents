@@ -311,7 +311,13 @@ fn json_outcome(kind: &Kind, output: &str) -> Option<Outcome> {
             Receipt {
                 message: crate::agent_execution::mailbox::short(sent.message.id),
                 recipient: transcript_output::receipt_recipient_label(&sent, live),
-                arrival: Arrival::of(&sent, agent.as_ref()),
+                arrival: Arrival::of(
+                    &sent,
+                    agent.as_ref(),
+                    recipient
+                        .get("state")
+                        .and_then(|state| serde_json::from_value(state.clone()).ok()),
+                ),
             }
         });
     let messages = data
@@ -779,6 +785,54 @@ mod tests {
         assert_eq!(read(&output).recipient, address);
         output["data"].as_object_mut().unwrap().remove("recipient");
         assert_eq!(read(&output).recipient, address);
+    }
+
+    #[test]
+    fn json_receipts_say_how_a_conversation_already_received_a_message() {
+        use crate::chat::coordination::Arrival;
+        use serde_json::json;
+
+        let send = parse("cagents --json send d7f07b0d hi", None).unwrap();
+        let mut output = json!({
+            "ok": true,
+            "command": "send",
+            "data": {
+                "message": {
+                    "id": "45d4828a-0000-4000-8000-000000000000",
+                    "from": {"lineage": null, "session": null, "title": null},
+                    "to": {
+                        "lineage": "d7f07b0d-0000-4000-8000-000000000000",
+                        "session": "d7f07b0d-0000-4000-8000-000000000000",
+                        "title": "Fix login"
+                    },
+                    "reply_to": null,
+                    "body": "hi",
+                    "wait_until_ms": null,
+                    "state": "Delivered",
+                    "created_ms": 0
+                },
+                "reach": "Conversation",
+                "recipient": {
+                    "id": "d7f07b0d-0000-4000-8000-000000000000",
+                    "title": "Fix login",
+                    "state": "Working"
+                }
+            }
+        });
+        let arrival = |output: &serde_json::Value| {
+            super::outcome(&send, &output.to_string())
+                .receipt
+                .unwrap()
+                .arrival
+        };
+        assert_eq!(arrival(&output), Arrival::Steered);
+        output["data"]["recipient"]["state"] = json!("Idle");
+        assert_eq!(arrival(&output), Arrival::Prompted);
+        // Older output names no state; the conversation has it all the same.
+        output["data"].as_object_mut().unwrap().remove("recipient");
+        assert_eq!(arrival(&output), Arrival::Prompted);
+        output["data"]["message"]["state"] = json!("Pending");
+        assert_eq!(arrival(&output), Arrival::WhenIdle);
     }
 
     #[test]

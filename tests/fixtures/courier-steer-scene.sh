@@ -1,0 +1,274 @@
+#!/bin/bash
+# Native evidence of how `cagents send` reaches a conversation: steered into
+# the turn it is working on, or started as its next prompt. Run inside a
+# native-evidence session started with --acp; no live provider, account or
+# model is contacted.
+#
+#   scripts/native-evidence start after --acp --width 1200
+#   CAGENTS_EVIDENCE_TASK=... SIDE=after tests/fixtures/courier-steer-scene.sh
+#   scripts/native-evidence stop
+#
+# From a cagents session, give `scripts/native-evidence --remote fw16 pair
+# --acp` a steps file that runs `CAGENTS_EVIDENCE_TASK=$task
+# "$tool/tests/fixtures/courier-steer-scene.sh"`, with SIDE set as the pair
+# sets it.
+#
+# In the channel "Release lead", an Antigravity conversation (the offline ACP
+# agent) waits ten minutes on a build in the background, in a turn the person
+# started. Each sender runs this side's real `cagents send` as a Bash call of
+# the synthetic Claude, and is shot with its row's tooltip:
+#
+#   steered   "Release notes" tells the busy lead the checks passed. Shoots
+#             steered-sender, the sender's row, and steered-recipient, the
+#             lead's turn, which answers a message steered into it.
+#   prompted  "Changelog" asks an idle conversation the person started, which
+#             no agent run takes, for its summary. Shoots prompted-sender, the
+#             sender's row, and prompted-recipient, the turn the message
+#             started there. (An idle agent takes a message as a run, as
+#             before.)
+set -euo pipefail
+
+here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+. "$here/lib/fixture-home.sh"
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
+evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
+: "${CAGENTS_EVIDENCE_TASK:?name a ready native-evidence task}"
+: "${SIDE:?set SIDE to before or after}"
+fixture=$CAGENTS_EVIDENCE_TASK/fixture
+config=$fixture/home/.claude
+acp=$fixture/acp/agy
+require_fixture_home CLAUDE_CONFIG_DIR "$config"
+require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-run-once"
+require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-reply.md"
+require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-first-turn-seconds"
+require_fixture_home 'ACP agent state' "$acp/background-seconds"
+[ -d "$fixture/bin" ] && [ -d "$fixture/project/.git" ] && [ -d "$config" ] || {
+    printf '%s\n' 'courier-steer-scene: start native-evidence first' >&2
+    exit 2
+}
+[ -x "$fixture/bin/agy" ] && [ -d "$acp" ] || {
+    printf '%s\n' 'courier-steer-scene: start native-evidence with --acp' >&2
+    exit 2
+}
+# This side's own CLI: the provider's PATH need not hold the development
+# build.
+cli=$CAGENTS_EVIDENCE_TASK/target-$SIDE/dev-runtime/cagents
+[ -x "$cli" ] || { printf '%s\n' "courier-steer-scene: no CLI at $cli" >&2; exit 2; }
+
+# The composer, at the session's width of 1200.
+composer=${COURIER_SCENE_COMPOSER:-536,814}
+row=${COURIER_SCENE_ROW:-400,134}
+
+log() { printf '== %s %s\n' "$(date +%T)" "$*" >&2; }
+
+shot() {
+    evidence drive hover 1,1 >/dev/null
+    sleep 1
+    evidence shot "$1"
+}
+
+# Shoot $1 with the pointer on the sender's row, once its tooltip says how
+# the message arrived, as text matching $2. The row is the first under the
+# sender's prompt.
+row_shot() {
+    local tries=0
+    # The row's small status word reads unreliably, so wait on the tooltip,
+    # hovering afresh until the row is there to show it.
+    until {
+        evidence drive hover 1,1 >/dev/null
+        sleep 1
+        evidence drive hover "$row" >/dev/null
+        sleep 2
+        visible "$2"
+    }; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 10 ] || await "$2" 0
+    done
+    evidence shot "$1"
+}
+
+visible() {
+    evidence drive observe 2>/dev/null | grep -qE -- "$1"
+}
+
+# Wait up to $2 seconds for text matching $1. On a timeout the scene keeps
+# what the window showed, then fails.
+await() {
+    local pattern=$1 seconds=${2:-60} waited=0
+    while ! visible "$pattern"; do
+        if [ "$waited" -ge "$seconds" ]; then
+            log "not shown within ${seconds}s: $pattern"
+            evidence drive observe >&2 || :
+            evidence shot "debug-missing" >&2 || :
+            exit 1
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+}
+
+# Wait up to $2 seconds for the session titled $1 to be idle.
+await_idle() {
+    local waited=0
+    until evidence cli --json sessions --all |
+        jq -e --arg title "$1" 'any(.. | objects | select(.title? == $title and .state? != null); .state == "idle")' >/dev/null; do
+        if [ "$waited" -ge "$2" ]; then
+            log "$1 is not idle within ${2}s"
+            evidence cli --json sessions --all >&2 || :
+            exit 1
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+}
+
+channel() {
+    evidence cli --json channel spawn --repository "$fixture/project" --title "$1" |
+        jq -er '.data.channel.id'
+}
+
+# The centre of the sidebar row titled $1, matched on its last word, which
+# the reader keeps whole. The transcript can name the same channel, as a
+# peer message's "Message from Release notes" does, so only the sidebar's
+# runs count.
+sidebar_row() {
+    evidence drive --json observe 2>/dev/null | /usr/bin/python3 -c '
+import json, sys
+word = sys.argv[1].split()[-1].lower()
+runs = [r for r in json.load(sys.stdin)["runs"]
+        if r["x"] + r["width"] / 2 < 260 and r["y"] > 90 and word in r["text"].lower()]
+if not runs:
+    raise SystemExit(1)
+r = min(runs, key=lambda r: r["y"])
+print("{},{}".format(round(r["x"] + r["width"] / 2), round(r["y"] + r["height"] / 2)))
+' "$1"
+}
+
+# Show the channel titled $1, by its sidebar row or else the command palette.
+show() {
+    local tries=0 point
+    until point=$(sidebar_row "$1"); do
+        tries=$((tries + 1))
+        [ "$tries" -lt 10 ] || break
+        sleep 2
+    done
+    if [ "$tries" -lt 10 ]; then
+        evidence drive click "$point" >/dev/null
+    else
+        evidence drive key ctrl+shift+p >/dev/null
+        evidence drive wait 'Search commands' --timeout 5 >/dev/null
+        evidence drive type "# $1" >/dev/null
+        evidence drive key Return >/dev/null
+    fi
+    sleep 2
+}
+
+# Start agent $1 with provider $2 in a new channel titled $3, prompted $4.
+spawn() {
+    local id
+    id=$(channel "$3")
+    evidence cli --json agent spawn --provider "$2" --surface chat --name "$1" \
+        --repository "$fixture/project" --channel "$id" --prompt "$4" >/dev/null
+}
+
+evidence cli project open "$fixture/project" >/dev/null
+sleep 2
+rm -f "$config/fixture-frames.jsonl" "$config/fixture-run-once"
+# A send left for a later turn would run there.
+trap 'rm -f "$config/fixture-run-once"' EXIT
+# How each side's sender row says the message went, in its tooltip: "Went
+# into the turn they are working on", "Started their next turn" or "Arrives
+# when they are idle", matched on fragments the reader keeps together, as it
+# splits a line where it likes.
+if [ "$SIDE" = after ]; then
+    steered='into the|the turn|working on'
+    prompted='their next|next turn'
+else
+    steered='are idle|when they|Arrives'
+    # An idle agent's conversation took it as "Started a run for them".
+    prompted='are idle|when they|Arrives'
+fi
+# A synthetic Claude's first turn otherwise stays open after its answer.
+printf '%s\n' 3 >"$config/fixture-first-turn-seconds"
+
+# The lead's build outlasts the scene, so its turn is still running when the
+# message reaches it.
+printf '%s\n' 600 >"$acp/background-seconds"
+# A turn that answers the agent's spawn prompt answers a correlated run, which
+# a message must not change, so the person starts the long turn.
+spawn release-lead agy 'Release lead' 'Lead the release.'
+show 'Release lead'
+await 'Fake answer' 60
+sleep 8
+evidence drive click "$composer" >/dev/null
+evidence drive type 'Run the release build in the background, then tag the release.' >/dev/null
+evidence drive key Return >/dev/null
+# Its turn runs until the build ends.
+await 'Waiting for it' 90
+sleep 3
+
+log steered
+printf '%s\n' 'Told the release lead the checks passed.' >"$config/fixture-reply.md"
+printf '%q send release-lead %q\n' "$cli" 'The checks passed on main; tag the release when the build is done.' \
+    >"$config/fixture-run-once"
+spawn release-notes claude 'Release notes' 'Tell the release lead the checks passed.'
+show 'Release notes'
+await 'checks passed\.$|Told the release' 90
+row_shot steered-sender "$steered"
+show 'Release lead'
+if [ "$SIDE" = after ]; then
+    # The peer-message row's title or the lead's answer to it; the reader
+    # splits "Message from" where it likes.
+    await 'Message|cagents message' 60
+else
+    sleep 5
+fi
+shot steered-recipient
+
+log prompted
+await_idle 'Release notes' 60
+# The person's own conversation, in a new channel: no agent hosts it, so a
+# message reaches it as a prompt rather than as an agent's run.
+sessions() {
+    evidence cli --json sessions --all |
+        jq -r '[.. | objects | select(.state? != null and .id? != null and .agent? == null) | .id] | sort | .[]'
+}
+known=$(sessions)
+printf '%s\n' 'The summary is drafted.' >"$config/fixture-reply.md"
+# A new channel opens selected, on a Claude chat.
+evidence drive key ctrl+shift+g >/dev/null
+await 'Your conversation|appears here' 30
+evidence drive click "$composer" >/dev/null
+evidence drive type 'Draft the changelog summary.' >/dev/null
+evidence drive key Return >/dev/null
+await 'drafted' 90
+desk=
+for _ in $(seq 30); do
+    desk=$(comm -13 <(printf '%s\n' "$known") <(sessions) | head -n 1)
+    [ -z "$desk" ] || break
+    sleep 2
+done
+[ -n "$desk" ] || { log 'the person'"'"'s conversation is not listed'; exit 1; }
+for _ in $(seq 30); do
+    evidence cli --json sessions --all |
+        jq -e --arg id "$desk" 'any(.. | objects | select(.id? == $id); .state == "idle")' >/dev/null &&
+        break
+    sleep 2
+done
+# Both the sender's turn and the one its message starts answer with it.
+printf '%s\n' 'The changelog summary is on its way.' >"$config/fixture-reply.md"
+printf '%q send %q %q\n' "$cli" "$desk" 'Send me the summary for the changelog.' \
+    >"$config/fixture-run-once"
+spawn changelog claude 'Changelog' 'Ask for the changelog summary.'
+show 'Changelog'
+await 'its way|way\.$' 90
+row_shot prompted-sender "$prompted"
+rm -f "$config/fixture-run-once"
+# The person's conversation, whose channel its first prompt named.
+show 'Draft the changelog summary'
+if [ "$SIDE" = after ]; then
+    await 'Message|cagents message' 60
+else
+    sleep 5
+fi
+shot prompted-recipient

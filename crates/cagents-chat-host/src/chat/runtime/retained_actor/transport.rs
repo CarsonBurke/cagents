@@ -106,6 +106,13 @@ fn unrun_input_outcome(refusal: QueueRefusal) -> &'static str {
 /// A helper's answer to a request it does not implement, such as an older
 /// helper asked to settle an input.
 const UNKNOWN_METHOD: &str = "Unknown retained actor method/version";
+fn courier_entry(steer: bool) -> super::super::CourierEntry {
+    if steer {
+        super::super::CourierEntry::Steer
+    } else {
+        super::super::CourierEntry::Prompt
+    }
+}
 pub(super) fn payload_digest(bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).into()
@@ -113,8 +120,13 @@ pub(super) fn payload_digest(bytes: &[u8]) -> [u8; 32] {
 
 #[derive(Serialize, Deserialize)]
 enum InputPayload {
+    /// `steer` asks the courier's prompt into the running turn instead; a
+    /// helper that does not publish [`Resident::steers_courier`] is never
+    /// asked, and omitting it keeps the frame an older helper reads.
     IdlePrompt {
         text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steer: bool,
     },
     IdleCompact,
     TrackedCompact(uuid::Uuid),
@@ -127,6 +139,9 @@ enum InputPayload {
         run: Option<crate::model::RunId>,
         text: String,
         evidence: crate::agent_execution::mailbox::FrameEvidence,
+        /// As for [`InputPayload::IdlePrompt`]; never with a run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steer: bool,
     },
     Interrupt {
         run: Option<crate::model::RunId>,
@@ -204,6 +219,11 @@ pub struct Resident {
     /// before the courier's. A helper that predates it reports none.
     #[serde(default)]
     pub queued_input: bool,
+    /// Whether the courier may steer messages into the running turn; see
+    /// [`Handle::courier_entry`](super::super::Handle::courier_entry). A
+    /// helper that predates it reports false, so it is never asked to.
+    #[serde(default)]
+    pub steers_courier: bool,
     /// Absent on helpers without the idle-checked compaction command.
     #[serde(default)]
     pub compact: Option<bool>,
@@ -630,6 +650,7 @@ impl RemoteActor {
             attention_turn: None,
             idle: true,
             queued_input: false,
+            steers_courier: false,
             compact: Some(false),
             failure: None,
             finished_at: None,
@@ -1827,7 +1848,7 @@ impl RemoteActor {
             if resident.ready && !state.ready {
                 updates.push(Update::Ready);
             }
-            if resident.idle
+            if (resident.idle || resident.steers_courier)
                 && self
                     .0
                     .notified_prompt_revision
@@ -2677,8 +2698,15 @@ impl RemoteActor {
     }
     /// The courier tries again later on its own, so it does not wait behind
     /// an unconfirmed input; one waiting courier would hold every delivery.
-    pub fn try_idle_prompt(&self, text: String) -> Result<(), Rejection> {
-        self.try_idle_input(InputPayload::IdlePrompt { text })
+    pub fn try_courier_prompt(
+        &self,
+        text: String,
+        entry: super::super::CourierEntry,
+    ) -> Result<(), Rejection> {
+        self.try_idle_input(InputPayload::IdlePrompt {
+            text,
+            steer: entry == super::super::CourierEntry::Steer,
+        })
     }
     pub(crate) fn try_idle_compact(&self, request: Option<uuid::Uuid>) -> Result<(), Rejection> {
         if let Some(request) = request {
@@ -2722,14 +2750,14 @@ impl RemoteActor {
 
     pub(in crate::chat::runtime) fn deliver_mailbox(
         &self,
-        run: Option<crate::model::RunId>,
+        target: super::super::MailboxTarget,
         text: String,
         evidence: crate::agent_execution::mailbox::FrameEvidence,
     ) -> Result<(), Rejection> {
-        let wait = if run.is_some() {
-            ACKNOWLEDGEMENT_WAIT
-        } else {
-            Duration::ZERO
+        use super::super::{CourierEntry, MailboxTarget};
+        let (run, steer, wait) = match target {
+            MailboxTarget::Run(run) => (Some(run), false, ACKNOWLEDGEMENT_WAIT),
+            MailboxTarget::Courier(entry) => (None, entry == CourierEntry::Steer, Duration::ZERO),
         };
         let receiver = self
             .enqueue_payload_within(
@@ -2737,6 +2765,7 @@ impl RemoteActor {
                     run,
                     text,
                     evidence,
+                    steer,
                 },
                 wait,
             )
@@ -3514,6 +3543,7 @@ impl Server {
         let work_hold = state.work_hold();
         let background_tasks = state.background_tasks;
         let queued_input = !state.queued_messages.is_empty();
+        let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
         let compact = state.capabilities.compact;
         let prompt_eligible = super::super::accepts_prompt(&state) && self.actor.can_admit_work();
         use crate::notifications::Kind;
@@ -3546,6 +3576,7 @@ impl Server {
         let working = activity == crate::agent::ActivityState::Working;
         let ready = ready && close.ready;
         let idle = prompt_eligible && !completed && !close.closing;
+        let steers_courier = steers_courier && !completed && !close.closing;
         let owns_work = close.owns_work;
         let completed = close.completed;
         let provider_process = self.actor.provider_process();
@@ -3602,6 +3633,7 @@ impl Server {
             completed,
             idle,
             queued_input,
+            steers_courier,
             compact: Some(compact),
             failure,
             finished_at: self.actor.finished_at(),
@@ -4135,9 +4167,10 @@ impl Server {
                     (command, run, run.map(|run| (run, state)))
                 };
                 let (command, run, effects) = match payload {
-                    InputPayload::IdlePrompt { text } => (
-                        super::super::ActorCommand::IdlePrompt {
+                    InputPayload::IdlePrompt { text, steer } => (
+                        super::super::ActorCommand::CourierPrompt {
                             text,
+                            entry: courier_entry(steer),
                             mailbox: None,
                         },
                         None,
@@ -4160,7 +4193,11 @@ impl Server {
                         run,
                         text,
                         evidence,
+                        steer,
                     } => match run {
+                        Some(_) if steer => {
+                            refuse!(UNSUPPORTED_INPUT, "a run's prompt is never steered")
+                        }
                         Some(run) => provider(
                             Some(run),
                             super::super::handle::mailbox_command(text),
@@ -4168,8 +4205,9 @@ impl Server {
                             Some(evidence),
                         ),
                         None => (
-                            super::super::ActorCommand::IdlePrompt {
+                            super::super::ActorCommand::CourierPrompt {
                                 text,
+                                entry: courier_entry(steer),
                                 mailbox: Some(evidence),
                             },
                             None,

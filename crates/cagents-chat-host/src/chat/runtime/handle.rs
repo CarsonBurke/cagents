@@ -2,8 +2,8 @@
 use super::retained_actor::journal::OutboxEntry;
 use super::retained_actor::transport::{ActorIdentity, RemoteActor, WeakRemote};
 use super::{
-    LocalHandle, Rejection, Store, TitleUnavailable, Update, UpdateReadiness,
-    UpgradeRestoreQueueBudget,
+    CourierEntry, LocalHandle, MailboxTarget, Rejection, Store, TitleUnavailable, Update,
+    UpdateReadiness, UpgradeRestoreQueueBudget,
 };
 use crate::chat::{
     self, Command, Snapshot,
@@ -422,10 +422,14 @@ impl Handle {
             Owner::Remote(remote) => remote.deliver(deliveries, chat, command, key, begin_work),
         }
     }
-    pub fn try_idle_prompt(&self, text: String) -> Result<(), Rejection> {
+    /// Gives the courier's prompt to the conversation as `entry` says: to
+    /// start its next turn, or steered into the running one. The actor
+    /// checks again that the conversation takes it that way, and refuses it
+    /// otherwise, so the courier knows how it arrived.
+    pub fn try_courier_prompt(&self, text: String, entry: CourierEntry) -> Result<(), Rejection> {
         match &self.0 {
-            Owner::Local(local) => local.try_idle_prompt(text),
-            Owner::Remote(remote) => remote.try_idle_prompt(text),
+            Owner::Local(local) => local.try_courier_prompt(text, entry),
+            Owner::Remote(remote) => remote.try_courier_prompt(text, entry),
         }
     }
     pub fn accepts_mailbox_evidence(&self) -> bool {
@@ -436,16 +440,16 @@ impl Handle {
     }
     pub fn deliver_mailbox(
         &self,
-        run: Option<crate::model::RunId>,
+        target: MailboxTarget,
         text: String,
         evidence: crate::agent_execution::mailbox::FrameEvidence,
     ) -> Result<(), Rejection> {
         match &self.0 {
-            Owner::Local(local) => match run {
-                Some(run) => local.command_for_run(run, mailbox_command(text)),
-                None => local.try_idle_prompt(text),
+            Owner::Local(local) => match target {
+                MailboxTarget::Run(run) => local.command_for_run(run, mailbox_command(text)),
+                MailboxTarget::Courier(entry) => local.try_courier_prompt(text, entry),
             },
-            Owner::Remote(remote) => remote.deliver_mailbox(run, text, evidence),
+            Owner::Remote(remote) => remote.deliver_mailbox(target, text, evidence),
         }
     }
 
@@ -981,6 +985,24 @@ impl Handle {
             }
         }
     }
+    /// How the courier may give the conversation messages now: to start a
+    /// turn while it [takes the courier](Self::takes_courier), or steered
+    /// into a running turn its agent takes messages into, with nothing the
+    /// person queued or must answer first. `None` while it takes neither. A
+    /// helper that predates steering offers only the first.
+    pub fn courier_entry(&self) -> Option<CourierEntry> {
+        match &self.0 {
+            Owner::Local(local) => local.courier_entry(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                if state.idle && !state.queued_input {
+                    Some(CourierEntry::Prompt)
+                } else {
+                    state.steers_courier.then_some(CourierEntry::Steer)
+                }
+            }
+        }
+    }
     /// The provider-confirmed permission mode. A local actor reads it
     /// without publishing a snapshot.
     pub fn permission_mode(&self) -> Option<String> {
@@ -1154,10 +1176,17 @@ impl chat::protocol::LaunchCleanup for Handle {
     }
 }
 pub(super) fn mailbox_command(text: String) -> Command {
+    courier_command(text, CourierEntry::Prompt)
+}
+
+pub(super) fn courier_command(text: String, entry: CourierEntry) -> Command {
     Command::Prompt {
         text,
         attachments: Vec::new(),
-        mode: crate::chat::PromptMode::Send,
+        mode: match entry {
+            CourierEntry::Prompt => crate::chat::PromptMode::Send,
+            CourierEntry::Steer => crate::chat::PromptMode::Steer,
+        },
     }
 }
 

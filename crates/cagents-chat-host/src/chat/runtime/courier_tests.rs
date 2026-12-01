@@ -14,6 +14,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct Observed {
     prompts: Mutex<Vec<String>>,
+    /// What was steered into a running turn.
+    steered: Mutex<Vec<String>>,
     compactions: std::sync::atomic::AtomicUsize,
     echoed: Mutex<Vec<String>>,
     /// How many times the actor told the daemon the courier may try again.
@@ -27,6 +29,11 @@ struct GatedAdapter {
     fail_after_input: bool,
     compact_supported: bool,
     compaction_pending: bool,
+    /// Whether the running turn takes a courier's steer as it is sent.
+    steerable: bool,
+    /// Whether the provider refuses a steer the actor sends it, as one
+    /// reaching a turn the provider has not yet named is.
+    refuses_steer: bool,
 }
 
 impl Adapter for GatedAdapter {
@@ -100,6 +107,12 @@ impl Adapter for GatedAdapter {
                     detail: String::new(),
                 }],
                 "unready" => vec![Event::Ready(false)],
+                // A compaction the provider holds pending, as one the person
+                // asked for mid-turn is.
+                "compacting" => {
+                    self.compaction_pending = true;
+                    Vec::new()
+                }
                 "compacted" => {
                     self.compaction_pending = false;
                     return Ok(Step {
@@ -108,6 +121,14 @@ impl Adapter for GatedAdapter {
                     });
                 }
                 "waiting" => vec![Event::Waiting(true)],
+                // A turn that answers a correlated run, such as a delegated
+                // agent's prompt.
+                "correlated" => vec![Event::Execution {
+                    run: crate::model::RunId::new(),
+                    event: crate::agent_execution::ProviderEvent::Started {
+                        key: "fixture-run".into(),
+                    },
+                }],
                 // What the person queued with the provider during a turn, and
                 // the provider taking it.
                 "queued" => vec![Event::QueueChanged(vec![super::super::QueuedMessage::new(
@@ -115,6 +136,18 @@ impl Adapter for GatedAdapter {
                     "the person's next message".into(),
                 )])],
                 "dequeued" => vec![Event::QueueChanged(Vec::new())],
+                // An agent that takes messages mid-turn, as ACP's
+                // Antigravity does, and one that holds a steer in the
+                // person's queue until it admits it, as Claude does.
+                "steerable" | "steer-held" | "steer-refused" => {
+                    self.steerable = model != "steer-held";
+                    self.refuses_steer = model == "steer-refused";
+                    vec![Event::Capabilities(chat::Capabilities {
+                        compact: self.compact_supported,
+                        steer: true,
+                        ..Default::default()
+                    })]
+                }
                 _ => return Err("unknown fixture state".into()),
             },
             Command::Prompt {
@@ -138,6 +171,20 @@ impl Adapter for GatedAdapter {
                     ..Step::default()
                 });
             }
+            Command::Prompt {
+                text,
+                attachments,
+                mode: super::super::PromptMode::Steer,
+            } if attachments.is_empty() => {
+                if self.refuses_steer {
+                    return Err("fixture refuses the steer".into());
+                }
+                self.observed.steered.lock().unwrap().push(text.clone());
+                return Ok(Step {
+                    writes: vec![json!({"courier_fixture_prompt": text})],
+                    ..Step::default()
+                });
+            }
             // As ACP does, a removal empties the queue in the command's own
             // step, with no provider frame after it.
             Command::RemoveQueued { .. } => vec![Event::QueueChanged(Vec::new())],
@@ -158,6 +205,10 @@ impl Adapter for GatedAdapter {
 
     fn compaction_pending(&self) -> bool {
         self.compaction_pending
+    }
+
+    fn courier_steers(&self) -> bool {
+        self.steerable
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
@@ -239,6 +290,8 @@ impl RequestRaceFixture {
             fail_after_input,
             compact_supported,
             compaction_pending: false,
+            steerable: false,
+            refuses_steer: false,
         };
         let mut initial = adapter.initialize().unwrap();
         // Follow real preflight. Its cfg(test) Store owns a unique private
@@ -377,6 +430,26 @@ impl RequestRaceFixture {
         self.observed.prompts.lock().unwrap().clone()
     }
 
+    pub fn steered_texts(&self) -> Vec<String> {
+        self.observed.steered.lock().unwrap().clone()
+    }
+
+    /// Sets the fixture's state as the provider would report it: `busy`,
+    /// `waiting`, `steerable` and the rest the adapter knows.
+    pub fn set_state(&self, state: &str) {
+        self.handle
+            .command(Command::SetModel {
+                model: state.into(),
+                reasoning: None,
+            })
+            .unwrap();
+    }
+
+    /// Ends the running turn, as an interrupt does.
+    pub fn settle(&self) {
+        self.handle.command(Command::Interrupt).unwrap();
+    }
+
     pub(crate) fn provider_write_count(&self) -> usize {
         self.observed.echoed.lock().unwrap().len()
     }
@@ -407,7 +480,7 @@ impl RequestRaceFixture {
         let text = text.to_owned();
         let (reply, result) = crossbeam_channel::bounded(1);
         self.attempts.push(thread::spawn(move || {
-            let _ = reply.send(handle.try_idle_prompt(text));
+            let _ = reply.send(handle.try_courier_prompt(text, CourierEntry::Prompt));
         }));
         result
     }
@@ -474,7 +547,11 @@ fn compaction_rechecks_actor_admission_and_blocks_courier_until_acknowledged() {
     );
     assert!(!fixture.handle.takes_courier());
     assert_eq!(fixture.handle.try_idle_compact(), Ok(IdleCompaction::Retry));
-    refused(fixture.handle.try_idle_prompt("mail during compact".into()));
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("mail during compact".into(), CourierEntry::Prompt),
+    );
     assert_eq!(fixture.compaction_count(), 1);
     assert_eq!(fixture.prompt_count(), 0);
 
@@ -492,7 +569,11 @@ fn unanswered_request_rejects_retries_until_resolve_or_cancel_then_admits_once()
         fixture.begin_request();
         fixture.release_request();
         for _ in 0..3 {
-            refused(fixture.handle.try_idle_prompt("deferred courier".into()));
+            refused(
+                fixture
+                    .handle
+                    .try_courier_prompt("deferred courier".into(), CourierEntry::Prompt),
+            );
         }
         assert_eq!(fixture.prompt_count(), 0);
         assert_eq!(fixture.provider_write_count(), 0);
@@ -500,14 +581,14 @@ fn unanswered_request_rejects_retries_until_resolve_or_cancel_then_admits_once()
         assert!(fixture.handle.is_idle());
         fixture
             .handle
-            .try_idle_prompt("deferred courier".into())
+            .try_courier_prompt("deferred courier".into(), CourierEntry::Prompt)
             .unwrap();
         fixture.wait_for_provider_writes(1);
         assert_eq!(fixture.prompt_texts(), ["deferred courier"]);
         refused(
             fixture
                 .handle
-                .try_idle_prompt("duplicate while busy".into()),
+                .try_courier_prompt("duplicate while busy".into(), CourierEntry::Prompt),
         );
         assert_eq!(fixture.prompt_count(), 1);
         fixture.close();
@@ -545,7 +626,11 @@ fn courier_prompt_refuses_busy_unready_waiting_and_exited_actors() {
             })
             .unwrap();
         assert!(!fixture.handle.is_idle());
-        refused(fixture.handle.try_idle_prompt("courier delivery".into()));
+        refused(
+            fixture
+                .handle
+                .try_courier_prompt("courier delivery".into(), CourierEntry::Prompt),
+        );
         assert_eq!(fixture.prompt_count(), 0);
         assert_eq!(fixture.provider_write_count(), 0);
         fixture.close();
@@ -553,7 +638,11 @@ fn courier_prompt_refuses_busy_unready_waiting_and_exited_actors() {
     let mut fixture = RequestRaceFixture::new();
     fixture.close();
     assert!(fixture.handle.is_completed());
-    refused(fixture.handle.try_idle_prompt("courier delivery".into()));
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("courier delivery".into(), CourierEntry::Prompt),
+    );
     assert_eq!(fixture.prompt_count(), 0);
 }
 
@@ -565,7 +654,11 @@ fn courier_prompt_waits_behind_a_message_the_person_queued_with_the_provider() {
     // but not for the courier.
     assert!(fixture.handle.is_idle());
     assert!(!fixture.handle.takes_courier());
-    refused(fixture.handle.try_idle_prompt("courier delivery".into()));
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("courier delivery".into(), CourierEntry::Prompt),
+    );
     assert_eq!(fixture.prompt_count(), 0);
     assert_eq!(fixture.provider_write_count(), 0);
     let announced = fixture.prompt_available_count();
@@ -576,7 +669,7 @@ fn courier_prompt_waits_behind_a_message_the_person_queued_with_the_provider() {
     assert_eq!(fixture.prompt_available_count(), announced + 1);
     fixture
         .handle
-        .try_idle_prompt("courier delivery".into())
+        .try_courier_prompt("courier delivery".into(), CourierEntry::Prompt)
         .unwrap();
     fixture.wait_for_provider_writes(1);
     assert_eq!(fixture.prompt_texts(), ["courier delivery"]);
@@ -604,9 +697,91 @@ fn removing_the_persons_last_queued_message_announces_the_idle_conversation() {
 }
 
 #[test]
+fn courier_steers_only_a_running_turn_its_agent_takes_messages_into() {
+    let mut fixture = RequestRaceFixture::new();
+    fixture.set_state("busy");
+    // An agent that cannot be steered keeps the message for its next turn,
+    // and so does one that would hold it in the person's queue.
+    for state in ["busy", "steer-held"] {
+        fixture.set_state(state);
+        assert_eq!(fixture.handle.courier_entry(), None, "{state}");
+        refused(
+            fixture
+                .handle
+                .try_courier_prompt("into the turn".into(), CourierEntry::Steer),
+        );
+    }
+    // The turn coming to take messages wakes the courier.
+    let announced = fixture.prompt_available_count();
+    fixture.set_state("steerable");
+    assert_eq!(fixture.prompt_available_count(), announced + 1);
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    // The courier is told how it arrives: a busy turn starts no prompt.
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("as a prompt".into(), CourierEntry::Prompt),
+    );
+    fixture
+        .handle
+        .try_courier_prompt("into the turn".into(), CourierEntry::Steer)
+        .unwrap();
+    fixture.wait_for_provider_writes(1);
+    assert_eq!(fixture.steered_texts(), ["into the turn"]);
+    assert!(fixture.prompt_texts().is_empty());
+
+    // A pending compaction takes none, as the courier is told.
+    fixture.set_state("compacting");
+    assert_eq!(fixture.handle.courier_entry(), None);
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("before the compaction".into(), CourierEntry::Steer),
+    );
+    fixture.set_state("compacted");
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    assert_eq!(fixture.steered_texts(), ["into the turn"]);
+
+    // What the person queued, or must answer, goes first.
+    fixture.set_persons_queue(true);
+    assert_eq!(fixture.handle.courier_entry(), None);
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("ahead of the person".into(), CourierEntry::Steer),
+    );
+    // The provider taking what the person queued, mid-turn, wakes it again.
+    let announced = fixture.prompt_available_count();
+    fixture.set_persons_queue(false);
+    assert_eq!(fixture.prompt_available_count(), announced + 1);
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    fixture.set_state("waiting");
+    assert_eq!(fixture.handle.courier_entry(), None);
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("over a question".into(), CourierEntry::Steer),
+    );
+
+    // Once the turn ends, the courier prompts instead, and steers nothing.
+    fixture.settle();
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Prompt));
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("into no turn".into(), CourierEntry::Steer),
+    );
+    assert_eq!(fixture.steered_texts(), ["into the turn"]);
+    assert_eq!(fixture.provider_write_count(), 1);
+    fixture.close();
+}
+
+#[test]
 fn courier_prompt_step_failure_after_queuing_input_is_uncertain() {
     let mut fixture = RequestRaceFixture::with_input_failure(true);
-    let result = fixture.handle.try_idle_prompt("courier delivery".into());
+    let result = fixture
+        .handle
+        .try_courier_prompt("courier delivery".into(), CourierEntry::Prompt);
     assert!(
         matches!(&result, Err(Rejection::Unacknowledged(error)) if error.contains("fixture failure after queuing input")),
         "queued input must never authorize replay: {result:?}"
@@ -640,4 +815,44 @@ fn tracked_compaction_fails_when_the_provider_exits_after_receiving_it() {
             .unwrap(),
         None
     );
+}
+
+#[test]
+fn a_steer_the_provider_refuses_is_the_couriers_to_retry_not_the_conversations_error() {
+    let mut fixture = RequestRaceFixture::new();
+    fixture.set_state("busy");
+    fixture.set_state("steer-refused");
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("into the turn".into(), CourierEntry::Steer),
+    );
+    let state = fixture.handle.snapshot(None).unwrap();
+    assert!(state.error.is_none(), "{:?}", state.error);
+    // The turn still looks steerable, so the courier tries again.
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    assert!(fixture.steered_texts().is_empty());
+    assert_eq!(fixture.provider_write_count(), 0);
+    fixture.close();
+}
+
+#[test]
+fn courier_steers_no_turn_that_answers_a_correlated_run() {
+    let mut fixture = RequestRaceFixture::new();
+    fixture.set_state("busy");
+    fixture.set_state("steerable");
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    fixture.set_state("correlated");
+    // Only the actor knows of the run, so the courier is refused there.
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("into the run".into(), CourierEntry::Steer),
+    );
+    // Nor is the courier woken to try again: the turn is not steerable.
+    assert_eq!(fixture.handle.courier_entry(), None);
+    assert!(fixture.steered_texts().is_empty());
+    assert_eq!(fixture.provider_write_count(), 0);
+    fixture.close();
 }

@@ -330,6 +330,9 @@ struct Turn {
     /// `session/cancel` has been sent; the reply decides how the turn ended.
     cancelling: bool,
     run: Option<crate::model::RunId>,
+    /// The turn runs a slash command, such as `/compact`, rather than a
+    /// conversation the agent can be told more in.
+    command: bool,
     /// The agent has said all it will until the commands it left running in
     /// the background finish.
     on_background: bool,
@@ -1007,6 +1010,7 @@ impl Acp {
             start_confirmed: false,
             cancelling: false,
             run: None,
+            command: false,
             on_background: false,
         });
         step.events.extend(items.into_iter().map(Event::Item));
@@ -2452,7 +2456,7 @@ impl Adapter for Acp {
                     format!("/{text}")
                 };
                 let id = self.item_id();
-                self.start_turn(
+                let step = self.start_turn(
                     vec![json!({"type": "text", "text": text})],
                     vec![Item {
                         started_at: None,
@@ -2465,7 +2469,11 @@ impl Adapter for Acp {
                         },
                         at: None,
                     }],
-                )
+                )?;
+                if let Some(turn) = &mut self.turn {
+                    turn.command = true;
+                }
+                Ok(step)
             }
             Command::Compact if self.compacts() => self.command(Command::Slash {
                 command: "/compact".into(),
@@ -2734,6 +2742,17 @@ impl Adapter for Acp {
 
     fn compaction_pending(&self) -> bool {
         self.tracked_compaction.is_some()
+    }
+
+    /// A steer starts a `session/prompt` the agent answers in the running
+    /// turn, once the agent has taken that turn up. A turn answering a
+    /// correlated run, being stopped, or running a slash command such as
+    /// `/compact` takes none.
+    fn courier_steers(&self) -> bool {
+        self.profile.steers
+            && self.turn.as_ref().is_some_and(|turn| {
+                turn.start_confirmed && turn.run.is_none() && !turn.cancelling && !turn.command
+            })
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {

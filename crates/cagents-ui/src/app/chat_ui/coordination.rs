@@ -820,6 +820,8 @@ fn message_state(
 fn arrival(arrival: Arrival) -> &'static str {
     match arrival {
         Arrival::WhenIdle => "Arrives when they are idle",
+        Arrival::Steered => "Went into the turn they are working on",
+        Arrival::Prompted => "Started their next turn",
         Arrival::Inbox => "Left in their inbox",
         Arrival::NextSession => "Held for their next session",
         Arrival::User => "Left in your inbox",
@@ -843,9 +845,12 @@ fn received(arrival_of: Arrival) -> RowStatus {
             | Arrival::Behind
             | Arrival::NoSlot => RowStatus::plain("Queued"),
             // A run that ended had the message all the same.
-            Arrival::Inbox | Arrival::User | Arrival::Started | Arrival::Ended => {
-                RowStatus::plain("Delivered").marked(disclosure::Mark::Finished)
-            }
+            Arrival::Steered
+            | Arrival::Prompted
+            | Arrival::Inbox
+            | Arrival::User
+            | Arrival::Started
+            | Arrival::Ended => RowStatus::plain("Delivered").marked(disclosure::Mark::Finished),
             Arrival::Unknown => RowStatus::warning("Not confirmed"),
         }
     }
@@ -3195,6 +3200,16 @@ mod identity_tests {
             received(Arrival::Unknown).detail.as_deref(),
             Some(arrival(Arrival::Unknown))
         );
+    }
+
+    #[test]
+    fn a_message_a_conversation_already_received_reads_as_delivered_with_how() {
+        for given in [Arrival::Steered, Arrival::Prompted] {
+            let status = received(given);
+            assert_eq!(status.text, "Delivered");
+            assert_eq!(status.detail.as_deref(), Some(arrival(given)));
+        }
+        assert_eq!(received(Arrival::WhenIdle).text, "Queued");
     }
 
     #[test]

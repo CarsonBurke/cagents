@@ -300,7 +300,14 @@ fn sent_line(delivery: &Delivery, agent: Option<&Handoff>) -> String {
     format!(
         "{what} {} to {recipient}; {}",
         short(message.id),
-        arrival_phrase(Arrival::of(sent, agent))
+        arrival_phrase(Arrival::of(
+            sent,
+            agent,
+            delivery
+                .recipient
+                .as_ref()
+                .map(|member| member.session.state),
+        ))
     )
 }
 
@@ -1010,15 +1017,21 @@ mod tests {
             created_ms: 0,
         };
         message.to = message.from.clone();
-        for (reach, arrival) in [
-            (Reach::Conversation, Arrival::WhenIdle),
-            (Reach::Inbox, Arrival::Inbox),
-            (Reach::Offline, Arrival::NextSession),
+        use cagents::agent_execution::mailbox::State;
+        for (reach, state, arrival) in [
+            (Reach::Conversation, State::Pending, Arrival::WhenIdle),
+            // The daemon handed it to an idle conversation before replying.
+            (Reach::Conversation, State::Delivered, Arrival::Prompted),
+            (Reach::Inbox, State::Pending, Arrival::Inbox),
+            (Reach::Offline, State::Pending, Arrival::NextSession),
         ] {
             let line = sent_line(
                 &Delivery {
                     sent: Sent {
-                        message: message.clone(),
+                        message: Message {
+                            state,
+                            ..message.clone()
+                        },
                         reach,
                     },
                     recipient: None,

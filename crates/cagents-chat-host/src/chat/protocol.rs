@@ -508,6 +508,13 @@ pub trait Adapter: Send {
     fn compaction_pending(&self) -> bool {
         false
     }
+    /// Whether a message the courier steers into the running turn is taken
+    /// into it as it is sent, so that handing it over delivers it. Providers
+    /// that hold a steer in the person's queue until they admit it, or refuse
+    /// one after accepting it, keep the courier waiting for the turn to end.
+    fn courier_steers(&self) -> bool {
+        false
+    }
     /// An earlier provider operation can still start work before this
     /// compaction. Recheck at dispatch, since the resident can look idle.
     fn compaction_admission_pending(&self) -> bool {
