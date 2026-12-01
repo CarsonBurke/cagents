@@ -23,3 +23,11 @@ Any event marks the interface undrawn, even one no widget redraws for, so a
 widget that changes its look without asking for a redraw is still drawn on
 the next animation frame, as it was before. Remove this with the iced-core
 change.
+
+## A popup that takes the keyboard without a grab
+
+`SctkPopupSettings` gains `takes_keyboard`: whether the popup gets the keys
+its toplevel receives while it is open, as a grabbing popup does, without an
+`xdg_popup.grab`. The shell's half is in `vendor/iced-winit/README.cagents.md`,
+"Popups that take their toplevel's keys without a grab"; libcosmic's own
+popups set it to false (`vendor/libcosmic/PATCH.md`).

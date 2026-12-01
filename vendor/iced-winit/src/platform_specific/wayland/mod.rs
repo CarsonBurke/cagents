@@ -16,6 +16,12 @@ pub(crate) fn bound_xdg_wm_base(version: u32) {
     XDG_WM_BASE_VERSION.store(version, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the shell can show popups: it runs on Wayland and bound
+/// xdg_wm_base, whose `xdg_popup` they are.
+pub fn popups_available() -> bool {
+    XDG_WM_BASE_VERSION.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
 /// Whether the compositor lets a mapped popup be moved or resized:
 /// `xdg_popup.reposition` came with version 3 of xdg_wm_base, and sending it
 /// to an older one is a protocol error, which ends the connection.

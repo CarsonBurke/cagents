@@ -207,6 +207,7 @@ pub fn menu_anchor<'a, Message: Clone + 'a>(
         outside: close,
         closes: Outside::Menu,
         holds_keys: true,
+        placed: None,
     })
 }
 
@@ -262,6 +263,255 @@ pub fn menu_frame_size<Message>(items: &[MenuItem<'_, Message>], scale: f32) -> 
     )
 }
 
+/// The anchor of a popover drawn as its own surface, such as an xdg popup,
+/// which draws above everything the window draws, a browser page's native
+/// surface included. Its content is drawn by [`popover_surface`] in that
+/// surface's own view.
+///
+/// While the popover is open, `placed` is set, and it is told where `anchor`
+/// is laid out, in the window's coordinates, when the popover opens and
+/// whenever the anchor moves after, so the surface can be placed beside it
+/// and follow it. It closes as [`popover`] does: a press in the window but
+/// beyond the anchor closes it with the [`Close`]'s `outside` and goes on to
+/// do what it would, and a press on the anchor is the toggle's own.
+///
+/// The widget tree is the same open or closed, so `anchor` keeps its state.
+pub fn surface_popover<'a, Message: Clone + 'a>(
+    anchor: impl Into<Element<'a, Message>>,
+    placed: Option<Box<dyn Fn(iced::Rectangle) -> Message + 'a>>,
+    close: Close<Message>,
+) -> Element<'a, Message> {
+    Element::new(Dismissal {
+        content: anchor.into(),
+        outside: placed.is_some().then_some(close.outside),
+        closes: close.closes,
+        holds_keys: false,
+        placed,
+    })
+}
+
+/// A [`surface_popover`]'s content, framed as [`popover`] frames its own,
+/// for the view of the surface it is drawn in, which the interface scale
+/// `scale` enlarges. The surface takes the size the content lays out at,
+/// made a whole number of its pixels so its edge is the frame's; it has no
+/// shadow, since a surface draws nothing beyond itself. Escape dismisses it
+/// as [`Close`] says, once the surface has the window's keys.
+pub fn popover_surface<'a, Message: Clone + 'static>(
+    content: impl Into<Element<'a, Message>>,
+    close: Close<Message>,
+    scale: f32,
+) -> Element<'a, Message> {
+    static AUTOSIZE: std::sync::LazyLock<widget::Id> =
+        std::sync::LazyLock::new(|| widget::Id::new("cagents-popover-surface"));
+    let Close {
+        dismiss,
+        from_anywhere,
+        ..
+    } = close;
+    let frame = widget::container(content)
+        .padding(space::XS)
+        .class(cosmic::theme::Container::custom(popover_surface_style));
+    let frame = if from_anywhere {
+        escape_dismisses(frame, dismiss)
+    } else {
+        crate::interaction::focused_escape(frame, move || dismiss.clone())
+    };
+    cosmic::widget::autosize::autosize(
+        Element::new(WholePixels {
+            content: frame,
+            scale,
+        }),
+        AUTOSIZE.clone(),
+    )
+    .into()
+}
+
+/// [`design::elevated`] without its shadow, which a surface of its own
+/// can't draw beyond its edge.
+fn popover_surface_style(theme: &cosmic::Theme) -> widget::container::Style {
+    let component = &theme.current_container().component;
+    widget::container::Style {
+        background: Some(iced::Background::Color(component.base.into())),
+        text_color: Some(component.on.into()),
+        icon_color: Some(component.on.into()),
+        border: iced::Border {
+            color: design::component_rule(theme),
+            width: design::BORDER_WIDTH,
+            radius: design::RADIUS_M.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// `size` grown to a whole number of pixels at `scale`: a hair over a
+/// whole pixel is that pixel, not the next.
+fn whole_pixels(size: iced::Size, scale: f32) -> iced::Size {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let whole = |length: f32| ((length * scale - 1e-3).ceil().max(0.0)) / scale;
+    iced::Size::new(whole(size.width), whole(size.height))
+}
+
+/// Lays `content` out at the size it takes, grown to a whole number of the
+/// surface's pixels at `scale`, so a surface sized to it ends where it does.
+struct WholePixels<'a, Message> {
+    content: Element<'a, Message>,
+    scale: f32,
+}
+
+impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for WholePixels<'_, Message>
+{
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        let content = self.content.as_widget_mut();
+        let node = content.layout(&mut tree.children[0], renderer, limits);
+        let size = whole_pixels(node.size(), self.scale);
+        let node = if size == node.size() {
+            node
+        } else {
+            content.layout(
+                &mut tree.children[0],
+                renderer,
+                &iced::advanced::layout::Limits::new(size, size),
+            )
+        };
+        iced::advanced::layout::Node::with_children(node.size(), vec![node])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            only_child(layout),
+            renderer,
+            operation,
+        );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            only_child(layout),
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            only_child(layout),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            only_child(layout),
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>>
+    {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            only_child(layout),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: iced::advanced::Layout<'_>,
+        tree: &iced::advanced::widget::Tree,
+        cursor: iced::mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content
+            .as_widget()
+            .a11y_nodes(only_child(layout), &tree.children[0], cursor)
+    }
+}
+
+/// The layout of a wrapper's one child.
+fn only_child(layout: iced::advanced::Layout<'_>) -> iced::advanced::Layout<'_> {
+    layout
+        .children()
+        .next()
+        .expect("a wrapper lays out its child")
+}
+
 /// Closes an open popover from outside its surface, including from its
 /// anchor, as [`Outside::Menu`] and [`Outside::BesideToggles`] ask.
 ///
@@ -282,13 +532,22 @@ struct Dismissal<'a, Message> {
     /// goes on, so a key held down when the menu opened, such as a modifier,
     /// is let go of in the content too.
     holds_keys: bool,
+    /// For a popover drawn as its own surface, told where the anchor is
+    /// laid out, in the window's coordinates, while it is open: see
+    /// [`surface_popover`].
+    placed: Option<Box<dyn Fn(iced::Rectangle) -> Message + 'a>>,
 }
 
 /// What a [`Dismissal`] holding keys keeps: the keys it held the presses of
 /// and hasn't seen let go, and where its anchor was laid out while the menu
 /// was open.
 #[derive(Default)]
-struct HeldKeys(Vec<iced::keyboard::key::Physical>, Option<iced::Rectangle>);
+struct HeldKeys(
+    Vec<iced::keyboard::key::Physical>,
+    Option<iced::Rectangle>,
+    /// Where a [`surface_popover`]'s anchor was last said to be.
+    Option<iced::Rectangle>,
+);
 
 impl HeldKeys {
     /// Whether the anchor of a menu `open` has moved from where it was laid
@@ -472,6 +731,20 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         viewport: &iced::Rectangle,
     ) {
         let over_anchor = cursor.is_over(layout.bounds());
+        let reported = &mut tree.state.downcast_mut::<HeldKeys>().2;
+        match &self.placed {
+            Some(placed) => {
+                // A scrollable lays its content out where it would be
+                // unscrolled, and events and surfaces are in the window's.
+                let at = layout.bounds() - layout.virtual_offset();
+                if *reported != Some(at) {
+                    *reported = Some(at);
+                    shell.publish(placed(at));
+                }
+            }
+            // Opened again, it is told afresh.
+            None => *reported = None,
+        }
         if self.holds_keys {
             let held = tree.state.downcast_mut::<HeldKeys>();
             // A menu drawn as its own surface stays where it was placed:
@@ -500,6 +773,11 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
                         shell.capture_event();
                         return;
                     }
+                }
+                // The surface's own presses never reach the window, so
+                // every press beyond the anchor is outside it.
+                Outside::BeyondAnchor if Self::is_press(event) && !over_anchor => {
+                    shell.publish(outside.clone());
                 }
                 Outside::BesideToggles(toggles) if Self::is_press(event) => {
                     // A toggle's own press closes it as it releases.
@@ -898,6 +1176,7 @@ fn framed<'a, Message: Clone + 'static>(
             outside: open.then_some(outside),
             closes,
             holds_keys: false,
+            placed: None,
         }),
         None => popup.into(),
     }
@@ -1270,6 +1549,113 @@ mod tests {
             &mut messages,
         );
         assert_eq!(messages, vec![()]);
+    }
+
+    /// A surface popover's frame ends on a whole pixel of its surface at any
+    /// interface scale, and a hair over one is that pixel.
+    #[test]
+    fn a_surface_popover_frame_is_whole_surface_pixels() {
+        let size = whole_pixels(iced::Size::new(300.0, 123.4), 1.25);
+        assert_eq!((size.width * 1.25, size.height * 1.25), (375.0, 155.0));
+        let size = whole_pixels(iced::Size::new(100.0004, 20.0), 1.0);
+        assert_eq!((size.width, size.height), (100.0, 20.0));
+    }
+
+    /// A popover drawn as its own surface is told where its anchor is when
+    /// it opens and again only once the anchor moves, and closes on a press
+    /// in the window beyond the anchor, which goes on to do what it would,
+    /// but not on one on the anchor, whose toggle that press is.
+    #[test]
+    fn a_surface_popover_reports_its_anchor_and_closes_on_a_press_beyond_it() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Point, Rectangle, Size, mouse};
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Popover {
+            Placed(Rectangle),
+            Toggled,
+            Beside,
+            Closed,
+        }
+
+        let view = |inset: f32, open: bool| -> Element<'static, Popover> {
+            widget::row::with_children(vec![
+                iced::widget::Space::new().width(inset).height(20).into(),
+                surface_popover(
+                    widget::button::custom(iced::widget::Space::new().width(20).height(20))
+                        .padding(0)
+                        .on_press(Popover::Toggled),
+                    open.then(|| Box::new(Popover::Placed) as Box<dyn Fn(Rectangle) -> Popover>),
+                    Close::new(Popover::Closed, widget::Id::new("opener"), |_| {
+                        Popover::Closed
+                    }),
+                ),
+                iced::widget::mouse_area(iced::widget::Space::new().width(100).height(20))
+                    .on_press(Popover::Beside)
+                    .into(),
+            ])
+            .into()
+        };
+        let mut renderer = headless_renderer();
+        let mut cache = Cache::new();
+        let mut step = |inset: f32, open: bool, events: &[Event], at: Point| {
+            let mut ui = UserInterface::build(
+                view(inset, open),
+                Size::new(200.0, 200.0),
+                std::mem::take(&mut cache),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                events,
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            cache = ui.into_cache();
+            messages
+        };
+        let moved = Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(150.0, 150.0),
+        });
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let anchor = |x| Rectangle::new(Point::new(x, 0.0), Size::new(20.0, 20.0));
+
+        assert!(step(10.0, false, &[moved.clone()], Point::ORIGIN).is_empty());
+        assert_eq!(
+            step(10.0, true, &[moved.clone()], Point::ORIGIN),
+            [Popover::Placed(anchor(10.0))]
+        );
+        assert!(step(10.0, true, &[moved.clone()], Point::ORIGIN).is_empty());
+        assert_eq!(
+            step(30.0, true, &[moved.clone()], Point::ORIGIN),
+            [Popover::Placed(anchor(30.0))],
+            "the anchor moved"
+        );
+        assert_eq!(
+            step(
+                30.0,
+                true,
+                &[press.clone(), release.clone()],
+                Point::new(40.0, 10.0)
+            ),
+            [Popover::Toggled],
+            "a press on the anchor is the toggle's"
+        );
+        assert_eq!(
+            step(30.0, true, &[press.clone()], Point::new(100.0, 10.0)),
+            [Popover::Closed, Popover::Beside],
+            "a press beyond the anchor closes it and does what it would"
+        );
+        assert!(step(30.0, false, &[press], Point::new(100.0, 10.0)) == [Popover::Beside]);
+        assert_eq!(
+            step(30.0, true, &[moved], Point::ORIGIN),
+            [Popover::Placed(anchor(30.0))],
+            "opened again, it is told afresh"
+        );
     }
 
     /// A menu opened at a point on a surface, as the terminal opens its own,

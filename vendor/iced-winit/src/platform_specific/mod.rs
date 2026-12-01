@@ -16,6 +16,12 @@ pub mod wayland;
 #[cfg(wayland_platform)]
 pub use wayland::*;
 
+/// Without Wayland there are no popups to show.
+#[cfg(not(wayland_platform))]
+pub fn popups_available() -> bool {
+    false
+}
+
 /// Without Wayland there are no popups to move.
 #[cfg(not(wayland_platform))]
 pub fn popups_reposition() -> bool {

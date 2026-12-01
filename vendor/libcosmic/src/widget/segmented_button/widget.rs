@@ -1116,6 +1116,7 @@ where
                     positioner: positioner.clone(),
                     parent_size: None,
                     grab: true,
+                    takes_keyboard: false,
                     close_with_children: false,
                     input_zone: None,
                 },

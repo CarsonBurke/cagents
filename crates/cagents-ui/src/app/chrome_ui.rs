@@ -2238,6 +2238,18 @@ impl State {
         self.popup.is_some() || self.rename.is_some()
     }
 
+    /// The chrome popup open now, if one is.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn open_popup(&self) -> Option<Popup> {
+        self.popup
+    }
+
+    /// Whether a pane or channel is being renamed.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn is_renaming(&self) -> bool {
+        self.rename.is_some()
+    }
+
     pub(super) fn close(&mut self) {
         self.popup = None;
         self.notices_for = None;
@@ -2258,7 +2270,7 @@ impl State {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Popup {
+pub enum Popup {
     NewTab,
     Notices,
     Attention,
@@ -2776,6 +2788,14 @@ impl Cagents {
         Task::none()
     }
 
+    /// Focuses the control popup `popup`'s keyboard is on again, as once
+    /// its surface has opened.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn refocus_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
+        let ring = self.popup_focus_ring(popup);
+        self.focus_popup_control(ring)
+    }
+
     /// Focuses the ring's control at `focus_index`, or its last one when the
     /// ring has shrunk under it.
     fn focus_popup_control(&mut self, ring: Vec<Cow<'static, str>>) -> Task<Message> {
@@ -3251,57 +3271,100 @@ impl Cagents {
             widget::Id::new(TOOLBAR_FOCUS_ID),
             enabled.then_some(Message::ChromeUi(Action::ToggleNewTab)),
         );
-        let content = (self.chrome_ui.popup == Some(Popup::NewTab) && enabled).then(|| {
-            let items = new_tab_choices().map(|(label, description, kind, id)| {
-                let icon = match kind {
-                    NewTab::Terminal => Icon::Terminal.handle(),
-                    NewTab::Thread | NewTab::Resume => Icon::Chat.handle(),
-                    NewTab::Browser => Icon::Browser.handle(),
-                };
-                let tooltip: crate::interaction::TipBody<'_> = match kind {
-                    NewTab::Thread => workspace_widget::shortcut_tooltip(
-                        workspace_widget::GlobalShortcut::NewThread,
-                        &self.settings.keyboard_shortcuts,
-                    )
-                    .into(),
-                    NewTab::Terminal => workspace_widget::shortcut_tooltip(
-                        workspace_widget::GlobalShortcut::NewTerminal,
-                        &self.settings.keyboard_shortcuts,
-                    )
-                    .into(),
-                    NewTab::Browser | NewTab::Resume => description.into(),
-                };
-                crate::interaction::tooltip(
-                    crate::ui_controls::popover_item(
-                        icon,
-                        label,
-                        description,
-                        Message::ChromeUi(Action::Launch(kind)),
-                    )
-                    .id(widget::Id::new(id))
-                    .name(format!("New {label} tab")),
-                    tooltip,
-                )
-            });
-            widget::column::with_children(vec![
-                widget::container(design::heading("New tab"))
-                    .padding([6.0, space::S])
-                    .into(),
-                crate::design::horizontal_rule(),
-                widget::column::with_children(items)
-                    .spacing(space::XXS)
-                    .into(),
-            ])
-            .spacing(6)
-            .width(design::COMMAND_POPOVER_WIDTH)
-            .into()
-        });
-        crate::ui_controls::popover(
+        self.chrome_popover(
+            Popup::NewTab,
             control,
-            content,
-            widget::popover::Position::Bottom,
-            Popup::NewTab.close(),
+            self.chrome_ui.popup == Some(Popup::NewTab) && enabled,
         )
+    }
+
+    /// `anchor` with chrome popup `popup` beside it while `open`: drawn as
+    /// a surface of its own where the window system has them, so a browser
+    /// page beside it stays in view, and in the window otherwise.
+    pub(super) fn chrome_popover<'a>(
+        &'a self,
+        popup: Popup,
+        anchor: impl Into<Element<'a, Message>>,
+        open: bool,
+    ) -> Element<'a, Message> {
+        #[cfg(feature = "integrated-browser")]
+        if super::chrome_popup::surfaces() {
+            return crate::ui_controls::surface_popover(
+                anchor,
+                open.then(|| {
+                    Box::new(move |at| {
+                        Message::ChromePopup(super::chrome_popup::Action::Placed(popup, at))
+                    }) as Box<dyn Fn(iced::Rectangle) -> Message>
+                }),
+                popup.close(),
+            );
+        }
+        crate::ui_controls::popover(
+            anchor,
+            open.then(|| self.chrome_popup_content(popup)),
+            widget::popover::Position::Bottom,
+            popup.close(),
+        )
+    }
+
+    /// What chrome popup `popup` shows.
+    pub(super) fn chrome_popup_content(&self, popup: Popup) -> Element<'_, Message> {
+        match popup {
+            Popup::NewTab => self.new_tab_menu(),
+            Popup::Attention => self.attention_journal(),
+            Popup::Notices => self.notices_list(),
+            Popup::Update => self.idle_wait().map_or_else(
+                || iced::widget::Space::new().into(),
+                |wait| self.waiting_popover(&wait),
+            ),
+        }
+    }
+
+    /// The new-tab menu's content: a heading and a row for each kind of tab.
+    pub(super) fn new_tab_menu(&self) -> Element<'_, Message> {
+        let items = new_tab_choices().map(|(label, description, kind, id)| {
+            let icon = match kind {
+                NewTab::Terminal => Icon::Terminal.handle(),
+                NewTab::Thread | NewTab::Resume => Icon::Chat.handle(),
+                NewTab::Browser => Icon::Browser.handle(),
+            };
+            let tooltip: crate::interaction::TipBody<'_> = match kind {
+                NewTab::Thread => workspace_widget::shortcut_tooltip(
+                    workspace_widget::GlobalShortcut::NewThread,
+                    &self.settings.keyboard_shortcuts,
+                )
+                .into(),
+                NewTab::Terminal => workspace_widget::shortcut_tooltip(
+                    workspace_widget::GlobalShortcut::NewTerminal,
+                    &self.settings.keyboard_shortcuts,
+                )
+                .into(),
+                NewTab::Browser | NewTab::Resume => description.into(),
+            };
+            crate::interaction::tooltip(
+                crate::ui_controls::popover_item(
+                    icon,
+                    label,
+                    description,
+                    Message::ChromeUi(Action::Launch(kind)),
+                )
+                .id(widget::Id::new(id))
+                .name(format!("New {label} tab")),
+                tooltip,
+            )
+        });
+        widget::column::with_children(vec![
+            widget::container(design::heading("New tab"))
+                .padding([6.0, space::S])
+                .into(),
+            crate::design::horizontal_rule(),
+            widget::column::with_children(items)
+                .spacing(space::XXS)
+                .into(),
+        ])
+        .spacing(6)
+        .width(design::COMMAND_POPOVER_WIDTH)
+        .into()
     }
 
     fn has_chrome_notices(&self) -> bool {
@@ -3516,13 +3579,10 @@ impl Cagents {
             .on_press_maybe(
                 (!self.modal_is_open()).then_some(Message::ChromeUi(Action::ToggleAttention)),
             );
-        let content =
-            (self.attention_is_open() && !self.modal_is_open()).then(|| self.attention_journal());
-        crate::ui_controls::popover(
+        self.chrome_popover(
+            Popup::Attention,
             control,
-            content,
-            widget::popover::Position::Bottom,
-            Popup::Attention.close(),
+            self.attention_is_open() && !self.modal_is_open(),
         )
     }
 
@@ -3666,147 +3726,9 @@ impl Cagents {
             NoticeSeverity::Warning => design::warning_color,
             NoticeSeverity::Error => design::destructive_color,
         }));
-        let content =
-            (self.chrome_ui.popup == Some(Popup::Notices) && !self.modal_is_open()).then(|| {
-                let mut notices = Vec::with_capacity(self.notices.len() + 1);
-                notices.extend(self.terminal_save_notice_views());
-                notices.extend(self.close_failure_notice_views());
-                for entry in self.notices.recent() {
-                    if matches!(entry.notice.key, Some(NoticeKey::TerminalSave(_, _))) {
-                        continue;
-                    }
-                    let severity = entry.notice.severity;
-                    let trailing = super::command_text::trailing_command(&entry.notice.message);
-                    let mut lines = Vec::new();
-                    // A closing command takes the notice's whole width, under
-                    // its Dismiss, with the details after it.
-                    match &trailing {
-                        Some(trailing) => {
-                            if let Some(prose) = &trailing.prose {
-                                lines.push(super::notice_body(prose.clone()));
-                            }
-                        }
-                        None => lines.push(super::notice_body(&entry.notice.message)),
-                    }
-                    let mut extra = Vec::new();
-                    if let Some(trailing) = &trailing {
-                        extra.push(super::notice_command(
-                            severity,
-                            trailing.command,
-                            widget::Id::new(notice_copy_id(entry.id)),
-                        ));
-                    }
-                    if let Some(details) = &entry.notice.details {
-                        extra.push(super::notice_surface_details(severity, details));
-                    }
-                    if entry.repeats > 1 {
-                        extra.push(super::notice_surface_detail(
-                            severity,
-                            format!("Repeated {} times", entry.repeats),
-                        ));
-                    }
-                    let footer = if trailing.is_some() {
-                        Some(
-                            widget::column::with_children(std::mem::take(&mut extra))
-                                .spacing(space::XS)
-                                .into(),
-                        )
-                    } else {
-                        lines.append(&mut extra);
-                        None
-                    };
-                    let body: Element<'_, Message> = if lines.len() == 1 {
-                        lines.pop().expect("one line")
-                    } else {
-                        widget::column::with_children(lines)
-                            .spacing(space::XS)
-                            .width(Length::Fill)
-                            .into()
-                    };
-                    notices.push(super::notice_surface_with_footer(
-                        entry.notice.severity,
-                        body,
-                        Some(super::notice_surface_action(
-                            entry.notice.severity,
-                            "Dismiss",
-                            "Dismiss application notice",
-                            widget::Id::new(notice_dismiss_id(entry.id)),
-                            Message::DismissNotice(entry.id),
-                        )),
-                        footer,
-                        false,
-                    ));
-                }
-                if let Some(health) = &self.save_health {
-                    notices.extend(save_health_views(
-                        health,
-                        |card| {
-                            self.card_state(card)
-                                .map(|card| self.card_display_title(card))
-                        },
-                        self.session_recovery_action(),
-                    ));
-                }
-                notices.extend(self.refused_view_seeds_notice());
-                let mut heading_children = vec![
-                    design::heading("Application notices")
-                        .width(Length::Fill)
-                        .into(),
-                ];
-                // Persistent save health resolves through saving, like the
-                // session writer's notice; Dismiss all applies to the log.
-                if self
-                    .notices
-                    .recent()
-                    .any(|entry| !matches!(entry.notice.key, Some(NoticeKey::TerminalSave(_, _))))
-                {
-                    heading_children.push(
-                        crate::ui_controls::button::quiet("Dismiss all")
-                            .id(widget::Id::new(NOTICES_DISMISS_ALL_ID))
-                            .name("Dismiss every application notice")
-                            .on_press(Message::DismissAllNotices)
-                            .into(),
-                    );
-                }
-                heading_children.push(command(
-                    Icon::Close,
-                    "Close application notices",
-                    widget::Id::new(NOTICES_CLOSE_ID),
-                    Some(Popup::Notices.close().dismiss()),
-                ));
-                let heading = widget::row::with_children(heading_children)
-                    .align_y(Alignment::Center)
-                    .spacing(space::S);
-                widget::container(
-                    widget::column::with_children(vec![
-                        widget::container(heading)
-                            .padding(iced::Padding::new(6.0).bottom(0.0))
-                            .into(),
-                        crate::interaction::overflow_fade_y(
-                            widget::scrollable(
-                                widget::column::with_children(notices)
-                                    .spacing(space::M)
-                                    // Each notice ends in a Dismiss control on
-                                    // its right edge, which the floating thumb
-                                    // would otherwise cover.
-                                    .padding(design::with_vertical_rail(
-                                        iced::Padding::new(6.0).top(0.0),
-                                    )),
-                            )
-                            .direction(iced::widget::scrollable::Direction::Vertical(
-                                design::scrollbar(),
-                            ))
-                            .height(Length::Shrink),
-                            design::component_base,
-                        ),
-                    ])
-                    .spacing(space::S),
-                )
-                .width(design::NOTICE_POPOVER_WIDTH)
-                .max_height(408)
-                .into()
-            });
-        Some(crate::ui_controls::popover(
+        let open = self.chrome_ui.popup == Some(Popup::Notices) && !self.modal_is_open();
+        Some(self.chrome_popover(
+            Popup::Notices,
             // Keep the wrapper and button shape stable through retirement so
             // their focus state survives. Only a still-retiring control with
             // no newer keyboard layer advertises the handoff marker.
@@ -3823,10 +3745,148 @@ impl Cagents {
                     "chrome.notices.anchor"
                 },
             )),
-            content,
-            widget::popover::Position::Bottom,
-            Popup::Notices.close(),
+            open,
         ))
+    }
+
+    /// The application notices popup's content: the heading with its
+    /// controls, over the notices, newest first.
+    pub(super) fn notices_list(&self) -> Element<'_, Message> {
+        let mut notices = Vec::with_capacity(self.notices.len() + 1);
+        notices.extend(self.terminal_save_notice_views());
+        notices.extend(self.close_failure_notice_views());
+        for entry in self.notices.recent() {
+            if matches!(entry.notice.key, Some(NoticeKey::TerminalSave(_, _))) {
+                continue;
+            }
+            let severity = entry.notice.severity;
+            let trailing = super::command_text::trailing_command(&entry.notice.message);
+            let mut lines = Vec::new();
+            // A closing command takes the notice's whole width, under
+            // its Dismiss, with the details after it.
+            match &trailing {
+                Some(trailing) => {
+                    if let Some(prose) = &trailing.prose {
+                        lines.push(super::notice_body(prose.clone()));
+                    }
+                }
+                None => lines.push(super::notice_body(&entry.notice.message)),
+            }
+            let mut extra = Vec::new();
+            if let Some(trailing) = &trailing {
+                extra.push(super::notice_command(
+                    severity,
+                    trailing.command,
+                    widget::Id::new(notice_copy_id(entry.id)),
+                ));
+            }
+            if let Some(details) = &entry.notice.details {
+                extra.push(super::notice_surface_details(severity, details));
+            }
+            if entry.repeats > 1 {
+                extra.push(super::notice_surface_detail(
+                    severity,
+                    format!("Repeated {} times", entry.repeats),
+                ));
+            }
+            let footer = if trailing.is_some() {
+                Some(
+                    widget::column::with_children(std::mem::take(&mut extra))
+                        .spacing(space::XS)
+                        .into(),
+                )
+            } else {
+                lines.append(&mut extra);
+                None
+            };
+            let body: Element<'_, Message> = if lines.len() == 1 {
+                lines.pop().expect("one line")
+            } else {
+                widget::column::with_children(lines)
+                    .spacing(space::XS)
+                    .width(Length::Fill)
+                    .into()
+            };
+            notices.push(super::notice_surface_with_footer(
+                entry.notice.severity,
+                body,
+                Some(super::notice_surface_action(
+                    entry.notice.severity,
+                    "Dismiss",
+                    "Dismiss application notice",
+                    widget::Id::new(notice_dismiss_id(entry.id)),
+                    Message::DismissNotice(entry.id),
+                )),
+                footer,
+                false,
+            ));
+        }
+        if let Some(health) = &self.save_health {
+            notices.extend(save_health_views(
+                health,
+                |card| {
+                    self.card_state(card)
+                        .map(|card| self.card_display_title(card))
+                },
+                self.session_recovery_action(),
+            ));
+        }
+        notices.extend(self.refused_view_seeds_notice());
+        let mut heading_children = vec![
+            design::heading("Application notices")
+                .width(Length::Fill)
+                .into(),
+        ];
+        // Persistent save health resolves through saving, like the
+        // session writer's notice; Dismiss all applies to the log.
+        if self
+            .notices
+            .recent()
+            .any(|entry| !matches!(entry.notice.key, Some(NoticeKey::TerminalSave(_, _))))
+        {
+            heading_children.push(
+                crate::ui_controls::button::quiet("Dismiss all")
+                    .id(widget::Id::new(NOTICES_DISMISS_ALL_ID))
+                    .name("Dismiss every application notice")
+                    .on_press(Message::DismissAllNotices)
+                    .into(),
+            );
+        }
+        heading_children.push(command(
+            Icon::Close,
+            "Close application notices",
+            widget::Id::new(NOTICES_CLOSE_ID),
+            Some(Popup::Notices.close().dismiss()),
+        ));
+        let heading = widget::row::with_children(heading_children)
+            .align_y(Alignment::Center)
+            .spacing(space::S);
+        widget::container(
+            widget::column::with_children(vec![
+                widget::container(heading)
+                    .padding(iced::Padding::new(6.0).bottom(0.0))
+                    .into(),
+                crate::interaction::overflow_fade_y(
+                    widget::scrollable(
+                        widget::column::with_children(notices)
+                            .spacing(space::M)
+                            // Each notice ends in a Dismiss control on
+                            // its right edge, which the floating thumb
+                            // would otherwise cover.
+                            .padding(design::with_vertical_rail(iced::Padding::new(6.0).top(0.0))),
+                    )
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .height(Length::Shrink),
+                    design::component_base,
+                ),
+            ])
+            .spacing(space::S),
+        )
+        .width(design::NOTICE_POPOVER_WIDTH)
+        .max_height(408)
+        .into()
     }
 
     fn native_header<'a>(

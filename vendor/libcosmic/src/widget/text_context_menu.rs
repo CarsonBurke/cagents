@@ -598,6 +598,7 @@ pub(crate) fn create_text_context_popup(
         positioner,
         parent_size: None,
         grab: true,
+        takes_keyboard: false,
         close_with_children: false,
         input_zone: None,
     };

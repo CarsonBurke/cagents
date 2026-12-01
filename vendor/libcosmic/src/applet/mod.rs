@@ -318,6 +318,7 @@ impl Context {
                     parent: parent_id.unwrap_or(window::Id::RESERVED),
                     id: window_id,
                     grab: false,
+                    takes_keyboard: false,
                     input_zone: Some(vec![Rectangle::new(
                         iced::Point::new(-1000., -1000.),
                         iced::Size::default(),
@@ -451,6 +452,7 @@ impl Context {
             },
             parent_size: None,
             grab: true,
+            takes_keyboard: false,
             close_with_children: false,
             input_zone: None,
         }

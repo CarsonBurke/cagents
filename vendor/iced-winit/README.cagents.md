@@ -151,3 +151,17 @@ it was first placed, without being slid or flipped again;
 `platform_specific::popups_reposition` tells the application so, so it can
 close a popup it would have moved. Remove this backport when the pinned
 dependency checks the version itself.
+
+## Popups that take their toplevel's keys without a grab
+
+While a grabbing popup is open, keys delivered to its toplevel go to the
+popup (`keyboard_grab.rs`), since compositors move the keyboard focus to it
+late or not at all. A popup can now ask for the same routing without a
+compositor grab, through `SctkPopupSettings::takes_keyboard` (see
+`vendor/iced-runtime/README.cagents.md`). A grab needs the serial of a press
+still held or of a key, and a button acts as its press is let go of, so a
+popup a button opens can't grab reliably; cagents' chrome popups take the
+keyboard this way instead. The toplevel keeps the keyboard focus and still
+sees modifier changes. `platform_specific::popups_available` tells the
+application whether the shell bound xdg_wm_base, and so can show popups at
+all. Remove this when the pinned dependency offers equivalent routing.

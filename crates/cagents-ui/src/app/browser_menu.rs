@@ -296,6 +296,7 @@ impl Cagents {
                 positioner: positioner(at, Some(size)),
                 parent_size: None,
                 grab: false,
+                takes_keyboard: false,
                 close_with_children: true,
                 input_zone: None,
             },

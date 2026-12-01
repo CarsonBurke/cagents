@@ -29,6 +29,13 @@ pub fn stopped_reason(error: &(dyn std::error::Error + 'static)) -> String {
     }
 }
 
+/// Whether the window system shows popups as surfaces of their own, which
+/// draw above everything the window draws, a browser page's native surface
+/// included: on Wayland, and nowhere else.
+pub fn popups_available() -> bool {
+    iced_winit::platform_specific::popups_available()
+}
+
 /// Whether the compositor lets a popup already shown be moved: one that
 /// can't must be closed instead, as moving it would end the connection.
 pub fn popups_reposition() -> bool {
