@@ -1320,7 +1320,9 @@ fn a_second_interruption_is_reported_until_it_stops_with_its_subagents() {
             item.interrupted_subagents = vec!["started-after-the-first-interruption".into()];
         }
     }
+    // Asked again, it is unconfirmed even before the update polls it.
     survivors.record_interrupt_requests(&source.preview, &again);
+    assert!(survivors.unconfirmed_interrupts.contains_key(&key));
     survivors.record_settled_interruptions(&source.preview, &again, &[first]);
     let report = survivors.prepared_report();
     assert!(

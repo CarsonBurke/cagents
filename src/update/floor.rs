@@ -2138,9 +2138,9 @@ impl Survivors {
         daemon: &impact::DaemonImpact,
     ) {
         for session in &daemon.sessions {
-            if session.disposition == impact::Disposition::Interrupted
-                && !self.interrupted.contains_key(&(session.kind, session.id))
-            {
+            // Including a turn an earlier interruption stopped: one that
+            // started since is unconfirmed until this interruption stops it.
+            if session.disposition == impact::Disposition::Interrupted {
                 self.unconfirmed_interrupts.insert(
                     (session.kind, session.id),
                     reviewed
@@ -2184,9 +2184,7 @@ impl Survivors {
             // interrupted anew: until that stops too, it is unconfirmed,
             // beside the turn that did stop.
             if pending.contains(&session.id) {
-                if self.interrupted.contains_key(&key) {
-                    self.unconfirmed_interrupts.insert(key, label);
-                }
+                self.unconfirmed_interrupts.insert(key, label);
                 continue;
             }
             self.unconfirmed_interrupts.remove(&key);
