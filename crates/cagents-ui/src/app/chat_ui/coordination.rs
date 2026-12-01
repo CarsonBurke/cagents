@@ -2731,6 +2731,38 @@ mod identity_tests {
         }
     }
 
+    /// `cagents agent spawn` without `--name` starts an agent its tab names
+    /// by its task, so the row does too, rather than "an agent" with the
+    /// task after it.
+    #[test]
+    fn an_unnamed_cli_spawn_is_named_by_its_task() {
+        let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+        let spawn = Spawn {
+            agents: vec![crate::chat::coordination::Delegate {
+                name: String::new(),
+                kind: String::new(),
+                description: String::new(),
+                prompt: Text::Inline("Add a regression test for the refresh race.\nRun it".into()),
+            }],
+            ..Default::default()
+        };
+        let reading = Coordinated::new(Coordination {
+            kind: Kind::Spawn(spawn.clone()),
+            outcome: crate::chat::coordination::Outcome {
+                run: Some(Run {
+                    agent: "1a2b3c4d".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            subagents: Vec::new(),
+            cli: true,
+        });
+        let row = runtime.spawn_row(&reading, &spawn, ToolStatus::Succeeded, "");
+        assert_eq!(row.shown, "Add a regression test for the refresh race.");
+        assert_eq!(row.preview, "");
+    }
+
     fn running_command(id: &str, command: &str) -> chat::Item {
         chat::Item {
             id: id.into(),
