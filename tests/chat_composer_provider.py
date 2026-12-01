@@ -293,6 +293,7 @@ class Provider(unittest.TestCase):
             json.dumps({"name": "Read", "input": {"file_path": "README.md"}, "result": "# Project"})
             + "\n"
             + json.dumps({"name": "Bash", "input": {"command": "git push"},
+                          "result": "Everything up-to-date",
                           "denied": "Pushing needs your approval"})
             + "\n")
         result, output, _ = self.run_provider()
@@ -300,8 +301,21 @@ class Provider(unittest.TestCase):
         denials = [frame for frame in output if frame.get("subtype") == "permission_denied"]
         self.assertEqual(len(denials), 1, output)
         denial = denials[0]
-        self.assertEqual((denial["tool_name"], denial["tool_input"], denial["decision_reason"]),
-                         ("Bash", {"command": "git push"}, "Pushing needs your approval"))
+        self.assertEqual((denial["tool_name"], denial["decision_reason"]),
+                         ("Bash", "Pushing needs your approval"))
+        # Claude Code checks the call before running it, and names only the
+        # call: the adapter takes its input from the call itself.
+        calls = [block["id"] for frame in output if frame.get("type") == "assistant"
+                 for block in frame["message"]["content"] if block.get("type") == "tool_use"]
+        self.assertIn(denial["tool_use_id"], calls)
+        self.assertNotIn("tool_input", denial)
+        result_at = next(at for at, frame in enumerate(output) if frame.get("type") == "user"
+                         and any(isinstance(block, dict) and block.get("tool_use_id") == denial["tool_use_id"]
+                                 for block in frame["message"]["content"]))
+        self.assertLess(output.index(denial), result_at)
+        history = "".join(path.read_text() for path in (self.config / "projects").rglob("*.jsonl"))
+        self.assertIn(denial["tool_use_id"], history)
+        self.assertNotIn("permission_denied", history)
         results = {block["tool_use_id"]: block for frame in output if frame.get("type") == "user"
                    for block in frame["message"]["content"] if isinstance(block, dict)
                    and block.get("type") == "tool_result"}

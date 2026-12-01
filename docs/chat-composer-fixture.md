@@ -301,8 +301,8 @@ records them in the synthetic history like the other behaviors.
 To show a call Claude Code's permission check blocked, give its line
 `"denied"` with the reason, as `{"name":"Bash","input":{"command":"git
 push"},"denied":"Pushing needs your approval"}`. The call then fails with that
-reason, and Claude Code's `permission_denied` advisory reports it before the
-result, as auto mode's classifier does. The footer shows "Bash blocked" with
+reason in place of any `"result"`, and Claude Code's `permission_denied`
+advisory reports it before the result, as auto mode's classifier does. The footer shows "Bash blocked" with
 the control that resolves blocked permissions, which opens the permission
 picker on its Blocked page. Like other system frames, the advisory is live
 only: the synthetic history records the call and its failure, not the
