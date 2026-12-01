@@ -3383,6 +3383,21 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
         .receive(json!({"type":"system","subtype":"session_state_changed","state":"working"}))
         .unwrap();
     assert!(!own_turn.busy_only_for_courier());
+    // Stopping that turn, Claude Code lets the message go into it: the
+    // turn still runs until its result, so the conversation stays busy.
+    let stop = own_turn.command(Command::Interrupt).unwrap();
+    let request = stop.writes[0]["request_id"].clone();
+    own_turn
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"success",
+            "request_id":request,"response":{"still_queued":[]}}}),
+        )
+        .unwrap();
+    assert!(own_turn.busy);
+    own_turn
+        .receive(json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"}))
+        .unwrap();
+    assert!(!own_turn.busy);
     assert!(
         started
             .events
@@ -3473,8 +3488,53 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             assert!(adapter.busy_only_for_courier(), "{case}");
             assert!(!shown(&events), "{case}");
         } else {
-            // The stopped turn took it in, so the conversation shows it.
+            // The stopped turn took it in, so the conversation shows it, ahead
+            // of the notice that the turn stopped.
             assert!(shown(&events), "{case}: {events:?}");
+            let items: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Item(item) => Some(item),
+                    _ => None,
+                })
+                .collect();
+            let position =
+                |wanted: &dyn Fn(&Item) -> bool| items.iter().position(|item| wanted(item));
+            let message = position(
+                &|item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes")),
+            );
+            let notice = position(
+                &|item| matches!(&item.content, ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE),
+            );
+            assert!(
+                message
+                    .zip(notice)
+                    .is_some_and(|(message, notice)| message < notice),
+                "{case}: {items:?}"
+            );
+            // Claude Code's replay of it updates the item shown, rather than
+            // adding a second.
+            let shown_ids: Vec<_> = items
+                .iter()
+                .filter(|item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes")))
+                .map(|item| item.id.clone())
+                .collect();
+            let replayed = adapter
+                .receive(json!({"type":"user","uuid":id,"isReplay":true,
+                    "message":{"role":"user","content":"[Message from Release notes]"}}))
+                .unwrap();
+            let replayed_ids: Vec<_> = replayed
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Item(item) => Some(item.id.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !replayed_ids.is_empty() && replayed_ids.iter().all(|id| shown_ids.contains(id)),
+                "{case}: shown {shown_ids:?}, replayed {replayed_ids:?}"
+            );
             assert!(
                 matches!(
                     adapter.take_courier_steer(),
