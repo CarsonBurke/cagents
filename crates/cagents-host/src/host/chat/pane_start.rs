@@ -20,6 +20,33 @@ pub(super) struct Reservation {
     token: uuid::Uuid,
 }
 
+/// The reader sees these under the message that was returned to its composer,
+/// so they say what happened to the pane, never how the registry decided it.
+const PANE_CHANGED: &str = "This pane changed before the conversation could start. Nothing was started; send your message again.";
+const PANE_CLOSED: &str =
+    "This pane was closed before the conversation could start. Nothing was started.";
+const PANE_HELD: &str = "This pane already holds another conversation. Nothing was started.";
+const PANE_RUNNING: &str =
+    "This pane's conversation is already starting or running. Nothing was started.";
+const NOT_A_CHAT: &str = "This pane no longer holds a conversation. Nothing was started.";
+const REPLACED: &str =
+    "This pane moved on to another conversation before this one started. Nothing was started.";
+
+/// Another edit reached the pane first. Nothing was claimed, and the reader's
+/// next send starts from the pane as it is now.
+fn pane_changed() -> ProtocolError {
+    ProtocolError::new(ProtocolErrorCode::ViewConflict, PANE_CHANGED, true)
+}
+
+/// The pane still shows the very draft being sent, under launch choices the
+/// sender has since changed: its own account, model or permission edit can
+/// still be on its way over the window's other connection. Nothing has started
+/// under that ID, so the send carries the newer choice and the pane is rebased
+/// on its candidate. The owner checks that follow still apply.
+fn same_unstarted_draft(current: &Session, source: &Session) -> bool {
+    current.id == source.id && current.is_unstarted() && source.is_unstarted()
+}
+
 fn resident_owner(state: &HostState, id: TerminalId) -> bool {
     state.is_live(&id)
 }
@@ -76,7 +103,7 @@ pub(super) fn validate_known_allocation(
         .pane_chat_allocation_is_current(session.id)
         .map_err(unavailable)?
     {
-        return Err(error(crate::host::model::Registry::VIEW_SOURCE_CONFLICT));
+        return Err(error(REPLACED));
     }
     Ok(())
 }
@@ -113,7 +140,7 @@ impl Reservation {
                 .map(|pane| (view, pane))
         });
         if target.retired {
-            return Err(error(crate::host::model::Registry::VIEW_SOURCE_CONFLICT));
+            return Err(error(PANE_CLOSED));
         }
         let binding = registry
             .pane_chat_start(request.card)
@@ -122,12 +149,12 @@ impl Reservation {
             .as_ref()
             .is_some_and(|binding| binding.current != binding.candidate.id)
         {
-            return Err(error(crate::host::model::Registry::VIEW_SOURCE_CONFLICT));
+            return Err(error(PANE_HELD));
         }
         let current = match canonical {
             Some((_, pane)) => match &pane.kind {
                 CardKind::Chat(current) => current,
-                _ => return Err(error(crate::host::model::Registry::VIEW_SOURCE_CONFLICT)),
+                _ => return Err(error(NOT_A_CHAT)),
             },
             None if request.allow_local => binding
                 .as_ref()
@@ -148,10 +175,12 @@ impl Reservation {
             binding.current == request.source.id
                 || (binding.current == candidate.id && binding.candidate == *candidate)
         } else {
-            current == &request.source || current == candidate
+            current == &request.source
+                || current == candidate
+                || same_unstarted_draft(current, &request.source)
         };
         if !eligible {
-            return Err(error(crate::host::model::Registry::VIEW_SOURCE_CONFLICT));
+            return Err(pane_changed());
         }
         {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -164,12 +193,12 @@ impl Reservation {
         if let Some(binding) = &binding
             && binding_owns_work(host, binding, Some(candidate.id))?
         {
-            return Err(error("This pane already has a provider owner"));
+            return Err(error(PANE_RUNNING));
         }
         // Resident maps disappear on daemon replacement; a retained provider
         // does not. Errors cannot authorize replacement of that owner either.
         if has_native_owner(current)? {
-            return Err(error("This pane still has its original provider owner"));
+            return Err(error(PANE_RUNNING));
         }
         let token = uuid::Uuid::new_v4();
         host.lock()
@@ -191,7 +220,7 @@ impl Reservation {
             .bind_pane_chat_start(request.card, binding.as_ref(), candidate)
             .map_err(unavailable)?
         {
-            return Err(error(crate::host::model::Registry::VIEW_SOURCE_CONFLICT));
+            return Err(pane_changed());
         }
         if let Some((view, pane)) = canonical {
             let mut desired = pane.clone();
@@ -216,7 +245,7 @@ impl Reservation {
                     })
                 });
             if !published {
-                return Err(error(crate::host::model::Registry::VIEW_SOURCE_CONFLICT));
+                return Err(pane_changed());
             }
             if applied.changed {
                 host.lock()
@@ -269,6 +298,29 @@ pub(in crate::host) fn requires_edit_check(edit: &ModelEdit) -> bool {
         },
         _ => false,
     }
+}
+
+/// Whether `edit` changes a source its view no longer holds, as when a
+/// window's account choice arrives after its own first send replaced the
+/// draft. Applying it changes nothing and answers with a conflict, on which
+/// the sender rebases on the current pane; refusing it here instead would
+/// report an edit the reader can no longer make as unsaved. The caller holds
+/// the writer from this read through that application, which checks the
+/// source again inside its own transaction.
+pub(in crate::host) fn stale_source_update(
+    registry: &crate::host::model::Registry,
+    edit: &ModelEdit,
+) -> Result<bool, ProtocolError> {
+    let ModelEdit::ChangeView {
+        scope,
+        change: Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. },
+        ..
+    } = edit
+    else {
+        return Ok(false);
+    };
+    let (view, _) = registry.view_snapshot(scope).map_err(unavailable)?;
+    Ok(view.is_some_and(|view| view.source_update_conflicts(before, pane)))
 }
 
 /// Presentation edits remain independent. Changing a claimed launch, including
@@ -702,11 +754,10 @@ for line in sys.stdin:
             unreachable!()
         };
         *operation = uuid::Uuid::new_v4();
+        // Its source is gone, so the sender rebases on the claimed pane.
         let failure = crate::host::workspace::edit_delta(&fixture.host, 2, edit).unwrap_err();
-        assert!(
-            failure.message.contains("starting or running"),
-            "{failure:?}"
-        );
+        assert_eq!(failure.code, ProtocolErrorCode::ViewConflict, "{failure:?}");
+        assert!(failure.retryable);
         assert_eq!(fixture.model().views[0].panes[0].kind, CardKind::Chat(c));
     }
 
@@ -1037,5 +1088,129 @@ for line in sys.stdin:
             .filter(|won| *won)
             .count();
         assert_eq!(winners, 1);
+    }
+
+    /// The draft `fixture` seeded, with another account chosen for it.
+    fn with_account(source: &Session, account: &str) -> Session {
+        let mut chosen = source.clone();
+        chosen
+            .launch
+            .recipe
+            .environment
+            .insert("CLAUDE_CONFIG_DIR".into(), account.into());
+        chosen
+    }
+
+    fn update(fixture: &Fixture, before: &Session, after: &Session) -> ModelEdit {
+        let model = fixture.model();
+        let pane = model.views[0].panes[0].clone();
+        ModelEdit::ChangeView {
+            scope: fixture.scope.clone(),
+            expected_revision: model.views[0].revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                before: Pane {
+                    kind: CardKind::Chat(before.clone()),
+                    ..pane.clone()
+                },
+                pane: Pane {
+                    kind: CardKind::Chat(after.clone()),
+                    ..pane
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn a_first_send_overtaking_its_own_account_choice_starts_with_that_choice() {
+        // A window switching an exhausted account at Send publishes the edit
+        // on one connection and the first send on another; the send arrived
+        // first and was refused for good, while a new pane worked.
+        let fixture = Fixture::new();
+        let seeded = fixture.request.source.clone();
+        let chosen = with_account(&seeded, "alternate");
+        let request = PaneChatStart {
+            source: chosen.clone(),
+            ..fixture.request.clone()
+        };
+        let mut candidate = chosen.clone();
+        candidate.id = TerminalId::new();
+        let _admission = capacity::Reservation::new(&fixture.host, &candidate).unwrap();
+        let _claim = Reservation::new(&fixture.host, &request, &candidate).unwrap();
+        assert_eq!(
+            fixture.model().views[0].panes[0].kind,
+            CardKind::Chat(candidate.clone())
+        );
+
+        // The rebase never passes an owner: a peer's other choice for the
+        // claimed candidate's ID still finds it starting.
+        let peer = PaneChatStart {
+            source: with_account(&candidate, "peer"),
+            ..fixture.request.clone()
+        };
+        let failure = Reservation::new(&fixture.host, &peer, &fixture.candidate())
+            .err()
+            .unwrap();
+        assert_eq!(failure.message, "Chat is already starting");
+
+        // The account edit lands after the claim. It is a conflict the window
+        // rebases on, not a refusal it reports as unsaved.
+        let late = update(&fixture, &seeded, &chosen);
+        let failure = crate::host::workspace::edit_delta(&fixture.host, 2, late).unwrap_err();
+        assert_eq!(failure.code, ProtocolErrorCode::ViewConflict, "{failure:?}");
+        assert!(failure.retryable);
+        assert_eq!(
+            fixture.model().views[0].panes[0].kind,
+            CardKind::Chat(candidate)
+        );
+    }
+
+    #[test]
+    fn a_first_send_from_a_replaced_draft_is_refused_in_plain_words_and_can_be_sent_again() {
+        let fixture = Fixture::new();
+        let seeded = fixture.request.source.clone();
+        let mut replacement = seeded.clone();
+        replacement.id = TerminalId::new();
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &seeded, &replacement))
+            .unwrap();
+        let candidate = fixture.candidate();
+        let failure = Reservation::new(&fixture.host, &fixture.request, &candidate)
+            .err()
+            .unwrap();
+        assert_eq!(failure.code, ProtocolErrorCode::ViewConflict);
+        assert!(failure.retryable, "the message returns to its composer");
+        assert_eq!(failure.message, PANE_CHANGED);
+        assert_eq!(
+            fixture.model().views[0].panes[0].kind,
+            CardKind::Chat(replacement.clone())
+        );
+        // Sent again from the pane as it is now, it starts.
+        let request = PaneChatStart {
+            source: replacement,
+            ..fixture.request.clone()
+        };
+        drop(Reservation::new(&fixture.host, &request, &candidate).unwrap());
+    }
+
+    #[test]
+    fn a_draft_cannot_rebase_over_its_own_started_conversation() {
+        let fixture = Fixture::new();
+        let seeded = fixture.request.source.clone();
+        let mut started = seeded.clone();
+        started.launch.session_id = Some("provider-conversation".into());
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &seeded, &started))
+            .unwrap();
+        let request = PaneChatStart {
+            source: with_account(&seeded, "alternate"),
+            ..fixture.request.clone()
+        };
+        let failure = Reservation::new(&fixture.host, &request, &fixture.candidate())
+            .err()
+            .unwrap();
+        assert_eq!(failure.message, PANE_CHANGED);
+        assert_eq!(
+            fixture.model().views[0].panes[0].kind,
+            CardKind::Chat(started)
+        );
     }
 }

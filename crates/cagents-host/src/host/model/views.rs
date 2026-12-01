@@ -981,7 +981,9 @@ impl Registry {
         crate::workspace_model::views::REMOVAL_SOURCE_CONFLICT;
     pub(crate) const VIEW_FOREIGN_CHAT_PROOF: &str =
         "A workspace edit tried to write a chat pane with another daemon's proof";
-    pub(crate) const VIEW_SOURCE_CONFLICT: &'static str = "The pane source changed; refuse stale source intent and rebase presentation on the current pane";
+    /// Clients rebase on the current pane when they see this; where one shows
+    /// it to the reader, it has to read as what happened, not how.
+    pub(crate) const VIEW_SOURCE_CONFLICT: &'static str = "This pane changed elsewhere first, so this did not take effect. Try again with the pane as it is now.";
 
     pub(crate) fn view_change_refusal(
         &self,
