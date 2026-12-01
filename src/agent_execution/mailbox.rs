@@ -160,7 +160,7 @@ pub struct Sent {
 }
 
 /// A sent message and what its recipient can do with it now.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Delivery {
     pub sent: Sent,
     /// The recipient's session as a listing reports it: a usage limit holds
@@ -169,13 +169,54 @@ pub struct Delivery {
     /// recipient no session of which runs.
     pub recipient: Option<super::directory::Member>,
     /// How the live conversation that has the message took it, when the
-    /// daemon handed it over as it was sent. A receipt from before protocol
-    /// 261 has none, and says it by the message's state and the recipient's.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::terminal_ipc::before_conversation_taking"
-    )]
+    /// daemon handed it over as it was sent.
+    #[serde(default)]
     pub taken: Option<Taken>,
+}
+
+/// As derived, except that a client from before protocol 261, which tells
+/// how a conversation took the message by the message's state and the
+/// recipient's, is sent them so: a message steered in reads as delivered to
+/// a working recipient, one prompted as delivered to an idle one, and one
+/// its conversation has yet to confirm as still waiting.
+impl Serialize for Delivery {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename = "Delivery")]
+        struct Fields<'a> {
+            sent: &'a Sent,
+            recipient: &'a Option<super::directory::Member>,
+            #[serde(skip_serializing_if = "crate::terminal_ipc::before_conversation_taking")]
+            taken: &'a Option<Taken>,
+        }
+        let older = crate::terminal_ipc::encoding_before(crate::terminal_ipc::CONVERSATION_TAKING);
+        let (Some(taken), true) = (self.taken, older) else {
+            return Fields {
+                sent: &self.sent,
+                recipient: &self.recipient,
+                taken: &self.taken,
+            }
+            .serialize(serializer);
+        };
+        let mut sent = self.sent.clone();
+        let mut recipient = self.recipient.clone();
+        let mut recipient_is = |state| {
+            if let Some(member) = &mut recipient {
+                member.session.state = state;
+            }
+        };
+        match taken {
+            Taken::Steered | Taken::NextStep => recipient_is(crate::agent::ActivityState::Working),
+            Taken::Prompted => recipient_is(crate::agent::ActivityState::Idle),
+            Taken::Unconfirmed => sent.message.state = State::Pending,
+        }
+        Fields {
+            sent: &sent,
+            recipient: &recipient,
+            taken: &self.taken,
+        }
+        .serialize(serializer)
+    }
 }
 
 /// How a live conversation took a message the daemon handed it as it was

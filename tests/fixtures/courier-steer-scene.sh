@@ -207,7 +207,7 @@ trap 'rm -f "$config/fixture-run-once"; touch "$config/fixture-release.steered" 
 # when they are idle", matched on fragments the reader keeps together, as it
 # splits a line where it likes.
 if [ "$SIDE" = after ] && [ -n "${COURIER_SCENE_QUEUE_SECONDS:-}" ]; then
-    steered='next step|their next|Handed to'
+    steered='next step|Handed to|arrives at'
     prompted='their next|next turn'
 elif [ "$SIDE" = after ]; then
     steered='into the|the turn|working on'

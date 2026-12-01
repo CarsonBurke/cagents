@@ -764,6 +764,45 @@ mod tests {
         assert_eq!(delivery_lines(&handed), sent_line(&handed.delivery, None));
         assert!(delivery_json(&handed)["notice"].is_null());
 
+        // A CLI from before protocol 261 tells how the conversation took the
+        // message by the message's state and the recipient's, which the
+        // daemon sends it so, whatever the listing said.
+        {
+            use cagents::agent::ActivityState;
+            use cagents::agent_execution::mailbox::{State, Taken};
+            use cagents::terminal_ipc::{CONVERSATION_TAKING, decoding_from, encoding_for};
+            for (taken, arrival) in [
+                (Taken::Steered, Arrival::Steered),
+                (Taken::NextStep, Arrival::Steered),
+                (Taken::Prompted, Arrival::Prompted),
+                (Taken::Unconfirmed, Arrival::WhenIdle),
+            ] {
+                let mut delivery = handed.delivery.clone();
+                delivery.sent.message.state = State::Delivered;
+                delivery.recipient.as_mut().unwrap().session.state = match taken {
+                    Taken::Prompted => ActivityState::Working,
+                    _ => ActivityState::Idle,
+                };
+                delivery.taken = Some(taken);
+                let older = CONVERSATION_TAKING - 1;
+                let sent = encoding_for(older, || postcard::to_stdvec(&delivery)).unwrap();
+                let read: Delivery = decoding_from(older, || postcard::from_bytes(&sent)).unwrap();
+                assert_eq!(read.taken, None);
+                let state = read.recipient.as_ref().map(|member| member.session.state);
+                assert_eq!(
+                    Arrival::of(&read.sent, None, state, read.taken),
+                    arrival,
+                    "{taken:?}"
+                );
+                // A current CLI reads it as it is.
+                let sent =
+                    encoding_for(CONVERSATION_TAKING, || postcard::to_stdvec(&delivery)).unwrap();
+                let read: Delivery =
+                    decoding_from(CONVERSATION_TAKING, || postcard::from_bytes(&sent)).unwrap();
+                assert_eq!(read, delivery);
+            }
+        }
+
         handed.delivery.sent.reach = Reach::Offline;
         handed.delivery.sent.message.to.title = None;
         handed.delivery.recipient.as_mut().unwrap().exited = true;

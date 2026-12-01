@@ -1870,6 +1870,7 @@ impl Handle {
                 Delivered::Answering {
                     session,
                     entry: chat::runtime::CourierEntry::Steer,
+                    written: true,
                 } => Some((session, Taken::NextStep)),
                 Delivered::Answering { session, .. } | Delivered::Unconfirmed { session } => {
                     Some((session, Taken::Unconfirmed))
@@ -1987,22 +1988,28 @@ impl Handle {
             now,
             chat.handle.accepts_mailbox_evidence(),
         )?;
-        Ok(
-            match self.hand_over(&messages, chat.id, &chat.handle, entry, waits)? {
-                HandOver::Given => Delivered::Given {
-                    session: chat.id,
-                    entry,
-                },
-                HandOver::Answering => Delivered::Answering {
-                    session: chat.id,
-                    entry,
-                },
-                HandOver::Unconfirmed => Delivered::Unconfirmed { session: chat.id },
-                HandOver::Taken => Delivered::Taken,
-                HandOver::Waits => Delivered::Elsewhere,
-                HandOver::Retry => Delivered::Failed,
+        let (handed, claimed) =
+            self.hand_over(&messages, message.id, chat.id, &chat.handle, entry, waits)?;
+        Ok(match handed {
+            // What this hand-over gave did not include the message: a
+            // pass claimed it first, or the batch had no room for it.
+            HandOver::Given | HandOver::Answering { .. } | HandOver::Unconfirmed if !claimed => {
+                Delivered::Taken
+            }
+            HandOver::Given => Delivered::Given {
+                session: chat.id,
+                entry,
             },
-        )
+            HandOver::Answering { written } => Delivered::Answering {
+                session: chat.id,
+                entry,
+                written,
+            },
+            HandOver::Unconfirmed => Delivered::Unconfirmed { session: chat.id },
+            HandOver::Taken => Delivered::Taken,
+            HandOver::Waits => Delivered::Elsewhere,
+            HandOver::Retry => Delivered::Failed,
+        })
     }
 
     /// Until when, in milliseconds since the epoch, `session`, idle while a
@@ -2069,23 +2076,25 @@ impl Handle {
     /// delivered: a message reaches a conversation at most once. Each message
     /// settles on its own, as its recipient reading it would settle it.
     ///
-    /// A steer's provider says whether it took the messages only once it has
-    /// them, or, for Claude Code, once it starts them, which can take long.
-    /// Past what `waits` allows, the messages stay delivered,
+    /// A provider says whether it took a steer only once it has it, which a
+    /// stalled one can take long to do. Past what `waits` allows, the messages stay delivered,
     /// [`HandOver::Answering`], and the answer is taken when it comes: one
     /// refusing them releases the claim then.
     ///
     /// A refusal is [`HandOver::Retry`] when the courier must try again on
     /// its own: the conversation refused the messages yet still looks as if
     /// it takes them as `entry` says, so no edge will report it free.
+    ///
+    /// Also says whether this hand-over claimed `subject`, one of `messages`.
     fn hand_over(
         &self,
         messages: &[Message],
+        subject: MessageId,
         session: TerminalId,
         handle: &chat::runtime::Handle,
         entry: chat::runtime::CourierEntry,
         waits: Waits,
-    ) -> Result<HandOver, String> {
+    ) -> Result<(HandOver, bool), String> {
         let registry = &self.0.registry;
         let now = super::now();
         let ids: Vec<MessageId> = messages.iter().map(|message| message.id).collect();
@@ -2095,8 +2104,9 @@ impl Handle {
             .deliver_messages(&ids, session, now)?;
         // Another pass, or a sender's own hand-over, claimed them first.
         if claimed.is_empty() {
-            return Ok(HandOver::Taken);
+            return Ok((HandOver::Taken, false));
         }
+        let subject = claimed.contains(&subject);
         let given = messages
             .iter()
             .filter(|message| claimed.contains(&message.id));
@@ -2133,13 +2143,15 @@ impl Handle {
                 work.finish(!matches!(rejection, Rejection::Refused(_)));
                 return answered(Err(rejection), &self.0.registry, &claimed, session, || {
                     refusal_waits(handle, entry)
-                });
+                })
+                .map(|handed| (handed, subject));
             }
         };
         // What handing it over took counts toward the wait.
         let Some(outcome) = answer.within(wait.saturating_sub(began.elapsed())) else {
+            let written = answer.written();
             self.answer_later(answer, work, claimed, session, entry, recorded);
-            return Ok(HandOver::Answering);
+            return Ok((HandOver::Answering { written }, subject));
         };
         work.finish(!matches!(outcome, Err(Rejection::Refused(_))));
         if matches!(outcome, Err(Rejection::Refused(_)))
@@ -2150,6 +2162,7 @@ impl Handle {
         answered(outcome, &self.0.registry, &claimed, session, || {
             refusal_waits(handle, entry)
         })
+        .map(|handed| (handed, subject))
     }
 
     /// Takes the answer to a hand-over the courier stopped waiting for when it
@@ -2288,8 +2301,9 @@ enum HandOver {
     /// them, so they stay delivered.
     Unconfirmed,
     /// The conversation has them, and has yet to say whether it took them.
-    /// They stay delivered unless it refuses them.
-    Answering,
+    /// They stay delivered unless it refuses them. `written` when it gave
+    /// them to its provider, rather than having yet to reach them.
+    Answering { written: bool },
     /// Something else claimed them first.
     Taken,
     /// The conversation refused them; an edge reports when it may take them.
@@ -2307,10 +2321,11 @@ enum Delivered {
         entry: chat::runtime::CourierEntry,
     },
     /// That conversation has it, as `entry` says, and has yet to say whether
-    /// it took it.
+    /// it took it; `written` as in [`HandOver::Answering`].
     Answering {
         session: TerminalId,
         entry: chat::runtime::CourierEntry,
+        written: bool,
     },
     /// That conversation did not say whether it took it.
     Unconfirmed { session: TerminalId },
@@ -2629,13 +2644,16 @@ mod tests {
             }
         }
         let delivery = Delivery(Some(std::thread::spawn(move || {
-            delivery_courier.hand_over(
-                std::slice::from_ref(&delivery_message),
-                session,
-                &delivery_handle,
-                chat::runtime::CourierEntry::Prompt,
-                Waits::PASS,
-            )
+            delivery_courier
+                .hand_over(
+                    std::slice::from_ref(&delivery_message),
+                    delivery_message.id,
+                    session,
+                    &delivery_handle,
+                    chat::runtime::CourierEntry::Prompt,
+                    Waits::PASS,
+                )
+                .map(|(handed, _)| handed)
         })));
         actor.wait_for_queued_prompt();
         assert_eq!(
@@ -2664,6 +2682,7 @@ mod tests {
         courier
             .hand_over(
                 std::slice::from_ref(&message),
+                message.id,
                 session,
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
@@ -2681,6 +2700,7 @@ mod tests {
         courier
             .hand_over(
                 std::slice::from_ref(&message),
+                message.id,
                 session,
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
@@ -2695,6 +2715,7 @@ mod tests {
         courier
             .hand_over(
                 std::slice::from_ref(&message),
+                message.id,
                 session,
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
@@ -2753,6 +2774,7 @@ mod tests {
         courier
             .hand_over(
                 std::slice::from_ref(&message),
+                message.id,
                 session,
                 &actor.handle,
                 chat::runtime::CourierEntry::Prompt,
@@ -2773,6 +2795,7 @@ mod tests {
         courier
             .hand_over(
                 std::slice::from_ref(&message),
+                message.id,
                 session,
                 &successor.handle,
                 chat::runtime::CourierEntry::Prompt,
@@ -2851,6 +2874,7 @@ mod tests {
             let delivery = std::thread::spawn(move || {
                 delivery_courier.hand_over(
                     std::slice::from_ref(&delivery_message),
+                    delivery_message.id,
                     session,
                     &delivery_actor,
                     chat::runtime::CourierEntry::Prompt,
@@ -2874,6 +2898,7 @@ mod tests {
                 let retry = std::thread::spawn(move || {
                     retry_courier.hand_over(
                         std::slice::from_ref(&retry_message),
+                        retry_message.id,
                         session,
                         &retry_actor,
                         chat::runtime::CourierEntry::Prompt,
@@ -2898,6 +2923,7 @@ mod tests {
                 courier
                     .hand_over(
                         std::slice::from_ref(&message),
+                        message.id,
                         session,
                         &actor,
                         chat::runtime::CourierEntry::Prompt,
@@ -3760,6 +3786,25 @@ mod tests {
         );
     }
 
+    /// What `cagents send` tells the sender of `message` when `hand_now`
+    /// answers `handed`.
+    fn told(message: &Message, handed: Option<(TerminalId, Taken)>) -> &'static str {
+        let mut delivery = Delivery {
+            sent: Sent {
+                message: message.clone(),
+                reach: Reach::Conversation,
+            },
+            recipient: None,
+            taken: None,
+        };
+        if let Some((session, taken)) = handed {
+            handed_now(&mut delivery, &[], session, taken);
+        }
+        arrival_phrase(said(&delivery))
+    }
+
+    const HANDED: &str = "handed to that conversation, which has yet to confirm it; it is given only once, so there is no need to send it again";
+
     /// What a sent line says of how `delivery` arrived.
     fn said(delivery: &Delivery) -> Arrival {
         Arrival::of(
@@ -3784,20 +3829,15 @@ mod tests {
         let message = fixture.messages[0].clone();
         let started = Instant::now();
         let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
-        assert!(started.elapsed() < ANSWER_WAIT, "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < SENDING_WAIT + Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
         assert_eq!(handed, Some((fixture.session, Taken::NextStep)));
         assert_eq!(fixture.states(), fixture.all(State::Delivered));
-        let mut delivery = Delivery {
-            sent: Sent {
-                message: message.clone(),
-                reach: Reach::Conversation,
-            },
-            recipient: None,
-            taken: None,
-        };
-        handed_now(&mut delivery, &[], fixture.session, Taken::NextStep);
         assert_eq!(
-            arrival_phrase(said(&delivery)),
+            told(&message, handed),
             "handed to that conversation; it arrives at the next step of the turn it is working on"
         );
         // It takes it at last, once.
@@ -3818,11 +3858,27 @@ mod tests {
             .unwrap()
             .deliver_messages(&[message.id], fixture.session, super::super::now())
             .unwrap();
-        assert_eq!(
-            fixture.courier.hand_now(&fixture.host, &message).unwrap(),
-            Some((fixture.session, Taken::Unconfirmed))
-        );
+        let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+        assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
+        assert_eq!(told(&message, handed), HANDED);
         assert_eq!(fixture.actor.prompt_count(), 0);
+        fixture.actor.close();
+
+        // Nor is it told the conversation took it when its own hand-over
+        // gave only another message waiting with it, which the pass left.
+        let mut fixture = Delivering::new(&["Raced", "Left"]);
+        let message = fixture.messages[0].clone();
+        fixture
+            .registry
+            .lock()
+            .unwrap()
+            .deliver_messages(&[message.id], fixture.session, super::super::now())
+            .unwrap();
+        let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+        assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
+        assert_eq!(told(&message, handed), HANDED);
+        assert_eq!(fixture.actor.prompt_count(), 1);
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
         fixture.actor.close();
     }
 
@@ -3842,9 +3898,11 @@ mod tests {
                 clients: BTreeSet::new(),
             },
         );
+        let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+        assert_eq!(handed, None);
         assert_eq!(
-            fixture.courier.hand_now(&fixture.host, &message).unwrap(),
-            None
+            told(&message, handed),
+            "it arrives as soon as that conversation is idle"
         );
         assert_eq!(fixture.actor.prompt_count(), 0);
         assert_eq!(fixture.states(), fixture.all(State::Pending));
@@ -3869,10 +3927,9 @@ mod tests {
             crate::chat::runtime::courier_tests::RequestRaceFixture::with_input_failure(true),
         );
         let message = fixture.messages[0].clone();
-        assert_eq!(
-            fixture.courier.hand_now(&fixture.host, &message).unwrap(),
-            Some((fixture.session, Taken::Unconfirmed))
-        );
+        let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+        assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
+        assert_eq!(told(&message, handed), HANDED);
         assert_eq!(fixture.actor.prompt_count(), 1);
         assert_eq!(fixture.states(), fixture.all(State::Delivered));
         fixture.actor.close();
@@ -3901,12 +3958,14 @@ mod tests {
                     .courier
                     .hand_over(
                         &fixture.messages,
+                        fixture.messages[0].id,
                         fixture.session,
                         &fixture.actor.handle,
                         chat::runtime::CourierEntry::Prompt,
                         Waits::PASS,
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .0,
                 HandOver::Waits
             ),
             "the turn for the person's queue ends in a wake; no retry is needed"

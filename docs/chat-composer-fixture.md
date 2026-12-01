@@ -378,6 +378,14 @@ anything: the number of seconds on the file's first line, such as `1.5`, or
 starting state, or to check what the app does when a prompt is sent before
 the provider answers.
 
+To have the provider acknowledge a message sent during a turn late, as a
+stalled one does, write seconds, such as `12`, to
+`home/.claude/fixture-queue-seconds`. The provider then says it queued each
+such message only that long after it arrives, reading nothing meanwhile.
+Anything else makes it exit with status 2. The courier scene's
+`COURIER_SCENE_QUEUE_SECONDS` uses this to show a sender's receipt for a
+steer it stopped waiting for.
+
 To have the first turn finish by itself, as real work does, write a whole
 number of seconds, such as `8`, to `home/.claude/fixture-first-turn-seconds`.
 The first turn then stays busy that long, unless it is interrupted first, and

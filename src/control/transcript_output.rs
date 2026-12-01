@@ -214,7 +214,9 @@ pub fn arrival_phrase(arrival: Arrival) -> &'static str {
         Arrival::NextStep => {
             "handed to that conversation; it arrives at the next step of the turn it is working on"
         }
-        Arrival::Handed => "handed to that conversation, which has yet to confirm it",
+        Arrival::Handed => {
+            "handed to that conversation, which has yet to confirm it; it is given only once, so there is no need to send it again"
+        }
         Arrival::Inbox => "that session runs in a terminal and reads it with `cagents inbox`",
         Arrival::NextSession => "no session of it runs now; the next one to start receives it",
         Arrival::Started => "that agent started a run with it now",

@@ -306,18 +306,36 @@ impl Rejection {
 /// A conversation's answer to the courier's prompt. A steer's provider can
 /// give it after the courier has stopped waiting, so the courier may take it
 /// later instead.
-pub struct CourierAnswer(delivery::Reply);
+pub struct CourierAnswer {
+    reply: delivery::Reply,
+    written: bool,
+}
 
 impl CourierAnswer {
     fn answered(outcome: Result<(), Rejection>) -> Self {
         let (reply, answer) = crossbeam_channel::bounded(1);
         let _ = reply.send(outcome);
-        Self(answer)
+        Self {
+            reply: answer,
+            written: true,
+        }
+    }
+
+    /// An answer still to come, from a conversation that has `written` the
+    /// prompt to its provider or has yet to reach it.
+    pub(crate) fn pending(reply: delivery::Reply, written: bool) -> Self {
+        Self { reply, written }
+    }
+
+    /// Whether the conversation gave the prompt to its provider, which has
+    /// yet to answer, rather than having yet to reach it.
+    pub fn written(&self) -> bool {
+        self.written
     }
 
     /// The answer, if it comes within `wait`.
     pub fn within(&self, wait: Duration) -> Option<Result<(), Rejection>> {
-        match self.0.recv_timeout(wait) {
+        match self.reply.recv_timeout(wait) {
             Ok(outcome) => Some(outcome),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Some(Err(unanswered())),
@@ -327,7 +345,7 @@ impl CourierAnswer {
     /// The answer, however long it takes. A conversation that goes without
     /// giving one may still have taken the prompt.
     pub fn wait(self) -> Result<(), Rejection> {
-        self.0.recv().unwrap_or_else(|_| Err(unanswered()))
+        self.reply.recv().unwrap_or_else(|_| Err(unanswered()))
     }
 }
 
@@ -1445,9 +1463,9 @@ impl LocalHandle {
             recv(reply) -> outcome => Ok(CourierAnswer::answered(
                 outcome.unwrap_or_else(|_| Err(unacknowledged_command())),
             )),
-            recv(deferred) -> _ => Ok(CourierAnswer(reply)),
+            recv(deferred) -> _ => Ok(CourierAnswer::pending(reply, true)),
             // A prompt the actor has yet to reach still gets its answer.
-            default(wait) => Ok(CourierAnswer(reply)),
+            default(wait) => Ok(CourierAnswer::pending(reply, false)),
         }
     }
 
