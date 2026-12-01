@@ -26,6 +26,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from fixture_home import require_fixture_home
+import rehearse_update_carried as carried
 import rehearse_update_queued as queued
 
 
@@ -280,7 +281,8 @@ REVIEW_START = re.compile(r'^Update cagents \S+ -> \S+$')
 REVIEW_INTERRUPTS = re.compile(r'^  Interrupted and resumed \(\d+\)')
 REVIEW_CHANGED = 'Update review changed:'
 # What a changed review says of an agent it will interrupt (src/update/review.rs).
-INTERRUPT_DETAIL = re.compile(r'^its current turn (?:will be interrupted|is interrupted|stops|and \d+ background tasks? stop)')
+INTERRUPT_DETAIL = re.compile(r'^its current turn (?:will be interrupted|is interrupted|stops'
+                              r'|and (?:its )?(?:\d+ )?background tasks?\b.*\bstop)')
 # The ordinary review's question. Enter confirms it, as y and yes do
 # (review_answer in src/update.rs); the stop list's [y/N] is another question.
 REVIEW_YES = re.compile(r"^\[rehearsal prompt='[^']*\[Y/n\]' answer='(?:|[yY]|[yY][eE][sS])'\]$")
@@ -2137,7 +2139,32 @@ class Rehearsal:
             capture('input-failed')
             raise
 
-    def hold_modifier(self):
+    def verify_carried(self, args):
+        """What the update carried on from busy work (rehearse_update_carried)."""
+        evidence = {}
+        logs = sorted((self.root/'logs').glob('update-*.log'))
+        if args.expect_continued_run:
+            confirmed, _ = queued.phase_times(self.update_phases)
+            evidence['continued_run'], errors = carried.verify_continued_run(self, confirmed)
+            self.errors += errors
+        if args.background_agents:
+            evidence['background_agents'], errors = carried.verify_background_agents(self, logs)
+            self.errors += errors
+        if args.held_tui:
+            # The screen shows vi's tilde lines only while vi runs: it clears
+            # them when it exits. Reading it attaches briefly, which marks the
+            # terminal viewed; the hold is in the window's view, not here.
+            held = json.loads((self.root/'held-modifier.json').read_text())['opened'][0]['terminal_id']
+            code, screen = self.cli('--no-start','terminal','snapshot',held,check=False)
+            running = not code and carried.held_tui_running(carried.strings(screen))
+            evidence['held_tui'] = {'terminal': held, 'exit': code, 'running': running}
+            if not running:
+                self.errors.append(f'the idle terminal {held} holding a modifier is not running vi after the update')
+        if evidence:
+            (self.root/'records/after/carried.json').write_text(json.dumps(evidence,indent=2,sort_keys=True)+'\n')
+            self.notes.append('carried work: '+json.dumps(evidence,sort_keys=True)[:1500])
+
+    def hold_modifier(self, *, tui=False):
         """Leave an idle terminal holding modifiers its view never released (#5564).
 
         The New terminal shortcut opens a terminal and focuses it. Pressed
@@ -2166,6 +2193,18 @@ class Rehearsal:
                 time.sleep(.2)
             evidence['opened'].append(opened[0])
         held = evidence['opened'][0]['terminal_id']
+        if tui:
+            # Written by the daemon, not typed in a view, so the hold stays.
+            self.cli('--no-start','terminal','write',held,carried.HELD_TUI)
+            deadline = time.monotonic()+30
+            while True:
+                _, screen = self.cli('--no-start','terminal','snapshot',held,check=False)
+                if carried.held_tui_running(carried.strings(screen)):
+                    break
+                if time.monotonic()>=deadline:
+                    raise RuntimeError('vi did not start in the terminal holding a modifier')
+                time.sleep(.5)
+            evidence['tui'] = carried.HELD_TUI.strip()
         _, evidence['held_terminal'] = self.cli('--no-start','terminal','show',held,check=False)
         self.call('shot','held-modifier',timeout=45,check=False)
         (self.root/'held-modifier.json').write_text(json.dumps(evidence,indent=2,sort_keys=True)+'\n')
@@ -2382,6 +2421,18 @@ class Rehearsal:
             if not queued.starts(queued.turn_log(self.root),'Seeded alpha chat'):
                 self.errors.append('chat-alpha never started its first turn, so its turn length is unconfirmed')
             (self.root/queued.TURN_SECONDS).unlink(missing_ok=True)
+        if getattr(args,'background_agents',False):
+            # Only chat-subagents starts background agents: its provider read
+            # the switch when it started. Its first turn stays busy.
+            (self.root/carried.SUBAGENTS).write_text('')
+            seed('subagents-chat', ['agent','spawn','--provider','claude','--surface','chat','--name',carried.SUBAGENT_CHAT,
+                                    carried.SUBAGENT_PROMPT], 'beta')
+            deadline = time.monotonic()+30
+            while not queued.starts(queued.turn_log(self.root),carried.SUBAGENT_PROMPT) and time.monotonic()<deadline:
+                time.sleep(.1)
+            if not queued.starts(queued.turn_log(self.root),carried.SUBAGENT_PROMPT):
+                self.errors.append(f'{carried.SUBAGENT_CHAT} never started its first turn, so its background agents are unconfirmed')
+            (self.root/carried.SUBAGENTS).unlink(missing_ok=True)
         if not args.no_console:
             seed('console', ['agent','spawn','--provider','claude','--surface','terminal','--name','console-alpha','Seeded console'], 'alpha')
         ended_chat = None
@@ -2692,7 +2743,7 @@ class Rehearsal:
                 self.call('launch','empty')
                 self.wait_windows(['main','second','empty'])
             if args.hold_modifier:
-                self.hold_modifier()
+                self.hold_modifier(tui=args.held_tui)
             baseline_chats = self.capture_chats('before',source_version=args.old_version)
             self.capture_console('before')
             code, _ = self.call('record','before',timeout=150,check=False)
@@ -2815,6 +2866,7 @@ class Rehearsal:
                                        wait_for_idle='--wait-for-idle' in args.upgrade_arg,
                                        update_logs=sorted((self.root/'logs').glob('update-*.log')))
                 self.queued_summary = queued.summary(result)
+            self.verify_carried(args)
             _, transcript_errors = queued.verify_transcripts(self.root,transcripts,self.root/'records/after/transcripts.json')
             self.errors += transcript_errors
             self.notes.append(f'{len(transcripts)} Claude transcripts saved before the update; '
@@ -2973,6 +3025,8 @@ def seed_options(parser):
                         help='approximate size of each replayed message (default 1536)')
     parser.add_argument('--queue-behind',type=int,default=0,metavar='N',
                         help=f'queue N prompts, and one message after the first, behind {queued.AGENT}\'s running turn; after the update each must run once, in order, on NEW')
+    parser.add_argument('--background-agents',action='store_true',
+                        help=f'also open {carried.SUBAGENT_CHAT}, a Claude chat whose busy first turn starts two background agents (#5571)')
     parser.add_argument('--turn-seconds',type=int,default=0,metavar='SECONDS',
                         help=f'each turn {queued.AGENT} starts, the first included, ends by itself after SECONDS unless interrupted')
 
@@ -2986,7 +3040,8 @@ def seed_flags(args):
     if args.scale_chats:
         flags += ['--scale-chats',str(args.scale_chats),'--scale-entries',str(args.scale_entries),
                   '--scale-bytes',str(args.scale_bytes)]
-    for flag in ('no_codex','no_console','no_child','ignore_term','no_init','exit_mid_turn','uncarryable','unreachable','ended_provider'):
+    for flag in ('no_codex','no_console','no_child','ignore_term','no_init','exit_mid_turn','uncarryable','unreachable','ended_provider',
+                 'background_agents'):
         if getattr(args,flag):
             flags.append('--'+flag.replace('_','-'))
     return flags
@@ -3033,6 +3088,10 @@ def main():
     run.add_argument('--codex-never-confirm-close',action='store_true',help='offline peer retains its connection to force Prepared recovery')
     run.add_argument('--send-while-draining',action='store_true',help=f'with --queue-behind, send {queued.AGENT} one more prompt once the confirmed update waits for turns to finish; it must wait for NEW')
     run.add_argument('--hold-modifier',action='store_true',help='press the New terminal shortcut in a new focused terminal, so it never sees that modifier released (#5564)')
+    run.add_argument('--held-tui',action='store_true',help='with --hold-modifier, run vi in the terminal holding the modifier: an idle, unviewed TUI (#5564)')
+    run.add_argument('--expect-continued-run',action='store_true',
+                     help=f'require the run of {carried.CODEX_AGENT} the update stopped to carry on and succeed as the same run '
+                          '(#5571); needs a --codex-pause that outlasts the update prompt, such as 90')
     seed_options(run)
     seed_options(commands.add_parser('seed'))
     wait=commands.add_parser('wait')
@@ -3070,6 +3129,12 @@ def main():
     if args.command == 'run' and args.queue_behind and not args.turn_seconds:
         parser.error('--queue-behind needs --turn-seconds: the update carries the Claude chat, running turn '
                      'and all, so its queue moves only once that turn ends by itself')
+    if args.command == 'run' and args.held_tui and not args.hold_modifier:
+        parser.error('--held-tui runs vi in the terminal --hold-modifier leaves holding a modifier')
+    if args.command == 'run' and args.expect_continued_run and args.no_codex:
+        parser.error('--expect-continued-run checks the seeded Codex agent')
+    if args.command == 'run' and args.expect_continued_run and '--wait-for-idle' in args.upgrade_arg:
+        parser.error('--expect-continued-run needs an update that stops the Codex turn, not --wait-for-idle')
     if args.command == 'run' and args.send_while_draining and not args.queue_behind:
         parser.error('--send-while-draining sends to the agent --queue-behind queues for')
     if args.command in ('run','seed') and (args.scale_chats < 0 or args.scale_entries < 0 or args.scale_bytes < 0):

@@ -3459,6 +3459,28 @@ down, then loses focus to the second before they come up, so its view never
 releases them (#5564). `held-modifier.json` names both terminals. The CLI
 cannot show whether the hold took: an OLD without the fix refuses the update
 with "Terminal input or control is still pending".
+Add `--held-tui` to also start `vi` in that terminal with `terminal write`,
+which leaves the hold in place. The result is an idle, unviewed TUI holding a
+modifier. The update must not refuse for it, and `vi` must still be running
+there afterwards.
+
+`--expect-continued-run` requires the seeded Codex agent's run, which the
+update stops (#5571), to carry on as the same run. Its run must end Succeeded,
+and its conversation must start a new turn after confirmation, before the run
+ends. The Codex turn must still be running when you confirm, so pair this
+option with a long `--codex-pause` such as 90, and don't use `--wait-for-idle`.
+
+`--background-agents` also seeds `chat-subagents`. It is a Claude chat whose
+busy first turn starts two background agents: the fake's `fixture-subagents`
+switch is present only while that chat's provider starts. No update output may
+refuse its background agents or a pending terminal. The review must do one of
+two things:
+- Name the chat. If the update interrupts the chat's turn, the review must
+  have said so.
+- Carry the chat on. The review counts it under Keep running, its turn is not
+  interrupted, and the same run is still running after the update.
+
+All three options record what they found in `records/after/carried.json`.
 
 Use `--codex-pause 90` to keep the offline Codex turn active at the update
 prompt. `--codex-never-confirm-interrupt` acknowledges interruption without a

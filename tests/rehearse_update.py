@@ -4029,5 +4029,87 @@ time.sleep(float(hold))
             self.assertFalse(records.WindowCloseMonitor.diagnostics_unlocked(lock))
 
 
+class CarriedWork(unittest.TestCase):
+    """What an update carries on from busy work."""
+
+    def setUp(self):
+        import rehearse_update_carried as carried
+        self.carried = carried
+
+    def test_a_stopped_run_must_carry_on_as_itself(self):
+        events = [{"event": "request", "method": "turn/interrupt", "parent": True, "time": 12},
+                  {"event": "request", "method": "turn/start", "parent": True, "time": 5},
+                  {"event": "request", "method": "turn/start", "parent": False, "time": 30}]
+        _, errors = self.carried.continuation("run", "Cancelled", events, 10)
+        text = "\n".join(errors)
+        self.assertIn("ended Cancelled", text)
+        self.assertIn("started no turn after", text)
+        events.append({"event": "request", "method": "turn/start", "parent": True, "time": 31})
+        # Settled as the update stopped it, its continuation under another run.
+        _, errors = self.carried.continuation("run", "Succeeded", events, 10, 12)
+        self.assertIn("not after the turn that continued it", "\n".join(errors))
+        evidence, errors = self.carried.continuation("run", "Succeeded", events, 10, 40)
+        self.assertEqual(errors, [])
+        self.assertEqual((evidence["interrupted_at"], evidence["turns_started_after_confirmation"]), ([12], [31]))
+        _, errors = self.carried.continuation(None, None, events, 10)
+        self.assertIn("case-invalid", "\n".join(errors))
+
+    def test_background_agents_need_a_review_line_and_no_late_refusal(self):
+        started = {"event": "started", "pid": 4, "prompts": ["Seeded subagents chat"], "time": 1}
+        carried_on = ("  Keep running (2)        1 terminal, 1 agent; work continues\n"
+                      "    chat-subagents · Seeded subagents chat · beta: keeps working\nUpdate now? [Y/n]\n")
+        evidence, errors = self.carried.background_review(carried_on, [started], ("run", "Running"), ("run", "Running"))
+        self.assertEqual(errors, [])
+        self.assertEqual(evidence["review_lines"], ["chat-subagents · Seeded subagents chat · beta: keeps working"])
+        # Saying it keeps working proves nothing once its run is gone.
+        _, errors = self.carried.background_review(carried_on, [started], ("run", "Running"), ("run", "Failed"))
+        self.assertIn("neither carried", "\n".join(errors))
+        waits = "    chat-subagents · beta: finishing its turn; the update waits for its background task\n"
+        self.assertEqual(self.carried.background_review(waits, [started])[1], [])
+        interrupted = [started, {"event": "interrupted", "pid": 4, "time": 9}]
+        _, errors = self.carried.background_review(carried_on, interrupted)
+        self.assertIn("did not say it would stop", "\n".join(errors))
+        stops = ("    chat-subagents · Seeded subagents chat · beta: its current turn and its 2 background tasks "
+                 "(\u201cMap the submission pipeline\u201d and \u201cPlan a retry that fits the time limit\u201d) stop\n")
+        evidence, errors = self.carried.background_review(stops, interrupted)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(evidence["tasks_named"]), 2)
+        refused = carried_on + "This source cannot safely interrupt this conversation without also stopping...\n"
+        self.assertIn("the update refused", "\n".join(self.carried.background_review(refused, [started])[1]))
+        self.assertIn("never named", "\n".join(self.carried.background_review("", [started])[1]))
+        self.assertIn("case-invalid", "\n".join(self.carried.background_review(carried_on, [])[1]))
+
+    def test_a_carried_chat_may_be_counted_rather_than_named(self):
+        started = {"event": "started", "pid": 4, "prompts": ["Seeded subagents chat"], "time": 1}
+        counted = "  Keep running (9)        4 terminals, 5 agents; work continues\nUpdate now? [Y/n]\n"
+        evidence, errors = self.carried.background_review(counted, [started], ("run", "Running"), ("run", "Running"))
+        self.assertEqual(errors, [])
+        self.assertTrue(evidence["carried_on"])
+        for after in (("run", "Cancelled"), ("other", "Running"), None):
+            _, errors = self.carried.background_review(counted, [started], ("run", "Running"), after)
+            self.assertIn("neither carried", "\n".join(errors))
+        _, errors = self.carried.background_review("Update now? [Y/n]\n", [started], ("run", "Running"),
+                                                   ("run", "Running"))
+        self.assertIn("never named", "\n".join(errors))
+        interrupted = [started, {"event": "interrupted", "pid": 4, "time": 9}]
+        _, errors = self.carried.background_review(counted, interrupted, ("run", "Running"), ("run", "Running"))
+        self.assertIn("did not say it would stop", "\n".join(errors))
+
+    def test_vi_is_told_by_its_tilde_lines(self):
+        screen = {"data": {"snapshot": {"text": "\n~\n~\n~\n\"x\" [New]"}}}
+        self.assertTrue(self.carried.held_tui_running(self.carried.strings(screen)))
+        self.assertFalse(self.carried.held_tui_running("marvin@fw16 ~> \n~/src>\n"))
+
+    def test_consent_reads_a_changed_review_of_an_agent_that_carries_on(self):
+        from rehearse_update_run import interruptions_consented
+        changed = ("Update cagents 0.2.7 -> 0.2.8\nUpdate review changed:\n"
+                   "  codex-alpha · Codex rehearsal · alpha: its current turn is interrupted. Updating stops this agent\u2019s "
+                   "current turn; after the update it carries on from where it stopped, where its conversation can\n"
+                   "  chat-subagents · beta: its current turn and its 2 background tasks (\u201cA\u201d and \u201cB\u201d) stop; "
+                   "background work will not resume automatically\n"
+                   "[rehearsal prompt='Update now? [Y/n]' answer='']\n")
+        self.assertEqual(list(interruptions_consented(changed)), ["chat-subagents", "codex-alpha"])
+
+
 if __name__ == "__main__":
     unittest.main()
