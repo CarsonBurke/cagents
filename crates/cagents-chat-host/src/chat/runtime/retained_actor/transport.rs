@@ -2319,11 +2319,12 @@ impl RemoteActor {
         // Preserve the exact identity and envelope before crossing the socket.
         // An ambiguous write keeps the receipt pending and fences new input
         // until the metadata pump observes, retransmits or settles it.
-        let answered = self.answer::<InputReceipt>("input", json!([identity, payload]));
-        unwinding.identity = None;
-        let refusal = match answered {
+        let refusal = match self.answer::<InputReceipt>("input", json!([identity, payload])) {
             Ok(Ok(receipt)) => {
+                // Should applying the receipt unwind before it settles the
+                // input, the helper answers its resend with the same receipt.
                 self.apply_receipts(&[receipt]);
+                unwinding.identity = None;
                 return response;
             }
             Ok(Err(refusal)) => {
@@ -2343,6 +2344,7 @@ impl RemoteActor {
                 None
             }
         };
+        unwinding.identity = None;
         self.await_retransmission(&identity, refusal);
         response
     }
