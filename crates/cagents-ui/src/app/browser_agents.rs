@@ -87,11 +87,12 @@ pub(super) struct State {
     /// reload or an address, will arrive, which ends that code.
     #[cfg(feature = "integrated-browser")]
     lingering: HashMap<BrowserId, Option<DocumentArrival>>,
-    /// Agent pages the window saw leave their agent's control, whether or
-    /// not they warn now: going back or forward in one may bring back a
-    /// document the agent's code still runs in, from the browser's cache.
+    /// Pages taken from their agent that no longer warn: the span of their
+    /// history, first and last entry, that the person loaded since. Going
+    /// back or forward outside it may bring back a document the agent's code
+    /// still runs in, from the browser's cache, so the page warns again.
     #[cfg(feature = "integrated-browser")]
-    taken: HashSet<BrowserId>,
+    clean: HashMap<BrowserId, (usize, usize)>,
     /// Whose browser sessions the window knows for certain, from this run's
     /// model or a record an earlier run saved.
     #[cfg(feature = "integrated-browser")]
@@ -1338,28 +1339,13 @@ impl Cagents {
             match agent.control {
                 BrowserControl::Agent => {
                     state.lingering.remove(&agent.browser);
-                    state.taken.remove(&agent.browser);
+                    state.clean.remove(&agent.browser);
                 }
                 BrowserControl::Person | BrowserControl::Ended if was_driven => {
                     state.lingering.entry(agent.browser).or_insert(None);
-                    state.taken.insert(agent.browser);
+                    state.clean.remove(&agent.browser);
                 }
                 BrowserControl::Person | BrowserControl::Ended => {}
-            }
-        }
-        // A page opens as the person's only as a popup of a page the person
-        // has. One that opens beside a page that warns may be the warning
-        // page's, whose code can reach into it, so it warns too.
-        let warning: HashSet<Lineage> = agents
-            .iter()
-            .filter(|agent| state.lingering.contains_key(&agent.browser))
-            .map(|agent| agent.lineage)
-            .collect();
-        for agent in agents {
-            let new = !seen.iter().any(|before| before.browser == agent.browser);
-            if new && agent.control != BrowserControl::Agent && warning.contains(&agent.lineage) {
-                state.lingering.entry(agent.browser).or_insert(None);
-                state.taken.insert(agent.browser);
             }
         }
         let open: HashSet<BrowserId> = self
@@ -1376,18 +1362,36 @@ impl Cagents {
             open.contains(browser) && agents.iter().any(|agent| agent.browser == *browser)
         };
         state.lingering.retain(|browser, _| kept(browser));
-        state.taken.retain(kept);
+        state.clean.retain(|browser, _| kept(browser));
+        // A page opens as the person's only as a popup of a page the person
+        // has. One that opens beside a page that warns may be the warning
+        // page's, whose code can reach into it, so it warns too.
+        let warning: HashSet<Lineage> = agents
+            .iter()
+            .filter(|agent| state.lingering.contains_key(&agent.browser))
+            .map(|agent| agent.lineage)
+            .collect();
+        for agent in agents {
+            let new = !seen.iter().any(|before| before.browser == agent.browser);
+            if new && agent.control != BrowserControl::Agent && warning.contains(&agent.lineage) {
+                state.lingering.entry(agent.browser).or_insert(None);
+            }
+        }
     }
 
-    /// The person goes back or forward in browser pane `card`: on a page
-    /// taken from its agent, that may bring back a document the agent's code
-    /// still runs in, so the page warns of it again.
+    /// Browser pane `card` is at entry `current` of its history now: outside
+    /// what the person loaded since its warning ended, it warns again.
     #[cfg(feature = "integrated-browser")]
-    pub(super) fn browser_moves_in_history(&mut self, card: CardId) {
-        if let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind)
-            && self.browser_agents.taken.contains(&session.id)
+    pub(super) fn browser_history_moved(&mut self, card: CardId, current: usize) {
+        let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
+            return;
+        };
+        let browser = session.id;
+        if let Some(&(first, last)) = self.browser_agents.clean.get(&browser)
+            && !(first..=last).contains(&current)
         {
-            self.browser_agents.lingering.insert(session.id, None);
+            self.browser_agents.clean.remove(&browser);
+            self.browser_agents.lingering.insert(browser, None);
         }
     }
 
@@ -1519,17 +1523,30 @@ impl Cagents {
 
     /// Browser pane `card` began loading a document that came as `arrival`:
     /// the one the person asked for ends the warning about its agent's code.
-    /// Going back or forward, however it was asked for, warns again.
+    /// Its history then says whether it went back or forward out of what
+    /// the person loaded: see [`Self::browser_history_moved`].
     #[cfg(feature = "integrated-browser")]
     pub(super) fn browser_document_started(&mut self, card: CardId, arrival: DocumentArrival) {
-        if arrival == DocumentArrival::History {
-            return self.browser_moves_in_history(card);
-        }
-        if let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) {
-            let browser = session.id;
-            if self.browser_agents.lingering.get(&browser) == Some(&Some(arrival)) {
-                self.browser_agents.lingering.remove(&browser);
-            }
+        let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
+            return;
+        };
+        let (browser, at) = (session.id, session.history_index);
+        let state = &mut self.browser_agents;
+        // The entry the document takes: a reload keeps its own, and back
+        // or forward lands where the history will say.
+        let entry = match arrival {
+            DocumentArrival::Reload => at,
+            DocumentArrival::Typed | DocumentArrival::Other => at + 1,
+            DocumentArrival::History => return,
+        };
+        if state.lingering.get(&browser) == Some(&Some(arrival)) {
+            state.lingering.remove(&browser);
+            state.clean.insert(browser, (entry, entry));
+        } else if let Some((first, last)) = state.clean.get_mut(&browser)
+            && (*first..=*last).contains(&at)
+        {
+            // A new entry from a clean one drops those after it.
+            *last = entry;
         }
     }
 

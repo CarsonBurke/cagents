@@ -687,28 +687,29 @@ fn a_failed_reload_or_a_closed_page_leaves_no_false_all_clear() {
 
 #[cfg(feature = "integrated-browser")]
 #[test]
-fn going_back_or_forward_on_a_page_taken_from_its_agent_warns_again() {
-    use crate::browser::DocumentArrival::{History, Reload};
+fn going_back_or_forward_past_what_the_person_loaded_warns_again() {
+    use crate::browser::DocumentArrival::{History, Other, Reload};
     let (mut app, card, browser) = running_agent_page();
-    // Before the agent leaves, history is the agent's own business.
-    app.browser_document_started(card, History);
-    assert_eq!(app.agent_code_warning(card, browser), None);
+    // The agent went through two pages before this one.
+    app.browser_session_mut(card).unwrap().history_index = 2;
     set_control(&mut app, BrowserControl::Person);
     drop(app.update(Message::BrowserReload(card)));
     app.browser_document_started(card, Reload);
     assert_eq!(app.agent_code_warning(card, browser), None);
-    // The browser may bring the agent's document back from its cache, code
-    // and all: the person's own back, or one the page asks for.
-    drop(app.update(Message::BrowserBack(card)));
-    assert!(app.agent_code_warning(card, browser).is_some());
-    drop(app.update(Message::BrowserReload(card)));
-    app.browser_document_started(card, Reload);
+    // The person follows a link and comes back: both pages are theirs.
+    app.browser_document_started(card, Other);
+    app.browser_history_moved(card, 3);
+    app.browser_session_mut(card).unwrap().history_index = 3;
     app.browser_document_started(card, History);
-    assert!(app.agent_code_warning(card, browser).is_some());
-    // Handed back and taken again, it is the same page as before.
-    set_control(&mut app, BrowserControl::Agent);
+    app.browser_history_moved(card, 2);
     assert_eq!(app.agent_code_warning(card, browser), None);
-    app.browser_document_started(card, History);
+    // Further back is the agent's page, which the browser may bring back
+    // from its cache, code and all, however the move was asked for.
+    app.browser_history_moved(card, 1);
+    assert!(app.agent_code_warning(card, browser).is_some());
+    // Handed back, the page is the agent's to go about again.
+    set_control(&mut app, BrowserControl::Agent);
+    app.browser_history_moved(card, 0);
     assert_eq!(app.agent_code_warning(card, browser), None);
     crate::browser::assume_profiles_separate(None);
 }

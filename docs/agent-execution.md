@@ -405,8 +405,9 @@ reload, or an address typed in its address bar loads it anew, first
 removing the service workers of the page's origin, and of the address's,
 and bypassing or emptying the profile's cache. A link click keeps the
 warning, as does a reload the browser never starts. Going back or forward
-warns again, since it can bring back a page the agent's code still runs in,
-and so does a popup opened beside a page that warns. When the lineage
+to a page from before that load warns again, since the browser can bring it
+back with the agent's code still running, and a popup opened beside a page
+that warns warns too. When the lineage
 ends, its unused endpoint URLs stop working and its connections close, as do
 a session's within a second of the person limiting its approvals.
 

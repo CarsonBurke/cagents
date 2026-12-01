@@ -219,7 +219,7 @@ fn run(pane: PaneId, mut steps: Vec<Step>, then: Then) {
         browser.add_dev_tools_message_observer(Some(&mut observer)),
         dictionary_value_create(),
     ) else {
-        return load(pane, then);
+        return run(pane, steps, then);
     };
     let method = match &step {
         Step::Forget(origin) => {

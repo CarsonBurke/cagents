@@ -12907,6 +12907,8 @@ impl Cagents {
                     session.history_index = current;
                     durable_changed = true;
                 }
+                #[cfg(feature = "integrated-browser")]
+                self.browser_history_moved(id, current);
             }
             // A pane standing in shows the person's page under a saved
             // card that may be an agent's, so its title isn't saved.
@@ -20688,14 +20690,12 @@ impl Cagents {
             ),
             #[cfg(feature = "integrated-browser")]
             Message::BrowserBack(card) => {
-                self.browser_moves_in_history(card);
                 let task =
                     browser_command(&self.cards, card, |handle| handle.back(), &mut self.status);
                 self.browser_toolbar_action(card, task)
             }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserForward(card) => {
-                self.browser_moves_in_history(card);
                 let task = browser_command(
                     &self.cards,
                     card,
