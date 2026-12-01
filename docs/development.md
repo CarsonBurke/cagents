@@ -3359,8 +3359,13 @@ control asking to retry or reopen fails the run, as does any error notice or
 warning about the update. All of
 it is kept in `records/after/update-shown.json`. Only OLD's protocol refusal
 of NEW becomes a note in the report; any other status that is not `Complete`
-still fails the run. The Notes also say whether a window confirmed "Updated to
-cagents NEW". Add `--empty-window` to open a third window holding nothing:
+still fails the run. The Notes also say when a window was seen confirming
+"Updated to cagents NEW". The watch is not expected to see that confirmation,
+so the Notes say nothing when it was not seen. The confirmation is a notice
+whose text is painted only in the notices popover or tooltip. It retires after
+six seconds of the window being focused. Each round focuses every window in
+turn, and the popovers are opened only after the job has settled, by which
+time those six seconds have been spent. Add `--empty-window` to open a third window holding nothing:
 reopened, it reports ready at once, so its first read of the status races
 OLD's worker still verifying NEW. Add `--restart-after-update` to then close
 every window, stop NEW's daemon and reopen the windows, as after a reboot. It
