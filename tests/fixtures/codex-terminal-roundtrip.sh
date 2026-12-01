@@ -14,7 +14,8 @@ evidence env sh -c '
 
 # Also works after the Claude comparison in the same native session.
 if evidence drive wait 'saved session' --timeout 1 >/dev/null 2>&1; then
-    evidence drive click 'Dismiss all' >/dev/null
+    evidence drive click 1429,125 >/dev/null
+    evidence drive click 1475,62 >/dev/null
 fi
 channel=$(evidence cli --json channel spawn --repository '{fixture}/project' \
     --title 'Codex round trip' | jq -er '.data.channel.id')
