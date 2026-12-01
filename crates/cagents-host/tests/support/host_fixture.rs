@@ -199,11 +199,65 @@ impl PrivateHostFixture {
             .map_err(|error| format!("identify private daemon socket peer: {error}"))?;
         if peer.pid != child || peer.uid != cagents::daemon::current_uid() {
             return Err(format!(
-                "private daemon socket belongs to pid {} uid {}; expected owned child {child}",
-                peer.pid, peer.uid,
+                "private daemon socket belongs to pid {} uid {}; expected owned child {child}\n{}",
+                peer.pid,
+                peer.uid,
+                Self::listener_holders(socket, peer.pid),
             ));
         }
         Ok(true)
+    }
+
+    /// Who keeps the listener at `socket` open, and whether `listened`, the
+    /// process that made it listen, still runs: a listener outlives its
+    /// process only in a descriptor another holds.
+    fn listener_holders(socket: &Path, listened: u32) -> String {
+        let field = |pid: &str, name: &str| {
+            fs::read_to_string(format!("/proc/{pid}/{name}"))
+                .map(|text| text.replace('\0', " ").trim().to_owned())
+                .unwrap_or_else(|error| format!("<{error}>"))
+        };
+        let mut report = format!(
+            "pid {listened} that listened: {}\n",
+            field(&listened.to_string(), "stat")
+        );
+        let path = socket.to_string_lossy();
+        let inodes: Vec<String> = fs::read_to_string("/proc/net/unix")
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.ends_with(&*path))
+            .filter_map(|line| line.split_whitespace().nth(6).map(str::to_owned))
+            .collect();
+        report.push_str(&format!("listening inodes at {path}: {inodes:?}\n"));
+        let Ok(processes) = fs::read_dir("/proc") else {
+            return report;
+        };
+        for process in processes.flatten() {
+            let pid = process.file_name().to_string_lossy().into_owned();
+            let Ok(descriptors) = fs::read_dir(process.path().join("fd")) else {
+                continue;
+            };
+            for descriptor in descriptors.flatten() {
+                let Ok(target) = fs::read_link(descriptor.path()) else {
+                    continue;
+                };
+                let target = target.to_string_lossy();
+                if inodes
+                    .iter()
+                    .any(|inode| target == format!("socket:[{inode}]"))
+                {
+                    report.push_str(&format!(
+                        "held as fd {} by {}: {}\n  stat {}\n  wchan {}\n",
+                        descriptor.file_name().to_string_lossy(),
+                        pid,
+                        field(&pid, "cmdline"),
+                        field(&pid, "stat"),
+                        field(&pid, "wchan"),
+                    ));
+                }
+            }
+        }
+        report
     }
 
     fn verify_running_child(&mut self) -> Result<(), String> {
@@ -344,6 +398,41 @@ impl PrivateHostFixture {
             .wait_for_exit(Instant::now() + Duration::from_secs(3))
             .unwrap();
         assert_eq!(status.signal(), Some(libc::SIGKILL));
+        // A child one of the daemon's threads had forked and not yet execed
+        // holds a copy of every descriptor the daemon did, its listener and
+        // lease among them, until it execs. Under load that outlasts the
+        // daemon, and a daemon started meanwhile finds the socket served and
+        // the lease held, so it refuses to start. A restart waits for the
+        // dead daemon's listener to go.
+        let socket = self.socket_path();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Self::socket_accepts(&socket) {
+            assert!(
+                Instant::now() < deadline,
+                "the killed daemon's listener is still held\n{}",
+                Self::listener_holders(&socket, self.daemon_pid())
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Whether a listener, any listener, takes connections at `socket`.
+    fn socket_accepts(socket: &Path) -> bool {
+        match cagents::descriptor::with_socket_address(socket, |address| {
+            cagents::control::connect_control_socket(address, Duration::from_millis(100))
+        }) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => true,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                false
+            }
+            Err(error) => panic!("connect to private daemon socket: {error}"),
+        }
     }
 }
 
