@@ -2017,13 +2017,17 @@ pub(in crate::host) fn finish_interrupted_exit(
     host: &SharedHost,
     owner: &crate::daemon::holder_registry::Record,
 ) -> Result<bool, String> {
-    finish_interrupted_exit_for_start(host, owner, None).map_err(|failure| failure.to_string())
+    finish_interrupted_exit_for_start(host, owner, None, None)
+        .map_err(|failure| failure.to_string())
 }
 
+/// `attached` is the cleanup-only attachment an earlier attempt left for
+/// this exact owner, which this attempt reuses rather than replaces.
 fn finish_interrupted_exit_for_start(
     host: &SharedHost,
     owner: &crate::daemon::holder_registry::Record,
     requested: Option<&Session>,
+    attached: Option<&super::CloseTarget>,
 ) -> Result<bool, chat::protocol::SetupError> {
     use chat::protocol::SetupError;
     let proof = host
@@ -2058,7 +2062,7 @@ fn finish_interrupted_exit_for_start(
         host,
         &inspection.source,
         Some(owner.clone()),
-        None,
+        attached,
         None,
         Ending::Stopped,
         restart_close_scope(host, inspection.source.id),
@@ -2067,29 +2071,44 @@ fn finish_interrupted_exit_for_start(
     Ok(true)
 }
 
-/// [`finish_interrupted_exit`] for the helper that owns `session`, when no
-/// attachment holds it, for an owner startup discovery did not finish.
+/// [`finish_interrupted_exit`] for the helper that owns `session`, for an
+/// owner startup discovery did not finish. That includes one whose finish
+/// failed after attaching it for cleanup, as when the paired console's close
+/// timed out: the closed owner it left must not stand in for the
+/// conversation, so the pane's resume retries the finish.
 pub(in crate::host) fn finish_interrupted_exit_of_for_start(
     host: &SharedHost,
     session: &Session,
 ) -> Result<bool, chat::protocol::SetupError> {
     use crate::daemon::holder_registry::{self as registry, Kind};
     use chat::protocol::SetupError;
-    if session.launch.provider != Provider::Claude
-        || host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .contains_key(&session.id)
-    {
+    if session.launch.provider != Provider::Claude {
         return Ok(false);
+    }
+    let attached = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        match state.chats.get(&session.id) {
+            None => None,
+            // Only a cleanup-only attachment whose provider has exited; a
+            // usable one is the conversation itself.
+            Some(record) if record.handle.is_close_only() && record.handle.is_completed() => {
+                let Some(identity) = record.handle.actor_identity() else {
+                    return Ok(false);
+                };
+                Some((identity.record, super::CloseTarget::from_record(record)))
+            }
+            Some(_) => return Ok(false),
+        }
+    };
+    if let Some((owner, target)) = attached {
+        return finish_interrupted_exit_for_start(host, &owner, Some(session), Some(&target));
     }
     let directory = registry::directory(Kind::Native).map_err(SetupError::Unavailable)?;
     match registry::recovery_candidate(&registry::socket(&directory, session.id), Kind::Native)
         .map_err(SetupError::Unavailable)?
     {
         Some(owner) if Handle::is_remote_record(&owner) => {
-            finish_interrupted_exit_for_start(host, &owner, Some(session))
+            finish_interrupted_exit_for_start(host, &owner, Some(session), None)
         }
         _ => Ok(false),
     }
@@ -3202,7 +3221,32 @@ fn close_paired_worker(
             "The paired worker changed before retained cleanup; replacement was preserved".into(),
         );
     }
+    #[cfg(test)]
+    if paired_close_fault::take(terminal.id) {
+        return Err(paired_close_fault::REFUSAL.into());
+    }
     worker.close_with_receipt(terminal, proof)
+}
+
+/// Test-only one-shot failure of a paired console's close, as its bounded
+/// close or receipt wait times out on a loaded computer.
+#[cfg(test)]
+pub(in crate::host) mod paired_close_fault {
+    use super::TerminalId;
+    use std::{collections::BTreeSet, sync::Mutex};
+
+    pub(in crate::host) const REFUSAL: &str =
+        "Paired terminal close is unconfirmed: fixture timeout";
+    static ARMED: Mutex<BTreeSet<TerminalId>> = Mutex::new(BTreeSet::new());
+
+    /// Fails the next paired close of `id` once.
+    pub(in crate::host) fn arm(id: TerminalId) {
+        ARMED.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+    }
+
+    pub(in crate::host) fn take(id: TerminalId) -> bool {
+        ARMED.lock().unwrap_or_else(|p| p.into_inner()).remove(&id)
+    }
 }
 
 /// Removes a resident whose retained actor is closed or proved gone, unless
