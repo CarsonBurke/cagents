@@ -43,17 +43,15 @@
           <!-- Each [data-for] element shows only for the platforms it names; see
                the head script. Without JavaScript the page is for "other". -->
           <div class="actions">
-            <p class="actions-note" data-for="ios">cagents runs on your computer; open this page on Linux or a Mac.</p>
+            <p class="actions-note" data-for="mobile">cagents runs on your computer; open this page on Linux or a Mac.</p>
             <a class="button primary" data-for="other" href="https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md">Install cagents</a>
             <a class="button primary" data-for="linux" href="%%linux.href%%">%%linux.button%%</a>
             <a class="button primary" data-for="mac" href="%%mac.href%%">%%mac.button%%</a>
-            <a class="button primary" data-for="android" href="%%android.heroHref%%">%%android.button%%</a>
             <a class="arrow-link down" href="#features">See how it works</a>
           </div>
           <div class="download-notes">
             <p data-for="mac">%%mac.note%%</p>
-            <p data-for="android">%%android.note%%</p>
-            <a class="arrow-link down muted" href="#downloads">Other platforms and options</a>
+            <a class="arrow-link down muted" data-for="linux mac other" href="#downloads">Other platforms and options</a>
           </div>
           <div class="platforms">
             <span class="platforms-label" id="platforms-label">Runs on</span>
@@ -211,28 +209,6 @@
     "Why is the e2e suite flaky?"
 <span class="prompt">$</span> cagents --json sessions</code></pre>
           </li>
-        </ul>
-      </section>
-
-      <section class="section split android" id="android" aria-labelledby="android-title">
-        <header class="section-head">
-          <h2 id="android-title">Follow your agents from Android</h2>
-          <p class="section-lede">
-            The companion app connects to your computer over SSH, so you can
-            follow agents, answer approvals and steer turns while you're away.
-          </p>
-          <div class="actions">
-            <a class="button" href="%%android.href%%">%%android.section%%</a>
-            <a class="arrow-link" href="https://github.com/CarsonBurke/cagents/blob/main/mobile/README.md#connect-a-computer">Pair it with your computer</a>
-          </div>
-          <p class="fine">%%android.note%%</p>
-        </header>
-        <ul class="checklist" aria-label="What you can do from your phone">
-          <li><span><strong>See what needs you first.</strong> Sessions waiting on an answer lead the list.</span></li>
-          <li><span><strong>Read along as agents work.</strong> Each command or edit is one line until you tap it.</span></li>
-          <li><span><strong>Answer approvals and questions.</strong> Nothing is approved by default.</span></li>
-          <li><span><strong>Steer, queue or stop a turn.</strong> Send a message or a photo from wherever you are.</span></li>
-          <li><span><strong>No server in between.</strong> The phone talks to your computer over SSH, with a key it can use only for cagents.</span></li>
         </ul>
       </section>
 

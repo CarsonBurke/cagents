@@ -10,7 +10,6 @@ const ICONS = {
   devices: `<rect x="1.5" y="2" width="13" height="5" rx="1.25" /><rect x="1.5" y="9" width="13" height="5" rx="1.25" /><path d="M4.5 4.5h.01M4.5 11.5h.01M8 4.5h3.5M8 11.5h3.5" />`,
   cli: `<path d="M2.5 4.5 5.5 8l-3 3.5M7.5 11.5h6" />`,
   agents: `<rect x="1.5" y="2.5" width="13" height="11" rx="1.5" /><path d="M6 2.5v11M10.25 2.5v11" />`,
-  phone: `<rect x="4" y="1.5" width="8" height="13" rx="1.5" /><path d="M7 12h2" />`,
   chevron: `<path d="m4 6 4 4 4-4" />`,
   menu: `<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />`,
   close: `<path d="m3.5 3.5 9 9M12.5 3.5l-9 9" />`,

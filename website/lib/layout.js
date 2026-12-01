@@ -4,17 +4,17 @@ import { renderFeaturesMenu, renderFooterFeatures } from "./nav.js";
 import { INSTALL_GUIDE } from "./release.js";
 
 // The visitor's own download, filled in by renderDownloads; elsewhere, the
-// install guide. iPhones get none (see styles.css).
+// install guide. Phones and tablets get none.
 // The header's short label names the platform to assistive technology.
 const download = (label, name = () => "") => `<a class="button primary compact" data-for="linux" href="%%linux.href%%"${name("linux")}>${label("linux")}</a>
           <a class="button primary compact" data-for="mac" href="%%mac.href%%"${name("mac")}>${label("mac")}</a>
-          <a class="button primary compact" data-for="other android" href="${INSTALL_GUIDE}">Install</a>`;
+          <a class="button primary compact" data-for="other" href="${INSTALL_GUIDE}">Install</a>`;
 
 // A page's install action for the visitor's system, as on the home page:
-// their download, or the install guide. An iPhone gets a note instead.
+// their download, or the install guide. A phone or tablet gets a note instead.
 export function installButtons() {
-  return `<p class="actions-note" data-for="ios">cagents runs on your computer; open this page on Linux or a Mac.</p>
-            <a class="button primary" data-for="other android" href="${INSTALL_GUIDE}">Install cagents</a>
+  return `<p class="actions-note" data-for="mobile">cagents runs on your computer; open this page on Linux or a Mac.</p>
+            <a class="button primary" data-for="other" href="${INSTALL_GUIDE}">Install cagents</a>
             <a class="button primary" data-for="linux" href="%%linux.href%%">%%linux.button%%</a>
             <a class="button primary" data-for="mac" href="%%mac.href%%">%%mac.button%%</a>`;
 }

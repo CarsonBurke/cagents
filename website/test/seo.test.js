@@ -101,7 +101,7 @@ test("the built home page has a canonical preview and structured data matching i
   assert.equal(app.downloadUrl, "https://github.com/CarsonBurke/cagents/releases/download/v1.2.3/cagents-1.2.3-x86_64-unknown-linux-gnu.tar.gz");
 
   assert.equal(faq["@type"], "FAQPage");
-  assert.equal(faq.mainEntity.length, 8);
+  assert.equal(faq.mainEntity.length, 7);
   const section = html.match(/<section[^>]+id="faq"[\s\S]*?<\/section>/)?.[0];
   assert.ok(section);
   const visible = [...section.matchAll(/<details><summary>([^<]+)<\/summary><p>([^<]+)<\/p><\/details>/g)].map(([, ...entry]) => entry);
@@ -110,7 +110,6 @@ test("the built home page has a canonical preview and structured data matching i
     assert.equal(entry.acceptedAnswer["@type"], "Answer");
     return [escapeHtml(entry.name), escapeHtml(entry.acceptedAnswer.text)];
   }));
-  assert.match(visible.at(-1)[1], /build it from source/);
 
   const robots = await readFile(join(outDir, "robots.txt"), "utf8");
   const sitemap = await readFile(join(outDir, "sitemap.xml"), "utf8");
@@ -216,7 +215,7 @@ test("each feature page's preview image was drawn from its current name, summary
   }
 });
 
-test("structured data advertises only verified downloads and reflects Android availability", () => {
+test("structured data advertises only verified downloads", () => {
   const template = "<!--page-metadata--><!--faq-answers-->";
   const offline = node(structuredData(renderHomeSeo(template, null)), "SoftwareApplication");
   assert.equal(offline.softwareVersion, undefined);
@@ -226,9 +225,9 @@ test("structured data advertises only verified downloads and reflects Android av
     ...release,
     assets: Object.values(PLATFORMS).map(({ asset }) => ({ name: asset, state: "uploaded" })),
   }));
-  const [app, faq] = [node(schema, "SoftwareApplication"), node(schema, "FAQPage")];
+  const app = node(schema, "SoftwareApplication");
   assert.equal(app.downloadUrl, `https://github.com/CarsonBurke/cagents/releases/download/v1.2.3/${PLATFORMS.linux.asset}`);
-  assert.match(faq.mainEntity.at(-1).acceptedAnswer.text, /Download the APK/);
+  assert.deepEqual(app.operatingSystem, ["Linux", "macOS"]);
 });
 
 test("the platform and update answers name only the installers the release carries", () => {
@@ -248,8 +247,6 @@ test("the platform and update answers name only the installers the release carri
     answer([PLATFORMS.linux.asset, PLATFORMS.mac.asset]),
     /Download the AppImage for Linux or the disk image for macOS from this page\./,
   );
-  const nothing = questions(null);
-  assert.match(nothing.at(-1).acceptedAnswer.text, /isn't released yet/);
 });
 
 test("a feature page leads with its own screenshot, loaded first, and the rest load lazily", () => {
