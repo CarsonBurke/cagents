@@ -339,7 +339,9 @@ pub(super) fn reconnect_selected_codex(host: &SharedHost) -> Result<(), String> 
 
 /// Settle what agents were left doing by an earlier daemon. A committed
 /// acceptance is not proof of provider delivery: until a restored actor
-/// supplies exact run evidence, never authorize a resend. With every earlier
+/// supplies exact run evidence, never authorize a resend, except of a run a
+/// confirmed update stopped before its provider started it, which goes back
+/// to its queue as the update's stop of its turns does. With every earlier
 /// run settled, an agent whose pane records an unadopted in-place reopen from
 /// an earlier boot follows its pane, so that pane's view can open again; that
 /// repair is best effort and never holds back startup.

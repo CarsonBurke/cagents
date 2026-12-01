@@ -455,7 +455,24 @@ fn continues_after_update(db: &Connection, run: &Run) -> Result<bool, String> {
 /// key, as the provider had its prompt; what the stopped turn produced gives
 /// way to what carrying on produces. The update's mark ends here, so a daemon
 /// lost while the run carries on leaves it as any run under way.
-fn take_back_for_continuation_in(tx: &Transaction<'_>, mut run: Run) -> Result<Run, String> {
+fn take_back_for_continuation_in(tx: &Transaction<'_>, run: Run) -> Result<Run, String> {
+    take_back_in(tx, run, true)
+}
+
+/// Whether `run`, which an update stopped after a dispatcher claimed it but
+/// before its provider started it, goes back to its agent's queue unsent
+/// once its daemon was lost. Its agent's queue must still be the courier's
+/// to start: not a closed agent's, nor an automation's, whose scheduler
+/// recovers its own runs.
+fn requeues_unstarted(tx: &Transaction<'_>, run: &Run) -> Result<bool, String> {
+    let agent = read_agent(tx, run.agent)?;
+    Ok(!agent.closed && !matches!(agent.origin, Origin::Automation { .. }))
+}
+
+/// Takes `run` back into its agent's queue under the same ID, in its place,
+/// either to carry on the turn an update stopped or, as an ordinary unsent
+/// run, to be sent as though no dispatcher had claimed it.
+fn take_back_in(tx: &Transaction<'_>, mut run: Run, carry_on: bool) -> Result<Run, String> {
     run.state = State::Accepted;
     run.finished_ms = None;
     run.result = ResultSummary::default();
@@ -469,11 +486,15 @@ fn take_back_for_continuation_in(tx: &Transaction<'_>, mut run: Run) -> Result<R
         params![id, run.revision, encode(&run)?],
     )
     .map_err(|error| error.to_string())?;
+    let resumption =
+        carry_on.then_some("INSERT OR IGNORE INTO agent_run_update_resumptions(run) VALUES (?1)");
     for statement in [
         "DELETE FROM agent_dispatches WHERE run = ?1",
         "DELETE FROM agent_run_update_suspensions WHERE run = ?1",
-        "INSERT OR IGNORE INTO agent_run_update_resumptions(run) VALUES (?1)",
-    ] {
+    ]
+    .into_iter()
+    .chain(resumption)
+    {
         tx.execute(statement, [&id])
             .map_err(|error| error.to_string())?;
     }
@@ -3542,6 +3563,8 @@ impl Registry {
             // its agent goes on to its queued prompts either way.
             // So does one sent to carry on such a turn before it started:
             // it is sent again, unless its owner interrupted it meanwhile.
+            // One the update stopped before its provider started it goes
+            // back to the queue, to be sent after the update.
             let suspension = update_suspension(&self.db, run.id)?;
             if suspension == Some(UpdateSuspension::Stopped)
                 || run.state == State::Accepted && resumes_after_update(&self.db, run.id)?
@@ -3745,6 +3768,28 @@ fn advance_agent_run_in(
                     || state == State::Interrupted && carrying_on && !forgone)
             {
                 return take_back_for_continuation_in(tx, run);
+            }
+            // One an update stopped after its dispatcher claimed it but
+            // before its provider started it, whose daemon was lost before
+            // anything said whether the provider got it, goes back to its
+            // place in the queue, unsent, and is sent after the update as
+            // though nobody had claimed it. Each provider says it started a
+            // turn as it writes the prompt, and a retained provider that got
+            // it still owns it at the next daemon, so this sends it twice
+            // only if the daemon was lost between that write and recording
+            // the start; leaving it ended would lose it, and a message with
+            // it, without anyone asked to look. One its owner interrupted
+            // stays stopped.
+            if settler == Settler::Lost
+                && state == State::Interrupted
+                && run.state == State::Accepted
+                && run.provider_key.is_none()
+                && suspension == Some(UpdateSuspension::Stopped)
+                && !carrying_on
+                && !forgone
+                && requeues_unstarted(tx, &run)?
+            {
+                return take_back_in(tx, run, false);
             }
             // A run that fails or is cancelled before its provider started
             // the turn never gave the provider its prompt, when that is
@@ -9119,10 +9164,12 @@ mod tests {
         assert!(registry.agent_has_unverified_run(head.agent.id).unwrap());
     }
 
-    /// A run an update stopped settles as stopped at whichever daemon
-    /// serves next, without acknowledgment, and its queue stays queued.
+    /// A run an update stopped after its dispatcher claimed it, but before
+    /// its provider started it, goes back to its place in the queue at
+    /// whichever daemon serves next, unsent and without acknowledgment, and
+    /// its queue stays queued behind it.
     #[test]
-    fn a_run_an_update_stopped_settles_without_blocking_its_queue() {
+    fn a_run_an_update_stopped_before_it_started_goes_back_to_its_queue() {
         let (mut registry, _directory, spawn) = fixture();
         let head = registry.submit_agent(&Origin::User, &spawn, 10).unwrap();
         let agent = head.agent.id;
@@ -9150,15 +9197,54 @@ mod tests {
         assert!(other.agent_has_unverified_run(lost.agent.id).unwrap());
 
         registry.interrupt_unproven_agent_runs(14).unwrap();
-        let stopped = registry.agent_run(head.run.id).unwrap();
-        assert_eq!(stopped.state, State::Cancelled);
-        assert_eq!(
-            stopped.result.diagnostic.as_deref(),
-            Some(STOPPED_FOR_UPDATE_UNCONFIRMED)
-        );
+        let requeued = registry.agent_run(head.run.id).unwrap();
+        assert_eq!(requeued.state, State::Accepted);
+        assert_eq!(requeued.result.diagnostic, None);
+        assert!(registry.agent_run_is_queued(head.run.id).unwrap());
+        // It is sent as itself, not to carry on a turn it never had.
+        assert!(!resumes_after_update(&registry.db, head.run.id).unwrap());
         assert!(!registry.agent_has_unverified_run(agent).unwrap());
         assert!(registry.agent_run_is_queued(queued.run.id).unwrap());
+        assert_eq!(
+            registry.run_ahead_of(queued.run.id).unwrap(),
+            Some(head.run.id)
+        );
         assert_eq!(update_suspension(&registry.db, head.run.id).unwrap(), None);
+        // A later daemon finds it as any queued run.
+        registry.interrupt_unproven_agent_runs(15).unwrap();
+        assert_eq!(registry.agent_run(head.run.id).unwrap(), requeued);
+    }
+
+    /// Its owner interrupted the agent, and with it a run an update stopped
+    /// before its provider started it, before the daemon was lost. The next
+    /// daemon does not send that run: it ends stopped, and the queue goes on.
+    #[test]
+    fn a_run_its_owner_interrupted_before_the_daemon_was_lost_stays_stopped() {
+        let (mut registry, _directory, spawn) = fixture();
+        let head = registry.submit_agent(&Origin::User, &spawn, 10).unwrap();
+        let agent = head.agent.id;
+        let queued = registry
+            .submit_agent(&Origin::User, &follow_up(agent, "behind"), 11)
+            .unwrap();
+        assert!(registry.claim_agent_dispatch(&head, 12).unwrap());
+        assert_eq!(
+            registry.mark_update_suspension(agent, 13).unwrap(),
+            Some(head.run.id)
+        );
+        assert!(
+            registry
+                .forgo_update_continuations(agent, 14)
+                .unwrap()
+                .stopping
+        );
+
+        registry.interrupt_unproven_agent_runs(15).unwrap();
+        let stopped = registry.agent_run(head.run.id).unwrap();
+        assert_eq!(stopped.state, State::Cancelled, "{stopped:?}");
+        assert!(!registry.agent_run_is_queued(head.run.id).unwrap());
+        assert!(!registry.agent_has_unverified_run(agent).unwrap());
+        assert!(registry.agent_run_is_queued(queued.run.id).unwrap());
+        assert_eq!(registry.run_ahead_of(queued.run.id).unwrap(), None);
     }
 
     /// The provider's own report that the turn stopped says the update did
