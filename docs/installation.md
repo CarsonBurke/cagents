@@ -277,14 +277,16 @@ After that, double-click Cagents to open it. [Apple’s first-open instructions]
 
 A disk image never replaces an existing installation by itself. If you open a
 newer disk image's app, it asks before any window opens. **Update** opens
-Terminal and runs the installed release's `cagents daemon upgrade --version`.
-That command shows which terminals and agents the update stops or restarts,
-asks you to confirm, and then opens Cagents on the new release. If you choose
-to open the installed release instead, cagents still offers the update. An
-older disk image says that the installed, newer release stays selected and
-then opens it. A launch outside the graphical session, such as over SSH,
-doesn't wait for an answer. It logs the message and opens the installed
-release.
+Terminal and runs the installed release's `cagents daemon upgrade --version`,
+which downloads the release, shows which terminals and agents the update stops
+or restarts, and asks you to confirm. Releases before 0.2.5 cannot update
+themselves, so for them Terminal runs the disk image's installer instead; quit
+cagents first, because the installer stops while the daemon runs and explains
+how to stop it. Either way, Cagents then opens on the new release. If you open
+the installed release instead, 0.2.5 and later still offer the update. An older
+disk image says the newer installed release opens, and opens it. A launch
+outside the graphical session, such as over SSH, doesn't wait for an answer: it
+logs the message and opens the installed release.
 
 **Install from Terminal.** Use this method for releases without a disk image,
 or to verify the installer and archive before running them. The command below

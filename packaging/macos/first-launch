@@ -16,6 +16,7 @@ desktop=${CAGENTS_TEST_DESKTOP_TOOLS:-}
 osascript=${desktop:-/usr/bin}/osascript
 open=${desktop:-/usr/bin}/open
 launchctl=${desktop:-/bin}/launchctl
+pgrep=${desktop:-/usr/bin}/pgrep
 
 : "${HOME:?HOME is not set}"
 case $HOME in /*) ;; *) exit 1 ;; esac
@@ -72,9 +73,9 @@ precedence() {
     # Digit strings without leading zeros, of any length.
     function number(x, y) {
         if (length(x) != length(y)) return length(x) < length(y) ? -1 : 1
-        return text(x, y)
+        return lexical(x, y)
     }
-    function text(x, y) {
+    function lexical(x, y) {
         x = x ""; y = y ""
         return x < y ? -1 : (x > y ? 1 : 0)
     }
@@ -91,7 +92,7 @@ precedence() {
             digits1 = left[field] ~ /^[0-9]+$/; digits2 = right[field] ~ /^[0-9]+$/
             if (digits1 && digits2) order = number(left[field], right[field])
             else if (digits1 != digits2) order = digits1 ? -1 : 1
-            else order = text(left[field], right[field])
+            else order = lexical(left[field], right[field])
             if (order) { print order; exit }
         }
         print (count1 < count2 ? -1 : (count1 > count2 ? 1 : 0))
@@ -104,9 +105,13 @@ interactive() {
     [ "$("$launchctl" managername 2>/dev/null)" = Aqua ]
 }
 
-# Shows an alert and prints the button chosen, or nothing if it timed out.
-# Escape chooses the first button. Text is passed as arguments, never as
-# part of the script.
+say() {
+    printf 'cagents: %s\n' "$*" >&2
+}
+
+# Shows an alert and prints the button chosen, or nothing if it timed out or
+# could not be shown. Escape chooses the first button. Text is passed as
+# arguments, never as part of the script.
 alert() {
     "$osascript" -e 'on run argv' \
         -e 'activate' \
@@ -119,56 +124,69 @@ alert() {
         -e 'if gave up of answer then return ""' \
         -e 'return button returned of answer' \
         -e 'end run' \
-        "$@" 2>/dev/null || :
-}
-
-say() {
-    printf 'cagents: %s\n' "$*" >&2
+        "$@" 2>/dev/null || say "could not show the alert \"$1\""
 }
 
 quote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-upgrade_command="cagents daemon upgrade --version"
+# Sets archive and checksums, and checks the bundled installer, which then
+# verifies the archive and the staged program signatures itself.
+verified_installer() {
+    archive=$resources/cagents-$bundled-aarch64-apple-darwin.tar.gz
+    checksums=$resources/SHA256SUMS-macos
+    [ -f "$archive" ] && [ -f "$checksums" ] || return 1
+    installer_checksum=$(cd "$resources" && shasum -a 256 install-macos.sh) || return 1
+    grep -Fqx -- "$installer_checksum" "$checksums"
+}
 
-# Opening the installed release instead of updating: the person still finds
-# the update in cagents, or runs it themselves.
+# Opening the installed release instead of updating.
 cannot_update() {
     say "cannot start the update to $bundled: $1"
-    alert "Cagents cannot update to $bundled" \
-        "$1
+    if [ "$route" = updater ]; then
+        instead="Cagents opens $current, which offers the update in its notice and on the About page in Settings. You can also run this in Terminal:
 
-Cagents opens $current. To update, choose Update in the notice it shows or in Settings, About, or run in Terminal:
+$(quote "$cli") daemon upgrade --version $bundled"
+    else
+        instead="Cagents opens $current. To update, quit cagents and run this in Terminal:
 
-$upgrade_command $bundled" \
-        "Open $current" > /dev/null
+curl -fsSL https://github.com/CarsonBurke/cagents/releases/download/v$bundled/install-macos.sh | sh -s -- --version $bundled"
+    fi
+    alert "Cagents cannot update to $bundled" "$1
+
+$instead" "Open $current" > /dev/null
     exit 0
 }
 
-# Updates through the installed release's own updater, the one its windows
-# use: it downloads the signed release, shows which terminals and agents the
-# update stops or restarts, waits for confirmation, stops the daemon and
-# hands over. Its review needs a terminal, so it runs in Terminal, and that
-# window opens Cagents on the new release when the update finishes.
+# Writes the Terminal command that updates the installation, and opens it.
+# It deletes itself, and once the update finishes it opens Cagents on the new
+# release unless the update already reopened its windows.
 update() {
-    bin=$(CDPATH= cd -P "$prefix/current/bin" 2>/dev/null && pwd -P) && [ -x "$bin/cagents" ] \
-        || cannot_update "The installed command line of cagents $current is missing."
     directory=$(mktemp -d "${TMPDIR:-/tmp}/cagents-update.XXXXXX") \
-        || cannot_update "There is no space for the update's Terminal command."
+        || cannot_update "The update's Terminal command could not be written."
     script=$directory/Update\ cagents.command
+    if [ "$route" = updater ]; then
+        command="$(quote "$cli") daemon upgrade --version $(quote "$bundled")"
+        failed="The update did not finish, and cagents $current is still installed. Open Cagents again to retry the update or to keep using $current."
+    else
+        verified_installer || { rm -rf "$directory"; cannot_update "The installer in this copy of Cagents is incomplete or changed."; }
+        command="CAGENTS_ARCHIVE=$(quote "$archive") CAGENTS_CHECKSUMS=$(quote "$checksums") /bin/sh $(quote "$resources/install-macos.sh") --version $(quote "$bundled") --prefix $(quote "$prefix")"
+        failed="cagents $current is still installed. Once you have done what the installer asks above, open Cagents again to update."
+    fi
     if ! {
         printf '#!/bin/sh\n'
         printf 'rm -rf %s\n' "$(quote "$directory")"
         printf 'printf "%%s\\n\\n" %s\n' "$(quote "Updating cagents $current to $bundled.")"
-        printf 'if %s daemon upgrade --version %s; then\n' "$(quote "$bin/cagents")" "$(quote "$bundled")"
-        printf '    exec /usr/bin/open %s\n' "$(quote "$bundle")"
+        printf 'if %s; then\n' "$command"
+        printf '    %s -x -U "$(id -u)" cagents-ui > /dev/null || exec %s %s\n' "$(quote "$pgrep")" "$(quote "$open")" "$(quote "$bundle")"
+        printf '    exit 0\n'
         printf 'fi\n'
-        printf 'printf "\\n%%s\\n" %s\n' "$(quote "cagents $current is still installed. Open Cagents to continue with it.")"
+        printf 'printf "\\n%%s\\n" %s\n' "$(quote "$failed")"
         printf 'exit 1\n'
     } > "$script" || ! chmod 0700 "$script"; then
         rm -rf "$directory"
-        cannot_update "Its Terminal command could not be written."
+        cannot_update "The update's Terminal command could not be written."
     fi
     if ! "$open" "$script"; then
         rm -rf "$directory"
@@ -177,31 +195,74 @@ update() {
     exit 75
 }
 
+# A newer release, said in the words of the way it can be installed.
+offer_newer() {
+    stable=$(printf '%s' "$bundled" | grep -Ex '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)') || stable=
+    case $current in *-*) stable= ;; esac
+    cli=$prefix/current/bin/cagents
+    if [ -z "$stable" ]; then
+        # The updater and the published installer take only release versions.
+        route=none
+    elif [ "$(precedence "$current" 0.2.5)" = -1 ]; then
+        # Releases before 0.2.5 cannot update themselves on macOS.
+        route=installer
+    else
+        route=updater
+        # The update and its Terminal command keep to the release named here.
+        if bin=$(CDPATH= cd -P "$prefix/current/bin" 2>/dev/null && pwd -P); then
+            cli=$bin/cagents
+        fi
+    fi
+    if [ "$route" = none ]; then
+        say "this app contains cagents $bundled, which cannot replace the installed $current; opening $current"
+        interactive || exit 0
+        alert "Cagents opens $current" \
+            "This copy of Cagents contains $bundled, a build that cannot replace the installed release $current." \
+            "Open $current" > /dev/null
+        exit 0
+    fi
+    if ! interactive; then
+        if [ "$route" = updater ]; then
+            say "this app contains cagents $bundled, but opens the installed $current. To update, run: $(quote "$cli") daemon upgrade --version $bundled"
+        else
+            say "this app contains cagents $bundled, but opens the installed $current, which cannot update itself. Quit cagents, then open this app to update."
+        fi
+        exit 0
+    fi
+    [ "$route" != updater ] || [ -x "$cli" ] \
+        || cannot_update "The command line of the installed cagents $current is missing."
+    if [ "$route" = updater ]; then
+        how="The update downloads cagents $bundled and runs in Terminal. It shows which terminals and agents it stops or restarts, and asks before changing anything. Cagents then opens on $bundled."
+    else
+        how="cagents $current cannot update itself, so this app's installer runs in Terminal. Save your work, close every session and quit cagents first: the installer stops while the cagents daemon runs, and says how to stop it. Cagents then opens on $bundled."
+    fi
+    choice=$(alert "Update cagents to $bundled?" "cagents $current is installed. This copy of Cagents contains $bundled.
+
+$how" "Open $current" "Update to $bundled")
+    [ "$choice" != "Update to $bundled" ] || update
+    exit 0
+}
+
 # An installed release is never replaced from here: replacing it means
 # stopping the daemon, which only the update flow does safely.
 choose() {
-    current=$(readlink "$prefix/current" 2>/dev/null) || exit 0
+    if ! current=$(readlink "$prefix/current" 2>/dev/null); then
+        say "cannot read the installed release; opening it"
+        exit 0
+    fi
     current=${current#versions/}
-    valid_version "$current" && valid_version "$bundled" || exit 0
-    order=$(precedence "$bundled" "$current") || exit 0
+    if ! valid_version "$current" || ! valid_version "$bundled" \
+        || ! order=$(precedence "$bundled" "$current"); then
+        say "cannot compare this app's cagents '$bundled' with the installed '$current'; opening the installed release"
+        exit 0
+    fi
     case $order in
-        1)
-            if ! interactive; then
-                say "this app brings cagents $bundled, but the installed $current stays selected. To update, run: $upgrade_command $bundled"
-                exit 0
-            fi
-            choice=$(alert "Update cagents to $bundled?" \
-                "cagents $current is installed. This copy of Cagents brings $bundled.
-
-The update runs in Terminal. It shows which terminals and agents it stops or restarts, and asks before changing anything. Cagents then opens on $bundled." \
-                "Open $current" "Update to $bundled")
-            [ "$choice" != "Update to $bundled" ] || update
-            ;;
+        1) offer_newer ;;
         -1)
-            say "this app brings cagents $bundled; the installed, newer $current stays selected"
+            say "this app contains cagents $bundled; opening the newer installed release $current"
             interactive || exit 0
-            alert "cagents $current stays selected" \
-                "This copy of Cagents brings $bundled, which is older than the installed $current. Cagents opens $current." \
+            alert "Cagents opens $current, the newer installed release" \
+                "This copy of Cagents contains $bundled, which is older than the installed $current." \
                 "Open $current" > /dev/null
             ;;
     esac
@@ -212,16 +273,7 @@ bundled=
 IFS= read -r bundled < "$resources/release-version" || :
 installed && choose
 
-valid_version "$bundled" || exit 1
-archive=$resources/cagents-$bundled-aarch64-apple-darwin.tar.gz
-checksums=$resources/SHA256SUMS-macos
-[ -f "$archive" ] && [ -f "$checksums" ] || exit 1
-
-# Check the bundled installer before running it. It verifies the archive and
-# the staged program signatures before acquiring the publication fence.
-cd "$resources"
-installer_checksum=$(shasum -a 256 install-macos.sh)
-grep -Fqx -- "$installer_checksum" "$checksums" || exit 1
+valid_version "$bundled" && verified_installer || exit 1
 export CAGENTS_ARCHIVE="$archive" CAGENTS_CHECKSUMS="$checksums"
 # The window starts or adopts the daemon after acquiring its window lease.
 # Another first launch may have finished while this installer was waiting,
