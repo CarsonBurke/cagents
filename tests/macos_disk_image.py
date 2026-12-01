@@ -1,7 +1,9 @@
 """Verify the macOS disk-image packaging and launcher contract on Linux."""
 
 import hashlib
+import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -112,7 +114,7 @@ esac''')
             raise AssertionError(result.stdout + result.stderr)
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="cagents-first-launch-", dir="/var/tmp")
+        directory = tempfile.TemporaryDirectory(prefix="cagents-first-launch-it's-", dir="/var/tmp")
         self.addCleanup(directory.cleanup)
         self.home = Path(directory.name)
         self.prefix = self.home / "Library/Application Support/cagents-install"
@@ -145,6 +147,291 @@ esac''')
     def run_app(self, *args):
         return subprocess.run([str(self.app / LAUNCHER), *args], env=self.environment,
                               cwd=self.home, text=True, capture_output=True, timeout=30)
+
+    def select_installed(self, version, cli="exit 1"):
+        """An installation whose current selects versions/VERSION, as the installers make it."""
+        self.simulate_install()
+        (self.prefix / "versions").mkdir()
+        (self.prefix / "current").rename(self.prefix / "versions" / version)
+        (self.prefix / "current").symlink_to(f"versions/{version}")
+        executable(self.prefix / "versions" / version / "bin/cagents", cli)
+        self.set_installer('touch "$HOME/installed"; exit 1')
+
+    def desktop(self, session="Aqua", answer="", opens=True, window=False):
+        """Stand-ins for launchctl, osascript, open and pgrep, which record what they were asked."""
+        tools = self.home / "desktop"
+        self.alerts = tools / "alerts"
+        self.opened = tools / "opened"
+        self.opens = tools / "opens"
+        executable(tools / "launchctl", f'[ "$1" = managername ] && echo {session}')
+        executable(tools / "osascript", f"""
+import json, sys
+arguments = sys.argv[1:]
+while arguments[:1] == ["-e"]:
+    arguments = arguments[2:]
+with open({str(self.alerts)!r}, "a") as alerts:
+    alerts.write(json.dumps(arguments) + "\\n")
+print({answer!r})
+""", "/usr/bin/python3")
+        executable(tools / "open", f"""set -eu
+printf '%s\\n' "$1" >> "$OPENS"
+case $1 in *.command) cp "$1" "$OPENED" ;; esac
+{"exit 0" if opens else "exit 1"}""")
+        self.windows = tools / "windows"
+        executable(tools / "pgrep", f'''[ "$1 $3" = "-U -f" ] || exit 2
+printf '%s' "$4" > {str(self.windows)!r}
+exit {0 if window else 1}''')
+        self.environment.update(CAGENTS_TEST_DESKTOP_TOOLS=str(tools), TMPDIR=str(self.home),
+                                OPENS=str(self.opens), OPENED=str(self.opened))
+
+    def recorded_alerts(self):
+        if not self.alerts.exists():
+            return []
+        return [json.loads(line) for line in self.alerts.read_text().splitlines()]
+
+    def run_command(self):
+        """Runs the Terminal command the update opened, as Terminal would."""
+        self.opens.unlink()
+        [directory] = self.home.glob("cagents-update.*")
+        command = directory / "Update cagents.command"
+        result = subprocess.run(["/bin/sh", str(command)], env=self.environment, cwd=self.home,
+                                text=True, capture_output=True, timeout=30)
+        self.assertFalse(directory.exists())
+        return result
+
+    def reset_installation(self):
+        shutil.rmtree(self.prefix)
+        shutil.rmtree(self.home / "desktop")
+
+    def test_equal_bundled_release_opens_without_a_notice(self):
+        self.select_installed(f"{VERSION}+local.build")
+        self.desktop()
+        result = self.run_app("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "--version\n")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.recorded_alerts(), [])
+        self.assertFalse(self.launched.exists())
+
+    def test_newer_bundled_release_offers_the_update_and_can_open_the_installed_one(self):
+        for answer in ("Open 9.9.8", ""):  # chosen, or the alert timed out
+            with self.subTest(answer=answer):
+                self.select_installed("9.9.8")
+                self.desktop(answer=answer)
+                result = self.run_app("--version")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "--version\n")
+                [alert] = self.recorded_alerts()
+                self.assertEqual(alert[0], f"Update cagents to {VERSION}?")
+                self.assertIn(f"cagents 9.9.8 is installed. This copy of Cagents contains {VERSION}.", alert[1])
+                self.assertIn(f"The update downloads cagents {VERSION}", alert[1])
+                self.assertEqual(alert[2:], ["Open 9.9.8", f"Update to {VERSION}"])
+                self.assertFalse(self.opens.exists())
+                self.assertFalse(self.launched.exists())
+                self.reset_installation()
+
+    def test_update_runs_the_installed_updater_in_terminal_then_opens_the_new_release(self):
+        record = 'printf "%s\\n" "$*" > "$HOME/upgrade"'
+        self.select_installed("9.9.8+preview.1", cli=f"{record}; exit 0")
+        self.desktop(answer=f"Update to {VERSION}")
+        result = self.run_app("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # No window opens on the old release while its update is under review.
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(self.launched.exists())
+        self.assertNotIn("--yes", self.opened.read_text())
+        command = self.run_command()
+        self.assertEqual(command.returncode, 0, command.stderr)
+        self.assertIn(f"Updating cagents 9.9.8+preview.1 to {VERSION}.", command.stdout)
+        self.assertEqual((self.home / "upgrade").read_text(), f"daemon upgrade --version {VERSION}\n")
+        self.assertEqual(self.opens.read_text(), f"{self.app}\n")
+        # Only a window of this installation's releases keeps Cagents from opening.
+        # The launcher runs a window from its real path.
+        windows, prefix = re.compile(self.windows.read_text()), self.prefix.resolve()
+        self.assertTrue(windows.search(f"{prefix}/versions/{VERSION}/bin/cagents-ui --window main"))
+        self.assertTrue(windows.search(f"{prefix}/versions/9.9.8/bin/cagents-ui"))
+        self.assertFalse(windows.search(f"{prefix}/versions/{VERSION}/bin/cagentsd"))
+        self.assertFalse(windows.search(f"{self.home}/src/target/dev-runtime/cagents-ui"))
+
+    def test_update_that_reopened_its_windows_opens_no_other(self):
+        self.select_installed("9.9.8", cli="exit 0")
+        self.desktop(answer=f"Update to {VERSION}", window=True)
+        self.run_app()
+        command = self.run_command()
+        self.assertEqual(command.returncode, 0, command.stderr)
+        self.assertFalse(self.opens.exists())
+
+    def test_update_that_does_not_finish_says_the_installed_release_remains(self):
+        self.select_installed("9.9.8", cli="exit 1")
+        self.desktop(answer=f"Update to {VERSION}")
+        self.run_app()
+        command = self.run_command()
+        self.assertEqual(command.returncode, 1)
+        self.assertIn("The update did not finish, and cagents 9.9.8 is still installed.", command.stdout)
+        self.assertFalse(self.opens.exists())
+
+    def test_update_that_selected_the_release_but_reported_a_problem_says_so(self):
+        self.select_installed("9.9.8", cli=f'ln -sfn versions/{VERSION} "$HOME/Library/Application Support/cagents-install/current"; exit 1')
+        self.desktop(answer=f"Update to {VERSION}")
+        self.run_app()
+        command = self.run_command()
+        self.assertEqual(command.returncode, 1)
+        self.assertIn(f"cagents {VERSION} is installed, but the update reported a problem above.", command.stdout)
+        self.assertNotIn("still installed", command.stdout)
+
+    def test_release_that_cannot_update_itself_runs_this_apps_installer(self):
+        self.select_installed("0.2.4+preview.1")
+        self.set_installer('''set -eu
+printf '%s\\n' "$*" "$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" > "$HOME/installed"''')
+        self.desktop(answer=f"Update to {VERSION}")
+        result = self.run_app()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [alert] = self.recorded_alerts()
+        self.assertIn("cagents 0.2.4+preview.1 cannot update itself, so this app's installer runs", alert[1])
+        command = self.run_command()
+        self.assertEqual(command.returncode, 0, command.stderr)
+        self.assertEqual(self.launched.read_text().splitlines(), [
+            f"--version {VERSION} --prefix {self.prefix}",
+            str(self.resources / ARCHIVE), str(self.resources / "SHA256SUMS-macos"),
+        ])
+        self.assertEqual(self.opens.read_text(), f"{self.app}\n")
+
+    def test_installer_route_stops_the_running_daemon_first(self):
+        running = '[ "$*" = "--no-start daemon status --json" ] && echo \'{"data":{"running": true,"daemon_present":true}}\' && exit 0'
+        for stops in (True, False):
+            with self.subTest(stops=stops):
+                stop = f'[ "$*" = "--no-start daemon stop --require-empty" ] && echo stopped >> "$HOME/stops" && exit {0 if stops else 1}'
+                self.select_installed("0.2.4", cli=f"{running}\n{stop}\nexit 2")
+                self.set_installer('touch "$HOME/installed"')
+                self.desktop(answer=f"Update to {VERSION}")
+                self.run_app()
+                command = self.run_command()
+                self.assertEqual((self.home / "stops").read_text(), "stopped\n")
+                self.assertIn("Stopping the cagents daemon.", command.stdout)
+                self.assertEqual(self.launched.exists(), stops)
+                if stops:
+                    self.assertEqual(command.returncode, 0, command.stderr)
+                else:
+                    self.assertEqual(command.returncode, 1)
+                    self.assertIn("The daemon is still running, so nothing was changed.", command.stdout)
+                    self.assertIn("open Cagents again; it runs the installer for you.", command.stdout)
+                    self.assertFalse(self.opens.exists())
+                self.launched.unlink(missing_ok=True)
+                (self.home / "stops").unlink()
+                self.reset_installation()
+
+    def test_changed_installer_is_not_offered_to_a_release_that_cannot_update_itself(self):
+        self.select_installed("0.2.4")
+        executable(self.installer, 'touch "$HOME/installed"')
+        self.desktop(answer=f"Update to {VERSION}")
+        result = self.run_app("--version")
+        self.assertEqual(result.stdout, "--version\n")
+        offer, explanation = self.recorded_alerts()
+        self.assertIn("The installer in this copy of Cagents is incomplete or changed.", explanation[1])
+        self.assertIn(f"curl -fsSL https://github.com/CarsonBurke/cagents/releases/download/v{VERSION}/", explanation[1])
+        cli = str((self.prefix / "versions/0.2.4/bin/cagents").resolve()).replace("'", "'\\''")
+        self.assertIn(f"'{cli}' --no-start daemon stop --require-empty\n", explanation[1])
+        self.assertFalse(self.opens.exists())
+        self.assertEqual(list(self.home.glob("cagents-update.*")), [])
+
+    def test_update_that_cannot_start_says_why_and_opens_the_installed_release(self):
+        self.select_installed("9.9.8")
+        self.desktop(answer=f"Update to {VERSION}", opens=False)
+        result = self.run_app("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "--version\n")
+        offer, explanation = self.recorded_alerts()
+        self.assertEqual(explanation[0], f"Cagents cannot update to {VERSION}")
+        self.assertIn("Terminal did not open.", explanation[1])
+        self.assertIn("on the About page in Settings", explanation[1])
+        cli = str((self.prefix / "versions/9.9.8/bin/cagents").resolve()).replace("'", "'\\''")
+        self.assertIn(f"'{cli}' daemon upgrade --version {VERSION}", explanation[1])
+        self.assertEqual(explanation[2:], ["Open 9.9.8"])
+        self.assertEqual(list(self.home.glob("cagents-update.*")), [])
+
+    def test_newer_build_the_updater_refuses_is_only_announced(self):
+        for installed, bundled in (("9.9.8-rc.1", VERSION), ("9.9.8", f"{VERSION}+local")):
+            with self.subTest(installed=installed, bundled=bundled):
+                self.select_installed(installed)
+                (self.resources / "release-version").write_text(bundled + "\n")
+                self.desktop(answer=f"Update to {bundled}")
+                result = self.run_app("--version")
+                self.assertEqual(result.stdout, "--version\n")
+                [notice] = self.recorded_alerts()
+                self.assertEqual(notice[0], f"Cagents opens {installed}")
+                self.assertEqual(notice[2:], [f"Open {installed}"])
+                self.assertFalse(self.opens.exists())
+                self.reset_installation()
+                (self.resources / "release-version").write_text(VERSION + "\n")
+
+    def test_newer_bundled_release_in_a_headless_launch_logs_instead_of_asking(self):
+        self.select_installed("9.9.8")
+        self.desktop(session="Background", answer=f"Update to {VERSION}")
+        result = self.run_app("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "--version\n")
+        self.assertIn(f"contains cagents {VERSION}, but opens the installed 9.9.8. To update, run: ", result.stderr)
+        self.assertIn(f"daemon upgrade --version {VERSION}", result.stderr)
+        self.assertEqual(self.recorded_alerts(), [])
+        self.assertFalse(self.opens.exists())
+
+    def test_older_bundled_release_says_the_newer_installed_one_opens(self):
+        self.select_installed("10.0.0")
+        self.desktop(answer="Open 10.0.0")
+        result = self.run_app("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "--version\n")
+        [notice] = self.recorded_alerts()
+        self.assertEqual(notice[0], "Cagents opens 10.0.0, the newer installed release")
+        self.assertEqual(notice[1], f"This copy of Cagents contains {VERSION}, which is older than the installed 10.0.0.")
+        self.assertEqual(notice[2:], ["Open 10.0.0"])
+        self.assertFalse(self.launched.exists())
+
+    def test_older_bundled_release_in_a_headless_launch_only_logs(self):
+        self.select_installed("10.0.0")
+        self.desktop(session="Background")
+        result = self.run_app("--version")
+        self.assertEqual(result.stdout, "--version\n")
+        self.assertIn("opening the newer installed release 10.0.0", result.stderr)
+        self.assertEqual(self.recorded_alerts(), [])
+
+    def test_a_release_another_launch_installed_meanwhile_is_compared_too(self):
+        # This launch found no installation, and another finished first with
+        # an older release, so the bootstrap installer refuses to replace it.
+        self.simulate_install()
+        (self.prefix / ".previous").unlink()
+        (self.prefix / "versions").mkdir()
+        (self.prefix / "current").rename(self.prefix / "versions/9.9.8")
+        executable(self.prefix / "versions/9.9.8/bin/cagents", "exit 1")
+        self.set_installer('''set -eu
+touch "$4/.previous"
+ln -s versions/9.9.8 "$4/current"
+exit 1''')
+        self.desktop(answer="Open 9.9.8")
+        result = self.run_app("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "--version\n")
+        [alert] = self.recorded_alerts()
+        self.assertEqual(alert[0], f"Update cagents to {VERSION}?")
+
+    def test_releases_are_ordered_by_semver_precedence(self):
+        script = (ROOT / "packaging/macos/first-launch").read_text()
+        function = script[script.index("precedence() {"):script.index("\n}\n", script.index("precedence() {")) + 3]
+        cases = [
+            ("0.2.7", "0.2.6", "1"), ("0.2.6", "0.2.6+preview.1", "0"), ("0.2.6", "0.2.7", "-1"),
+            ("0.10.0", "0.9.0", "1"), ("1.0.0-alpha", "1.0.0", "-1"),
+            ("1.0.0-alpha.1", "1.0.0-alpha", "1"), ("1.0.0-alpha.beta", "1.0.0-alpha.1", "1"),
+            ("1.0.0-beta.11", "1.0.0-beta.2", "1"), ("1.0.0-rc.1+local", "1.0.0-beta.11", "1"),
+            ("0.2.7-rc.1", "0.2.6+local", "1"),
+        ]
+        for left, right, expected in cases:
+            result = subprocess.run(["/bin/sh", "-c", f'{function}\nprecedence "$1" "$2"', "sh", left, right],
+                                    text=True, capture_output=True)
+            self.assertEqual((result.returncode, result.stdout), (0, expected + "\n"), (left, right))
+        for invalid in ("01.2.3", "1.2", "1.2.3~local", "1.2.3-", "1.2.3+", "1.2.3-01"):
+            result = subprocess.run(["/bin/sh", "-c", f'{function}\nprecedence "$1" 1.0.0', "sh", invalid],
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0, invalid)
 
     def test_disk_image_contains_offline_install_inputs_and_a_stable_alias(self):
         self.assertEqual((self.image / "Applications").readlink(), Path("/Applications"))

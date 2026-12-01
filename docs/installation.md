@@ -275,6 +275,21 @@ page, choose a release with a `Cagents-arm64.dmg` asset. Download and open it.
 
 After that, double-click Cagents to open it. [Apple’s first-open instructions](https://support.apple.com/en-us/102445)
 
+A disk image never replaces an existing installation by itself. If you open a
+newer disk image's app, it asks before any window opens. With 0.2.6 or later
+installed, **Update** opens Terminal and runs the installed release's
+`cagents daemon upgrade --version`, which downloads the release, shows which
+terminals and agents the update stops or restarts, and asks you to confirm.
+0.2.4 cannot update itself, so Terminal runs the disk image's installer
+instead: close every terminal and agent session and quit cagents first, then
+Terminal stops the daemon (which refuses while sessions remain) and installs
+the new release. Either way, Cagents then opens on the new release. If you
+open the installed release instead, 0.2.6 and later still offer the update in
+the app. An older disk image says the newer installed release opens, and opens
+it. A prerelease or local build only says it cannot replace the installed
+release. A launch outside the graphical session, such as over SSH, doesn't
+wait for an answer: it logs the message and opens the installed release.
+
 **Install from Terminal.** Use this method for releases without a disk image,
 or to verify the installer and archive before running them. The command below
 uses v0.2.4. To use another release, change `tag` to a version with an Apple
