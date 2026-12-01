@@ -562,7 +562,7 @@ fi
 # array of the user frames.
 log_turn() {
     [ "$probe" = false ] && [ -f "$turns_file" ] || return 0
-    jq -cn --arg event "$1" --argjson frames "${2:-[]}" --arg time "$EPOCHREALTIME" --argjson pid "$$" \
+    jq -cn --arg event "$1" --argjson frames "${2:-[]}" --arg time "${EPOCHREALTIME/,/.}" --argjson pid "$$" \
         --arg session "$session" --argjson turn "$turn" --argjson ancestors "$ancestors" \
         '{event:$event,time:($time | tonumber),pid:$pid,session:$session,turn:$turn,ancestors:$ancestors,
           prompts:[$frames[] | .message.content | if type == "array" then map(.text // "") | join("") else . end]}' \
@@ -598,7 +598,8 @@ fi
 # While fixture-turn-seconds holds a whole number of seconds, every turn, the
 # first included, stays busy that long and then ends successfully, unless it
 # is interrupted first: a conversation whose turns take time, so prompts
-# queued behind one keep it working.
+# queued behind one keep it working. deliver_queued's turn, which answers what
+# the provider itself received mid-turn, still ends at once.
 turn_seconds=
 if [ "$probe" = false ] && [ -s "$config/fixture-turn-seconds" ]; then
     turn_seconds=$(head -n 1 "$config/fixture-turn-seconds")

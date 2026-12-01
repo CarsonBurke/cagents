@@ -1176,10 +1176,13 @@ def console_relaunch(before: dict, after: dict, terminal_id: str) -> bool:
 def confirmed_interruption(before: dict, after: dict, key: str) -> bool:
     """A cancelled run needs this rehearsal's consent and exact parent receipt."""
     target = after.get("target",{})
-    consented = target.get("working") == "i" or target.get("interrupt_consented") is True
+    old, new = before["agents"][key], after["agents"].get(key,{})
+    # Typing i at the working choice, or a yes to a review that named this
+    # agent among those it interrupts (the default since #5589).
+    consented = (target.get("working") == "i"
+                 or old.get("agent",{}).get("name") in (target.get("interrupt_consented") or []))
     if not consented or verified_recovery(before,after) is None:
         return False
-    old, new = before["agents"][key], after["agents"].get(key,{})
     source = old.get("agent",{}).get("session",{}).get("Chat",{})
     if (not old.get("run") or old["run"] != new.get("run") or old.get("state") != "Running"
             or new.get("state") != "Cancelled" or source.get("launch",{}).get("provider") != "Codex"):

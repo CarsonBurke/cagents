@@ -34,8 +34,13 @@ FENCED = 'An update is in progress'
 # checking the drain, saving the census and preparing the windows.
 DRAIN_SLACK_SECONDS = 15
 # Phrases a transcript of the update must not hold about this work. The
-# update's own reassurance, "nothing was lost", is not a loss.
-LOST = re.compile(r'(?<!nothing was )(?<!nothing is )\blost\b|\bNot sent\b|UNVERIFIED_BEHIND', re.IGNORECASE)
+# update's own reassurance, such as "nothing was lost", is not a loss.
+LOST = re.compile(r'\blost\b|\bNot sent\b|UNVERIFIED_BEHIND', re.IGNORECASE)
+REASSURED = re.compile(r'\b(?:nothing|no work|none of it)\s+(?:is|was|were|has been)\s+lost\b', re.IGNORECASE)
+
+
+def reports_loss(line):
+    return bool(LOST.search(REASSURED.sub('', line)))
 DAEMON = re.compile(r'/versions/([^/]+)/bin/cagentsd$')
 
 
@@ -89,13 +94,15 @@ def read_work(root):
     return json.loads((Path(root)/WORK).read_text())
 
 
-def send_item(rehearsal, work, kind, index, *, held=False):
+def send_item(rehearsal, work, kind, index, *, held=False, timeout=90):
     text = token(kind if not held else 'held', index, work['nonce'])
     words = (f'Queued prompt {index}: {text}' if kind == 'prompt'
              else f'Queued message {index}: {text}')
     command = ('agent', 'send', work['agent'], words) if kind == 'prompt' else ('send', work['agent'], words)
+    # During the handover no CLI may start a daemon of its own.
+    prefix = ('--no-start',) if held else ()
     sent = time.time()
-    code, response = rehearsal.cli(*command, check=False)
+    code, response = rehearsal.cli(*prefix, *command, check=False, timeout=timeout)
     item = {'kind': 'held' if held else kind, 'index': index, 'token': text, 'sent_at': sent,
             'exit': code, 'response': response, 'run': run_id(response), 'start': start_of(response)}
     work['items'].append(item)
@@ -108,6 +115,9 @@ def send_item(rehearsal, work, kind, index, *, held=False):
                                 '--codex-pause 60')
     elif code:
         rehearsal.errors.append(f'queued work: `{" ".join(command[:2])}` for {text} exited {code}')
+    elif not item['run']:
+        rehearsal.errors.append(f'queued work: {text} was accepted without a run to wait for, so its outcome '
+                                f'is unchecked: {json.dumps(response)[:300]}')
     return item
 
 
@@ -140,12 +150,20 @@ def queue_behind(rehearsal, prompts, agent=AGENT, *, turn_seconds=None):
     return work
 
 
+# How long the prompt sent during the drain may take; the rehearsal waits a
+# little longer for it before it reads the record.
+HELD_SEND_SECONDS = 45
+
+
 def send_while_draining(rehearsal):
     """Send one prompt once the update holds new turns; it must wait for NEW."""
-    work = read_work(rehearsal.root)
-    if any(item['kind'] == 'held' for item in work['items']):
-        return
-    send_item(rehearsal, work, 'prompt', 1, held=True)
+    try:
+        work = read_work(rehearsal.root)
+        if any(item['kind'] == 'held' for item in work['items']):
+            return
+        send_item(rehearsal, work, 'prompt', 1, held=True, timeout=HELD_SEND_SECONDS)
+    except Exception as error:  # the thread's failure must reach the report
+        rehearsal.errors.append(f'queued work: sending the prompt during the drain failed: {error!r}')
 
 
 def turn_log(root):
@@ -186,19 +204,21 @@ def executable_version(executable):
     return match[1] if match else None
 
 
-def old_daemon_last_seen(owners, new_version):
-    """The last time a daemon other than NEW was seen holding the daemon lock.
+def handover(owners, new_version):
+    """(OLD last seen, NEW first seen) holding the daemon lock.
 
     OWNERS is the rehearsal's record of the lock's holder: a list of
     {pid, executable, first_seen, last_seen}, with pid None while no daemon
-    held it. None when nothing was recorded, so the caller falls back to
-    each provider's ancestry.
+    held it. Either time is None when that daemon was never seen; NEW's
+    counts only after OLD's last sighting.
     """
-    if not owners:
-        return None
-    seen = [row['last_seen'] for row in owners
-            if row.get('pid') is not None and executable_version(row.get('executable')) != new_version]
-    return max(seen) if seen else None
+    old = [row['last_seen'] for row in owners or ()
+           if row.get('pid') is not None and executable_version(row.get('executable')) != new_version]
+    old_seen = max(old) if old else None
+    new = [row['first_seen'] for row in owners or ()
+           if row.get('pid') is not None and executable_version(row.get('executable')) == new_version
+           and (old_seen is None or row['first_seen'] > old_seen)]
+    return old_seen, (min(new) if new else None)
 
 
 def prompt_text(record):
@@ -229,13 +249,14 @@ def transcript_counts(root, tokens):
 
 
 def phase_times(phases):
-    """When the update was confirmed and when it began closing windows."""
+    """When the update was confirmed and when it began closing windows.
+
+    A job is past confirmation from WaitingForIdle on; one approved in
+    advance (`--yes`) never shows AwaitingConfirmation at all.
+    """
     confirmed = closing = None
-    asked = False
     for row in phases:
-        if row['phase'] == 'AwaitingConfirmation':
-            asked = True
-        elif asked and confirmed is None and row['phase'] in ('WaitingForIdle', 'ClosingWindows', 'Installing', 'Complete'):
+        if confirmed is None and row['phase'] in ('WaitingForIdle', 'ClosingWindows', 'Installing', 'Complete'):
             confirmed = row['time']
         if confirmed is not None and closing is None and row['phase'] in ('ClosingWindows', 'Installing', 'Complete'):
             closing = row['time']
@@ -243,19 +264,24 @@ def phase_times(phases):
 
 
 def assess(work, turns, counts, phases, *, new_version, turn_seconds=None, wait_for_idle=False, outcomes=None,
-           owners=None):
+           owners=None, drain_limit=None, original_outcome=None):
     """Measure what became of the queued work. Returns (result, errors).
 
-    An item started after confirmation must have started once no daemon but
-    NEW held the daemon lock (OWNERS, see `old_daemon_last_seen`), or, with
-    no record of the lock, under a provider NEW started.
+    An item started after confirmation must have started once NEW held the
+    daemon lock that OLD released (OWNERS, see `handover`), or, with no
+    record of the lock, under a provider NEW started. With
+    --wait-for-idle the drain may last DRAIN_LIMIT, the longest turn the
+    update waits for, plus its own work.
     """
     errors = []
     confirmed, closing = phase_times(phases)
-    old_seen = old_daemon_last_seen(owners, new_version)
+    old_seen, new_seen = handover(owners, new_version)
     if owners and old_seen is None:
         errors.append('queued work: the old daemon was never seen holding the daemon lock')
+    if owners and new_seen is None:
+        errors.append(f'queued work: NEW {new_version} was never seen holding the daemon lock after OLD')
     result = {'confirmed_at': confirmed, 'closing_windows_at': closing, 'old_daemon_last_seen': old_seen,
+              'new_daemon_first_seen': new_seen,
               'drain_seconds': None if confirmed is None or closing is None else round(closing-confirmed, 3),
               'items': []}
     if confirmed is None:
@@ -270,18 +296,24 @@ def assess(work, turns, counts, phases, *, new_version, turn_seconds=None, wait_
             start = found[0]
             row.update(started_at=start['time'], provider_pid=start['pid'], daemon=daemon_version(start),
                        before_confirmation=confirmed is not None and start['time'] < confirmed)
-            if old_seen is not None:
-                row['served_by'] = 'NEW' if start['time'] > old_seen else 'OLD'
+            if owners:
+                # Between the two sightings, at most one poll apart, nobody
+                # is known to have served it.
+                row['served_by'] = ('OLD' if old_seen is None or start['time'] <= old_seen
+                                    else 'NEW' if new_seen is not None and start['time'] >= new_seen
+                                    else 'handover')
             else:
                 row['served_by'] = 'NEW' if row['daemon'] == new_version else row['daemon']
             # A provider NEW did not start, carried across the update.
             row['carried'] = row['daemon'] is not None and row['daemon'] != new_version
             # Prompts one turn took together keep the order the turn read them in.
-            position = next(index for index, prompt in enumerate(start['prompts']) if item['token'] in prompt)
+            position = next((index, prompt.index(item['token'])) for index, prompt in enumerate(start['prompts'])
+                            if item['token'] in prompt)
             order.append((start['time'], position, item['token']))
             if not row['before_confirmation'] and row['served_by'] != 'NEW':
-                where = ('while the old daemon still held the daemon lock' if old_seen is not None
-                         else f'on {row["daemon"] or "an unidentified daemon"}')
+                where = ({'OLD': 'while the old daemon still held the daemon lock',
+                          'handover': 'while no daemon was seen holding the daemon lock'}.get(row['served_by'])
+                         if owners else f'on {row["daemon"] or "an unidentified daemon"}')
                 errors.append(f'queued work: {item["token"]} started after the update was confirmed {where}, '
                               f'not on NEW {new_version}')
         elif not found:
@@ -313,14 +345,28 @@ def assess(work, turns, counts, phases, *, new_version, turn_seconds=None, wait_
                                 'ended': None if end is None else end['event'],
                                 'remaining_seconds': None if end is None else round(end['time']-confirmed, 3)})
     result['running_at_confirmation'] = running
-    if wait_for_idle and turn_seconds:
+    # The agent's own turns, which the update must not have interrupted.
+    sessions = {start['session'] for item in work['items'] for start in starts(turns, item['token'])}
+    interrupted = [row for row in turns if row.get('event') == 'interrupted' and row.get('session') in sessions]
+    if interrupted:
+        errors.append(f'queued work: {work["agent"]}\'s provider logged {len(interrupted)} interrupted turn(s); '
+                      'the update must carry its running turn to its end')
+    if work.get('original_run') and outcomes is not None and str(original_outcome).lower() != 'succeeded':
+        errors.append(f'queued work: the run the work queued behind, {work["original_run"]}, ended '
+                      f'{original_outcome}, not succeeded')
+    if turn_seconds:
         result['turn_seconds'] = turn_seconds
-        if not result['on_new'] - len(held):
+    if wait_for_idle and turn_seconds:
+        new_items = sum(row.get('served_by') == 'NEW' and not row.get('before_confirmation')
+                        for row in result['items'] if row['kind'] != 'held')
+        if not new_items:
             errors.append('queued work: case-invalid: no queued prompt was left for NEW when the update was '
                           'confirmed, so the turns did not keep restarting; queue more or lengthen the turns')
-        if result['drain_seconds'] is not None and result['drain_seconds'] > turn_seconds + DRAIN_SLACK_SECONDS:
+        limit = max(turn_seconds, drain_limit or 0)
+        result['drain_limit_seconds'] = limit + DRAIN_SLACK_SECONDS
+        if result['drain_seconds'] is not None and result['drain_seconds'] > limit + DRAIN_SLACK_SECONDS:
             errors.append(f'queued work: the update drained for {result["drain_seconds"]}s, longer than one '
-                          f'{turn_seconds}s turn and {DRAIN_SLACK_SECONDS}s of its own work')
+                          f'{limit}s turn and {DRAIN_SLACK_SECONDS}s of its own work')
     for row in held:
         if row.get('before_confirmation'):
             errors.append(f'queued work: {row["token"]}, sent while the update drained, started before it was confirmed')
@@ -356,7 +402,8 @@ def wait_for_starts(root, work, deadline):
     return turn_log(root)
 
 
-def verify(rehearsal, *, new_version, phases, owners=None, wait_for_idle=False, update_logs=()):
+def verify(rehearsal, *, new_version, phases, owners=None, wait_for_idle=False, update_logs=(), drain_limit=None,
+           held_expected=False):
     """Wait for the queued work on NEW, measure it and save the record."""
     root = rehearsal.root
     work = read_work(root)
@@ -374,10 +421,14 @@ def verify(rehearsal, *, new_version, phases, owners=None, wait_for_idle=False, 
     turns = turn_log(root)
     counts = transcript_counts(root, [item['token'] for item in work['items']])
     result, errors = assess(work, turns, counts, phases, new_version=new_version, turn_seconds=turn_seconds,
-                            wait_for_idle=wait_for_idle, outcomes=outcomes, owners=owners)
+                            wait_for_idle=wait_for_idle, outcomes=outcomes, owners=owners,
+                            drain_limit=drain_limit, original_outcome=original)
+    if held_expected and not any(item['kind'] == 'held' for item in work['items']):
+        errors.append('queued work: case-invalid: no prompt was sent during the drain; the update was never '
+                      'seen waiting for turns to finish')
     lost = []
     for path in update_logs:
-        lost += [line.strip() for line in Path(path).read_text(errors='replace').splitlines() if LOST.search(line)]
+        lost += [line.strip() for line in Path(path).read_text(errors='replace').splitlines() if reports_loss(line)]
     if lost:
         errors.append('queued work: the update reported work as lost or unsent: ' + ' | '.join(lost[:5]))
     result.update(agent=work['agent'], original_run=work.get('original_run'), original_outcome=original,

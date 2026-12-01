@@ -276,6 +276,29 @@ def process_identity(pid):
     return None if fields[0] in ('Z','X') else (int(pid), int(fields[19]))
 
 
+REVIEW_INTERRUPTS = re.compile(r'^  Interrupted and resumed \(\d+\)')
+REVIEW_YES = re.compile(r"^\[rehearsal prompt='[^']*\[Y/n\]' answer='(?:y|yes)'\]$", re.IGNORECASE)
+
+
+def interruptions_consented(transcript, *, approved=False):
+    """The agents an update's review said it would interrupt, when the review
+    was then answered yes (or approved in advance with APPROVED)."""
+    names, listed = [], None
+    for line in transcript.splitlines():
+        if REVIEW_INTERRUPTS.match(line):
+            listed = []
+        elif listed is not None and line.startswith('    '):
+            listed.append(line.strip().split(' · ',1)[0])
+        elif listed is not None:
+            names += listed
+            listed = None
+        if REVIEW_YES.match(line.strip()) or approved:
+            yield from names
+            names = []
+    if approved and listed:
+        yield from listed
+
+
 def daemon_owner(root):
     """The private daemon's identity from its lock, or None."""
     try:
@@ -1974,7 +1997,10 @@ class Rehearsal:
         self.checkpoint_stop.set()
         self.checkpoint_thread.join(2)
         for thread in self.drain_threads:
-            thread.join(60)
+            thread.join(queued.HELD_SEND_SECONDS+15)
+            if thread.is_alive():
+                self.errors.append('queued work: the prompt sent during the drain was still being sent when '
+                                   'the update ended')
         (self.root/'logs/checkpoint-observations.json').write_text(json.dumps(self.checkpoint_observations,indent=2)+'\n')
         (self.root/'logs/update-phases.json').write_text(json.dumps(self.update_phases,indent=2)+'\n')
         (self.root/'logs/daemon-owners.json').write_text(json.dumps(self.daemon_owners,indent=2)+'\n')
@@ -2656,13 +2682,8 @@ class Rehearsal:
                 update_args.append('--require-working')
             if args.natural_idle:
                 update_args.append('--require-idle')
-            # Since #5589 a confirmed update interrupts active turns unless
-            # told to wait, so answering its review yes consents to that.
-            waits = args.natural_idle or '--wait-for-idle' in args.upgrade_arg
-            confirms = args.yes or args.answer.strip().lower() in ('','y','yes')
             (self.root/'rehearsal-target.json').write_text(json.dumps({
-                'version':args.new_version,'working':args.working,'started':time.time(),
-                'interrupt_consented':args.working=='i' or (confirms and not waits)})+'\n')
+                'version':args.new_version,'working':args.working,'started':time.time()})+'\n')
             if args.feed:
                 self.header_offers_update(args.new_version)
             transcripts = queued.snapshot_transcripts(self.root,self.root/'records/before/transcripts.json')
@@ -2686,6 +2707,9 @@ class Rehearsal:
                     self.errors.append('this fresh job did not produce the required source-bound Prepared checkpoint')
             target = json.loads((self.root/'rehearsal-target.json').read_text())
             target['finished'] = time.time()
+            target['interrupt_consented'] = sorted({name for path in sorted((self.root/'logs').glob('update-*.log'))
+                                                    for name in interruptions_consented(path.read_text(errors='replace'),
+                                                                                        approved=args.yes)})
             (self.root/'rehearsal-target.json').write_text(json.dumps(target)+'\n')
             if args.fail_new_daemon:
                 if not code:
@@ -2751,8 +2775,10 @@ class Rehearsal:
                 self.notes.append('a window confirmed "Updated to cagents '+args.new_version+'": '
                                   +(', '.join(self.shown_updated) or 'none seen'))
             if args.queue_behind:
+                # --wait-for-idle waits for the offline Codex turn too.
                 result = queued.verify(self,new_version=args.new_version,phases=self.update_phases,
-                                       owners=self.daemon_owners,
+                                       owners=self.daemon_owners,held_expected=args.send_while_draining,
+                                       drain_limit=None if args.no_codex else args.codex_pause,
                                        wait_for_idle='--wait-for-idle' in args.upgrade_arg,
                                        update_logs=sorted((self.root/'logs').glob('update-*.log')))
                 self.queued_summary = queued.summary(result)
@@ -2915,7 +2941,7 @@ def seed_options(parser):
     parser.add_argument('--queue-behind',type=int,default=0,metavar='N',
                         help=f'queue N prompts, and one message after the first, behind {queued.AGENT}\'s running turn; after the update each must run once, in order, on NEW')
     parser.add_argument('--turn-seconds',type=int,default=0,metavar='SECONDS',
-                        help=f'every turn of {queued.AGENT}, the first included, ends by itself after SECONDS unless interrupted')
+                        help=f'each turn {queued.AGENT} starts, the first included, ends by itself after SECONDS unless interrupted')
 
 
 def seed_flags(args):
@@ -3000,9 +3026,15 @@ def main():
         parser.error('working cases forbid --yes because the actual working choice must be observed')
     if args.command in ('run','seed') and (args.queue_behind < 0 or args.turn_seconds < 0):
         parser.error('--queue-behind and --turn-seconds must not be negative')
-    if args.command in ('run','seed') and args.queue_behind + 1 > queued.MAX_QUEUED:
-        parser.error(f'--queue-behind takes at most {queued.MAX_QUEUED-1}: the daemon holds {queued.MAX_QUEUED} '
-                     'prompts and messages behind a run, and the message is one of them')
+    if args.command in ('run','seed'):
+        # The message, and the prompt sent while draining, wait in the same queue.
+        room = queued.MAX_QUEUED - 1 - int(getattr(args,'send_while_draining',False))
+        if args.queue_behind > room:
+            parser.error(f'--queue-behind takes at most {room}: the daemon holds {queued.MAX_QUEUED} prompts and '
+                         'messages behind a run, the message and any prompt sent while draining among them')
+    if args.command == 'run' and args.queue_behind and (args.fail_new_daemon or args.expect_refusal):
+        parser.error('--queue-behind measures work after a completed update; it cannot be combined with '
+                     '--fail-new-daemon or --expect-refusal')
     if args.command == 'run' and args.queue_behind and not args.turn_seconds:
         parser.error('--queue-behind needs --turn-seconds: the update carries the Claude chat, running turn '
                      'and all, so its queue moves only once that turn ends by itself')

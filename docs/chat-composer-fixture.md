@@ -365,7 +365,11 @@ behind an agent's run once that run ends.
 To have every turn take time, the first included, write a whole number of
 seconds to `home/.claude/fixture-turn-seconds`. Each turn then stays busy that
 long, unless it is interrupted first, and ends successfully, so prompts queued
-behind an agent keep it working. Anything else makes the provider exit with
+behind an agent keep it working. The exception is the turn that takes the
+messages the provider itself received during a turn (after a Send now, for
+example): it answers them at once. Prompts the daemon holds behind a run reach
+the provider one at a time after the run ends, so each of their turns takes
+the full time. Anything else makes the provider exit with
 status 2 and say so.
 
 While `home/.claude/fixture-turns.jsonl` exists, each turn appends a line when

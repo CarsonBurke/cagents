@@ -489,7 +489,7 @@ class Comparison(unittest.TestCase):
         self.assertFalse(any(row['regression'] for row in records.compare(before,after)))
         # A yes to the review of an update that interrupts by default (#5589).
         by_default = copy.deepcopy(after)
-        by_default['target'].update(working='',interrupt_consented=True)
+        by_default['target'].update(working='',interrupt_consented=['named'])
         self.assertTrue(records.confirmed_interruption(before,by_default,'agent'))
         # A window card saved before Codex named its thread (#5607): the
         # daemon's record of the chat names it.
@@ -502,7 +502,8 @@ class Comparison(unittest.TestCase):
         self.assertFalse(records.confirmed_interruption(unnamed,after,'agent'))
         for name, mutate in {
             'enter':lambda a:a['target'].update(working=''),
-            'waited':lambda a:a['target'].update(working='',interrupt_consented=False),
+            'waited':lambda a:a['target'].update(working='',interrupt_consented=[]),
+            'another-agent':lambda a:a['target'].update(working='',interrupt_consented=['other']),
             'new-run':lambda a:a['agents']['agent'].update(run='other'),
             'no-receipt':lambda a:a['fixture_events'].pop(),
             'child-only':lambda a:a['fixture_events'][3].update(parent=False),
@@ -1136,8 +1137,9 @@ class QueuedWork(unittest.TestCase):
         for line in ("2 prompts were lost", "Not sent: Earlier message: x", "UNVERIFIED_BEHIND chat"):
             self.assertTrue(lost.search(line), line)
         for line in ("It was kept running; nothing was lost. Run `cagents daemon status`, then retry.",
-                     "Nothing is lost", "closed 3 conversations"):
-            self.assertFalse(lost.search(line), line)
+                     "Nothing is lost", "no work was lost", "closed 3 conversations"):
+            self.assertFalse(self.queued.reports_loss(line), line)
+        self.assertTrue(self.queued.reports_loss("nothing was lost, but 2 prompts were lost"))
 
     def assess(self, work, turns, phases=PHASES, **options):
         counts = {item["token"]: sum(item["token"] in p for row in turns if row["event"] == "started"
@@ -1206,8 +1208,8 @@ class QueuedWork(unittest.TestCase):
         new = f"/r/home/.local/share/cagents-install/versions/{self.NEW}/bin/cagentsd"
         return [{"pid": 5, "start_ticks": 1, "executable": old, "first_seen": 0, "last_seen": old_until},
                 {"pid": None, "start_ticks": None, "executable": None, "first_seen": old_until + .02,
-                 "last_seen": old_until + 1},
-                {"pid": 8, "start_ticks": 2, "executable": new, "first_seen": old_until + 1, "last_seen": 60}]
+                 "last_seen": old_until + .03},
+                {"pid": 8, "start_ticks": 2, "executable": new, "first_seen": old_until + .05, "last_seen": 60}]
 
     def test_a_carried_provider_counts_as_new_only_once_the_old_daemon_is_gone(self):
         # A retained Claude actor keeps OLD's holder above the provider.
@@ -1222,9 +1224,61 @@ class QueuedWork(unittest.TestCase):
         result, errors = self.assess(work, turns, owners=self.owners(30.5))
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("T0 started after the update was confirmed while the old daemon still held", errors[0])
-        # A record that never saw OLD cannot place anything.
+        # A record that never saw OLD, or NEW after it, cannot place anything.
         _, errors = self.assess(work, turns, owners=self.owners(25)[1:])
-        self.assertIn("never seen holding the daemon lock", "\n".join(errors))
+        self.assertIn("old daemon was never seen holding the daemon lock", "\n".join(errors))
+        _, errors = self.assess(work, turns, owners=self.owners(25)[:2])
+        self.assertIn("was never seen holding the daemon lock after OLD", "\n".join(errors))
+        # Between OLD's last sighting and NEW's first, nobody is known to serve.
+        result, errors = self.assess(work, [self.turn(25.04, "T0", self.OLD), self.turn(31, "T1", self.OLD)],
+                                     owners=self.owners(25))
+        self.assertEqual(result["items"][0]["served_by"], "handover")
+        self.assertIn("while no daemon was seen holding the daemon lock", "\n".join(errors))
+
+    def test_a_confirmation_in_advance_still_counts(self):
+        # --yes: the job goes straight to WaitingForIdle.
+        phases = [{"time": 0, "phase": "Verifying"}, *self.PHASES[1:]]
+        self.assertEqual(self.queued.phase_times(phases), (10, 20))
+
+    def test_the_turn_queued_behind_must_end_by_itself(self):
+        work = {**self.work("prompt"), "original_run": "first"}
+        turns = [self.turn(2, None, self.OLD, turn=1), self.turn(12, None, self.OLD, turn=1, event="interrupted"),
+                 self.turn(30, "T0", self.NEW)]
+        _, errors = self.assess(work, turns, original_outcome="Cancelled")
+        text = "\n".join(errors)
+        self.assertIn("logged 1 interrupted turn", text)
+        self.assertIn("first, ended Cancelled, not succeeded", text)
+        _, errors = self.assess(work, turns[2:], original_outcome="Succeeded")
+        self.assertEqual(errors, [])
+
+    def test_the_drain_may_last_as_long_as_the_turn_it_waits_for(self):
+        work = self.work("prompt")
+        slow = [*self.PHASES[:2], {"time": 60, "phase": "ClosingWindows"}]
+        turns = [self.turn(70, "T0", self.NEW)]
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True)
+        self.assertTrue(any("drained for 50s" in error for error in errors), errors)
+        result, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, drain_limit=40)
+        self.assertEqual(errors, [])
+        self.assertEqual(result["drain_limit_seconds"], 55)
+        # Only a prompt sent during the drain on NEW leaves the case invalid.
+        work = self.work("prompt", "held")
+        turns = [self.turn(5, "T0", self.OLD), self.turn(70, "T1", self.NEW)]
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, drain_limit=40)
+        self.assertTrue(any("case-invalid" in error for error in errors), errors)
+
+    def test_the_review_names_the_interruptions_a_yes_consents_to(self):
+        from rehearse_update_run import interruptions_consented
+        review = (
+            "  Keep running (8)        4 terminals, 4 agents; work continues\n"
+            "    console-alpha · Seeded console · alpha: keeps working\n"
+            "  Interrupted and resumed (1)   stop their current turn, then restart on the same conversation\n"
+            "    codex-alpha · Offline Codex rehearsal · Codex rehearsal · alpha: its current turn stops\n"
+            "Update now? [Y/n] \n")
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Update now? [Y/n]' answer='yes']\n")),
+                         ["codex-alpha"])
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Update now? [Y/n]' answer='n']\n")), [])
+        self.assertEqual(list(interruptions_consented(review)), [])
+        self.assertEqual(list(interruptions_consented(review, approved=True)), ["codex-alpha"])
 
     def test_wait_for_idle_must_leave_work_for_new_and_drain_within_one_turn(self):
         work = self.work("prompt", "prompt", "held")
