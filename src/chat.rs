@@ -5087,8 +5087,6 @@ mod retained_native_pair_tests {
 
 #[cfg(test)]
 mod tests {
-    /// The prompt the daemon sends to carry on a turn an update stopped
-    /// reads as cagents' note, its words on demand, and nothing else does.
     /// A conversation is never named by the prompt cagents sent to carry
     /// on after an update, even while only a provisional name stands.
     #[cfg(feature = "host")]
@@ -5098,6 +5096,8 @@ mod tests {
         assert!(super::OpeningTitle::from_text("Tidy the settings loader").is_some());
     }
 
+    /// The prompt the daemon sends to carry on a turn an update stopped
+    /// reads as cagents' note, its words on demand, and nothing else does.
     #[test]
     fn only_the_prompt_cagents_sent_reads_as_its_note() {
         use super::{
