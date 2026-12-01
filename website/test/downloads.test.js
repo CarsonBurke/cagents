@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeQr } from "./qr-decode.js";
-import { qrSvg } from "../lib/qr.js";
 import { downloadLinks, fetchLatestRelease, PLATFORMS } from "../lib/release.js";
 import { currentPlatform, detectPlatform } from "../src/platform.js";
 
@@ -17,7 +15,6 @@ test("a platform links to the exact release that has its asset", () => {
   const links = downloadLinks(releaseWith("cagents-x86_64.AppImage", "cagents-linux-x86_64.tar.gz"));
   assert.deepEqual(links.linux, { href: `${download}cagents-x86_64.AppImage`, direct: true });
   assert.deepEqual(links.mac, { href: PLATFORMS.mac.fallback, direct: false });
-  assert.deepEqual(links.android, { href: PLATFORMS.android.fallback, direct: false });
 });
 
 test("every platform falls back to its guide when the release can't be read", () => {
@@ -28,7 +25,6 @@ test("every platform falls back to its guide when the release can't be read", ()
   }
   assert.match(PLATFORMS.linux.fallback, /installation\.md#install-with-the-verified-installer$/);
   assert.match(PLATFORMS.mac.fallback, /installation\.md#install-on-apple-silicon-macos$/);
-  assert.match(PLATFORMS.android.fallback, /mobile\/README\.md#build$/);
 });
 
 test("an uploaded asset needs a valid published release tag", () => {
@@ -57,7 +53,7 @@ test("the build sends a token only when it has one", async () => {
   assert.deepEqual(seen, ["Bearer secret", undefined]);
 });
 
-test("all three assets link directly once released", () => {
+test("every platform's asset link directly once released", () => {
   const links = downloadLinks(releaseWith(...Object.values(PLATFORMS).map(({ asset }) => asset)));
   for (const [platform, { asset }] of Object.entries(PLATFORMS)) {
     assert.deepEqual(links[platform], { href: `${download}${asset}`, direct: true });
@@ -90,14 +86,8 @@ test("a slow API gives up at the timeout", async () => {
   assert.ok(Date.now() - started < 2000);
 });
 
-test("the QR code encodes the Android section's address", () => {
-  const url = "https://cagents.carsonburke.com/#android";
-  const svg = qrSvg(url, { label: "QR code" });
-  assert.equal(decodeQr(svg), url);
-  assert.match(svg, /viewBox="0 0 (\d+) \1"/);
-});
-
 test("each system is offered the build it can run", () => {
+  // Phones and tablets run no build of cagents: they're told to visit from a computer.
   const cases = [
     [{ uaPlatform: "Linux", platform: "Linux x86_64", architecture: "x86" }, "linux"],
     [{ uaPlatform: "Linux", platform: "Linux x86_64", architecture: "x86", bitness: "64" }, "linux"],
@@ -114,16 +104,16 @@ test("each system is offered the build it can run", () => {
     [{ uaPlatform: "macOS", platform: "MacIntel", architecture: "arm" }, "mac"],
     [{ uaPlatform: "macOS", platform: "MacIntel", architecture: "x86" }, "other"],
     [{ platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15" }, "mac"],
-    [{ platform: "MacIntel", maxTouchPoints: 5 }, "ios"],
-    [{ platform: "iPhone", userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" }, "ios"],
-    [{ uaPlatform: "Android", platform: "Linux armv8l", userAgent: "Mozilla/5.0 (Linux; Android 15)" }, "android"],
-    [{ platform: "Linux armv8l", userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8)" }, "android"],
+    [{ platform: "MacIntel", maxTouchPoints: 5 }, "mobile"],
+    [{ platform: "iPhone", userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" }, "mobile"],
+    [{ uaPlatform: "Android", platform: "Linux armv8l", userAgent: "Mozilla/5.0 (Linux; Android 15)" }, "mobile"],
+    [{ platform: "Linux armv8l", userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8)" }, "mobile"],
     [{ uaPlatform: "Windows", platform: "Win32", architecture: "x86" }, "other"],
     [{ uaPlatform: "Chrome OS", platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0)" }, "other"],
     [{ uaPlatform: "Chrome OS", platform: "Linux x86_64", maxTouchPoints: 5, coarsePointer: true }, "other"],
     [{ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0)", maxTouchPoints: 5, coarsePointer: true }, "other"],
-    [{ platform: "Linux armv8l", userAgent: "Mozilla/5.0 (X11; Linux x86_64)", maxTouchPoints: 5 }, "android"],
-    [{ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)", maxTouchPoints: 5, coarsePointer: true }, "android"],
+    [{ platform: "Linux armv8l", userAgent: "Mozilla/5.0 (X11; Linux x86_64)", maxTouchPoints: 5 }, "mobile"],
+    [{ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)", maxTouchPoints: 5, coarsePointer: true }, "mobile"],
     [{ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)", maxTouchPoints: 10 }, "linux"],
     [{}, "other"],
   ];

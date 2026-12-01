@@ -7,7 +7,6 @@ import { keepFlagsWhole } from "../lib/html.js";
 import { renderArrowLinks } from "../lib/links.js";
 import { renderSitePage } from "../lib/page.js";
 import { pages } from "../lib/pages.js";
-import { decodeQr } from "./qr-decode.js";
 import { PLATFORMS } from "../lib/release.js";
 import { loadCurated, releaseNotes } from "../lib/releases.js";
 import { loadScreens, renderPage, sharedThemes } from "../lib/screens.js";
@@ -109,7 +108,7 @@ test("install actions lead to project guides or release downloads", () => {
     assert.ok(generic.length >= 3, "the navigation, hero and closing band each offer Install");
     for (const [, , href] of generic) assert.equal(href, guide);
     for (const [, , href] of installs) {
-      assert.match(href, /^(?:https:\/\/github\.com\/CarsonBurke\/cagents\/(?:blob\/main\/(?:docs\/installation|mobile\/README)\.md|releases\/download\/v\d+\.\d+\.\d+\/)|#android$)/, href);
+      assert.match(href, /^(?:https:\/\/github\.com\/CarsonBurke\/cagents\/(?:blob\/main\/docs\/installation\.md|releases\/download\/v\d+\.\d+\.\d+\/))/, href);
     }
   }
   for (const platform of ["#install-with-the-verified-installer", "#install-on-apple-silicon-macos"]) {
@@ -234,33 +233,26 @@ test("the stylesheet's light-capture switch matches the markup", () => {
 
 test("download links fall back to guides until the files are released", () => {
   assert.doesNotMatch(page, /releases\/(?:latest\/)?download\//, "an unreleased file would be a dead link");
-  assert.ok(page.includes(`href="${PLATFORMS.android.fallback}"`));
   for (const { asset } of Object.values(PLATFORMS)) {
     assert.ok(released.includes(`href="https://github.com/CarsonBurke/cagents/releases/download/${releaseTag}/${asset}"`), asset);
   }
   for (const html of [page, released]) {
-    assert.doesNotMatch(html, /%%|<!--(?:platform-script|qr:)/, "every download placeholder is filled");
+    assert.doesNotMatch(html, /%%|<!--platform-script/, "every download placeholder is filled");
   }
   assert.match(page, /data-for="linux" href="[^"]+">Install on Linux</);
   assert.match(released, /data-for="linux" href="[^"]+">Download for Linux</);
-  // Until the APK exists, the Android visitor reads about the app rather than
-  // being promised a download, and sees no note about installing one.
-  assert.match(page, /data-for="android" href="#android">About the Android app</);
-  assert.doesNotMatch(page, /allow installs/);
-  assert.match(released, /allow installs/);
   // Open Anyway applies only to the downloaded disk image.
   assert.doesNotMatch(page, /Open Anyway/);
   assert.match(released, /Open Anyway/);
 });
 
-test("the QR code opens the Android section, once there is an APK to get there", () => {
-  assert.doesNotMatch(page, /class="qr"|On your phone/, "a QR code to an app nobody can download");
-  assert.match(page, /isn't released yet/);
-  assert.doesNotMatch(released, /isn't released yet/);
-  assert.match(released, /<section[^>]* id="android"/);
-  const svg = /<svg class="qr"[\s\S]*?<\/svg>/.exec(released)[0];
-  assert.match(svg, /role="img" aria-label="[^"]+"/);
-  assert.equal(decodeQr(svg), `${SITE}#android`);
+test("no page markets a platform cagents doesn't release", () => {
+  for (const html of [page, released, ...otherPages]) {
+    // What visitors and search engines read: the page without its scripts,
+    // apart from its structured data.
+    const read = html.replace(/<script>[\s\S]*?<\/script>|<script type="module"[\s\S]*?<\/script>/g, "");
+    assert.doesNotMatch(read, /Android|APK|Not released|isn't released|iPhone app|Windows (?:build|app|download)/i);
+  }
 });
 
 test("every platform the page shows content for is one the visitor can have", () => {
@@ -276,7 +268,7 @@ test("every platform the page shows content for is one the visitor can have", ()
   const hero = /<section class="hero"[\s\S]*?<\/section>/.exec(page)[0];
   for (const platform of VISITOR_PLATFORMS) {
     const shown = [...hero.matchAll(/<a class="button primary" data-for="([^"]+)"/g)].filter(([, list]) => list.split(" ").includes(platform));
-    assert.equal(shown.length, platform === "ios" ? 0 : 1, platform);
+    assert.equal(shown.length, platform === "mobile" ? 0 : 1, platform);
   }
   assert.match(page, /<head>[\s\S]*<script>\(\(\) => \{\n  const detectPlatform = function detectPlatform[\s\S]*<\/head>/);
 });
@@ -334,7 +326,7 @@ test("the Features menu lists every feature page with its icon and summary, on e
     // Every page's header offers the visitor's download, or the guide.
     const header = html.slice(html.indexOf('<header class="nav"'), html.indexOf("</header>"));
     assert.deepEqual([...header.matchAll(/class="button primary compact" data-for="([^"]+)"/g)].map(([, platforms]) => platforms),
-      ["linux", "mac", "other android"]);
+      ["linux", "mac", "other"]);
     assert.match(header, /data-for="linux" href="[^"]+" aria-label="Install on Linux">Install</);
   }
   for (const [, feature] of listed) assert.ok(GROUPS.includes(feature.group), `${feature.name} is in no menu group`);

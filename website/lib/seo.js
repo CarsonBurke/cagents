@@ -163,9 +163,6 @@ function questions(links) {
   ].filter(Boolean);
   const platforms = "cagents runs on x86_64 Linux and on Apple silicon Macs with macOS 11 or newer. It doesn't run on Windows."
     + (downloads.length ? ` Download ${downloads.join(" or ")} from this page.` : "");
-  const android = links.android.direct
-    ? "Download the APK from the Android section on this page."
-    : "It isn't released yet. You can build it from source.";
   return [
     ["What is cagents?", "cagents is a desktop app for coding agents, terminals and Git worktrees. You can follow several conversations and review or edit their changes in the same window."],
     ["Which agents and accounts can I use?", "cagents supports Claude Code, Codex, Antigravity, Muse and Oh My Pi. You can add several Claude Code and Codex accounts, see their reported allowances and choose which account to use for a conversation."],
@@ -174,7 +171,6 @@ function questions(links) {
     ["How do updates work?", `On Linux, ${links.linux.direct ? "installations from the AppImage or the verified installer" : "installations from the verified installer"} check for signed updates in the app. cagents verifies the release signature and the downloaded files before asking you to approve the update. To update a Debian package, install the newer .deb with apt. On a Mac, cagents tells you when a release is out and gives you the installer command to run in Terminal.`],
     ["Do agents keep running when I close the window?", "Yes. A background process hosts your agents and terminals, so closing the cagents window leaves them running. Reopen cagents to return to them."],
     ["Can I run agents on another computer over SSH?", "Yes. Connect a cagents window to another computer over SSH to run agents and terminals and work with that computer's files. Both computers run the same cagents version, and cagents offers to install it on the other computer when you connect."],
-    ["Can I use cagents from my Android phone?", `The Android app connects to your computer over SSH so you can follow your agents and respond from your phone. ${android}`],
   ];
 }
 

@@ -14,10 +14,6 @@ export const PLATFORMS = {
     asset: "Cagents-arm64.dmg",
     fallback: `${guide}#install-on-apple-silicon-macos`,
   },
-  android: {
-    asset: "cagents-android.apk",
-    fallback: `${repository}/blob/main/mobile/README.md#build`,
-  },
 };
 
 export const INSTALL_GUIDE = guide;
@@ -44,7 +40,7 @@ export function releaseAssetUrl(release, name) {
   return uploaded ? `${repository}/releases/download/${tag}/${name}` : null;
 }
 
-// { linux: { href, direct }, mac: …, android: … } for a release from the
+// { linux: { href, direct }, mac: … } for a release from the
 // GitHub API, or for null when the release could not be read.
 export function downloadLinks(release) {
   return Object.fromEntries(

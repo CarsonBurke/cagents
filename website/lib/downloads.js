@@ -1,17 +1,16 @@
 // Fills the page's download placeholders from the latest release: each
-// platform's link and wording, the QR code for the Android section, and the
-// inline script that tells the page which platform the visitor is on.
+// platform's link and wording, and the inline script that tells the page
+// which platform the visitor is on.
 import { detectPlatform } from "../src/platform.js";
 import { escapeHtml } from "./html.js";
 import { arrowLink } from "./links.js";
-import { qrSvg } from "./qr.js";
 import { downloadLinks } from "./release.js";
 
 export const SITE = "https://cagents.carsonburke.com/";
 
 // The platforms main.js and the head script can name; "other" is everything
 // cagents has no build for.
-export const VISITOR_PLATFORMS = ["linux", "mac", "android", "ios", "other"];
+export const VISITOR_PLATFORMS = ["linux", "mac", "mobile", "other"];
 
 const macGuide = "https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md#install-on-apple-silicon-macos";
 
@@ -50,34 +49,12 @@ const WORDING = {
       note: "Installed from Terminal.",
     },
   },
-  android: {
-    direct: {
-      button: "Get the Android app",
-      heroHref: null,
-      section: "Download for Android",
-      action: "Download the APK",
-      detail: "Follow your computer's agents and answer them from your phone.",
-      note: "Android asks you to allow installs from your browser the first time.",
-    },
-    // No release carries the APK yet: say so, and offer the source build.
-    guide: {
-      button: "About the Android app",
-      heroHref: "#android",
-      section: "Build it from source",
-      action: "Build from source",
-      detail: "Not released yet. Build the APK from source to follow your computer's agents from your phone.",
-      note: "The Android app isn't released yet. You can build it from source.",
-    },
-  },
 };
 
 export function downloadOffers(release) {
   const links = downloadLinks(release);
   return Object.fromEntries(
-    Object.entries(links).map(([platform, link]) => {
-      const wording = WORDING[platform][link.direct ? "direct" : "guide"];
-      return [platform, { ...link, ...wording, heroHref: wording.heroHref ?? link.href }];
-    }),
+    Object.entries(links).map(([platform, link]) => [platform, { ...link, ...WORDING[platform][link.direct ? "direct" : "guide"] }]),
   );
 }
 
@@ -100,23 +77,9 @@ export function platformScript() {
 })();</script>`;
 }
 
-// The download list's phone entry: a QR code that opens the Android section
-// on the phone. Shown only once there is an APK to download there.
-function androidQrItem() {
-  const qr = qrSvg(`${SITE}#android`, { label: "QR code for cagents.carsonburke.com/#android, the Android app's section" });
-  return `<li class="download download-qr">
-              ${qr}
-              <div>
-                <h3>On your phone</h3>
-                <p>Follow your agents from Android</p>
-              </div>
-            </li>`;
-}
+const FIELDS = /%%(linux|mac)\.(href|button|nav|action|detail|note)%%/g;
 
-const FIELDS = /%%(linux|mac|android)\.(href|heroHref|button|nav|section|action|detail|note)%%/g;
-
-// Replaces `%%PLATFORM.FIELD%%`, `<!--platform-script-->` and
-// `<!--qr:android-->` in the page.
+// Replaces `%%PLATFORM.FIELD%%` and `<!--platform-script-->` in the page.
 export function renderDownloads(html, { release }) {
   const offers = downloadOffers(release);
   return html
@@ -125,8 +88,7 @@ export function renderDownloads(html, { release }) {
       return field === "note" ? value : escapeHtml(value);
     })
     .replace("<!--platform-script-->", platformScript())
-    .replace("<!--qr:android-->", offers.android.direct ? androidQrItem() : "")
-    .replace(/%%[^%\s]*%%|<!--(?:platform-script|qr:[a-z]+)-->/, (left) => {
+    .replace(/%%[^%\s]*%%|<!--platform-script-->/, (left) => {
       throw new Error(`index.html has a download placeholder the build doesn't know: ${left}`);
     });
 }
