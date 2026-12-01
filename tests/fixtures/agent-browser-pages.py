@@ -18,7 +18,8 @@ page itself and in two sandboxed frames that run no scripts.
 The page at /framed shows the page at /inner on the server's other name, a
 site of its own, in a frame; /framed?plant shows /inner?plant, which
 registers the service worker at /sw.js in that frame and says so in the
-page's title. /inner links to /inner?step=2 in the same frame.
+page's title. /inner links to /inner?step=2 in the same frame. /worker.js is
+a dedicated worker that says it ran.
 A page that /plant.js is planted in by a script, or by the service worker at
 /sw.js, reports each change to its text fields as /seen?WHERE=TEXT, which
 the log records, and shows it as the page's title.
@@ -161,6 +162,9 @@ class Pages(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/clipboard":
             self.respond(CLIPBOARD_PAGE.encode())
+            return
+        if self.path == "/worker.js":
+            self.respond(b'postMessage("worker ran at " + location.origin);\n', "text/javascript")
             return
         if self.path in ("/plant.js", "/sw.js"):
             script = PLANT if self.path == "/plant.js" else SERVICE_WORKER

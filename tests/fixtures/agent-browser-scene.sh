@@ -61,7 +61,11 @@
 # is, reloads, then follows that link in the frame before typing there again.
 # X,Y is then the frame's field. With LOAD_ANEW=popup and POPUP_POINT=X,Y
 # where a page's popup link is, the person only opens that popup, and shows
-# it by its tab at POPUP_TAB_POINT=X,Y. AFTER_POINT=X,Y, if given, is where the
+# it by its tab at POPUP_TAB_POINT=X,Y. With HANDBACK=1, after typing, the
+# person returns the page, and the agent drives it again: a page with its
+# other-site frame registering the service worker, a dedicated worker, and
+# the page again, which `requests` shows that worker serving. It is shot as
+# returned. AFTER_POINT=X,Y, if given, is where the
 # field is once the page is loaded anew, without its warning.
 # `serve` only starts the server and prints its address, for pages the
 # person opens. `stop` stops the server, which stops itself after 30 minutes
@@ -176,15 +180,15 @@ drive_agent() {
     in_fixture 'out=$pages/drive-$1
         {
             printf "BU_CDP_WS=\$(%q browser endpoint) || exit\n" "$2"
-            printf "export BU_CDP_WS DIALOG_HOLD=%q WATCH_SECONDS=%q WATCH_SECRET=%q PLANT=%q CAGENTS_BIN=%q SECOND_ORIGIN=%q\n" \
-                "$5" "$6" "$7" "$8" "$2" "$9"
+            printf "export BU_CDP_WS DIALOG_HOLD=%q WATCH_SECONDS=%q WATCH_SECRET=%q PLANT=%q CAGENTS_BIN=%q SECOND_ORIGIN=%q HANDBACK=%q\n" \
+                "$5" "$6" "$7" "$8" "$2" "$9" "${10}"
             printf "exec python3 -I %q %q %q %q" "$pages/drive.py" "$out" "$3" "$4"
-            shift 9
+            shift 10
             [ "$#" -eq 0 ] || printf " %q" "$@"
             printf "\n"
         } >"$out.sh"
         printf "bash %q\n" "$out.sh" >"$CLAUDE_CONFIG_DIR/fixture-run-once"' \
-        "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" "${WATCH_SECONDS:-}" "${WATCH_SECRET:-}" "${PLANT:-}" "${SECOND_ORIGIN:-}" $foreign
+        "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" "${WATCH_SECONDS:-}" "${WATCH_SECRET:-}" "${PLANT:-}" "${SECOND_ORIGIN:-}" "${HANDBACK:-}" $foreign
     evidence cli --json agent spawn --provider claude --surface terminal \
         --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
         --channel "$channel" --name "$name" "Drive $2" >/dev/null
@@ -238,6 +242,17 @@ take_over() {
     sleep 1
 }
 
+# Returns the page in view to its agent, by its button.
+hand_back() {
+    local clicked
+    for _ in $(seq 10); do
+        clicked=$(evidence drive click 'Return' 2>&1) && { sleep 1; return 0; }
+        sleep 2
+    done
+    echo "agent-browser-scene: could not return the page: $clicked" >&2
+    return 1
+}
+
 keys() { evidence drive key "$@" >/dev/null && sleep 0.5; }
 
 # As the person, takes the /clipboard page in view over, types secret $2 into
@@ -258,7 +273,7 @@ person_pastes() {
 # It shoots the page as taken over, as typed before the reload, as reloaded
 # and as typed after it, and marks drive-$2.reloaded for the agent.
 person_types_across_reload() {
-    local loads
+    local loads agent
     take_over
     evidence shot taken-over >/dev/null
     evidence drive click "$1" >/dev/null
@@ -329,6 +344,15 @@ person_types_across_reload() {
     evidence drive type After-reload-4217 >/dev/null
     sleep 3
     evidence shot typed-after-reload >/dev/null
+    if [ -n "${HANDBACK:-}" ]; then
+        hand_back
+        in_fixture 'touch "$pages/drive-$1.returned"' "$2"
+        agent=$2
+        served() { in_fixture '[ -e "$pages/drive-$1.served" ]' "$agent" >/dev/null 2>&1; }
+        await served || echo "agent-browser-scene: $agent never drove the page again" >&2
+        sleep 5
+        evidence shot returned >/dev/null
+    fi
 }
 
 # Opens the fixture's project and a channel named "Agent pages", and shows

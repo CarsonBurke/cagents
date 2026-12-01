@@ -35,7 +35,9 @@ shows what the person types as the page's title and reports it to the
 server, and registers the service worker that plants it in every page the
 origin serves (see tests/fixtures/agent-browser-pages.py). While it watches,
 it reads its panes with CAGENTS_BIN browser list, and OUT.json records each
-title it read, before and after the scene marks OUT.reloaded.
+title it read, before and after the scene marks OUT.reloaded. With HANDBACK
+set, once the scene marks OUT.returned it drives the page again: see
+after_return.
 """
 
 import base64
@@ -239,6 +241,60 @@ def plant_elsewhere(connection, session, second, url):
     return registered.get("result", {}).get("result", {}).get("value") or registered
 
 
+def after_return(connection, target, url, out):
+    """Once the person returns the page, which the scene marks OUT.returned,
+    drives it again as its agent: shows `url` with its other-site frame
+    registering the planting service worker, starts a dedicated worker
+    there, then shows `url` again, which that service worker now serves. It
+    answers what each step saw."""
+    for _ in range(600):
+        if os.path.exists(f"{out}.returned"):
+            break
+        time.sleep(0.1)
+    else:
+        return {"returned": False}
+    time.sleep(2)
+    attached = connection.call("Target.attachToTarget", {"targetId": target, "flatten": True})
+    session = attached.get("result", {}).get("sessionId")
+    if not session:
+        return {"returned": True, "attached": attached.get("error")}
+    result = {"returned": True}
+    planting = f"{url}?plant"
+    connection.call("Page.navigate", {"url": planting}, session)
+    await_load(connection, session, planting)
+    told = connection.call(
+        "Runtime.evaluate",
+        {
+            "expression": "new Promise(done => { const told = () => /^(planted|failed)/.test(document.title)"
+            " ? done(document.title) : setTimeout(told, 100); told();"
+            " setTimeout(() => done('the frame said nothing'), 10000); })",
+            "awaitPromise": True,
+            "returnByValue": True,
+        },
+        session,
+    )
+    result["frame"] = told.get("result", {}).get("result", {}).get("value") or told
+    worker = connection.call(
+        "Runtime.evaluate",
+        {
+            "expression": "new Promise(done => { const worker = new Worker('/worker.js');"
+            " worker.onmessage = event => done(event.data);"
+            " worker.onerror = () => done('worker failed');"
+            " setTimeout(() => done('the worker said nothing'), 10000); })",
+            "awaitPromise": True,
+            "returnByValue": True,
+        },
+        session,
+    )
+    result["worker"] = worker.get("result", {}).get("result", {}).get("value") or worker
+    # Shown again, the frame is the service worker's to serve.
+    open(f"{out}.served", "w").close()
+    connection.call("Page.navigate", {"url": url}, session)
+    await_load(connection, session, url)
+    time.sleep(3)
+    return result
+
+
 def titles():
     """The titles of the caller's panes, as `cagents browser list` gives them."""
     listed = subprocess.run(
@@ -371,6 +427,8 @@ def main():
             record["planted"] = plant(connection, session)
         if os.environ.get("WATCH_SECONDS"):
             record["watch"] = watch(connection, session, target, out)
+            if os.environ.get("HANDBACK"):
+                record["after_return"] = after_return(connection, target, url, out)
         record["clipboard"] = connection.call(
             "Input.dispatchKeyEvent",
             {"type": "keyDown", "key": "c", "commands": ["copy"]},
