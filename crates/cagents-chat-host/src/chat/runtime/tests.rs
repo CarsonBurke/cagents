@@ -3734,6 +3734,117 @@ fn actor_publishes_completion_only_after_the_entire_frame_and_late_children() {
     handle.close().unwrap();
 }
 
+/// A desktop notification never names its conversation with the words of
+/// a prompt cagents or another agent sent: a sealed message is named by its
+/// sender, as the transcript shows it, and cagents carrying on after an
+/// update keeps the name the turn before it had.
+#[test]
+fn notification_names_a_turn_another_agent_or_cagents_began_as_the_transcript_does() {
+    use crate::agent_execution::mailbox::{Message, Party, Seal, State};
+    struct Turns(Vec<String>);
+    impl Adapter for Turns {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Default::default()
+            })
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            let prompt = self.0.remove(0);
+            Ok(Step {
+                events: vec![
+                    Event::Item(Item {
+                        id: format!("prompt-{}", self.0.len()),
+                        role: Role::User,
+                        at: None,
+                        started_at: None,
+                        content: ItemContent::Text {
+                            text: prompt,
+                            thinking: false,
+                            phase: Default::default(),
+                        },
+                    }),
+                    Event::TurnStarted,
+                    Event::TurnFinished {
+                        key: Some(format!("turn-{}", self.0.len())),
+                        outcome: crate::notifications::Kind::Succeeded,
+                    },
+                ],
+                ..Default::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let seal = Seal::new([7; 32]);
+    let framed = seal.seal(
+        &Message {
+            id: crate::model::MessageId::new(),
+            from: Party {
+                lineage: None,
+                session: Some(crate::model::TerminalId::new()),
+                title: Some("tester".into()),
+            },
+            to: Party::user(),
+            reply_to: None,
+            body: "All 40 tests pass on the branch.".into(),
+            wait_until_ms: None,
+            state: State::Pending,
+            created_ms: 0,
+        },
+        0,
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: Some(Arc::new(seal.recognizer())),
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: vec![],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut adapter: Box<dyn Adapter> = Box::new(Turns(vec![
+        framed,
+        crate::chat::CONTINUE_AFTER_UPDATE.into(),
+    ]));
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (updates, receiver) = crossbeam_channel::unbounded();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, move |update| {
+        let _ = updates.send(update);
+    })
+    .unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    // What each finished turn sent: the desktop, phone and attention journal
+    // all take this content.
+    let sent = |receiver: &crossbeam_channel::Receiver<Update>| {
+        receiver
+            .try_iter()
+            .filter_map(|update| match update {
+                Update::AttentionContext { content, .. } => content,
+                _ => None,
+            })
+            .map(|content| content.conversation)
+            .collect::<Vec<_>>()
+    };
+
+    handle.command(Command::Refresh).unwrap();
+    let message = sent(&receiver);
+    assert_eq!(message.len(), 1, "{message:?}");
+    assert!(message[0].starts_with("Message from tester"), "{message:?}");
+    assert!(!message[0].contains("[cagents"), "{message:?}");
+
+    // Cagents carrying on keeps that name rather than quoting its prompt.
+    handle.command(Command::Refresh).unwrap();
+    assert_eq!(sent(&receiver), message);
+    handle.close().unwrap();
+}
+
 #[test]
 fn notification_preview_uses_live_store_events_without_paging_or_tool_output() {
     struct NotificationFixture(usize);

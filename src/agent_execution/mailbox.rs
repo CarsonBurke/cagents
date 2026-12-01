@@ -1149,7 +1149,7 @@ pub fn present_internal_prompts(
 /// Whether `item` is shaped as a frame the daemon seals: a user prompt that
 /// opens as one. Only a seal makes it one.
 #[cfg(feature = "host")]
-fn may_be_frame(item: &crate::chat::Item) -> bool {
+pub(crate) fn may_be_frame(item: &crate::chat::Item) -> bool {
     item.role == crate::chat::Role::User
         && matches!(&item.content, crate::chat::ItemContent::Text { text, thinking: false, .. }
             if text.starts_with(OPENING))

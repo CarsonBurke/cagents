@@ -1215,6 +1215,16 @@ impl Store {
     ) {
         self.messages = seal;
     }
+    /// What the daemon or the courier sent in the user's slot, as the
+    /// delivery that reads as theirs rather than the person's message.
+    /// Recognizing an item twice changes nothing.
+    pub(super) fn recognize(&self, item: &mut crate::chat::Item) {
+        if !crate::chat::recognize_internal_prompt(item)
+            && let Some(seal) = &self.messages
+        {
+            seal.recognize(item);
+        }
+    }
     pub(super) fn record_mailbox(&self, evidence: crate::agent_execution::mailbox::FrameEvidence) {
         if let Some(recognizer) = &self.messages {
             recognizer.record_retained([evidence]);
@@ -1329,15 +1339,7 @@ impl Store {
 
     fn apply_event(&mut self, mut event: Event) -> Result<Vec<Event>, StoreError> {
         self.diagnostics.observe(&mut event);
-        // What the daemon or the courier sent in the user's slot reads as
-        // theirs, not as the person's message.
-        let recognize = |item: &mut crate::chat::Item| {
-            if !crate::chat::recognize_internal_prompt(item)
-                && let Some(seal) = &self.messages
-            {
-                seal.recognize(item);
-            }
-        };
+        let recognize = |item: &mut crate::chat::Item| self.recognize(item);
         match &mut event {
             Event::Item(item) => recognize(item),
             Event::History { items, .. } | Event::LatestHistory { items, .. } => {

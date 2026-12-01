@@ -4760,16 +4760,41 @@ impl Actor {
 
     /// Applies one frame. `confirmed` is the conversation identity the
     /// provider left the frame with, when the frame changed it.
-    fn apply_step(&mut self, step: Step, confirmed: Option<Option<String>>) -> Result<(), String> {
+    fn apply_step(
+        &mut self,
+        mut step: Step,
+        confirmed: Option<Option<String>>,
+    ) -> Result<(), String> {
+        // Everything that names a turn by what began it, from the live
+        // preview to the notifications this frame sends, reads it as the
+        // transcript shows it: a prompt cagents or another agent sent is
+        // theirs, never the person's words.
+        let mut user_items = step.events.iter_mut().filter_map(|event| match event {
+            Event::Item(item) if item.role == super::Role::User => Some(item),
+            _ => None,
+        });
+        if let Some(first) = user_items.next() {
+            let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            std::iter::once(first)
+                .chain(user_items)
+                .for_each(|item| store.recognize(item));
+        }
         if let Some(outcome) = step.compaction {
             self.settle_compaction(outcome);
         }
         let suppress_current_notification = step.suppress_current_notification;
         if !suppress_current_notification && let Some(preview) = &step.notification_preview {
+            let mut preview = preview.clone();
+            preview.open_frames(|item| {
+                self.store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .recognize(item)
+            });
             self.state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .notification_preview = Arc::new(preview.clone());
+                .notification_preview = Arc::new(preview);
         }
         // Provider startup and queued turns can issue these requests after
         // the command that led to them has returned. Recheck at the wire
