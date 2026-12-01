@@ -36,6 +36,12 @@ impl State {
         self.query.is_some() || self.recording.is_some() || self.filtering_key
     }
 
+    /// What is typed into the open palette's field, while it has one.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn query(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
+
     /// The results the query matches, best first.
     fn results(&self) -> impl ExactSizeIterator<Item = &Entry> + '_ {
         self.matches.iter().map(|index| &self.entries[*index])
@@ -212,6 +218,9 @@ impl EntryIdentity {
 }
 
 const ROW_HEIGHT: f32 = 40.0;
+/// The widths of the palette and of the shortcut recorder it becomes.
+const PALETTE_WIDTH: f32 = 560.0;
+const RECORDER_WIDTH: f32 = 480.0;
 const ROW_SPACING: f32 = space::XXS;
 const REASSIGN_BUTTON: &str = "palette.recording.reassign";
 
@@ -931,6 +940,44 @@ impl Cagents {
         }
     }
 
+    /// How wide the palette or rename open over the window is drawn.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn window_overlay_width(&self) -> f32 {
+        if self.palette.recording.is_some() || self.palette.filtering_key {
+            RECORDER_WIDTH
+        } else if self.palette.query.is_some() {
+            PALETTE_WIDTH
+        } else {
+            super::chrome_ui::RENAME_WIDTH
+        }
+    }
+
+    /// Puts the keyboard back where the palette or rename open over the
+    /// window had it: their surface, opening, had none to take it.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn refocus_window_overlay(&self) -> Task<Message> {
+        if self.palette.query.is_some() {
+            return iced::widget::operation::focus(widget::Id::new("palette.query"))
+                .map(cosmic::Action::App)
+                .chain(self.reveal_palette_selection());
+        }
+        if self.palette.is_open() {
+            // A shortcut being recorded is read from every key, not a field.
+            return Task::none();
+        }
+        let rename = widget::Id::new(super::chrome_ui::RENAME_INPUT);
+        let focus = iced::widget::operation::focus(rename.clone());
+        // The title it opens with is selected to be typed over, once:
+        // shown again, it keeps the draft as the reader left it.
+        if self.window_overlay_was_shown() {
+            focus.map(cosmic::Action::App)
+        } else {
+            focus
+                .chain(iced::widget::operation::select_all(rename))
+                .map(cosmic::Action::App)
+        }
+    }
+
     fn reveal_palette_selection(&self) -> Task<Message> {
         self.selected_palette_index()
             .map_or_else(Task::none, |index| {
@@ -1271,7 +1318,7 @@ impl Cagents {
                 widget::container(widget::column::with_children(children).spacing(space::S))
                     .class(cosmic::theme::Container::Card)
                     .padding(20)
-                    .width(480)
+                    .width(RECORDER_WIDTH)
                     .into(),
             );
         }
@@ -1365,7 +1412,7 @@ impl Cagents {
                 .spacing(space::S),
             )
             .padding(space::M)
-            .width(560)
+            .width(PALETTE_WIDTH)
             .class(cosmic::theme::Container::Card)
             .into(),
         )

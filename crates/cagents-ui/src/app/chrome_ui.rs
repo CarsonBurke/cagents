@@ -1377,7 +1377,7 @@ mod tests {
                     ),
                     "rename" => (
                         app.update_chrome(Action::Rename(app.workspace.focused().unwrap())),
-                        widget::Id::new("chrome.rename.input"),
+                        widget::Id::new(RENAME_INPUT),
                     ),
                     "dialog" => {
                         // Mount the real confirmation without requesting any
@@ -2238,6 +2238,12 @@ impl State {
         self.popup.is_some() || self.rename.is_some()
     }
 
+    /// The rename open now and its draft, if one is.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn rename_draft(&self) -> Option<&str> {
+        self.rename.as_ref().map(|(_, draft)| draft.as_str())
+    }
+
     /// The chrome popup open now, if one is.
     #[cfg(feature = "integrated-browser")]
     pub(super) fn open_popup(&self) -> Option<Popup> {
@@ -2548,6 +2554,9 @@ mod tab_style_tests {
 }
 
 const NOTICES_CONTROL_ID: &str = "chrome.notices";
+/// The rename's field, and how wide the rename is drawn.
+pub(super) const RENAME_INPUT: &str = "chrome.rename.input";
+pub(super) const RENAME_WIDTH: f32 = 400.0;
 const ATTENTION_CONTROL_ID: &str = "attention.control";
 const RETIRING_NOTICES_ID: &str = "chrome.notices.retiring";
 const NOTICES_CLOSE_ID: &str = "chrome.notices.close";
@@ -2985,9 +2994,9 @@ impl Cagents {
                     return Task::none();
                 };
                 self.chrome_ui.rename = Some((RenameTarget::Channel(id), channel.title.clone()));
-                iced::widget::operation::focus(widget::Id::new("chrome.rename.input"))
+                iced::widget::operation::focus(widget::Id::new(RENAME_INPUT))
                     .chain(iced::widget::operation::select_all(widget::Id::new(
-                        "chrome.rename.input",
+                        RENAME_INPUT,
                     )))
                     .map(cosmic::Action::App)
             }
@@ -2999,9 +3008,9 @@ impl Cagents {
                     RenameTarget::Pane(id),
                     self.card_display_title(card).to_owned(),
                 ));
-                iced::widget::operation::focus(widget::Id::new("chrome.rename.input"))
+                iced::widget::operation::focus(widget::Id::new(RENAME_INPUT))
                     .chain(iced::widget::operation::select_all(widget::Id::new(
-                        "chrome.rename.input",
+                        RENAME_INPUT,
                     )))
                     .map(cosmic::Action::App)
             }
@@ -3170,6 +3179,12 @@ impl Cagents {
                     Action::ShowNoticesFor(card) => Some(card),
                     _ => None,
                 };
+                // The palette or a rename in a surface of its own holds the
+                // one popup surface and the keyboard, which stays in it.
+                #[cfg(feature = "integrated-browser")]
+                if self.window_overlay_holds_surface() {
+                    return self.refocus_window_overlay();
+                }
                 if popup == Popup::Attention {
                     self.chrome_ui.attention_page = 0;
                 }
@@ -3293,7 +3308,10 @@ impl Cagents {
                 anchor,
                 open.then(|| {
                     Box::new(move |at| {
-                        Message::ChromePopup(super::chrome_popup::Action::Placed(popup, at))
+                        Message::ChromePopup(super::chrome_popup::Action::Placed(
+                            super::chrome_popup::Shows::Popup(popup),
+                            at,
+                        ))
                     }) as Box<dyn Fn(iced::Rectangle) -> Message>
                 }),
                 popup.close(),
@@ -4282,7 +4300,7 @@ impl Cagents {
                     })
                     .into(),
                     crate::ui_controls::field::text(placeholder, draft)
-                        .id(widget::Id::new("chrome.rename.input"))
+                        .id(widget::Id::new(RENAME_INPUT))
                         .on_input(|value| Message::ChromeUi(Action::RenameChanged(value)))
                         .on_submit(|_| Message::ChromeUi(Action::RenameSubmit))
                         .into(),
@@ -4301,7 +4319,7 @@ impl Cagents {
                 .spacing(space::S),
             )
             .padding(space::M)
-            .width(400)
+            .width(RENAME_WIDTH)
             .class(cosmic::theme::Container::Card)
             .into(),
         )
