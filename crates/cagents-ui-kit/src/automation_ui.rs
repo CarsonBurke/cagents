@@ -4722,6 +4722,11 @@ mod tests {
         firing.automation = owner.id;
         firing.name = owner.definition.name.clone();
         let mut state = State {
+            // Read in the schedule's own zone, which the line then leaves out.
+            calendar: Some(Calendar::new(
+                jiff::Timestamp::now(),
+                jiff::tz::TimeZone::UTC,
+            )),
             rows: vec![owner.summary(None)],
             selected: Some(owner.clone()),
             history: vec![firing],
