@@ -35,11 +35,11 @@
 #             person stops the lead's turn while Claude Code holds the
 #             message, and the stopped turn takes it in. Claude Code
 #             records the stop first and answers the Stop
-#             COURIER_SCENE_STOP_ANSWER_SECONDS (6 by default) later, past
+#             COURIER_SCENE_STOP_ANSWER_SECONDS (8 by default) later, past
 #             the moment the notice waits for. Shoots stopped-working, the
-#             turn before the Stop; stopped-holding, just after it;
-#             stopped-notice, the notice shown while the answer is still
-#             out; and stopped-message, the message gone in above it. Each
+#             turn before the Stop; stopped-notice, the notice shown while
+#             the answer is still out; and stopped-message, the message gone
+#             in above it. Each
 #             second's reading of the transcript, the notices and the
 #             message in order, is logged and kept in the task's
 #             logs/stopped-timeline-SIDE.txt. The scene fails if a notice is
@@ -233,7 +233,7 @@ for r in runs:
     text = r["text"].lower()
     if "stopped this" in text or "you stopped" in text:
         marks.append((r["y"], "N"))
-    elif "message from" in text or "from release" in text:
+    elif "message from" in text or "release notes" in text or "from release" in text:
         marks.append((r["y"], "M"))
 # A row the reader splits in two reads once.
 order, last = [], None
@@ -252,7 +252,7 @@ print("".join(order))
 # answer says the turn took it, goes in above it, and the notice still shows
 # once.
 stopped_case() {
-    local seconds=${COURIER_SCENE_STOP_ANSWER_SECONDS:-6} timeline started now order final=
+    local seconds=${COURIER_SCENE_STOP_ANSWER_SECONDS:-8} timeline started now order final=
     timeline=$CAGENTS_EVIDENCE_TASK/logs/stopped-timeline-$SIDE.txt
     mkdir -p "${timeline%/*}"
     : >"$config/fixture-stop-takes-steers"
@@ -267,11 +267,10 @@ stopped_case() {
         evidence drive key Escape >/dev/null
     fi
     started=${EPOCHREALTIME/./}
-    evidence shot stopped-holding
-    printf 'held %s: %s\n' "$(( (${EPOCHREALTIME/./} - started) / 1000 ))ms" "$(transcript_order)" >"$timeline"
-    # Past the notice's wait, with the answer still out.
-    while [ $(( ${EPOCHREALTIME/./} - started )) -lt 2500000 ]; do sleep 0.2; done
+    # A shot takes a moment or two, past the notice's wait of 1.5 s but well
+    # before the answer.
     evidence shot stopped-notice
+    : >"$timeline"
     # Each second until the answer has come and gone.
     while :; do
         now=$(( (${EPOCHREALTIME/./} - started) / 1000 ))

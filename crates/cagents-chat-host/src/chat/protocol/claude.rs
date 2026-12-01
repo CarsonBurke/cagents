@@ -1877,10 +1877,20 @@ impl Claude {
         if !busy {
             step.events.push(Event::Waiting(false));
         }
-        step.events.push(Event::Status {
-            busy,
-            detail: detail.into(),
-        });
+        step.events.push(self.progress(detail));
+    }
+    /// The status of the running turn, which reads as stopping from the
+    /// person's Stop until the turn ends, whatever Claude Code reports
+    /// meanwhile.
+    fn progress(&self, detail: impl Into<String>) -> Event {
+        Event::Status {
+            busy: self.busy,
+            detail: if self.busy && self.interruption.is_some() {
+                chat::TURN_STOPPING.into()
+            } else {
+                detail.into()
+            },
+        }
     }
     fn retire(&mut self, id: String, step: &mut Step) {
         self.pending.remove(&id);
@@ -1927,10 +1937,8 @@ impl Claude {
             self.finish_deferred(generation, ended, true, step);
         } else if generation == self.attention_generation && self.interruption.is_some() {
             self.interruption = Some(true);
-            step.events.push(Event::Status {
-                busy: self.busy,
-                detail: "Claude acknowledged interruption; waiting for turn settlement".into(),
-            });
+            // Claude Code has stopped the turn, which still has to end.
+            self.status(self.busy, chat::TURN_STOPPING, step);
         }
     }
 
@@ -5312,9 +5320,14 @@ impl Adapter for Claude {
                 {
                     return Ok(Step::default());
                 }
-                let step =
+                let mut step =
                     self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
                 self.interruption = self.busy.then_some(false);
+                // Until the turn ends it takes nothing more: what is written
+                // meanwhile waits rather than steer into a turn being stopped.
+                if self.busy {
+                    self.status(true, chat::TURN_STOPPING, &mut step);
+                }
                 Ok(step)
             }
             Command::SetModel { model, reasoning } => {
@@ -5868,6 +5881,10 @@ impl Claude {
                                 }
                             } else if generation == self.attention_generation {
                                 self.interruption = None;
+                                // The turn goes on.
+                                if self.busy {
+                                    self.status(true, "Claude is working", &mut step);
+                                }
                             }
                         }
                         _ => return Err("Unsupported Claude control response subtype".into()),
@@ -6597,20 +6614,15 @@ impl Claude {
                     step.events.push(Event::QueueChanged(self.queued.clone()));
                     self.settle_send_now(&mut step);
                 }
-                step.events.push(Event::Status {
-                    busy: self.busy,
-                    detail: format!("Claude command {}", required(&frame, "state")?),
-                });
+                step.events
+                    .push(self.progress(format!("Claude command {}", required(&frame, "state")?)));
             }
             "tool_progress" => {
-                step.events.push(Event::Status {
-                    busy: self.busy,
-                    detail: format!(
-                        "{} running ({} seconds)",
-                        string(&frame, "tool_name"),
-                        frame["elapsed_time_seconds"]
-                    ),
-                });
+                step.events.push(self.progress(format!(
+                    "{} running ({} seconds)",
+                    string(&frame, "tool_name"),
+                    frame["elapsed_time_seconds"]
+                )));
             }
             "tool_use_summary" => {
                 step.events.push(Event::Item(text_item(
@@ -9504,10 +9516,9 @@ impl Claude {
                     }
                 }
             }
-            "status" => step.events.push(Event::Status {
-                busy: self.busy,
-                detail: format!("Claude: {}", string(frame, "status")),
-            }),
+            "status" => step
+                .events
+                .push(self.progress(format!("Claude: {}", string(frame, "status")))),
             "local_command_output" => step.events.push(Event::Item(text_item(
                 required(frame, "uuid")?.into(),
                 Role::System,
