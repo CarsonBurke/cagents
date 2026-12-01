@@ -569,9 +569,12 @@ impl Review {
     /// that answer, as every later step checks; until then, any change it
     /// does not [preserve](impact::Preview::preserves_consent) is asked again.
     fn observe(&mut self, current: impact::Preview) {
-        let kept = match self.approval {
-            Approval::Granted => self.preview.covers(&current),
-            Approval::Required => self.preview.preserves_consent(&current),
+        let (kept, current) = match self.approval {
+            Approval::Granted => {
+                let current = self.preview.keeping_waits(current);
+                (self.preview.covers(&current), current)
+            }
+            Approval::Required => (self.preview.preserves_consent(&current), current),
         };
         if kept {
             if self.policy == impact::Policy::WhenIdle
@@ -1205,6 +1208,47 @@ mod tests {
                 assert_eq!(review.preview, current);
             }
         }
+    }
+
+    /// A confirmed wait for background tasks nothing the update sends
+    /// stops stays a wait when a turn starts that could take them along:
+    /// the person was told they keep running. Once they end, the update
+    /// goes on to interrupt the turn, without asking again.
+    #[test]
+    fn a_confirmed_wait_for_background_tasks_outlasts_a_turn_that_could_take_them() {
+        let mut reviewed = working_preview();
+        let daemon = reviewed.daemon.as_mut().unwrap();
+        daemon.policy = impact::Policy::Interrupt;
+        daemon.sessions[0].reason = impact::SessionCause::BackgroundUnstoppable;
+        let mut review = Review::new(
+            impact::Policy::Interrupt,
+            reviewed.clone(),
+            Approval::Granted,
+        );
+        let nonce = review.nonce.clone();
+        let mut taken = reviewed.clone();
+        let session = &mut taken.daemon.as_mut().unwrap().sessions[0];
+        session.disposition = impact::Disposition::Interrupted;
+        session.interrupted_subagents = vec!["toolu_1".into()];
+        review.observe(taken.clone());
+        assert_eq!(review.approval, Approval::Granted);
+        assert_eq!(review.nonce, nonce);
+        assert_eq!(review.preview, reviewed);
+        assert!(!review.can_finish_review(&review.preview));
+        let mut ended = taken;
+        ended.daemon.as_mut().unwrap().sessions[0]
+            .interrupted_subagents
+            .clear();
+        review.observe(ended.clone());
+        assert_eq!(review.approval, Approval::Granted);
+        assert_eq!(review.preview, ended);
+        assert!(review.can_finish_review(&review.preview));
+        // Nothing else lets an interruption take the tasks waited for.
+        let daemon = reviewed.daemon.as_ref().unwrap();
+        let mut stopped = daemon.clone();
+        stopped.sessions[0].disposition = impact::Disposition::Interrupted;
+        stopped.sessions[0].interrupted_subagents = vec!["toolu_1".into()];
+        assert!(!daemon.covers(&stopped));
     }
 
     #[test]

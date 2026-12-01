@@ -1232,7 +1232,7 @@ mod tests {
         for (names, expected) in [
             (
                 vec![("toolu_1", "Index the docs")],
-                "its background task (\u{201c}Index the docs\u{201d}) keeps running; the update leaves it running, waits for it to finish, then interrupts its turn if it is still running",
+                "its background task (\u{201c}Index the docs\u{201d}) keeps running; the update waits for it to finish, then interrupts its turn if it is still running",
             ),
             (
                 vec![("toolu_1", "Index the docs"), ("toolu_2", "Lint")],

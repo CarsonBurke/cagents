@@ -338,7 +338,7 @@ impl SessionImpact {
                         |names| format!("{} ({names})", capitalized(&its_background_tasks(held.len()))),
                     );
                     let (keeps, them) = if one { ("keeps", "it") } else { ("keep", "them") };
-                    format!("{subject} {keeps} running; the update leaves {them} running, waits for {them} to finish, then interrupts its turn if it is still running.")
+                    format!("{subject} {keeps} running; the update waits for {them} to finish, then interrupts its turn if it is still running.")
                 } else if tasks == 0 {
                     "Finishing its turn; the update waits.".into()
                 } else {
@@ -508,6 +508,30 @@ impl DaemonImpact {
         self.consents(observed, Stage::Review)
     }
 
+    /// What the source reports, with each conversation the person confirmed
+    /// the update waits for, because nothing it sends stops its background
+    /// tasks, still a wait while they run. A turn its provider starts
+    /// meanwhile could take them along, so the source reports them
+    /// interrupted; but the person was told they keep running, so the
+    /// update goes on waiting until they end.
+    pub fn keeping_waits(&self, mut observed: Self) -> Self {
+        for current in &mut observed.sessions {
+            if let Some(previous) = self
+                .sessions
+                .iter()
+                .find(|previous| previous.id == current.id && previous.kind == current.kind)
+                && previous.disposition == Disposition::WaitsForIdle
+                && previous.reason == SessionCause::BackgroundUnstoppable
+                && previous.identity == current.identity
+                && current.disposition == Disposition::Interrupted
+                && !current.interrupted_subagents.is_empty()
+            {
+                *current = previous.clone();
+            }
+        }
+        observed
+    }
+
     /// Whether this confirmed impact still covers what the source reports
     /// now, as every step after confirmation checks before going on. It is
     /// [`Self::preserves_consent`], except that an interrupted conversation's
@@ -543,13 +567,15 @@ impl DaemonImpact {
                         .iter()
                         .map(String::as_str)
                         .collect();
+                    // Never tasks the person was told the update waits for.
                     let stops_with_turn = stage == Stage::Confirmed
                         && self.policy == Policy::Interrupt
-                        && current.disposition == Disposition::Interrupted;
-                    // A wait for background tasks stands in place of the
-                    // source's warning about the agent's run it would then
-                    // suspend, which keeps its queue; once confirmed, the
-                    // warning may come back as those tasks end.
+                        && current.disposition == Disposition::Interrupted
+                        && previous.reason != SessionCause::BackgroundUnstoppable;
+                    // A wait for background tasks says the update then
+                    // interrupts the turn. Suspending an agent's run instead
+                    // is that interruption, keeping the run's queue, so once
+                    // confirmed its warning may come back as those tasks end.
                     let suspends_after_wait = stage == Stage::Confirmed
                         && self.policy == Policy::Interrupt
                         && previous.reason == SessionCause::BackgroundUnstoppable
@@ -1531,6 +1557,16 @@ impl Preview {
 
     pub fn preserves_consent(&self, observed: &Self) -> bool {
         self.consents(observed, Stage::Review)
+    }
+
+    /// See [`DaemonImpact::keeping_waits`].
+    pub fn keeping_waits(&self, mut observed: Self) -> Self {
+        if let Some(reviewed) = &self.daemon
+            && let Some(daemon) = observed.daemon.take()
+        {
+            observed.daemon = Some(reviewed.keeping_waits(daemon));
+        }
+        observed
     }
 
     /// See [`DaemonImpact::covers`].
