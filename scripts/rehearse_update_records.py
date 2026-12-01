@@ -909,6 +909,9 @@ def record(root: Path, out: Path, windows: Path | None, *, desktop: bool = True)
     status = root / "home/.local/share/cagents-install/.update/status.json"
     if status.exists():
         snapshot["update_status"] = read_json(status)
+    queued = root / "queued-work.json"
+    if queued.exists():
+        snapshot["queued_work"] = read_json(queued)
     events = root / "logs/codex-provider.jsonl"
     if events.exists():
         snapshot["fixture_events"] = [json.loads(line) for line in events.read_text().splitlines() if line]
@@ -1172,9 +1175,14 @@ def console_relaunch(before: dict, after: dict, terminal_id: str) -> bool:
 
 def confirmed_interruption(before: dict, after: dict, key: str) -> bool:
     """A cancelled run needs this rehearsal's consent and exact parent receipt."""
-    if after.get("target",{}).get("working") != "i" or verified_recovery(before,after) is None:
-        return False
+    target = after.get("target",{})
     old, new = before["agents"][key], after["agents"].get(key,{})
+    # Typing i at the working choice, or a yes to a review that named this
+    # agent among those it interrupts (the default since #5589).
+    consented = (target.get("working") == "i"
+                 or old.get("agent",{}).get("name") in (target.get("interrupt_consented") or []))
+    if not consented or verified_recovery(before,after) is None:
+        return False
     source = old.get("agent",{}).get("session",{}).get("Chat",{})
     if (not old.get("run") or old["run"] != new.get("run") or old.get("state") != "Running"
             or new.get("state") != "Cancelled" or source.get("launch",{}).get("provider") != "Codex"):
@@ -1183,6 +1191,10 @@ def confirmed_interruption(before: dict, after: dict, key: str) -> bool:
                for pane in panes(before).values()
                if pane.get("session_id") == source.get("id") and pane.get("content",{}).get("proof") == before.get("serving")}
     threads.discard(None)
+    # A window can save its Codex card before the thread is named (#5607);
+    # the daemon's own record of the chat names it then.
+    if not threads and source.get("launch",{}).get("session_id"):
+        threads = {source["launch"]["session_id"]}
     if len(threads)!=1:
         return False
     thread = next(iter(threads))
@@ -1303,8 +1315,16 @@ def paused_codex_reattachments(before: dict, after: dict, paused: set[str], *, o
     return changes
 
 
+def queued_runs(snapshot: dict) -> dict[str, set[str]]:
+    """The runs each agent was sent as queued work, by agent ID (see rehearse_update_queued)."""
+    work = snapshot.get("queued_work") or {}
+    runs = {item["run"] for item in work.get("items", []) if item.get("run")}
+    return {work["agent_id"]: runs} if work.get("agent_id") and runs else {}
+
+
 def compare(before: dict, after: dict) -> list[dict]:
     changes = []
+    taken = queued_runs(after)
     if before.get("desktop", True) != after.get("desktop", True):
         message = ("before was recorded with a desktop and after without one" if before.get("desktop", True) else
                    "before was recorded without a desktop and after with one")
@@ -1355,9 +1375,13 @@ def compare(before: dict, after: dict) -> list[dict]:
                     relaunched_console = (name == "terminals" and field == "program"
                                           and console_relaunch(before,after,key))
                     interrupted = name == "agents" and field == "state" and confirmed_interruption(before,after,key)
+                    # The agent went on to the work queued for it, which
+                    # records/after/queued-work.json measures.
+                    took_queued = name == "agents" and field == "run" and b.get(field) in taken.get(key, set())
                     changes.append({"kind": name, "id": key, "change": field,
                                     "before": a.get(field), "after": b.get(field),
-                                    "regression": not (healthy_state or resumed_id or retitled or verified_pause or relaunched_console or interrupted),
+                                    "regression": not (healthy_state or resumed_id or retitled or verified_pause or relaunched_console or interrupted or took_queued),
+                                    **({"disposition": "queued work the agent took"} if took_queued else {}),
                                     **({"disposition": "confirmed requested interruption"} if interrupted else {}),
                                     **({"disposition": "verified console relaunch"} if relaunched_console else {}),
                                     **({"disposition": "verified paused by update"} if verified_pause else {})})

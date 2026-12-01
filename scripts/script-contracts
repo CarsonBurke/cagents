@@ -81,7 +81,7 @@ FIXTURE_HOME_HELPERS = ("scripts/fixture_home.py", "tests/fixtures/lib/fixture-h
 # What the update rehearsal's suites load from scripts/, and the fixtures its
 # private user runs in place of providers and GitHub.
 REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/git-ancestry.sh", "scripts/native_slots.py",
-                     *(f"scripts/rehearse_update_{module}.py" for module in ("records", "run", "restart", "fault", "pty", "driver")))
+                     *(f"scripts/rehearse_update_{module}.py" for module in ("records", "run", "restart", "fault", "pty", "driver", "queued")))
 REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "terminal-escape-codex.py"))

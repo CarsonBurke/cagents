@@ -4,7 +4,8 @@
 # turns complete immediately so the same session also covers the idle composer.
 # While fixture-first-turn-seconds holds a whole number of seconds, the first
 # turn instead finishes by itself that long after it starts, as real work
-# does, unless it is interrupted first.
+# does, unless it is interrupted first. While fixture-turn-seconds holds one,
+# every turn does so.
 set -eu
 . "$(dirname -- "$(readlink -f -- "$0")")/lib/fixture-home.sh"
 require_fixture_home CLAUDE_CONFIG_DIR
@@ -572,6 +573,38 @@ fi
 # The user frames queued during the busy turn, in order, one per line.
 queued_frames=()
 
+# Optional turn log: while fixture-turns.jsonl exists, each turn appends a line
+# when it starts and one when it ends, with the time, this provider's process,
+# the executables of the processes above it (the daemon that runs it among
+# them), the conversation, the turn and the prompts it took. A check can then
+# tell which daemon ran each prompt, and when.
+turns_file=$config/fixture-turns.jsonl
+require_fixture_home CLAUDE_CONFIG_DIR "$turns_file"
+ancestors='[]'
+if [ "$probe" = false ] && [ -f "$turns_file" ]; then
+    ancestor=$PPID
+    for _ in 1 2 3 4 5 6 7 8; do
+        [ "$ancestor" -gt 1 ] 2>/dev/null || break
+        executable=$(readlink "/proc/$ancestor/exe" 2>/dev/null) || break
+        ancestors=$(jq -cn --argjson known "$ancestors" --arg executable "$executable" --argjson pid "$ancestor" \
+            '$known + [{pid:$pid,executable:$executable}]')
+        # The parent's PID follows the command name, which may hold spaces.
+        stat=$(cat "/proc/$ancestor/stat" 2>/dev/null) || break
+        stat=${stat##*) }
+        read -r _ ancestor _ <<<"$stat"
+    done
+fi
+# EVENT (started, succeeded or interrupted) and the prompts it took, as a JSON
+# array of the user frames.
+log_turn() {
+    [ "$probe" = false ] && [ -f "$turns_file" ] || return 0
+    jq -cn --arg event "$1" --argjson frames "${2:-[]}" --arg time "${EPOCHREALTIME/,/.}" --argjson pid "$$" \
+        --arg session "$session" --argjson turn "$turn" --argjson ancestors "$ancestors" \
+        '{event:$event,time:($time | tonumber),pid:$pid,session:$session,turn:$turn,ancestors:$ancestors,
+          prompts:[$frames[] | .message.content | if type == "array" then map(.text // "") | join("") else . end]}' \
+        >> "$turns_file"
+}
+
 # Optional slow start: while fixture-slow-start exists, a conversation's
 # provider waits before it reads anything, as a cold start does: the file's
 # first line in seconds, or 5. The account check is not held up.
@@ -588,13 +621,26 @@ if [ "$probe" = false ] && [ -e "$config/fixture-slow-start" ]; then
 fi
 
 busy=false
-# When the busy first turn finishes by itself, in microseconds of the clock.
+# When the busy turn finishes by itself, in microseconds of the clock.
 settle_at=
 first_turn_seconds=
 if [ "$probe" = false ] && [ -s "$config/fixture-first-turn-seconds" ]; then
     first_turn_seconds=$(head -n 1 "$config/fixture-first-turn-seconds")
     if ! [[ $first_turn_seconds =~ ^[0-9]+$ ]]; then
         printf '%s\n' "fixture: fixture-first-turn-seconds must hold whole seconds, such as 8, not '$first_turn_seconds'" >&2
+        exit 2
+    fi
+fi
+# While fixture-turn-seconds holds a whole number of seconds, every turn, the
+# first included, stays busy that long and then ends successfully, unless it
+# is interrupted first: a conversation whose turns take time, so prompts
+# queued behind one keep it working. deliver_queued's turn, which answers what
+# the provider itself received mid-turn, still ends at once.
+turn_seconds=
+if [ "$probe" = false ] && [ -s "$config/fixture-turn-seconds" ]; then
+    turn_seconds=$(head -n 1 "$config/fixture-turn-seconds")
+    if ! [[ $turn_seconds =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "fixture: fixture-turn-seconds must hold whole seconds, such as 20, not '$turn_seconds'" >&2
         exit 2
     fi
 fi
@@ -769,6 +815,7 @@ handle_control() {
             for tool in $background_agents; do stop_agent "$tool"; done
             if [ "$busy" = true ]; then
                 busy=false
+                log_turn interrupted
                 if [ -e "$config/fixture-stop-without-record" ]; then
                     open_tools=
                     jq -cn --arg session "$session" --arg turn "$turn" \
@@ -813,6 +860,7 @@ forget_queued() {
 deliver_queued() {
     local queued uuid uuids=()
     turn=$((turn + 1))
+    log_turn started "$(printf '%s\n' "${queued_frames[@]}" | jq -sc 'map(select(type == "object"))')"
     for queued in "${queued_frames[@]}"; do
         uuid=$(printf '%s' "$queued" | jq -r '.uuid')
         uuids+=("$uuid")
@@ -830,6 +878,7 @@ deliver_queued() {
     done
     jq -cn --arg session "$session" --arg turn "$turn" \
         '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,terminal_reason:"completed",session_id:$session}'
+    log_turn succeeded
     session_idle
 }
 
@@ -932,13 +981,14 @@ stream_reply_turn() {
     jq -cn '{type:"stream_event",event:{type:"content_block_stop",index:0}}'
 }
 
-# Ends the busy first turn as finished, unless an interrupt ended it first.
+# Ends the busy turn as finished, unless an interrupt ended it first.
 settle_first_turn() {
     settle_at=
     if [ "$busy" = true ]; then
         busy=false
         jq -cn --arg session "$session" --arg turn "$turn" \
             '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,session_id:$session}'
+        log_turn succeeded
         session_idle
     fi
     # Then, as Claude Code does, the next turn starts what was queued during
@@ -994,6 +1044,7 @@ while next_frame; do
                 compact_turn
             else
                 turn=$((turn + 1))
+                log_turn started "[$frame]"
                 persist_record "$frame"
                 printf '%s\n' "$frame"
                 jq -cn --arg uuid "$uuid" \
@@ -1072,7 +1123,10 @@ while next_frame; do
                     '{type:"assistant",uuid:("fixture-message-"+$turn),message:{id:("fixture-message-"+$turn),role:"assistant",content:[{type:"text",text:(if $text == "" then $default else $text end)}],usage:{input_tokens:4200,output_tokens:180}}}')
                 persist_record "$assistant"
                 printf '%s\n' "$assistant"
-                if [ "$turn" -eq 1 ]; then
+                if [ -n "$turn_seconds" ]; then
+                    busy=true
+                    settle_at=$((${EPOCHREALTIME/./} + turn_seconds * 1000000))
+                elif [ "$turn" -eq 1 ]; then
                     busy=true
                     if [ -n "$first_turn_seconds" ]; then
                         settle_at=$((${EPOCHREALTIME/./} + first_turn_seconds * 1000000))
@@ -1081,6 +1135,7 @@ while next_frame; do
                     busy=false
                     jq -cn --arg session "$session" --arg turn "$turn" \
                         '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,session_id:$session}'
+                    log_turn succeeded
                     session_idle
                 fi
             fi

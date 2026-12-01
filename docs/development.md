@@ -3408,6 +3408,53 @@ starts at once, so seeding 120 chats takes several minutes; it therefore cannot
 be combined with the working or natural-idle cases, whose Codex turn would end
 first. `scale-seed.json` records the counts and seeding time.
 
+Use `--queue-behind N` to rehearse work waiting behind a running turn. Once
+the seed is verified, it sends `chat-alpha`, whose first turn is still running,
+N prompts with `agent send` and, after the first of them, one message with
+`send`. Each holds a unique token. The daemon holds at most eight prompts and
+messages behind a run, so N is at most 7, or 6 with `--send-while-draining`. `--send-while-draining` also sends
+one prompt the first time the confirmed update waits for turns to finish,
+which the update must hold for NEW. The update waits only for conversations it
+replaces, not for the carried Claude chat, so give it one to wait for, such as
+`--codex-pause 60`. Otherwise it moves on to saving windows at once, and the
+daemon refuses that prompt until the update ends, which makes the case
+invalid. `--queue-behind` needs `--turn-seconds SECONDS`,
+which has every turn of `chat-alpha` end by itself after that long, the first
+included, so a queue keeps the agent working. Other seeded Claude sessions keep
+their usual turns. The update carries the Claude
+chat's retained actor, running turn and all, so the queue moves only once that
+turn ends. Make the turn outlast seeding and the update's review, or the queue
+starts before confirmation. The seed writes it to
+`home/.claude/fixture-turn-seconds` until `chat-alpha`'s provider has started.
+
+The Claude fake appends each turn's start and end to
+`home/.claude/fixture-turns.jsonl`. Each line names the time, the provider's
+process, the executables above it (the `cagentsd` that started it among them)
+and the prompts it took. A provider carried across the update keeps OLD's
+holder above it, so the scenario also records who holds the daemon lock
+(`logs/daemon-owners.json`). After the update, the scenario waits for every
+queued run on NEW and writes `records/after/queued-work.json`. The run fails
+if an item started more than once or never, appears in the transcripts other
+than once, started out of the order it was sent, or started after confirmation
+while OLD still held the daemon lock. It also fails if a run ended other than succeeded, or if an
+update transcript line calls work lost or not sent. With
+`--upgrade-arg=--wait-for-idle` and `--turn-seconds`, at least one queued item
+must have been left for NEW. The drain, from confirmation to closing windows,
+must also end within 15 seconds of the Codex turns that were running at
+confirmation (in `logs/codex-provider.jsonl`), since those are what it waits
+for. The update's phases
+and their times are in `logs/update-phases.json`, and the report's "Queued
+work" section lists the key numbers. In every scenario, each Claude transcript
+recorded in `records/before/transcripts.json` must be an unchanged prefix of
+itself afterwards (`records/after/transcripts.json`).
+
+`--hold-modifier` presses the private New terminal shortcut twice before the
+baseline record. The first terminal it opens sees the shortcut's modifiers go
+down, then loses focus to the second before they come up, so its view never
+releases them (#5564). `held-modifier.json` names both terminals. The CLI
+cannot show whether the hold took: an OLD without the fix refuses the update
+with "Terminal input or control is still pending".
+
 Use `--codex-pause 90` to keep the offline Codex turn active at the update
 prompt. `--codex-never-confirm-interrupt` acknowledges interruption without a
 completion receipt; `--codex-never-confirm-close` retains the connection to

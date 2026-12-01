@@ -487,8 +487,23 @@ class Comparison(unittest.TestCase):
             {**identity,'event':'notification','method':'turn/completed','status':'interrupted','time':3}]
         self.assertTrue(records.confirmed_interruption(before,after,'agent'))
         self.assertFalse(any(row['regression'] for row in records.compare(before,after)))
+        # A yes to the review of an update that interrupts by default (#5589).
+        by_default = copy.deepcopy(after)
+        by_default['target'].update(working='',interrupt_consented=['named'])
+        self.assertTrue(records.confirmed_interruption(before,by_default,'agent'))
+        # A window card saved before Codex named its thread (#5607): the
+        # daemon's record of the chat names it.
+        unnamed = copy.deepcopy(before)
+        cards = unnamed['stores']['windows/main/sessions.sqlite3']['rows']['cards']
+        cards[1]['content'] = copy.deepcopy(cards[1]['content'])
+        cards[1]['content']['launch']['session_id'] = None
+        self.assertTrue(records.confirmed_interruption(unnamed,after,'agent'))
+        unnamed['agents']['agent']['agent']['session']['Chat']['launch']['session_id'] = None
+        self.assertFalse(records.confirmed_interruption(unnamed,after,'agent'))
         for name, mutate in {
             'enter':lambda a:a['target'].update(working=''),
+            'waited':lambda a:a['target'].update(working='',interrupt_consented=[]),
+            'another-agent':lambda a:a['target'].update(working='',interrupt_consented=['other']),
             'new-run':lambda a:a['agents']['agent'].update(run='other'),
             'no-receipt':lambda a:a['fixture_events'].pop(),
             'child-only':lambda a:a['fixture_events'][3].update(parent=False),
@@ -1093,6 +1108,333 @@ class ScaleSeed(unittest.TestCase):
             self.assertEqual(json.loads((root/'scale-seed.json').read_text())['codex'], 2)
 
 
+class QueuedWork(unittest.TestCase):
+    """Work queued behind a running turn, measured from the fake's own records."""
+    NEW = "0.2.6+local.bbbbbbbbb"
+    OLD = "0.2.6+local.aaaaaaaaa"
+
+    def setUp(self):
+        import rehearse_update_queued as queued
+        self.queued = queued
+
+    def daemon(self, version):
+        return [{"pid": 7, "executable": "/usr/bin/bash"},
+                {"pid": 5, "executable": f"/r/home/.local/share/cagents-install/versions/{version}/bin/cagentsd"}]
+
+    def work(self, *kinds):
+        return {"agent": "chat-alpha", "agent_id": "agent", "items": [
+            {"kind": kind, "token": f"T{index}", "run": f"run-{index}"} for index, kind in enumerate(kinds)]}
+
+    def turn(self, at, token, version, *, pid=40, turn=2, event="started"):
+        return {"event": event, "time": at, "pid": pid, "turn": turn, "session": "s",
+                "ancestors": self.daemon(version), "prompts": [f"Queued prompt: {token}"] if token else []}
+
+    PHASES = [{"time": 0, "phase": "AwaitingConfirmation"}, {"time": 10, "phase": "WaitingForIdle"},
+              {"time": 20, "phase": "ClosingWindows"}, {"time": 40, "phase": "Complete"}]
+
+    def test_only_a_report_of_loss_counts_as_lost(self):
+        lost = self.queued.LOST
+        for line in ("2 prompts were lost", "Not sent: Earlier message: x", "UNVERIFIED_BEHIND chat"):
+            self.assertTrue(lost.search(line), line)
+        for line in ("It was kept running; nothing was lost. Run `cagents daemon status`, then retry.",
+                     "Nothing is lost", "no work was lost", "closed 3 conversations"):
+            self.assertFalse(self.queued.reports_loss(line), line)
+        self.assertTrue(self.queued.reports_loss("nothing was lost, but 2 prompts were lost"))
+
+    def assess(self, work, turns, phases=PHASES, **options):
+        counts = {item["token"]: sum(item["token"] in p for row in turns if row["event"] == "started"
+                                     for p in row["prompts"]) for item in work["items"]}
+        outcomes = {item["run"]: "succeeded" for item in work["items"]}
+        return self.queued.assess(work, turns, counts, phases, new_version=self.NEW,
+                                  outcomes=outcomes, **options)
+
+    def test_the_message_goes_after_the_first_prompt(self):
+        self.assertEqual(self.queued.queue_order(3), [("prompt", 1), ("message", 1), ("prompt", 2), ("prompt", 3)])
+        self.assertEqual(self.queued.queue_order(0), [("message", 1)])
+
+    def test_run_ids_come_from_an_agent_send_or_a_message_handed_as_a_run(self):
+        self.assertEqual(self.queued.run_id({"data": {"run": {"id": "r1"}, "start": {"Queued": {"behind": "r0"}}}}), "r1")
+        self.assertEqual(self.queued.run_id({"data": {"agent": {"Run": {"agent": "a", "run": "r2", "start": {}}}}}), "r2")
+        self.assertIsNone(self.queued.run_id({"data": {"agent": {"Waiting": {"agent": "a", "behind": None}}}}))
+
+    def test_work_delivered_once_in_order_on_new_passes(self):
+        work = self.work("prompt", "message", "prompt")
+        turns = [self.turn(30 + n, f"T{n}", self.NEW, turn=n + 2) for n in range(3)]
+        result, errors = self.assess(work, turns)
+        self.assertEqual(errors, [])
+        self.assertTrue(result["in_order"])
+        self.assertEqual((result["on_new"], result["before_confirmation"], result["drain_seconds"]), (3, 0, 10))
+
+    def test_prompts_one_turn_takes_together_keep_their_order(self):
+        # Tokens sorted as text would put T10 before T9.
+        work = {"agent": "chat-alpha", "agent_id": "agent", "items": [
+            {"kind": "prompt", "token": token, "run": f"run-{token}"} for token in ("T9", "T10")]}
+        turn = self.turn(30, None, self.NEW)
+        turn["prompts"] = ["Queued prompt: T9", "Queued prompt: T10"]
+        result, errors = self.assess(work, [turn])
+        self.assertEqual(errors, [])
+        self.assertTrue(result["in_order"])
+        turn["prompts"].reverse()
+        result, errors = self.assess(work, [turn])
+        self.assertFalse(result["in_order"])
+
+    def test_a_duplicate_a_missing_item_or_a_reordering_fails(self):
+        work = self.work("prompt", "message", "prompt")
+        turns = [self.turn(30, "T1", self.NEW), self.turn(31, "T0", self.NEW), self.turn(32, "T0", self.NEW)]
+        _, errors = self.assess(work, turns)
+        text = "\n".join(errors)
+        self.assertIn("T0 (prompt) started 2 times", text)
+        self.assertIn("T2 (prompt) never reached the provider", text)
+        self.assertIn("appears in 2 transcript prompts", text)
+        work = self.work("prompt", "message")
+        _, errors = self.assess(work, [self.turn(30, "T1", self.NEW), self.turn(31, "T0", self.NEW)])
+        self.assertTrue(any("out of order" in error for error in errors), errors)
+
+    def test_work_started_on_old_after_confirmation_or_a_failed_run_fails(self):
+        work = self.work("prompt")
+        _, errors = self.assess(work, [self.turn(12, "T0", self.OLD)])
+        self.assertTrue(any(f"on {self.OLD}, not on NEW" in error for error in errors), errors)
+        # Before confirmation, OLD may take queued work as usual.
+        _, errors = self.assess(work, [self.turn(5, "T0", self.OLD)])
+        self.assertEqual(errors, [])
+        turns = [self.turn(30, "T0", self.NEW)]
+        counts = {"T0": 1}
+        _, errors = self.queued.assess(work, turns, counts, self.PHASES, new_version=self.NEW,
+                                       outcomes={"run-0": "cancelled"})
+        self.assertIn("ended cancelled, not succeeded", errors[0])
+
+    def owners(self, old_until):
+        old = f"/r/home/.local/share/cagents-install/versions/{self.OLD}/bin/cagentsd"
+        new = f"/r/home/.local/share/cagents-install/versions/{self.NEW}/bin/cagentsd"
+        return [{"pid": 5, "start_ticks": 1, "executable": old, "first_seen": 0, "last_seen": old_until},
+                {"pid": None, "start_ticks": None, "executable": None, "first_seen": old_until + .02,
+                 "last_seen": old_until + .03},
+                {"pid": 8, "start_ticks": 2, "executable": new, "first_seen": old_until + .05, "last_seen": 60}]
+
+    def test_a_carried_provider_counts_as_new_only_once_the_old_daemon_is_gone(self):
+        # A retained Claude actor keeps OLD's holder above the provider.
+        work = self.work("prompt", "message")
+        turns = [self.turn(30, "T0", self.OLD), self.turn(31, "T1", self.OLD)]
+        result, errors = self.assess(work, turns, owners=self.owners(25))
+        self.assertEqual(errors, [])
+        self.assertEqual([(row["served_by"], row["carried"]) for row in result["items"]],
+                         [("NEW", True), ("NEW", True)])
+        self.assertEqual(result["on_new"], 2)
+        # Started after confirmation while OLD still held the lock: not held.
+        result, errors = self.assess(work, turns, owners=self.owners(30.5))
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("T0 started after the update was confirmed while the old daemon still held", errors[0])
+        # A record that never saw OLD, or NEW after it, cannot place anything.
+        _, errors = self.assess(work, turns, owners=self.owners(25)[1:])
+        self.assertIn("old daemon was never seen holding the daemon lock", "\n".join(errors))
+        _, errors = self.assess(work, turns, owners=self.owners(25)[:2])
+        self.assertIn("was never seen holding the daemon lock after OLD", "\n".join(errors))
+        # Between OLD's last sighting and NEW's first, nobody is known to serve.
+        result, errors = self.assess(work, [self.turn(25.04, "T0", self.OLD), self.turn(31, "T1", self.OLD)],
+                                     owners=self.owners(25))
+        self.assertEqual(result["items"][0]["served_by"], "handover")
+        self.assertIn("while no daemon was seen holding the daemon lock", "\n".join(errors))
+
+    def test_a_confirmation_in_advance_still_counts(self):
+        # --yes: the job goes straight to WaitingForIdle.
+        phases = [{"time": 0, "phase": "Verifying"}, *self.PHASES[1:]]
+        self.assertEqual(self.queued.phase_times(phases), (10, 20))
+
+    def test_the_turn_queued_behind_must_end_by_itself(self):
+        work = {**self.work("prompt"), "original_run": "first"}
+        turns = [self.turn(2, None, self.OLD, turn=1), self.turn(12, None, self.OLD, turn=1, event="interrupted"),
+                 self.turn(30, "T0", self.NEW)]
+        _, errors = self.assess(work, turns, original_outcome="Cancelled")
+        text = "\n".join(errors)
+        self.assertIn("logged 1 interrupted turn", text)
+        self.assertIn("first, ended Cancelled, not succeeded", text)
+        _, errors = self.assess(work, turns[2:], original_outcome="Succeeded")
+        self.assertEqual(errors, [])
+
+    def codex(self, turn, started, completed=None, *, parent=True):
+        events = [{"event": "notification", "method": "turn/started", "time": started, "turn_id": turn,
+                   "parent": parent}]
+        if completed is not None:
+            events.append({"event": "notification", "method": "turn/completed", "time": completed,
+                           "turn_id": turn, "parent": parent})
+        return events
+
+    def test_the_drain_lasts_only_as_long_as_the_codex_turn_it_waits_for(self):
+        work = self.work("prompt")
+        slow = [*self.PHASES[:2], {"time": 60, "phase": "ClosingWindows"}]
+        turns = [self.turn(70, "T0", self.NEW)]
+        # A Claude turn, however long, is carried, not waited for.
+        _, errors = self.assess(work, turns, slow, turn_seconds=60, wait_for_idle=True)
+        self.assertTrue(any("drained for 50s" in error for error in errors), errors)
+        # A turn that ended before confirmation, or a child's, is not waited for either.
+        events = [*self.codex("early", 1, 5), *self.codex("child", 5, 58, parent=False)]
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, codex_events=events)
+        self.assertTrue(any("drained for 50s" in error for error in errors), errors)
+        events += self.codex("parent", 5, 50)
+        result, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, codex_events=events)
+        self.assertEqual(errors, [])
+        self.assertEqual(result["drain_limit_seconds"], 55)
+        self.assertEqual(result["codex_running_at_confirmation"], [{"turn": "parent", "remaining_seconds": 40}])
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True,
+                                codex_events=self.codex("parent", 5, 20))
+        self.assertTrue(any("drained for 50s" in error for error in errors), errors)
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True,
+                                codex_events=self.codex("parent", 5))
+        self.assertIn("never completed", "\n".join(errors))
+        # Only a prompt sent during the drain on NEW leaves the case invalid.
+        work = self.work("prompt", "held")
+        turns = [self.turn(5, "T0", self.OLD), self.turn(70, "T1", self.NEW)]
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, codex_events=events)
+        self.assertTrue(any("case-invalid" in error for error in errors), errors)
+
+    def test_a_lock_holder_of_unknown_executable_is_not_old(self):
+        owners = [*self.owners(25)[:2],
+                  {"pid": 8, "start_ticks": 2, "executable": None, "first_seen": 25.05, "last_seen": 60}]
+        self.assertEqual(self.queued.handover(owners, self.NEW)[0], 25)
+
+    def test_a_confirmation_counts_only_after_the_job_began(self):
+        self.assertEqual(self.queued.phase_times([{"time": 0, "phase": "Complete"}, *self.PHASES]), (10, 20))
+
+    def test_the_review_names_the_interruptions_a_yes_consents_to(self):
+        from rehearse_update_run import interruptions_consented
+        review = (
+            "  Keep running (8)        4 terminals, 4 agents; work continues\n"
+            "    console-alpha · Seeded console · alpha: keeps working\n"
+            "  Interrupted and resumed (1)   stop their current turn, then restart on the same conversation\n"
+            "    codex-alpha · Offline Codex rehearsal · Codex rehearsal · alpha: its current turn stops\n"
+            "Update now? [Y/n] \n")
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Update now? [Y/n]' answer='yes']\n")),
+                         ["codex-alpha"])
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Update now? [Y/n]' answer='n']\n")), [])
+        self.assertEqual(list(interruptions_consented(review)), [])
+        self.assertEqual(list(interruptions_consented(review, approved=True)), ["codex-alpha"])
+        # Enter confirms as yes does; the stop list's [y/N] is not this question.
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Update now? [Y/n]' answer='']\n")),
+                         ["codex-alpha"])
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Stop them? [y/N]' answer='y']\n")), [])
+        # The PTY's line endings are not part of the label.
+        self.assertEqual(list(interruptions_consented(
+            review.replace("\n", "\r\n") + "[rehearsal prompt='Update now? [Y/n]' answer='y']\r\n")), ["codex-alpha"])
+        # A review that changes while open is shown again as only its changes.
+        changed = ("Update review changed:\n"
+                   "  codex-alpha · Offline Codex rehearsal · alpha: finishing its turn; the update waits\n"
+                   "  codex-beta · Second Codex · alpha: its current turn will be interrupted\n"
+                   "Update now? [Y/n] \n[rehearsal prompt='Update now? [Y/n]' answer='yes']\n")
+        self.assertEqual(list(interruptions_consented(review + changed)), ["codex-beta"])
+        # The first yes was refused for the change, so only the second stands.
+        refused = review + "[rehearsal prompt='Update now? [Y/n]' answer='yes']\n" + changed
+        self.assertEqual(list(interruptions_consented(refused)), ["codex-beta"])
+        # A later review starts afresh; what an earlier yes consented to stays consented.
+        again = ("Update cagents 0.2.7 -> 0.2.8\n"
+                 "  Keep running (1)        1 agent; work continues\n"
+                 "    codex-alpha · Offline Codex rehearsal · alpha: keeps working\n"
+                 "Update now? [Y/n] \n[rehearsal prompt='Update now? [Y/n]' answer='yes']\n")
+        self.assertEqual(list(interruptions_consented(
+            review + "[rehearsal prompt='Update now? [Y/n]' answer='yes']\n" + again)), ["codex-alpha"])
+        self.assertEqual(list(interruptions_consented("Update cagents 0.2.7 -> 0.2.8\n" + review + "x\n" + again)), [])
+
+    def test_a_held_send_starts_no_daemon_and_a_fenced_one_leaves_the_case_invalid(self):
+        class Rehearsal:
+            def __init__(self, root, code, response):
+                self.root, self.errors, self.calls, self.reply = root, [], [], (code, response)
+
+            def cli(self, *args, check=True, timeout=90):
+                self.calls.append(args)
+                return self.reply
+
+        accepted = {"data": {"run": {"id": "r1"}, "start": {"Queued": {"behind": "r0"}}}}
+        fenced = {"ok": False, "error": {"message": "An update is in progress. Try sending the prompt again when it finishes."}}
+        with tempfile.TemporaryDirectory(prefix="ru-held-", dir="/var/tmp") as temporary:
+            work = {"agent": "chat-alpha", "nonce": "n", "items": []}
+            rehearsal = Rehearsal(Path(temporary), 0, accepted)
+            item = self.queued.send_item(rehearsal, work, "prompt", 1, held=True)
+            self.assertEqual(rehearsal.calls[0][:3], ("--no-start", "agent", "send"))
+            self.assertEqual((item["kind"], item["run"], rehearsal.errors), ("held", "r1", []))
+            self.queued.send_item(rehearsal, work, "prompt", 2)
+            self.assertEqual(rehearsal.calls[1][:2], ("agent", "send"))
+            rehearsal = Rehearsal(Path(temporary), 1, fenced)
+            self.queued.send_item(rehearsal, work, "prompt", 3, held=True)
+            self.assertIn("case-invalid", "\n".join(rehearsal.errors))
+            rehearsal = Rehearsal(Path(temporary), 1, fenced)
+            self.queued.send_item(rehearsal, work, "prompt", 4)
+            self.assertIn("exited 1", "\n".join(rehearsal.errors))
+            rehearsal = Rehearsal(Path(temporary), 0, {"data": {}})
+            self.queued.send_item(rehearsal, work, "message", 1)
+            self.assertIn("accepted without a run", "\n".join(rehearsal.errors))
+
+    def test_the_queue_leaves_room_for_the_message_and_the_held_prompt(self):
+        import rehearse_update_run as scenario
+        base = ['script', '/var/tmp/unused', str(SCRIPT), 'run', '--old-dir', 'old', '--old-version', 'old', '--old-installer', 'old/install.sh',
+                '--new-dir', 'new', '--new-version', 'new', '--new-installer', 'new/install.sh', '--turn-seconds', '30']
+        for flags, message in ((['--queue-behind', '8'], 'at most 7'),
+                               (['--queue-behind', '7', '--send-while-draining'], 'at most 6'),
+                               (['--queue-behind', '3', '--fail-new-daemon'], 'cannot be combined'),
+                               (['--queue-behind', '3', '--expect-refusal', 'interrupt'], 'cannot be combined')):
+            with self.subTest(flags=flags), patch.object(sys, 'argv', base + flags), \
+                    patch('sys.stderr', new=io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    scenario.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(message, stderr.getvalue())
+
+    def test_wait_for_idle_must_leave_work_for_new_and_drain_within_one_turn(self):
+        work = self.work("prompt", "prompt", "held")
+        running = [self.turn(2, None, self.OLD, pid=9, turn=1),
+                   self.turn(18, None, self.OLD, pid=9, turn=1, event="succeeded")]
+        turns = running + [self.turn(30, "T0", self.NEW), self.turn(31, "T1", self.NEW), self.turn(32, "T2", self.NEW)]
+        result, errors = self.assess(work, turns, turn_seconds=20, wait_for_idle=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(result["running_at_confirmation"],
+                         [{"session": "s", "turn": 1, "pid": 9, "ended": "succeeded", "remaining_seconds": 8}])
+        # A drain past one turn and the update's own work fails.
+        slow = [*self.PHASES[:2], {"time": 50, "phase": "ClosingWindows"}]
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True)
+        self.assertTrue(any("drained for 40s" in error for error in errors), errors)
+        # Everything but the prompt sent during the drain ran before it.
+        early = running + [self.turn(3, "T0", self.OLD), self.turn(5, "T1", self.OLD), self.turn(30, "T2", self.NEW)]
+        _, errors = self.assess(work, early, turn_seconds=20, wait_for_idle=True)
+        self.assertTrue(any("case-invalid" in error for error in errors), errors)
+
+    def test_transcripts_must_stay_unchanged_prefixes(self):
+        with tempfile.TemporaryDirectory(prefix="ru-transcripts-", dir="/var/tmp") as temporary:
+            root = Path(temporary)
+            base = root / "home/.claude/projects/p"
+            base.mkdir(parents=True)
+            (base / "kept.jsonl").write_text("a\n")
+            (base / "rewritten.jsonl").write_text("b\n")
+            (base / "removed.jsonl").write_text("c\n")
+            before = self.queued.snapshot_transcripts(root, root / "before.json")
+            (base / "kept.jsonl").write_text("a\nmore\n")
+            (base / "rewritten.jsonl").write_text("B\n")
+            (base / "removed.jsonl").unlink()
+            rows, errors = self.queued.verify_transcripts(root, before, root / "after.json")
+            self.assertTrue(rows["p/kept.jsonl"]["prefix_intact"])
+            self.assertEqual(sorted(errors), ["transcript p/removed.jsonl disappeared after the update",
+                                              "transcript p/rewritten.jsonl changed what it held before the update"])
+
+    def test_comparison_accepts_an_agent_going_on_to_its_queued_runs_only(self):
+        before, after = snapshot(), snapshot()
+        before["agents"]["agent"]["run"] = "original"
+        after["agents"]["agent"]["run"] = "run-1"
+        after["queued_work"] = {"agent_id": "agent", "items": [{"run": "run-1"}]}
+        changes = [c for c in records.compare(before, after) if c["kind"] == "agents" and c["change"] == "run"]
+        self.assertEqual([(c["regression"], c.get("disposition")) for c in changes],
+                         [(False, "queued work the agent took")])
+        after["agents"]["agent"]["run"] = "elsewhere"
+        changes = [c for c in records.compare(before, after) if c["kind"] == "agents" and c["change"] == "run"]
+        self.assertTrue(changes[0]["regression"])
+
+    def test_queue_options_reach_the_seed_command(self):
+        import argparse
+        spec = importlib.util.spec_from_file_location('rehearsal_queue', REPOSITORY/'scripts/rehearse_update_run.py')
+        scenario = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scenario)
+        parser = argparse.ArgumentParser()
+        scenario.seed_options(parser)
+        args = parser.parse_args(['--queue-behind', '3', '--turn-seconds', '20'])
+        self.assertEqual(parser.parse_args(scenario.seed_flags(args)), args)
+
+
 class AgentRecords(unittest.TestCase):
     def test_a_record_read_by_id_must_still_be_open(self):
         spec = importlib.util.spec_from_file_location('rehearsal_agents', REPOSITORY/'scripts/rehearse_update_run.py')
@@ -1413,13 +1755,13 @@ class ChatViews(unittest.TestCase):
                 db.execute('INSERT INTO view_scopes VALUES (?,?)', (1,'channel'))
                 db.execute('INSERT INTO panes VALUES (?,?,?,?,?)',
                            ('agent',1,'chat',1,json.dumps({'kind':'chat',**expected})))
-            for version in ('0.2.4', '0.2.7'):
+            for version in ('0.2.4', '0.2.7', '0.2.7+local.9b007edb2'):
                 with self.subTest(source_version=version):
                     bound = selected('known-thread', source_version=version)
                     self.assertEqual(bound['session'],expected)
                     self.assertEqual(bound['thread_source'],'workspace-model.sqlite3')
                     self.assertIsNone(selected('different-thread', source_version=version))
-            for source_version in (None, '0.2.3', '0.2.6', '0.2.7+local.fixed'):
+            for source_version in (None, '0.2.3', '0.2.6', '0.2.6+local.aaaaaaaaa', '0.2.8'):
                 with self.subTest(source_version=source_version):
                     self.assertIsNone(selected('known-thread', source_version=source_version))
             with closing(sqlite3.connect(local)) as db:

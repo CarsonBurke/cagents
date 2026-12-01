@@ -381,6 +381,23 @@ it, as Claude Code does. Anything else makes the provider exit with status 2
 and say so. Use this to check what happens to prompts and messages that wait
 behind an agent's run once that run ends.
 
+To have every turn take time, the first included, write a whole number of
+seconds to `home/.claude/fixture-turn-seconds`. Each turn then stays busy that
+long, unless it is interrupted first, and ends successfully, so prompts queued
+behind an agent keep it working. The exception is the turn that takes the
+messages the provider itself received during a turn (after a Send now, for
+example): it answers them at once. Prompts the daemon holds behind a run reach
+the provider one at a time after the run ends, so each of their turns takes
+the full time. Anything else makes the provider exit with
+status 2 and say so.
+
+While `home/.claude/fixture-turns.jsonl` exists, each turn appends a line when
+it starts and one when it ends (`started`, `succeeded` or `interrupted`). Each
+line holds the time, the provider's process ID, the executables of the
+processes above it, the conversation, the turn number and the prompts it took.
+A check can tell from them which daemon ran a prompt, and when. The file must
+exist when the provider starts.
+
 To run a real command, write it as the first line of
 `home/.claude/fixture-run-command`, such as `sleep 6001`. Every turn then runs
 it as a Bash call in a child of the provider, as Claude's Bash tool does, and

@@ -26,6 +26,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from fixture_home import require_fixture_home
+import rehearse_update_queued as queued
 
 
 def wait_native_lock(root, descriptors, parent_pid, queue=None):
@@ -273,6 +274,53 @@ def process_identity(pid):
     except (OSError, IndexError):
         return None
     return None if fields[0] in ('Z','X') else (int(pid), int(fields[19]))
+
+
+REVIEW_START = re.compile(r'^Update cagents \S+ -> \S+$')
+REVIEW_INTERRUPTS = re.compile(r'^  Interrupted and resumed \(\d+\)')
+REVIEW_CHANGED = 'Update review changed:'
+# What a changed review says of an agent it will interrupt (src/update/review.rs).
+INTERRUPT_DETAIL = re.compile(r'^its current turn (?:will be interrupted|is interrupted|stops|and \d+ background tasks? stop)')
+# The ordinary review's question. Enter confirms it, as y and yes do
+# (review_answer in src/update.rs); the stop list's [y/N] is another question.
+REVIEW_YES = re.compile(r"^\[rehearsal prompt='[^']*\[Y/n\]' answer='(?:|[yY]|[yY][eE][sS])'\]$")
+
+
+def approved_in_advance(args):
+    return args.yes or any(flag == '--yes' or flag.startswith('--yes=') for flag in args.upgrade_arg)
+
+
+def interruptions_consented(transcript, *, approved=False):
+    """The agents an update's review said it would interrupt, when the review
+    was then confirmed (or approved in advance with APPROVED).
+
+    A review that changes while it is open is shown again as only its
+    changes, which revise what the next answer confirms. An agent is named by
+    the first part of its review label: for the seeded chats, its name.
+    """
+    # A yes the daemon refuses, because the review changed meanwhile, is
+    # followed by the changes and asked again: only the last yes to a review
+    # stands.
+    pending, listing, changes, confirmed = set(), False, False, None
+    for line in transcript.replace('\r', '').splitlines():
+        if REVIEW_START.match(line):
+            yield from confirmed or ()
+            pending, listing, changes, confirmed = set(), False, False, None
+        elif line == REVIEW_CHANGED:
+            listing, changes = False, True
+        elif REVIEW_INTERRUPTS.match(line):
+            listing = True
+        elif listing and line.startswith('    '):
+            pending.add(line.strip().split(' · ', 1)[0])
+        elif changes and line.startswith('  ') and not line.startswith('   ') and ': ' in line:
+            label, detail = line[2:].split(': ', 1)
+            name = label.split(' · ', 1)[0]
+            (pending.add if INTERRUPT_DETAIL.match(detail) else pending.discard)(name)
+        else:
+            listing = False
+            if REVIEW_YES.match(line.strip()):
+                confirmed, changes = sorted(pending), False
+    yield from confirmed if confirmed is not None else sorted(pending) if approved else ()
 
 
 def daemon_owner(root):
@@ -785,14 +833,17 @@ def selected_chat(root, slot, card_id, channel_id, expected, required_thread=Non
         proof = expected.get('proof')
         thread = launch.get('session_id')
         thread_source = database.name
-        # The 0.2.4 and 0.2.7 source builds can save a window copy before Codex
-        # names the thread. The shared pane must independently match daemon
-        # status for that exact card and channel before we fill the missing ID.
+        # The 0.2.4 and 0.2.7 source builds, local builds of 0.2.7 included
+        # (main at 9b007edb25 still does it), can save a window copy before
+        # Codex names the thread. The shared pane must independently match
+        # daemon status for that exact card and channel before we fill the
+        # missing ID.
         expected_thread = expected['launch'].get('session_id')
         codex = expected['launch'].get('provider') == 'Codex'
         if required_thread is not None and codex and expected_thread != required_thread:
             return None
-        if source_version in ('0.2.4', '0.2.7') and thread is None and codex and expected_thread:
+        release = source_version.split('+',1)[0] if source_version else None
+        if release in ('0.2.4', '0.2.7') and thread is None and codex and expected_thread:
             shared = shared_chat_descriptor(root,card_id,channel_id)
             if shared and records.as_printed(shared,expected)==expected:
                 thread = launch['session_id'] = expected_thread
@@ -992,12 +1043,12 @@ class Rehearsal:
             raise RuntimeError(f'{args}: exit {code}: {output[-1500:]}')
         return code, output
 
-    def cli(self, *args, project=None, check=True):
+    def cli(self, *args, project=None, check=True, timeout=90):
         command = ['env', 'cagents', '--json', *args]
         if project:
             command = ['env', 'sh', '-c', 'cd "$1"; shift; exec cagents --json "$@"', 'sh',
                        str(self.root/'home/src'/project), *args]
-        code, output = self.call(*command, check=check)
+        code, output = self.call(*command, check=check, timeout=timeout)
         try:
             data = json.loads(output)
         except ValueError:
@@ -1896,15 +1947,54 @@ class Rehearsal:
         result = {'agent':agent['id'],'terminal':console['id'],'run':status['run'],'state':status['state'],'views':views}
         (self.root/f'ui-console-{side}.json').write_text(json.dumps(result,indent=2,sort_keys=True)+'\n')
 
-    def watch_checkpoint(self):
+    def watch_checkpoint(self, on_drain=None):
+        """Record the checkpoint's and the update's phases as they change.
+
+        ON_DRAIN runs, in its own thread, the first time the update is seen
+        waiting for turns to finish. Who holds the daemon lock is recorded
+        too, so queued work can be placed before or after the handover.
+        """
         import hashlib
         import threading
         self.checkpoint_stop = threading.Event()
         self.checkpoint_observations = []
+        self.update_phases = []
+        self.daemon_owners = []
+        self.drain_threads = []
+        def watch_owner():
+            now = time.time()
+            identity = daemon_owner(self.root)
+            pid = identity[0] if identity else None
+            current = self.daemon_owners[-1] if self.daemon_owners else None
+            if current and (current['pid'],current['start_ticks']) == (pid,identity[1] if identity else None):
+                current['last_seen'] = now
+                return
+            try:
+                executable = os.readlink(f'/proc/{pid}/exe') if pid else None
+            except OSError:
+                executable = None
+            self.daemon_owners.append({'pid':pid,'start_ticks':identity[1] if identity else None,
+                                       'executable':executable,'first_seen':now,'last_seen':now})
+        def watch_status():
+            status = self.root/'home/.local/share/cagents-install/.update/status.json'
+            try:
+                phase = json.loads(status.read_bytes())['phase']
+            except FileNotFoundError:
+                phase = 'absent'
+            except (OSError,ValueError,KeyError,TypeError):
+                return
+            if not self.update_phases or self.update_phases[-1]['phase']!=phase:
+                self.update_phases.append({'time':time.time(),'phase':phase})
+                if phase=='WaitingForIdle' and on_drain and not self.drain_threads:
+                    thread = threading.Thread(target=on_drain,daemon=True)
+                    self.drain_threads.append(thread)
+                    thread.start()
         def watch():
             path = self.root/'home/.local/share/cagents/daemon-upgrade/daemon-upgrade.json'
             previous = None
             while not self.checkpoint_stop.is_set():
+                watch_status()
+                watch_owner()
                 try:
                     raw = path.read_bytes()
                     phase = json.loads(raw)['phase']
@@ -1930,7 +2020,14 @@ class Rehearsal:
             return
         self.checkpoint_stop.set()
         self.checkpoint_thread.join(2)
+        for thread in self.drain_threads:
+            thread.join(queued.HELD_SEND_SECONDS+15)
+            if thread.is_alive():
+                self.errors.append('queued work: the prompt sent during the drain was still being sent when '
+                                   'the update ended')
         (self.root/'logs/checkpoint-observations.json').write_text(json.dumps(self.checkpoint_observations,indent=2)+'\n')
+        (self.root/'logs/update-phases.json').write_text(json.dumps(self.update_phases,indent=2)+'\n')
+        (self.root/'logs/daemon-owners.json').write_text(json.dumps(self.daemon_owners,indent=2)+'\n')
 
     def reopen_existing_only(self, version):
         self.call('record','existing-only-before',timeout=150)
@@ -2031,6 +2128,40 @@ class Rehearsal:
             evidence['input_failure']=repr(error)
             capture('input-failed')
             raise
+
+    def hold_modifier(self):
+        """Leave an idle terminal holding modifiers its view never released (#5564).
+
+        The New terminal shortcut opens a terminal and focuses it. Pressed
+        again there, the first terminal sees the shortcut's modifiers go down,
+        then loses focus to the second before they come up, so its view never
+        sends their release. Whether the hold took is not observable from
+        the CLI; an OLD without the fix refuses the update for it.
+        """
+        windows = {slot:window['id'] for slot,window in self.mapped().items()}
+        shortcut = terminal_shortcut(self.root)
+        evidence = {'shortcut':shortcut,'opened':[]}
+        self.call('wm','action','focus-window','--id',windows['main'])
+        for _ in range(2):
+            known = {card['card'] for card in terminal_cards(self.root)}
+            self.call('drive','key',shortcut['chord'],timeout=30)
+            deadline = time.monotonic()+45
+            while True:
+                try:
+                    opened = [card for card in terminal_cards(self.root) if card['focused'] and card['card'] not in known]
+                except (sqlite3.Error,OSError):
+                    opened = []
+                if len(opened)==1:
+                    break
+                if time.monotonic()>=deadline:
+                    raise RuntimeError('the New terminal shortcut did not open a focused terminal')
+                time.sleep(.2)
+            evidence['opened'].append(opened[0])
+        held = evidence['opened'][0]['terminal_id']
+        _, evidence['held_terminal'] = self.cli('--no-start','terminal','show',held,check=False)
+        self.call('shot','held-modifier',timeout=45,check=False)
+        (self.root/'held-modifier.json').write_text(json.dumps(evidence,indent=2,sort_keys=True)+'\n')
+        self.notes.append(f'terminal {held} saw {shortcut["chord"]} pressed and lost focus before its release')
 
     def new_terminal_after_restore(self, version, expect_failure=False):
         """Exercise a normal native action after the completed restore boundary."""
@@ -2191,6 +2322,12 @@ class Rehearsal:
     def seed(self, args):
         self.require_fixture_state()
         evidence = []
+        turns = self.root/queued.TURNS
+        turns.parent.mkdir(parents=True, exist_ok=True)
+        if getattr(args,'turn_seconds',0):
+            (self.root/queued.TURN_SECONDS).write_text(f'{args.turn_seconds}\n')
+        # Providers look for the turn log when they start.
+        turns.touch()
         def seed(name, argv, project=None, provider=None, *, wait=True):
             if provider:
                 (self.root/'home/.claude'/(Path(provider).stem+'.started')).unlink(missing_ok=True)
@@ -2227,6 +2364,16 @@ class Rehearsal:
         details_id = details['response'].get('data',{}).get('channel',{}).get('id')
         placement = ['--channel',details_id] if details_id else []
         seed('named-chat', ['agent','spawn','--provider','claude','--surface','chat','--name','chat-alpha',*placement,'Seeded alpha chat'], 'alpha')
+        if getattr(args,'turn_seconds',0):
+            # Only chat-alpha's turns last: its provider read the knob when it
+            # started, and the other seeded chats and console keep their usual
+            # turns, which the rest of the rehearsal expects.
+            deadline = time.monotonic()+30
+            while not queued.starts(queued.turn_log(self.root),'Seeded alpha chat') and time.monotonic()<deadline:
+                time.sleep(.1)
+            if not queued.starts(queued.turn_log(self.root),'Seeded alpha chat'):
+                self.errors.append('chat-alpha never started its first turn, so its turn length is unconfirmed')
+            (self.root/queued.TURN_SECONDS).unlink(missing_ok=True)
         if not args.no_console:
             seed('console', ['agent','spawn','--provider','claude','--surface','terminal','--name','console-alpha','Seeded console'], 'alpha')
         ended_chat = None
@@ -2369,6 +2516,10 @@ class Rehearsal:
             if not unreachable_matches:
                 self.errors.append('could not identify the unreachable terminal holder')
         evidence.append({'state':'verified-sessions-list','exit':0,'response':session_list})
+        if getattr(args,'queue_behind',0):
+            work = queued.queue_behind(self, args.queue_behind, turn_seconds=args.turn_seconds or None)
+            evidence.append({'state':'queued-behind-running-turn','exit':int(any(item['exit'] for item in work['items'])),
+                             'response':work})
         (self.root/'seeds.json').write_text(json.dumps({'items':evidence,'errors':self.errors},indent=2,sort_keys=True)+'\n')
         for entry in evidence:
             print(f'{entry["state"]}: exit={entry.get("exit")}')
@@ -2532,6 +2683,8 @@ class Rehearsal:
                 # the update's status while OLD's worker is still verifying.
                 self.call('launch','empty')
                 self.wait_windows(['main','second','empty'])
+            if args.hold_modifier:
+                self.hold_modifier()
             baseline_chats = self.capture_chats('before',source_version=args.old_version)
             self.capture_console('before')
             code, _ = self.call('record','before',timeout=150,check=False)
@@ -2557,7 +2710,8 @@ class Rehearsal:
                 'version':args.new_version,'working':args.working,'started':time.time()})+'\n')
             if args.feed:
                 self.header_offers_update(args.new_version)
-            self.watch_checkpoint()
+            transcripts = queued.snapshot_transcripts(self.root,self.root/'records/before/transcripts.json')
+            self.watch_checkpoint(on_drain=(lambda: queued.send_while_draining(self)) if args.send_while_draining else None)
             self.stall_window_after_flush = args.stall_window_after_flush
             self.stall_suppress_flush = args.stall_suppress_flush
             self.stall_resume_after = args.stall_resume_after
@@ -2577,6 +2731,9 @@ class Rehearsal:
                     self.errors.append('this fresh job did not produce the required source-bound Prepared checkpoint')
             target = json.loads((self.root/'rehearsal-target.json').read_text())
             target['finished'] = time.time()
+            target['interrupt_consented'] = sorted({name for path in sorted((self.root/'logs').glob('update-*.log'))
+                                                    for name in interruptions_consented(path.read_text(errors='replace'),
+                                                                                        approved=approved_in_advance(args))})
             (self.root/'rehearsal-target.json').write_text(json.dumps(target)+'\n')
             if args.fail_new_daemon:
                 if not code:
@@ -2641,6 +2798,16 @@ class Rehearsal:
                 self.errors += [reason for reason in incomplete if reason not in known]
                 self.notes.append('a window confirmed "Updated to cagents '+args.new_version+'": '
                                   +(', '.join(self.shown_updated) or 'none seen'))
+            if args.queue_behind:
+                result = queued.verify(self,new_version=args.new_version,phases=self.update_phases,
+                                       owners=self.daemon_owners,held_expected=args.send_while_draining,
+                                       wait_for_idle='--wait-for-idle' in args.upgrade_arg,
+                                       update_logs=sorted((self.root/'logs').glob('update-*.log')))
+                self.queued_summary = queued.summary(result)
+            _, transcript_errors = queued.verify_transcripts(self.root,transcripts,self.root/'records/after/transcripts.json')
+            self.errors += transcript_errors
+            self.notes.append(f'{len(transcripts)} Claude transcripts saved before the update; '
+                              f'{len(transcripts)-len(transcript_errors)} unchanged prefixes after it')
             # The shared recovery verifier qualifies paused presentations before
             # inspecting them. Capture again afterwards to retain the final UI.
             self.call('record','after',timeout=150)
@@ -2726,6 +2893,8 @@ class Rehearsal:
                 report += [f'{step["seconds"]:.3f}s exit={step["exit"]}: {" ".join(step["command"])}']
                 if step['command'][0] in ('compare','install') or (step['exit'] and step['command'][0] not in ('seed','update')):
                     report.append(step['output'])
+            if getattr(self,'queued_summary',None):
+                report += ['', f'Queued work (records/after/queued-work.json):', *self.queued_summary]
             report += ['', 'Update transcript (includes every prompt and refusal):']
             for path in sorted((self.root/'logs').glob('update-*.log')):
                 report += [str(path),path.read_text(errors='replace')]
@@ -2791,10 +2960,18 @@ def seed_options(parser):
                         help='earlier messages each scale chat replays (default 400)')
     parser.add_argument('--scale-bytes',type=int,default=1536,metavar='BYTES',
                         help='approximate size of each replayed message (default 1536)')
+    parser.add_argument('--queue-behind',type=int,default=0,metavar='N',
+                        help=f'queue N prompts, and one message after the first, behind {queued.AGENT}\'s running turn; after the update each must run once, in order, on NEW')
+    parser.add_argument('--turn-seconds',type=int,default=0,metavar='SECONDS',
+                        help=f'each turn {queued.AGENT} starts, the first included, ends by itself after SECONDS unless interrupted')
 
 
 def seed_flags(args):
     flags = ['--untitled',str(args.untitled)]
+    if args.queue_behind:
+        flags += ['--queue-behind',str(args.queue_behind)]
+    if args.turn_seconds:
+        flags += ['--turn-seconds',str(args.turn_seconds)]
     if args.scale_chats:
         flags += ['--scale-chats',str(args.scale_chats),'--scale-entries',str(args.scale_entries),
                   '--scale-bytes',str(args.scale_bytes)]
@@ -2843,6 +3020,8 @@ def main():
     run.add_argument('--stall-resume-after',type=float,metavar='SECONDS',help='injected fault, with --stall-window-after-flush: SIGCONT the stalled window after this long')
     run.add_argument('--codex-never-confirm-interrupt',action='store_true',help='offline peer acknowledges interrupt without settling the turn')
     run.add_argument('--codex-never-confirm-close',action='store_true',help='offline peer retains its connection to force Prepared recovery')
+    run.add_argument('--send-while-draining',action='store_true',help=f'with --queue-behind, send {queued.AGENT} one more prompt once the confirmed update waits for turns to finish; it must wait for NEW')
+    run.add_argument('--hold-modifier',action='store_true',help='press the New terminal shortcut in a new focused terminal, so it never sees that modifier released (#5564)')
     seed_options(run)
     seed_options(commands.add_parser('seed'))
     wait=commands.add_parser('wait')
@@ -2864,9 +3043,24 @@ def main():
             or any(getattr(args,flag) for flag in ('no_init','exit_mid_turn','ignore_term','uncarryable','unreachable'))
             or args.answer.lower() not in ('yes','y')):
         parser.error('--natural-idle requires ordinary yes, a seeded Codex chat, and no working/fault/override/refusal modes')
-    if args.command == 'run' and requires_working(args) and (args.yes or any(
-            flag=='--yes' or flag.startswith('--yes=') for flag in args.upgrade_arg)):
+    if args.command == 'run' and requires_working(args) and approved_in_advance(args):
         parser.error('working cases forbid --yes because the actual working choice must be observed')
+    if args.command in ('run','seed') and (args.queue_behind < 0 or args.turn_seconds < 0):
+        parser.error('--queue-behind and --turn-seconds must not be negative')
+    if args.command in ('run','seed'):
+        # The message, and the prompt sent while draining, wait in the same queue.
+        room = queued.MAX_QUEUED - 1 - int(getattr(args,'send_while_draining',False))
+        if args.queue_behind > room:
+            parser.error(f'--queue-behind takes at most {room}: the daemon holds {queued.MAX_QUEUED} prompts and '
+                         'messages behind a run, the message and any prompt sent while draining among them')
+    if args.command == 'run' and args.queue_behind and (args.fail_new_daemon or args.expect_refusal):
+        parser.error('--queue-behind measures work after a completed update; it cannot be combined with '
+                     '--fail-new-daemon or --expect-refusal')
+    if args.command == 'run' and args.queue_behind and not args.turn_seconds:
+        parser.error('--queue-behind needs --turn-seconds: the update carries the Claude chat, running turn '
+                     'and all, so its queue moves only once that turn ends by itself')
+    if args.command == 'run' and args.send_while_draining and not args.queue_behind:
+        parser.error('--send-while-draining sends to the agent --queue-behind queues for')
     if args.command in ('run','seed') and (args.scale_chats < 0 or args.scale_entries < 0 or args.scale_bytes < 0):
         parser.error('--scale-chats, --scale-entries and --scale-bytes must not be negative')
     if args.command == 'run' and args.scale_chats and (requires_working(args) or args.natural_idle):

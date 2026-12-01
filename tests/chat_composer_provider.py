@@ -3,9 +3,11 @@
 run directly: no app, daemon or real provider."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -374,6 +376,59 @@ class Provider(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual([frame["uuid"] for frame in output if frame.get("isReplay")],
                          ["queued-a", "queued-b"])
+
+    def test_every_turn_takes_its_set_time_and_the_turn_log_names_its_process_and_prompts(self):
+        (self.config / "fixture-turn-seconds").write_text("1\n")
+        (self.config / "fixture-turns.jsonl").touch()
+        provider = subprocess.Popen(
+            [str(SCRIPT)], cwd=self.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+            env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
+                 "PATH": "/usr/local/bin:/usr/bin:/bin"})
+        self.addCleanup(provider.kill)
+
+        def send(*frames):
+            provider.stdin.write("".join(json.dumps(frame) + "\n" for frame in frames))
+            provider.stdin.flush()
+
+        def result():
+            for line in provider.stdout:
+                frame = json.loads(line)
+                if frame.get("type") == "result":
+                    return frame
+            self.fail("the provider ended before its result")
+
+        def numbered(number):
+            return dict(prompt(number), message={"role": "user", "content": f"Queued prompt {number}"})
+
+        # A later turn takes the set time too, unlike the default fixture's.
+        for number in (1, 2):
+            started = time.monotonic()
+            send(numbered(number))
+            self.assertFalse(result()["is_error"])
+            self.assertGreaterEqual(time.monotonic() - started, 1)
+        send(numbered(3), {"type": "control_request", "request_id": "stop",
+                           "request": {"subtype": "interrupt"}})
+        self.assertTrue(result()["is_error"])
+        provider.stdin.close()
+        self.assertEqual(provider.wait(timeout=HANG_GUARD), 0, provider.stderr.read())
+        log = [json.loads(line) for line in (self.config / "fixture-turns.jsonl").read_text().splitlines()]
+        self.assertEqual([(row["event"], row["turn"]) for row in log],
+                         [("started", 1), ("succeeded", 1), ("started", 2), ("succeeded", 2),
+                          ("started", 3), ("interrupted", 3)])
+        self.assertEqual([row["prompts"] for row in log if row["event"] == "started"],
+                         [["Queued prompt 1"], ["Queued prompt 2"], ["Queued prompt 3"]])
+        self.assertEqual({row["pid"] for row in log}, {provider.pid})
+        # The test runner started the provider, so it heads the processes above it.
+        self.assertEqual(log[0]["ancestors"][0]["pid"], os.getpid())
+        self.assertEqual(log[0]["ancestors"][0]["executable"], os.path.realpath(sys.executable))
+        self.assertGreaterEqual(log[1]["time"] - log[0]["time"], 1)
+
+    def test_turn_seconds_that_are_not_whole_seconds_are_refused(self):
+        (self.config / "fixture-turn-seconds").write_text("1.5\n")
+        result, _, _ = self.run_provider()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("fixture-turn-seconds must hold whole seconds", result.stderr)
 
     def test_send_now_is_advertised_only_with_its_switch(self):
         _, output, _ = self.run_provider()
