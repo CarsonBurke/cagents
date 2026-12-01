@@ -35,7 +35,7 @@
 #             person stops the lead's turn while Claude Code holds the
 #             message, and the stopped turn takes it in. Claude Code
 #             records the stop first and answers the Stop
-#             COURIER_SCENE_STOP_ANSWER_SECONDS (8 by default) later, past
+#             COURIER_SCENE_STOP_ANSWER_SECONDS (12 by default) later, past
 #             the moment the notice waits for. Shoots stopped-working, the
 #             turn before the Stop; stopped-notice, the notice shown while
 #             the answer is still out; and stopped-message, the message gone
@@ -252,7 +252,7 @@ print("".join(order))
 # answer says the turn took it, goes in above it, and the notice still shows
 # once.
 stopped_case() {
-    local seconds=${COURIER_SCENE_STOP_ANSWER_SECONDS:-8} timeline started now order final= alone=false
+    local seconds=${COURIER_SCENE_STOP_ANSWER_SECONDS:-12} timeline started now order final= alone=false
     timeline=$CAGENTS_EVIDENCE_TASK/logs/stopped-timeline-$SIDE.txt
     mkdir -p "${timeline%/*}"
     : >"$config/fixture-stop-takes-steers"
