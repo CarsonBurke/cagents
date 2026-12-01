@@ -1416,8 +1416,10 @@ HOST
         read -r -p "Type $VERSION to publish: " answer
         [[ $answer == "$VERSION" ]] || fail 'not published'
     fi
-    "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --promote "$digest" \
-        || fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION --actions again"
+    summaries_arguments
+    "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --promote "$digest" "${SUMMARIES_ARGS[@]}" \
+        || { rm -f -- "$SUMMARIES_FILE"; fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION --actions again"; }
+    rm -f -- "$SUMMARIES_FILE"
 }
 
 # TAG's release on GitHub: published, draft or none. A failure to read it
@@ -1457,6 +1459,30 @@ draft_not_ready() {
     fi
 }
 
+# Main's curated release summaries, in a file the publisher reads: the site's
+# release notes rebuild from main when a release is published, so the release
+# body takes its summary from the same place. Prints nothing when main has
+# none.
+main_summaries() {
+    local file
+    repository_git fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main \
+        || fail 'cannot fetch main from origin to read its release summaries'
+    file=$(mktemp "${TMPDIR:-/tmp}/cagents-summaries.XXXXXX") || fail 'cannot make a temporary file'
+    if repository_git cat-file -e refs/remotes/origin/main:website/releases.json 2>/dev/null; then
+        repository_git show refs/remotes/origin/main:website/releases.json > "$file" \
+            || { rm -f -- "$file"; fail "cannot read main's release summaries"; }
+        printf '%s' "$file"
+    else
+        rm -f -- "$file"
+    fi
+}
+
+summaries_arguments() {
+    SUMMARIES_FILE=$(main_summaries) || exit 1
+    SUMMARIES_ARGS=()
+    if [[ -n $SUMMARIES_FILE ]]; then SUMMARIES_ARGS=(--summaries "$SUMMARIES_FILE"); fi
+}
+
 signed_bundle() {
     local bundle=$BUNDLES/$VERSION
     [[ -f $bundle/release-metadata.json.sig ]] \
@@ -1491,8 +1517,10 @@ case $COMMAND in
             [[ $answer == "$VERSION" ]] || fail 'not published'
             # It verifies the signature, checksums, archives and a smoke
             # install, and only then pushes the tag and uploads.
-            "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --dist "$bundle" --push-tag \
-                || fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION again"
+            summaries_arguments
+            "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --dist "$bundle" --push-tag "${SUMMARIES_ARGS[@]}" \
+                || { rm -f -- "$SUMMARIES_FILE"; fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION again"; }
+            rm -f -- "$SUMMARIES_FILE"
         fi
         start_next_version
         ;;

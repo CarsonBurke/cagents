@@ -147,6 +147,9 @@ sed -i "s/^version = \".*/version = \"$version\"/" Cargo.lock
 # Checks nothing; pushes the tag as --push-tag does, unless told to refuse.
 PUBLISH = r"""#!/bin/bash
 echo "publish-release $*" >> "$FIXTURE/calls.log"
+for ((i = 1; i < $#; i++)); do
+    [[ ${!i} == --summaries ]] && j=$((i + 1)) && cp -- "${!j}" "$FIXTURE/summaries.json"
+done
 status=$(cat "$FIXTURE/publish-status" 2>/dev/null || echo 0)
 ((status == 0)) || exit "$status"
 [[ " $* " == *" --push-tag "* ]] && git -C "$(dirname "$0")/.." push -q origin "refs/tags/v$2"
@@ -953,6 +956,24 @@ exec /usr/bin/git "$@"
         self.assertFalse(any(line.startswith("pr create") for line in self.log("gh.log")))
         self.assertFalse(any(line.startswith("land-pr") for line in self.log("calls.log")))
         self.assertEqual(self.git("branch", "--list", "release/bump-0.2.5", cwd=self.origin), "")
+
+    def test_publish_gives_the_publisher_mains_release_summaries(self):
+        self.cut_signed()
+        # The summary lands on main after the cut, through another checkout.
+        other = self.root / "summary-author"
+        self.git("clone", "-q", "--branch", "main", str(self.origin), str(other))
+        (other / "website").mkdir()
+        summaries = '[{"tag": "v0.2.4", "date": "2026-11-29", "headline": "Main\'s summary.", "new": ["A."]}]\n'
+        (other / "website/releases.json").write_text(summaries)
+        self.git("add", ".", cwd=other)
+        self.git("commit", "-q", "-m", "docs(website): summarize 0.2.4", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        result = self.release("publish", "0.2.4", stdin="0.2.4\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        published, = [line for line in self.log("calls.log") if line.startswith("publish-release")]
+        self.assertRegex(published, r" --push-tag --summaries \S+$")
+        self.assertEqual((self.root / "summaries.json").read_text(), summaries)
+        self.assertFalse(Path(published.rsplit(" ", 1)[1]).exists())
 
     def test_publish_resumes_past_a_publication_and_a_pull_request_already_open(self):
         self.cut_signed()

@@ -18,6 +18,7 @@ PROMOTE=
 EXPECTED_METADATA=
 SMOKE_ROOTFS=
 BRIDGE_DIR=
+SUMMARIES=
 export LC_ALL=C
 # Archive validation parses a fixed listing format.
 unset TAR_OPTIONS
@@ -29,8 +30,8 @@ fail() {
 
 usage() {
     printf '%s\n' \
-        'Usage: scripts/publish-release [--version VERSION] [--dist DIR] [--smoke-rootfs DIR] [--bridge DIR] [--verify-only | --push-tag | --draft]' \
-        '       scripts/publish-release --version VERSION --promote SHA256 [--bridge DIR]' \
+        'Usage: scripts/publish-release [--version VERSION] [--dist DIR] [--smoke-rootfs DIR] [--bridge DIR] [--summaries FILE] [--verify-only | --push-tag | --draft]' \
+        '       scripts/publish-release --version VERSION --promote SHA256 [--bridge DIR] [--summaries FILE]' \
         'Validate an existing local bundle and publish it through authenticated gh.' \
         '--draft uploads and verifies it as a draft release, and publishes nothing.' \
         '--expect-metadata SHA256 checks that the draft input is the metadata signed by the Release workflow.' \
@@ -45,18 +46,21 @@ usage() {
         '--verify-only reads those files, as published, from --bridge DIR; publication downloads them and compares any --bridge.' \
         'Publication requires the identical existing tag on github.com/CarsonBurke/cagents.' \
         '--push-tag pushes the local tag to origin once the local checks pass, so a refused bundle leaves none there.' \
+        "--summaries FILE reads the website's curated release summaries (default: the checkout's website/releases.json);" \
+        "the release body leads with VERSION's summary there, and promotion sets the body again from it." \
         'Only drafts owned by this local publisher for this exact bundle may be resumed.' \
         'This command never builds, runs Actions, creates tags, or changes published releases.'
 }
 
 while (($#)); do
     case $1 in
-        --version|--dist|--smoke-rootfs|--bridge|--promote|--expect-metadata)
+        --version|--dist|--smoke-rootfs|--bridge|--promote|--expect-metadata|--summaries)
             (($# >= 2)) || fail "missing value for $1"
             [[ -n $2 ]] || fail "empty value for $1"
             case $1 in
                 --version) VERSION=$2 ;; --dist) DIST_DIR=$2; DIST_SET=true ;; --smoke-rootfs) SMOKE_ROOTFS=$2 ;;
                 --bridge) BRIDGE_DIR=$2 ;; --promote) PROMOTE=$2 ;; --expect-metadata) EXPECTED_METADATA=$2 ;;
+                --summaries) SUMMARIES=$2 ;;
             esac
             shift 2
             ;;
@@ -108,6 +112,16 @@ fi
 [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
     || fail 'version must be a stable semantic version without a leading v'
 TAG=v$VERSION
+# The website's curated summary of this release, which the release body leads
+# with so that it and the site's release notes say the same. Read and checked
+# now, so a malformed list stops before anything is uploaded.
+if [[ -z $SUMMARIES && -f $ROOT_DIR/website/releases.json ]]; then SUMMARIES=$ROOT_DIR/website/releases.json; fi
+SUMMARY=
+if [[ -n $SUMMARIES ]]; then
+    [[ -f $SUMMARIES ]] || fail "release summaries not found: $SUMMARIES"
+    SUMMARY=$(python3 -I "$ROOT_DIR/scripts/release-metadata" summary --releases "$SUMMARIES" --version "$VERSION") \
+        || fail "cannot read the summary of $TAG from $SUMMARIES"
+fi
 SOURCE_COMMIT=$(checkout_git rev-parse --verify "refs/tags/$TAG^{commit}") \
     || fail "missing local commit tag: $TAG"
 TAG_OBJECT=$(checkout_git rev-parse --verify "refs/tags/$TAG")
@@ -768,9 +782,16 @@ check_remote_tag() {
 check_remote_tag
 
 RELEASE_MARKER='<!-- cagents-local-release -->'
-BUILT_BY='Built and verified locally from'
+BUILT_BY="Built and verified locally from \`$SOURCE_COMMIT\`."
 if [[ ${GITHUB_ACTIONS:-} == true && -n ${GITHUB_RUN_ID:-} ]]; then
-    BUILT_BY="Built, signed and verified in [GitHub Actions run $GITHUB_RUN_ID](https://github.com/$REPOSITORY/actions/runs/$GITHUB_RUN_ID) from"
+    BUILT_BY="Built, signed and verified in [GitHub Actions run $GITHUB_RUN_ID](https://github.com/$REPOSITORY/actions/runs/$GITHUB_RUN_ID) from \`$SOURCE_COMMIT\`."
+fi
+if [[ -n $PROMOTE ]]; then
+    # Promotion runs elsewhere than the build; it keeps the draft's account of
+    # where the release was built.
+    built=$(jq -r --arg commit "\`$SOURCE_COMMIT\`." \
+        '(.body // "") | split("\n") | map(select(startswith("Built") and endswith($commit))) | last // empty' <<< "$draft")
+    BUILT_BY=${built:-$BUILT_BY}
 fi
 BUNDLE_HASH=$(sha256sum "$DIST_DIR/release-metadata.json")
 BUNDLE_HASH=${BUNDLE_HASH%% *}
@@ -786,8 +807,16 @@ LINUX_RESTART=' --restart-daemon'
 if [[ $NEWEST_EARLIER == v0.2.4 ]]; then LINUX_RESTART=; fi
 {
     printf '%s\n%s\n\n' "$RELEASE_MARKER" "$BUNDLE_MARKER"
-    # Commit subjects can name people; quoted, a name notifies no one.
-    jq -r '.notes' "$DIST_DIR/release-metadata.json" | sed -E 's/(^|[[:space:](])@([A-Za-z0-9][-A-Za-z0-9]*)/\1`@\2`/g'
+    # Commit subjects and summaries can name people; quoted, a name notifies no one.
+    {
+        if [[ -n $SUMMARY ]]; then
+            printf '%s\n' "$SUMMARY"
+            if [[ -n $(jq -r '.notes' "$DIST_DIR/release-metadata.json") ]]; then
+                printf '\n## Every change\n\n'
+            fi
+        fi
+        jq -r '.notes' "$DIST_DIR/release-metadata.json"
+    } | sed -E 's/(^|[[:space:](])@([A-Za-z0-9][-A-Za-z0-9]*)/\1`@\2`/g'
     cat <<EOF
 
 ## Install
@@ -888,7 +917,7 @@ CAGENTS_ARCHIVE="\$PWD/$MACOS_ARCHIVE" CAGENTS_CHECKSUMS="\$PWD/SHA256SUMS-macos
 EOF
     fi
     cat <<EOF
-$BUILT_BY \`$SOURCE_COMMIT\`.
+$BUILT_BY
 \`$OWN_METADATA\` lists every asset with its SHA-256 and is signed in
 \`$OWN_METADATA.sig\` (\`ssh-keygen -Y verify -n cagents-release\`).
 EOF
@@ -996,8 +1025,10 @@ if "$DRAFT"; then
     printf 'Verified %s as a draft; rehearse its update, then publish it.\n' "$TAG"
     exit 0
 fi
+# Publication sets the body again, so a summary that landed on main after
+# the draft was left still reaches the release.
 gh api --hostname github.com --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
-    -F draft=false --jq .html_url
+    -F draft=false -F "body=@$NOTES" --jq .html_url
 if [[ -n $PROMOTE ]]; then
     printf 'Published %s from its verified, rehearsed draft.\n' "$TAG"
 else

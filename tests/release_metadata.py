@@ -368,6 +368,53 @@ class ReleaseMetadata(unittest.TestCase):
                                  check=True, capture_output=True, text=True).stdout
         self.assertEqual(printed, expected)
 
+    def summaries(self, entries) -> Path:
+        path = self.root / "releases.json"
+        path.write_text(json.dumps(entries))
+        return path
+
+    def test_summary_prints_a_curated_release_as_the_website_lists_it(self):
+        path = self.summaries([
+            {"tag": "v1.2.3", "date": "2026-01-02", "headline": "Share *chats* <now>.",
+             "new": ["Share a chat.", "Ask @someone to look."], "install": ["Linux: an AppImage."]},
+            {"tag": "v1.2.2", "date": "2026-01-01", "headline": "Older.", "new": ["Old."], "fixed": ["Fixed."]},
+        ])
+        printed = run("summary", "--releases", str(path), "--version", "1.2.3").stdout
+        self.assertEqual(printed, "Share \\*chats\\* \\<now\\>.\n\n### New\n- Share a chat.\n- Ask @someone to look.\n\n"
+                         "### Install\n- Linux: an AppImage.\n\n"
+                         "[Release notes for v1.2.3 on the website](https://cagents.carsonburke.com/releases/#v1.2.3)\n")
+        self.assertIn("### Fixed\n- Fixed.\n", run("summary", "--releases", str(path), "--version", "1.2.2").stdout)
+        self.assertEqual(run("summary", "--releases", str(path), "--version", "1.2.4").stdout, "")
+
+    def test_summary_refuses_what_the_website_would_refuse(self):
+        good = {"tag": "v1.0.0", "date": "2026-01-02", "headline": "A release.", "new": ["A thing."]}
+        cases = [
+            ({"tag": "v1.0"}, "stable"), ({"tag": "1.0.0"}, "stable"), ({"date": "2026-02-30"}, "date"),
+            ({"headline": " "}, "headline"), ({"new": []}, "New"), ({"new": ["1"] * 6}, "New"),
+            ({"fixed": ["1"] * 5}, "Fixed"), ({"install": "Linux"}, "Install"), ({"install": [""]}, "Install"),
+        ]
+        for change, message in cases:
+            with self.subTest(change=change):
+                path = self.summaries([{**good, **change}])
+                result = run("summary", "--releases", str(path), "--version", "1.0.0", check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+        for content in ("{", '{"tag": "v1.0.0"}', json.dumps([good, good])):
+            with self.subTest(content=content):
+                (self.root / "releases.json").write_text(content)
+                result = run("summary", "--releases", str(self.root / "releases.json"), "--version", "1.0.0", check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_every_website_summary_renders(self):
+        releases = SCRIPT.parent.parent / "website/releases.json"
+        for entry in json.loads(releases.read_text()):
+            with self.subTest(tag=entry["tag"]):
+                printed = run("summary", "--releases", str(releases), "--version", entry["tag"][1:]).stdout
+                self.assertTrue(printed.startswith(entry["headline"].split()[0]))
+                self.assertEqual(printed.count("\n- "), sum(len(entry.get(key, [])) for key in ("new", "fixed", "install")))
+
     def test_feed_offers_the_newest_signed_release(self):
         self.write()
         (self.release / "release-metadata.json.sig").write_text("signature")

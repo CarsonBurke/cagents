@@ -25,6 +25,10 @@ the next generation (see docs/releasing.md#trust-generations).
         print release notes from Conventional Commit subjects. With --version,
         start at the highest earlier stable tag. --tags-from-stdin reads
         `git ls-remote --refs` output instead of local tags.
+  summary --releases FILE --version V
+        print the curated summary of vV from FILE (website/releases.json), as
+        the website's release notes show it, in Markdown; nothing when FILE
+        has no summary of vV
   feed --dir DIR --feed FEED [--generation G] [--bridge BRIDGE]
         lay out DIR as a file feed: FEED/download/vV/* and, when V is the
         newest there, FEED/latest/download points to it. DIR is unchanged. The
@@ -34,6 +38,7 @@ the next generation (see docs/releasing.md#trust-generations).
 """
 
 import argparse
+import datetime
 import fcntl
 import filecmp
 import hashlib
@@ -439,6 +444,74 @@ def notes(repository: Path, start: str | None, end: str) -> str:
     return "\n".join(lines).strip() + "\n" if lines else ""
 
 
+# The website's curated release summaries, as website/lib/releases.js
+# validates them: the release body and the site's release notes say the same.
+SITE_RELEASES = "https://cagents.carsonburke.com/releases/"
+STABLE_TAG = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+SUMMARY_LISTS = (("new", "New", 1, 5), ("fixed", "Fixed", 0, 4), ("install", "Install", 0, 3))
+# Characters Markdown would read as formatting or HTML in a plain sentence.
+MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]<>#|~])")
+
+
+def valid_date(value: object) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return False
+    try:
+        return datetime.date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def sentences(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value)
+
+
+def curated_summaries(path: Path) -> list[dict]:
+    """The curated list, refused on the first entry the website would refuse."""
+    try:
+        entries = json.loads(path.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise Refused(f"cannot read the release summaries in {path}: {error}") from error
+    if not isinstance(entries, list):
+        raise Refused(f"{path} must be a list of releases")
+    seen = set()
+    for entry in entries:
+        tag = entry.get("tag") if isinstance(entry, dict) else None
+        name = tag if isinstance(tag, str) else json.dumps(entry)
+        if not isinstance(tag, str) or not STABLE_TAG.fullmatch(tag):
+            raise Refused(f"{name} is not a stable vX.Y.Z tag")
+        if tag in seen:
+            raise Refused(f"{tag} is listed twice")
+        seen.add(tag)
+        if not valid_date(entry.get("date")):
+            raise Refused(f"{tag} needs a YYYY-MM-DD date")
+        headline = entry.get("headline")
+        if not isinstance(headline, str) or not headline.strip():
+            raise Refused(f"{tag} needs a headline")
+        for key, title, least, most in SUMMARY_LISTS:
+            items = entry.get(key, [] if least == 0 else None)
+            if not sentences(items) or not least <= len(items) <= most:
+                raise Refused(f"{tag} needs {least} to {most} {title} items")
+    return entries
+
+
+def summary(path: Path, version: str) -> str:
+    """vVERSION's curated summary in Markdown, or "" when it has none."""
+    if version_key(version) is None:
+        raise Refused("version must be a stable semantic version")
+    tag = f"v{version}"
+    entry = next((entry for entry in curated_summaries(path) if entry["tag"] == tag), None)
+    if entry is None:
+        return ""
+    text = lambda value: MARKDOWN_SPECIAL.sub(r"\\\1", " ".join(value.split()))
+    lines = [text(entry["headline"]), ""]
+    for key, title, _, _ in SUMMARY_LISTS:
+        if entry.get(key):
+            lines += [f"### {title}", *(f"- {text(item)}" for item in entry[key]), ""]
+    lines.append(f"[Release notes for {tag} on the website]({SITE_RELEASES}#{tag})")
+    return "\n".join(lines) + "\n"
+
+
 def files_match(directory: Path, sources: dict[str, Path]) -> bool:
     if directory.is_symlink() or not directory.is_dir():
         return False
@@ -562,6 +635,9 @@ def main() -> int:
     notes_start.add_argument("--version")
     notes_parser.add_argument("--tags-from-stdin", action="store_true")
     notes_parser.add_argument("--to", required=True)
+    summary_parser = commands.add_parser("summary")
+    summary_parser.add_argument("--releases", type=Path, required=True)
+    summary_parser.add_argument("--version", required=True)
     feed_parser = commands.add_parser("feed")
     feed_parser.add_argument("--dir", type=Path, required=True)
     feed_parser.add_argument("--feed", type=Path, required=True)
@@ -594,6 +670,8 @@ def main() -> int:
                 advertised = sys.stdin.read() if arguments.tags_from_stdin else None
                 start = previous_release(arguments.repository, arguments.version, advertised)
             sys.stdout.write(notes(arguments.repository, start, arguments.to))
+        elif arguments.command == "summary":
+            sys.stdout.write(summary(arguments.releases, arguments.version))
         else:
             feed(arguments.dir, arguments.feed, arguments.generation, arguments.bridge)
     except Refused as error:
