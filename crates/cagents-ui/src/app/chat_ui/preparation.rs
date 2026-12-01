@@ -2460,10 +2460,19 @@ fn parse_publication(
         }
         parsed.markdown.set_labels(labels.clone());
     }
+    // A message that goes on to name another repository can change what an
+    // earlier `#N` in it means.
+    if parsed.markdown.rescope(body, growing) {
+        let scope = parsed.markdown.scope().clone();
+        *parsed = Parsed::default();
+        parsed.markdown.set_labels(labels.clone());
+        parsed.markdown.set_scope(scope);
+    }
     match parsed.source.advance_append(body, growing) {
         markdown_source::Step::Append(text) => parsed.markdown.push_str(&text),
         markdown_source::Step::Restart(text) => {
-            parsed.markdown = markdown::Content::parse_labelled(&text, labels.clone());
+            let scope = parsed.markdown.scope().clone();
+            parsed.markdown = markdown::Content::parse_scoped(&text, labels.clone(), scope);
         }
     }
     if cancelled.load(Ordering::Relaxed) {

@@ -102,12 +102,56 @@ impl Content {
         Self::parse_labelled(markdown, Arc::default())
     }
 
-    /// Parses `markdown` with its pull request links read as `labels` say.
+    /// Parses `markdown`, a whole message, with its pull request links read
+    /// as `labels` say.
     pub fn parse_labelled(markdown: &str, labels: Arc<pull_request_links::Labels>) -> Self {
+        let scope = Arc::new(pull_request_links::Scope::of(markdown, false));
+        Self::parse_scoped(markdown, labels, scope)
+    }
+
+    /// Parses `markdown` with its pull request links read as `labels` say,
+    /// and its references by number in `scope`, the scope of the message
+    /// it is all or the start of.
+    pub fn parse_scoped(
+        markdown: &str,
+        labels: Arc<pull_request_links::Labels>,
+        scope: Arc<pull_request_links::Scope>,
+    ) -> Self {
         let mut content = Self::new();
         content.state.labels = labels;
+        content.state.scope = scope;
         content.push_str(markdown);
         content
+    }
+
+    /// The scope references by number are read in.
+    pub fn scope(&self) -> &Arc<pull_request_links::Scope> {
+        &self.state.scope
+    }
+
+    /// Reads references by number parsed from now on in `scope`.
+    pub fn set_scope(&mut self, scope: Arc<pull_request_links::Scope>) {
+        self.state.scope = scope;
+    }
+
+    /// Reads references by number from now on in the scope of `body`, the
+    /// whole message so far, of which this is the parse. Returns whether
+    /// what was parsed already reads otherwise in it, as when a message goes
+    /// on to name the repository an earlier `#N` was in, so the caller must
+    /// parse `body` again.
+    pub fn rescope(&mut self, body: &str, growing: bool) -> bool {
+        let scope = pull_request_links::Scope::of(body, growing);
+        if *self.state.scope == scope {
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.state.scope, Arc::new(scope));
+        !self.items.is_empty()
+            && pull_request_links::reads_otherwise(
+                body,
+                &self.state.labels,
+                &previous,
+                &self.state.scope,
+            )
     }
 
     /// How text parsed from now on reads its pull request links. What was
@@ -310,6 +354,7 @@ impl Content {
                     let mut state = State {
                         references: self.state.references.clone(),
                         labels: self.state.labels.clone(),
+                        scope: self.state.scope.clone(),
                         ..State::default()
                     };
                     let before = rebuilt.len();
@@ -1288,6 +1333,8 @@ struct State {
     images: HashSet<Uri>,
     /// How pull request links read; see [`super::pull_request_links`].
     labels: Arc<pull_request_links::Labels>,
+    /// Which repository a reference by number is in.
+    scope: Arc<pull_request_links::Scope>,
 }
 
 /// Whether `item` shows an image, itself or within its quotes, lists or
@@ -1345,6 +1392,7 @@ struct SpanBuffer {
     text: String,
     runs: Vec<Run>,
     labels: Arc<pull_request_links::Labels>,
+    scope: Arc<pull_request_links::Scope>,
 }
 
 impl SpanBuffer {
@@ -1448,7 +1496,7 @@ impl SpanBuffer {
             }
         }
         let (text, runs, inlines) = if linkify {
-            labelled(text, runs, &self.labels)
+            labelled(text, runs, &self.labels, &self.scope)
         } else {
             (text, runs, None)
         };
@@ -1479,13 +1527,14 @@ fn labelled(
     text: String,
     runs: Vec<Run>,
     labels: &pull_request_links::Labels,
+    scope: &pull_request_links::Scope,
 ) -> (String, Vec<Run>, Option<Arc<Inlines>>) {
     let plain = |run: &Run| run.link.is_none() && !run.attributes.code;
     // A reference is only ever to a pull request the labels know, so a
     // paragraph with a `#` but no known number is left as it is.
     let known_reference = |start: usize, run: &Run| {
         pull_request_links::references(&text, start..run.end)
-            .any(|(_, reference)| labels.resolve(&reference).is_some())
+            .any(|(_, reference)| labels.resolve(&reference, scope).is_some())
     };
     let mut start = 0;
     // A link's own words need not name the pull request it opens, so its
@@ -1517,7 +1566,7 @@ fn labelled(
         if plain(run) {
             let mut from = start;
             for (range, reference) in pull_request_links::references(&text, start..run.end) {
-                let Some((key, address)) = labels.resolve(&reference) else {
+                let Some((key, address)) = labels.resolve(&reference, scope) else {
                     continue;
                 };
                 if from < range.start {
@@ -1681,6 +1730,7 @@ fn parse_with<'a>(
 
     let mut spans = SpanBuffer {
         labels: state.borrow().labels.clone(),
+        scope: state.borrow().scope.clone(),
         ..SpanBuffer::default()
     };
     let mut code = String::new();

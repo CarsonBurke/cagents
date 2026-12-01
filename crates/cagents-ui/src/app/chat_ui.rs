@@ -3183,11 +3183,23 @@ impl CachedItem {
         }
         {
             let _stage = chat_stage::scope(Stage::Parse);
+            // A message that goes on to name another repository can change
+            // what an earlier `#N` in it means.
+            if self.markdown.rescope(body, growing) {
+                let mut restarted = markdown::Content::new();
+                restarted.set_labels(self.markdown.labels().clone());
+                restarted.set_scope(self.markdown.scope().clone());
+                self.markdown = restarted;
+                self.source = markdown_source::Source::default();
+            }
             match self.source.advance_append(body, growing) {
                 markdown_source::Step::Append(text) => self.markdown.push_str(&text),
                 markdown_source::Step::Restart(text) => {
-                    self.markdown =
-                        markdown::Content::parse_labelled(&text, self.markdown.labels().clone());
+                    self.markdown = markdown::Content::parse_scoped(
+                        &text,
+                        self.markdown.labels().clone(),
+                        self.markdown.scope().clone(),
+                    );
                 }
             }
         }
