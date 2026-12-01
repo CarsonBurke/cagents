@@ -1416,7 +1416,8 @@ HOST
         read -r -p "Type $VERSION to publish: " answer
         [[ $answer == "$VERSION" ]] || fail 'not published'
     fi
-    "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --promote "$digest" \
+    summaries_arguments
+    "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --promote "$digest" --summaries "$SUMMARIES_FILE" \
         || fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION --actions again"
 }
 
@@ -1457,6 +1458,28 @@ draft_not_ready() {
     fi
 }
 
+# Main's curated release summaries, in a file for the publisher: the site's
+# release notes rebuild from main when a release is published, so the release
+# body takes its summary from the same place. Main without the file has no
+# summaries, whatever this checkout holds. The file goes when release exits.
+SUMMARIES_FILE=
+summaries_arguments() {
+    local listing
+    repository_git fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main \
+        || fail 'cannot fetch main from origin to read its release summaries'
+    listing=$(repository_git ls-tree --full-tree refs/remotes/origin/main -- website/releases.json) \
+        || fail "cannot list main's website/releases.json"
+    SUMMARIES_FILE=$(mktemp "${TMPDIR:-/tmp}/cagents-summaries.XXXXXX") || fail 'cannot make a temporary file'
+    trap 'rm -f -- "$SUMMARIES_FILE"' EXIT
+    trap 'exit 1' HUP INT TERM
+    if [[ -z $listing ]]; then
+        printf '[]\n' > "$SUMMARIES_FILE"
+    else
+        repository_git show refs/remotes/origin/main:website/releases.json > "$SUMMARIES_FILE" \
+            || fail "cannot read main's release summaries"
+    fi
+}
+
 signed_bundle() {
     local bundle=$BUNDLES/$VERSION
     [[ -f $bundle/release-metadata.json.sig ]] \
@@ -1491,7 +1514,8 @@ case $COMMAND in
             [[ $answer == "$VERSION" ]] || fail 'not published'
             # It verifies the signature, checksums, archives and a smoke
             # install, and only then pushes the tag and uploads.
-            "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --dist "$bundle" --push-tag \
+            summaries_arguments
+            "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --dist "$bundle" --push-tag --summaries "$SUMMARIES_FILE" \
                 || fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION again"
         fi
         start_next_version

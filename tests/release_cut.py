@@ -146,6 +146,18 @@ sed -i "s/^version = \".*/version = \"$version\"/" Cargo.lock
 
 # Checks nothing; pushes the tag as --push-tag does, unless told to refuse.
 PUBLISH = r"""#!/bin/bash
+# The summaries it is given are kept, and their path logged apart.
+args=()
+while (($#)); do
+    if [[ $1 == --summaries ]]; then
+        cp -- "$2" "$FIXTURE/summaries.json"
+        echo "$2" >> "$FIXTURE/summaries.log"
+        shift 2
+    else
+        args+=("$1"); shift
+    fi
+done
+set -- "${args[@]}"
 echo "publish-release $*" >> "$FIXTURE/calls.log"
 status=$(cat "$FIXTURE/publish-status" 2>/dev/null || echo 0)
 ((status == 0)) || exit "$status"
@@ -953,6 +965,42 @@ exec /usr/bin/git "$@"
         self.assertFalse(any(line.startswith("pr create") for line in self.log("gh.log")))
         self.assertFalse(any(line.startswith("land-pr") for line in self.log("calls.log")))
         self.assertEqual(self.git("branch", "--list", "release/bump-0.2.5", cwd=self.origin), "")
+
+    def test_publish_gives_the_publisher_mains_release_summaries(self):
+        self.cut_signed()
+        # The summary lands on main after the cut, through another checkout.
+        other = self.root / "summary-author"
+        self.git("clone", "-q", "--branch", "main", str(self.origin), str(other))
+        (other / "website").mkdir()
+        summaries = '[{"tag": "v0.2.4", "date": "2026-11-29", "headline": "Main\'s summary.", "new": ["A."]}]\n'
+        (other / "website/releases.json").write_text(summaries)
+        self.git("add", ".", cwd=other)
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                 "commit", "-q", "-m", "docs(website): summarize 0.2.4", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        # A refused publication removes its copy too.
+        (self.root / "publish-status").write_text("1\n")
+        self.assertNotEqual(self.release("publish", "0.2.4", stdin="0.2.4\n").returncode, 0)
+        (self.root / "publish-status").unlink()
+        result = self.release("publish", "0.2.4", stdin="0.2.4\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        paths = self.log("summaries.log")
+        self.assertEqual(len(paths), 2)
+        self.assertFalse(any(Path(path).exists() for path in paths))
+        self.assertEqual((self.root / "summaries.json").read_text(), summaries)
+
+    def test_main_without_release_summaries_gives_the_publisher_none(self):
+        self.drafted()
+        # This checkout has a summary main does not; main's word counts.
+        (self.repo / "website").mkdir()
+        (self.repo / "website/releases.json").write_text(
+            '[{"tag": "v0.2.4", "date": "2026-11-29", "headline": "Local only.", "new": ["A."]}]\n')
+        self.assertEqual(self.release("rehearse", "0.2.4", "--from-draft").returncode, 0)
+        result = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path, = self.log("summaries.log")
+        self.assertEqual((self.root / "summaries.json").read_text(), "[]\n")
+        self.assertFalse(Path(path).exists())
 
     def test_publish_resumes_past_a_publication_and_a_pull_request_already_open(self):
         self.cut_signed()

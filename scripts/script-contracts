@@ -216,7 +216,7 @@ JOBS = (
               syntax=(("sh", "tests/fixtures/fixture-codex.sh"),)),
         Suite("local install head check", "tests/install_local.py", sources=("scripts/install-local",),
               syntax=(("bash", "scripts/install-local"),)),
-        Suite("release metadata", "tests/release_metadata.py", sources=("scripts/release-metadata",),
+        Suite("release metadata", "tests/release_metadata.py", sources=("scripts/release-metadata", "website/releases.json"),
               syntax=(("bash", "scripts/release"), ("bash", "scripts/publish-release"),
                       ("bash", "scripts/build-release-linux"))),
         Suite("release signatures", "tests/publish_release_signatures.py",

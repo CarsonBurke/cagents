@@ -451,6 +451,18 @@ published, dated as GitHub published it, and publishing rebuilds the site from
 main, so the summary appears with the release. A release without one is
 listed with its date and a link to its GitHub notes.
 
+The GitHub release body leads with the same summary, so the release page and
+the site say the same thing. `scripts/release-metadata summary` renders it in
+Markdown, checking it as the site does; the commit notes follow under "Every
+change", then the install instructions. The release workflow's draft takes
+the summary from the tagged commit, and `scripts/release publish` sets the body
+again from main's `website/releases.json` as it publishes, so a summary that
+lands after the tag still reaches the release; main without a summary gives
+none, whatever your checkout holds. Without a summary, the body starts with
+the commit notes. A list the check refuses leaves the summary out of the
+draft, with a warning, and stops publication until main is fixed. A published
+release's body is never rewritten.
+
 1. `mise run release -- cut --key KEY` picks the newest bundle of main whose
    tests passed in main's sentinel. It shows how many commits that bundle is
    behind main and offers to wait for a prebuild of the tip instead; `--wait`

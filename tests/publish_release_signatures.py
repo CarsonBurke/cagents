@@ -190,7 +190,10 @@ elif arguments[0] == "api":
         number = int(tail.removeprefix("releases/"))
         item = next(item for item in releases() if item["id"] == number)
         if method == "PATCH":
+            fields = dict(value.split("=", 1) for value in arguments if "=" in value and not value.startswith("repos/"))
             item["draft"] = False
+            if "body" in fields:
+                item["body"] = Path(fields["body"].removeprefix("@")).read_text()
             item["html_url"] = f"https://github.com/CarsonBurke/cagents/releases/tag/{item['tag_name']}"
             save(item)
         reply(item)
@@ -219,6 +222,8 @@ class PublisherSignatures(unittest.TestCase):
         (self.directory / "home").mkdir()
         self.keys = {name: self.keygen(name) for name in ("old", "new", "next", "stranger")}
         self.checkout = self.directory / "checkout"
+        # The release notes each bundle's metadata carries.
+        self.notes = "### New\n- Share chats (#1)\n"
         scripts = self.checkout / "scripts"
         scripts.mkdir(parents=True)
         for name in ("publish-release", "release-github-tags.sh", "release-metadata", "package-android"):
@@ -303,12 +308,19 @@ class PublisherSignatures(unittest.TestCase):
             for name in apk_names:
                 (dist / name).write_bytes(b"fixture APK")
             sums("SHA256SUMS-android", apk_names)
-        commit = self.git("rev-parse", f"v{version}^{{commit}}").strip()
-        subprocess.run([sys.executable, "-I", str(self.checkout / "scripts/release-metadata"), "write",
-                        "--dir", str(dist), "--version", version, "--source-commit", commit, "--protocol", "9"],
-                       check=True, capture_output=True, timeout=HANG_GUARD)
+        self.write_metadata(dist, version)
         self.sign(dist, signers)
         return dist
+
+    def write_metadata(self, dist: Path, version: str):
+        """Writes DIST's metadata, with release notes as the release workflow makes them."""
+        commit = self.git("rev-parse", f"v{version}^{{commit}}").strip()
+        notes = dist.parent / f"{dist.name}-notes.md"
+        notes.write_text(self.notes)
+        subprocess.run([sys.executable, "-I", str(self.checkout / "scripts/release-metadata"), "write",
+                        "--dir", str(dist), "--version", version, "--source-commit", commit, "--protocol", "9",
+                        "--notes", str(notes)],
+                       check=True, capture_output=True, timeout=HANG_GUARD)
 
     def sign(self, dist: Path, signers: list[str]):
         signature = ""
@@ -611,6 +623,111 @@ class PublisherSignatures(unittest.TestCase):
                              (self.directory / "github/requests.log").read_text().splitlines()), uploads)
         self.assertRefused(self.promote("0.2.5", digest), "is published already")
 
+    def summaries(self, *entries) -> Path:
+        path = self.checkout / "website/releases.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(list(entries)))
+        return path
+
+    def body(self, version: str) -> str:
+        return json.loads((self.directory / f"github/releases/v{version}/release.json").read_text())["body"]
+
+    def promote_with(self, release: Path, *arguments: str) -> subprocess.CompletedProcess:
+        digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
+        environment = dict(self.environment, PATH=f"{self.directory / 'tools'}:{os.environ['PATH']}",
+                           FAKE_GITHUB=str(self.directory / "github"), FAKE_ORIGIN=str(self.origin))
+        return subprocess.run([str(self.checkout / "scripts/publish-release"), "--version", "0.2.5",
+                               "--promote", digest, *arguments], cwd=self.checkout,
+                              text=True, capture_output=True, env=environment, timeout=HANG_GUARD)
+
+    def main_summaries(self, *entries) -> Path:
+        path = self.directory / "main-releases.json"
+        path.write_text(json.dumps(list(entries)))
+        return path
+
+    def test_the_release_body_leads_with_the_websites_summary(self):
+        self.summaries({"tag": "v0.2.5", "date": "2026-11-29", "headline": "Share chats with @team.",
+                        "new": ["Share a chat."], "fixed": ["Drafts survive a restart."]})
+        self.drafted()
+        body = self.body("0.2.5")
+        markers, rest = body.split("\n\n", 1)
+        self.assertIn("<!-- cagents-local-release -->", markers)
+        summary, changes = rest.split("\n## Every change\n\n", 1)
+        self.assertEqual(summary, "Share chats with `@team`\\.\n\n### New\n- Share a chat\\.\n\n"
+                                  "### Fixed\n- Drafts survive a restart\\.\n\n"
+                                  "[Release notes for v0.2.5 on the website](https://cagents.carsonburke.com/releases/#v0.2.5)\n")
+        self.assertTrue(changes.startswith("### New\n- Share chats (#1)\n\n\n## Install\n"), changes)
+
+    def test_a_summary_without_commit_notes_has_no_every_change_heading(self):
+        self.notes = ""
+        self.summaries({"tag": "v0.2.5", "date": "2026-11-29", "headline": "Share chats.", "new": ["Share a chat."]})
+        self.drafted()
+        body = self.body("0.2.5")
+        self.assertNotIn("Every change", body)
+        self.assertIn("#v0.2.5)\n\n\n## Install\n", body)
+
+    def test_a_release_without_a_summary_keeps_its_body_as_it_was(self):
+        self.summaries({"tag": "v0.2.4", "date": "2026-11-28", "headline": "Older.", "new": ["Old."]})
+        release = self.drafted()
+        body = self.body("0.2.5")
+        digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
+        commit = self.git("rev-parse", "v0.2.5^{commit}").strip()
+        # As publish-release wrote it before release bodies carried summaries.
+        self.assertTrue(body.startswith(
+            "<!-- cagents-local-release -->\n"
+            f"<!-- source_commit={commit} release-metadata.json={digest} -->\n\n"
+            "### New\n- Share chats (#1)\n\n\n## Install\n\n"), body)
+        self.assertTrue(body.endswith(
+            f"\nBuilt and verified locally from `{commit}`.\n"
+            "`release-metadata-2.json` lists every asset with its SHA-256 and is signed in\n"
+            "`release-metadata-2.json.sig` (`ssh-keygen -Y verify -n cagents-release`).\n"), body)
+        # Publication without a summary leaves the body as the draft had it.
+        result = self.promote_with(release, "--summaries", str(self.main_summaries()))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.body("0.2.5"), body)
+
+    def test_publication_sets_the_body_from_the_summary_landed_since_the_draft(self):
+        # The release workflow leaves the draft; a release manager publishes it.
+        self.environment.update(GITHUB_ACTIONS="true", GITHUB_RUN_ID="42")
+        release = self.drafted()
+        self.environment.update(GITHUB_ACTIONS="", GITHUB_RUN_ID="")
+        drafted = self.body("0.2.5")
+        self.assertIn("[GitHub Actions run 42]", drafted)
+        self.assertNotIn("Every change", drafted)
+        summaries = self.main_summaries({"tag": "v0.2.5", "date": "2026-11-29",
+                                         "headline": "Share chats.", "new": ["Share a chat."]})
+        result = self.promote_with(release, "--summaries", str(summaries))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        published = self.body("0.2.5")
+        self.assertTrue(published.split("\n\n", 1)[1].startswith("Share chats\\.\n\n### New\n- Share a chat\\.\n"))
+        # Everything after the summary is the draft's, its account of the build included.
+        self.assertEqual(published.split("\n## Every change\n\n", 1)[1], drafted.split("\n\n", 1)[1])
+        self.assertEqual(published.split("\n", 2)[:2], drafted.split("\n", 2)[:2])
+
+    def test_publication_refuses_a_draft_that_does_not_say_where_it_was_built(self):
+        release = self.drafted()
+        state = self.directory / "github/releases/v0.2.5/release.json"
+        draft = json.loads(state.read_text())
+        draft["body"] = "\n".join(line for line in draft["body"].split("\n") if not line.startswith("Built"))
+        state.write_text(json.dumps(draft))
+        self.assertRefused(self.promote_with(release, "--summaries", str(self.main_summaries())),
+                           "does not say where it was built")
+        self.assertTrue(json.loads(state.read_text())["draft"])
+
+    def test_a_malformed_summary_list_leaves_the_summary_out_of_a_draft_and_stops_publication(self):
+        self.summaries({"tag": "v0.2.5", "date": "2026-11-29", "headline": "", "new": ["Share a chat."]})
+        release = self.drafted()
+        self.assertNotIn("Share a chat", self.body("0.2.5"))
+        malformed = self.main_summaries({"tag": "v0.2.5", "date": "2026-11-29", "headline": "", "new": ["A."]})
+        self.assertRefused(self.promote_with(release, "--summaries", str(malformed)), "headline")
+        self.assertTrue(json.loads((self.directory / "github/releases/v0.2.5/release.json").read_text())["draft"])
+
+    def test_a_malformed_summary_list_stops_a_local_publication_before_anything_is_uploaded(self):
+        self.publish_draft_predecessors()
+        self.summaries({"tag": "v0.2.5", "date": "2026-11-29", "headline": "", "new": ["Share a chat."]})
+        self.assertRefused(self.publish("0.2.5", self.desktop_bundle()), "headline")
+        self.assertFalse((self.directory / "github/releases/v0.2.5").exists())
+
     def test_a_draft_changed_after_it_was_left_is_not_published(self):
         release = self.drafted()
         digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
@@ -859,12 +976,9 @@ class PublisherSignatures(unittest.TestCase):
         lines = subprocess.run(["sha256sum", "--", *payloads],
                                cwd=dist, check=True, text=True, capture_output=True, timeout=HANG_GUARD).stdout
         (dist / "SHA256SUMS-macos").write_text(lines)
-        commit = self.git("rev-parse", f"v{version}^{{commit}}").strip()
         (dist / "release-metadata.json").unlink()
         (dist / "release-metadata.json.sig").unlink()
-        subprocess.run([sys.executable, "-I", str(self.checkout / "scripts/release-metadata"), "write",
-                        "--dir", str(dist), "--version", version, "--source-commit", commit, "--protocol", "9"],
-                       check=True, capture_output=True, timeout=HANG_GUARD)
+        self.write_metadata(dist, version)
         self.sign(dist, signers)
 
     def test_archive_validation_ignores_user_tar_options(self):
