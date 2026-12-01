@@ -5,7 +5,7 @@ use std::{
     net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -163,27 +163,139 @@ fn accept(listener: TcpListener, port: u16, service: Weak<Service>) {
 }
 
 /// Whether the connection's other end is a socket of the daemon's own user,
-/// as the kernel's table of TCP sockets says.
+/// as the kernel says when asked about that one socket.
 fn from_this_user(stream: &TcpStream) -> bool {
     let (Ok(SocketAddr::V4(client)), Ok(SocketAddr::V4(server))) =
         (stream.peer_addr(), stream.local_addr())
     else {
         return false;
     };
-    let table = match std::fs::read_to_string("/proc/net/tcp") {
-        Ok(table) => table,
-        Err(error) => {
-            tracing::warn!(%error, "could not read whose a browser connection is; refusing it");
-            return false;
-        }
-    };
     // SAFETY: geteuid has no preconditions and cannot fail.
     let user = unsafe { libc::geteuid() };
-    let owner = owner(&table, client, server);
-    if owner != Some(user) {
-        tracing::debug!(?owner, %client, "refused a browser connection from another user");
+    // Without the kernel's socket diagnostics, its table of every socket.
+    let owner = socket_owner(client, server).or_else(|error| {
+        tracing::debug!(%error, "asked /proc/net/tcp whose a browser connection is");
+        std::fs::read_to_string("/proc/net/tcp").map(|table| owner(&table, client, server))
+    });
+    match owner {
+        Ok(Some(owner)) if owner == user => true,
+        owner => {
+            tracing::debug!(?owner, %client, "refused a browser connection from another user");
+            false
+        }
     }
-    owner == Some(user)
+}
+
+/// The user owning the TCP socket at `local` connected to `remote`, by a
+/// `sock_diag` query for that socket alone: its cost doesn't grow with the
+/// machine's other sockets, so connections a user floods the port with cost
+/// little each.
+fn socket_owner(local: SocketAddrV4, remote: SocketAddrV4) -> std::io::Result<Option<u32>> {
+    use std::{
+        io::Error,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    };
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const NLMSG_ERROR: u16 = 2;
+    const HEADER: usize = 16;
+    /// Where `idiag_uid` is in an `inet_diag_msg`.
+    const UID: usize = 64;
+    // SAFETY: socket takes no pointers; its result is checked before use.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            libc::NETLINK_SOCK_DIAG,
+        )
+    };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: fd is a socket just opened and owned by nothing else.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let timeout = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
+    // SAFETY: the option points at a timeval of the size given.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const timeout).cast(),
+            size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    // An nlmsghdr, then an inet_diag_req_v2 naming the one socket.
+    let mut request = Vec::with_capacity(HEADER + 56);
+    request.extend_from_slice(&72u32.to_ne_bytes());
+    request.extend_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    request.extend_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
+    request.extend_from_slice(&[0; 8]);
+    request.extend_from_slice(&[libc::AF_INET as u8, libc::IPPROTO_TCP as u8, 0, 0]);
+    request.extend_from_slice(&u32::MAX.to_ne_bytes());
+    request.extend_from_slice(&local.port().to_be_bytes());
+    request.extend_from_slice(&remote.port().to_be_bytes());
+    for address in [local.ip(), remote.ip()] {
+        request.extend_from_slice(&address.octets());
+        request.extend_from_slice(&[0; 12]);
+    }
+    request.extend_from_slice(&0u32.to_ne_bytes());
+    // INET_DIAG_NOCOOKIE: found by its addresses, not a cookie.
+    request.extend_from_slice(&[0xFF; 8]);
+    // SAFETY: the buffer is valid for its length.
+    let sent = unsafe {
+        libc::send(
+            socket.as_raw_fd(),
+            request.as_ptr().cast(),
+            request.len(),
+            0,
+        )
+    };
+    if sent < 0 {
+        return Err(Error::last_os_error());
+    }
+    let mut answer = [0u8; 512];
+    // SAFETY: the buffer is valid for its length.
+    let received = unsafe {
+        libc::recv(
+            socket.as_raw_fd(),
+            answer.as_mut_ptr().cast(),
+            answer.len(),
+            0,
+        )
+    };
+    let Ok(received) = usize::try_from(received) else {
+        return Err(Error::last_os_error());
+    };
+    let field = |at: usize| {
+        answer[..received]
+            .get(at..at + 4)
+            .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+    };
+    let kind = answer[..received]
+        .get(4..6)
+        .map(|bytes| u16::from_ne_bytes(bytes.try_into().unwrap()));
+    // Whether a query has found a socket: the kernel answers one it can't
+    // look for, without its TCP diagnostics, as it does one that isn't there.
+    static FOUND_ONE: AtomicBool = AtomicBool::new(false);
+    match kind {
+        Some(SOCK_DIAG_BY_FAMILY) => {
+            FOUND_ONE.store(true, Ordering::Relaxed);
+            Ok(field(HEADER + UID))
+        }
+        Some(NLMSG_ERROR) => {
+            let error = field(HEADER).map_or(0, |error| -(error as i32));
+            if error == libc::ENOENT && FOUND_ONE.load(Ordering::Relaxed) {
+                // No such socket: its client went away.
+                Ok(None)
+            } else {
+                Err(Error::from_raw_os_error(error))
+            }
+        }
+        _ => Err(Error::other("an unexpected sock_diag answer")),
+    }
 }
 
 /// The user owning the socket at `local` connected to `remote`, in the
@@ -360,6 +472,25 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_that_is_not_there_has_no_owner() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V4(server) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let _client = TcpStream::connect(server).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let (Ok(SocketAddr::V4(client)), Ok(SocketAddr::V4(local))) =
+            (accepted.peer_addr(), accepted.local_addr())
+        else {
+            unreachable!()
+        };
+        // Once the kernel has found one, a missing socket has no owner.
+        assert!(socket_owner(client, local).unwrap().is_some());
+        let nobody = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+        assert_eq!(socket_owner(nobody, server).unwrap(), None);
+    }
+
+    #[test]
     fn a_connection_is_known_by_the_user_owning_its_other_end() {
         let ne = |ip: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(ip));
         let loopback = ne([127, 0, 0, 1]);
@@ -382,5 +513,13 @@ mod tests {
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (accepted, _) = listener.accept().unwrap();
         assert!(from_this_user(&accepted));
+        let (Ok(SocketAddr::V4(client)), Ok(SocketAddr::V4(server))) =
+            (accepted.peer_addr(), accepted.local_addr())
+        else {
+            unreachable!()
+        };
+        // SAFETY: geteuid has no preconditions.
+        let user = unsafe { libc::geteuid() };
+        assert_eq!(socket_owner(client, server).unwrap(), Some(user));
     }
 }

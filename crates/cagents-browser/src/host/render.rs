@@ -10,6 +10,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use cef::*;
@@ -24,10 +25,18 @@ pub const COPY_MESSAGE: &str = "cagents.copy";
 pub use crate::host::PASTE_MESSAGE;
 /// Renderer to browser: a paste finished, so the keys typed since may run.
 pub const PASTED_MESSAGE: &str = "cagents.pasted";
+/// Renderer to browser: the frame's script, which carries its clipboard,
+/// started, or went with its document. A frame that runs no scripts never
+/// has it, so the browser process does its copies and pastes itself.
+pub const GUARDED_MESSAGE: &str = "cagents.guarded";
+/// Browser to renderer, for a frame without the script: copy its selection,
+/// and with `true`, cut it.
+pub const COPY_SELECTION_MESSAGE: &str = "cagents.copy-selection";
 
 /// The script each frame runs before the page's. It is a function of the
 /// native bridge, which it keeps to itself, and returns the function that
-/// finishes a paste.
+/// finishes a paste, whose `live` says whether the document runs the
+/// script's listeners. It returns null in a document that runs none.
 const SCRIPT: &str = include_str!("clipboard.js");
 
 /// Where the script's errors say they come from.
@@ -45,6 +54,11 @@ thread_local! {
     /// Frames whose focused field takes a password, which Chromium won't
     /// copy from.
     static PASSWORD_FOCUSED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// What each frame with the script last told the browser process: whether
+    /// its listeners run.
+    static GUARDED: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    /// Frames whose focus is on a field that can be edited.
+    static FIELD_FOCUSED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 fn identifier(frame: &Frame) -> String {
@@ -56,6 +70,21 @@ fn send(frame: &Frame, name: &str, fill: impl FnOnce(&ListValue)) {
         fill(&list);
         frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
     }
+}
+
+/// Passes text the frame copied to the browser process.
+fn send_copy(frame: &Frame, text: &str) {
+    if text.len() > MAX_TEXT {
+        eprintln!(
+            "cagents-browser: did not copy {} bytes, over the {} MB the clipboard takes",
+            text.len(),
+            MAX_TEXT / (1024 * 1024)
+        );
+        return;
+    }
+    send(frame, COPY_MESSAGE, |list| {
+        list.set_string(0, Some(&CefString::from(text)));
+    });
 }
 
 fn string(value: &V8Value) -> Option<String> {
@@ -99,17 +128,7 @@ wrap_v8_handler! {
                     if selection && PASSWORD_FOCUSED.with(|frames| frames.borrow().contains(&identifier(&frame))) {
                         return 1;
                     }
-                    if text.len() > MAX_TEXT {
-                        eprintln!(
-                            "cagents-browser: did not copy {} bytes, over the {} MB the clipboard takes",
-                            text.len(),
-                            MAX_TEXT / (1024 * 1024)
-                        );
-                        return 1;
-                    }
-                    send(&frame, COPY_MESSAGE, |list| {
-                        list.set_string(0, Some(&CefString::from(text.as_str())));
-                    });
+                    send_copy(&frame, &text);
                 }
                 Some("paste") => {
                     let token = LAST_TOKEN.with(|last| {
@@ -145,14 +164,19 @@ struct FocusedField {
 /// Tells the browser process what field the frame has focused, if any.
 fn focus_changed(frame: &Frame, field: Option<FocusedField>) {
     let secure = field.as_ref().is_some_and(|field| field.secure);
-    PASSWORD_FOCUSED.with(|frames| {
-        let mut frames = frames.borrow_mut();
-        if secure {
-            frames.insert(identifier(frame));
-        } else {
-            frames.remove(&identifier(frame));
-        }
-    });
+    for (set, member) in [
+        (&PASSWORD_FOCUSED, secure),
+        (&FIELD_FOCUSED, field.is_some()),
+    ] {
+        set.with(|frames| {
+            let mut frames = frames.borrow_mut();
+            if member {
+                frames.insert(identifier(frame));
+            } else {
+                frames.remove(&identifier(frame));
+            }
+        });
+    }
     send(frame, FOCUS_MESSAGE, |list| {
         list.set_bool(0, field.is_some().into());
         if let Some(field) = field {
@@ -178,6 +202,10 @@ wrap_render_process_handler! {
     }
 
     impl RenderProcessHandler {
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(RenderLoads::new(self.renderer.clone()))
+        }
+
         fn on_context_created(
             &self,
             _browser: Option<&mut Browser>,
@@ -208,12 +236,15 @@ wrap_render_process_handler! {
             match finisher {
                 Some(finisher) => {
                     FRAMES.with(|frames| frames.borrow_mut().insert(identifier(frame), (context.clone(), finisher)));
+                    report_guard(frame);
                 }
+                // A document that runs no listeners returns none, and the
+                // browser process is never told the frame is guarded.
                 None => {
-                    let message = exception
-                        .map(|exception| CefString::from(&exception.message()).to_string())
-                        .unwrap_or_default();
-                    eprintln!("cagents-browser: the clipboard script failed in a frame: {message}");
+                    if let Some(exception) = exception {
+                        let message = CefString::from(&exception.message()).to_string();
+                        eprintln!("cagents-browser: the clipboard script failed in a frame: {message}");
+                    }
                 }
             }
         }
@@ -236,6 +267,12 @@ wrap_render_process_handler! {
             });
             if released {
                 PASSWORD_FOCUSED.with(|frames| frames.borrow_mut().remove(&identifier));
+                FIELD_FOCUSED.with(|frames| frames.borrow_mut().remove(&identifier));
+                if GUARDED.with(|frames| frames.borrow_mut().remove(&identifier)) == Some(true) {
+                    send(frame, GUARDED_MESSAGE, |list| {
+                        list.set_bool(0, 0);
+                    });
+                }
             }
         }
 
@@ -258,6 +295,9 @@ wrap_render_process_handler! {
                     bounds: (frame.is_main() == 1).then(|| node.element_bounds()),
                 })
             });
+            // Said before the focus, on the same channel, so the browser
+            // process knows how to copy from the field before it hears of it.
+            report_guard(frame);
             focus_changed(frame, field);
         }
 
@@ -269,7 +309,13 @@ wrap_render_process_handler! {
             message: Option<&mut ProcessMessage>,
         ) -> ::std::os::raw::c_int {
             let (Some(frame), Some(message)) = (frame, message) else { return 0 };
-            if CefString::from(&message.name()).to_string() != PASTE_MESSAGE {
+            let name = CefString::from(&message.name()).to_string();
+            if name == COPY_SELECTION_MESSAGE {
+                let cut = message.argument_list().is_some_and(|list| list.bool(0) == 1);
+                copy_selection(frame, cut);
+                return 1;
+            }
+            if name != PASTE_MESSAGE {
                 return 0;
             }
             let Some(list) = message.argument_list() else { return 1 };
@@ -286,6 +332,87 @@ wrap_render_process_handler! {
             // The text is in, so keys typed after the paste may follow it.
             send(frame, PASTED_MESSAGE, |_| {});
             1
+        }
+    }
+}
+
+wrap_domvisitor! {
+    struct SelectionReader {
+        text: Arc<Mutex<Option<String>>>,
+    }
+
+    impl Domvisitor {
+        fn visit(&self, document: Option<&mut Domdocument>) {
+            let Some(document) = document else { return };
+            if document.has_selection() == 1 {
+                let text = CefString::from(&document.selection_as_text()).to_string();
+                *self.text.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
+            }
+        }
+    }
+}
+
+/// Copies, or cuts, the selection of a frame without the script, as
+/// Chromium would but to the system clipboard, never to its own: no
+/// password field's, and a cut only from a field that can be edited.
+fn copy_selection(frame: &Frame, cut: bool) {
+    let id = identifier(frame);
+    let focused = |set: &'static std::thread::LocalKey<RefCell<HashSet<String>>>| {
+        set.with(|frames| frames.borrow().contains(&id))
+    };
+    if focused(&PASSWORD_FOCUSED) || (cut && !focused(&FIELD_FOCUSED)) {
+        return;
+    }
+    let text = Arc::new(Mutex::new(None));
+    frame.visit_dom(Some(&mut SelectionReader::new(text.clone())));
+    let text = text.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let Some(text) = text.filter(|text| !text.is_empty()) else {
+        return;
+    };
+    send_copy(frame, &text);
+    if cut {
+        frame.del();
+    }
+}
+
+/// Tells the browser process whether the frame's script runs, when that
+/// changed: a document that replaced the first in the same window, and so
+/// in the same script context, may run no listeners.
+fn report_guard(frame: &Frame) {
+    let id = identifier(frame);
+    let Some((mut context, finisher)) = FRAMES.with(|frames| frames.borrow().get(&id).cloned())
+    else {
+        return;
+    };
+    let live = finisher
+        .value_bykey(Some(&CefString::from("live")))
+        .filter(|live| live.is_function() == 1)
+        .and_then(|live| live.execute_function_with_context(Some(&mut context), None, None))
+        .is_some_and(|ran| ran.is_bool() == 1 && ran.bool_value() == 1);
+    if GUARDED.with(|frames| frames.borrow_mut().insert(id, live)) != Some(live) {
+        send(frame, GUARDED_MESSAGE, |list| {
+            list.set_bool(0, live.into());
+        });
+    }
+}
+
+wrap_load_handler! {
+    struct RenderLoads {
+        renderer: Renderer,
+    }
+
+    impl LoadHandler {
+        // A frame's new document may have kept its window, and so its
+        // script, but not its right to run it.
+        fn on_load_end(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _http_status_code: ::std::os::raw::c_int,
+        ) {
+            if let Some(frame) = frame {
+                report_guard(frame);
+            }
         }
     }
 }
