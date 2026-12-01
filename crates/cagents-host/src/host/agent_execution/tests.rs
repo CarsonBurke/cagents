@@ -9366,11 +9366,8 @@ fn a_message_to_a_stopped_agent_that_cannot_reopen_waits_and_says_why() {
 /// takes that run first, just as the agent's provider crashes: the run fails
 /// before reaching the provider, and the send's own start finds it ended.
 /// When `read`, the agent's session reads the message with `cagents inbox
-/// --all` while the send waits. Returns the send's receipt, the run and the
-/// agent's session.
-fn crashed_start_receipt(
-    read: bool,
-) -> (crate::agent_execution::mailbox::Handed, RunId, TerminalId) {
+/// --all` while the send waits.
+fn crashed_start_receipt(read: bool) -> CrashedStart {
     use crate::agent_execution::mailbox::{Inbox, Outgoing, To};
     let (host, request, path) = fixture();
     let root = path.parent().unwrap();
@@ -9388,7 +9385,7 @@ fn crashed_start_receipt(
     // start waits behind it.
     let gate = start_gate(&host, agent);
     let starting = gate.lock().unwrap();
-    let (handed, run) = std::thread::scope(|scope| {
+    let (handed, run, inbox) = std::thread::scope(|scope| {
         let sending = scope.spawn(|| {
             let Reply::Handed(handed) = process(
                 &host,
@@ -9419,6 +9416,7 @@ fn crashed_start_receipt(
             "the send never gave the message to a run",
         );
         let accepted = queued().unwrap();
+        let mut inbox = None;
         if read {
             let Reply::Inbox(read) = process(
                 &host,
@@ -9432,6 +9430,7 @@ fn crashed_start_receipt(
                 panic!("inbox reply");
             };
             assert_eq!(read.len(), 1, "{read:?}");
+            inbox = Some(read[0].id);
         }
         // The provider crashes, and the other starter's run fails on it.
         let handle = host.lock().unwrap().chats[&session].handle.clone();
@@ -9453,10 +9452,34 @@ fn crashed_start_receipt(
         );
         assert_eq!(prompts(root), 1, "only the first run reached the provider");
         drop(starting);
-        (sending.join().unwrap(), accepted.run.id)
+        (sending.join().unwrap(), accepted.run.id, inbox)
     });
+    let stored = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .message(handed.delivery.sent.message.id)
+        .unwrap()
+        .unwrap();
     close(&host, &Authority::default(), agent).unwrap();
-    (handed, run, session)
+    CrashedStart {
+        handed,
+        run,
+        session,
+        inbox,
+        stored,
+    }
+}
+
+/// What [`crashed_start_receipt`] observed: the send's receipt, the run it
+/// gave the message to, the agent's session, the message its inbox read and
+/// the message as stored once the send returned.
+struct CrashedStart {
+    handed: crate::agent_execution::mailbox::Handed,
+    run: RunId,
+    session: TerminalId,
+    inbox: Option<crate::model::MessageId>,
+    stored: crate::agent_execution::mailbox::Message,
 }
 
 /// A message read while the run it was given to failed before reaching the
@@ -9468,12 +9491,19 @@ fn a_message_read_before_its_run_fails_unsent_is_sent_as_read() {
     if isolated("a_message_read_before_its_run_fails_unsent_is_sent_as_read").is_some() {
         return;
     }
-    let (handed, run, session) = crashed_start_receipt(true);
+    let CrashedStart {
+        handed,
+        run,
+        session,
+        inbox,
+        ..
+    } = crashed_start_receipt(true);
     assert!(
         matches!(&handed.agent, Some(Handoff::Unknown { run: ended, .. }) if *ended == run),
         "{handed:?}"
     );
     let sent = &handed.delivery.sent.message;
+    assert_eq!(Some(sent.id), inbox, "the receipt is for the message read");
     assert_eq!(sent.state, Delivery::Read, "{handed:?}");
     assert_eq!(sent.to.session, Some(session));
 }
@@ -9486,12 +9516,12 @@ fn an_unread_message_whose_run_fails_unsent_is_held_again() {
     if isolated("an_unread_message_whose_run_fails_unsent_is_held_again").is_some() {
         return;
     }
-    let (handed, _, _) = crashed_start_receipt(false);
+    let CrashedStart { handed, stored, .. } = crashed_start_receipt(false);
     assert!(
         matches!(&handed.agent, Some(Handoff::Held { .. })),
         "{handed:?}"
     );
-    assert_eq!(handed.delivery.sent.message.state, Delivery::Pending);
+    assert_eq!(stored.state, Delivery::Pending, "it waits to arrive again");
 }
 
 #[test]
