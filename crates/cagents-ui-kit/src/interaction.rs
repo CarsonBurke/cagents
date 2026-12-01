@@ -2708,28 +2708,174 @@ impl PressSuppression {
     }
 }
 
-/// Keyboard focus on a control with a tooltip. Focus a key moved onto the
-/// control opens its tip after the usual delay, as a resting pointer does;
-/// focus a click gave it does not, since the pointer is already there.
+/// How long after a navigation key focus that reaches a control is still
+/// the key's doing: the key's message moves focus in a task, which finishes
+/// a frame or so after the key itself.
+const FOCUS_SETTLE: Duration = Duration::from_millis(200);
+/// How long keyboard focus rests on a control before its tip opens. Longer
+/// than a resting pointer's wait, so tabbing along a toolbar flashes nothing.
+const FOCUS_TIP_DELAY: Duration = Duration::from_millis(600);
+/// How far the pointer moves before it takes over from the keyboard; a
+/// pointer entering the window reports where it already was.
+const POINTER_TAKEOVER: f32 = 4.0;
+
+/// Whether a tip follows keyboard focus on its control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusTip {
-    /// The control does not have keyboard focus, or a click gave it focus.
+    /// No key brought focus here, or focus is elsewhere.
     Off,
-    /// A key moved focus onto the control at this time.
+    /// A navigation key brought focus here at this time.
     Since(Instant),
-    /// Escape, the pointer or a press put the tip away until focus leaves.
+    /// A key, the pointer or a press put the tip away until focus leaves.
     Dismissed,
 }
 
-impl FocusTip {
-    /// The state after a key event, given whether the control now has
-    /// focus. Escape puts a focused control's tip away.
-    fn after_key(self, focused: bool, escape: bool, now: Instant) -> Self {
-        match (focused, self) {
-            (false, _) => Self::Off,
-            (true, _) if escape => Self::Dismissed,
-            (true, Self::Off) => Self::Since(now),
-            (true, kept) => kept,
+/// Keyboard focus on a control with a tooltip. Focus a navigation key moves
+/// onto the control opens its tip after a delay, as a resting pointer does.
+/// Focus a click, a task or Escape gives it opens nothing: the pointer is
+/// already there, or nobody asked to look.
+#[derive(Clone, Copy, Debug)]
+struct FocusTracker {
+    /// Whether the control had focus when last asked.
+    focused: bool,
+    tip: FocusTip,
+    /// When a navigation key last arrived.
+    key_at: Option<Instant>,
+    /// Where the pointer was when the tip began following focus.
+    pointer: Option<Point>,
+}
+
+impl Default for FocusTracker {
+    fn default() -> Self {
+        Self {
+            focused: false,
+            tip: FocusTip::Off,
+            key_at: None,
+            pointer: None,
+        }
+    }
+}
+
+impl FocusTracker {
+    /// Keys that move focus between controls.
+    fn navigates(key: &cosmic::iced::keyboard::Key) -> bool {
+        use cosmic::iced::keyboard::{Key, key::Named};
+        matches!(
+            key,
+            Key::Named(
+                Named::Tab
+                    | Named::ArrowUp
+                    | Named::ArrowDown
+                    | Named::ArrowLeft
+                    | Named::ArrowRight
+                    | Named::Home
+                    | Named::End
+                    | Named::PageUp
+                    | Named::PageDown
+            )
+        )
+    }
+
+    fn settling(&self, now: Instant) -> bool {
+        self.key_at
+            .is_some_and(|key| now.saturating_duration_since(key) < FOCUS_SETTLE)
+    }
+
+    /// Whether `event` asks where focus is. Keys that may move focus ask,
+    /// and every key while the control has focus; so do frames while a key
+    /// settles or the tip follows focus. Typed text elsewhere costs a view's
+    /// many tooltips nothing.
+    fn asks(&self, event: &Event) -> bool {
+        match event {
+            Event::Keyboard(
+                cosmic::iced::keyboard::Event::KeyPressed { key, .. }
+                | cosmic::iced::keyboard::Event::KeyReleased { key, .. },
+            ) => self.focused || Self::navigates(key),
+            Event::Window(window::Event::RedrawRequested(at)) => {
+                self.settling(*at) || matches!(self.tip, FocusTip::Since(_))
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes the answer to where focus is. Returns whether the tip changed.
+    fn observe(&mut self, focused: bool, now: Instant, pointer: Option<Point>) -> bool {
+        let before = self.tip;
+        let arrived = focused && !self.focused;
+        self.focused = focused;
+        if !focused {
+            self.tip = FocusTip::Off;
+        } else if arrived && self.settling(now) {
+            self.tip = FocusTip::Since(now);
+            self.pointer = pointer;
+        }
+        self.tip != before
+    }
+
+    /// A key reaching the control, after `observe` read where focus was
+    /// before it. Acting on the focused control puts its tip away; any key
+    /// but a navigation one ends the time in which focus is a key's doing.
+    fn key(&mut self, event: &Event, now: Instant) -> bool {
+        use cosmic::iced::keyboard::{Event as Keyboard, Key, key::Named};
+        let before = self.tip;
+        match event {
+            Event::Keyboard(
+                Keyboard::KeyPressed { key, .. } | Keyboard::KeyReleased { key, .. },
+            ) if Self::navigates(key) => {
+                self.key_at = Some(now);
+            }
+            Event::Keyboard(Keyboard::KeyPressed { key, .. }) => {
+                self.key_at = None;
+                let modifier = matches!(
+                    key,
+                    Key::Named(Named::Shift | Named::Control | Named::Alt | Named::Super)
+                );
+                if !modifier && matches!(self.tip, FocusTip::Since(_)) {
+                    self.tip = FocusTip::Dismissed;
+                }
+            }
+            _ => {}
+        }
+        self.tip != before
+    }
+
+    /// The pointer takes over from the keyboard when it moves or presses.
+    /// Returns whether the tip changed.
+    fn pointer(&mut self, event: &Event) -> bool {
+        if !matches!(self.tip, FocusTip::Since(_)) {
+            return false;
+        }
+        let takes_over = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. }) => true,
+            Event::Mouse(mouse::Event::CursorMoved { position }) => match self.pointer {
+                Some(from) => from.distance(*position) > POINTER_TAKEOVER,
+                None => {
+                    self.pointer = Some(*position);
+                    false
+                }
+            },
+            _ => false,
+        };
+        if takes_over {
+            self.tip = FocusTip::Dismissed;
+        }
+        takes_over
+    }
+
+    /// The window regained focus: a following tip waits its delay again,
+    /// as one the pointer opened does.
+    fn window_focused(&mut self, now: Instant) {
+        if let FocusTip::Since(since) = &mut self.tip {
+            *since = now;
+        }
+    }
+
+    /// When the tip opens, while it follows focus.
+    fn opens_at(&self) -> Option<Instant> {
+        match self.tip {
+            FocusTip::Since(since) => Some(since + FOCUS_TIP_DELAY),
+            _ => None,
         }
     }
 }
@@ -2745,10 +2891,8 @@ struct State {
     /// Set by a press on the control; its tooltip stays hidden until the
     /// pointer really leaves.
     tip_suppressed: Option<PressSuppression>,
-    /// Whether keyboard focus, rather than the pointer, has the control.
-    focus_tip: FocusTip,
-    /// Whether the next frame asks where focus went, after a key.
-    focus_probe: bool,
+    /// Keyboard focus on the control, and the tip that follows it.
+    focus: FocusTracker,
     inspect_control: bool,
     disabled: bool,
     focused: bool,
@@ -2765,14 +2909,24 @@ impl Default for State {
             tip_open: false,
             tip_pointer: None,
             tip_suppressed: None,
-            focus_tip: FocusTip::Off,
-            focus_probe: false,
+            focus: FocusTracker::default(),
             inspect_control: true,
             disabled: false,
             focused: true,
             now: Instant::now(),
             faded: RefCell::new(None),
         }
+    }
+}
+
+impl<Message> Effect<'_, Message> {
+    /// Whether a control inside has keyboard focus.
+    fn child_focused(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) -> bool {
+        let mut focus = ChildFocus::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut focus);
+        focus.0
     }
 }
 
@@ -3076,6 +3230,24 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.capture_event();
             return;
         }
+        // Where focus was before a key acts on it: focus a click or a task
+        // gave the control is not the key's doing, and a key acting on the
+        // focused control puts its tip away.
+        let mut focus_changed = false;
+        if matches!(self.kind, Kind::Tooltip) && matches!(event, Event::Keyboard(_)) {
+            let now = Instant::now();
+            let focused = tree
+                .state
+                .downcast_ref::<State>()
+                .focus
+                .asks(event)
+                .then(|| self.child_focused(tree, layout, renderer));
+            let focus = &mut tree.state.downcast_mut::<State>().focus;
+            if let Some(focused) = focused {
+                focus_changed |= focus.observe(focused, now, cursor.position());
+            }
+            focus_changed |= focus.key(event, now);
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -3198,52 +3370,13 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if matches!(self.kind, Kind::Fade(_)) {
             return;
         }
-        // Focus moves on a key, or on the task a key's message starts, which
-        // runs after the key's events: a press and release delivered together
-        // both come before it. So a key asks again on the next frame, which
-        // finds focus where it went. Only a tooltip asks, and only then: a
-        // pointer event never moves focus by keyboard. Typed text moves no
-        // focus, so it costs a view's many tooltips nothing, unless this one
-        // is already following focus.
-        let key_event = match event {
-            Event::Keyboard(
-                cosmic::iced::keyboard::Event::KeyPressed { key, .. }
-                | cosmic::iced::keyboard::Event::KeyReleased { key, .. },
-            ) if matches!(self.kind, Kind::Tooltip) => Some(key),
-            _ => None,
-        };
-        let probes = matches!(self.kind, Kind::Tooltip) && {
-            let state = tree.state.downcast_ref::<State>();
-            match key_event {
-                Some(key) => {
-                    matches!(key, cosmic::iced::keyboard::Key::Named(_))
-                        || state.focus_tip != FocusTip::Off
-                }
-                None => {
-                    state.focus_probe
-                        && matches!(event, Event::Window(window::Event::RedrawRequested(_)))
-                }
-            }
-        };
-        let keyboard_focus = probes.then(|| {
-            let mut focus = ChildFocus::default();
-            self.content.as_widget_mut().operate(
-                &mut tree.children[0],
-                layout,
-                renderer,
-                &mut focus,
-            );
-            let escape = matches!(
-                event,
-                Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
-                    key: cosmic::iced::keyboard::Key::Named(
-                        cosmic::iced::keyboard::key::Named::Escape
-                    ),
-                    ..
-                })
-            );
-            (focus.0, escape)
-        });
+        // A navigation key moves focus itself, or through the task its
+        // message starts, which runs after the key's events: a press and
+        // release delivered together both come before it. So frames shortly
+        // after the key ask again, and find focus where it went.
+        let focused = (matches!(self.kind, Kind::Tooltip)
+            && tree.state.downcast_ref::<State>().focus.asks(event))
+        .then(|| self.child_focused(tree, layout, renderer));
         let state = tree.state.downcast_mut::<State>();
         let now = match event {
             Event::Window(window::Event::RedrawRequested(at)) => *at,
@@ -3255,39 +3388,22 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Event::Window(window::Event::Unfocused) => state.focused = false,
             _ => {}
         }
-        if let Some((focused, escape)) = keyboard_focus {
-            let before = state.focus_tip;
-            state.focus_tip = before.after_key(focused, escape, now);
-            if before != state.focus_tip {
-                // A control focus reached may be one that is disabled.
-                state.inspect_control = true;
-                shell.request_redraw();
+        if matches!(self.kind, Kind::Tooltip) {
+            if let Some(focused) = focused {
+                focus_changed |= state.focus.observe(focused, now, cursor.position());
+                if matches!(event, Event::Keyboard(_)) {
+                    // The frame that finds where the key moved focus.
+                    shell.request_redraw();
+                }
             }
-            // A key's frame asks once more; that frame's answer is final.
-            state.focus_probe = key_event.is_some();
-            if state.focus_probe {
+            if matches!(event, Event::Window(window::Event::Focused)) {
+                state.focus.window_focused(now);
+            }
+            focus_changed |= state.focus.pointer(event);
+            if focus_changed {
                 shell.request_redraw();
             }
         }
-        // The pointer takes over from the keyboard: moving or pressing it
-        // puts a tip that focus opened away. Focus a press on the control
-        // gives it is the pointer's too, so a later key opens no tip there.
-        let pressed = matches!(
-            event,
-            Event::Mouse(mouse::Event::ButtonPressed(_))
-                | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
-        );
-        let following = matches!(state.focus_tip, FocusTip::Since(_));
-        if (following
-            && (pressed || matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. }))))
-            || (pressed && cursor.is_over(layout.bounds()))
-        {
-            if following {
-                shell.request_redraw();
-            }
-            state.focus_tip = FocusTip::Dismissed;
-        }
-        let focus_pending = matches!(state.focus_tip, FocusTip::Since(_)) && state.focused;
         let mut inside = state.focused
             && !matches!(event, Event::Mouse(mouse::Event::CursorLeft))
             && layout
@@ -3313,7 +3429,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         }
         let explains_disabled = self.tip.as_ref().is_some_and(|tip| tip.explains_disabled);
         if matches!(self.kind, Kind::Tooltip)
-            && (inside || focus_pending)
+            && inside
             && state.inspect_control
             && !explains_disabled
         {
@@ -3369,12 +3485,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                         shell.request_redraw_at(deadline);
                     }
                 }
+                // A control that has focus is enabled: disabled controls
+                // take none.
                 let mut focused = false;
-                if let FocusTip::Since(since) = state.focus_tip
-                    && focus_pending
-                    && (explains_disabled || !state.disabled)
-                {
-                    let deadline = since + TOOLTIP_DELAY;
+                if let Some(deadline) = state.focus.opens_at().filter(|_| state.focused) {
                     focused = now >= deadline;
                     if !focused {
                         shell.request_redraw_at(deadline);
@@ -4208,22 +4322,26 @@ mod tests {
     }
 
     /// What a focus tip's control goes through, in order.
+    #[derive(Clone)]
     enum Step {
         /// Focus arrives or leaves without a key, as a click or a task gives it.
         Focus(bool),
         /// A key is pressed and released, after focus has moved.
         Key(cosmic::iced::keyboard::key::Named),
-        /// The pointer moves, away from the control.
-        Pointer,
+        /// A key that types this text is pressed and released.
+        Text(&'static str),
+        /// The pointer moves this far, away from the control.
+        Pointer(f32),
+        /// The window gains or loses focus.
+        Window(bool),
         /// The pointer presses the control.
         Press,
         /// A frame this long after the test started.
         Frame(Duration),
     }
 
-    /// Whether a settings button's tip is open after `steps`, and where it
-    /// was anchored.
-    fn focus_tip(steps: &[Step]) -> (bool, Option<Vector>) {
+    /// Whether a settings button's tip is open after `steps`.
+    fn focus_tip(steps: &[Step]) -> bool {
         use cosmic::iced::advanced::clipboard;
         use cosmic::iced::keyboard::{self, Key, Location, Modifiers};
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
@@ -4253,8 +4371,12 @@ mod tests {
                     );
                     Vec::new()
                 }
-                Step::Key(named) => {
-                    let key = Key::Named(*named);
+                Step::Key(_) | Step::Text(_) => {
+                    let key = match step {
+                        Step::Key(named) => Key::Named(*named),
+                        Step::Text(text) => Key::Character((*text).into()),
+                        _ => unreachable!(),
+                    };
                     vec![
                         Event::Keyboard(keyboard::Event::KeyPressed {
                             key: key.clone(),
@@ -4297,8 +4419,13 @@ mod tests {
                     }
                     Vec::new()
                 }
-                Step::Pointer => vec![Event::Mouse(mouse::Event::CursorMoved {
-                    position: Point::new(601.0, 600.0),
+                Step::Pointer(distance) => vec![Event::Mouse(mouse::Event::CursorMoved {
+                    position: Point::new(600.0 + distance, 600.0),
+                })],
+                Step::Window(focused) => vec![Event::Window(if *focused {
+                    window::Event::Focused
+                } else {
+                    window::Event::Unfocused
                 })],
                 Step::Frame(after) => {
                     vec![Event::Window(window::Event::RedrawRequested(
@@ -4319,110 +4446,110 @@ mod tests {
                 );
             }
         }
-        let state = tree.state.downcast_ref::<State>();
-        (state.tip_open, state.tip_pointer)
+        tree.state.downcast_ref::<State>().tip_open
     }
 
-    /// Tab onto a control shows its tooltip after the usual delay, beside
-    /// the control; a click's focus, Escape, the pointer and focus leaving
-    /// each keep or put it away (#5771).
+    /// Tab onto a control shows its tooltip after a delay; focus no key
+    /// brought, a key acting on the control, Escape, the pointer and focus
+    /// leaving each keep or put it away (#5771).
     #[test]
     fn keyboard_focus_shows_a_controls_tooltip() {
+        use Step::{Focus, Frame, Key, Pointer, Window};
         use cosmic::iced::keyboard::key::Named;
-        let late = Step::Frame(4 * TOOLTIP_DELAY);
-        let tabbed = || [Step::Focus(true), Step::Key(Named::Tab)];
-        let shown = |steps: &[Step]| focus_tip(steps).0;
-        let [focus, tab] = tabbed();
-        assert_eq!(
-            focus_tip(&[focus, tab, late]),
-            (true, None),
-            "a tip focus opens sits beside its control"
+        let settled = || Frame(Duration::ZERO);
+        let late = || Frame(2 * FOCUS_TIP_DELAY);
+        let later = || Frame(4 * FOCUS_TIP_DELAY);
+        // libcosmic moves focus in a task after both of Tab's events.
+        let tabbed = || [Key(Named::Tab), Focus(true), Frame(Duration::ZERO)];
+        let after_tab = |rest: Vec<Step>| focus_tip(&[tabbed().into(), rest].concat());
+
+        assert!(after_tab(vec![late()]), "Tab onto a control shows its tip");
+        assert!(
+            !after_tab(vec![Frame(TOOLTIP_DELAY * 3 / 2)]),
+            "the tip waits longer than a resting pointer's"
         );
         assert!(
-            shown(&[
-                Step::Key(Named::Tab),
-                Step::Focus(true),
-                Step::Frame(Duration::ZERO),
-                Step::Frame(4 * TOOLTIP_DELAY),
-            ]),
-            "focus that moves after both of a key's events shows the tip"
-        );
-        let [focus, tab] = tabbed();
-        assert!(
-            !shown(&[focus, tab, Step::Frame(TOOLTIP_DELAY / 3)]),
-            "the tip waits the usual delay"
-        );
-        assert!(
-            !shown(&[Step::Focus(true), Step::Frame(4 * TOOLTIP_DELAY)]),
+            !focus_tip(&[Focus(true), late()]),
             "focus a task gave shows nothing"
         );
         assert!(
-            !shown(&[
-                Step::Press,
-                Step::Focus(true),
-                Step::Key(Named::Shift),
-                Step::Frame(4 * TOOLTIP_DELAY),
-            ]),
+            !focus_tip(&[Focus(true), Key(Named::ArrowDown), settled(), late()]),
+            "a key after focus a task gave shows nothing"
+        );
+        assert!(
+            !focus_tip(&[Step::Press, Focus(true), Key(Named::Tab), settled(), late()]),
             "a key after a click on the control shows nothing"
         );
-        let [focus, tab] = tabbed();
         assert!(
-            !shown(&[
-                focus,
-                tab,
-                Step::Focus(false),
-                Step::Key(Named::Tab),
-                Step::Frame(4 * TOOLTIP_DELAY)
-            ]),
+            !focus_tip(&[Key(Named::Escape), Focus(true), settled(), late()]),
+            "Escape that returns focus here shows nothing"
+        );
+        assert!(
+            !after_tab(vec![Key(Named::Tab), Focus(false), settled(), late()]),
             "focus passing through never flashes the tip"
         );
-        let [focus, tab] = tabbed();
+        for (name, key) in [
+            ("Enter", Key(Named::Enter)),
+            ("Escape", Key(Named::Escape)),
+            ("Space", Step::Text(" ")),
+            ("typing", Step::Text("a")),
+        ] {
+            assert!(
+                !after_tab(vec![late(), key, later()]),
+                "{name} on the focused control puts the tip away"
+            );
+        }
         assert!(
-            !shown(&[
-                focus,
-                tab,
-                Step::Frame(4 * TOOLTIP_DELAY),
-                Step::Key(Named::Escape),
-                Step::Frame(8 * TOOLTIP_DELAY),
-            ]),
-            "Escape puts the tip away"
+            after_tab(vec![Key(Named::Shift), late()]),
+            "a modifier alone keeps the tip"
         );
-        let [focus, tab] = tabbed();
         assert!(
-            !shown(&[
-                focus,
-                tab,
-                Step::Frame(4 * TOOLTIP_DELAY),
-                Step::Pointer,
-                Step::Frame(8 * TOOLTIP_DELAY),
-            ]),
+            after_tab(vec![Pointer(2.0), late()]),
+            "a pointer that barely moves keeps the tip"
+        );
+        assert!(
+            !after_tab(vec![late(), Pointer(40.0), later()]),
             "the pointer takes over"
         );
-        let [focus, tab] = tabbed();
         assert!(
-            !shown(&[
-                focus,
-                tab,
-                Step::Frame(4 * TOOLTIP_DELAY),
-                Step::Focus(false),
-                Step::Key(Named::Tab),
-                Step::Frame(8 * TOOLTIP_DELAY),
-            ]),
-            "focus leaving closes the tip"
+            !after_tab(vec![late(), Key(Named::Tab), Focus(false), later()]),
+            "focus a key moves away closes the tip"
         );
-        let [focus, tab] = tabbed();
         assert!(
-            shown(&[
-                focus,
-                tab,
-                Step::Key(Named::Escape),
-                Step::Focus(false),
-                Step::Key(Named::Tab),
-                Step::Focus(true),
-                Step::Key(Named::Tab),
-                Step::Frame(4 * TOOLTIP_DELAY),
+            !after_tab(vec![
+                late(),
+                Focus(false),
+                later(),
+                Frame(5 * FOCUS_TIP_DELAY)
             ]),
-            "returning focus shows the tip again"
+            "focus a task moves away closes the tip, on the frames that follow"
+        );
+        assert!(
+            !after_tab(vec![late(), Window(false), later()]),
+            "the window losing focus hides the tip"
+        );
+        assert!(
+            after_tab(vec![
+                late(),
+                Window(false),
+                later(),
+                Window(true),
+                Frame(8 * FOCUS_TIP_DELAY)
+            ]),
+            "the window regaining focus shows the tip again"
+        );
+        assert!(
+            after_tab(vec![
+                Key(Named::Escape),
+                Key(Named::Tab),
+                Focus(false),
+                settled(),
+                Key(Named::Tab),
+                Focus(true),
+                Frame(Duration::ZERO),
+                late(),
+            ]),
+            "focus returning by key shows the tip again"
         );
     }
 
