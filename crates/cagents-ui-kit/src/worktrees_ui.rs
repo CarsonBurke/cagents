@@ -28,12 +28,21 @@ use crate::{
         SidebarWorktree, WorktreeOperationPhase, WorktreeOperationRow, WorktreePullRequestState,
         is_primary_worktree,
     },
-    ui_controls::{Close, Icon, badge, icon_button, placeholder, popover, popover_item},
+    ui_controls::{
+        Close, Icon, badge, icon_button, placeholder, popover, popover_item,
+        search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
+    },
     work_ui::Layout,
 };
 
-/// The filter field, which Find in pane focuses.
+/// The search button the filter opens from, and returns to.
+pub const FILTER_TOGGLE_ID: &str = "worktrees.filter.toggle";
+/// The filter's field, while it is open.
 pub const FILTER_ID: &str = "worktrees.filter";
+const FILTER: SearchIds = SearchIds {
+    button: FILTER_TOGGLE_ID,
+    field: FILTER_ID,
+};
 
 const MENU_WIDTH: f32 = 280.0;
 /// A worktree row's height before it has been measured: name and facts, then
@@ -100,7 +109,8 @@ impl Menu {
 
 #[derive(Debug, Clone)]
 pub enum Action {
-    Query(String),
+    /// The filter; [`SearchEvent::Open`] is also Find in pane.
+    Filter(SearchEvent),
     /// Opens a row's actions from its actions control, or closes them.
     Menu(Option<Menu>),
     /// Opens a row's actions from a right click on the row itself.
@@ -189,7 +199,7 @@ impl Entry {
 
 #[derive(Debug, Default)]
 pub struct State {
-    query: String,
+    filter: SearchToggle,
     menu: Option<Menu>,
     /// Whether the open menu opened from a right click on its row, rather
     /// than from the row's actions control.
@@ -213,8 +223,21 @@ impl State {
         })
     }
 
-    /// Forgets what the view derived when the pane closes; the query stays.
+    /// Whether the filter shows as a field rather than its button.
+    pub fn filter_shown(&self) -> bool {
+        self.filter.shown()
+    }
+
+    /// Folds an empty filter whose field went away with the pane's view,
+    /// and with it the blur that would have folded it.
+    pub fn fold_filter(&mut self) {
+        self.filter.fold();
+    }
+
+    /// Forgets the view when the pane closes, its filter with it, as the
+    /// board forgets its own.
     pub fn reset(&mut self) {
+        self.filter = SearchToggle::default();
         self.menu = None;
         self.entries.clear();
         self.listed = None;
@@ -227,12 +250,12 @@ impl State {
         if self
             .listed
             .as_ref()
-            .is_some_and(|(listed, query)| *listed == revision && *query == self.query)
+            .is_some_and(|(listed, query)| *listed == revision && *query == self.filter.query())
         {
             return;
         }
-        self.entries = list(projects, &self.query);
-        self.listed = Some((revision, self.query.clone()));
+        self.entries = list(projects, self.filter.query());
+        self.listed = Some((revision, self.filter.query().to_owned()));
         if self.menu.is_some_and(|menu| !self.lists(menu)) {
             self.menu = None;
         }
@@ -297,13 +320,16 @@ impl State {
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         match action {
-            Action::Query(query) => {
-                self.query = query;
-                self.menu = None;
+            Action::Filter(event) => {
+                // Opening or typing in the filter takes over from a row's
+                // menu. Leaving the field does not: a press anywhere outside
+                // it blurs it, including one inside the open menu.
+                if matches!(event, SearchEvent::Open | SearchEvent::Input(_)) {
+                    self.menu = None;
+                }
                 // Listed again by the next projection, which follows this
-                // update.
-                self.listed = None;
-                None
+                // update, if the query changed.
+                self.filter.update(event, FILTER).map(Effect::Focus)
             }
             Action::Menu(menu) => {
                 self.menu = menu;
@@ -317,6 +343,7 @@ impl State {
             }
             // A dismissal queued behind another close moves nothing.
             Action::Dismiss(opener) => self.menu.take().map(|_| Effect::Focus(opener)),
+            // The application folds the filter as the board replaces it.
             Action::Layout(layout) => Some(Effect::Layout(layout)),
             Action::Sidebar(action) => {
                 self.menu = None;
@@ -522,24 +549,18 @@ impl<'a> View<'a> {
     }
 
     fn header(&self) -> Element<'a, Action> {
-        let mut search = crate::ui_controls::field::search(
-            "Filter by project, branch or pull request",
-            &self.state.query,
-        )
-        .id(widget::Id::new(FILTER_ID))
-        .on_input(Action::Query)
-        .width(Length::Fill);
-        if !self.state.query.is_empty() {
-            search = search.trailing_icon(crate::ui_controls::field::clear(Action::Query(
-                String::new(),
-            )));
-        }
-        // The filter has a line of its own: beside the title and controls it
-        // was the one element left to shrink, so a pane beside a chat
-        // squeezed it down to its icon.
+        // The filter rests as a button beside the title, as the board's
+        // does, and opens in place up to a few words wide.
+        let filter = self.state.filter.view(
+            FILTER,
+            "Filter worktrees",
+            !self.modal_open,
+            self.shortcuts,
+            Action::Filter,
+        );
         let toolbar = widget::row::with_children(vec![
             design::title("Worktrees").into(),
-            widget::Space::new().width(Length::Fill).into(),
+            filter,
             crate::work_ui::layout_switch(Layout::Worktrees).map(|action| match action {
                 crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
                 // The switch sends nothing else.
@@ -558,12 +579,10 @@ impl<'a> View<'a> {
         ])
         .spacing(space::S)
         .align_y(Alignment::Center);
-        widget::container(
-            widget::column::with_children(vec![toolbar.into(), search.into()]).spacing(space::S),
-        )
-        .padding(Padding::from([space::S, space::L]))
-        .width(Length::Fill)
-        .into()
+        widget::container(toolbar)
+            .padding(Padding::from([space::S, space::L]))
+            .width(Length::Fill)
+            .into()
     }
 
     fn body(&self) -> Element<'a, Action> {
@@ -579,7 +598,7 @@ impl<'a> View<'a> {
                 .icon(Icon::Search.handle())
                 .detail(format!(
                     "No project, branch or pull request mentions “{}”.",
-                    self.state.query.trim()
+                    self.state.filter.query().trim()
                 ))
                 .into();
         }
@@ -1558,6 +1577,93 @@ mod tests {
             .collect()
     }
 
+    /// The filter's button and field, the layout switch's first control
+    /// and the open-project control, laid out in a header `width` wide.
+    fn header_controls(
+        state: &State,
+        projects: &[SidebarProject],
+        width: f32,
+    ) -> HashMap<String, iced::Rectangle> {
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let view = View {
+            state,
+            projects,
+            editors: &[],
+            device: None,
+            current: None,
+            modal_open: false,
+            shortcuts: &shortcuts,
+        };
+        crate::ui_controls::accessibility_probe::focusable_bounds(
+            view.header(),
+            width,
+            &[FILTER_ID, FILTER_TOGGLE_ID],
+        )
+    }
+
+    /// The checkouts' filter rests as a search button on the title's line,
+    /// not a line of its own, and opens in place there; text keeps it open.
+    #[test]
+    fn the_filter_opens_in_place_on_the_title_line_and_stays_open_with_text() {
+        let projects = vec![project(
+            "cagents",
+            vec![
+                worktree("/src/cagents", "main", 0),
+                worktree("/src/cagents-fix", "fix-login", 1),
+            ],
+        )];
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        let controls = header_controls(&state, &projects, 900.0);
+        let button = controls[FILTER_TOGGLE_ID];
+        assert!(!controls.contains_key(FILTER_ID));
+
+        assert!(matches!(
+            state.update(Action::Filter(SearchEvent::Open)),
+            Some(Effect::Focus(id)) if id == widget::Id::new(FILTER_ID)
+        ));
+        for width in [900.0, 540.0, 360.0] {
+            let field = header_controls(&state, &projects, width)[FILTER_ID];
+            assert!(
+                field.width <= crate::ui_controls::search_toggle::WIDTH + 0.5,
+                "{width}: {field:?}"
+            );
+            assert!(field.x + field.width <= width, "{width}: {field:?}");
+            assert!(
+                (field.y + field.height / 2.0 - (button.y + button.height / 2.0)).abs() <= 0.5,
+                "{width}: the field takes the button's line: {field:?} {button:?}"
+            );
+        }
+        let field = header_controls(&state, &projects, 900.0)[FILTER_ID];
+        assert!(
+            (field.x + field.width - (button.x + button.width)).abs() < 0.5,
+            "{field:?} ends where {button:?} did"
+        );
+
+        drop(state.update(Action::Filter(SearchEvent::Input("fix".into()))));
+        drop(state.update(Action::Filter(SearchEvent::Left)));
+        state.refresh(1, &projects);
+        assert_eq!(
+            worktree_labels(&state, &projects),
+            ["# cagents", "fix-login"]
+        );
+        assert!(header_controls(&state, &projects, 900.0).contains_key(FILTER_ID));
+        // Escape clears it, lists everything again and folds it.
+        assert!(matches!(
+            state.update(Action::Filter(SearchEvent::Close)),
+            Some(Effect::Focus(id)) if id == widget::Id::new(FILTER_TOGGLE_ID)
+        ));
+        state.refresh(1, &projects);
+        assert_eq!(worktree_labels(&state, &projects).len(), 3);
+        assert!(header_controls(&state, &projects, 900.0).contains_key(FILTER_TOGGLE_ID));
+
+        // Closing the pane forgets it.
+        drop(state.update(Action::Filter(SearchEvent::Input("fix".into()))));
+        state.reset();
+        assert!(!state.filter_shown());
+        assert!(state.filter.query().is_empty());
+    }
+
     #[test]
     fn the_main_checkout_leads_and_a_query_keeps_what_it_finds() {
         let mut cagents = project(
@@ -1609,7 +1715,7 @@ mod tests {
              worktrees"
         );
 
-        drop(state.update(Action::Query("fix".into())));
+        drop(state.update(Action::Filter(SearchEvent::Input("fix".into()))));
         state.refresh(1, &projects);
         assert_eq!(
             worktree_labels(&state, &projects),
@@ -1617,7 +1723,7 @@ mod tests {
             "a row spelling the query out leads one that only contains its letters"
         );
 
-        drop(state.update(Action::Query("bmade".into())));
+        drop(state.update(Action::Filter(SearchEvent::Input("bmade".into()))));
         state.refresh(1, &projects);
         assert_eq!(
             worktree_labels(&state, &projects),
@@ -1625,7 +1731,7 @@ mod tests {
             "a creation is found by the name its worktree will have, as a worktree is"
         );
 
-        drop(state.update(Action::Query("ne".into())));
+        drop(state.update(Action::Filter(SearchEvent::Input("ne".into()))));
         state.refresh(1, &projects);
         assert_eq!(
             &worktree_labels(&state, &projects)[..3],
@@ -1633,7 +1739,7 @@ mod tests {
             "a creation that only contains the query's letters follows a worktree spelling it out"
         );
 
-        drop(state.update(Action::Query("new-feat".into())));
+        drop(state.update(Action::Filter(SearchEvent::Input("new-feat".into()))));
         state.refresh(1, &projects);
         assert_eq!(
             worktree_labels(&state, &projects),
@@ -1642,7 +1748,7 @@ mod tests {
              creation it does not find"
         );
 
-        drop(state.update(Action::Query("notes".into())));
+        drop(state.update(Action::Filter(SearchEvent::Input("notes".into()))));
         state.refresh(1, &projects);
         assert_eq!(
             worktree_labels(&state, &projects),
@@ -1719,6 +1825,32 @@ mod tests {
         state.refresh(2, &projects);
         assert_eq!(worktree_labels(&state, &projects), ["# cagents", "main"]);
         assert_eq!(state.menu, None, "the deleted worktree's menu closed");
+    }
+
+    /// A press in a row's menu blurs the filter's field, which must not
+    /// close the menu under it; opening or typing in the filter does.
+    #[test]
+    fn leaving_the_filter_keeps_a_rows_menu_open() {
+        let projects = vec![project(
+            "cagents",
+            vec![
+                worktree("/src/cagents", "main", 0),
+                worktree("/src/cagents-fix", "fix", 1),
+            ],
+        )];
+        let menu = Menu::Worktree(projects[0].id, projects[0].worktrees[1].id);
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        drop(state.update(Action::Filter(SearchEvent::Open)));
+        drop(state.update(Action::Filter(SearchEvent::Input("fix".into()))));
+        drop(state.update(Action::Menu(Some(menu))));
+        drop(state.update(Action::Filter(SearchEvent::Left)));
+        assert_eq!(state.menu, Some(menu));
+        drop(state.update(Action::Filter(SearchEvent::Open)));
+        assert_eq!(state.menu, None);
+        drop(state.update(Action::Menu(Some(menu))));
+        drop(state.update(Action::Filter(SearchEvent::Input("fi".into()))));
+        assert_eq!(state.menu, None);
     }
 
     /// The accessible names a project's header publishes, in tree order.

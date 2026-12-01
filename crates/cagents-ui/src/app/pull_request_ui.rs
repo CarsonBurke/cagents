@@ -1406,7 +1406,7 @@ mod workload {
             drop(std::hint::black_box(app.context_sections_view(
                 chat,
                 360.0,
-                app.pane_inspector_toggle(chat, true),
+                |compact| app.pane_inspector_toggle(chat, true, compact),
             )))
         });
     }

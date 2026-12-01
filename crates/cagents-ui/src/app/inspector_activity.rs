@@ -20,23 +20,18 @@ pub(super) struct Status {
 }
 
 impl Cagents {
-    /// `card`'s activity block, ending its first row with the inspector's
-    /// `toggle`, and its height; none for a pane with no agent to describe,
-    /// or while the settings leave it out.
+    /// `card`'s activity block, which ends its row with the inspector's
+    /// toggle it is given, and its height; none for a pane with no agent to
+    /// describe, or while the settings leave it out.
     pub(super) fn inspector_activity<'a>(
         &'a self,
         card: CardId,
-        toggle: Element<'a, Message>,
-    ) -> Result<(Element<'a, Message>, f32), Element<'a, Message>> {
+    ) -> Option<impl FnOnce(Element<'a, Message>) -> (Element<'a, Message>, f32) + 'a> {
         if !self.settings.inspector_show_activity {
-            return Err(toggle);
+            return None;
         }
-        let Some(state) = self.card_state(card) else {
-            return Err(toggle);
-        };
-        let Some(status) = self.activity_status(card, state) else {
-            return Err(toggle);
-        };
+        let state = self.card_state(card)?;
+        let status = self.activity_status(card, state)?;
         let place = self.pane_place(state);
         let mark = status_mark(status.glyph);
         let caption = crate::ui_controls::FadeText::caption(place.label)
@@ -51,30 +46,32 @@ impl Cagents {
             caption,
         ])
         .width(Length::Fill);
-        // The mark sits in the list's icon column and the text on its label
-        // column. The toggle ends the row at the gutter, where a section
-        // header puts it, so it stays put whichever section leads.
-        let row = widget::row::with_children(vec![
-            widget::container(mark)
-                .center_x(Length::Fixed(design::list::ICON))
-                .center_y(Length::Fill)
-                .into(),
-            widget::container(text)
+        Some(move |toggle: Element<'a, Message>| {
+            // The mark sits in the list's icon column and the text on its label
+            // column. The toggle ends the row at the gutter, where a section
+            // header puts it, so it stays put whichever section leads.
+            let row = widget::row::with_children(vec![
+                widget::container(mark)
+                    .center_x(Length::Fixed(design::list::ICON))
+                    .center_y(Length::Fill)
+                    .into(),
+                widget::container(text)
+                    .width(Length::Fill)
+                    .center_y(Length::Fill)
+                    .into(),
+                widget::container(toggle).center_y(Length::Fill).into(),
+            ])
+            .spacing(design::list::GAP)
+            .height(Length::Fill);
+            let block = widget::container(row)
+                .padding(
+                    Padding::from([0.0, design::list::GUTTER])
+                        .left(design::list::GUTTER + design::list::INSET),
+                )
                 .width(Length::Fill)
-                .center_y(Length::Fill)
-                .into(),
-            widget::container(toggle).center_y(Length::Fill).into(),
-        ])
-        .spacing(design::list::GAP)
-        .height(Length::Fill);
-        let block = widget::container(row)
-            .padding(
-                Padding::from([0.0, design::list::GUTTER])
-                    .left(design::list::GUTTER + design::list::INSET),
-            )
-            .width(Length::Fill)
-            .height(Length::Fixed(HEIGHT));
-        Ok((block.into(), HEIGHT))
+                .height(Length::Fixed(HEIGHT));
+            (block.into(), HEIGHT)
+        })
     }
 
     /// What `card`'s agent is doing, as its chat or terminal reports it;

@@ -298,22 +298,24 @@ impl Cagents {
     }
 
     /// `card`'s inspector's sections, the first of whose headers ends with
-    /// the inspector's `toggle`.
+    /// the inspector's toggle, which `toggle` draws at full size or, with
+    /// `true`, at the compact size of a section header's controls.
     pub(super) fn context_sections_view<'a>(
         &'a self,
         card: CardId,
         width: f32,
-        toggle: Element<'a, Message>,
+        toggle: impl FnOnce(bool) -> Element<'a, Message>,
     ) -> Element<'a, Message> {
         let mut panes = self.context_panes(card, width);
         // What the pane's agent is doing leads, and carries the toggle; a
-        // pane without it has the toggle on its first section's header.
-        let activity = match self.inspector_activity(card, toggle) {
-            Ok(activity) => Some(activity),
-            Err(toggle) => {
+        // pane without it has the toggle on its first section's header, at
+        // the size of the controls beside it.
+        let activity = match self.inspector_activity(card) {
+            Some(activity) => Some(activity(toggle(false))),
+            None => {
                 if let Some(first) = panes.first_mut() {
                     first.controls.push(
-                        widget::container(toggle)
+                        widget::container(toggle(true))
                             // The row supplies XXS between its existing
                             // controls. Leave a full standard gap before the
                             // inspector toggle.
