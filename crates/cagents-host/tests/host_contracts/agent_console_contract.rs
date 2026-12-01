@@ -1158,7 +1158,20 @@ fn an_owner_drives_its_agent_by_short_handles() {
     let run = &accepted["run"]["id"].as_str().unwrap()[..8];
 
     let waiting = fixture.wait(&["agent", "wait", agent, "--timeout", "10"], 5);
-    assert_eq!(waiting["run"]["state"], "Waiting", "{waiting}");
+    // Waiting on an agent reports its live turn, which can wait on the
+    // console's approval before the run's record leaves Accepted.
+    assert_eq!(
+        waiting.get("state").unwrap_or(&waiting["run"]["state"]),
+        "Waiting",
+        "{waiting}"
+    );
+    assert!(
+        matches!(
+            waiting["run"]["state"].as_str(),
+            Some("Accepted" | "Waiting")
+        ),
+        "{waiting}"
+    );
     let requests = fixture.cli(&["agent", "requests", agent]);
     assert_eq!(
         requests["requests"][0]["id"], "console-approval",
