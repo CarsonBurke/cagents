@@ -4052,6 +4052,7 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
                 policy,
                 &BTreeSet::from([interrupt.sessions[0].id]),
                 &BTreeMap::new(),
+                &BTreeSet::new(),
             )
             .unwrap();
         assert!(queued.blockers.is_empty());

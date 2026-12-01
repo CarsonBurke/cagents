@@ -50,6 +50,12 @@ const UNRECORDED_CONVERSATION: &str = "Its provider has not reported which conve
 const TERMINAL_CANNOT_CARRY: &str = "This terminal cannot preserve its live process through this update; finish it or close it before updating.";
 const PAIRED_TERMINAL_CANNOT_CARRY: &str =
     "The paired console cannot preserve its live process through this update.";
+/// A terminal the update carries still holds input its program has not
+/// taken, which its preparation would refuse to checkpoint, so the update
+/// waits for it. Only daemons with this cause report it; the review shows its
+/// own words.
+const TERMINAL_INPUT_SETTLING: &str =
+    "Input sent to this terminal has not reached its program yet, so the update waits for it.";
 
 // These two values are encoded in the existing string slot. Reviews use
 // their own wording so they can describe either update choice.
@@ -81,6 +87,9 @@ pub enum SessionCause {
     UnrecordedConversation,
     TerminalCannotCarry,
     PairedTerminalCannotCarry,
+    /// A terminal still delivering input to its program, which the update
+    /// waits for under either policy, since it never interrupts a terminal.
+    TerminalInputSettling,
     AgentRunUnconfirmed {
         queued_prompts: QueuedPrompts,
     },
@@ -121,6 +130,7 @@ impl SessionCause {
             Self::UnrecordedConversation => UNRECORDED_CONVERSATION,
             Self::TerminalCannotCarry => TERMINAL_CANNOT_CARRY,
             Self::PairedTerminalCannotCarry => PAIRED_TERMINAL_CANNOT_CARRY,
+            Self::TerminalInputSettling => TERMINAL_INPUT_SETTLING,
             Self::AgentRunUnconfirmed { queued_prompts } => match queued_prompts {
                 QueuedPrompts::None => AGENT_RUN_UNCONFIRMED,
                 QueuedPrompts::Withdrawable => AGENT_RUN_UNCONFIRMED_WITH_QUEUE,
@@ -172,6 +182,7 @@ impl From<String> for SessionCause {
             UNRECORDED_CONVERSATION => Self::UnrecordedConversation,
             TERMINAL_CANNOT_CARRY => Self::TerminalCannotCarry,
             PAIRED_TERMINAL_CANNOT_CARRY => Self::PairedTerminalCannotCarry,
+            TERMINAL_INPUT_SETTLING => Self::TerminalInputSettling,
             AGENT_RUN_UNCONFIRMED => Self::AgentRunUnconfirmed {
                 queued_prompts: QueuedPrompts::None,
             },
@@ -226,6 +237,9 @@ pub enum Disposition {
 pub enum WaitReason {
     FinishingTurn,
     PendingDelivery,
+    /// A terminal still delivering input to its program. Interrupting
+    /// never applies to it.
+    TerminalInput,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,9 +276,20 @@ impl SessionImpact {
             Disposition::WaitsForIdle if self.reason == SessionCause::PendingDelivery => {
                 Some(WaitReason::PendingDelivery)
             }
+            Disposition::WaitsForIdle if self.settles_terminal_input() => {
+                Some(WaitReason::TerminalInput)
+            }
             Disposition::WaitsForIdle => Some(WaitReason::FinishingTurn),
             _ => None,
         }
+    }
+
+    /// A terminal the update carries, waiting for its input to reach its
+    /// program first.
+    pub(super) fn settles_terminal_input(&self) -> bool {
+        self.kind == SessionKind::Terminal
+            && self.disposition == Disposition::WaitsForIdle
+            && self.reason == SessionCause::TerminalInputSettling
     }
 
     fn permits_agent_run_warning(&self, observed: &Self, policy: Policy) -> bool {
@@ -327,6 +352,8 @@ impl SessionImpact {
             Disposition::WaitsForIdle => {
                 if wait_reason == Some(WaitReason::PendingDelivery) {
                     "Messages sent to it are still being delivered; the update waits for them.".into()
+                } else if wait_reason == Some(WaitReason::TerminalInput) {
+                    "Input sent to it hasn't reached its program yet; the update waits so none of it is lost. Cancel the update if its program isn't reading input.".into()
                 } else if self.reason == SessionCause::BackgroundUnstoppable {
                     // Nothing lists these, since the update stops none of
                     // them; the review names every live one it knows.
@@ -484,6 +511,24 @@ impl DaemonImpact {
             })
     }
 
+    /// Whether all that keeps this impact from being [ready](Self::ready) is
+    /// terminals still delivering input to their programs, which the update
+    /// waits for.
+    pub fn settling_terminal_input(&self) -> bool {
+        self.blockers.is_empty()
+            && self
+                .sessions
+                .iter()
+                .any(SessionImpact::settles_terminal_input)
+            && self.sessions.iter().all(|session| {
+                session.settles_terminal_input()
+                    || !matches!(
+                        session.disposition,
+                        Disposition::Blocked | Disposition::WaitsForIdle
+                    )
+            })
+    }
+
     /// An idle approval can outlive new warnings about interrupting a turn.
     /// A separate choice to interrupt still has to show those warnings.
     pub(super) fn expands_interruption_warning(&self, observed: &Self) -> bool {
@@ -603,6 +648,13 @@ impl DaemonImpact {
                                     current.disposition,
                                     Disposition::Resumes | Disposition::Continues
                                 ))
+                            // A terminal the update carries can take input
+                            // at any time; until its program has it, the
+                            // update waits rather than refuse. Waiting stops
+                            // nothing, so it needs no new answer.
+                            || (previous.kind == SessionKind::Terminal
+                                && previous.disposition == Disposition::Continues
+                                && current.settles_terminal_input())
                             // The interruption the person chose, once the
                             // background agents it waited for have ended.
                             || (self.policy == Policy::Interrupt
@@ -644,26 +696,54 @@ impl DaemonImpact {
 /// counted.
 const FINISHING_NAMED: usize = 3;
 
-/// "1 turn still finishing: Fix login", "4 turns still finishing: A, B, C
-/// and 1 more", for the conversations a confirmed update waits for, in order.
-/// `None` when there are none.
-pub fn finishing_summary<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let names: Vec<_> = names.into_iter().collect();
-    let count = names.len();
-    if count == 0 {
-        return None;
+/// Something a confirmed update still waits for, named as the review names
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    pub id: TerminalId,
+    pub name: String,
+    /// A terminal whose input has yet to reach its program, rather than a
+    /// conversation's turn.
+    pub terminal: bool,
+}
+
+/// "1 turn still finishing", "2 terminals still delivering input", or
+/// both, joined: what a confirmed update waits for, counted. `None` when it
+/// waits for nothing.
+pub fn waiting_label(turns: usize, terminals: usize) -> Option<String> {
+    let turns = match turns {
+        0 => None,
+        1 => Some("1 turn still finishing".to_owned()),
+        count => Some(format!("{count} turns still finishing")),
+    };
+    let terminals = match terminals {
+        0 => None,
+        1 => Some("1 terminal still delivering input".to_owned()),
+        count => Some(format!("{count} terminals still delivering input")),
+    };
+    match (turns, terminals) {
+        (Some(turns), Some(terminals)) => Some(format!("{turns} and {terminals}")),
+        (turns, terminals) => turns.or(terminals),
     }
-    let mut named = names
+}
+
+/// "1 turn still finishing: Fix login", "4 turns still finishing: A, B, C
+/// and 1 more", for what a confirmed update waits for, in order, counted as
+/// [`waiting_label`] counts it. `None` when there is nothing.
+pub fn finishing_summary<'a>(waiting: impl IntoIterator<Item = &'a Waiting>) -> Option<String> {
+    let waiting: Vec<_> = waiting.into_iter().collect();
+    let terminals = waiting.iter().filter(|item| item.terminal).count();
+    let label = waiting_label(waiting.len() - terminals, terminals)?;
+    let mut named = waiting
         .iter()
         .take(FINISHING_NAMED)
-        .copied()
+        .map(|item| item.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    if count > FINISHING_NAMED {
-        named.push_str(&format!(" and {} more", count - FINISHING_NAMED));
+    if waiting.len() > FINISHING_NAMED {
+        named.push_str(&format!(" and {} more", waiting.len() - FINISHING_NAMED));
     }
-    let turns = if count == 1 { "turn" } else { "turns" };
-    Some(format!("{count} {turns} still finishing: {named}"))
+    Some(format!("{label}: {named}"))
 }
 
 /// Why a reviewed update was not installed: what its preview said had to be
@@ -808,6 +888,7 @@ pub(super) mod tests {
                     queued_prompts: QueuedPrompts::ContinuesWithQueue,
                 },
             ),
+            (TERMINAL_INPUT_SETTLING, SessionCause::TerminalInputSettling),
             (
                 "an old diagnostic",
                 SessionCause::Detail("an old diagnostic".into()),
@@ -856,6 +937,113 @@ pub(super) mod tests {
             }],
             blockers: vec![],
         }
+    }
+
+    fn carried_terminal() -> DaemonImpact {
+        let mut impact = waiting();
+        impact.policy = Policy::Interrupt;
+        impact.sessions[0].kind = SessionKind::Terminal;
+        impact.sessions[0].title = "zsh".into();
+        impact.sessions[0].disposition = Disposition::Continues;
+        impact.sessions[0].reason = "The terminal and its running processes stay alive.".into();
+        impact
+    }
+
+    #[test]
+    fn a_carried_terminal_waits_for_its_input_without_a_new_answer_and_then_continues() {
+        let confirmed = carried_terminal();
+        let mut settling = confirmed.clone();
+        settling.sessions[0].disposition = Disposition::WaitsForIdle;
+        settling.sessions[0].reason = SessionCause::TerminalInputSettling;
+        // Waiting stops nothing, so neither the open review nor the
+        // confirmed update has to be answered again.
+        assert!(confirmed.preserves_consent(&settling));
+        assert!(confirmed.covers(&settling));
+        assert!(settling.settling_terminal_input());
+        assert!(!settling.ready() && !settling.blocked());
+        assert_eq!(
+            settling.sessions[0].wait_reason(),
+            Some(WaitReason::TerminalInput)
+        );
+        let review = settling.sessions[0].review();
+        assert!(
+            review.reason.contains("hasn't reached its program yet"),
+            "{}",
+            review.reason
+        );
+        assert!(
+            review.reason.contains("Cancel the update"),
+            "{}",
+            review.reason
+        );
+        assert!(!review.warns_about_agent_run);
+        // Once its program has read the input, it continues as reviewed.
+        assert!(settling.covers(&confirmed) && settling.preserves_consent(&confirmed));
+        assert!(confirmed.ready());
+        // Nothing else stands in for that wait.
+        let mut stopped = settling.clone();
+        stopped.sessions[0].disposition = Disposition::Blocked;
+        assert!(!confirmed.preserves_consent(&stopped) && !confirmed.covers(&stopped));
+        let mut detail = settling.clone();
+        detail.sessions[0].reason = "Something an older source says".into();
+        assert!(!confirmed.preserves_consent(&detail) && !confirmed.covers(&detail));
+        assert!(!detail.settling_terminal_input());
+        let mut owner = settling.clone();
+        owner.sessions[0].identity = "another-terminal".into();
+        assert!(!confirmed.covers(&owner));
+        let mut blocked = settling.clone();
+        blocked
+            .blockers
+            .push("Wait for starting sessions to finish opening.".into());
+        assert!(!blocked.settling_terminal_input());
+    }
+
+    #[test]
+    fn only_a_terminal_waits_for_its_input() {
+        let mut confirmed = carried_terminal();
+        confirmed.sessions[0].kind = SessionKind::NativeChat;
+        let mut settling = confirmed.clone();
+        settling.sessions[0].disposition = Disposition::WaitsForIdle;
+        settling.sessions[0].reason = SessionCause::TerminalInputSettling;
+        assert!(!confirmed.preserves_consent(&settling) && !confirmed.covers(&settling));
+        assert!(!settling.settling_terminal_input());
+        assert_eq!(
+            settling.sessions[0].wait_reason(),
+            Some(WaitReason::FinishingTurn)
+        );
+    }
+
+    #[test]
+    fn a_waiting_summary_counts_terminals_apart_from_turns() {
+        let item = |name: &str, terminal| Waiting {
+            id: TerminalId::new(),
+            name: name.into(),
+            terminal,
+        };
+        assert_eq!(finishing_summary(&[]), None);
+        assert_eq!(
+            finishing_summary(&[item("Fix login", false)]).unwrap(),
+            "1 turn still finishing: Fix login"
+        );
+        assert_eq!(
+            finishing_summary(&[item("zsh", true)]).unwrap(),
+            "1 terminal still delivering input: zsh"
+        );
+        assert_eq!(
+            finishing_summary(&[
+                item("A", false),
+                item("B", false),
+                item("zsh", true),
+                item("C", false)
+            ])
+            .unwrap(),
+            "3 turns still finishing and 1 terminal still delivering input: A, B, zsh and 1 more"
+        );
+        assert_eq!(
+            waiting_label(0, 2).unwrap(),
+            "2 terminals still delivering input"
+        );
+        assert_eq!(waiting_label(0, 0), None);
     }
 
     #[test]
@@ -1508,22 +1696,22 @@ impl Preview {
         session.review_naming(self.labels.subagents.get(&session.id))
     }
 
-    /// The conversations an idle wait still waits for, each named as the
-    /// review names it, in the review's order.
-    pub fn waiting_for_idle(&self) -> Vec<(TerminalId, String)> {
+    /// What an idle wait still waits for, each named as the review names
+    /// it, in the review's order.
+    pub fn waiting_for_idle(&self) -> Vec<Waiting> {
         self.daemon
             .iter()
             .flat_map(|daemon| &daemon.sessions)
             .filter(|session| session.disposition == Disposition::WaitsForIdle)
-            .map(|session| {
-                (
-                    session.id,
-                    self.labels
-                        .names
-                        .get(&session.id)
-                        .unwrap_or(&session.title)
-                        .clone(),
-                )
+            .map(|session| Waiting {
+                id: session.id,
+                name: self
+                    .labels
+                    .names
+                    .get(&session.id)
+                    .unwrap_or(&session.title)
+                    .clone(),
+                terminal: session.wait_reason() == Some(WaitReason::TerminalInput),
             })
             .collect()
     }
@@ -1531,8 +1719,7 @@ impl Preview {
     /// What a confirmed update still waits for, at a glance: "2 turns still
     /// finishing: Fix login, Audit the parser". `None` once nothing is left.
     pub fn finishing_summary(&self) -> Option<String> {
-        let waiting = self.waiting_for_idle();
-        finishing_summary(waiting.iter().map(|(_, name)| name.as_str()))
+        finishing_summary(&self.waiting_for_idle())
     }
 
     pub(super) fn with_inspection(
@@ -1628,6 +1815,10 @@ impl Preview {
                         && now.reason != SessionCause::PendingDelivery)
                     || now.reason == SessionCause::BackgroundUnstoppable
                     || session.reason == SessionCause::BackgroundUnstoppable
+                    // Nor does a terminal's wait for its input, which only
+                    // delays carrying it.
+                    || now.reason == SessionCause::TerminalInputSettling
+                    || session.reason == SessionCause::TerminalInputSettling
                 {
                     session.reason.clone_from(&now.reason);
                 }

@@ -1023,13 +1023,35 @@ fn quiesce_inner(
     if !daemon.blocked() {
         source.begin_preparation(state, job, daemon)?;
         confirmation::check_cancelled(state, job)?;
-        if let Some(current) = source.observe_before_window_close(daemon)?
-            && (!preview.preserves_consent(&current)
-                || current.daemon.as_ref().is_none_or(|daemon| !daemon.ready()))
-        {
-            return Err(invalid(
-                "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
-            ));
+        if let Some(mut current) = source.observe_before_window_close(daemon)? {
+            // A carried terminal given input since the review delays the
+            // update, cancellably, until its program has it. The windows are
+            // saving and cannot reach the terminal, so this waits only as
+            // long as a program reading by itself plausibly takes.
+            if preview.preserves_consent(&current)
+                && current
+                    .daemon
+                    .as_ref()
+                    .is_some_and(impact::DaemonImpact::settling_terminal_input)
+            {
+                current =
+                    confirmation::wait_input_settled(state, job, terminal, current, |policy| {
+                        source.observe_policy(policy)
+                    })?;
+                set_phase(
+                    state,
+                    job,
+                    UpdatePhase::ClosingWindows,
+                    "Saving and closing all application windows",
+                )?;
+            }
+            if !preview.preserves_consent(&current)
+                || current.daemon.as_ref().is_none_or(|daemon| !daemon.ready())
+            {
+                return Err(invalid(
+                    "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
+                ));
+            }
         }
         confirmation::check_cancelled(state, job)?;
         // A mixed-protocol successor cannot start until the old windows

@@ -376,7 +376,7 @@ fn interruptions_available(
                 continue;
             }
             Some(WaitReason::FinishingTurn) => {}
-            None => continue,
+            Some(WaitReason::TerminalInput) | None => continue,
         }
         recovery_needed |= confirmation
             .preview
@@ -519,6 +519,52 @@ pub(super) struct IdleWait<'a> {
     pub confirmation: &'a crate::update::UpdateConfirmation,
 }
 
+/// What a waiting update says it waits for: `count` sessions, `terminals`
+/// of them terminals whose input has yet to reach their programs and the
+/// rest conversations finishing their work.
+fn waiting_summary(count: usize, terminals: usize) -> String {
+    let conversations = count - terminals;
+    let finishing = match conversations {
+        0 => None,
+        1 if terminals == 0 => Some("this conversation finishes its current work".to_owned()),
+        1 => Some("1 conversation finishes its current work".to_owned()),
+        count if terminals == 0 => Some(format!(
+            "these {count} conversations finish their current work"
+        )),
+        count => Some(format!("{count} conversations finish their current work")),
+    };
+    let delivered = match terminals {
+        0 => None,
+        1 if conversations == 0 => {
+            Some("the input sent to this terminal reaches its program".to_owned())
+        }
+        1 => Some("the input sent to 1 terminal reaches its program".to_owned()),
+        count if conversations == 0 => Some(format!(
+            "the input sent to these {count} terminals reaches their programs"
+        )),
+        count => Some(format!(
+            "the input sent to {count} terminals reaches their programs"
+        )),
+    };
+    let until = match (finishing, delivered) {
+        (None, None) => return "Nothing is left to wait for; the update is starting.".to_owned(),
+        (Some(finishing), Some(delivered)) => format!("{finishing} and {delivered}"),
+        (Some(only), None) | (None, Some(only)) => only,
+    };
+    let held = match conversations {
+        0 => "",
+        1 if terminals == 0 => "; new messages to it wait and are sent after the update",
+        _ if terminals == 0 => "; new messages to them wait and are sent after the update",
+        _ => "; new messages to the conversations wait and are sent after the update",
+    };
+    // Only turns can be interrupted; a wait for terminals alone may follow
+    // interruptions already made.
+    if conversations == 0 {
+        return format!("It starts as soon as {until}.");
+    }
+    format!("It starts as soon as {until}. Nothing has been interrupted{held}.")
+}
+
 impl IdleWait<'_> {
     fn sessions(&self) -> impl Iterator<Item = &crate::update::impact::SessionImpact> {
         self.confirmation
@@ -557,13 +603,21 @@ impl IdleWait<'_> {
         rows.into_iter().map(|(_, row)| row).collect()
     }
 
+    /// How many of those waited for are terminals whose input has yet to
+    /// reach their programs, rather than conversations' turns.
+    fn terminals(&self) -> usize {
+        self.sessions()
+            .filter(|session| {
+                session.wait_reason() == Some(crate::update::impact::WaitReason::TerminalInput)
+            })
+            .count()
+    }
+
     /// The header's compact account, which stays readable at a glance.
     fn label(&self) -> String {
-        match self.sessions().count() {
-            0 => "Update starting".into(),
-            1 => "1 turn still finishing".into(),
-            count => format!("{count} turns still finishing"),
-        }
+        let terminals = self.terminals();
+        crate::update::impact::waiting_label(self.sessions().count() - terminals, terminals)
+            .unwrap_or_else(|| "Update starting".into())
     }
 
     /// When the worker stops waiting and gives the update up, as `14:32`.
@@ -1267,13 +1321,7 @@ impl Cagents {
         ])
         .align_y(Alignment::Center)
         .spacing(space::S);
-        let summary = match remaining.len() {
-            0 => "Nothing is left to wait for; the update is starting.".to_owned(),
-            1 => "It starts as soon as this conversation finishes its current work. Nothing has been interrupted; new messages to it wait and are sent after the update.".to_owned(),
-            count => format!(
-                "It starts as soon as these {count} conversations finish their current work. Nothing has been interrupted; new messages to them wait and are sent after the update."
-            ),
-        };
+        let summary = waiting_summary(remaining.len(), wait.terminals());
         let mut body = vec![heading.into(), notice_body(summary)];
         if !remaining.is_empty() {
             let rows: Vec<Element<'_, Message>> = remaining
@@ -3019,6 +3067,55 @@ pub(in crate::app) mod tests {
         assert_eq!(
             interruption_choice_summary(interruptions_available(wait.confirmation).unwrap()),
             "Updating now interrupts 2 running conversations. See the list for any steps to reopen conversations."
+        );
+    }
+
+    /// A terminal the update waits for is named as one, with what it waits
+    /// for and how to end the wait; updating now interrupts no terminal, so
+    /// a wait for terminals alone offers no such choice.
+    #[test]
+    fn a_wait_for_terminal_input_says_so_and_offers_only_cancelling() {
+        use crate::update::impact::{Disposition, SessionCause, SessionKind};
+        let mut shell = session("zsh", Disposition::WaitsForIdle);
+        shell.kind = SessionKind::Terminal;
+        shell.reason = SessionCause::TerminalInputSettling;
+        let confirmation = daemon_preview(vec![shell.clone()]);
+        let mut job = awaiting(&confirmation);
+        job.phase = UpdatePhase::WaitingForIdle;
+        let wait = IdleWait {
+            job: &job,
+            confirmation: &confirmation,
+        };
+        assert_eq!(wait.label(), "1 terminal still delivering input");
+        let rows = wait.remaining();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].2.contains("hasn't reached its program yet"),
+            "{}",
+            rows[0].2
+        );
+        assert!(interruptions_available(wait.confirmation).is_none());
+        assert_eq!(
+            waiting_summary(1, 1),
+            "It starts as soon as the input sent to this terminal reaches its program."
+        );
+        let mixed = daemon_preview(vec![session("lead", Disposition::WaitsForIdle), shell]);
+        let job = awaiting(&mixed);
+        let wait = IdleWait {
+            job: &job,
+            confirmation: &mixed,
+        };
+        assert_eq!(
+            wait.label(),
+            "1 turn still finishing and 1 terminal still delivering input"
+        );
+        assert_eq!(
+            waiting_summary(2, 1),
+            "It starts as soon as 1 conversation finishes its current work and the input sent to 1 terminal reaches its program. Nothing has been interrupted; new messages to the conversations wait and are sent after the update."
+        );
+        assert_eq!(
+            waiting_summary(2, 0),
+            "It starts as soon as these 2 conversations finish their current work. Nothing has been interrupted; new messages to them wait and are sent after the update."
         );
     }
 

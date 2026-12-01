@@ -45,6 +45,14 @@ struct FakeSource {
     fail_inventory: bool,
     existing_checkpoint: bool,
     work_arrives_during_preparation: bool,
+    /// The carried terminal is given input as preparation begins, which its
+    /// program reads once the source has been observed this many times.
+    terminal_input_read_after: Option<usize>,
+    /// Cancels the update while it waits for that terminal's input.
+    cancel_while_terminal_settles: Option<PathBuf>,
+    /// A conversation starts a turn the confirmation did not cover while
+    /// the update waits for that terminal's input.
+    turn_while_terminal_settles: bool,
     window_close_refused: bool,
     windows_drained: bool,
     close_attempts: usize,
@@ -102,7 +110,43 @@ impl FloorSource for FakeSource {
         self.preparation_mode
     }
     fn observe(&mut self) -> Result<impact::Preview, UpdateError> {
-        self.observations.fetch_add(1, Ordering::Release);
+        let observed = self.observations.fetch_add(1, Ordering::Release) + 1;
+        let settling = self
+            .preview
+            .daemon
+            .as_ref()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|item| item.reason == impact::SessionCause::TerminalInputSettling);
+        if settling && self.turn_while_terminal_settles {
+            for item in &mut self.preview.daemon.as_mut().unwrap().sessions {
+                if item.kind == impact::SessionKind::NativeChat {
+                    item.disposition = impact::Disposition::Blocked;
+                    item.reason = "A turn started after the update was confirmed.".into();
+                }
+            }
+        }
+        for item in &mut self.preview.daemon.as_mut().unwrap().sessions {
+            if item.reason != impact::SessionCause::TerminalInputSettling {
+                continue;
+            }
+            if let Some(state) = self.cancel_while_terminal_settles.take() {
+                let job: UpdateJob = serde_json::from_slice(&fs::read(state.join("status.json"))?)?;
+                assert!(confirmation::cancel_at(&state, &job.id)?);
+            }
+            if self
+                .terminal_input_read_after
+                .is_some_and(|after| observed >= after)
+            {
+                item.disposition = impact::Disposition::Continues;
+                item.reason = "".into();
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push("terminal input read".into());
+            }
+        }
         if self.settled.load(Ordering::Acquire) {
             for item in &mut self.preview.daemon.as_mut().unwrap().sessions {
                 if item.disposition == impact::Disposition::WaitsForIdle {
@@ -168,6 +212,18 @@ impl FloorSource for FakeSource {
             return Err(invalid(
                 "A checkpoint already exists; it was kept without preparing the source",
             ));
+        }
+        if self.terminal_input_read_after.is_some()
+            || self.cancel_while_terminal_settles.is_some()
+            || self.turn_while_terminal_settles
+        {
+            self.event("terminal given input");
+            for item in &mut self.preview.daemon.as_mut().unwrap().sessions {
+                if item.kind == impact::SessionKind::Terminal {
+                    item.disposition = impact::Disposition::WaitsForIdle;
+                    item.reason = impact::SessionCause::TerminalInputSettling;
+                }
+            }
         }
         if self.work_arrives_during_preparation {
             let item = &mut self.preview.daemon.as_mut().unwrap().sessions[0];
@@ -542,6 +598,9 @@ fn fixture() -> FakeSource {
         fail_inventory: false,
         existing_checkpoint: false,
         work_arrives_during_preparation: false,
+        terminal_input_read_after: None,
+        cancel_while_terminal_settles: None,
+        turn_while_terminal_settles: false,
         window_close_refused: false,
         windows_drained: false,
         close_attempts: 0,
@@ -2486,6 +2545,111 @@ fn work_accepted_during_preparation_keeps_the_reviewed_windows_open() {
     );
     assert!(source.events.lock().unwrap().is_empty());
     source.assert_running_panes_are_unmarked();
+}
+
+/// A carried terminal given input after the review, once the update has
+/// interrupted its conversations, holds the update until its program has
+/// read the input, as the review would have said, rather than refuse it.
+#[test]
+fn terminal_input_given_after_interrupting_is_waited_for_before_closing_windows() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, _) = interrupt_fixture();
+    source.windows_drained = true;
+    let read_after = source.observations.load(Ordering::Acquire) + 4;
+    source.terminal_input_read_after = Some(read_after);
+    let preview = source.preview.clone();
+    quiesce_source(path, &mut job(path), &preview, true, &mut source).unwrap();
+    let events = source.events.lock().unwrap().clone();
+    let at = |name: &str| {
+        events
+            .iter()
+            .position(|event| event == name)
+            .unwrap_or_else(|| panic!("no {name:?} in {events:?}"))
+    };
+    assert!(at("provider interruption confirmed; run inactive") < at("terminal given input"));
+    assert!(at("terminal given input") < at("terminal input read"));
+    assert!(at("terminal input read") < at("PrepareConfirmedUpgrade accepted"));
+    assert!(source.observations.load(Ordering::Acquire) >= read_after);
+}
+
+/// That wait can be cancelled, which prepares nothing.
+#[test]
+fn a_wait_for_terminal_input_before_closing_windows_can_be_cancelled() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, _) = interrupt_fixture();
+    source.windows_drained = true;
+    source.cancel_while_terminal_settles = Some(path.into());
+    let preview = source.preview.clone();
+    let error = quiesce_source(path, &mut job(path), &preview, true, &mut source).unwrap_err();
+    assert!(matches!(error, UpdateError::Cancelled), "{error}");
+    assert!(
+        !source
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.contains("Prepare") || event.contains("shutdown")),
+    );
+}
+
+/// Windows are saving by then, so a change the confirmation does not cover
+/// ends the update, before it prepares anything, rather than ask again.
+#[test]
+fn a_change_while_waiting_for_terminal_input_ends_the_update_without_asking() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, _) = interrupt_fixture();
+    source.windows_drained = true;
+    source.turn_while_terminal_settles = true;
+    let preview = source.preview.clone();
+    let mut job = job(path);
+    let error = quiesce_source(path, &mut job, &preview, true, &mut source).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Session ownership or work changed before closing windows"),
+        "{error}"
+    );
+    assert_ne!(job.phase, UpdatePhase::AwaitingConfirmation);
+    assert!(
+        !source
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.contains("Prepare") || event.contains("shutdown")),
+    );
+}
+
+/// Its windows cannot reach the terminal, so the wait ends: input its
+/// program never reads leaves the update uninstalled, saying why, before it
+/// prepares anything.
+#[test]
+fn input_a_terminal_program_never_reads_ends_the_wait_before_closing_windows() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, _) = interrupt_fixture();
+    source.windows_drained = true;
+    source.terminal_input_read_after = Some(usize::MAX);
+    let preview = source.preview.clone();
+    let error = quiesce_source(path, &mut job(path), &preview, true, &mut source).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("did not reach its program within 30 seconds")
+            && message.contains("Existing windows were kept open")
+            && message.contains("has read its input"),
+        "{message}"
+    );
+    assert!(
+        !source
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.contains("Prepare") || event.contains("shutdown")),
+    );
 }
 
 #[test]

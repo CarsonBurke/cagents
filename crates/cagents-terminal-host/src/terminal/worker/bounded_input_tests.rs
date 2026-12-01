@@ -1484,7 +1484,8 @@ while True: time.sleep(1)
             .unwrap();
         assert!(!worker.handle_command(command));
         let error = prepare.join().unwrap().unwrap_err();
-        assert!(error.contains("still pending"), "{error}");
+        assert!(error.is_settling(), "{error}");
+        assert!(error.to_string().contains("still pending"), "{error}");
     });
     assert!(!token.load(Ordering::Acquire));
     assert_eq!(
@@ -1552,7 +1553,8 @@ while True: time.sleep(1)
         let error = handle.prepare_input_handoff(prepared, resumed).unwrap_err();
         (handle, error)
     });
-    assert!(error.contains("remains unconfirmed"), "{error}");
+    assert!(!error.is_settling(), "{error}");
+    assert!(error.to_string().contains("remains unconfirmed"), "{error}");
     assert!(started.elapsed() >= Duration::from_secs(3));
     assert!(!token.load(Ordering::Acquire));
     assert!(matches!(
@@ -1673,7 +1675,8 @@ while True: time.sleep(1)
             .unwrap();
         assert!(!worker.handle_command(command));
         let error = prepare.join().unwrap().unwrap_err();
-        assert!(error.contains("still pending"), "{error}");
+        assert!(error.is_settling(), "{error}");
+        assert!(error.to_string().contains("still pending"), "{error}");
     });
     assert!(!token.load(Ordering::Acquire));
     assert_eq!(

@@ -30,6 +30,8 @@ enum Outcome {
     KeepsRunning,
     Resumes,
     Working,
+    /// A terminal whose input has yet to reach its program.
+    Delivering,
     Interrupted,
     Paused,
     Unchanged,
@@ -62,6 +64,13 @@ fn items(preview: &Preview) -> Vec<Item> {
         .daemon
         .as_ref()
         .is_some_and(super::floor::needs_service_stop);
+    let delivering: BTreeSet<_> = preview
+        .daemon
+        .iter()
+        .flat_map(|daemon| &daemon.sessions)
+        .filter(|session| session.settles_terminal_input())
+        .map(|session| session.id)
+        .collect();
     let mut items: Vec<_> = ids
         .into_iter()
         .map(|id| {
@@ -92,6 +101,7 @@ fn items(preview: &Preview) -> Vec<Item> {
                 .map(|session| match session.disposition {
                     Disposition::Continues => Outcome::KeepsRunning,
                     Disposition::Resumes => Outcome::Resumes,
+                    Disposition::WaitsForIdle if delivering.contains(&id) => Outcome::Delivering,
                     Disposition::WaitsForIdle => Outcome::Working,
                     Disposition::Interrupted => Outcome::Interrupted,
                     Disposition::ResumePicker => Outcome::Paused,
@@ -116,7 +126,10 @@ fn items(preview: &Preview) -> Vec<Item> {
             if !detail.is_empty()
                 && (matches!(
                     outcome,
-                    Outcome::Working | Outcome::Interrupted | Outcome::Attention
+                    Outcome::Working
+                        | Outcome::Delivering
+                        | Outcome::Interrupted
+                        | Outcome::Attention
                 ) || run_warning)
                 && let Some(live) = live
             {
@@ -131,7 +144,10 @@ fn items(preview: &Preview) -> Vec<Item> {
                     outcome = Outcome::Paused;
                     let interruption = live.map(live_fact).unwrap_or_default();
                     detail = format!("{interruption}; after the update: {recovery}");
-                } else if matches!(outcome, Outcome::Working | Outcome::Attention) {
+                } else if matches!(
+                    outcome,
+                    Outcome::Working | Outcome::Delivering | Outcome::Attention
+                ) {
                     let reason = live.map(live_fact).unwrap_or_default();
                     detail = format!("{reason}; after the update: {recovery}");
                 } else {
@@ -148,7 +164,10 @@ fn items(preview: &Preview) -> Vec<Item> {
                     detail = recovery_detail(&live_fact(live), CHAT_RECOVERY);
                 } else if matches!(
                     outcome,
-                    Outcome::Attention | Outcome::Working | Outcome::Interrupted
+                    Outcome::Attention
+                        | Outcome::Working
+                        | Outcome::Delivering
+                        | Outcome::Interrupted
                 ) || run_warning
                 {
                     detail = live_fact(live);
@@ -278,6 +297,11 @@ pub fn render_review(preview: &Preview) -> String {
             "finishing their work; the update waits".into(),
         ),
         (
+            Outcome::Delivering,
+            "Input on its way",
+            "the update waits until their programs read it".into(),
+        ),
+        (
             Outcome::Interrupted,
             "Interrupted and resumed",
             "stop their current turn, then restart on the same conversation".into(),
@@ -316,6 +340,7 @@ pub fn render_review(preview: &Preview) -> String {
         let expanded = matches!(
             outcome,
             Outcome::Working
+                | Outcome::Delivering
                 | Outcome::Interrupted
                 | Outcome::Paused
                 | Outcome::Attention
@@ -414,6 +439,9 @@ pub(super) fn render_review_changes(previous: &Preview, current: &Preview) -> St
                 Outcome::KeepsRunning => "keeps working",
                 Outcome::Resumes => "restarts on its recorded conversation",
                 Outcome::Working => "finishing its turn; the update waits",
+                Outcome::Delivering => {
+                    "input sent to it has yet to reach its program; the update waits"
+                }
                 Outcome::Interrupted => "its current turn will be interrupted",
                 Outcome::Paused => "comes back paused",
                 Outcome::Unchanged => "stays as it is",
@@ -1091,6 +1119,7 @@ mod tests {
                 item.outcome,
                 Outcome::Paused
                     | Outcome::Working
+                    | Outcome::Delivering
                     | Outcome::Interrupted
                     | Outcome::Attention
                     | Outcome::Stops
