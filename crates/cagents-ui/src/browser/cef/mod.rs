@@ -367,7 +367,12 @@ impl Client {
             self.host = Some(host);
             self.relay = pipe.and_then(devtools::Relay::start);
         }
-        let surface = presenter.surface(shared, card.placement, card.mailbox.position().clone())?;
+        let surface = presenter.surface(
+            shared,
+            card.placement,
+            card.mailbox.position().clone(),
+            card.visible,
+        )?;
         self.panes += 1;
         let pane = PaneId(self.panes);
         let card = &mut self.cards[index];
