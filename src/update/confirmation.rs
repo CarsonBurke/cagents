@@ -2547,6 +2547,7 @@ mod tests {
                 running: "shell running `cargo test` (since 13:40)".into(),
                 recovery: "screen and directory kept; press Restart in the pane".into(),
             }],
+            interrupted_turns: Vec::new(),
         }
     }
 

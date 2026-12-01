@@ -1284,6 +1284,133 @@ fn a_census_refusal_comes_before_any_interruption() {
     }
 }
 
+/// A blocked source, under the Interrupt policy, with one conversation the
+/// update ends and one whose turn it interrupts. With `service`, a source
+/// blocker makes the update stop the whole service instead.
+fn blocked_interrupt_fixture(service: bool) -> (FakeSource, TerminalId, TerminalId) {
+    let (mut source, interrupted) = interrupt_fixture();
+    let blocked = add_chat(&mut source, impact::Disposition::Blocked, true);
+    if service {
+        source
+            .preview
+            .daemon
+            .as_mut()
+            .unwrap()
+            .blockers
+            .push(impact::UNRESOLVED_CHECKPOINT.into());
+    }
+    (source, interrupted, blocked)
+}
+
+fn interrupted_anything(events: &Mutex<Vec<String>>) -> bool {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event.starts_with("Interrupt acknowledged"))
+}
+
+/// Confirming a blocked review only asks to see what stops. Until the person
+/// confirms that list, the update interrupts no turn, so cancelling it, or
+/// a window that cannot confirm it, leaves every turn running.
+#[test]
+fn a_blocked_update_interrupts_no_turn_before_its_stop_list_is_confirmed() {
+    for service in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (source, _, _) = blocked_interrupt_fixture(service);
+        let events = source.events.clone();
+        let worker = spawn_source(source, directory.path(), true);
+        let published = await_stop(directory.path());
+        assert!(
+            !interrupted_anything(&events),
+            "{:?}",
+            events.lock().unwrap()
+        );
+        assert!(confirmation::cancel_at(directory.path(), &published.id).unwrap());
+        let (result, source) = finish(worker);
+        assert!(matches!(result, Err(UpdateError::Cancelled)), "{result:?}");
+        assert!(
+            !interrupted_anything(&events),
+            "{:?}",
+            events.lock().unwrap()
+        );
+        assert_no_destructive_actions(&source);
+
+        let directory = tempfile::tempdir().unwrap();
+        let (source, _, _) = blocked_interrupt_fixture(service);
+        let events = source.events.clone();
+        let (result, source) = finish(spawn_source(source, directory.path(), false));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("system terminal outside cagents"), "{error}");
+        assert!(
+            !interrupted_anything(&events),
+            "{:?}",
+            events.lock().unwrap()
+        );
+        assert_no_destructive_actions(&source);
+    }
+}
+
+/// Once the stop list is confirmed, a blocked update that keeps the service
+/// interrupts the reviewed turns before it ends anything, then checkpoints
+/// what is left. A service stop ends those turns itself, so it interrupts none.
+#[test]
+fn a_confirmed_stop_list_interrupts_only_the_turns_the_service_keeps() {
+    for service in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (source, interrupted, blocked) = blocked_interrupt_fixture(service);
+        let events = source.events.clone();
+        let worker = spawn_source(source, directory.path(), true);
+        let published = await_stop(directory.path());
+        let list = published
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .stop
+            .as_ref()
+            .unwrap();
+        let listed: Vec<_> = list.items.iter().map(|item| item.id).collect();
+        assert!(listed.contains(&blocked), "{listed:?}");
+        // What the person confirms names the turn it interrupts, whether it
+        // ends that conversation or interrupts its turn and keeps it.
+        let rendered = list.render();
+        if service {
+            assert!(listed.contains(&interrupted), "{rendered}");
+            assert!(
+                !rendered.contains("interrupts the current turn"),
+                "{rendered}"
+            );
+        } else {
+            assert!(!listed.contains(&interrupted), "{rendered}");
+            assert!(
+                rendered.contains(
+                    "Updating also interrupts the current turn in these conversations, which stay open:\n  Offline tool rows · alpha\n"
+                ),
+                "{rendered}"
+            );
+        }
+        confirm_stop(directory.path(), &published);
+        let (result, _) = finish(worker);
+        result.unwrap();
+        let events = events.lock().unwrap();
+        let position = |name: &str| events.iter().position(|event| event.starts_with(name));
+        if service {
+            assert!(position("Interrupt acknowledged").is_none(), "{events:?}");
+            assert!(position("ShutdownV1 Confirm").is_some(), "{events:?}");
+            continue;
+        }
+        let interrupt = position("Interrupt acknowledged").expect("the reviewed turn stops");
+        let settled = position("provider interruption confirmed").unwrap();
+        let close = position("ChatClose acknowledged").unwrap();
+        let prepared = position("PrepareConfirmedUpgrade accepted").unwrap();
+        assert!(
+            interrupt < settled && settled < close && close < prepared,
+            "{events:?}"
+        );
+        assert!(position("ShutdownV1 Confirm").is_none(), "{events:?}");
+    }
+}
+
 /// A conversation the update interrupted once whose provider starts a turn
 /// again is interrupted anew. Until that turn stops too, the report says the
 /// interruption is unconfirmed, and the subagents it stops count with the
@@ -1545,6 +1672,7 @@ fn survivor_report_finds_late_reparented_scope_and_origin_members_without_shared
             running: "terminal session".into(),
             recovery: "Restart".into(),
         }],
+        interrupted_turns: Vec::new(),
     };
     let mut survivors = Survivors::default();
     survivors.remember_origin(id, origin);
@@ -2626,6 +2754,7 @@ fn recovery_report_keeps_completed_floor_actions_for_failures_after_quiescence()
         background_identity: String::new(),
         from_version: "new".into(),
         items: Vec::new(),
+        interrupted_turns: Vec::new(),
     });
     assert_eq!(survivors.recovery_report(), report);
 }
@@ -3316,7 +3445,7 @@ fn terminal_update_prompts_once_through_idle_wait_and_typed_stop() {
         println!("{output}");
         for prompt in [
             "Update cagents ",
-            "Enter: review stops when they finish   i: interrupt them now   n: cancel",
+            "Enter: review stops when they finish   i: review stops now   n: cancel",
             "Type \"stop\" to stop these and update. Anything else cancels.",
         ] {
             assert_eq!(output.matches(prompt).count(), 1, "{output}");
