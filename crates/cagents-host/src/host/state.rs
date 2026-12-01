@@ -3623,7 +3623,9 @@ fn prepare_upgrade_with_carry_policy(
                 .get(&source.id)
                 .is_some_and(|terminal| carries(&source.id, terminal));
             if let Some(selected) = state
-                .paired_codex_source(&source, &launch, record, carried)
+                .paired_codex_source(&source, &launch, record, carried, |terminal| {
+                    terminal.handle.observe_agent_process()
+                })
                 .map_err(upgrade_error)?
             {
                 paired_codex.insert(source.id, (selected, record.handle.clone()));

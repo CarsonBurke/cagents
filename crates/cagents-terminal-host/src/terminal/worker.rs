@@ -6390,7 +6390,8 @@ impl Worker {
         Ok(UpgradePreview {
             hint: self.resume_hint.clone(),
             active,
-            agent: self.observe_agent_process().cloned(),
+            // Refreshing the hint adopted the agent it found.
+            agent: self.agent_process.clone(),
             refusal,
             family,
         })

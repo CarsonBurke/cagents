@@ -342,13 +342,15 @@ impl HostState {
     /// The Codex process a checkpoint restarts in this conversation's own
     /// terminal, which the update ends rather than `carried`: `None` for any
     /// other conversation. `source` and `launch` are the conversation as it
-    /// is checkpointed.
+    /// is checkpointed; `observed` is the agent in the terminal's
+    /// foreground, for a conversation that recorded none.
     pub(in crate::host) fn paired_codex_source(
         &self,
         source: &crate::chat::Session,
         launch: &crate::chat::Launch,
         record: &super::super::chat::Record,
         carried: bool,
+        observed: impl FnOnce(&TerminalRecord) -> Option<crate::model::agent_recovery::AgentProcess>,
     ) -> Result<Option<crate::model::agent_recovery::AgentProcess>, String> {
         let Some(terminal) = self
             .terminals
@@ -372,7 +374,7 @@ impl HostState {
         record
             .source_process
             .clone()
-            .or_else(|| terminal.handle.observe_agent_process())
+            .or_else(|| observed(terminal))
             .ok_or_else(|| "The paired Codex chat has no confirmed source process".into())
             .map(Some)
     }
@@ -396,7 +398,11 @@ impl HostState {
             tracing::debug!(terminal = %source.id, %refusal, "update review found a terminal preparing refuses");
             return Some(SessionCause::PairedTerminalCannotCarry);
         }
-        let selected = match self.paired_codex_source(source, launch, record, false) {
+        // Read as the preview found it: asking the terminal again here would
+        // hold every client for a worker's answer on each look.
+        let selected = match self
+            .paired_codex_source(source, launch, record, false, |_| preview.agent.clone())
+        {
             Ok(selected) => selected,
             Err(reason) => return Some(SessionCause::Detail(reason)),
         };
@@ -622,9 +628,11 @@ impl HostState {
                 source.launch.session_id = confirmed.clone();
             }
             let migration = crate::upgrade::handoff::validate_chat_source(&source, &launch);
-            let paired_refusal = paired.get(&id).and_then(|preview| {
-                self.paired_terminal_refusal(record, &source, &launch, preview)
-            });
+            let paired_refusal = || {
+                paired.get(&id).and_then(|preview| {
+                    self.paired_terminal_refusal(record, &source, &launch, preview)
+                })
+            };
             let agent_warning = |stops: bool| {
                 let risk = agent_runs.get(&id).filter(|risk| {
                     crate::agent_execution::same_chat_process(&risk.session, &record.session)
@@ -682,7 +690,7 @@ impl HostState {
                     Disposition::Blocked,
                     SessionCause::PairedTerminalCannotCarry,
                 )
-            } else if let Some(reason) = paired_refusal {
+            } else if let Some(reason) = paired_refusal() {
                 (Disposition::Blocked, reason)
             } else if queued.contains(&id) {
                 (Disposition::WaitsForIdle, SessionCause::PendingDelivery)

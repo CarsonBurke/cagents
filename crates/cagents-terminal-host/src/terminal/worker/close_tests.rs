@@ -1232,3 +1232,54 @@ fn an_upgrade_preview_finds_the_family_preparing_stops() {
         TerminalCloseResult::Closed
     );
 }
+
+/// A daemon a shell starts in its own session, as `ssh-agent` or a `tmux`
+/// server does, outlives its terminal; preparing an update does not stop it,
+/// so the review must not count it as the terminal's work either.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_upgrade_preview_leaves_out_a_daemon_in_its_own_session() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    let pid_file = shell.home.path().join("daemon.pid");
+    shell
+        .terminal
+        .input(
+            format!(
+                "setsid -f sh -c 'echo $$ > {}; exec sleep 303'; echo \"S${{?}}S\"\r",
+                pid_file.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    shell.wait_for("the daemon to start", || {
+        shell.screen().contains("S0S")
+            && fs::read_to_string(&pid_file).is_ok_and(|pid| pid.trim().parse::<i32>().is_ok())
+    });
+    let daemon: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    struct Stop(i32);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            // SAFETY: the test started this process and nothing reaps it here.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+    let _stop = Stop(daemon);
+    let preview = shell.terminal.preview_upgrade().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let snapshot = loop {
+        match shell.terminal.prepare_upgrade() {
+            Ok(snapshot) => break snapshot,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "{error}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    assert!(!snapshot.active && !preview.active);
+    drop(snapshot);
+    shell.assert_idle_shell_close_policy();
+}

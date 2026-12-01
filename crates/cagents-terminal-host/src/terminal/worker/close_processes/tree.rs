@@ -992,9 +992,11 @@ fn capture_family(
 }
 
 /// The root's family, its root first, as one walk of its holder's tree
-/// finds it while it runs, or `None` when the census has to tell. Nothing is
-/// stopped, so a member can fork or leave during the walk: this predicts
-/// what a capture finds, at the cost of reading only the family.
+/// finds it while it runs, or `None` when the census has to tell. It admits
+/// what a capture stops: the root's session, and every descendant of a
+/// member, walking young foreign session leaders for the members below them.
+/// Nothing is stopped, so a member can fork or leave during the walk: this
+/// predicts what a capture finds, reading only the family.
 pub(super) fn observe(
     root: &CloseProcess,
     holder: &FamilyReaper,
@@ -1004,12 +1006,19 @@ pub(super) fn observe(
     if !procfs.supported() || procfs.holder_exited().map_err(|error| error.to_string())? {
         return Ok(None);
     }
+    let daemon = this_daemon();
     let mut family = vec![root.clone()];
-    let mut queue = VecDeque::from([holder.pid]);
-    let mut reached = HashSet::from([holder.pid]);
     let mut found_root = false;
-    while let Some(node) = queue.pop_front() {
+    // Each node, and whether it is a member of the family.
+    let mut queue = VecDeque::from([(holder.pid, false)]);
+    let mut reached = HashSet::from([holder.pid]);
+    let mut walked = 0;
+    while let Some((node, member)) = queue.pop_front() {
         check_deadline(deadline)?;
+        walked += 1;
+        if walked >= MAX_PROCESSES {
+            return Err("Terminal process census exceeded its safety bound".into());
+        }
         let threads = match procfs.threads(node) {
             Ok(threads) => threads,
             Err(error) if gone(&error) => continue,
@@ -1022,7 +1031,7 @@ pub(super) fn observe(
                 Err(error) => return Err(error.to_string()),
             };
             for child in children {
-                if !reached.insert(child) {
+                if child == daemon || !reached.insert(child) {
                     continue;
                 }
                 let process = match procfs.stat(child) {
@@ -1030,26 +1039,22 @@ pub(super) fn observe(
                     Err(error) if gone(&error) => continue,
                     Err(error) => return Err(error.to_string()),
                 };
-                // The holder's own children are the root and the orphans of
-                // its family: in its session, or started since the root and
-                // since left it. Below them, everything is family.
-                if node == holder.pid
-                    && process.pid != root.pid
-                    && process.session != root.session
-                    && process.start < root.start
-                {
-                    continue;
-                }
+                let admitted = member || process.session == root.session;
                 if process.pid == root.pid {
                     found_root = true;
                     family[0] = process;
-                } else {
-                    family.push(process);
+                    queue.push_back((child, true));
+                } else if admitted {
+                    // An exited member has nothing left to stop.
+                    if !matches!(process.state, b'Z' | b'X') {
+                        family.push(process);
+                    }
+                    queue.push_back((child, true));
+                } else if process.pid == process.session && process.start >= root.start {
+                    // It may have left the root's session, keeping the
+                    // children it had there.
+                    queue.push_back((child, false));
                 }
-                if family.len() >= MAX_PROCESSES {
-                    return Err("Terminal process census exceeded its safety bound".into());
-                }
-                queue.push_back(child);
             }
         }
     }
