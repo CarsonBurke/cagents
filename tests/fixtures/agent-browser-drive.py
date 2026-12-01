@@ -238,7 +238,10 @@ def dropped_dialog(connection, session, target):
     waited = not answers(connection, session)
     connection.socket.close()
     time.sleep(3)
+    heard = connection.events
     connection = Connection(endpoint())
+    # What the first connection heard still counts for the checks after.
+    connection.events = heard + connection.events
     attached = connection.call("Target.attachToTarget", {"targetId": target, "flatten": True})
     session = attached["result"]["sessionId"]
     connection.socket.settimeout(10)
