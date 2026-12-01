@@ -312,6 +312,92 @@ async fn restored_editor_marks_uncommitted_lines_without_visiting_the_diff() {
     assert_eq!(runtime.working_diff.additions, vec![1, 3]);
 }
 
+/// The request a file's working-tree comparison is loading under.
+fn loading_working_request(runtime: &RepositoryRuntime) -> Option<u64> {
+    match runtime.diff_state(&DiffBasis::IndexToWorktree) {
+        Some(DiffState::Loading { request, .. }) => Some(*request),
+        _ => None,
+    }
+}
+
+/// Edit reads the working-tree comparison only for its markers, so one that
+/// lands there leaves the reader's scroll where it is. Diff renders the
+/// comparison, so one landing there still places its rows.
+#[test]
+fn a_comparison_landing_in_edit_keeps_the_editor_scroll() {
+    let text = (0..200)
+        .map(|line| format!("line {line}\n"))
+        .collect::<String>();
+    for surface in [SourceSurface::Editor, SourceSurface::Diff] {
+        let card = CardId::new();
+        let (mut runtime, identity) = RepositoryRuntime::open_fixture(card, "notes.txt", &text);
+        let request = loading_working_request(&runtime).expect("the editor reads its baseline");
+        runtime.source_surface = surface;
+        // The reader scrolled after the surface last recorded its viewport.
+        let scrolled = text_editor::ScrollPosition {
+            line: 120,
+            vertical: 3.0,
+            horizontal: 12.0,
+        };
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            panic!("native buffer")
+        };
+        document.content.restore_scroll_position(scrolled);
+        assert_ne!(runtime.viewports.editor, scrolled);
+        let task = runtime.update(RepositoryAction::DiffLoaded {
+            identity,
+            basis: DiffBasis::IndexToWorktree,
+            request,
+            content: staged_text_diff(crate::diff_view::build_diff("", &text)),
+        });
+        assert!(runtime.diff_model().is_some(), "{surface:?}");
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("native buffer")
+        };
+        assert_eq!(document.content.scroll_position(), scrolled, "{surface:?}");
+        assert_eq!(
+            task.units() > 0,
+            surface == SourceSurface::Diff,
+            "only Diff scrolls to the rows that arrived"
+        );
+    }
+}
+
+/// Preview mounts no editor, but the markers are wanted again on the way
+/// back to Edit, so the working-tree comparison keeps loading. A comparison
+/// against another basis is Diff's alone and is cancelled.
+#[test]
+fn preview_keeps_the_editor_baseline_loading_and_cancels_other_comparisons() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", "# Notes\n");
+    let request = loading_working_request(&runtime).expect("the editor reads its baseline");
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(loading_working_request(&runtime), Some(request));
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert_eq!(loading_working_request(&runtime), Some(request));
+
+    runtime.diff_basis = DiffBasis::HeadToIndex;
+    runtime.set_diff_state(
+        DiffBasis::HeadToIndex,
+        DiffState::Loading {
+            request: request + 1,
+            cancellation: CancellationToken::new(),
+        },
+    );
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert!(runtime.diff_state(&DiffBasis::HeadToIndex).is_none());
+    assert!(loading_working_request(&runtime).is_none());
+}
+
 #[tokio::test]
 async fn dedicated_file_navigation_restore_finishes_loading_without_a_file_list() {
     let directory = tempfile::tempdir().unwrap();

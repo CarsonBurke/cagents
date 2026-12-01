@@ -6017,10 +6017,15 @@ impl RepositoryRuntime {
     /// to diff against; [`Self::ensure_current_diff`] asks Git for one on
     /// either surface.
     fn editable_working_diff(&self) -> bool {
+        self.editable_working_tree() && self.diff_model().is_some()
+    }
+
+    /// Whether the open buffer is editable text compared with the index: the
+    /// comparison Edit marks its uncommitted lines from.
+    fn editable_working_tree(&self) -> bool {
         self.diff_basis == DiffBasis::IndexToWorktree
             && self.basis_resolution.is_none()
             && matches!(self.document, DocumentState::Editable(_))
-            && self.diff_model().is_some()
     }
 
     fn wanted_working_diff(&self) -> Option<(u64, u64, Arc<str>)> {
@@ -6073,11 +6078,9 @@ impl RepositoryRuntime {
     /// The live-buffer comparison's failure, while that comparison is the one
     /// the surface would show.
     fn working_diff_failure(&self) -> Option<&str> {
-        (self.diff_basis == DiffBasis::IndexToWorktree
-            && self.basis_resolution.is_none()
-            && matches!(self.document, DocumentState::Editable(_)))
-        .then_some(self.working_diff.error.as_deref())
-        .flatten()
+        self.editable_working_tree()
+            .then_some(self.working_diff.error.as_deref())
+            .flatten()
     }
 
     /// Call after repository actions and LSP edits, alongside autosave. At most
@@ -9025,20 +9028,17 @@ impl RepositoryRuntime {
         })
     }
 
-    /// Whether the selected comparison is read on screen now: the comparison
-    /// surface renders it, and an editable buffer marks the lines it adds to
-    /// the index. Either way the buffer is shown, the editor needs that
-    /// baseline, whether it was opened from source control, the file tree, a
-    /// link or a restored workspace.
+    /// Whether the selected comparison is wanted now. Diff renders whichever
+    /// comparison is selected. Edit marks an editable buffer's uncommitted
+    /// lines against the working-tree comparison, however the pane appeared:
+    /// from source control, the file tree, a link or a restored workspace.
+    /// Markdown's Preview counts as Edit, so the comparison keeps loading and
+    /// is there when the reader switches back.
     fn wants_current_diff(&self) -> bool {
-        self.basis_resolution.is_none()
-            && match self.source_surface {
-                SourceSurface::Diff => true,
-                SourceSurface::Editor => {
-                    self.diff_basis == DiffBasis::IndexToWorktree
-                        && matches!(self.document, DocumentState::Editable(_))
-                }
-            }
+        match self.source_surface {
+            SourceSurface::Diff => self.basis_resolution.is_none(),
+            SourceSurface::Editor => self.editable_working_tree(),
+        }
     }
 
     /// Only a comparison read on screen earns a worker. Completed comparisons
