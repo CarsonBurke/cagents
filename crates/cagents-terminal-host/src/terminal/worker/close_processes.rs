@@ -178,6 +178,13 @@ struct FrozenProcess {
     resume: bool,
 }
 
+impl FrozenProcess {
+    /// Whether this member was an exited zombie and its parent has reaped it.
+    fn reaped_exit(&self) -> bool {
+        matches!(self.identity.state, b'Z' | b'X') && self.pidfd.reaped().is_ok_and(|reaped| reaped)
+    }
+}
+
 /// Every successfully issued SIGSTOP immediately gains a resume-on-drop guard.
 /// Drop only releases capture-owned stops; hangup explicitly resumes all jobs.
 impl Drop for FrozenProcess {
@@ -234,11 +241,10 @@ impl FrozenFamily {
             targets: Vec::new(),
             root_kill_receipt: Arc::clone(&root.kill_receipt),
         };
-        family.freeze(
-            current,
-            root.pidfd.try_clone().map_err(|error| error.to_string())?,
-            deadline,
-        )?;
+        let pidfd = root.pidfd.try_clone().map_err(|error| error.to_string())?;
+        let root = Self::stop(current, pidfd, deadline)?
+            .ok_or("Terminal child exited during close inspection")?;
+        family.targets.push(root);
         Ok(family)
     }
 
@@ -257,6 +263,7 @@ impl FrozenFamily {
         let mut changing_family_passes = 0;
         loop {
             check_deadline(deadline)?;
+            family.release_reaped();
             let census = read_census(deadline, previous.as_ref())?;
             let owned = process_family(
                 &root.process,
@@ -301,7 +308,9 @@ impl FrozenFamily {
                     }
                     Err(error) => return Err(error.to_string()),
                 };
-                family.freeze(process, pidfd, deadline)?;
+                if let Some(target) = Self::stop(process, pidfd, deadline)? {
+                    family.targets.push(target);
+                }
                 settled = false;
             }
             if !settled {
@@ -348,52 +357,95 @@ impl FrozenFamily {
     /// Confirms, once the family is established, that every member is still
     /// the same process and still stopped or exited.
     fn confirm_stopped(&mut self, deadline: Instant) -> Result<(), String> {
-        for target in &mut self.targets {
-            let process = reread_process(&target.identity).map_err(|error| error.to_string())?;
-            if !same_identity(&process, &target.identity)
-                || !quiescent(process.state)
-                || !threads_quiescent(&process, deadline)?
-            {
-                return Err("Terminal process changed while its family was stopped".into());
+        for (index, target) in self.targets.iter_mut().enumerate() {
+            let confirmed = reread_process(&target.identity)
+                .map_err(|error| error.to_string())
+                .and_then(|process| {
+                    Ok((same_identity(&process, &target.identity)
+                        && quiescent(process.state)
+                        && threads_quiescent(&process, deadline)?)
+                    .then_some(process.state))
+                });
+            match confirmed {
+                Ok(Some(state)) => target.identity.state = state,
+                // An exited member was never work, and its parent can reap
+                // it at any moment.
+                Err(_) | Ok(None) if index > 0 && target.reaped_exit() => {}
+                Ok(None) => {
+                    return Err("Terminal process changed while its family was stopped".into());
+                }
+                Err(error) => return Err(error),
             }
-            target.identity.state = process.state;
         }
         Ok(())
     }
 
-    fn freeze(
-        &mut self,
+    /// Stops a pinned member and waits for it to be stopped or exited, or
+    /// `None` when it was reaped first. A member that is exiting ignores the
+    /// stop, and its parent can reap it moments later: the holder at once
+    /// for an orphan, such as the job a shell started in the background and
+    /// left behind. That member has nothing left to stop, so it is no more a
+    /// failure here than one gone before it could be pinned.
+    fn stop(
         process: CloseProcess,
         pidfd: PinnedProcess,
         deadline: Instant,
-    ) -> Result<(), String> {
+    ) -> Result<Option<FrozenProcess>, String> {
         check_deadline(deadline)?;
         let mut target = FrozenProcess {
             resume: false,
             identity: process,
             pidfd,
         };
+        // A pin that cannot be signaled has exited; the reads below tell a
+        // zombie from one already reaped.
         if !quiescent(target.identity.state) {
-            signal(&target.pidfd, libc::SIGSTOP).map_err(|error| error.to_string())?;
-            target.resume = true;
+            target.resume = target
+                .pidfd
+                .signal(libc::SIGSTOP)
+                .map_err(|error| error.to_string())?;
         }
         // Non-child descendants have no waitid stop notifications. This bounded
         // close-time acquisition loop is not a background process/activity poll.
         // Drop releases the stop on timeout, disappearance, or any read error.
         loop {
             check_deadline(deadline)?;
-            let current = reread_process(&target.identity).map_err(|error| error.to_string())?;
-            if !same_identity(&current, &target.identity) {
-                return Err("Terminal job identity changed".into());
+            let settled = reread_process(&target.identity)
+                .map_err(|error| error.to_string())
+                .and_then(|current| {
+                    if !same_identity(&current, &target.identity) {
+                        return Err("Terminal job identity changed".to_owned());
+                    }
+                    Ok(
+                        (quiescent(current.state) && threads_quiescent(&current, deadline)?)
+                            .then_some(current.state),
+                    )
+                });
+            match settled {
+                Ok(Some(state)) => {
+                    target.identity.state = state;
+                    return Ok(Some(target));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                // Its pid, and with it every file that read it, went with
+                // the reap, and a later process can take the pid.
+                Err(_) if target.pidfd.reaped().is_ok_and(|reaped| reaped) => return Ok(None),
+                Err(error) => return Err(error),
             }
-            if quiescent(current.state) && threads_quiescent(&current, deadline)? {
-                target.identity.state = current.state;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
         }
-        self.targets.push(target);
-        Ok(())
+    }
+
+    /// Releases exited members that have since been reaped. A zombie member
+    /// is kept only as the census row it still is; once its parent reaps it,
+    /// as the holder or init does at any moment for an orphan, it is in no
+    /// census, and a family still counting it could never match one.
+    fn release_reaped(&mut self) {
+        let mut index = 0;
+        self.targets.retain(|target| {
+            index += 1;
+            // The root's exit is the terminal's, decided elsewhere.
+            index == 1 || !target.reaped_exit()
+        });
     }
 
     pub(super) fn has_jobs(&self) -> bool {
@@ -2175,6 +2227,73 @@ mod tests {
             session_status_from_census(pid, Instant::now() + Duration::from_secs(2), &census),
             Ok(SessionStatus::Changing)
         ));
+    }
+
+    /// An exited child of this test, left unreaped, as the census read it
+    /// while it still ran.
+    #[cfg(target_os = "linux")]
+    fn exited_member(child: &ChildGuard) -> (CloseProcess, PinnedProcess) {
+        wait_child_state(child, libc::WEXITED | libc::WNOWAIT);
+        let process = CloseProcess {
+            state: b'S',
+            ..read_process(child.0.id() as libc::pid_t).unwrap()
+        };
+        let pin = open_target(&process).unwrap();
+        (process, pin)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_member_reaped_while_it_is_stopped_has_vanished() {
+        // Read running, so the stop is sent, and read exited, so only the
+        // identity re-read can find it gone.
+        for state in [b'S', b'Z'] {
+            let mut child = isolated_child("exit 0");
+            let (process, pin) = exited_member(&child);
+            assert!(child.0.wait().unwrap().success());
+            let process = CloseProcess { state, ..process };
+            assert!(matches!(
+                FrozenFamily::stop(process, pin, Instant::now() + Duration::from_secs(2)),
+                Ok(None)
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_member_that_exits_as_it_is_stopped_is_not_admitted_as_work() {
+        let running = isolated_child("exec sleep 60");
+        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut family = FrozenFamily::freeze_root(&root, deadline).unwrap();
+        let exited = isolated_child("exit 0");
+        let (process, _) = exited_member(&exited);
+        assert_eq!(
+            tree::admit(&mut family, &process, deadline),
+            Ok(tree::Member::Exited)
+        );
+        assert_eq!(family.targets.len(), 1);
+        assert!(!family.has_jobs());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_member_its_parent_reaps_leaves_the_stopped_family_confirmed() {
+        let running = isolated_child("exec sleep 60");
+        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut family = FrozenFamily::freeze_root(&root, deadline).unwrap();
+        let mut exited = isolated_child("exit 0");
+        let (process, pin) = exited_member(&exited);
+        let zombie = FrozenFamily::stop(process, pin, deadline).unwrap().unwrap();
+        assert_eq!(zombie.identity.state, b'Z');
+        family.targets.push(zombie);
+        assert!(exited.0.wait().unwrap().success());
+
+        family.confirm_stopped(deadline).unwrap();
+        family.release_reaped();
+        assert_eq!(family.targets.len(), 1);
+        assert_eq!(read_process(root.process.pid).unwrap().state, b'T');
     }
 
     #[cfg_attr(
