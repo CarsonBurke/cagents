@@ -138,8 +138,9 @@ for (const item of list.children) {
     note("moved " + dragged.textContent);
   });
 }
-// A drag that began on this page, an item's or selected text's, and one
-// that came from anywhere else, which once over the page it announces.
+// A drag that began in this document, an item's or selected text's, and
+// one that came from anywhere else, its own frame's included, which once
+// over the page it announces.
 let local = false;
 let foreign = false;
 document.addEventListener("dragstart", () => { local = true; });
@@ -147,7 +148,7 @@ document.addEventListener("dragend", () => { local = false; });
 document.addEventListener("dragenter", () => {
   if (local || foreign) return;
   foreign = true;
-  note("entered from elsewhere");
+  note("entered from another frame or page");
 });
 document.addEventListener("dragleave", event => {
   if (!event.relatedTarget) foreign = false;
