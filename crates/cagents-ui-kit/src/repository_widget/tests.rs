@@ -240,6 +240,78 @@ async fn restored_repository_navigation_installs_initial_git_status_without_losi
     );
 }
 
+/// A restored pane comes back in Edit, where no comparison is on screen,
+/// yet the editor marks the lines the working tree added to the index. The
+/// baseline it marks them against is read as the pane appears, not when the
+/// reader first visits Diff.
+#[tokio::test]
+async fn restored_editor_marks_uncommitted_lines_without_visiting_the_diff() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    run_git(root, ["init", "-q"]);
+    std::fs::write(root.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+    run_git(root, ["add", "notes.txt"]);
+    run_git(
+        root,
+        [
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+    std::fs::write(root.join("notes.txt"), "one\nchanged\nthree\nadded\n").unwrap();
+    let view = RepositoryView {
+        project: ProjectId::new(),
+        repository: root.join(".git"),
+        worktree: root.into(),
+        selected_file: None,
+    };
+    let navigation = crate::model::RepositoryNavigation {
+        project: view.project,
+        worktree: view.worktree.clone(),
+        selected_file: Some("notes.txt".into()),
+        editor: None,
+    };
+    use cosmic::iced::futures::StreamExt;
+    // Every follow-up runs, as in the application: the comparison is one.
+    async fn settle(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
+        let mut tasks = vec![task];
+        while let Some(task) = tasks.pop() {
+            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(action) = action {
+                        tasks.push(runtime.update(action));
+                    }
+                }
+            }
+        }
+    }
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::new(view);
+    runtime.restore_navigation(&navigation);
+    let task = runtime.initial_load(card);
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.source_surface, SourceSurface::Editor);
+    assert!(matches!(runtime.document, DocumentState::Editable(_)));
+    assert_eq!(
+        runtime.diff_model().map(|model| &*model.before),
+        Some("one\ntwo\nthree\n"),
+        "the index baseline is read for the restored editor"
+    );
+    // The application drives the live-buffer comparison after every action.
+    drop(runtime.working_diff_task(card));
+    runtime.working_diff.deadline = Some(Instant::now());
+    let ticket = runtime.working_diff.timer.expect("a comparison is due");
+    let task = runtime.start_working_diff(card, ticket);
+    settle(&mut runtime, task).await;
+    assert!(runtime.working_annotations_current());
+    assert_eq!(runtime.working_diff.additions, vec![1, 3]);
+}
+
 #[tokio::test]
 async fn dedicated_file_navigation_restore_finishes_loading_without_a_file_list() {
     let directory = tempfile::tempdir().unwrap();
@@ -3456,7 +3528,11 @@ fn save_completion_supersedes_status_read_started_before_it() {
         result: Ok(vec![changed]),
     });
     assert!(runtime.inspector_context().has_unstaged);
-    assert!(runtime.diff_state(&DiffBasis::IndexToWorktree).is_none());
+    // Edit marks the saved change against a fresh read of the index.
+    assert!(matches!(
+        runtime.diff_state(&DiffBasis::IndexToWorktree),
+        Some(DiffState::Loading { .. })
+    ));
     assert!(!runtime.is_saving());
 }
 
@@ -3603,7 +3679,11 @@ fn file_list_refresh_does_not_obsolete_an_active_save() {
     assert!(!document.dirty);
     assert!(document.active_save.is_none());
     assert!(!document.conflict);
-    assert!(runtime.diff_state(&DiffBasis::IndexToWorktree).is_none());
+    // Edit marks the saved change against a fresh read of the index.
+    assert!(matches!(
+        runtime.diff_state(&DiffBasis::IndexToWorktree),
+        Some(DiffState::Loading { .. })
+    ));
 }
 
 #[test]
@@ -4056,7 +4136,7 @@ fn direct_diff_basis_action_cannot_select_an_absent_basis() {
 }
 
 #[test]
-fn successful_save_invalidates_hidden_diff_then_loads_fresh_changes_on_demand() {
+fn successful_save_reads_fresh_changes_for_the_editor_markers_and_the_diff() {
     for tracked in [true, false] {
         let view = RepositoryView {
             selected_file: None,
@@ -4132,12 +4212,16 @@ fn successful_save_invalidates_hidden_diff_then_loads_fresh_changes_on_demand() 
                 .and_then(|selected| selected.status.as_deref()),
             Some(if tracked { " M" } else { "??" })
         );
-        assert!(runtime.diff_state(&DiffBasis::IndexToWorktree).is_none());
+        // Edit marks the saved change, so it reads the comparison at once,
+        // and Diff then shows that same read.
+        let loading =
+            |runtime: &RepositoryRuntime| match runtime.diff_state(&DiffBasis::IndexToWorktree) {
+                Some(DiffState::Loading { request, .. }) => Some(*request),
+                _ => None,
+            };
+        let request = loading(&runtime).expect("Edit reads the saved change");
         drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
-        assert!(matches!(
-            runtime.diff_state(&DiffBasis::IndexToWorktree),
-            Some(DiffState::Loading { .. })
-        ));
+        assert_eq!(loading(&runtime), Some(request));
     }
 }
 

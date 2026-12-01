@@ -6014,7 +6014,8 @@ impl RepositoryRuntime {
     /// known, on either surface: the comparison then keeps step with unsaved
     /// edits, and the editor can tint the lines the author added while they
     /// are still typing them. Without a loaded comparison there is no baseline
-    /// to diff against, and loading one is the comparison surface's own job.
+    /// to diff against; [`Self::ensure_current_diff`] asks Git for one on
+    /// either surface.
     fn editable_working_diff(&self) -> bool {
         self.diff_basis == DiffBasis::IndexToWorktree
             && self.basis_resolution.is_none()
@@ -7420,12 +7421,7 @@ impl RepositoryRuntime {
                     // Restoring the caret is not a foreground navigation.
                     self.pending_editor_focus = None;
                     self.refresh_find_matches();
-                    let diff = if self.source_surface == SourceSurface::Diff {
-                        self.ensure_current_diff(card)
-                    } else {
-                        Task::none()
-                    };
-                    Task::batch([task, self.diagram_task(card), diff])
+                    Task::batch([task, self.diagram_task(card)])
                 } else {
                     task
                 }
@@ -7625,15 +7621,12 @@ impl RepositoryRuntime {
                 // The row may already have asked Git about itself, which for a
                 // symbolic link is the link. The buffer is the target, so that
                 // comparison is discarded and read again from the target.
-                let followed = self.followed_source().is_some();
-                if followed {
+                if self.followed_source().is_some() {
                     self.drop_mutable_diffs();
                 }
-                let reload = if followed {
-                    self.ensure_current_diff(identity.card)
-                } else {
-                    Task::none()
-                };
+                // The comparison the shown buffer reads: Diff's rows, or the
+                // index baseline Edit marks the uncommitted lines against.
+                let reload = self.ensure_current_diff(identity.card);
                 let fragment = self
                     .pending_fragment
                     .take()
@@ -7854,8 +7847,12 @@ impl RepositoryRuntime {
                     if current {
                         self.diff_change =
                             self.diff_change.min(self.change_count().saturating_sub(1));
-                        self.restore_native_viewport();
-                        return self.restore_visible_scroll();
+                        // Edit reads the comparison only for its markers, so
+                        // its buffer and scroll stay where the reader has them.
+                        if self.source_surface == SourceSurface::Diff {
+                            self.restore_native_viewport();
+                            return self.restore_visible_scroll();
+                        }
                     }
                 }
                 Task::none()
@@ -8089,8 +8086,9 @@ impl RepositoryRuntime {
                         self.diff_basis = DiffBasis::IndexToWorktree;
                     }
                     // A save changes the worktree, not its index baseline.
-                    // Keep a visible native diff and recompute from the buffer;
-                    // hidden disk comparisons are still refreshed on demand.
+                    // Keep a live comparison and recompute from the buffer;
+                    // a disk comparison is read again for whichever surface
+                    // shows it, Edit's markers included.
                     if !self.editable_working_diff() {
                         self.diffs
                             .retain(|(basis, _)| *basis != DiffBasis::IndexToWorktree);
@@ -8286,8 +8284,6 @@ impl RepositoryRuntime {
                     self.align_editor_to_diff();
                 }
                 self.source_surface = SourceSurface::Editor;
-                self.diffs
-                    .retain(|(_, state)| !matches!(state, DiffState::Loading { .. }));
                 self.markdown_mode = if preview {
                     MarkdownMode::Preview
                 } else {
@@ -8301,7 +8297,11 @@ impl RepositoryRuntime {
                     document.sync_markdown();
                 }
                 self.restore_native_viewport();
-                Task::batch([self.restore_visible_scroll(), self.diagram_task(card)])
+                Task::batch([
+                    self.ensure_current_diff(card),
+                    self.restore_visible_scroll(),
+                    self.diagram_task(card),
+                ])
             }
             RepositoryAction::DiagramsRendered {
                 identity,
@@ -9025,17 +9025,31 @@ impl RepositoryRuntime {
         })
     }
 
-    /// Only the visible comparison earns a worker. Completed comparisons remain
-    /// cached, but navigating away cancels unfinished work rather than merely
-    /// discarding its expensive result later.
+    /// Whether the selected comparison is read on screen now: the comparison
+    /// surface renders it, and an editable buffer marks the lines it adds to
+    /// the index. Either way the buffer is shown, the editor needs that
+    /// baseline, whether it was opened from source control, the file tree, a
+    /// link or a restored workspace.
+    fn wants_current_diff(&self) -> bool {
+        self.basis_resolution.is_none()
+            && match self.source_surface {
+                SourceSurface::Diff => true,
+                SourceSurface::Editor => {
+                    self.diff_basis == DiffBasis::IndexToWorktree
+                        && matches!(self.document, DocumentState::Editable(_))
+                }
+            }
+    }
+
+    /// Only a comparison read on screen earns a worker. Completed comparisons
+    /// remain cached, but navigating away cancels unfinished work rather than
+    /// merely discarding its expensive result later.
     fn ensure_current_diff(&mut self, card: CardId) -> Task<RepositoryAction> {
-        let showing_diff =
-            self.source_surface == SourceSurface::Diff && self.basis_resolution.is_none();
+        let wanted = self.wants_current_diff();
         self.diffs.retain(|(basis, state)| {
-            !matches!(state, DiffState::Loading { .. })
-                || (showing_diff && *basis == self.diff_basis)
+            !matches!(state, DiffState::Loading { .. }) || (wanted && *basis == self.diff_basis)
         });
-        if !showing_diff || self.diff_state(&self.diff_basis).is_some() {
+        if !wanted || self.diff_state(&self.diff_basis).is_some() {
             return Task::none();
         }
         // A comparison retained for a presentation change is rebuilt from
