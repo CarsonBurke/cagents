@@ -212,9 +212,10 @@ pub(in crate::host) fn inspect_fenced(
             }
         }
     }
-    // Preparing refuses a conversation whose app-server it cannot release;
-    // asked here, the update stops the service instead of finding out after
-    // it interrupted turns and closed windows.
+    // Preparing refuses a conversation whose app-server it cannot release.
+    // Asked here, the update reviews stopping it before it settles any turn
+    // or closes a window. A holder slow to answer is asked again by
+    // preparing, so a review never waits long on one.
     #[cfg(target_os = "macos")]
     let unreleasable = {
         let releases = {
@@ -230,10 +231,23 @@ pub(in crate::host) fn inspect_fenced(
                 .map(|(&id, record)| (id, record.handle.clone()))
                 .collect::<Vec<_>>()
         };
-        releases
+        // Asked all at once, so one slow holder costs the others nothing.
+        let asked = releases
             .into_iter()
-            .filter_map(|(id, handle)| Some((id, handle.verify_update_release().err()?)))
-            .collect::<BTreeMap<_, _>>()
+            .map(|(id, handle)| (id, handle.ask_update_release()))
+            .collect::<Vec<_>>();
+        let deadline = Instant::now() + RELEASE_PATIENCE;
+        asked
+            .into_iter()
+            .filter_map(|(id, asked)| {
+                let reason = match asked {
+                    Ok(answer) => answer?.refusal(deadline)?,
+                    Err(reason) => reason,
+                };
+                tracing::debug!(conversation = %id, %reason, "an update cannot release this conversation's app-server");
+                Some(id)
+            })
+            .collect::<BTreeSet<_>>()
     };
     let mut impact = host
         .lock()
@@ -270,6 +284,10 @@ pub(in crate::host) fn inspect_fenced(
 /// waits for it. A person typing or a program's query settles in moments;
 /// only input its program is not reading outlasts this.
 const INPUT_SETTLING_PATIENCE: Duration = Duration::from_millis(250);
+/// How long a review waits, in all, for native holders to say whether they
+/// can release their app-servers. Each answers from its actor's command loop.
+#[cfg(target_os = "macos")]
+const RELEASE_PATIENCE: Duration = Duration::from_millis(500);
 /// How long to leave a terminal between asking it again.
 const INPUT_SETTLING_PAUSE: Duration = Duration::from_millis(20);
 
@@ -353,20 +371,17 @@ pub(in crate::host) fn clear_carried_agent_runs(host: &SharedHost, runs: &[crate
     }
 }
 
-/// Blocks the conversations in `unreleasable`, with the reason preparing
-/// would give for refusing each, unless something else already blocks it.
+/// Blocks the conversations in `unreleasable`, unless something else already
+/// blocks one.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn block_unreleasable(
-    sessions: &mut [SessionImpact],
-    mut unreleasable: BTreeMap<TerminalId, String>,
-) {
+fn block_unreleasable(sessions: &mut [SessionImpact], unreleasable: BTreeSet<TerminalId>) {
     for item in sessions {
         if item.kind == SessionKind::NativeChat
             && item.disposition != Disposition::Blocked
-            && let Some(reason) = unreleasable.remove(&item.id)
+            && unreleasable.contains(&item.id)
         {
             item.disposition = Disposition::Blocked;
-            item.reason = SessionCause::Detail(reason);
+            item.reason = SessionCause::DetachedWorkCannotCarry;
         }
     }
 }
@@ -941,18 +956,11 @@ mod tests {
             row(SessionKind::NativeChat, Disposition::Resumes, "resumes"),
             row(SessionKind::Terminal, Disposition::Continues, "a terminal"),
         ];
-        let refusal =
-            "This native holder cannot verify preservation of detached work during an update";
-        let unreleasable = sessions
-            .iter()
-            .take(2)
-            .chain(sessions.get(3))
-            .map(|item| (item.id, refusal.to_owned()))
-            .collect();
+        let unreleasable = [0, 1, 3].map(|i| sessions[i].id).into();
         block_unreleasable(&mut sessions, unreleasable);
         assert_eq!(
             (sessions[0].disposition, &sessions[0].reason),
-            (Disposition::Blocked, &SessionCause::Detail(refusal.into()))
+            (Disposition::Blocked, &SessionCause::DetachedWorkCannotCarry)
         );
         // Its first reason stays, and a releasable conversation is untouched.
         assert_eq!(
@@ -960,7 +968,7 @@ mod tests {
             SessionCause::Detail("already blocked".into())
         );
         assert_eq!(sessions[2].disposition, Disposition::Resumes);
-        // Only a conversation's own server is released.
+        // Only a conversation's row is blocked.
         assert_eq!(sessions[3].disposition, Disposition::Continues);
     }
 

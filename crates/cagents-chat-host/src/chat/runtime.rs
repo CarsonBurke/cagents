@@ -357,6 +357,30 @@ fn unanswered() -> Rejection {
     )
 }
 
+/// A holder's pending answer to whether preparing could release its
+/// app-server; see [`LocalHandle::ask_update_release`].
+#[cfg(target_os = "macos")]
+pub enum UpdateRelease {
+    Pending(crossbeam_channel::Receiver<Result<(), Rejection>>),
+    Answered(Result<(), Rejection>),
+}
+
+#[cfg(target_os = "macos")]
+impl UpdateRelease {
+    /// The holder's own refusal, if it answers one by `deadline`. Anything
+    /// short of a definite answer is `None`: preparing asks again.
+    pub fn refusal(self, deadline: Instant) -> Option<String> {
+        let answer = match self {
+            Self::Pending(response) => response.recv_deadline(deadline).ok()?,
+            Self::Answered(answer) => answer,
+        };
+        match answer {
+            Err(Rejection::Refused(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
 impl From<Rejection> for String {
     fn from(rejection: Rejection) -> Self {
         match rejection {
@@ -595,6 +619,9 @@ struct Inner {
     detached_work: Arc<DetachedDecision>,
     #[cfg(target_os = "macos")]
     completed_descendants: Arc<Mutex<Option<crate::daemon::descendants::Tracker>>>,
+    /// The answer to an update review's release question, until read.
+    #[cfg(target_os = "macos")]
+    update_release: Mutex<Option<crossbeam_channel::Receiver<Result<(), Rejection>>>>,
     detached_native: Arc<Mutex<Option<super::native_holder::Detached>>>,
     retained_native: Arc<Mutex<Option<super::native_holder::Holder>>>,
     native_installed: Arc<AtomicBool>,
@@ -1010,6 +1037,8 @@ impl LocalHandle {
             detached_work: detached_work.clone(),
             #[cfg(target_os = "macos")]
             completed_descendants: completed_descendants.clone(),
+            #[cfg(target_os = "macos")]
+            update_release: Mutex::new(None),
             detached_native: detached_native.clone(),
             retained_native: retained_native.clone(),
             native_installed: native_installed.clone(),
@@ -1651,11 +1680,14 @@ impl LocalHandle {
         self.wake();
         Ok(response)
     }
+    fn accepts_ownership_commands(&self) -> bool {
+        !self.is_completed()
+            && !self.0.draining.load(Ordering::Acquire)
+            && !self.0.stop.load(Ordering::Acquire)
+    }
+
     fn ownership_command(&self, command: ActorCommand) -> Result<(), String> {
-        if self.is_completed()
-            || self.0.draining.load(Ordering::Acquire)
-            || self.0.stop.load(Ordering::Acquire)
-        {
+        if !self.accepts_ownership_commands() {
             return Err("The provider actor is no longer accepting ownership commands".into());
         }
         let (reply, response) = crossbeam_channel::bounded(1);
@@ -1737,6 +1769,42 @@ impl LocalHandle {
     #[cfg(target_os = "macos")]
     pub(crate) fn verify_update_release(&self) -> Result<(), String> {
         self.ownership_command(ActorCommand::VerifyUpdateRelease)
+    }
+
+    /// Ask the holder whether preparing could release its app-server, to
+    /// read its answer with [`UpdateRelease::refusal`]. `None` when the
+    /// actor accepts no command. A question still unanswered is asked once,
+    /// so a review polling a stuck actor never fills its command queue.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn ask_update_release(&self) -> Option<UpdateRelease> {
+        if !self.accepts_ownership_commands() {
+            return None;
+        }
+        let mut pending = self
+            .0
+            .update_release
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // A question still unanswered keeps its sender; an answered one
+        // has its answer waiting, which this poll takes.
+        if let Some(response) = pending.take() {
+            match response.try_recv() {
+                Ok(answer) => return Some(UpdateRelease::Answered(answer)),
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    *pending = Some(response.clone());
+                    return Some(UpdateRelease::Pending(response));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {}
+            }
+        }
+        let (reply, response) = crossbeam_channel::bounded(1);
+        self.0
+            .commands
+            .try_send((ActorCommand::VerifyUpdateRelease, reply))
+            .ok()?;
+        self.wake();
+        *pending = Some(response.clone());
+        Some(UpdateRelease::Pending(response))
     }
 
     #[cfg(target_os = "macos")]
