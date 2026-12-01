@@ -1602,6 +1602,14 @@ class Rehearsal:
         stays until dismissed; the success confirmation lasts six seconds,
         so it is recorded when seen but not required. Watching goes on until
         the worker's job is terminal and SETTLE seconds have passed.
+
+        This watch cannot be expected to see that confirmation, so its absence
+        is no evidence. A reopened window records it as the job turns
+        Complete, as a notice whose text is painted only in the notices
+        popover or tooltip. Its six seconds count down while the window is
+        focused, and every round here focuses each window in turn to read it.
+        The popovers are opened only once the job has settled, by which time
+        the rounds have spent each window's six seconds.
         """
         self.update_version = version
         output = self.root/f'records/after/{name}.json'
@@ -2796,8 +2804,11 @@ class Rehearsal:
                          and (status or {}).get('version') == args.new_version]
                 self.notes += [f'OLD\'s worker recorded (#3877): {reason}' for reason in known]
                 self.errors += [reason for reason in incomplete if reason not in known]
-                self.notes.append('a window confirmed "Updated to cagents '+args.new_version+'": '
-                                  +(', '.join(self.shown_updated) or 'none seen'))
+                # Seen only by chance (see watch_shown_update), so only a
+                # sighting is worth a note.
+                if self.shown_updated:
+                    self.notes.append('a window confirmed "Updated to cagents '+args.new_version+'": '
+                                      +', '.join(self.shown_updated))
             if args.queue_behind:
                 result = queued.verify(self,new_version=args.new_version,phases=self.update_phases,
                                        owners=self.daemon_owners,held_expected=args.send_while_draining,
