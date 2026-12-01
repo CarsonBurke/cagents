@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -246,6 +246,10 @@ pub enum Request {
     Navigate {
         pane: PaneId,
         url: String,
+        /// As a fresh [`Request::Reload`] is, but the workers forgotten are the
+        /// new address's origin's.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fresh: bool,
     },
     Back {
         pane: PaneId,
@@ -255,6 +259,11 @@ pub enum Request {
     },
     Reload {
         pane: PaneId,
+        /// Forget the page's origin's service workers first, and load past
+        /// the cache: an agent's page the person took over may have left
+        /// one there to serve the page again as the agent chose.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fresh: bool,
     },
     Stop {
         pane: PaneId,
@@ -347,6 +356,20 @@ pub enum Request {
     },
 }
 
+/// How a new document came to a pane's main frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Arrival {
+    /// A reload.
+    Reload,
+    /// An address given to the browser, as [`Request::Navigate`] gives one.
+    Typed,
+    /// Back or forward, which may bring back a document from before.
+    History,
+    /// Anything else: a link, a form, a page's script.
+    Other,
+}
+
 /// What the host tells the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -395,6 +418,12 @@ pub enum Event {
     Loading {
         pane: PaneId,
         loading: bool,
+    },
+    /// The main frame began loading a new document, which ends the scripts
+    /// of the one before it. A navigation within the document is none.
+    Document {
+        pane: PaneId,
+        arrival: Arrival,
     },
     History {
         pane: PaneId,
@@ -592,6 +621,7 @@ impl Event {
             | Self::Address { pane, .. }
             | Self::Title { pane, .. }
             | Self::Loading { pane, .. }
+            | Self::Document { pane, .. }
             | Self::History { pane, .. }
             | Self::Popup { pane, .. }
             | Self::Refused { pane, .. }
@@ -651,6 +681,32 @@ mod tests {
         let text = serde_json::to_string(&event).unwrap();
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
         assert_eq!(event.pane(), Some(PaneId(7)));
+
+        // A plain load says nothing of freshness; a fresh one says so.
+        let plain = r#"{"type":"reload","pane":7}"#;
+        let reload = Request::Reload {
+            pane: PaneId(7),
+            fresh: false,
+        };
+        assert_eq!(serde_json::to_string(&reload).unwrap(), plain);
+        assert_eq!(serde_json::from_str::<Request>(plain).unwrap(), reload);
+        let navigate = Request::Navigate {
+            pane: PaneId(7),
+            url: "https://example.test/".into(),
+            fresh: true,
+        };
+        let text = serde_json::to_string(&navigate).unwrap();
+        assert!(text.contains(r#""fresh":true"#), "{text}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), navigate);
+
+        let document = Event::Document {
+            pane: PaneId(7),
+            arrival: Arrival::History,
+        };
+        let text = serde_json::to_string(&document).unwrap();
+        assert_eq!(text, r#"{"type":"document","pane":7,"arrival":"history"}"#);
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), document);
+        assert_eq!(document.pane(), Some(PaneId(7)));
     }
 
     #[test]
@@ -726,6 +782,7 @@ mod tests {
         let request = Request::Navigate {
             pane: PaneId(1),
             url: huge,
+            fresh: true,
         }
         .bounded();
         assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_MESSAGE);

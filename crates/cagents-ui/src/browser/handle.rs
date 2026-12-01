@@ -33,9 +33,14 @@ static EVENT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) enum Command {
     Import(super::ImportRequest),
     Navigate(Url),
+    /// As [`Command::Navigate`], after forgetting what an agent may have left
+    /// for the new address: see [`BrowserHandle::navigate_fresh`].
+    FreshNavigate(Url),
     Back,
     Forward,
     Reload,
+    /// See [`BrowserHandle::reload_fresh`].
+    FreshReload,
     Stop,
     Hibernate,
     Restore,
@@ -676,6 +681,20 @@ impl BrowserHandle {
 
     pub fn reload(&self) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Reload)
+    }
+
+    /// Reloads a page an agent ran scripts in, forgetting the service
+    /// workers its origin has, which would outlive them, and loading past
+    /// the cache. Servo, which runs no agent's page, just reloads.
+    pub fn reload_fresh(&self) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::FreshReload)
+    }
+
+    /// Goes to `url` from a page an agent ran scripts in, forgetting the
+    /// service workers `url`'s origin has first, as
+    /// [`BrowserHandle::reload_fresh`] does.
+    pub fn navigate_fresh(&self, url: Url) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::FreshNavigate(url))
     }
 
     pub fn stop(&self) -> Result<(), BrowserError> {

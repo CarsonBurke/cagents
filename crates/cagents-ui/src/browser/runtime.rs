@@ -648,10 +648,10 @@ impl Card {
             Command::WakeCoalesced => {
                 return self.apply_coalesced(self.mailbox.drain_coalesced());
             }
-            Command::Navigate(url) => self.navigate(url),
+            Command::Navigate(url) | Command::FreshNavigate(url) => self.navigate(url),
             Command::Back => self.traverse(-1),
             Command::Forward => self.traverse(1),
-            Command::Reload => {
+            Command::Reload | Command::FreshReload => {
                 if let Some(session) = &self.session {
                     session.webview.reload();
                 }

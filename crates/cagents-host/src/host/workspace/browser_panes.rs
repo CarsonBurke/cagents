@@ -570,22 +570,31 @@ fn locate(model: &WorkspaceModel, matches: impl Fn(&Pane) -> bool) -> Option<(&V
     })
 }
 
-/// `owner`'s pane as `model` shows it, if it is still open.
+/// `owner`'s pane as `model` shows it, if it is still open. What a pane the
+/// person has shows is left out: see [`BrowserPane::url`].
 fn describe(model: &WorkspaceModel, owner: &Owner) -> Option<BrowserPane> {
     let (view, index) = locate(model, |pane| pane.id == owner.pane)?;
     let pane = &view.panes[index];
     let CardKind::Browser(session) = &pane.kind else {
         return None;
     };
+    let agents = owner.agent.control == BrowserControl::Agent;
     Some(BrowserPane {
         pane: pane.id,
         browser: owner.agent.browser,
         scope: view.scope.clone(),
-        url: session.current_url.clone(),
-        title: pane
-            .user_title
-            .clone()
-            .unwrap_or_else(|| pane.title.clone()),
+        url: if agents {
+            session.current_url.clone()
+        } else {
+            BLANK_PAGE.parse().expect("the blank page is a URL")
+        },
+        title: if agents {
+            pane.user_title
+                .clone()
+                .unwrap_or_else(|| pane.title.clone())
+        } else {
+            String::new()
+        },
         control: owner.agent.control,
         owner: owner.agent.name.clone(),
         lineage: owner.agent.lineage,

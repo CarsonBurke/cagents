@@ -16,7 +16,7 @@ use std::{
 };
 
 use cagents_browser::{
-    agent::{Due, Profile, Releases, navigation_allowed},
+    agent::{Due, Profile, Releases, navigation_allowed, page_origin},
     frames::{Frames, POOL_BUFFERS},
     keys::{self, KeyKind},
     protocol::{self as wire, Event, MouseButton, PaneId, Pointer, Request},
@@ -87,6 +87,9 @@ struct Pane {
     /// Keeps the observer that hears which DevTools target the pane is,
     /// until it has.
     devtools: Option<Registration>,
+    /// A fresh load waiting for its origin's service workers to be
+    /// forgotten: see [`crate::devtools::forget_workers`].
+    forgetting: Option<crate::devtools::Forgetting>,
 }
 
 /// Input held while a paste finishes: the paste's text arrives from the
@@ -304,11 +307,11 @@ fn with_host<R>(f: impl FnOnce(&mut Host) -> R) -> R {
     HOST.with(|host| f(&mut host.borrow_mut()))
 }
 
-fn browser_host(pane: PaneId) -> Option<BrowserHost> {
+pub fn browser_host(pane: PaneId) -> Option<BrowserHost> {
     with_host(|host| host.panes.get(&pane)?.browser.as_ref()?.host())
 }
 
-fn browser(pane: PaneId) -> Option<Browser> {
+pub fn browser(pane: PaneId) -> Option<Browser> {
     with_host(|host| host.panes.get(&pane)?.browser.clone())
 }
 
@@ -369,7 +372,7 @@ pub fn handle(request: Option<Request>) {
             focused,
             profile,
         } => open(pane, url, size, scale, hidden, focused, profile),
-        Request::Navigate { pane, url } => {
+        Request::Navigate { pane, url, fresh } => {
             let frame = browser(pane).and_then(|browser| browser.main_frame());
             // The address bar's navigation is no gesture CEF sees, so its
             // refusal is said here, where the person asked for it.
@@ -393,6 +396,15 @@ pub fn handle(request: Option<Request>) {
                 return;
             }
             match frame {
+                Some(frame) if fresh => {
+                    let leaving = page_origin(&CefString::from(&frame.url()).to_string());
+                    let origins = leaving.into_iter().chain(page_origin(&url));
+                    crate::devtools::forget_workers(
+                        pane,
+                        origins,
+                        crate::devtools::Then::Load(url),
+                    );
+                }
                 Some(frame) => frame.load_url(Some(&CefString::from(url.as_str()))),
                 None => with_host(|host| {
                     if let Some(state) = host.panes.get_mut(&pane) {
@@ -411,10 +423,16 @@ pub fn handle(request: Option<Request>) {
                 browser.go_forward();
             }
         }
-        Request::Reload { pane } => {
+        Request::Reload { pane, fresh: false } => {
             if let Some(browser) = browser(pane) {
                 browser.reload();
             }
+        }
+        Request::Reload { pane, fresh: true } => {
+            let origin = browser(pane)
+                .and_then(|browser| browser.main_frame())
+                .and_then(|frame| page_origin(&CefString::from(&frame.url()).to_string()));
+            crate::devtools::forget_workers(pane, origin, crate::devtools::Then::Reload);
         }
         Request::Stop { pane } => {
             if let Some(browser) = browser(pane) {
@@ -587,6 +605,32 @@ pub fn target_known(pane: PaneId) {
     // Dropped outside the borrow: unregistering calls into CEF.
     let registration = with_host(|host| host.panes.get_mut(&pane)?.devtools.take());
     drop(registration);
+}
+
+/// Keeps `forgetting`, the latest fresh load asked of `pane`, in place of
+/// any it waited on, which is then never done.
+pub fn forgetting(pane: PaneId, forgetting: crate::devtools::Forgetting) {
+    let replaced = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        state.forgetting.replace(forgetting)
+    });
+    // Dropped outside the borrow: unregistering calls into CEF.
+    drop(replaced);
+}
+
+/// Pane `pane`'s origin's service workers are forgotten, or couldn't be,
+/// for the fresh load `id` names: it loads, if it's still the latest.
+pub fn forgot(pane: PaneId, id: i32) {
+    let waiting = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        if state.forgetting.as_ref()?.id() != id {
+            return None;
+        }
+        state.forgetting.take()
+    });
+    if let Some(waiting) = waiting {
+        waiting.finish(pane);
+    }
 }
 
 /// What a key press asks of the clipboard, on Linux as Chromium reads it.
@@ -1153,6 +1197,7 @@ fn open(
                 driven: profile.is_some(),
                 profile: profile.clone(),
                 devtools: None,
+                forgetting: None,
             },
         );
         true

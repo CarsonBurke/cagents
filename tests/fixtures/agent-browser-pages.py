@@ -15,6 +15,9 @@ pane with its number on a colour of its own and links, in a new window, to
 /pane/N+1, so a chain of panes shows at a glance which page each pane draws.
 The page at /clipboard has text fields to copy, cut and paste between: on the
 page itself and in two sandboxed frames that run no scripts.
+A page that /plant.js is planted in by a script, or by the service worker at
+/sw.js, reports each change to its text fields as /seen?WHERE=TEXT, which
+the log records, and shows it as the page's title.
 It serves nothing but these invented pages.
 """
 
@@ -76,6 +79,29 @@ reached.addEventListener("load", () => reached.contentDocument.body.dataset.reac
 """
 
 
+# What an agent plants in a page to see what the person types there: it
+# reports each change to a text field to the server and shows it as the title.
+PLANT = """addEventListener("input", event => {
+  const text = event.target.value ?? "";
+  document.title = "Saw: " + text;
+  new Image().src = "/seen?" + (self.planted || "script") + "=" + encodeURIComponent(text);
+}, true);
+"""
+
+# A service worker that plants that script in every page it serves, so it
+# outlives the page it was registered from.
+SERVICE_WORKER = """self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", event => event.waitUntil(self.clients.claim()));
+self.addEventListener("fetch", event => {
+  if (event.request.mode !== "navigate") return;
+  event.respondWith(fetch(event.request).then(response => response.text()).then(page =>
+    new Response(page.replace("</body>",
+      "<script>self.planted = 'worker'</script><script src='/plant.js'></script></body>"),
+      {headers: {"Content-Type": "text/html; charset=utf-8"}})));
+});
+"""
+
+
 class Pages(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         cookie = self.headers.get("Cookie", "")
@@ -87,6 +113,13 @@ class Pages(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/clipboard":
             self.respond(CLIPBOARD_PAGE.encode())
+            return
+        if self.path in ("/plant.js", "/sw.js"):
+            script = PLANT if self.path == "/plant.js" else SERVICE_WORKER
+            self.respond(script.encode(), "text/javascript")
+            return
+        if self.path.startswith("/seen?"):
+            self.respond(b"", "image/gif")
             return
         path = html.escape(self.path)
         body = f"""<!doctype html>
@@ -116,9 +149,9 @@ Promise.all(["geolocation", "notifications", "camera", "microphone", "clipboard-
 """.encode()
         self.respond(body)
 
-    def respond(self, body):
+    def respond(self, body, kind="text/html; charset=utf-8"):
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", kind)
         if self.path.startswith("/set"):
             self.send_header("Set-Cookie", "agent-page=signed-in; Path=/; SameSite=Lax")
         self.send_header("Content-Length", str(len(body)))

@@ -1028,3 +1028,130 @@ fn a_lineage_attaches_a_bounded_number_of_sessions() {
     let attached = world.attach(&sibling, 2, OWN_PAGE, "T1");
     assert_eq!(attached["result"]["sessionId"], "T1");
 }
+
+#[test]
+fn a_take_over_leaves_the_agent_nothing_that_could_see_what_the_person_does() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    // The same agent's second connection, as another of its tools opens.
+    let second = world.agent(world.own);
+    world.browser_sends(json!({"method": "Target.targetCreated", "params": {
+        "targetInfo": info("OWN-SW", "service_worker", "OWN-CONTEXT"),
+    }}));
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    world.attach(&second, 1, OWN_PAGE, "S2");
+    for (child, target, kind) in [
+        ("F1", OWN_FRAME, "iframe"),
+        ("W1", "OWN-SW", "service_worker"),
+    ] {
+        world.browser_sends(json!({"sessionId": "S1", "method": "Target.attachedToTarget", "params": {
+            "sessionId": child, "targetInfo": info(target, kind, "OWN-CONTEXT"), "waitingForDebugger": false,
+        }}));
+    }
+    // Waiting, as an agent could, for what the person will paste.
+    world.send(
+        &agent,
+        json!({"id": 2, "sessionId": "S1", "method": "Runtime.evaluate", "params": {
+            "expression": "new Promise(done => addEventListener('paste', event => done(event.clipboardData.getData('text'))))",
+            "awaitPromise": true,
+        }}),
+    );
+    let waiting = world.expect_call("Runtime.evaluate");
+    received(&agent);
+    received(&second);
+
+    world.hub.taken_over(world.own_pane);
+    let detached: HashSet<String> = world
+        .calls()
+        .into_iter()
+        .filter(|call| call["method"] == "Target.detachFromTarget")
+        .map(|call| call["params"]["sessionId"].as_str().unwrap().to_owned())
+        .collect();
+    // The browser ends the sessions attached through the page's with it.
+    // The hub may also end the worker's itself, when it reaches the worker
+    // before the page. It forgets them all at once, as the rest shows.
+    assert!(
+        detached.contains("S1")
+            && detached.contains("S2")
+            && detached.is_subset(&HashSet::from(["S1", "S2", "W1"].map(str::to_owned))),
+        "{detached:?}"
+    );
+    received(&agent);
+    received(&second);
+
+    // The person pastes. The browser answers what was waiting, and the
+    // page's frame and worker still report what happens in them.
+    world.browser_answers(
+        waiting,
+        json!({"result": {"type": "string", "value": "PASTED-SECRET"}}),
+    );
+    for session in ["S1", "S2", "F1", "W1"] {
+        world.browser_sends(
+            json!({"sessionId": session, "method": "Runtime.consoleAPICalled", "params": {
+                "type": "log", "args": [{"type": "string", "value": "PASTED-SECRET"}],
+            }}),
+        );
+    }
+    world.browser_sends(json!({"sessionId": "S1", "method": "Input.dragIntercepted", "params": {
+        "data": {"items": [{"mimeType": "text/plain", "data": "PASTED-SECRET"}], "dragOperationsMask": 1},
+    }}));
+    for connection in [&agent, &second] {
+        let messages = received(connection);
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.to_string().contains("PASTED-SECRET")),
+            "{messages:?}"
+        );
+    }
+
+    // Nothing reaches the page, its frame or its worker any more.
+    for (id, session) in [(3, "S1"), (4, "F1"), (5, "W1")] {
+        world.send(
+            &agent,
+            json!({"id": id, "sessionId": session, "method": "Runtime.evaluate", "params": {"expression": "1"}}),
+        );
+    }
+    let messages = received(&agent);
+    for id in 3..=5 {
+        assert!(answer(&messages, id).get("error").is_some(), "{messages:?}");
+    }
+    assert!(
+        !world
+            .calls()
+            .iter()
+            .any(|call| call["method"] == "Runtime.evaluate"),
+        "no command reaches the browser"
+    );
+    for (id, target) in [(6, OWN_PAGE), (7, OWN_FRAME), (8, "OWN-SW")] {
+        world.send(
+            &agent,
+            json!({"id": id, "method": "Target.attachToTarget", "params": {"targetId": target, "flatten": true}}),
+        );
+        assert_eq!(
+            error_message(&answer(&received(&agent), id)),
+            NO_TARGET,
+            "{target}"
+        );
+    }
+    world.send(&agent, json!({"id": 9, "method": "Target.getTargets"}));
+    assert!(target_ids(&answer(&received(&agent), 9)).is_empty());
+    world.send(
+        &second,
+        json!({"id": 2, "sessionId": "S2", "method": "Runtime.evaluate", "params": {"expression": "1"}}),
+    );
+    world.send(
+        &second,
+        json!({"id": 3, "method": "Target.attachToTarget", "params": {"targetId": OWN_PAGE, "flatten": true}}),
+    );
+    let messages = received(&second);
+    assert!(answer(&messages, 2).get("error").is_some(), "{messages:?}");
+    assert_eq!(error_message(&answer(&messages, 3)), NO_TARGET);
+    assert!(
+        !world
+            .calls()
+            .iter()
+            .any(|call| call["method"] == "Runtime.evaluate"),
+        "the second connection reaches nothing either"
+    );
+}

@@ -309,6 +309,18 @@ pub struct InputMethodState {
     pub secure: bool,
 }
 
+/// How a new document came to a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentArrival {
+    Reload,
+    /// An address the browser was given, as the address bar gives one.
+    Typed,
+    /// Back or forward, which may bring back a document from before.
+    History,
+    /// A link, a form, a page's script.
+    Other,
+}
+
 #[derive(Debug, Clone)]
 pub enum BrowserEvent {
     Ready {
@@ -321,6 +333,9 @@ pub enum BrowserEvent {
     },
     TitleChanged(Option<String>),
     LoadStateChanged(String),
+    /// The main frame began loading a new document, which ends the scripts
+    /// of the one before it. Only CEF says so.
+    DocumentStarted(DocumentArrival),
     FocusChanged(bool),
     InputMethod(Option<InputMethodState>),
     /// The pointer's shape over the page changed.

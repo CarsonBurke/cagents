@@ -392,9 +392,21 @@ no input method, and refuses file choosers, permission prompts and clipboard
 writes. When the person takes it over, every agent session on it is
 detached at once, commands sent on those sessions answer "Session with given
 id not found: the person took over this page", and the page shows again
-once it is handed back. A pane taken over stays in the
-agent's profile, and scripts its page already runs keep running, so the
-person should not sign in to their own accounts in it. When the lineage
+once it is handed back. While the person has a pane, or after its agent
+has ended, `cagents browser list` reports it as `about:blank` with no title,
+so the agent cannot read what the page shows.
+
+A pane taken over stays in the agent's profile: there, the person is
+signed in to the agent's browser profile, not to their own, and should not
+sign in to their own accounts. Scripts the agent ran on the page keep
+running after the take-over, so the pane warns that they could see what the
+person types until the page is loaded anew. Its Reload page button, a
+reload, or an address typed in its address bar loads it anew, first
+removing the service workers of the page's origin, and of the address's,
+and bypassing or emptying the profile's cache. A link click keeps the
+warning, as does a reload the browser never starts. Going back or forward
+warns again, since it can bring back a page the agent's code still runs in,
+and so does a popup opened beside a page that warns. When the lineage
 ends, its unused endpoint URLs stop working and its connections close, as do
 a session's within a second of the person limiting its approvals.
 
