@@ -3188,6 +3188,7 @@ fn automatic_handoff(fail_publication: bool) {
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![
                     Event::Ready(true),
@@ -3279,6 +3280,7 @@ done
         suppress_current_notification: false,
         notification_preview: None,
         compaction: None,
+        history_append: None,
         writes: vec![json!({"ready": true})],
         events: vec![
             Event::Ready(true),
@@ -3622,6 +3624,7 @@ fn account_recovery_requires_provider_confirmation_not_the_resume_hint() {
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: vec![json!({"id":"saved-conversation"})],
                 events: Vec::new(),
             })
@@ -3631,6 +3634,7 @@ fn account_recovery_requires_provider_confirmation_not_the_resume_hint() {
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![Event::Session {
                     id: value["id"].as_str().unwrap().to_owned(),
@@ -3714,6 +3718,7 @@ impl Adapter for ActiveFixture {
             suppress_current_notification: false,
             notification_preview: None,
             compaction: None,
+            history_append: None,
             writes: Vec::new(),
             events: if matches!(command, Command::Interrupt) {
                 vec![Event::Status {
@@ -3821,6 +3826,7 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
         suppress_current_notification: false,
         notification_preview: None,
         compaction: None,
+        history_append: None,
         writes: Vec::new(),
         events: vec![Event::Status {
             busy: true,
@@ -4016,6 +4022,7 @@ impl Adapter for Echo {
             suppress_current_notification: false,
             notification_preview: None,
             compaction: None,
+            history_append: None,
             writes: vec![json!({"tick": true})],
             events: Vec::new(),
         })
@@ -4026,6 +4033,7 @@ impl Adapter for Echo {
             suppress_current_notification: false,
             notification_preview: None,
             compaction: None,
+            history_append: None,
             writes: Vec::new(),
             events: vec![Event::Waiting(self.0)],
         })
@@ -4102,6 +4110,7 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: vec![json!({"interrupt": true})],
                 events: Vec::new(),
             })
@@ -4111,6 +4120,7 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![if value.get("ready").is_some() {
                     Event::Session {
@@ -4322,6 +4332,7 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: vec![json!({"tick": true})],
                 events: Vec::new(),
             })
@@ -4331,6 +4342,7 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
                 suppress_current_notification: false,
                 notification_preview: None,
                 compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![Event::AgentAddress(chat::AgentAddress {
                     address: "a1892b93e88999a7d".into(),
