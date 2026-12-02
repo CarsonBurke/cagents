@@ -279,6 +279,14 @@ def seed_live_review(fixture, project, config, oids, entries, viewed=()):
          "viewerViewedState": "VIEWED" if os.fsdecode(bytes(entry["path"])) in viewed else "UNVIEWED"}
         for entry in entries
     ]
+    seed["fixtureReviewComments"] = [{
+        "id": "IC_fixture57",
+        "author": {"login": "fixture-reviewer"},
+        "body": "Please keep the locale in the cache key.",
+        "createdAt": seed["updatedAt"],
+        "url": seed["url"] + "#issuecomment-57",
+        "viewerDidAuthor": False,
+    }]
     seed["additions"] = sum(entry["added_lines"] for entry in entries)
     seed["deletions"] = sum(entry["removed_lines"] for entry in entries)
     seed["changedFiles"] = len(entries)

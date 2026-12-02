@@ -306,7 +306,7 @@ impl State {
                 let result = tokio::task::spawn_blocking(move || {
                     api.conversation(&key, &cancellation)
                         .map(Arc::new)
-                        .map_err(|e| e.to_string())
+                        .map_err(|error| error.reported_detail())
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -2043,6 +2043,47 @@ pub(crate) mod tests {
     use super::*;
     use crate::github::ReviewDiffSide;
     use crate::pull_request_review::test_support::{entry, loaded, target};
+
+    #[tokio::test]
+    async fn discussion_load_reports_the_redacted_github_error_detail() {
+        use crate::github::GitHubService;
+        use crate::repository::{CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput};
+        use cosmic::iced::futures::StreamExt;
+
+        struct FailingGitHub;
+
+        impl ProcessExecutor for FailingGitHub {
+            fn execute(
+                &self,
+                _command: &CommandSpec,
+                _cancellation: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                Ok(ProcessOutput {
+                    exit_code: Some(1),
+                    signal: None,
+                    success: false,
+                    stdout: vec![],
+                    stderr: b"gh: Could not resolve host: api.github.com (gho_fixturecredential)\nextra detail\n"
+                        .to_vec(),
+                })
+            }
+        }
+
+        let mut state = ready();
+        state.api = Arc::new(GitHubService::new("gh", Arc::new(FailingGitHub)));
+        let mut stream = iced::runtime::task::into_stream(state.load_discussion()).unwrap();
+        let Some(iced::runtime::Action::Output(action)) = stream.next().await else {
+            panic!("discussion load must produce an action");
+        };
+        drop(state.update_inner(action));
+
+        assert_eq!(
+            state.notice.as_deref(),
+            Some(
+                "Could not load review discussion. gh: Could not resolve host: api.github.com ([redacted])"
+            ),
+        );
+    }
 
     fn anchor() -> Anchor {
         Anchor {
