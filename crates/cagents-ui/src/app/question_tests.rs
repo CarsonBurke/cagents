@@ -865,10 +865,12 @@ fn escape_in_another_pane_leaves_a_pane_question_asked() {
 #[test]
 fn a_popup_in_front_takes_escape_before_the_pane_question() {
     let Opened { mut app, _keep, .. } = open(Question::RemoveAutomation);
-    app.device_ui.menu_open = true;
+    app.settings.show_status_bar = true;
+    drop(app.update_device(super::device_ui::Action::Menu(true)));
+    assert!(app.device_menu_open());
     let task = app.update(escape());
     deliver(&mut app, task);
-    assert!(!app.device_ui.menu_open, "the first Escape closes the menu");
+    assert!(!app.device_menu_open(), "the first Escape closes the menu");
     assert_eq!(
         asked(automation_pane(&app)),
         Some(Question::RemoveAutomation),

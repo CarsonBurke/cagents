@@ -27,6 +27,11 @@ const FACT_LABEL_WIDTH: f32 = 60.0;
 /// The QR code's side, quiet zone included.
 const CODE_SIZE: f32 = 232.0;
 
+/// The popover body's width.
+pub(super) fn phone_popover_width() -> f32 {
+    crate::ui_controls::scrolling_width(WIDTH) + 2.0 * space::S
+}
+
 fn scroll_id() -> widget::Id {
     widget::Id::new("phone-popover-scroll")
 }
@@ -36,10 +41,8 @@ pub(super) const CONTROL_ID: &str = "phone.control";
 
 #[derive(Debug, Clone)]
 pub enum Action {
+    /// Opens or closes the popover, a chrome popup.
     Menu(bool),
-    /// Escape closed the popover: focus goes back to `opener`, unless the
-    /// popover opened by itself and never had the keyboard.
-    Dismiss(widget::Id),
     Tick,
     ConnectionsObserved {
         generation: u64,
@@ -77,10 +80,10 @@ struct Pairing {
 
 #[derive(Default)]
 pub(super) struct State {
-    pub open: bool,
-    /// Whether the popover opened by itself, for a pairing that arrived,
-    /// and so never took the keyboard from anywhere.
-    opened_itself: bool,
+    /// Whether the popover was open when last reconciled, so that its
+    /// closing, by whichever way it closed, puts away what it showed: see
+    /// [`Cagents::reconcile_phone_popover`].
+    showing: bool,
     connected: usize,
     connection_generation: u64,
     status: Option<host::Status>,
@@ -130,10 +133,16 @@ fn blocking<T: Send + 'static>(
 
 impl Cagents {
     fn watches_closed_phone_connections(&self) -> bool {
-        self.settings.show_status_bar && !self.phone_ui.open && !self.phone_ui.probing
+        self.settings.show_status_bar && !self.phone_popover_open() && !self.phone_ui.probing
+    }
+
+    /// Whether the status bar's phone popover is open.
+    pub(super) fn phone_popover_open(&self) -> bool {
+        self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Phone)
     }
 
     pub(super) fn phone_subscription(&self) -> Subscription<Message> {
+        let open = self.phone_popover_open();
         let state = &self.phone_ui;
         // The observer publishes only changes to the count. A detailed
         // probe owns the badge while the popover is open.
@@ -146,7 +155,7 @@ impl Cagents {
         } else {
             Subscription::none()
         };
-        let tick = if state.open || state.pairing.is_some() {
+        let tick = if open || state.pairing.is_some() {
             iced::time::every(Duration::from_secs(1)).map(|_| Message::Phone(Action::Tick))
         } else {
             Subscription::none()
@@ -155,12 +164,13 @@ impl Cagents {
     }
 
     fn phone_probe(&mut self, force: bool) -> Task<Message> {
+        let open = self.phone_popover_open();
         let state = &mut self.phone_ui;
         let due = |at: Option<Instant>, every: Duration| at.is_none_or(|at| at.elapsed() >= every);
-        if state.probing || !(force || (state.open && due(state.probed_at, OPEN_PROBE))) {
+        if state.probing || !(force || (open && due(state.probed_at, OPEN_PROBE))) {
             return Task::none();
         }
-        let network = state.open && (force || due(state.network_at, NETWORK_PROBE));
+        let network = open && (force || due(state.network_at, NETWORK_PROBE));
         state.probing = true;
         // The tracker may already have queued a reading from the closed
         // watch. Fence it even if the popover closes and this probe completes
@@ -183,42 +193,18 @@ impl Cagents {
 
     pub(super) fn update_phone(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::Dismiss(opener) => {
-                let returns = self.phone_ui.open && !self.phone_ui.opened_itself;
-                let task = self.update_phone(Action::Menu(false));
-                if !returns {
-                    return task;
-                }
-                Task::batch([
-                    task,
-                    crate::ui_controls::return_focus(opener).map(cosmic::Action::App),
-                ])
-            }
             Action::Menu(open) => {
-                let open = open && self.settings.show_status_bar && !self.modal_is_open();
-                self.phone_ui.open = open;
-                self.phone_ui.opened_itself = false;
-                if open {
-                    self.device_ui.menu_open = false;
+                if open && self.settings.show_status_bar && !self.modal_is_open() {
                     self.dismiss_chat_picker();
-                    return self.phone_probe(true);
+                    // What a popover closed elsewhere showed is put away
+                    // before it opens again.
+                    self.reconcile_phone_popover();
+                    let opened = self.open_chrome_popup(chrome_ui::Popup::Phone);
+                    self.reconcile_phone_popover();
+                    return Task::batch([opened, self.phone_probe(true)]);
                 }
-                self.phone_ui.removing = None;
-                // The next opening shows details again only if they matter.
-                self.phone_ui.details = None;
-                if self
-                    .phone_ui
-                    .pairing
-                    .as_ref()
-                    .is_some_and(|pairing| pairing.ending && !self.phone_ui.busy)
-                {
-                    // Its code can't be used any more; nothing is left to show.
-                    self.phone_ui.pairing = None;
-                }
-                if self.phone_ui.pairing.is_none() {
-                    self.phone_ui.notice = None;
-                    self.phone_ui.joining = None;
-                }
+                self.chrome_ui.close_popup(chrome_ui::Popup::Phone);
+                self.reconcile_phone_popover();
                 Task::none()
             }
             Action::Tick => {
@@ -251,6 +237,9 @@ impl Cagents {
                 state.probed_at = Some(Instant::now());
                 state.connected = status.connections.len();
                 let previous = state.status.take();
+                // The popover opened on "Checking…", which has nothing to
+                // focus: the keyboard goes to what it shows now.
+                let first_shown = previous.is_none();
                 let network = status
                     .network
                     .clone()
@@ -262,6 +251,15 @@ impl Cagents {
                     state.joining = None;
                 }
                 state.status = Some(host::Status { network, ..*status });
+                if first_shown && self.phone_popover_open() && !self.chrome_ui.popup_opened_itself()
+                {
+                    return crate::ui_controls::focus_within(
+                        chrome_ui::Popup::Phone
+                            .focus_scope()
+                            .expect("the phone popover has a scope"),
+                        crate::ui_controls::FocusStep::First,
+                    );
+                }
                 Task::none()
             }
             Action::Pair => {
@@ -353,16 +351,20 @@ impl Cagents {
                         Err,
                     ));
                 }
-                if over && !self.phone_ui.open {
+                if over && !self.phone_popover_open() {
                     // Nobody is looking: put it away, rather than leave the
                     // status bar saying a phone is pairing.
                     self.phone_ui.pairing = None;
                 }
-                if arrived && !self.phone_ui.open {
-                    // The person is looking at the phone; bring the question
-                    // to them.
-                    tasks.push(self.update_phone(Action::Menu(true)));
-                    self.phone_ui.opened_itself = self.phone_ui.open;
+                // The person is looking at the phone; bring the question to
+                // them, without taking the keyboard from wherever they are.
+                if arrived
+                    && !self.phone_popover_open()
+                    && self.settings.show_status_bar
+                    && self.open_chrome_popup_by_itself(chrome_ui::Popup::Phone)
+                {
+                    self.reconcile_phone_popover();
+                    tasks.push(self.phone_probe(true));
                 }
                 Task::batch(tasks)
             }
@@ -501,10 +503,37 @@ impl Cagents {
         }
     }
 
+    /// Puts away what the popover showed once it has closed, however it
+    /// closed: by its control, Escape, a press elsewhere, another popup
+    /// opening in its place, or its surface going.
+    pub(super) fn reconcile_phone_popover(&mut self) {
+        let open = self.phone_popover_open();
+        let was_open = std::mem::replace(&mut self.phone_ui.showing, open);
+        if !was_open || open {
+            return;
+        }
+        self.phone_ui.removing = None;
+        // The next opening shows details again only if they matter.
+        self.phone_ui.details = None;
+        if self
+            .phone_ui
+            .pairing
+            .as_ref()
+            .is_some_and(|pairing| pairing.ending && !self.phone_ui.busy)
+        {
+            // Its code can't be used any more; nothing is left to show.
+            self.phone_ui.pairing = None;
+        }
+        if self.phone_ui.pairing.is_none() {
+            self.phone_ui.notice = None;
+            self.phone_ui.joining = None;
+        }
+    }
+
     /// The status bar's phone control, with its popover.
     pub(super) fn phone_status_control(&self) -> Element<'_, Message> {
         let state = &self.phone_ui;
-        let open = state.open && !self.modal_is_open();
+        let open = self.phone_popover_open() && !self.modal_is_open();
         let connected = state.connected;
         let (label, tone) = if state.pairing.is_some() {
             (
@@ -527,41 +556,31 @@ impl Cagents {
             .compact()
             .id(widget::Id::new(CONTROL_ID))
             .selected(open)
-            .on_press(Message::Phone(Action::Menu(!open)));
+            // A popover that opened by itself is the reader's once they
+            // press its control: it takes the keyboard, rather than closing.
+            .on_press(Message::Phone(Action::Menu(
+                !open || self.chrome_ui.popup_opened_itself(),
+            )));
         if let Some(tone) = tone {
             control = control.tone(design::Tone::Themed(tone));
         }
+        self.chrome_popover(chrome_ui::Popup::Phone, control, open)
+    }
+
+    /// The popover's scrolling body, as wide as its content, at most as
+    /// tall as the window leaves room for above the status bar.
+    pub(super) fn phone_popover_body(&self) -> Element<'_, Message> {
         let max_height =
             (self.window_height - super::account_ui::STATUS_BAR_HEIGHT - 2.0 * space::XL)
                 .max(160.0);
-        crate::ui_controls::scrolling_popover(
-            control,
-            open.then(|| {
-                widget::container(crate::ui_controls::popover_scroll(
-                    self.phone_popover(),
-                    scroll_id(),
-                    max_height,
-                    space::S,
-                ))
-                .width(crate::ui_controls::scrolling_width(WIDTH) + 2.0 * space::S)
-                .into()
-            }),
-            widget::popover::Position::Top,
-            {
-                let close = crate::ui_controls::Close::new(
-                    Message::Phone(Action::Menu(false)),
-                    widget::Id::new(CONTROL_ID),
-                    |opener| Message::Phone(Action::Dismiss(opener)),
-                );
-                // Opened by itself, it never took the keyboard: Escape is
-                // still for wherever the reader is, such as a terminal.
-                if self.phone_ui.opened_itself {
-                    close.only_from_inside()
-                } else {
-                    close
-                }
-            },
-        )
+        widget::container(crate::ui_controls::popover_scroll(
+            self.phone_popover(),
+            scroll_id(),
+            max_height,
+            space::S,
+        ))
+        .width(phone_popover_width())
+        .into()
     }
 
     fn phone_popover(&self) -> Element<'_, Message> {
@@ -1177,11 +1196,17 @@ mod tests {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let control = widget::Id::new(CONTROL_ID);
         for opened_itself in [false, true] {
-            drop(app.update_phone(Action::Menu(true)));
-            assert!(app.phone_ui.open);
-            app.phone_ui.opened_itself = opened_itself;
-            let task = app.update_phone(Action::Dismiss(control.clone()));
-            assert!(!app.phone_ui.open);
+            if opened_itself {
+                assert!(app.open_chrome_popup_by_itself(chrome_ui::Popup::Phone));
+            } else {
+                drop(app.update_phone(Action::Menu(true)));
+            }
+            assert!(app.phone_popover_open());
+            let Message::ChromeUi(dismiss) = chrome_ui::Popup::Phone.close().dismiss() else {
+                unreachable!("a chrome popup dismisses through the chrome");
+            };
+            let task = app.update_chrome(dismiss);
+            assert!(!app.phone_popover_open());
             assert_eq!(
                 task_focuses(task, &control),
                 (!opened_itself, opened_itself),
@@ -1191,5 +1216,93 @@ mod tests {
         drop(app.update_phone(Action::Menu(true)));
         let task = app.update_phone(Action::Menu(false));
         assert_eq!(task_focuses(task, &control), (false, true), "outside");
+    }
+
+    /// A popover that opened by itself leaves the keyboard with the reader:
+    /// the panes still take keys, and Escape and Tab aren't its own.
+    #[test]
+    fn a_popover_that_opened_itself_leaves_the_keyboard_where_it_was() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        assert!(app.open_chrome_popup_by_itself(chrome_ui::Popup::Phone));
+        assert!(app.phone_popover_open());
+        assert!(!app.chrome_ui.is_open(), "the panes keep their keys");
+        let escape = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        };
+        assert!(app.chrome_key_event(&escape).is_none());
+        assert!(app.phone_popover_open(), "Escape is the reader's");
+        // Another popup the reader opens takes its place, keyboard and all.
+        drop(app.update_chrome(chrome_ui::Action::ToggleNotices));
+        assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+        assert!(app.chrome_ui.is_open());
+        // Nor does it open over a popup the reader is in.
+        assert!(!app.open_chrome_popup_by_itself(chrome_ui::Popup::Phone));
+    }
+
+    /// Pressing the control of a popover that opened by itself makes it the
+    /// reader's, rather than closing it: it takes the keyboard, and its
+    /// first control is focused once the first status replaces "Checking…".
+    #[test]
+    fn pressing_the_control_adopts_a_popover_that_opened_itself() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        let probed = |app: &mut Cagents| {
+            app.phone_ui.status = None;
+            app.update_phone(Action::Probed(Box::new(host::Status {
+                phones: Ok(Vec::new()),
+                unwritable: None,
+                connections: Vec::new(),
+                network: None,
+            })))
+        };
+        assert!(app.open_chrome_popup_by_itself(chrome_ui::Popup::Phone));
+        assert_eq!(probed(&mut app).units(), 0, "the keyboard isn't its own");
+        drop(app.update_phone(Action::Menu(true)));
+        assert!(app.phone_popover_open());
+        assert!(!app.chrome_ui.popup_opened_itself());
+        assert!(app.chrome_ui.is_open(), "it holds the keyboard now");
+        assert!(probed(&mut app).units() > 0, "its first control is focused");
+    }
+
+    /// A pairing doesn't open its popover over the chat picker the reader
+    /// is choosing in, nor close the picker.
+    #[test]
+    fn a_popover_that_would_open_itself_leaves_the_chat_picker_alone() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        drop(app.new_native_chat(
+            crate::agent::Provider::Codex,
+            Some(std::path::PathBuf::from("/unused")),
+        ));
+        drop(app.update(Message::RunCommand(
+            workspace_widget::GlobalShortcut::ChatPermissions,
+        )));
+        assert!(app.chat_picker_owns_keyboard());
+        assert!(!app.open_chrome_popup_by_itself(chrome_ui::Popup::Phone));
+        assert!(app.chat_picker_owns_keyboard());
+        assert!(!app.phone_popover_open());
+        app.dismiss_chat_picker();
+        assert!(app.open_chrome_popup_by_itself(chrome_ui::Popup::Phone));
+    }
+
+    /// Closing the popover any way, here by another popup opening in its
+    /// place, puts away the removal it was asking about.
+    #[test]
+    fn closing_the_popover_any_way_puts_away_what_it_showed() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.update_phone(Action::Menu(true)));
+        app.phone_ui.removing = Some("SHA256:phone".into());
+        app.phone_ui.details = Some(true);
+        drop(app.update_chrome(chrome_ui::Action::ToggleNewTab));
+        app.reconcile_phone_popover();
+        assert!(!app.phone_popover_open());
+        assert_eq!(app.phone_ui.removing, None);
+        assert_eq!(app.phone_ui.details, None);
     }
 }

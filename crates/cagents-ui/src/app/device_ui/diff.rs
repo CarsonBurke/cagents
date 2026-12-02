@@ -240,7 +240,7 @@ impl Cagents {
         area: Option<ChangeArea>,
     ) -> Task<Message> {
         self.device_ui.open = true;
-        self.device_ui.menu_open = false;
+        self.chrome_ui.close_popup(chrome_ui::Popup::Device);
         self.device_ui.configure = false;
         self.device_ui.choosing = false;
         self.device_ui.notice = None;

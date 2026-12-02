@@ -10014,7 +10014,9 @@ impl Cagents {
                 .or_else(|| permission_controls.first().cloned()),
             _ => None,
         };
-        self.device_ui.menu_open = false;
+        // The picker takes the place of a status bar popover.
+        self.chrome_ui.close_popup(chrome_ui::Popup::Device);
+        self.chrome_ui.close_popup(chrome_ui::Popup::Phone);
         let keyboard = self.card_keyboard_focus(card);
         let task = self.handle_chat_ui(action);
         if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -11941,6 +11943,22 @@ impl Cagents {
             runtime.composer_actions = false;
             runtime.branch_picker = false;
         }
+    }
+
+    /// Whether the focused chat shows one of the pickers
+    /// [`Self::dismiss_chat_picker`] puts away.
+    pub(super) fn chat_picker_is_open(&self) -> bool {
+        self.workspace
+            .focused()
+            .and_then(|card| self.cards.get(&card))
+            .is_some_and(|card| {
+                matches!(card, CardRuntime::Chat(runtime)
+                if runtime.model_picker.is_some()
+                    || runtime.permission_picker
+                    || runtime.account_picker
+                    || runtime.composer_actions
+                    || runtime.branch_picker)
+            })
     }
 
     pub(super) fn dismiss_chat_picker(&mut self) -> bool {
