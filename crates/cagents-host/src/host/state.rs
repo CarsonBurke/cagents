@@ -3263,11 +3263,20 @@ pub(super) fn confirmed_preparation_refusal(error: ProtocolError) -> ProtocolErr
     }
 }
 
-/// Busy, retried by the update, because a carried terminal's input has yet
+/// Busy, retried by the update, because a terminal's input has yet
 /// to reach its program; `refusal` says which terminal, should the update
 /// stop retrying.
 pub(super) fn terminal_input_busy(refusal: String) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::DaemonBusy, refusal, true)
+}
+
+fn terminal_preparation_refusal(refusal: crate::terminal::InputHandoffRefusal) -> ProtocolError {
+    if refusal.is_settling() {
+        tracing::info!(%refusal, "update preparation waits for terminal input to settle");
+        terminal_input_busy(refusal.to_string())
+    } else {
+        upgrade_error(refusal.to_string())
+    }
 }
 
 fn upgrade_error(message: impl Into<String>) -> ProtocolError {
@@ -3675,14 +3684,8 @@ fn prepare_upgrade_with_carry_policy(
         // terminal too, although the review shows only a standalone
         // terminal's input: refusing would end the update after it
         // interrupted every turn, over input that is about to settle.
-        prepared_input.push(PreparedTerminalInput::prepare(handle).map_err(|refusal| {
-            if refusal.is_settling() {
-                tracing::info!(%refusal, "update preparation waits for terminal input to settle");
-                terminal_input_busy(refusal.to_string())
-            } else {
-                upgrade_error(refusal.to_string())
-            }
-        })?);
+        prepared_input
+            .push(PreparedTerminalInput::prepare(handle).map_err(terminal_preparation_refusal)?);
     }
     let store = discover().map_err(upgrade_error)?;
     unresolved_checkpoint(&store, &proof).map_err(upgrade_error)?;
@@ -3705,7 +3708,9 @@ fn prepare_upgrade_with_carry_policy(
         execution_environment,
     ) in terminals
     {
-        let snapshot = handle.prepare_upgrade().map_err(upgrade_error)?;
+        let snapshot = handle
+            .prepare_upgrade()
+            .map_err(terminal_preparation_refusal)?;
         let paired = paired_codex.get(&source.id).map(|(selected, native)| {
             let chat = chats
                 .iter()
@@ -4190,19 +4195,22 @@ fn carry_terminals(
             carried.push(terminal);
             continue;
         }
-        let fallback = handle.prepare_upgrade().and_then(|snapshot| {
-            let mut source = terminal.source.clone();
-            source.resume_hint.clone_from(&snapshot.hint);
-            let mut relaunches = terminal.relaunches.clone();
-            Ok(upgrade_recipe(
-                &source,
-                &handle,
-                &snapshot,
-                &mut relaunches,
-                relaunch_agents,
-            )?
-            .map(|recipe| (source, relaunches, recipe, snapshot)))
-        });
+        let fallback = handle
+            .prepare_upgrade()
+            .map_err(|error| error.to_string())
+            .and_then(|snapshot| {
+                let mut source = terminal.source.clone();
+                source.resume_hint.clone_from(&snapshot.hint);
+                let mut relaunches = terminal.relaunches.clone();
+                Ok(upgrade_recipe(
+                    &source,
+                    &handle,
+                    &snapshot,
+                    &mut relaunches,
+                    relaunch_agents,
+                )?
+                .map(|recipe| (source, relaunches, recipe, snapshot)))
+            });
         match fallback {
             Ok(Some((source, relaunches, recipe, snapshot))) => {
                 tracing::warn!(terminal = %id, %error, program = %recipe.program,

@@ -243,7 +243,7 @@ enum Command {
         resumed: Sender<Result<(), String>>,
         reply: Sender<Result<(), InputHandoffRefusal>>,
     },
-    PrepareUpgrade(Sender<Result<UpgradeSnapshot, String>>),
+    PrepareUpgrade(Sender<Result<UpgradeSnapshot, InputHandoffRefusal>>),
     PreviewUpgrade(Sender<Result<UpgradePreview, String>>),
     Carry {
         socket: PathBuf,
@@ -282,7 +282,7 @@ pub enum InputSettling {
     Control,
 }
 
-/// Why a terminal's input could not be cut for a handoff.
+/// Why a terminal could not be prepared for an update or input handoff.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputHandoffRefusal {
     message: String,
@@ -2785,7 +2785,7 @@ impl TerminalHandle {
         let _ = self.inner.published.capture_tx.try_send(());
     }
 
-    pub fn prepare_upgrade(&self) -> Result<UpgradeSnapshot, String> {
+    pub fn prepare_upgrade(&self) -> Result<UpgradeSnapshot, InputHandoffRefusal> {
         let (sender, receiver) = crossbeam_channel::bounded(1);
         let prepared = self
             .inner
@@ -2804,10 +2804,12 @@ impl TerminalHandle {
         } else {
             self.try_command(Command::PrepareUpgrade(sender))
         }
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| InputHandoffRefusal::refused(error.to_string()))?;
         receiver
             .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|error| format!("Cannot freeze terminal for upgrade: {error}"))?
+            .map_err(|error| {
+                InputHandoffRefusal::refused(format!("Cannot freeze terminal for upgrade: {error}"))
+            })?
     }
 
     /// What [`Self::prepare_upgrade`] would find, read without stopping the
@@ -5084,14 +5086,17 @@ impl Worker {
                 // the update can still be declined.
                 let result = self
                     .input_drained_but_holds()
+                    .map_err(InputHandoffRefusal::settling)
                     .and_then(|()| {
                         self.inspect_close(
                             std::time::Instant::now() + std::time::Duration::from_secs(3),
                             true,
                         )
+                        .map_err(InputHandoffRefusal::refused)
                     })
                     .and_then(|(active, family)| {
-                        self.checkpointable(active, |agent| family.only_agent_tree(agent))?;
+                        self.checkpointable(active, |agent| family.only_agent_tree(agent))
+                            .map_err(InputHandoffRefusal::refused)?;
                         Ok(UpgradeSnapshot {
                             hint: self.resume_hint.clone(),
                             size: self.current_size,

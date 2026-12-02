@@ -3389,7 +3389,9 @@ fn start_publishing(
             if session.launch.provider != Provider::Codex && !handle.is_completed() {
                 // Freeze the exact source family before the final identity check.
                 // Dropping the guard on any error resumes it without losing work.
-                let mut frozen = handle.prepare_upgrade().map_err(retryable_unavailable)?;
+                let mut frozen = handle
+                    .prepare_upgrade()
+                    .map_err(|error| retryable_unavailable(error.to_string()))?;
                 if !frozen.only_agent_tree(current_process.pid) {
                     return Err(retryable_unavailable(
                         "This terminal also owns unrelated jobs. Finish or move those jobs before converting the agent.",

@@ -1151,7 +1151,7 @@ fn an_owed_release_is_no_activity_to_an_update_but_keeps_a_close_active() {
         match shell.terminal.prepare_upgrade() {
             Ok(snapshot) => break snapshot,
             Err(error) => {
-                assert!(!error.contains("pending release"), "{error}");
+                assert!(!error.to_string().contains("pending release"), "{error}");
                 assert!(Instant::now() < deadline, "{error}");
                 std::thread::sleep(Duration::from_millis(10));
             }
