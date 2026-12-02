@@ -209,6 +209,7 @@ impl Cagents {
                 sidebar_project.github_ready = loaded.github.repository_key().is_some();
                 if matches!(loaded.github, GitHubAvailability::Ready { .. }) {
                     apply_attached_worktree_prs(&mut sidebar_project, &loaded.worktrees, &[]);
+                    self.refresh_ui.listed(project_id);
                 }
                 if !sidebar_project.github_ready {
                     sidebar_project.revoke_github();

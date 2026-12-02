@@ -9406,13 +9406,19 @@ impl Cagents {
     pub(super) fn sync_pull_request_labels(&mut self) {
         use crate::performance::ui_trace::{Phase, part};
         let board_part = part(Phase::Projection, "labels board refresh");
+        let now = unix_ms();
         let github = &self.github_availability;
-        self.pull_request_board
-            .refresh(&self.sidebar_model.projects, |project| {
+        let refresh = &self.refresh_ui;
+        self.pull_request_board.refresh(
+            &self.sidebar_model.projects,
+            |project| {
                 github
                     .get(&project)
                     .and_then(GitHubAvailability::repository_key)
-            });
+            },
+            |project| refresh.listed_at(project),
+            now,
+        );
         let (board, worktrees) = (
             self.pull_request_board.generation(),
             self.worktree_paths.generation(),
@@ -9438,7 +9444,11 @@ impl Cagents {
                         watched: watched.contains(&conversation),
                         tooled: runtime.pull_request_tooled.revision(),
                     };
-                    (runtime.pull_request_labels_built_from != Some(built_from))
+                    let lapsed = runtime
+                        .pull_request_inspected
+                        .lapses_at()
+                        .is_some_and(|at| at <= now);
+                    (lapsed || runtime.pull_request_labels_built_from != Some(built_from))
                         .then_some((*card, built_from))
                 }
                 _ => None,
@@ -9446,13 +9456,22 @@ impl Cagents {
             .collect::<Vec<_>>();
         drop(stale_part);
         for (card, built_from) in stale {
-            self.relabel_chat(card, built_from);
+            self.relabel_chat(card, built_from, now);
         }
+        self.refresh_ui.labels_lapse_at = self
+            .cards
+            .values()
+            .filter_map(|runtime| match runtime {
+                CardRuntime::Chat(runtime) => runtime.pull_request_inspected.lapses_at(),
+                _ => None,
+            })
+            .chain(self.pull_request_board.lapses_at())
+            .min();
     }
 
     /// Builds one chat's labels from the window's index and what the
     /// inspector listed for its conversation.
-    fn relabel_chat(&mut self, card: CardId, built_from: LabelSources) {
+    fn relabel_chat(&mut self, card: CardId, built_from: LabelSources, now: u64) {
         let _part = crate::performance::ui_trace::part(
             crate::performance::ui_trace::Phase::Projection,
             "labels relabel chat",
@@ -9478,12 +9497,12 @@ impl Cagents {
         // A list the inspector took before this runtime existed, or while it
         // was parked, is still the latest for its conversation.
         let conversation = runtime.session.id;
-        if let Some((revision, list)) = self.pull_request_inspector.conversation_list(conversation)
-        {
+        if let Some(list) = self.pull_request_inspector.conversation_list(conversation) {
             runtime
                 .pull_request_inspected
-                .accept(conversation, revision, true, list);
+                .accept(conversation, list, now);
         }
+        runtime.pull_request_inspected.lapse(now);
         let labels = self.pull_request_board.labels(
             project,
             &runtime.pull_request_inspected,
@@ -9494,42 +9513,35 @@ impl Cagents {
         runtime.set_pull_request_labels(Arc::new(labels));
     }
 
-    /// Labels the inspected conversation's chats from the list the inspector
-    /// was just sent, so they never watch the conversation themselves.
-    pub(super) fn label_chat_pull_request_links(
-        &mut self,
-        watch: &crate::app::pull_request_ui::ConversationWatch,
-    ) {
-        let crate::app::pull_request_ui::ConversationWatch::Listed {
-            conversation,
-            revision,
-            list,
-            first,
-        } = watch
+    /// Labels `conversation`'s chats from the list the inspector now holds for
+    /// it, so they never watch the conversation themselves.
+    pub(super) fn label_chat_pull_request_links(&mut self, conversation: TerminalId) {
+        let Some(list) = self
+            .pull_request_inspector
+            .conversation_list(conversation)
+            .cloned()
         else {
             return;
         };
-        // A list just sent is current, though the inspector takes it only
-        // after this.
         let (board, worktrees) = (
             self.pull_request_board.generation(),
             self.worktree_paths.generation(),
         );
-        let watched = self.inspector_watches(*conversation);
-        let list = &self.pull_request_observations.show_conversation(list);
+        let watched = self.inspector_watches(conversation);
+        let now = unix_ms();
         let changed = self
             .cards
             .iter_mut()
             .filter_map(|(card, runtime)| match runtime {
-                CardRuntime::Chat(runtime) if runtime.session.id == *conversation => runtime
+                CardRuntime::Chat(runtime) if runtime.session.id == conversation => runtime
                     .pull_request_inspected
-                    .accept(*conversation, *revision, *first, list)
+                    .accept(conversation, &list, now)
                     .then_some((
                         *card,
                         LabelSources {
                             board,
                             worktrees,
-                            conversation: *conversation,
+                            conversation,
                             watched,
                             tooled: runtime.pull_request_tooled.revision(),
                         },
@@ -9538,7 +9550,7 @@ impl Cagents {
             })
             .collect::<Vec<_>>();
         for (card, built_from) in changed {
-            self.relabel_chat(card, built_from);
+            self.relabel_chat(card, built_from, now);
         }
     }
 }
