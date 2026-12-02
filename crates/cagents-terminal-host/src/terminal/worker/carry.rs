@@ -4,7 +4,7 @@
 use ghostty_vt::{
     Terminal,
     fmt::{Format, Formatter, FormatterOptions},
-    screen::Screen,
+    screen::{GridRef, Screen},
     selection::Selection,
     terminal::{Mode, Point, PointCoordinate},
 };
@@ -67,6 +67,9 @@ pub(super) fn screen(terminal: &mut Terminal<'_>, budget: usize) -> Result<Vec<u
 
 const RESET: &[u8] = b"\x1b[0m";
 const HOME: &[u8] = b"\x1b[H";
+const NEWLINE: &[u8] = b"\r\n";
+const HISTORY_BLOCK_ROWS: u32 = 16 * 1024;
+const HISTORY_SUB_BLOCK_ROWS: u32 = 1024;
 
 /// The active area with everything that is not content: modes, scrolling
 /// region, tab stops, keyboard protocols, working directory, cursor style
@@ -105,31 +108,151 @@ fn active(terminal: &Terminal<'_>) -> Result<Vec<u8>, ghostty_vt::Error> {
 }
 
 /// The newest scrollback that fits in `budget` bytes, without a final line
-/// break. Each halving of the rows kept costs one more format, and only a
-/// history that does not fit is formatted twice.
+/// break. Work backward in blocks aligned to storage pages. Shrink the
+/// first overflowing block to find the first row that fits.
 fn history(terminal: &Terminal<'_>, budget: usize) -> Result<Vec<u8>, ghostty_vt::Error> {
-    let total = terminal.scrollback_rows()?;
-    let last = terminal.cols()?.saturating_sub(1);
-    let mut kept = total;
-    while kept > 0 {
-        let first = u32::try_from(total - kept).unwrap_or(u32::MAX);
-        let end = u32::try_from(total - 1).unwrap_or(u32::MAX);
-        let start = terminal.grid_ref(Point::History(PointCoordinate { x: 0, y: first }))?;
-        let end = terminal.grid_ref(Point::History(PointCoordinate { x: last, y: end }))?;
-        let selection = Selection::new(start, end, false);
-        let options = FormatterOptions::new()
-            .with_format(Format::Vt)
-            .with_selection(&selection)
-            .with_style(true)
-            .with_hyperlink(true)
-            .with_protection(true);
-        let history = Formatter::new(terminal, options)?.format_vec()?;
-        if history.len() <= budget {
-            return Ok(history);
-        }
-        kept /= 2;
+    let after =
+        u32::try_from(terminal.scrollback_rows()?).map_err(|_| ghostty_vt::Error::InvalidValue)?;
+    if after == 0 || budget == 0 {
+        return Ok(Vec::new());
     }
-    Ok(Vec::new())
+    let right = terminal.cols()?.saturating_sub(1);
+    let end = terminal.grid_ref(Point::History(PointCoordinate {
+        x: right,
+        y: after - 1,
+    }))?;
+    if !terminal.has_failed_resize()
+        && let Some(history) = history_by_block(terminal, after, end.clone(), right, budget)?
+    {
+        return Ok(history);
+    }
+    // A partial resize can leave pages at different widths. Let Ghostty
+    // select each interior page at its own width in a single selection.
+    if let Some(all) = formatted_history(terminal, 0, &end, true, budget)? {
+        return Ok(all);
+    }
+    Ok(fit_history(terminal, 1..after, &end, true, budget)?.unwrap_or_default())
+}
+
+fn history_by_block<'t>(
+    terminal: &'t Terminal<'_>,
+    mut after: u32,
+    mut end: GridRef<'t>,
+    right: u16,
+    budget: usize,
+) -> Result<Option<Vec<u8>>, ghostty_vt::Error> {
+    let mut blocks = Vec::new();
+    let mut used = 0;
+    let mut block_rows = HISTORY_BLOCK_ROWS;
+    loop {
+        let page_top = (after - 1).saturating_sub(u32::from(end.page_row()));
+        let last_block = blocks.is_empty();
+        let separator = if last_block { 0 } else { NEWLINE.len() };
+        let Some(remaining) = (budget - used).checked_sub(separator) else {
+            break;
+        };
+        // Ghostty walks the page list from the oldest page to order each
+        // selection. Group pages so large histories need fewer such walks.
+        let row = after.saturating_sub(block_rows);
+        let top = if row == 0 {
+            0
+        } else if row < page_top {
+            let start = terminal.grid_ref(Point::History(PointCoordinate { x: 0, y: row }))?;
+            row - u32::from(start.page_row())
+        } else {
+            page_top
+        };
+
+        match formatted_history(terminal, top, &end, last_block, remaining)? {
+            Some(block) => {
+                used += block.len() + separator;
+                blocks.push(block);
+            }
+            None if top < page_top => {
+                block_rows = if block_rows == HISTORY_BLOCK_ROWS && after > HISTORY_SUB_BLOCK_ROWS {
+                    HISTORY_SUB_BLOCK_ROWS
+                } else {
+                    0
+                };
+                continue;
+            }
+            None => {
+                if let Some(page) =
+                    fit_history(terminal, top + 1..after, &end, last_block, remaining)?
+                {
+                    used += page.len() + separator;
+                    blocks.push(page);
+                }
+                break;
+            }
+        }
+        if top == 0 {
+            break;
+        }
+        after = top;
+        end = match terminal.grid_ref(Point::History(PointCoordinate {
+            x: right,
+            y: after - 1,
+        })) {
+            Ok(end) => end,
+            Err(ghostty_vt::Error::InvalidValue) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+    }
+
+    // Untrimmed VT ends each physical row except the last with CRLF.
+    // Ghostty closes page-local style and hyperlinks at the end of each
+    // storage page. Joining at those same boundaries preserves its output.
+    let mut blocks = blocks.into_iter().rev();
+    let mut history = blocks.next().unwrap_or_default();
+    history
+        .try_reserve_exact(used - history.len())
+        .map_err(|_| ghostty_vt::Error::OutOfMemory)?;
+    for block in blocks {
+        history.extend_from_slice(NEWLINE);
+        history.extend_from_slice(&block);
+    }
+    Ok(Some(history))
+}
+
+/// Finds the earliest eligible starting row with a fixed endpoint.
+fn fit_history(
+    terminal: &Terminal<'_>,
+    mut rows: std::ops::Range<u32>,
+    end: &GridRef<'_>,
+    restore_cursor_style: bool,
+    budget: usize,
+) -> Result<Option<Vec<u8>>, ghostty_vt::Error> {
+    let mut kept = None;
+    while rows.start < rows.end {
+        let middle = rows.start + (rows.end - rows.start) / 2;
+        match formatted_history(terminal, middle, end, restore_cursor_style, budget)? {
+            Some(page) => {
+                kept = Some(page);
+                rows.end = middle;
+            }
+            None => rows.start = middle + 1,
+        }
+    }
+    Ok(kept)
+}
+
+fn formatted_history(
+    terminal: &Terminal<'_>,
+    top: u32,
+    end: &GridRef<'_>,
+    restore_cursor_style: bool,
+    budget: usize,
+) -> Result<Option<Vec<u8>>, ghostty_vt::Error> {
+    let start = terminal.grid_ref(Point::History(PointCoordinate { x: 0, y: top }))?;
+    let selection = Selection::new(start, end.clone(), false);
+    let options = FormatterOptions::new()
+        .with_format(Format::Vt)
+        .with_selection(&selection)
+        .with_style(restore_cursor_style)
+        .with_hyperlink(restore_cursor_style)
+        .with_protection(restore_cursor_style);
+    Formatter::new(terminal, options)?.format_vec_up_to(budget)
 }
 
 /// The title as the sequence that sets it, when there is one. Control
@@ -317,6 +440,67 @@ mod tests {
         assert_eq!(seen.active, seen_of(&output).active);
         // A budget too small even for the screen itself refuses.
         assert!(screen_of(&output, 8).is_err());
+    }
+
+    #[test]
+    fn history_keeps_the_largest_whole_row_suffix_across_pages() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: COLS,
+            rows: ROWS,
+            max_scrollback: 8 * 1024 * 1024,
+        })
+        .unwrap();
+        terminal.vt_write(b"\x1b[44m\x1b]8;id=fixture;https://example.com/build\x1b\\");
+        for line in 0..10_000 {
+            if line % 5 == 0 {
+                terminal.vt_write(b"\r\n\r\n");
+            }
+            if line % 4 == 0 {
+                terminal.vt_write(b"\x1b[0m\r\n\x1b[44m");
+            }
+            terminal.vt_write(format!("build line {line:04} has wrapped text 漢\r\n").as_bytes());
+        }
+        terminal.vt_write(b"\x1b[1\"qprompt");
+        let row_end = |y| {
+            terminal
+                .grid_ref(Point::History(PointCoordinate { x: COLS - 1, y }))
+                .unwrap()
+        };
+        let newest = terminal.scrollback_rows().unwrap() as u32 - 1;
+        let end = row_end(newest);
+        let first_block = newest + 1 - HISTORY_BLOCK_ROWS;
+        let preceding = first_block - u32::from(row_end(first_block).page_row()) - 1;
+        let wanted = preceding - u32::from(row_end(preceding).page_row()) / 2;
+        assert!(wanted > 0);
+        let exact = |first| {
+            let start = terminal
+                .grid_ref(Point::History(PointCoordinate { x: 0, y: first }))
+                .unwrap();
+            let selection = Selection::new(start, end.clone(), false);
+            let options = FormatterOptions::new()
+                .with_format(Format::Vt)
+                .with_selection(&selection)
+                .with_style(true)
+                .with_hyperlink(true)
+                .with_protection(true);
+            Formatter::new(&terminal, options)
+                .unwrap()
+                .format_vec()
+                .unwrap()
+        };
+        let expected = exact(wanted);
+        assert!(exact(wanted - 1).len() > expected.len());
+        let carried = history(&terminal, expected.len()).unwrap();
+        assert_eq!(carried.len(), expected.len());
+        assert!(carried == expected, "page splitting changed the VT output");
+        assert!(terminal.resize(0, ROWS, 9, 18).is_err());
+        assert!(terminal.has_failed_resize());
+        let carried = history(&terminal, expected.len()).unwrap();
+        assert_eq!(carried.len(), expected.len());
+        assert!(
+            carried == expected,
+            "failed resize changed the carried suffix"
+        );
     }
 
     fn seen_of(output: &[u8]) -> Seen {

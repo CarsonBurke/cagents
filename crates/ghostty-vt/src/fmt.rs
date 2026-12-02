@@ -176,14 +176,35 @@ impl<'t> Formatter<'t> {
 
     /// The formatted output.
     pub fn format_vec(&mut self) -> Result<Vec<u8>> {
+        self.format_vec_inner::<false>(usize::MAX)?
+            .ok_or(Error::OutOfMemory)
+    }
+
+    /// The formatted output, or `None` if it would exceed the byte limit.
+    /// This cancels formatting as soon as output exceeds `limit`.
+    pub fn format_vec_up_to(&mut self, limit: usize) -> Result<Option<Vec<u8>>> {
+        self.format_vec_inner::<true>(limit)
+    }
+
+    fn format_vec_inner<const BOUNDED: bool>(&mut self, limit: usize) -> Result<Option<Vec<u8>>> {
         struct Sink {
             out: Vec<u8>,
+            limit: usize,
+            exceeded_limit: bool,
             out_of_memory: bool,
         }
-        unsafe extern "C" fn write(userdata: *mut c_void, data: *const u8, len: usize) -> bool {
+        unsafe extern "C" fn write<const BOUNDED: bool>(
+            userdata: *mut c_void,
+            data: *const u8,
+            len: usize,
+        ) -> bool {
             // SAFETY: `userdata` is the `Sink` below, borrowed exclusively for
             // the synchronous format call, and `data` holds `len` bytes.
             let sink = unsafe { &mut *userdata.cast::<Sink>() };
+            if BOUNDED && len > sink.limit - sink.out.len() {
+                sink.exceeded_limit = true;
+                return false;
+            }
             if sink.out.try_reserve(len).is_err() {
                 sink.out_of_memory = true;
                 return false;
@@ -195,17 +216,20 @@ impl<'t> Formatter<'t> {
         }
         let mut sink = Sink {
             out: Vec::new(),
+            limit,
+            exceeded_limit: false,
             out_of_memory: false,
         };
         let writer = ffi::Writer {
-            write: Some(write),
+            write: Some(write::<BOUNDED>),
             userdata: (&raw mut sink).cast(),
         };
         // SAFETY: the writer's callback only touches `sink`, which outlives
         // the call.
         let result = unsafe { ffi::ghostty_formatter_format(self.inner.as_ptr(), writer) };
         match from_result(result) {
-            Ok(()) => Ok(sink.out),
+            Ok(()) => Ok(Some(sink.out)),
+            Err(_) if sink.exceeded_limit => Ok(None),
             Err(_) if sink.out_of_memory => Err(Error::OutOfMemory),
             Err(error) => Err(error),
         }
@@ -242,5 +266,33 @@ impl Drop for Formatter<'_> {
     fn drop(&mut self) {
         // SAFETY: the formatter is live and dropped once.
         unsafe { ffi::ghostty_formatter_free(self.inner.as_ptr()) }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TerminalOptions;
+
+    #[test]
+    fn bounded_output_accepts_an_exact_fit_and_can_retry_after_overflow() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 20,
+            rows: 4,
+            max_scrollback: 0,
+        })
+        .unwrap();
+        terminal.vt_write(b"\x1b[31mcolored\r\ntext");
+        let mut formatter = Formatter::new(
+            &terminal,
+            FormatterOptions::new().with_format(Format::Vt),
+        )
+        .unwrap();
+        let expected = formatter.format_vec().unwrap();
+
+        assert_eq!(formatter.format_vec_up_to(0).unwrap(), None);
+        assert_eq!(formatter.format_vec_up_to(expected.len() - 1).unwrap(), None);
+        assert_eq!(formatter.format_vec_up_to(expected.len()).unwrap(), Some(expected));
     }
 }

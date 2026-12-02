@@ -37,6 +37,11 @@ pub struct GridRef<'t> {
 }
 
 impl GridRef<'_> {
+    /// The row's index within its storage page.
+    pub fn page_row(&self) -> u16 {
+        self.inner.y
+    }
+
     /// # Safety
     ///
     /// `inner` must be a reference the terminal borrowed for `'t` produced.
