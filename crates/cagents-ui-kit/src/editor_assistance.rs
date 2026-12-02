@@ -4,10 +4,13 @@
 //! runs the returned cancellation or presentation effect. Each shell decides
 //! which buffers to open and how to present server state.
 
+use std::path::Path;
+
 use crate::{
     lsp::{
-        LocationKind, LspDiagnostic, LspDocumentId, LspLocation, LspManager, LspPosition,
-        LspRequestId, LspTextEdit, shift_diagnostics,
+        LocationKind, LspCompletionItem, LspDiagnostic, LspDocumentId, LspEvent, LspLanguage,
+        LspLocation, LspManager, LspPosition, LspRequestId, LspStatus, LspTextEdit,
+        shift_diagnostics,
     },
     repository_widget::{CompletionTarget, LspChangeText, LspIntent, RepositoryRuntime},
 };
@@ -23,6 +26,45 @@ pub struct Results {
 pub fn take_updates(runtime: &mut RepositoryRuntime) -> (Vec<LspIntent>, Vec<LspTextEdit>) {
     let intents = runtime.take_lsp_intents();
     (intents, runtime.take_lsp_edits())
+}
+
+pub struct OpenDocument<'a> {
+    pub id: LspDocumentId,
+    pub path: &'a Path,
+    pub worktree: &'a Path,
+    pub language: LspLanguage,
+    pub version: i32,
+    pub text: &'a LspChangeText,
+}
+
+pub enum RoutedEvent {
+    Discovery {
+        document: LspDocumentId,
+        status: LspStatus,
+    },
+    Document(LspEvent),
+}
+
+/// Resolve manager-scoped delivery before a shell looks up the owning buffer.
+pub fn route_event(manager: &mut LspManager, event: LspEvent) -> Option<RoutedEvent> {
+    if !manager.event_is_current(&event) {
+        return None;
+    }
+    match event {
+        LspEvent::RootDiscovered { doc, ticket, root } => manager
+            .finish_discovery(doc, ticket, root)
+            .map(|status| RoutedEvent::Discovery {
+                document: doc,
+                status,
+            }),
+        event => Some(RoutedEvent::Document(event)),
+    }
+}
+
+pub enum DocumentUpdate {
+    Diagnostics,
+    Completions(Vec<LspCompletionItem>),
+    Other(LspEvent),
 }
 
 /// One buffer's language-server results, with the buffer version each describes.
@@ -59,6 +101,71 @@ impl AttachmentState {
         Self {
             results,
             ..Self::default()
+        }
+    }
+
+    pub fn open_document(
+        &mut self,
+        manager: &mut LspManager,
+        request: OpenDocument<'_>,
+    ) -> LspStatus {
+        let OpenDocument {
+            id,
+            path,
+            worktree,
+            language,
+            version,
+            text,
+        } = request;
+        let status = match text {
+            LspChangeText::Text(text) => manager.open(id, path, worktree, language, version, text),
+            LspChangeText::Snapshot(source) => {
+                manager.open_snapshot(id, path, worktree, language, version, source.clone())
+            }
+        };
+        self.document = Some(id);
+        status
+    }
+
+    pub fn save_document(&self, manager: &mut LspManager, text: &str) {
+        if let Some(doc) = self.document {
+            manager.save(doc, text);
+        }
+    }
+
+    /// Retire the manager document and return its former routing identity.
+    pub fn close_document(&mut self, manager: &mut LspManager) -> Option<LspDocumentId> {
+        let document = self.document.take();
+        if let Some(doc) = document {
+            manager.close(doc);
+        }
+        self.clear_results();
+        document
+    }
+
+    /// Accept result events only for this attachment. The shell places them
+    /// in its editor, and handles events that have application-specific effects.
+    pub fn apply_event(
+        &mut self,
+        manager: &LspManager,
+        event: LspEvent,
+        caret: impl FnOnce() -> Option<LspPosition>,
+    ) -> Option<DocumentUpdate> {
+        if self.document != Some(event.document()) {
+            return None;
+        }
+        match event {
+            LspEvent::Diagnostics {
+                doc,
+                items,
+                version,
+            } => self
+                .accept_diagnostics(items, version, manager.document_version(doc))
+                .then_some(DocumentUpdate::Diagnostics),
+            LspEvent::Completion { request, items, .. } => self
+                .accept_completion(request, caret())
+                .then_some(DocumentUpdate::Completions(items)),
+            event => Some(DocumentUpdate::Other(event)),
         }
     }
 

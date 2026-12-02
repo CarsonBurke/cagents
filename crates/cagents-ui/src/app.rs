@@ -33,6 +33,7 @@ mod ingress;
 mod inspector_activity;
 mod inspector_rail;
 mod phone_ui;
+use crate::editor_assistance::{self, DocumentUpdate, OpenDocument, RoutedEvent};
 use crate::file_manager;
 #[cfg(test)]
 use crate::file_manager::open_system_url_with_opener;
@@ -14618,7 +14619,7 @@ impl Cagents {
         self.reconcile_completion_intent(card);
         let (intents, edits, auto_save) = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => {
-                let (intents, edits) = crate::editor_assistance::take_updates(runtime);
+                let (intents, edits) = editor_assistance::take_updates(runtime);
                 (
                     intents,
                     edits,
@@ -14664,8 +14665,8 @@ impl Cagents {
                     }
                 }
                 LspIntent::Save { text } => {
-                    if let Some(doc) = self.lsp_document(card) {
-                        self.lsp.save(doc, &text);
+                    if let Some(state) = self.lsp_contexts.get(&card) {
+                        state.context.attachment.save_document(&mut self.lsp, &text);
                     }
                 }
                 LspIntent::Close => self.close_lsp_document(card),
@@ -14730,22 +14731,23 @@ impl Cagents {
         }
         let doc = LspDocumentId(self.next_lsp_document);
         self.next_lsp_document += 1;
-        let status = match text {
-            repository_widget::LspChangeText::Text(text) => {
-                self.lsp.open(doc, path, worktree, language, version, text)
-            }
-            repository_widget::LspChangeText::Snapshot(source) => {
-                self.lsp
-                    .open_snapshot(doc, path, worktree, language, version, source.clone())
-            }
-        };
+        let state = self.lsp_contexts.entry(card).or_default();
+        let status = state.context.attachment.open_document(
+            &mut self.lsp,
+            OpenDocument {
+                id: doc,
+                path,
+                worktree,
+                language,
+                version,
+                text,
+            },
+        );
+        state.context.set_status(status);
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
             runtime.set_lsp_document(Some(doc));
         }
         self.lsp_documents.insert(doc, card);
-        let state = self.lsp_contexts.entry(card).or_default();
-        state.context.attachment.document = Some(doc);
-        state.context.set_status(status);
         self.flush_pending_lsp_jump(card, path)
     }
 
@@ -14771,19 +14773,16 @@ impl Cagents {
     }
 
     fn close_lsp_document(&mut self, card: CardId) {
-        if let Some(state) = self.lsp_contexts.get_mut(&card)
-            && let Some(doc) = state.context.attachment.document.take()
-        {
-            self.lsp.close(doc);
-            self.lsp_documents.remove(&doc);
+        if let Some(state) = self.lsp_contexts.get_mut(&card) {
+            if let Some(doc) = state.context.attachment.close_document(&mut self.lsp) {
+                self.lsp_documents.remove(&doc);
+            }
+            state.context.clear_server_status();
+            state.path = None;
+            state.blocked_by_other_buffer = false;
         }
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
             runtime.set_lsp_document(None);
-        }
-        if let Some(state) = self.lsp_contexts.get_mut(&card) {
-            state.context.clear_document_results();
-            state.path = None;
-            state.blocked_by_other_buffer = false;
         }
     }
 
@@ -14920,18 +14919,18 @@ impl Cagents {
 
     /// Routes one language-server event onto the card whose document it names.
     fn apply_lsp_event(&mut self, event: LspEvent) {
-        if !self.lsp.event_is_current(&event) {
-            return;
-        }
-        if let LspEvent::RootDiscovered { doc, ticket, root } = event {
-            if let Some(status) = self.lsp.finish_discovery(doc, ticket, root)
-                && let Some(card) = self.lsp_documents.get(&doc)
-                && let Some(state) = self.lsp_contexts.get_mut(card)
-            {
-                state.context.set_status(status);
+        let event = match editor_assistance::route_event(&mut self.lsp, event) {
+            Some(RoutedEvent::Document(event)) => event,
+            Some(RoutedEvent::Discovery { document, status }) => {
+                if let Some(card) = self.lsp_documents.get(&document)
+                    && let Some(state) = self.lsp_contexts.get_mut(card)
+                {
+                    state.context.set_status(status);
+                }
+                return;
             }
-            return;
-        }
+            None => return,
+        };
         if matches!(event, LspEvent::Resources { .. } | LspEvent::Status { .. }) {
             for state in self.lsp_contexts.values_mut() {
                 if matches!(event, LspEvent::Resources { .. })
@@ -14966,37 +14965,37 @@ impl Cagents {
         let Some(state) = self.lsp_contexts.get_mut(&card) else {
             return;
         };
-        match event {
-            LspEvent::RootDiscovered { .. } => unreachable!("handled above"),
-            LspEvent::Resources { .. } => {}
-            LspEvent::Diagnostics { version, items, .. } => {
-                // A delayed publication must not erase the shifted standing
-                // set for a newer buffer revision.
-                if !state.context.attachment.accept_diagnostics(
-                    items,
-                    version,
-                    self.lsp.document_version(doc),
-                ) {
-                    return;
-                }
+        let update = state.context.attachment.apply_event(&self.lsp, event, || {
+            match self.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) => runtime.cursor_position(),
+                _ => None,
+            }
+        });
+        let event = match update {
+            Some(DocumentUpdate::Diagnostics) => {
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
                     runtime.set_editor_diagnostics(
                         state.context.attachment.results.diagnostics.clone(),
                     );
                 }
+                return;
             }
-            LspEvent::Completion { request, items, .. } => {
-                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
-                    && state
-                        .context
-                        .attachment
-                        .accept_completion(request, runtime.cursor_position())
-                {
+            Some(DocumentUpdate::Completions(items)) => {
+                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
                     runtime.set_editor_completions(items);
                     state.context.attachment.results.completions =
                         runtime.editor_completion_targets(card);
                 }
+                return;
             }
+            Some(DocumentUpdate::Other(event)) => event,
+            None => return,
+        };
+        match event {
+            LspEvent::RootDiscovered { .. }
+            | LspEvent::Diagnostics { .. }
+            | LspEvent::Completion { .. } => unreachable!("handled by editor assistance"),
+            LspEvent::Resources { .. } => {}
             LspEvent::Hover {
                 request, markdown, ..
             } => {

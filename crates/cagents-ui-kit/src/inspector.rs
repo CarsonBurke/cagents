@@ -414,8 +414,7 @@ pub struct LspInspectorContext {
 }
 
 impl LspInspectorContext {
-    pub fn clear_document_results(&mut self) {
-        self.attachment.clear_results();
+    pub fn clear_server_status(&mut self) {
         self.status = None;
         self.notice = None;
         self.details_open = false;

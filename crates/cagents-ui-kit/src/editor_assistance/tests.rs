@@ -17,6 +17,67 @@ fn standing_diagnostics() -> AttachmentState {
     state
 }
 
+#[test]
+fn a_reopened_buffer_accepts_only_the_current_documents_reply() {
+    let mut manager = LspManager::new(Vec::new());
+    let mut attachment = AttachmentState::default();
+    let root = Path::new("/workspace");
+    let path = root.join("main.rs");
+    let text = LspChangeText::from("fn main() {}\n");
+    let open = |id| OpenDocument {
+        id,
+        path: &path,
+        worktree: root,
+        language: LspLanguage {
+            server_id: "fixture".into(),
+            language_id: "rust".into(),
+        },
+        version: 1,
+        text: &text,
+    };
+    let old = LspDocumentId(17);
+    let current = LspDocumentId(18);
+    assert_eq!(
+        attachment.open_document(&mut manager, open(old)),
+        LspStatus::Disabled
+    );
+    assert_eq!(attachment.close_document(&mut manager), Some(old));
+    assert!(
+        route_event(
+            &mut manager,
+            LspEvent::RootDiscovered {
+                doc: old,
+                ticket: 1,
+                root: root.into()
+            }
+        )
+        .is_none()
+    );
+    assert_eq!(
+        attachment.open_document(&mut manager, open(current)),
+        LspStatus::Disabled
+    );
+
+    let at = LspPosition::new(0, 2);
+    let request = LspRequestId(4);
+    attachment.completion_requested(request, at);
+    let reply = |doc| LspEvent::Completion {
+        request,
+        doc,
+        items: Vec::new(),
+    };
+    assert!(
+        attachment
+            .apply_event(&manager, reply(old), || Some(at))
+            .is_none()
+    );
+    assert_eq!(attachment.completion_request(), Some((request, at)));
+    assert!(matches!(
+        attachment.apply_event(&manager, reply(current), || Some(at)),
+        Some(DocumentUpdate::Completions(items)) if items.is_empty()
+    ));
+}
+
 /// The two versions are equal only when both are known. An application
 /// that kept a count of its own would satisfy this predicate while the
 /// manager had silently moved on - a restart, a crash-respawn, or a second
