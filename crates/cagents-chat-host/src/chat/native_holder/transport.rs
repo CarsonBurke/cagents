@@ -1564,12 +1564,11 @@ impl Residence {
                             .verify_server(&process)
                             .and_then(|()| pin_provider_process(&process))
                             .and_then(|pidfd| {
-                                let server = process.pid as u32;
                                 let watched = process.clone();
                                 self.recovery.confirm(thread, identity, process)?;
                                 self.child.watch_server(watched);
                                 self.provider_pidfd = pidfd;
-                                self.keep_commands_apart(server);
+                                self.keep_commands_apart();
                                 Ok(())
                             }) {
                             Ok(()) => Report::Confirmed,
@@ -1602,18 +1601,31 @@ impl Residence {
     /// a memory kill ends the command rather than the conversation. The
     /// server is only known here: a launcher may have spawned it. Without a
     /// divided scope its commands stay with it, as before.
-    fn keep_commands_apart(&mut self, server: u32) {
-        if let Some(scope) = &mut self.scope {
-            let launcher = self.record.root.pid as u32;
+    fn keep_commands_apart(&mut self) {
+        if let Some(scope) = &mut self.scope
+            && !scope.keeps_commands_apart()
+        {
             let reporter = self
                 .memory_reports
-                .as_mut()
-                .and_then(|(_, sender)| sender.take())
-                .map_or(
-                    CommandStopReporter::Local(None),
-                    CommandStopReporter::Holder,
-                );
-            let _ = scope.keep_commands_apart(server, vec![std::process::id(), launcher], reporter);
+                .as_ref()
+                .and_then(|(_, sender)| sender.as_ref())
+                .map(UnixDatagram::try_clone)
+                .transpose();
+            let started = reporter.and_then(|sender| {
+                scope.keep_commands_apart(
+                    &self.provider_pidfd,
+                    &[self.record.holder.clone(), self.record.root.clone()],
+                    sender.map_or(
+                        CommandStopReporter::Local(None),
+                        CommandStopReporter::Holder,
+                    ),
+                )
+            });
+            if started.is_ok()
+                && let Some((_, sender)) = &mut self.memory_reports
+            {
+                *sender = None;
+            }
         }
     }
 

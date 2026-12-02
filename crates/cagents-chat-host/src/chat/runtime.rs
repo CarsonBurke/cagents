@@ -3017,8 +3017,8 @@ fn spawn_provider(
         child.stop_detached = false;
         if let Some(scope) = &mut child.scope
             && let Err(error) = scope.keep_commands_apart(
-                pid,
-                Vec::new(),
+                child.identity.process(),
+                &[],
                 crate::daemon::process_scope::CommandStopReporter::Local(wake),
             )
         {
