@@ -4483,6 +4483,7 @@ fn abandoned_claude_actor_resumes_only_without_a_surviving_group_member() {
     // The provider leaves a process in its group. The successful prepare
     // after that process exits is the same proof as an actor that left
     // nothing behind: the survivor's refusal changes no state.
+    fs::write(root.join("persist-history"), "").unwrap();
     fs::write(root.join("leave-survivor"), "").unwrap();
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let proof = |incarnation| HostSessionProof {
