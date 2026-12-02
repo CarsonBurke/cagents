@@ -4629,6 +4629,38 @@ fn abandoned_claude_actor_resumes_only_without_a_surviving_group_member() {
         successor.lock().unwrap().chats.is_empty(),
         "resume preparation must not launch a provider"
     );
+    // The holder was killed without retirement, so its discovery file
+    // must not turn verified process absence back into a launch refusal.
+    let directory =
+        crate::daemon::holder_registry::directory(crate::daemon::holder_registry::Kind::Native)
+            .unwrap();
+    let socket = crate::daemon::holder_registry::socket(&directory, confirmed.id);
+    assert_eq!(
+        crate::daemon::holder_registry::execution_record(&socket).unwrap(),
+        Some(identity.record.clone())
+    );
+    let resumed = session.id;
+    let ServerResponse::ChatAttached { session, .. } = process_inner(
+        &successor,
+        17,
+        ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap() else {
+        panic!("the successor's provider must start after the survivor exits");
+    };
+    assert_eq!(session.id, resumed);
+    assert_eq!(session.launch.session_id, confirmed.launch.session_id);
+    process_inner(
+        &successor,
+        17,
+        ClientRequest::ChatClose { chat_id: resumed },
+    )
+    .unwrap();
     assert_eq!(
         fs::read_to_string(root.join("prompts"))
             .unwrap()
@@ -5203,7 +5235,8 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
     assert_eq!(own, expected);
     assert_eq!(
         registry.lock().unwrap().session_lineage(own.id).unwrap(),
-        None
+        Some(crate::agent_execution::Lineage(unrecorded.id)),
+        "an unrecorded source has its own lineage and shares its start fence with retries"
     );
 
     // While any process runs a conversation, no successor of it is

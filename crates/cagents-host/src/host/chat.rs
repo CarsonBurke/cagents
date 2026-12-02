@@ -2598,6 +2598,14 @@ impl StartPublication {
     }
 }
 
+enum ResumeAuthorization<'a> {
+    InPlace(&'a CloseTarget, Option<&'a str>),
+    AccountSwitch {
+        source: &'a Session,
+        closed_actor: Option<&'a crate::daemon::holder_registry::Record>,
+    },
+}
+
 fn start_publishing(
     host: &SharedHost,
     client: ClientId,
@@ -2610,8 +2618,16 @@ fn start_publishing(
     upgrade_restart: Option<UpgradeRestart<'_>>,
     pane: Option<crate::terminal_ipc::PaneChatStart>,
     reconnect: Option<&codex_reconnect::Managed>,
-    direct_resume: Option<(&CloseTarget, Option<&str>)>,
+    resume: Option<ResumeAuthorization<'_>>,
 ) -> Result<StartPublication, ProtocolError> {
+    let (direct_resume, account_source) = match resume {
+        Some(ResumeAuthorization::InPlace(target, mode)) => (Some((target, mode)), None),
+        Some(ResumeAuthorization::AccountSwitch {
+            source,
+            closed_actor,
+        }) => (None, Some((source, closed_actor))),
+        None => (None, None),
+    };
     let restart_launch = upgrade_restart.map(|restart| restart.launch);
     if let Some((original, _)) = direct_resume {
         original.require_current(host)?;
@@ -2677,7 +2693,7 @@ fn start_publishing(
     let mut admission =
         capacity::Reservation::new_with_source(host, &session, source.as_ref(), retrying)?;
     if pane.is_none() {
-        pane_start::validate_known_allocation(host, &session)?;
+        pane_start::validate_known_allocation(host, &session, account_source, admission.is_some())?;
     }
     let _pane_start = pane
         .as_ref()
@@ -4729,6 +4745,7 @@ fn recover_account(
             }
         })?;
     let mut reservation = None;
+    let mut closed_actor = None;
     if let (
         Some(generation),
         Some(AdmittedSwitch {
@@ -4746,6 +4763,7 @@ fn recover_account(
             .handle
             .close_if_idle_for_resume(generation, detached)
             .map_err(unavailable)?;
+        closed_actor = original.handle.actor_identity().map(|actor| actor.record);
         // Publish what the conversation wrote between staging and its close.
         // A failed publication leaves the source's exact close and its
         // original history available for ordinary recovery.
@@ -4839,7 +4857,7 @@ fn recover_account(
     // the source reservation before starting its successor, whose exact
     // conversation ID intentionally matches it.
     drop(reservation.take());
-    start(
+    let admitted = start_publishing(
         host,
         client,
         replacement,
@@ -4847,7 +4865,17 @@ fn recover_account(
         false,
         None,
         execution_environment,
-    )?;
+        None,
+        None,
+        None,
+        None,
+        Some(ResumeAuthorization::AccountSwitch {
+            source: &source,
+            closed_actor: closed_actor.as_ref(),
+        }),
+    )?
+    .into_response(host)?;
+    finish_start(host, id, &admitted);
     let handle = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -4988,7 +5016,10 @@ fn resume_direct(
         None,
         None,
         None,
-        Some((&ended, permission_mode.as_deref())),
+        Some(ResumeAuthorization::InPlace(
+            &ended,
+            permission_mode.as_deref(),
+        )),
     )?
     .into_response(host)?;
     if let ServerResponse::ChatAttached { session, .. } = &response {
@@ -5491,13 +5522,12 @@ fn prepare_resume(
     } else {
         retained_resume::unstarted_for_start(host, &source).map_err(setup_error)?
     };
-    // A successor no lineage records here resumes on its own, as any
-    // conversation reopened without an owner to take over.
+    // A saved preparation that never had an owner starts a new lineage
+    // rooted at the saved allocation. Retries share the same start fence.
     if unstarted == Some(retained_resume::Unstarted::Unrecorded) {
-        let predecessor = source.id;
-        let mut session = source;
+        let mut session = source.clone();
         session.id = TerminalId::new();
-        record_prepared_chat_resume(host, session.id, predecessor, Some(session.id))?;
+        record_prepared_chat_resume(host, &source, session.id)?;
         return Ok(session);
     }
     let closed =
@@ -5543,44 +5573,40 @@ fn prepare_resume(
     // authority and unfinished runs end and its agent stays open, so
     // the successor's start can take the agent over.
     super::agent_execution::stopped(host, &ended).map_err(retryable_unavailable)?;
-    let predecessor = source.id;
-    let root = source
-        .terminal
-        .as_ref()
-        .and_then(|terminal| terminal.recovery_origin);
-    let mut session = source;
+    let mut session = source.clone();
     session.reset_owned_codex_listener();
     session.id = TerminalId::new();
     session.proof = None;
     session.terminal = None;
-    // The old owner's close is proved, so the reopened conversation
-    // takes over its lineage, unless another of its sessions runs. The
-    // client starts it in a later request, which refuses it if its pane
-    // has moved on (`pane_start::validate_known_allocation`).
-    record_prepared_chat_resume(host, session.id, predecessor, root)?;
+    // The later start rechecks the pane's source and the lineage's owners.
+    record_prepared_chat_resume(host, &source, session.id)?;
     Ok(session)
 }
 
 fn record_prepared_chat_resume(
     host: &SharedHost,
+    source: &Session,
     successor: TerminalId,
-    predecessor: TerminalId,
-    root: Option<TerminalId>,
 ) -> Result<(), ProtocolError> {
-    if let Ok(registry) = super::agent_execution::registry(host) {
-        drop(
-            registry
-                .lock()
+    let registry = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .execution_registry
+            .clone()
+            .or_else(|| state.workspace_registry.clone())
+    };
+    let Some(registry) = registry else {
+        return Ok(());
+    };
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .prepare_chat_resume(successor, source, |members| {
+            host.lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .prepare_chat_resume(successor, predecessor, root, |members| {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .any_other_live(members, predecessor)
-                })
-                .map_err(retryable_unavailable)?,
-        );
-    }
-    Ok(())
+                .any_live(members)
+        })
+        .map_err(retryable_unavailable)
 }
 
 fn queue_recipient_scope(

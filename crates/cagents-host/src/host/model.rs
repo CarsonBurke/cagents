@@ -79,7 +79,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 42;
+const SCHEMA_VERSION: u32 = 41;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -1529,10 +1529,6 @@ fn migrate_through(
     if version < 41 && target >= 41 {
         execution::migrate_update_resumptions(tx)?;
         schema::migration_checkpoint(41)?;
-    }
-    if version < 42 && target >= 42 {
-        pane_chat_starts::migrate_resume_claims(tx)?;
-        schema::migration_checkpoint(42)?;
     }
     Ok(())
 }

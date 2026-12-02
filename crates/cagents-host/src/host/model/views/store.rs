@@ -865,6 +865,7 @@ pub(in crate::host::model) fn store(db: &Connection, after: &View) -> Result<(),
     let kept: HashSet<CardId> = after.panes.iter().map(|pane| pane.id).collect();
     for (_, pane) in &stored {
         if !kept.contains(&pane.id) {
+            super::super::pane_chat_starts::retire_pane(db, pane.id)?;
             db.prepare_cached("DELETE FROM panes WHERE id = ?1 AND scope = ?2")
                 .and_then(|mut statement| statement.execute(params![pane.id.to_string(), scope]))
                 .map_err(sql)?;

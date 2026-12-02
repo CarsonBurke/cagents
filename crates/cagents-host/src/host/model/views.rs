@@ -1448,6 +1448,14 @@ fn record_scope_removal(
     let Some(before) = store::read_stored(db, scope)? else {
         return Ok(());
     };
+    for pane in &before.panes {
+        super::pane_chat_starts::retire_pane(db, pane.id)?;
+    }
+    for &pane in &before.retired {
+        if store::is_retired(db, pane)? {
+            super::pane_chat_starts::retire_pane(db, pane)?;
+        }
+    }
     recorder.revised(scope, Some(before.revision), None);
     recorder
         .closed

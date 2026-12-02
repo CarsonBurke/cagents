@@ -301,45 +301,15 @@ impl Registry {
         successor: TerminalId,
         predecessor: TerminalId,
         root: Option<TerminalId>,
-        live: impl FnMut(&[TerminalId]) -> bool,
-    ) -> Result<super::Succession, String> {
-        self.succeed_with_pane(successor, predecessor, root, live, false)
-    }
-
-    pub(in crate::host) fn prepare_chat_resume(
-        &mut self,
-        successor: TerminalId,
-        predecessor: TerminalId,
-        root: Option<TerminalId>,
-        live: impl FnMut(&[TerminalId]) -> bool,
-    ) -> Result<super::Succession, String> {
-        self.succeed_with_pane(successor, predecessor, root, live, true)
-    }
-
-    fn succeed_with_pane(
-        &mut self,
-        successor: TerminalId,
-        predecessor: TerminalId,
-        root: Option<TerminalId>,
         mut live: impl FnMut(&[TerminalId]) -> bool,
-        delayed_resume: bool,
     ) -> Result<super::Succession, String> {
-        use super::pane_chat_starts::{self, Advancement};
-
-        let pane_for = if delayed_resume {
-            pane_chat_starts::resume_binding
-        } else {
-            pane_chat_starts::existing_binding
-        };
         let mut succession = super::Succession::begin(successor, predecessor);
         if let Some(lineage) = self.session_lineage(successor)? {
             let tx = self
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
-            if pane_for(&tx, predecessor)? == Advancement::Bound(predecessor) {
-                Advancement::Bound(predecessor).apply(&tx, predecessor, successor)?;
-            }
+            super::pane_chat_starts::advance(&tx, predecessor, successor)?;
             tx.commit().map_err(|error| error.to_string())?;
             succession.lineage = lineage;
             return Ok(succession);
@@ -348,8 +318,8 @@ impl Registry {
         // source. A fresh retry may replace that preparation only while the
         // pane's actual current allocation is quiescent. An already-recorded
         // successor above is a replay and never gets this authority.
-        let placement = pane_for(&self.db, predecessor)?;
-        let pane_predecessor = placement.current(predecessor);
+        let pane_current = self.pane_chat_allocation(predecessor)?;
+        let pane_predecessor = pane_current.unwrap_or(predecessor);
         if pane_predecessor != predecessor
             && (super::in_succession(pane_predecessor)
                 || live(&[pane_predecessor])
@@ -383,7 +353,7 @@ impl Registry {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if pane_for(&tx, predecessor)? != placement {
+        if super::pane_chat_starts::allocation_in(&tx, predecessor)? != pane_current {
             return Err("This pane changed while its successor was being prepared".into());
         }
         if pane_predecessor != predecessor
@@ -415,13 +385,65 @@ impl Registry {
         if pane_predecessor != predecessor {
             succession.list(pane_predecessor);
         }
-        placement.apply(&tx, predecessor, successor)?;
-        if delayed_resume && placement != Advancement::Independent {
-            pane_chat_starts::record_prepared_resume(&tx, successor)?;
+        let advanced = super::pane_chat_starts::advance(&tx, pane_predecessor, successor)?;
+        if pane_current.is_some() && advanced == 0 {
+            return Err("This pane changed while its successor was being prepared".into());
         }
         tx.commit().map_err(|error| error.to_string())?;
         succession.lineage = lineage;
         Ok(succession)
+    }
+
+    /// A delayed chat resume must stay in its predecessor's lineage even if
+    /// it no longer has a pane. That is the set of allocations that might
+    /// still have a writer after this daemon lost its resident state.
+    pub(in crate::host) fn prepare_chat_resume(
+        &mut self,
+        successor: TerminalId,
+        source: &crate::chat::Session,
+        live: impl FnOnce(&[TerminalId]) -> bool,
+    ) -> Result<(), String> {
+        use super::pane_chat_starts as panes;
+        let predecessor = source.id;
+        let mut succession = super::Succession::begin(successor, predecessor);
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let root = source
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.recovery_origin);
+        let lineage = match (lineage_in(&tx, predecessor)?, root) {
+            (Some(lineage), _) => lineage,
+            (None, Some(root)) => lineage_in(&tx, root)?.unwrap_or(Lineage(root)),
+            (None, None) => Lineage(predecessor),
+        };
+        let mut members = lineage_members_in(&tx, lineage)?;
+        members.extend([predecessor, lineage.0]);
+        let pane = panes::resume_pane(&tx, predecessor, &members)?;
+        let current = pane
+            .map(|pane| panes::current_for_pane(&tx, pane))
+            .transpose()?
+            .flatten();
+        let mut owners = possible_chat_owners(&tx, predecessor, lineage, current)?;
+        // The request already proved the exact source stopped or unstarted.
+        // Check every other allocation, including descendants from this boot.
+        owners.retain(|id| *id != predecessor);
+        // A succession can be between its registry commit and admission.
+        if owners.iter().any(|id| super::in_succession(*id)) {
+            return Err("An earlier allocation of this conversation is still starting".into());
+        }
+        require_quiescent_resume(&owners, None, live)?;
+        if let Some(current) = current.filter(|current| *current != predecessor) {
+            succession.list(current);
+        }
+        record_chat_resume(&tx, successor, predecessor, lineage)?;
+        if let Some(pane) = pane {
+            panes::bind_resume(&tx, pane, source, successor)?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     fn lineage_members(&self, lineage: Lineage) -> Result<Vec<TerminalId>, String> {
@@ -595,6 +617,111 @@ fn lineage_members_in(db: &Connection, lineage: Lineage) -> Result<Vec<TerminalI
             .map_err(|_| "Stored session lineage is invalid".to_owned())
     })
     .collect()
+}
+
+fn record_chat_resume(
+    db: &Connection,
+    successor: TerminalId,
+    predecessor: TerminalId,
+    lineage: Lineage,
+) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO session_lineages(session_id,lineage) VALUES (?1,?2)",
+        params![successor.to_string(), lineage.to_string()],
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute(
+        "INSERT INTO session_lineage_predecessors(successor,predecessor) VALUES (?1,?2)",
+        params![successor.to_string(), predecessor.to_string()],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Older successions could fork a lineage and keep the same pane. Resuming
+/// one of those forks in a different pane keeps both relationships. Follow
+/// both until there are no more possible owners, including retained holders.
+fn possible_chat_owners(
+    db: &Connection,
+    session: TerminalId,
+    lineage: Lineage,
+    current: Option<TerminalId>,
+) -> Result<Vec<TerminalId>, String> {
+    // Visit each allocation (0), lineage (1), and pane (2) once.
+    let mut statement = db
+        .prepare_cached(
+            "WITH RECURSIVE related(kind,id) AS (
+           SELECT 0, ?1
+           UNION SELECT 1, ?2
+           UNION SELECT 0, ?3 WHERE ?3 IS NOT NULL
+           UNION SELECT 1, l.lineage FROM related r
+                 JOIN session_lineages l ON l.session_id=r.id WHERE r.kind=0
+           UNION SELECT 0, l.session_id FROM related r
+                 JOIN session_lineages l ON l.lineage=r.id WHERE r.kind=1
+           UNION SELECT 0, id FROM related WHERE kind=1
+           UNION SELECT 2, a.pane FROM related r
+                 JOIN pane_chat_allocations a ON a.allocation=r.id WHERE r.kind=0
+           UNION SELECT 0, a.allocation FROM related r
+                 JOIN pane_chat_allocations a ON a.pane=r.id WHERE r.kind=2
+           UNION SELECT 0, p.predecessor FROM related r
+                 JOIN session_lineage_predecessors p ON p.successor=r.id WHERE r.kind=0
+           UNION SELECT 0, p.successor FROM related r
+                 JOIN session_lineage_predecessors p ON p.predecessor=r.id WHERE r.kind=0
+         )
+         SELECT id FROM related WHERE kind=0",
+        )
+        .map_err(|error| error.to_string())?;
+    statement
+        .query_map(
+            params![
+                session.to_string(),
+                lineage.to_string(),
+                current.map(|id| id.to_string())
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|error| error.to_string())?
+        .map(|id| {
+            id.map_err(|error| error.to_string())?
+                .parse()
+                .map_err(|_| "Stored conversation allocation is invalid".to_owned())
+        })
+        .collect()
+}
+
+fn require_quiescent_resume(
+    members: &[TerminalId],
+    closed_actor: Option<&crate::daemon::holder_registry::Record>,
+    live: impl FnOnce(&[TerminalId]) -> bool,
+) -> Result<(), String> {
+    if live(members) {
+        return Err(
+            "An earlier allocation of this conversation is still starting or running".into(),
+        );
+    }
+    for &id in members {
+        if super::pane_chat_starts::resume_retained_owner(id, closed_actor)? {
+            return Err(
+                "An earlier allocation of this conversation still has a retained owner".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn admit_chat_resume(
+    db: &Connection,
+    successor: TerminalId,
+    closed_actor: Option<&crate::daemon::holder_registry::Record>,
+    live: impl FnOnce(&[TerminalId]) -> bool,
+) -> Result<(), String> {
+    let lineage = lineage_in(db, successor)?.unwrap_or(Lineage(successor));
+    // Capacity already serializes starts within this daemon. A retained
+    // owner can survive a different daemon's admission to the same lineage.
+    let mut owners = possible_chat_owners(db, successor, lineage, None)?;
+    owners.retain(|id| *id != successor);
+    require_quiescent_resume(&owners, closed_actor, live)?;
+    Ok(())
 }
 
 fn lineage_agent_in(db: &Connection, lineage: Lineage) -> Result<Option<Agent>, String> {

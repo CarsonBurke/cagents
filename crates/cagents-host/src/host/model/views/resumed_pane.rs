@@ -36,11 +36,6 @@ impl Registry {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if super::super::pane_chat_starts::allocation_in(&tx, stopped.id)?
-            .is_some_and(|allocation| allocation != started.id)
-        {
-            return Ok(false);
-        }
         // A daemon proof identifies the host, not an allocation on it.
         if started.id != stopped.id
             && started.proof == stopped.proof
@@ -51,6 +46,11 @@ impl Registry {
         let Some(id) = store::chat_pane(&tx, stopped.id)? else {
             return Ok(false);
         };
+        if super::super::pane_chat_starts::current_for_pane(&tx, id)?
+            .is_some_and(|allocation| allocation != started.id)
+        {
+            return Ok(false);
+        }
         let Some(scope) = owner(&tx, id)? else {
             return Ok(false);
         };
