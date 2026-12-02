@@ -247,8 +247,14 @@ impl Observations {
         } else {
             Vec::new()
         };
+        // The row says how old its checks and review are while it has any.
+        let observed_at_unix_ms = if checks.is_empty() && shown.review.is_none() {
+            shown.read.map(|read| read.at_unix_ms)
+        } else {
+            row.observed_at_unix_ms
+        };
         Some(ConversationPullRequest {
-            observed_at_unix_ms: shown.read.map(|read| read.at_unix_ms),
+            observed_at_unix_ms,
             // Its lines are those of the head they were counted on.
             diff: row.diff.filter(|_| shown.head_oid == own.head_oid),
             checks,
@@ -442,6 +448,8 @@ mod tests {
                 if checks { &detail[..] } else { &[] }
             );
             assert_eq!(inspector.diff.is_some(), lines);
+            let dated = if checks || review { 1 } else { 2 };
+            assert_eq!(inspector.observed_at_unix_ms, Some(dated));
             assert_eq!(inspector.pull_request.unwrap(), board);
             let mut project = sidebar();
             assert!(seen.show_sidebar(&mut project));
