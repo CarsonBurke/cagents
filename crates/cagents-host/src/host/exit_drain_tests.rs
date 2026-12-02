@@ -455,6 +455,7 @@ fn run_host() -> (
         lease: None,
         _guard: crate::instance::DaemonAdmissionGuard::acquire().unwrap(),
         retirement_owned_by_updater: false,
+        workspace_candidate: None,
         standby: None,
         fixture_user: None,
         fixture_provider_scheduler: false,

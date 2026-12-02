@@ -3888,6 +3888,13 @@ fn finish_handoff(
         let mut command = Command::new(installation.prefix.join("current/bin/cagents"));
         command.args(["daemon", "start"]);
         crate::install_guard::sanitize_child_environment(&mut command);
+        #[cfg(target_os = "linux")]
+        if installed::selected_candidate(&installation.prefix, &target).is_ok() {
+            command.env(
+                crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV,
+                target.join("bin/cagentsd"),
+            );
+        }
         unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
         guard.inherit_for_install(&mut command)?;
         let started = crate::install_guard::wait_daemon_start(

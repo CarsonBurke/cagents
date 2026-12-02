@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 
+unset CAGENTS_INSTALL_CANDIDATE_DAEMON
+
 # Recovery carries high descriptors that POSIX-only shells cannot close. Move
 # that transport into Bash before running any utility; ordinary installs retain
 # the portable sh path. The recovery worker must preflight this capability before
@@ -53,6 +55,10 @@ installer_tool() (
     exec "$@"
 )
 installer_start_candidate() (
+    export CAGENTS_INSTALL_CANDIDATE_DAEMON="$NEW_VERSION_DIR/bin/cagentsd"
+    if [ "$#" -gt 0 ]; then
+        exec "$1" daemon start
+    fi
     if [ "${CAGENTS_UPDATE_RECOVERY_FD:-}" = 193 ]; then
         # current could have changed independently to an older CLI that cannot
         # seal this bundle. Only the extracted target may validate/forward it.
@@ -1155,7 +1161,7 @@ cleanup() {
                     print_candidate_start_command
                 else
                     candidate_start_completed=0
-                    if installer_tool "$NEW_VERSION_DIR/bin/cagents" daemon start >/dev/null; then
+                    if installer_start_candidate "$NEW_VERSION_DIR/bin/cagents" >/dev/null; then
                         candidate_start_completed=1
                     fi
                     if ! verify_update_census; then

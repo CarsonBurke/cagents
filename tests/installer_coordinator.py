@@ -221,7 +221,8 @@ elif args == ['daemon', 'stop', '--require-empty']:
         except BlockingIOError:
             record('update-busy')
 elif args == ['daemon', 'start']:
-    record('daemon-start-fixture', executable=str(pathlib.Path(sys.argv[0]).resolve()))
+    record('daemon-start-fixture', executable=str(pathlib.Path(sys.argv[0]).resolve()),
+           workspace_candidate=os.environ.get('CAGENTS_INSTALL_CANDIDATE_DAEMON'))
     starts = sum(json.loads(line)['event'] == 'daemon-start-fixture' for line in log.read_text().splitlines())
     if os.environ.get('FIXTURE_DAEMON_START_FAILS') and (not os.environ.get('FIXTURE_FAIL_FIRST_DAEMON_START') or starts == 1):
         sys.exit(1)
@@ -1541,6 +1542,9 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertNotIn(f"'{cli}' daemon start", result.stderr)
         starts = [e['executable'] for e in self.events() if e['event'] == 'daemon-start-fixture']
         self.assertEqual(starts, [str(cli), str(cli)], 'a completed target start must not be retried or replaced')
+        workspace_candidates = [e['workspace_candidate'] for e in self.events()
+                                if e['event'] == 'daemon-start-fixture']
+        self.assertEqual(workspace_candidates, [str(cli.with_name('cagentsd'))] * 2)
         self.assertTrue(Path(self.environment['FIXTURE_DAEMON_STATE']).exists())
         self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
         paths = list(self.downloads.glob('*/update-outcome.json'))

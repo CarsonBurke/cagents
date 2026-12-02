@@ -691,6 +691,10 @@ pub(super) fn perform(
         );
         command.args(["--json", "daemon", "start"]);
         crate::install_guard::sanitize_child_environment(&mut command);
+        #[cfg(target_os = "linux")]
+        if confirmed.replaces_daemon || confirmed.daemon.is_none() {
+            command.env(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV, &daemon);
+        }
         unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
         let output = StartupOutput::create(state)?;
         output.attach(&mut command)?;

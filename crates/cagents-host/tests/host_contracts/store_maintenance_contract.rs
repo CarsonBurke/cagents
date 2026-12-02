@@ -3,8 +3,11 @@
 
 use crate::{cli, user_fixture};
 use cagents::{
+    control::ControlClient,
     daemon::{self, HostLease, RuntimePaths},
+    instance::{self, UiUpdateGuard},
     model::HostSessionProof,
+    terminal_ipc::StartupState,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,7 +19,9 @@ use std::{
             process::CommandExt,
         },
     },
-    process::{Command, Output},
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 fn maintenance(lock: &File, slot: i32, arguments: &[&str]) -> Output {
@@ -92,4 +97,121 @@ fn inherited_store_maintenance_forwards_reservation_to_matched_daemon() {
             "{output:?}"
         );
     }
+}
+
+struct WorkspaceDaemon(Child);
+
+impl WorkspaceDaemon {
+    fn start(guard: Option<&UiUpdateGuard>, candidate: bool) -> (Self, ControlClient) {
+        let executable = cli::cagentsd().canonicalize().unwrap();
+        let mut command = Command::new(&executable);
+        command.stdin(Stdio::null()).stdout(Stdio::null());
+        if let Some(guard) = guard {
+            guard.inherit_for_install(&mut command).unwrap();
+        }
+        if candidate {
+            command.env("CAGENTS_INSTALL_CANDIDATE_DAEMON", &executable);
+        }
+        let mut daemon = Self(command.spawn().unwrap());
+        let socket = RuntimePaths::discover().unwrap().socket;
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            assert!(daemon.0.try_wait().unwrap().is_none(), "daemon exited");
+            if let Ok(client) = ControlClient::connect(&socket) {
+                return (daemon, client);
+            }
+            assert!(Instant::now() < deadline, "daemon did not open its socket");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for WorkspaceDaemon {
+    fn drop(&mut self) {
+        if self.0.try_wait().unwrap().is_none() {
+            // SAFETY: this child is owned and has not been reaped.
+            unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.0.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    self.0.kill().unwrap();
+                    self.0.wait().unwrap();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_managed_replacement_with_a_locked_workspace_is_unresolved() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let run = |arguments: &[&str]| {
+        Command::new(cli::cagents())
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let (old, mut client) = WorkspaceDaemon::start(None, false);
+    let identity = client.workspace_registry_identity().unwrap();
+    let fixture = std::env::current_dir().unwrap();
+    let census_path = fixture.join("census.json");
+    let outcome_path = fixture.join("outcome.json");
+    let output = run(&[
+        "daemon",
+        "capture-update-census",
+        "--output",
+        census_path.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    drop(client);
+    drop(old);
+    let output = run(&["daemon", "downgrade-store", "34"]);
+    assert!(output.status.success(), "{output:?}");
+    let workspace = instance::project_dirs()
+        .unwrap()
+        .data_dir()
+        .join("workspace-model.sqlite3");
+    let lock = rusqlite::Connection::open(workspace).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        lock.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap(),
+        34
+    );
+
+    let guard = UiUpdateGuard::acquire().unwrap();
+    let (candidate, mut client) = WorkspaceDaemon::start(Some(&guard), true);
+    let state = client.startup_state().unwrap();
+    let outcome = run(&[
+        "--no-start",
+        "daemon",
+        "verify-update-census",
+        "--census",
+        census_path.to_str().unwrap(),
+        "--outcome",
+        outcome_path.to_str().unwrap(),
+    ]);
+    assert!(
+        !outcome.status.success(),
+        "unexpected usable recovery: {state:?} {outcome:?}"
+    );
+    assert!(matches!(state, StartupState::Retained { detail } if detail.contains("workspace")));
+    assert!(client.workspace_registry_identity().is_err());
+    drop(client);
+    drop(candidate);
+
+    let (previous, mut client) = WorkspaceDaemon::start(Some(&guard), false);
+    assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
+    assert!(client.workspace_registry_identity().is_err());
+    drop(client);
+    drop(previous);
+    lock.execute_batch("ROLLBACK").unwrap();
+
+    let (_candidate, mut client) = WorkspaceDaemon::start(Some(&guard), true);
+    assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
+    assert_eq!(client.workspace_registry_identity().unwrap(), identity);
 }

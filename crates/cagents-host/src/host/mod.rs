@@ -318,6 +318,8 @@ pub struct DaemonAdmission {
     _guard: crate::instance::DaemonAdmissionGuard,
     lease: Option<std::fs::File>,
     retirement_owned_by_updater: bool,
+    #[cfg(target_os = "linux")]
+    workspace_candidate: Option<std::path::PathBuf>,
     standby: Option<daemon::standby::Activated>,
     #[cfg(all(test, target_os = "linux"))]
     fixture_user: Option<FixtureUser>,
@@ -579,10 +581,15 @@ pub unsafe fn prepare_daemon_admission(
     let retirement_owned_by_updater = std::env::var_os(crate::instance::INSTALL_GUARD_ENV)
         .is_some()
         || crate::upgrade::recovery::has_inherited_receipt()?;
+    #[cfg(target_os = "linux")]
+    let workspace_candidate =
+        std::env::var_os(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV).map(Into::into);
     // SAFETY: the caller guarantees that no other thread accesses environment.
     unsafe {
         std::env::remove_var(crate::instance::DAEMON_FENCE_ENV);
         std::env::remove_var(crate::instance::INSTALL_GUARD_ENV);
+        #[cfg(target_os = "linux")]
+        std::env::remove_var(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV);
         crate::instance::take_daemon_at_boot_marker();
     }
     // SAFETY: this is still the single-threaded entry point.
@@ -591,6 +598,8 @@ pub unsafe fn prepare_daemon_admission(
         _guard: admission,
         lease,
         retirement_owned_by_updater,
+        #[cfg(target_os = "linux")]
+        workspace_candidate,
         standby: None,
         #[cfg(all(test, target_os = "linux"))]
         fixture_user: None,
@@ -1215,6 +1224,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(target_os = "linux")]
     let inherited_update = admission.lease.is_some() && admission._guard.inherited_launch_fence();
+    #[cfg(target_os = "linux")]
+    let managed_candidate = standby.is_some()
+        || inherited_update
+        || (admission._guard.inherited_launch_fence()
+            && admission
+                .workspace_candidate
+                .as_ref()
+                .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == executable)));
     let _lease = acquire_runtime(admission.lease.take())?;
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
@@ -1485,6 +1502,18 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     })?;
+    // A managed Linux candidate may already have migrated storage or adopted
+    // original owners. Keep that daemon and its inspection route, but withhold
+    // Ready so neither the coordinator nor its finisher can certify the update.
+    #[cfg(target_os = "linux")]
+    if managed_candidate && !_durable_workspace {
+        let detail =
+            "The replacement terminal service could not reopen the durable shared workspace";
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain_startup_recovery(detail.into());
+        tracing::error!("{detail}");
+    }
     let next_client_id = AtomicU64::new(1);
     let client_capacity = ClientCapacity::new(MAX_ACTIVE_CLIENTS);
     let mut clients = Vec::new();
