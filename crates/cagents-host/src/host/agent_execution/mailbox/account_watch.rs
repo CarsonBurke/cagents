@@ -77,7 +77,9 @@ impl AccountWatch {
                     changed.store(true, Ordering::Release);
                 }
                 if relevant || rebuild {
-                    notify_courier.wake();
+                    // The shared event thread must not wait for the
+                    // courier's state lock, which can cover fence I/O.
+                    notify_courier.0.wait.wake();
                 }
             },
             // Reading the private registry can chmod it. A metadata

@@ -35,24 +35,23 @@ fn overlapping_subscribers_keep_their_depth_and_event_kinds() {
     let root = fixture.path();
     let child = root.join("refs");
     fs::create_dir(&child).unwrap();
-    let (mut tree, tree_events) = watcher::<PathWatcher>(EventKindMask::CORE);
+    let (mut core, core_events) = watcher::<PathWatcher>(EventKindMask::CORE);
     let (mut parent, parent_events) =
         watcher::<PathWatcher>(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
     let (mut nested, nested_events) = watcher::<PathWatcher>(EventKindMask::CORE);
-    tree.watch(root, RecursiveMode::Recursive).unwrap();
+    core.watch(root, RecursiveMode::NonRecursive).unwrap();
     parent.watch(root, RecursiveMode::NonRecursive).unwrap();
     nested.watch(&child, RecursiveMode::NonRecursive).unwrap();
 
     let branch = child.join("branch");
     fs::write(&branch, "commit").unwrap();
-    created(&tree_events, &branch);
     created(&nested_events, &branch);
     let written = root.join("settings");
     fs::write(&written, "value").unwrap();
     let marker = root.join("marker");
     fs::write(&marker, "").unwrap();
     let parent_changes = created(&parent_events, &marker);
-    let tree_events = created(&tree_events, &marker);
+    let core_events = created(&core_events, &marker);
     let closed = EventKind::Access(AccessKind::Close(AccessMode::Write));
     assert!(
         !parent_changes
@@ -64,9 +63,13 @@ fn overlapping_subscribers_keep_their_depth_and_event_kinds() {
             .iter()
             .any(|event| { event.kind == closed && event.paths.contains(&written) })
     );
-    assert!(!tree_events.iter().any(|event| event.kind == closed));
+    assert!(
+        !core_events
+            .iter()
+            .any(|event| event.kind == closed || event.paths.contains(&branch))
+    );
 
-    drop(tree);
+    drop(core);
     let next_branch = child.join("new-branch");
     fs::write(&next_branch, "commit").unwrap();
     created(&nested_events, &next_branch);
@@ -82,7 +85,7 @@ fn moving_an_ancestor_notifies_the_subscriber_of_a_nested_root() {
     let outer = base.join("worktree");
     let deep = outer.join("metadata");
     fs::create_dir_all(&deep).unwrap();
-    let (mut parent, _) = watcher::<PathWatcher>(EventKindMask::CORE);
+    let (mut parent, parent_events) = watcher::<PathWatcher>(EventKindMask::CORE);
     parent.watch(&base, RecursiveMode::NonRecursive).unwrap();
     parent.watch(&outer, RecursiveMode::NonRecursive).unwrap();
     let (send, receive) = mpsc::channel();
@@ -104,6 +107,11 @@ fn moving_an_ancestor_notifies_the_subscriber_of_a_nested_root() {
     assert!(matches!(error.kind, ErrorKind::WatchNotFound));
     assert_eq!(error.paths, [deep.clone()]);
 
+    // The parent and the moved root can both report the departure.
+    // Wait for a later event before asking to watch the restored directory.
+    let barrier = base.join("move-processed");
+    fs::write(&barrier, "").unwrap();
+    created(&parent_events, &barrier);
     fs::rename(moved, outer).unwrap();
     nested.watch(&deep, RecursiveMode::NonRecursive).unwrap();
     let file = deep.join("ref");
@@ -118,37 +126,6 @@ fn moving_an_ancestor_notifies_the_subscriber_of_a_nested_root() {
             break;
         }
     }
-}
-
-#[test]
-fn changing_native_recursion_signals_only_the_surviving_subscriber() {
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path();
-    let (mut direct, direct_events) = watcher::<PathWatcher>(EventKindMask::CORE);
-    let (mut recursive, recursive_events) = watcher::<PathWatcher>(EventKindMask::CORE);
-    direct.watch(root, RecursiveMode::NonRecursive).unwrap();
-    recursive.watch(root, RecursiveMode::Recursive).unwrap();
-    let edge = direct_events.recv_timeout(Duration::from_secs(3)).unwrap();
-    assert!(edge.need_rescan());
-
-    let marker = root.join("while-recursive");
-    fs::write(&marker, "contents").unwrap();
-    assert!(
-        created(&recursive_events, &marker)
-            .iter()
-            .all(|event| !event.need_rescan())
-    );
-    created(&direct_events, &marker);
-    drop(recursive);
-    loop {
-        let edge = direct_events.recv_timeout(Duration::from_secs(3)).unwrap();
-        if edge.need_rescan() {
-            break;
-        }
-    }
-    let marker = root.join("after-downgrade");
-    fs::write(&marker, "contents").unwrap();
-    created(&direct_events, &marker);
 }
 
 #[test]
@@ -215,41 +192,6 @@ fn unlinking_a_watched_symlink_invalidates_nested_coverage() {
     assert_eq!(error.paths, [nested]);
 }
 
-#[test]
-fn a_quota_error_signals_every_recursive_owner_of_the_native_batch() {
-    let mut routes = Routes::default();
-    let mut register = |path: &str, mode| {
-        let (send, receive) = mpsc::channel();
-        routes
-            .roots
-            .entry(path.into())
-            .or_default()
-            .put(Registration {
-                subscriber: Arc::new(Subscriber {
-                    kinds: EventKindMask::CORE,
-                    callback: Mutex::new(Box::new(send)),
-                }),
-                mode,
-                relative_path: None,
-            });
-        receive
-    };
-    let first = register("/first", RecursiveMode::Recursive);
-    let skipped = register("/skipped", RecursiveMode::Recursive);
-    let direct = register("/first/refs", RecursiveMode::NonRecursive);
-    let file = PathBuf::from("/first/refs/new");
-    let error = Error::new(ErrorKind::MaxFilesWatch).add_path(file.clone());
-    dispatch(&Mutex::new(routes), Err(error));
-
-    let reported = first.try_recv().unwrap().unwrap_err();
-    assert!(matches!(reported.kind, ErrorKind::MaxFilesWatch));
-    assert_eq!(reported.paths, [file]);
-    let reported = skipped.try_recv().unwrap().unwrap_err();
-    assert!(matches!(reported.kind, ErrorKind::MaxFilesWatch));
-    assert!(reported.paths.is_empty());
-    assert!(direct.try_recv().is_err());
-}
-
 fn native_instances(paths: &[PathBuf]) -> usize {
     let inodes = paths
         .iter()
@@ -277,11 +219,6 @@ fn process_watch_plan<W: Watcher>(root: &Path) -> (Vec<W>, Vec<PathBuf>) {
     let mut owners = Vec::new();
     let mut paths = Vec::new();
     for (directory, mode, kinds) in [
-        (
-            "repository/refs",
-            RecursiveMode::Recursive,
-            EventKindMask::CORE,
-        ),
         (
             "documents",
             RecursiveMode::NonRecursive,
@@ -313,13 +250,26 @@ fn process_watch_plan<W: Watcher>(root: &Path) -> (Vec<W>, Vec<PathBuf>) {
 }
 
 #[test]
-fn active_watchers_share_one_native_queue_and_release_their_paths() {
+fn small_subscriptions_share_a_queue_separate_from_git() {
     let fixture = tempfile::tempdir().unwrap();
-    let (baseline, baseline_paths) =
+    let refs = fixture.path().join("git-refs");
+    fs::create_dir(&refs).unwrap();
+    let (mut git, git_events) = watcher::<RecommendedWatcher>(EventKindMask::CORE);
+    git.watch(&refs, RecursiveMode::Recursive).unwrap();
+    let (mut direct, _) = watcher::<PathWatcher>(EventKindMask::CORE);
+    assert!(direct.watch(&refs, RecursiveMode::Recursive).is_err());
+
+    let (baseline, mut baseline_paths) =
         process_watch_plan::<RecommendedWatcher>(&fixture.path().join("separate"));
-    let (shared, shared_paths) = process_watch_plan::<PathWatcher>(&fixture.path().join("shared"));
-    assert_eq!(native_instances(&baseline_paths), baseline.len());
-    assert_eq!(native_instances(&shared_paths), 1);
+    let (shared, mut shared_paths) =
+        process_watch_plan::<PathWatcher>(&fixture.path().join("shared"));
+    baseline_paths.push(refs.clone());
+    shared_paths.push(refs.clone());
+    assert_eq!(native_instances(&baseline_paths), baseline.len() + 1);
+    assert_eq!(native_instances(&shared_paths), 2);
     drop(shared);
-    assert_eq!(native_instances(&shared_paths), 0);
+    assert_eq!(native_instances(&shared_paths), 1);
+    let marker = refs.join("new-ref");
+    fs::write(&marker, "commit").unwrap();
+    created(&git_events, &marker);
 }

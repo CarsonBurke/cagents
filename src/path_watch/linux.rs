@@ -30,7 +30,6 @@ impl Subscriber {
 
 struct Registration {
     subscriber: Arc<Subscriber>,
-    mode: RecursiveMode,
     relative_path: Option<PathBuf>,
 }
 
@@ -92,15 +91,9 @@ struct Destination {
 }
 
 impl Routes {
-    fn destinations(
-        &self,
-        paths: &[PathBuf],
-        kind: Option<EventKind>,
-        recursive_only: bool,
-    ) -> Vec<Destination> {
+    fn destinations(&self, paths: &[PathBuf], kind: Option<EventKind>) -> Vec<Destination> {
         let accepts = |registration: &Registration| {
-            (!recursive_only || registration.mode == RecursiveMode::Recursive)
-                && kind.is_none_or(|kind| registration.subscriber.kinds.matches(&kind))
+            kind.is_none_or(|kind| registration.subscriber.kinds.matches(&kind))
         };
         let mut destinations: Vec<Destination> = Vec::new();
         if paths.is_empty() {
@@ -119,16 +112,14 @@ impl Routes {
             return destinations;
         }
         for (index, path) in paths.iter().enumerate() {
-            for (depth, root) in path.ancestors().enumerate() {
+            for root in path.ancestors().take(2) {
                 for registration in self
                     .roots
                     .get(root)
                     .into_iter()
                     .flat_map(|root| &root.registrations)
                 {
-                    if (depth > 1 && registration.mode != RecursiveMode::Recursive)
-                        || !accepts(registration)
-                    {
+                    if !accepts(registration) {
                         continue;
                     }
                     let subscriber = &registration.subscriber;
@@ -221,31 +212,6 @@ impl Routes {
         }
         lost
     }
-
-    fn failed_expansion(&mut self, already_notified: &[Destination]) -> Vec<Arc<Subscriber>> {
-        // A quota failure stops notify's entire pending recursive expansion
-        // batch. An unrelated tree may have been skipped without its own error.
-        let mut seen: HashSet<_> = already_notified
-            .iter()
-            .map(|target| Arc::as_ptr(&target.subscriber))
-            .collect();
-        let mut skipped = Vec::new();
-        for root in self.roots.values_mut() {
-            let mut recursive = false;
-            for registration in &root.registrations {
-                if registration.mode == RecursiveMode::Recursive {
-                    recursive = true;
-                    if seen.insert(Arc::as_ptr(&registration.subscriber)) {
-                        skipped.push(registration.subscriber.clone());
-                    }
-                }
-            }
-            if recursive {
-                root.invalidate();
-            }
-        }
-        skipped
-    }
 }
 
 fn dispatch(routes: &Mutex<Routes>, event: Result<Event>) {
@@ -253,26 +219,14 @@ fn dispatch(routes: &Mutex<Routes>, event: Result<Event>) {
         Ok(event) => (&event.paths, Some(event.kind)),
         Err(error) => (&error.paths, None),
     };
-    let quota = event
-        .as_ref()
-        .is_err_and(|error| matches!(error.kind, ErrorKind::MaxFilesWatch));
-    let (destinations, invalidated, skipped) = {
+    let (destinations, invalidated) = {
         let mut routes = routes.lock().unwrap_or_else(|p| p.into_inner());
-        let destinations = routes.destinations(paths, kind, quota);
-        let invalidated = routes.invalidated(&event);
-        let skipped = if quota {
-            routes.failed_expansion(&destinations)
-        } else {
-            Vec::new()
-        };
-        (destinations, invalidated, skipped)
+        let destinations = routes.destinations(paths, kind);
+        (destinations, routes.invalidated(&event))
     };
     deliver(destinations, event);
     for (subscriber, path) in invalidated {
         subscriber.send(Err(Error::watch_not_found().add_path(path)));
-    }
-    for subscriber in skipped {
-        subscriber.send(Err(Error::new(ErrorKind::MaxFilesWatch)));
     }
 }
 
@@ -301,8 +255,7 @@ fn send(destination: Destination, mut event: Result<Event>) {
     destination.subscriber.send(event);
 }
 
-// Notify errors can include an io::Error, which isn't Clone. Preserve
-// MaxFilesWatch in particular: Git uses it to give metadata watch priority.
+// Notify errors can include an io::Error, which isn't Clone.
 fn copy_error(source: &Error) -> Error {
     let kind = match &source.kind {
         ErrorKind::Generic(text) => ErrorKind::Generic(text.clone()),
@@ -351,7 +304,7 @@ impl Service {
             .routes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .destinations(std::slice::from_ref(&path), None, false);
+            .destinations(std::slice::from_ref(&path), None);
         destinations.retain(|destination| !Arc::ptr_eq(&destination.subscriber, except));
         let event = match result {
             Ok(()) => Ok(Event::new(EventKind::Other)
@@ -371,20 +324,7 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn strongest(registrations: &[Registration]) -> Option<RecursiveMode> {
-    registrations.first().map(|_| {
-        if registrations
-            .iter()
-            .any(|registration| registration.mode == RecursiveMode::Recursive)
-        {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        }
-    })
-}
-
-/// A notify subscription. Its callback must signal and return without
+/// A nonrecursive subscription. Callbacks must signal and return without
 /// waiting for a watch registration or removal.
 pub struct PathWatcher {
     service: Arc<Service>,
@@ -392,29 +332,19 @@ pub struct PathWatcher {
     paths: HashSet<PathBuf>,
 }
 
-enum Release {
-    Unwatch,
-    Downgrade,
-}
-
 impl PathWatcher {
-    // Take the native mutex before updating routes. The notify thread never
-    // takes it and route guards never span a call into notify, which waits
-    // synchronously for that thread to apply each registration.
-    fn remove(&self, routes: &mut Routes, path: &Path) -> Option<Release> {
-        let root = routes.roots.get_mut(path)?;
-        let before = strongest(&root.registrations);
+    // The caller holds the native mutex. The event thread uses only routes.
+    fn remove(&self, routes: &mut Routes, path: &Path) -> bool {
+        let Some(root) = routes.roots.get_mut(path) else {
+            return false;
+        };
         root.registrations
             .retain(|entry| !Arc::ptr_eq(&entry.subscriber, &self.subscriber));
-        let after = strongest(&root.registrations);
-        if after.is_none() {
+        if root.registrations.is_empty() {
             routes.roots.remove(path);
-            Some(Release::Unwatch)
-        } else if after != before {
-            root.identity = None;
-            Some(Release::Downgrade)
+            true
         } else {
-            None
+            false
         }
     }
 }
@@ -435,49 +365,37 @@ impl Watcher for PathWatcher {
     }
 
     fn watch(&mut self, path: &Path, mode: RecursiveMode) -> Result<()> {
+        if mode == RecursiveMode::Recursive {
+            return Err(Error::generic("shared path watches are nonrecursive"));
+        }
         let absolute = absolute(path)?;
         let mut native = self
             .service
             .native
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let (previous, combined, installed, invalidation, retired) = {
+        let (installed, invalidation, retired) = {
             let mut routes = self
                 .service
                 .routes
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let root = routes.roots.entry(absolute.clone()).or_default();
-            let previous = strongest(&root.registrations);
             // Install the route before notify handles AddWatch. Its next
             // event may invalidate this path even before we get the reply.
             let retired = root.put(Registration {
                 subscriber: self.subscriber.clone(),
-                mode,
                 relative_path: (!path.is_absolute()).then(|| path.to_owned()),
             });
-            let combined = strongest(&root.registrations).expect("a subscriber was registered");
-            (
-                previous,
-                combined,
-                root.identity,
-                root.invalidation,
-                retired,
-            )
+            (root.identity, root.invalidation, retired)
         };
 
-        let mode_changed = previous.is_some_and(|previous| previous != combined);
         let before = Identity::of(&absolute);
-        // Joining an intact root in nonrecursive mode needs only that
-        // directory. In particular, it cannot fail on a recursive walk.
-        let reusing = mode == RecursiveMode::NonRecursive
-            && !mode_changed
-            && installed.is_some()
-            && installed == before;
+        let reusing = installed.is_some() && installed == before;
         let mut result = if reusing {
             Ok(())
         } else {
-            native.watch(&absolute, combined)
+            native.watch(&absolute, mode)
         };
         let after = if reusing {
             before
@@ -510,18 +428,16 @@ impl Watcher for PathWatcher {
                 root.registrations
                     .retain(|entry| !Arc::ptr_eq(&entry.subscriber, &self.subscriber));
             }
-            if root.registrations.is_empty() {
+            let last = root.registrations.is_empty();
+            if last {
                 routes.roots.remove(&absolute);
             }
             drop(routes);
-            match previous {
-                Some(previous) if mode_changed => Some(native.watch(&absolute, previous)),
-                Some(_) => Some(Err(copy_error(error))),
-                None => {
-                    // A failed recursive registration can leave a partial tree.
-                    let _ = native.unwatch(&absolute);
-                    None
-                }
+            if last {
+                let _ = native.unwatch(&absolute);
+                None
+            } else {
+                Some(Err(copy_error(error)))
             }
         } else {
             root.identity = after;
@@ -529,7 +445,7 @@ impl Watcher for PathWatcher {
             drop(routes);
             self.paths.insert(absolute.clone());
             let rebound = installed.is_some() && before != installed;
-            (mode_changed || rebound).then_some(Ok(()))
+            rebound.then_some(Ok(()))
         };
         drop(native);
         if let Some(coverage) = coverage {
@@ -558,17 +474,10 @@ impl Watcher for PathWatcher {
                 .unwrap_or_else(|p| p.into_inner()),
             &absolute,
         );
-        match operation {
-            Some(Release::Unwatch) => native.unwatch(&absolute),
-            Some(Release::Downgrade) => {
-                let result = native.watch(&absolute, RecursiveMode::NonRecursive);
-                let coverage = result.as_ref().map(|_| ()).map_err(copy_error);
-                drop(native);
-                self.service
-                    .coverage_changed(absolute, &self.subscriber, coverage);
-                result
-            }
-            None => Ok(()),
+        if operation {
+            native.unwatch(&absolute)
+        } else {
+            Ok(())
         }
     }
 
@@ -579,68 +488,35 @@ impl Watcher for PathWatcher {
 
 impl Drop for PathWatcher {
     fn drop(&mut self) {
-        if self.paths.is_empty() {
-            return;
-        }
-        let mut native = self
-            .service
-            .native
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let operations = {
-            let mut routes = self
+        let paths: Vec<_> = self.paths.iter().collect();
+        // Hand the native mutex back between batches. A document watch can
+        // own many paths even though each registration is nonrecursive.
+        for batch in paths.chunks(32) {
+            let mut native = self
                 .service
-                .routes
+                .native
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            self.paths
-                .iter()
-                .filter_map(|path| self.remove(&mut routes, path).map(|op| (path, op)))
-                .collect::<Vec<_>>()
-        };
-        let mut coverage = Vec::new();
-        // Missing watches are normal after a subtree is moved or deleted.
-        // Bound each retry's suffix so a large deletion cannot make cleanup
-        // quadratic in the repository monitor's registrations.
-        for batch in operations.chunks(64) {
-            let mut pending = batch
-                .iter()
-                .map(|(path, op)| match op {
-                    Release::Unwatch => PathOp::unwatch(path.as_path()),
-                    Release::Downgrade => PathOp::watch_non_recursive(path.as_path()),
-                })
-                .collect::<Vec<_>>();
-            let mut failed = BTreeMap::new();
-            while !pending.is_empty() {
-                match native.update_paths(pending) {
+            let mut operations = {
+                let mut routes = self
+                    .service
+                    .routes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                batch
+                    .iter()
+                    .filter(|path| self.remove(&mut routes, path))
+                    .map(|path| PathOp::unwatch(path.as_path()))
+                    .collect::<Vec<_>>()
+            };
+            while !operations.is_empty() {
+                match native.update_paths(operations) {
                     Ok(()) => break,
-                    Err(error) if error.origin.is_some() => {
-                        if let Some(PathOp::Watch(path, _)) = error.origin {
-                            failed.insert(path, error.source);
-                        }
-                        pending = error.remaining;
-                    }
-                    Err(error) => {
-                        for (path, op) in batch {
-                            if matches!(op, Release::Downgrade) {
-                                failed.insert((*path).clone(), copy_error(&error.source));
-                            }
-                        }
-                        break;
-                    }
+                    // Notify may already have retired a missing directory.
+                    Err(error) if error.origin.is_some() => operations = error.remaining,
+                    Err(_) => break,
                 }
             }
-            for (path, op) in batch {
-                if matches!(op, Release::Downgrade) {
-                    let result = failed.remove(path.as_path()).map_or(Ok(()), Err);
-                    coverage.push(((*path).clone(), result));
-                }
-            }
-        }
-        drop(native);
-        for (path, result) in coverage {
-            self.service
-                .coverage_changed(path, &self.subscriber, result);
         }
     }
 }
