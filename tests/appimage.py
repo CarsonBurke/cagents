@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class AppImageLaunch(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="cagents-appimage-")
+        directory = tempfile.TemporaryDirectory(prefix="cagents-appimage-", dir="/var/tmp")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.home = self.root / "home"
@@ -105,6 +105,7 @@ printf 'open existing %s\\n' "$1" >>"$CALLS"
     def assert_staging_refused(self, result, installed):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cold installation", result.stderr)
+        self.assertIn("docs/installation.md#cold-installation-for-older-linux-installs", result.stderr)
         self.assertFalse(self.log.exists(), "the old UI or installer was called")
         self.assertEqual((self.prefix / "current").readlink(), Path("versions") / installed)
         self.assertFalse((self.prefix / "versions/0.2.6").exists())

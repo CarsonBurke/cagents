@@ -60,7 +60,7 @@ if [[ -e $current || -L $current ]]; then
         # release that includes it. Ask the installed CLI before staging.
         if ! stage_help=$("$existing/bin/cagents" record-deferred-install --help 2>/dev/null) ||
             ! [[ $stage_help =~ (^|[[:space:]])--stage-only([[:space:]]|$) ]]; then
-            fail 'the installed version cannot review a staged update. Follow the cold installation steps at https://github.com/CarsonBurke/cagents/blob/main/docs/daemon.md#compatible-upgrades'
+            fail 'the installed version cannot review a staged update. Follow the cold installation steps at https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md#cold-installation-for-older-linux-installs'
         fi
         # Keep the existing UI open so it can offer the staged update.
         "$existing/bin/cagents" ui "$@"
