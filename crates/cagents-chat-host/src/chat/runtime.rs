@@ -64,6 +64,8 @@ mod store;
 pub use store::Unread;
 mod websocket;
 pub use store::Store;
+#[cfg(test)]
+pub(crate) use store::history_test;
 
 /// The refusal to interrupt a run that has already stopped being the
 /// provider's active turn, so a caller can tell a turn that ended first
