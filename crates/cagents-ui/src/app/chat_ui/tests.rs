@@ -22305,6 +22305,27 @@ fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
     assert!(app.notices.is_empty());
 }
 
+/// The way back to a terminal is asked for too, so its failure is kept as well.
+#[test]
+fn a_return_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
+    let health = crate::daemon_health::State::Unreachable {
+        since: std::time::SystemTime::UNIX_EPOCH,
+    };
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    let _ = app.update(Message::ChatUi(Action::Switch(card)));
+    let target = app.chat_ui.phases[&card].target();
+    let reason = "the daemon closed the connection before responding";
+    let _ = app.handle_chat_ui_inner(Action::HandoffFinished(target, Err(reason.into())));
+    let notice = app.status.take().expect("the failure is reported");
+    app.notices.clear();
+    app.report_notice_under(notice, &health);
+    let [entry] = app.notices.entries.make_contiguous() else {
+        panic!("the failure is kept");
+    };
+    assert!(entry.notice.message.ends_with("to a terminal."));
+    assert_eq!(entry.notice.details.as_deref(), Some(reason));
+}
+
 #[test]
 fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
     let (mut app, card, _) = draft_app();

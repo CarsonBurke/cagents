@@ -12980,15 +12980,18 @@ impl Cagents {
             _ => None,
         }
     }
-    /// Shown over a terminal while it is being switched to native chat, which
-    /// can take as long as the daemon does to answer.
-    pub(super) fn terminal_switch_progress(&self, card: CardId) -> Option<Element<'_, Message>> {
-        if !matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(_)))
-            || !matches!(
+    /// Whether this terminal is being switched to native chat.
+    pub(super) fn terminal_switch_pending(&self, card: CardId) -> bool {
+        matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(_)))
+            && matches!(
                 self.card_state(card).map(|state| &state.kind),
                 Some(CardKind::Terminal(_))
             )
-        {
+    }
+    /// Shown over a terminal while it is being switched to native chat, which
+    /// can take as long as the daemon does to answer.
+    pub(super) fn terminal_switch_progress(&self, card: CardId) -> Option<Element<'_, Message>> {
+        if !self.terminal_switch_pending(card) {
             return None;
         }
         Some(
@@ -20575,7 +20578,16 @@ impl Cagents {
                             runtime.refresh_session();
                             runtime.terminal_handoff_stopped = true;
                         }
-                        self.status = Some(TransientNotice::error(failure.message));
+                        let pane = self
+                            .notice_pane_name(target.card)
+                            .unwrap_or_else(|| "a conversation".to_owned());
+                        self.status = Some(
+                            TransientNotice::error(format!(
+                                "Could not return {pane} to a terminal."
+                            ))
+                            .with_details(failure.message)
+                            .answering_request(),
+                        );
                         self.reread_chat_activity(target);
                         return if close {
                             self.begin_chat_close(target.card)

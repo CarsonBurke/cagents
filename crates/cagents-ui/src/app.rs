@@ -13624,14 +13624,16 @@ impl Cagents {
                     content.push(strip);
                 }
                 // Laid over the terminal rather than above it, so waiting
-                // does not resize the agent that is still running in it.
-                content.push(match self.terminal_switch_progress(id) {
-                    Some(progress) => iced::widget::stack![terminal, progress]
+                // does not resize the agent that is still running in it. The
+                // stack is there either way, so the terminal's widget keeps
+                // its state as the progress comes and goes.
+                content.push(
+                    iced::widget::stack![terminal]
+                        .extend(self.terminal_switch_progress(id))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .into(),
-                    None => terminal,
-                });
+                );
                 widget::column::with_children(content).height(Length::Fill).into()
             }
             #[cfg(feature = "integrated-browser")]
