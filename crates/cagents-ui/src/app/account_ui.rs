@@ -1794,6 +1794,30 @@ pub enum Action {
 impl Action {
     /// Whether this is the reader acting on the account surfaces, which a
     /// dialog in front of them must stop. Closing a popup never is.
+    /// Whether the action is one a chip's popover sends, which goes on
+    /// while it holds the keyboard as the chrome popup open.
+    pub(super) fn sent_by_popover(&self) -> bool {
+        matches!(
+            self,
+            Self::Popover(_)
+                | Self::Escape(_)
+                | Self::Dismiss(_)
+                | Self::ShowAccount(_)
+                | Self::OpenPane
+                | Self::Refresh(_)
+                | Self::Install(_)
+                | Self::SignIn(_)
+                | Self::SignInWithCode(_)
+                | Self::CancelLogin(_)
+                | Self::UseReportedLogin { .. }
+                | Self::ResetStart(..)
+                | Self::ResetConfirm(_)
+                | Self::ResetCancel(_)
+                | Self::ResetRecover(..)
+                | Self::PreviewRow { .. }
+        )
+    }
+
     pub(super) fn blocked_while_modal(&self) -> bool {
         matches!(
             self,
@@ -3678,9 +3702,10 @@ impl Cagents {
             self.chrome_ui.open_popup(),
             Some(chrome_ui::Popup::Account(_))
         );
+        // As long as it has something to show: see `account_popover_content`.
         let shown = self
             .account_popover()
-            .is_some_and(|account| self.account_ui.uses(account.account.provider));
+            .is_some_and(|account| self.chip_lead(account.account.provider).is_some());
         if (popup_open && !shown) || (!popup_open && self.account_ui.popover.is_some()) {
             self.close_account_popover();
         }
@@ -3689,11 +3714,12 @@ impl Cagents {
     /// Escape in the open account popover or menu: withdraws the question
     /// it asks, else dismisses it back to `opener`.
     pub(super) fn escape_account_popup(&mut self, opener: widget::Id) -> Task<Message> {
-        if self.account_forget_asked() {
+        if self.account_popover().is_some() {
+            if let Some(id) = self.usage_reset_asked(true) {
+                return self.update_account_ui(Action::ResetCancel(id));
+            }
+        } else if self.account_forget_asked() {
             return self.update_account_ui(Action::RemoveCancel);
-        }
-        if let Some(id) = self.usage_reset_asked(true) {
-            return self.update_account_ui(Action::ResetCancel(id));
         }
         self.update_account_ui(Action::Dismiss(opener))
     }
@@ -10844,6 +10870,12 @@ mod app_tests {
             assert!(app.chrome_ui.is_open(), "it holds the keyboard");
         };
         open(&mut app);
+        // Its own actions go on while it holds the keyboard; the Accounts
+        // pane's wait, as they do for any chrome popup.
+        let _ = app.update(Message::AccountUi(Action::AddMenu(true)));
+        assert!(!app.account_ui.table.add_menu, "the pane's menu waits");
+        let _ = app.update(Message::AccountUi(Action::Refresh(id.clone())));
+        assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Account(provider)));
         let _ = app.update(Message::ChromeUi(chrome_ui::Action::Close));
         assert_eq!(app.account_ui.popover, None, "a press beyond it closed it");
         open(&mut app);
