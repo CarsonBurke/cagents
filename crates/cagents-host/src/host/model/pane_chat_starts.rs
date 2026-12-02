@@ -96,6 +96,18 @@ pub(in crate::host) struct StartView {
     pub retired: bool,
 }
 
+pub(super) fn migrate_local_drafts(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE local_pane_chat_drafts(
+             pane TEXT NOT NULL REFERENCES pane_chat_starts(pane) ON DELETE CASCADE,
+             candidate TEXT NOT NULL REFERENCES pane_chat_allocations(allocation) ON DELETE CASCADE,
+             draft TEXT NOT NULL,
+             PRIMARY KEY(pane,candidate,draft)
+         ) STRICT, WITHOUT ROWID;",
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
         "CREATE TABLE pane_chat_starts(
@@ -190,17 +202,64 @@ impl Registry {
         Ok(current.is_none_or(|current| current == allocation))
     }
 
+    /// A fresh draft can replace a quiescent successor once the original
+    /// first-send source is known. A migrated binding without that evidence
+    /// cannot distinguish a stale copy of its first send from a new draft.
+    pub(in crate::host) fn local_draft_is_fresh(
+        &self,
+        pane: CardId,
+        previous: &Binding,
+        draft: TerminalId,
+        candidate: TerminalId,
+    ) -> Result<bool, String> {
+        Ok(local_candidate_known(&self.db, pane, previous.candidate.id)?
+            && self.db.prepare_cached(
+                "SELECT NOT EXISTS(SELECT 1 FROM local_pane_chat_drafts WHERE pane=?1 AND draft=?2)
+                    AND NOT EXISTS(SELECT 1 FROM pane_chat_allocations WHERE pane=?1 AND allocation=?2)
+                    AND NOT EXISTS(SELECT 1 FROM pane_chat_allocations WHERE allocation=?3)",
+            )
+            .and_then(|mut statement| statement.query_row(
+                params![pane.to_string(), draft.to_string(), candidate.to_string()], |row| row.get(0),
+            ))
+            .map_err(|error| error.to_string())?)
+    }
+
     /// The caller holds the workspace writer while checking the previous
     /// allocation's ownership. An independent writer cannot replace that basis.
+    #[cfg(test)]
     pub(in crate::host) fn bind_pane_chat_start(
         &mut self,
         pane: CardId,
         previous: Option<&Binding>,
         candidate: &Session,
     ) -> Result<bool, String> {
+        self.bind_pane_chat_draft(pane, previous, candidate, None)
+    }
+
+    pub(in crate::host) fn bind_pane_chat_draft(
+        &mut self,
+        pane: CardId,
+        previous: Option<&Binding>,
+        candidate: &Session,
+        local_draft: Option<TerminalId>,
+    ) -> Result<bool, String> {
+        let tx = self.db.transaction().map_err(|error| error.to_string())?;
+        if local_draft.is_some()
+            && !previous.is_some_and(|binding| {
+                binding.current == candidate.id && binding.candidate == *candidate
+            })
+            && tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pane_chat_allocations WHERE allocation=?1)",
+                    [candidate.id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|error| error.to_string())?
+        {
+            return Ok(false);
+        }
         let current = candidate.id.to_string();
         let candidate = serde_json::to_string(candidate).map_err(|error| error.to_string())?;
-        let tx = self.db.transaction().map_err(|error| error.to_string())?;
         let changed = match previous {
             Some(previous) => tx.execute(
                 "UPDATE pane_chat_starts SET candidate=?1,current_allocation=?4 WHERE pane=?2 AND candidate=?3 AND current_allocation=?5",
@@ -220,10 +279,37 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         if changed == 1 {
             record_allocation(&tx, &current, &pane.to_string())?;
+            if let Some(draft) = local_draft
+                && match previous {
+                    Some(previous) => local_candidate_known(&tx, pane, previous.candidate.id)?,
+                    None => true,
+                }
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO local_pane_chat_drafts(pane,candidate,draft) VALUES(?1,?2,?3)",
+                    params![pane.to_string(), current, draft.to_string()],
+                ).map_err(|error| error.to_string())?;
+            }
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(changed == 1)
     }
+}
+
+fn local_candidate_known(
+    db: &Connection,
+    pane: CardId,
+    candidate: TerminalId,
+) -> Result<bool, String> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM local_pane_chat_drafts WHERE pane=?1 AND candidate=?2)",
+    )
+    .and_then(|mut statement| {
+        statement.query_row(params![pane.to_string(), candidate.to_string()], |row| {
+            row.get(0)
+        })
+    })
+    .map_err(|error| error.to_string())
 }
 
 pub(super) fn allocation_in(

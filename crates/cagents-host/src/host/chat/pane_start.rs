@@ -198,11 +198,23 @@ impl Reservation {
             }
         };
         let eligible = if let (None, Some(binding)) = (canonical, binding.as_ref()) {
+            if binding.current.as_uuid().is_nil() {
+                return Err(error(PANE_CLOSED));
+            }
             // After a failed start, provider/account/permission choices may
             // change this accepted ID's recipe. Check the saved launch's owner
             // below before permitting that same draft's next candidate.
             binding.current == request.source.id
                 || (binding.current == candidate.id && binding.candidate == *candidate)
+                || (binding.current != binding.candidate.id
+                    && registry
+                        .local_draft_is_fresh(
+                            request.card,
+                            binding,
+                            request.source.id,
+                            candidate.id,
+                        )
+                        .map_err(unavailable)?)
         } else {
             current == &request.source
                 || current == candidate
@@ -246,7 +258,12 @@ impl Reservation {
             token,
         };
         if !registry
-            .bind_pane_chat_start(request.card, binding.as_ref(), candidate)
+            .bind_pane_chat_draft(
+                request.card,
+                binding.as_ref(),
+                candidate,
+                canonical.is_none().then_some(request.source.id),
+            )
             .map_err(unavailable)?
         {
             return Err(pane_changed());
@@ -1024,6 +1041,143 @@ for line in sys.stdin:
         let mut shared = local;
         shared.allow_local = false;
         assert!(Reservation::new(&fixture.host, &shared, &fixture.candidate()).is_err());
+    }
+
+    #[test]
+    fn a_quiescent_local_successor_can_be_replaced_by_a_fresh_draft() {
+        let fixture = Fixture::new();
+        let local = PaneChatStart {
+            card: CardId::new(),
+            allow_local: true,
+            ..fixture.request.clone()
+        };
+        let first = fixture.candidate();
+        drop(Reservation::new(&fixture.host, &local, &first).unwrap());
+        let successor = fixture.candidate();
+        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+        let succession = writer
+            .lock()
+            .unwrap()
+            .succeed(successor.id, first.id, None, |_| false)
+            .unwrap();
+        let fresh = PaneChatStart {
+            source: fixture.candidate(),
+            ..local.clone()
+        };
+        let candidate = fixture.candidate();
+        assert_eq!(
+            Reservation::new(&fixture.host, &fresh, &candidate)
+                .err()
+                .unwrap()
+                .message,
+            PANE_RUNNING
+        );
+        drop(succession);
+
+        // A different local card can consume the same draft ID. Its record
+        // must not prevent a new candidate in this card.
+        let elsewhere = PaneChatStart {
+            card: CardId::new(),
+            ..fresh.clone()
+        };
+        drop(Reservation::new(&fixture.host, &elsewhere, &fixture.candidate()).unwrap());
+        let mut proof = fixture.host.lock().unwrap().proof().clone();
+        proof.host_incarnation = HostIncarnation::new("replacement");
+        let mut replacement = HostState::new(proof);
+        replacement
+            .install_model(Registry::at(&fixture._directory.path().join("model.sqlite3")).unwrap());
+        let replacement = Arc::new(HostLock::new(replacement));
+
+        assert_eq!(
+            Reservation::new(&replacement, &local, &fixture.candidate())
+                .err()
+                .unwrap()
+                .message,
+            PANE_CHANGED,
+            "the original first send must remain stale after daemon replacement"
+        );
+        assert_eq!(
+            Reservation::new(&replacement, &fresh, &successor)
+                .err()
+                .unwrap()
+                .message,
+            PANE_CHANGED,
+            "an older allocation must never be excluded from the owner checks as a fresh candidate"
+        );
+        drop(Reservation::new(&replacement, &fresh, &candidate).unwrap());
+        assert_eq!(binding(&replacement, local.card).current, candidate.id);
+        assert_eq!(
+            validate_known_allocation(&replacement, &successor)
+                .unwrap_err()
+                .message,
+            REPLACED
+        );
+    }
+
+    #[test]
+    fn a_migrated_local_binding_cannot_treat_an_unknown_old_draft_as_fresh() {
+        let fixture = Fixture::new();
+        let local = PaneChatStart {
+            card: CardId::new(),
+            allow_local: true,
+            ..fixture.request.clone()
+        };
+        let first = fixture.candidate();
+        let successor = fixture.candidate();
+        {
+            let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+            let mut registry = writer.lock().unwrap();
+            assert!(
+                registry
+                    .bind_pane_chat_start(local.card, None, &first)
+                    .unwrap()
+            );
+            drop(
+                registry
+                    .succeed(successor.id, first.id, None, |_| false)
+                    .unwrap(),
+            );
+        }
+        let proof = fixture.host.lock().unwrap().proof().clone();
+        let retry_candidate = fixture.candidate();
+        let arbitrary = fixture.candidate();
+        let Fixture {
+            _directory: directory,
+            host,
+            ..
+        } = fixture;
+        drop(host);
+        let path = directory.path().join("model.sqlite3");
+        assert_eq!(Registry::downgrade_at(&path, 41).unwrap(), Some(42));
+
+        let mut replacement = HostState::new(proof);
+        replacement.install_model(Registry::at(&path).unwrap());
+        let replacement = Arc::new(HostLock::new(replacement));
+        let refused = || {
+            assert_eq!(
+                Reservation::new(&replacement, &local, &arbitrary)
+                    .err()
+                    .unwrap()
+                    .message,
+                PANE_CHANGED
+            );
+        };
+        refused();
+
+        let retry = PaneChatStart {
+            source: successor,
+            ..local.clone()
+        };
+        drop(Reservation::new(&replacement, &retry, &retry_candidate).unwrap());
+        let writer = crate::host::workspace::writer(&replacement).unwrap();
+        drop(
+            writer
+                .lock()
+                .unwrap()
+                .succeed(TerminalId::new(), retry_candidate.id, None, |_| false)
+                .unwrap(),
+        );
+        refused();
     }
 
     #[test]
