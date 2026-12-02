@@ -1761,23 +1761,19 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
     if ordinary_start_failure {
         assert_eq!(
             output.status.success(),
-            absent_source && !first_start_checkpoint,
+            !first_start_checkpoint,
             "{output:?}"
         );
         assert_eq!(
             fs::read_link(prefix.join("current")).unwrap(),
-            Path::new(if absent_source {
-                "versions/9.9.9"
-            } else {
-                "versions/old"
-            })
+            Path::new("versions/9.9.9")
         );
-        assert_eq!(fs::read_to_string(&actions).unwrap(), "new:start\n");
         assert_eq!(checkpoint.exists(), first_start_checkpoint);
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("your sessions are ready"));
         let receipt: serde_json::Value =
             serde_json::from_slice(&fs::read(&outcome).unwrap()).unwrap();
         if absent_source {
+            assert_eq!(fs::read_to_string(&actions).unwrap(), "new:start\n");
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("your sessions are ready"));
             assert!(prefix.join("versions/9.9.9/bin/cagents").exists());
             assert!(
                 home.path()
@@ -1812,18 +1808,11 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
                 );
             }
         } else {
+            assert!(fs::read_to_string(&actions).unwrap_or_default().is_empty());
             assert_eq!(fs::read_to_string(&running).unwrap(), "old\n");
-            assert!(!prefix.join("versions/9.9.9").exists());
-            assert!(
-                !String::from_utf8_lossy(&output.stdout).contains("will start at graphical login")
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("replacement daemon startup failed")
-            );
             assert_eq!(
                 receipt["outcome"]["state"], "usable",
-                "the original service remains verified after rollback"
+                "the original service remains verified after the switch"
             );
         }
         return;
@@ -2052,8 +2041,10 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
             assert_eq!(fs::read(&checkpoint).unwrap(), fs::read(&restored).unwrap());
         }
     } else if compatible {
-        assert!(!actions.contains("require-empty"), "{actions}");
-        assert!(!actions.contains("prepare"), "{actions}");
+        assert!(
+            actions.is_empty(),
+            "a compatible update must preserve the original daemon: {actions}"
+        );
         assert!(!checkpoint.exists());
     } else {
         assert!(
@@ -2522,7 +2513,7 @@ fn unknown_replacement_status_still_exposes_the_prepared_recovery_command() {
 }
 
 #[test]
-fn ordinary_serving_source_start_failure_still_fails_and_rolls_back() {
+fn ordinary_install_keeps_a_compatible_daemon_without_starting_a_replacement() {
     for terminals in [0, 7] {
         coordinated_release_mode(
             true,
