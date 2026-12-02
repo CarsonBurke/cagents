@@ -716,6 +716,15 @@ pub(super) mod tests {
 
     /// The test application with its focused pane a page, and the window
     /// a menu opens over.
+    /// The surface of the page's menu open in `app`.
+    pub(in crate::app) fn menu_surface(app: &Cagents) -> window::Id {
+        app.browser_menu
+            .open
+            .as_ref()
+            .expect("a page's menu is open")
+            .popup
+    }
+
     pub(in crate::app) fn app_with_page() -> (Cagents, CardId) {
         let mut app = super::super::tests::context_inspector_test_app(true);
         app.core.set_main_window_id(Some(window::Id::unique()));

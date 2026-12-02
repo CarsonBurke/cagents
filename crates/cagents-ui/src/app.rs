@@ -19150,7 +19150,11 @@ impl Cagents {
             Message::CloseCard(card) => Some(card),
             _ => None,
         };
-        if self.update_prepared && user_message_blocked_during_update(&message) {
+        // A popup's surface closing is a completion too: held, the popup
+        // would be thought open until the app restarts.
+        let surface_closed = matches!(message, Message::WindowCloseRequested(window)
+            if self.core.main_window_id() != Some(window));
+        if self.update_prepared && !surface_closed && user_message_blocked_during_update(&message) {
             // Nothing else would ever deliver this removal.
             if let Message::CommitClose(card) = message {
                 self.abandon_removal(card);
