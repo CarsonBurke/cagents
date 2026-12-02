@@ -3115,25 +3115,31 @@ fn start_publishing(
     // recovery environment available for explicit account recovery.
     let prepared_account =
         retained_resume::prepared_account_for_start(host, &session, Some(&process_launch))
-            .map_err(setup_error)?;
-    let original_selector = prepared_account
-        .as_ref()
-        .map(|account| {
-            let canonical_home = account.canonical_home.to_str().ok_or_else(|| {
-                error("The verified Claude account path cannot be represented in a launch")
-            })?;
-            process_launch
-                .recipe
-                .unset_environment
-                .remove("CLAUDE_CONFIG_DIR");
-            Ok::<_, ProtocolError>(
-                process_launch
+            .map_err(setup_error)?
+            .map(|scope| {
+                let original_selector = process_launch
                     .recipe
                     .environment
-                    .insert("CLAUDE_CONFIG_DIR".into(), canonical_home.into()),
-            )
-        })
-        .transpose()?;
+                    .get("CLAUDE_CONFIG_DIR")
+                    .cloned();
+                if original_selector
+                    .as_ref()
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    let canonical_home = scope.canonical_home.to_str().ok_or_else(|| {
+                        error("The verified Claude account path cannot be represented in a launch")
+                    })?;
+                    process_launch
+                        .recipe
+                        .environment
+                        .insert("CLAUDE_CONFIG_DIR".into(), canonical_home.into());
+                }
+                Ok::<_, ProtocolError>(chat::protocol::PreparedClaudeLaunch {
+                    scope,
+                    original_selector,
+                })
+            })
+            .transpose()?;
     let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
@@ -3488,10 +3494,10 @@ fn start_publishing(
             }
         }
         spec.execution = execution.clone();
-        if let Some(account) = prepared_account {
+        if let Some(account) = &prepared_account {
             spec.execution
                 .get_or_insert_with(|| Arc::new(chat::protocol::ExecutionContext::new(None)))
-                .bind_prepared_account(account)
+                .bind_prepared_account(account.clone())
                 .map_err(setup_error)?;
         }
         if !matches!(spec.transport, chat::protocol::TransportSpec::History)
@@ -3503,12 +3509,8 @@ fn start_publishing(
         }
         spec.withhold_environment();
         let mut recovery_environment = spec.environment.clone();
-        if let Some(selector) = original_selector {
-            if let Some(selector) = selector {
-                recovery_environment.insert("CLAUDE_CONFIG_DIR".into(), selector);
-            } else {
-                recovery_environment.remove("CLAUDE_CONFIG_DIR");
-            }
+        if let Some(account) = &prepared_account {
+            account.restore_selector(&mut recovery_environment);
         }
         #[cfg(target_os = "linux")]
         let recovery_environment = {
@@ -3564,7 +3566,7 @@ fn start_publishing(
         // Like the capability, transient: a cagents process the provider
         // starts must not take this conversation's account for the system
         // account.
-        let home_of = |name: &str| spec.environment.get(name).cloned();
+        let home_of = |name: &str| recovery_environment.get(name).cloned();
         let selection = crate::account::registry::selection_marker(home_of);
         // It must keep the Claude home the reader started cagents with,
         // though, rather than take it for the default earlier cagents
@@ -3578,6 +3580,11 @@ fn start_publishing(
         ] {
             match value {
                 Some(value) => {
+                    let value = if let Some(account) = &prepared_account {
+                        account.rewrite_marker(value)
+                    } else {
+                        value
+                    };
                     spec.environment.insert(marker.into(), value);
                 }
                 None => {
@@ -3591,7 +3598,7 @@ fn start_publishing(
             chat::protocol::TransportSpec::History
                 | chat::protocol::TransportSpec::UnixWebSocket { .. }
         ) {
-            let _account = crate::account::registry::authorize_spawn(&spec.environment, None)
+            let _account = crate::account::registry::authorize_spawn(&recovery_environment, None)
                 .map_err(launch_account_error)?;
             crate::agent_execution::bundled::install(
                 Some(session.launch.provider),

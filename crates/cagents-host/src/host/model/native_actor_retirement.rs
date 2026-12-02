@@ -479,14 +479,6 @@ impl Registry {
                 return tx.commit().map_err(|e| e.to_string());
             }
         }
-        if phase == NativeActorPhase::Installed {
-            super::lineage::install_prepared_claude_owner(
-                &tx,
-                source,
-                &owner.boot,
-                ownership.scope(),
-            )?;
-        }
         tx.execute("INSERT INTO native_actor_ownerships(actor,ownership) VALUES (?1,?2) ON CONFLICT(actor) DO UPDATE SET ownership=excluded.ownership",params![actor.to_string(),encoded]).map_err(|e|e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
@@ -1107,7 +1099,6 @@ mod tests {
                     crate::model::TerminalId::new(),
                     None,
                     Some(&super::super::PreparedClaudeAccount {
-                        conversation: source.launch.session_id.clone().unwrap(),
                         boot: owner.boot.clone(),
                         scope: scope.clone(),
                     }),
@@ -1127,24 +1118,6 @@ mod tests {
 
         let mut reset = source.clone();
         reset.launch.session_id = Some("22222222-2222-4222-8222-222222222222".into());
-        let premature_reset = registry
-            .register_native_actor_ownership(actor, &owner, &reset, Ok(&scope))
-            .unwrap_err();
-        assert!(premature_reset.contains("differs from the prepared Claude conversation"));
-        assert!(
-            registry
-                .native_actor_ownership(actor)
-                .unwrap()
-                .unwrap()
-                .is_pending()
-        );
-        assert!(
-            registry
-                .prepared_claude_account(source.id)
-                .unwrap()
-                .is_some()
-        );
-
         registry
             .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
             .unwrap();
@@ -1152,13 +1125,18 @@ mod tests {
             registry
                 .prepared_claude_account(source.id)
                 .unwrap()
-                .is_none()
+                .is_some()
         );
 
         // A confirmed conversation reset keeps the installed allocation.
         registry
             .register_native_actor_ownership(actor, &owner, &reset, Ok(&scope))
             .unwrap();
+        let prepared_home = registry
+            .prepared_claude_account(source.id)
+            .unwrap()
+            .unwrap();
+        assert!(prepared_home.matches_home(&scope, &owner.boot));
         assert_eq!(
             registry
                 .native_actor_ownership(actor)

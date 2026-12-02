@@ -288,11 +288,15 @@ pub(super) fn prepared_account_for_start(
     successor: &Session,
     launch: Option<&crate::chat::Launch>,
 ) -> Result<Option<LaunchAccountScope>, SetupError> {
-    if successor.launch.provider != Provider::Claude || successor.launch.session_id.is_none() {
+    if successor.launch.provider != Provider::Claude {
         return Ok(None);
     }
-    let prepared = super::super::agent_execution::registry(host)
-        .map_err(SetupError::Unavailable)?
+    let registry = match super::super::agent_execution::registry(host) {
+        Ok(registry) => registry,
+        Err(_) if successor.launch.session_id.is_none() => return Ok(None),
+        Err(error) => return Err(SetupError::Unavailable(error)),
+    };
+    let prepared = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .prepared_claude_account(successor.id)
@@ -300,18 +304,19 @@ pub(super) fn prepared_account_for_start(
     let Some(prepared) = prepared else {
         return Ok(None);
     };
-    if successor.launch.session_id.as_deref() != Some(&prepared.conversation) {
-        return Err("Claude Start changed the prepared conversation".into());
-    }
-    let selected = match launch {
-        Some(launch) => materialized_account_home_for_start(launch)?,
-        None => selected_account_home_for_start(successor)?,
+    let changed = || {
+        SetupError::Unavailable(
+        "The Claude account home changed after Resume was prepared. Restore the original account home and retry".into(),
+    )
     };
+    let selected = match launch {
+        Some(launch) => materialized_account_home_for_start(launch),
+        None => selected_account_home_for_start(successor),
+    }
+    .map_err(|_| changed())?;
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     if !prepared.matches_home(&selected, &state.proof().boot_id) {
-        return Err(SetupError::Unavailable(
-            "The Claude account home changed after Resume was prepared. Restore the original account home and retry".into(),
-        ));
+        return Err(changed());
     }
     Ok(Some(selected))
 }
@@ -326,19 +331,10 @@ pub(super) fn register_successor(
     verified_home: Option<LaunchAccountScope>,
     boot: &crate::model::BootId,
 ) -> Result<(), ProtocolError> {
-    let account = if let Some(scope) = verified_home {
-        let conversation =
-            successor.launch.session_id.clone().ok_or_else(|| {
-                super::error("A prepared Claude resume needs its exact conversation")
-            })?;
-        Some(PreparedClaudeAccount {
-            conversation,
-            boot: boot.clone(),
-            scope,
-        })
-    } else {
-        None
-    };
+    let account = verified_home.map(|scope| PreparedClaudeAccount {
+        boot: boot.clone(),
+        scope,
+    });
     let registry = match super::super::agent_execution::registry(host) {
         Ok(registry) => registry,
         Err(error) if account.is_some() => return Err(super::retryable_unavailable(error)),

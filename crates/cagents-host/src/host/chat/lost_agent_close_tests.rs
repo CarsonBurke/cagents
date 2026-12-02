@@ -902,6 +902,9 @@ fn assert_prepared_home_stays_bound(
     std::fs::create_dir(home).unwrap();
     assert_refused("Claude account home changed");
     std::fs::remove_dir(home).unwrap();
+    std::fs::write(home, "").unwrap();
+    assert_refused("Claude account home changed");
+    std::fs::remove_file(home).unwrap();
     std::fs::rename(parked, home).unwrap();
 
     assert!(matches!(
@@ -1103,6 +1106,60 @@ fn an_earlier_boot_resume_keeps_the_account_home_it_ran_under() {
         panic!("expected a successor for the unstarted allocation");
     };
     assert_prepared_home_stays_bound(&host, &fixture, &prepared_again, &link, &first, &second);
+}
+
+#[test]
+fn a_prepared_system_claude_resume_preserves_the_unset_selector() {
+    let host = host();
+    let fixture = retained_source(&host, "earlier-boot");
+    let original_home = fixture.directory.path().join("claude");
+    let system_home = fixture.directory.path().join(".claude");
+    std::fs::rename(&original_home, &system_home).unwrap();
+    let mut source = fixture.source.clone();
+    source.launch.recipe.environment.remove("CLAUDE_CONFIG_DIR");
+    source
+        .launch
+        .recipe
+        .unset_environment
+        .insert("CLAUDE_CONFIG_DIR".into());
+    source.launch.recipe.environment.insert(
+        "HOME".into(),
+        fixture.directory.path().to_str().unwrap().into(),
+    );
+    std::fs::write(
+        &source.launch.recipe.program,
+        format!(
+            r#"#!/bin/sh
+if /usr/bin/printenv CLAUDE_CONFIG_DIR >/dev/null; then result=set; else result=unset; fi
+printf '%s' "$result" > '{}'
+"#,
+            fixture.marker.display()
+        ),
+    )
+    .unwrap();
+    register_owner(&host, &source, &system_home);
+    let ServerResponse::ChatResumePrepared { session } =
+        process_inner(&host, 0, ClientRequest::ChatPrepareResume { source }).unwrap()
+    else {
+        panic!("expected a prepared system-account resume");
+    };
+    process_inner(
+        &host,
+        0,
+        ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap();
+    let selector = crate::test_timing::wait_for("the provider's selector", || {
+        std::fs::read_to_string(&fixture.marker)
+            .ok()
+            .filter(|value| !value.is_empty())
+    });
+    assert_eq!(selector, "unset");
 }
 
 #[test]

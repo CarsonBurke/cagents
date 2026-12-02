@@ -128,15 +128,16 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
         }
     };
     let mut guarded = startup(PROTOCOL);
-    guarded.prepared_account = Some(
-        crate::account::scope::LaunchAccountScope::resolve(
+    guarded.prepared_account = Some(chat::protocol::PreparedClaudeLaunch {
+        scope: crate::account::scope::LaunchAccountScope::resolve(
             crate::agent::Provider::Claude,
             &cwd,
             &guarded.arguments,
             |name| guarded.environment.get(name).map(std::ffi::OsString::from),
         )
         .unwrap(),
-    );
+        original_selector: guarded.environment.get("CLAUDE_CONFIG_DIR").cloned(),
+    });
     guarded.environment.insert(
         "CLAUDE_CONFIG_DIR".into(),
         home.canonicalize().unwrap().to_str().unwrap().into(),

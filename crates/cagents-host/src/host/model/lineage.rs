@@ -101,7 +101,6 @@ pub(super) fn downgrade_prepared_claude_account(tx: &Transaction<'_>) -> Result<
 /// lineage row keeps it across daemon restarts without trusting the client.
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(in crate::host) struct PreparedClaudeAccount {
-    pub conversation: String,
     pub boot: BootId,
     pub scope: LaunchAccountScope,
 }
@@ -129,32 +128,6 @@ fn prepared_claude_account_in(
     .flatten()
     .map(|raw| serde_json::from_str(&raw).map_err(|error| error.to_string()))
     .transpose()
-}
-
-/// Transfer the pending home proof to the matching installed actor. Keep the
-/// preparation through discovery and consume it in the census transaction.
-pub(super) fn install_prepared_claude_owner(
-    tx: &Transaction<'_>,
-    source: &crate::chat::Session,
-    boot: &BootId,
-    scope: Result<&LaunchAccountScope, &str>,
-) -> Result<(), String> {
-    let Some(prepared) = prepared_claude_account_in(tx, source.id)? else {
-        return Ok(());
-    };
-    if source.launch.session_id.as_deref() != Some(prepared.conversation.as_str())
-        || !scope.is_ok_and(|scope| prepared.matches_home(scope, boot))
-    {
-        return Err(
-            "Installed actor differs from the prepared Claude conversation or account home".into(),
-        );
-    }
-    tx.execute(
-        "UPDATE session_lineages SET prepared_claude_account=NULL WHERE session_id=?1",
-        [source.id.to_string()],
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(())
 }
 
 /// Reconstructs lineages from the sessions that were issued authority, whose

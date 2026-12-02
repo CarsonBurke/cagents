@@ -365,7 +365,7 @@ struct Startup {
     directory_fd: Option<RawFd>,
     directory_identity: Option<crate::agent_execution::DirectoryIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    prepared_account: Option<crate::account::scope::LaunchAccountScope>,
+    prepared_account: Option<chat::protocol::PreparedClaudeLaunch>,
     mailbox_recognition: Option<crate::agent_execution::mailbox::RetainedRecognition>,
     #[serde(default)]
     mailbox_recipients: Vec<crate::model::TerminalId>,
@@ -3429,7 +3429,10 @@ impl Server {
             execution
                 .bind_prepared_account(scope)
                 .map_err(|error| error.to_string())?;
-            execution.verify_prepared_account(&operational.recipe.environment)?;
+            execution.verify_prepared_account(
+                &operational.recipe.working_directory,
+                &operational.recipe.environment,
+            )?;
         }
         let mut spec_and_adapter =
             chat::protocol::claude::create_prepared(&operational, startup.prepared_identity)?;
