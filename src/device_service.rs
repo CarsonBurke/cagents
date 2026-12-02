@@ -984,6 +984,7 @@ fn check_removable_worktree(
     if record.lock.locked {
         return Err("the worktree is locked; unlock it in Git on the device first".into());
     }
+    crate::repository::refuse_nested_worktrees(destination, &records)?;
     // Git refuses a dirty worktree itself, but not one whose detached HEAD is
     // the only thing holding its commits.
     service.refuse_losing_detached_commits(root, record, &cancellation)?;
@@ -1148,6 +1149,10 @@ impl PreparedWorktreeRemoval {
         check_occupancy()?;
         self.ensure_current()?;
         head.check()?;
+        let records = service
+            .list_worktrees(&self.root, &cancellation)
+            .map_err(|error| error.to_string())?;
+        crate::repository::refuse_nested_worktrees(path, &records)?;
         if time_left() < DEVICE_GIT_TIMEOUT {
             return Err(too_late.into());
         }
@@ -2139,6 +2144,48 @@ mod tests {
                 .unwrap()
                 .success
         );
+    }
+
+    #[test]
+    fn device_removal_preserves_an_ignored_nested_worktree() {
+        use std::time::{Duration, Instant};
+
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::device_removal_preserves_an_ignored_nested_worktree"
+        )) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path();
+        git_output(root, &["init", "-q", "-b", "main"]);
+        git_output(root, &["config", "user.name", "Test"]);
+        git_output(root, &["config", "user.email", "test@example.invalid"]);
+        git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), ".worktrees/\n").unwrap();
+        let parent = ".worktrees/parent";
+        let nested = ".worktrees/parent/.worktrees/nested";
+        git_output(root, &["worktree", "add", "-b", "parent", parent]);
+        let removal = PreparedWorktreeRemoval::prepare(root.to_owned(), "parent").unwrap();
+        removal.ensure_removable().unwrap();
+
+        let draft = root.join(nested).join("draft.txt");
+        let failure = removal
+            .remove(Instant::now() + Duration::from_secs(60), || {
+                git_output(root, &["worktree", "add", "-b", "nested", nested]);
+                std::fs::write(&draft, "uncommitted work\n").unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(failure.contains("another registered worktree"), "{failure}");
+        assert_eq!(
+            std::fs::read_to_string(&draft).unwrap(),
+            "uncommitted work\n"
+        );
+
+        let failure = check_removable_worktree(root, &root.join(parent)).unwrap_err();
+        assert!(failure.contains("another registered worktree"), "{failure}");
     }
 
     #[test]
