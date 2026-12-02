@@ -217,6 +217,8 @@ while IFS= read -r frame; do
     *'"type":"user"'*)
       n=$((n + 1))
       printf 'prompt\n' >> "$HOME/../prompts"
+      # Read the prompt, then exit cleanly without a result.
+      [ ! -e "$HOME/../exit-before-result" ] || exit 0
       case "$frame" in
         # Records the order queued work reaches the provider; carrying on
         # a turn an update stopped comes first, as 0.
@@ -9362,12 +9364,15 @@ fn a_message_to_a_stopped_agent_that_cannot_reopen_waits_and_says_why() {
     }
 }
 
-/// `cagents send` hands a message to an agent as a run, and another starter
-/// takes that run first, just as the agent's provider crashes: the run fails
-/// before reaching the provider, and the send's own start finds it ended.
-/// When `read`, the agent's session reads the message with `cagents inbox
-/// --all` while the send waits.
-fn crashed_start_receipt(read: bool) -> CrashedStart {
+enum MailboxStart {
+    CrashBeforePrompt,
+    ExitBeforeResult,
+}
+
+/// Another starter takes the message's run while Send waits for the agent's
+/// start gate. When `read`, the agent reads it with Inbox --all before the
+/// competing run ends and Send reports how it was handed over.
+fn mailbox_start_receipt(start: MailboxStart, read: bool) -> MailboxStartReceipt {
     use crate::agent_execution::mailbox::{Inbox, Outgoing, To};
     let (host, request, path) = fixture();
     let root = path.parent().unwrap();
@@ -9384,8 +9389,8 @@ fn crashed_start_receipt(read: bool) -> CrashedStart {
     // A starter that holds the agent's start gate goes first: the send's own
     // start waits behind it.
     let gate = start_gate(&host, agent);
-    let starting = gate.lock().unwrap();
     let (handed, run, inbox) = std::thread::scope(|scope| {
+        let starting = gate.lock().unwrap();
         let sending = scope.spawn(|| {
             let Reply::Handed(handed) = process(
                 &host,
@@ -9432,25 +9437,36 @@ fn crashed_start_receipt(read: bool) -> CrashedStart {
             assert_eq!(read.len(), 1, "{read:?}");
             inbox = Some(read[0].id);
         }
-        // The provider crashes, and the other starter's run fails on it.
-        let handle = host.lock().unwrap().chats[&session].handle.clone();
-        let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        // SAFETY: the PID names the fixture's own provider, which is still
-        // running until this signal ends it.
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-        eventually(|| handle.is_completed(), "the provider never exited");
+        match start {
+            MailboxStart::CrashBeforePrompt => {
+                // Lose the provider before the competing dispatch writes.
+                let handle = host.lock().unwrap().chats[&session].handle.clone();
+                let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                // SAFETY: the PID names the fixture's own provider, which is
+                // still running until this signal ends it.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                eventually(|| handle.is_completed(), "the provider never exited");
+            }
+            MailboxStart::ExitBeforeResult => {
+                std::fs::write(root.join("exit-before-result"), "").unwrap();
+            }
+        }
         dispatch_accepted(&host, accepted.clone()).unwrap();
         let ended = settled(&host, accepted.run.id);
+        let (state, provider_key, prompt_count) = match start {
+            MailboxStart::CrashBeforePrompt => (State::Failed, false, 1),
+            MailboxStart::ExitBeforeResult => (State::Interrupted, true, 2),
+        };
         assert_eq!(
-            (ended.state, ended.provider_key.as_deref()),
-            (State::Failed, None),
+            (ended.state, ended.provider_key.is_some()),
+            (state, provider_key),
             "{ended:?}"
         );
-        assert_eq!(prompts(root), 1, "only the first run reached the provider");
+        assert_eq!(prompts(root), prompt_count);
         drop(starting);
         (sending.join().unwrap(), accepted.run.id, inbox)
     });
@@ -9462,7 +9478,7 @@ fn crashed_start_receipt(read: bool) -> CrashedStart {
         .unwrap()
         .unwrap();
     close(&host, &Authority::default(), agent).unwrap();
-    CrashedStart {
+    MailboxStartReceipt {
         handed,
         run,
         session,
@@ -9471,10 +9487,10 @@ fn crashed_start_receipt(read: bool) -> CrashedStart {
     }
 }
 
-/// What [`crashed_start_receipt`] observed: the send's receipt, the run it
+/// What [`mailbox_start_receipt`] observed: the send's receipt, the run it
 /// gave the message to, the agent's session, the message its inbox read and
 /// the message as stored once the send returned.
-struct CrashedStart {
+struct MailboxStartReceipt {
     handed: crate::agent_execution::mailbox::Handed,
     run: RunId,
     session: TerminalId,
@@ -9491,13 +9507,13 @@ fn a_message_read_before_its_run_fails_unsent_is_sent_as_read() {
     if isolated("a_message_read_before_its_run_fails_unsent_is_sent_as_read").is_some() {
         return;
     }
-    let CrashedStart {
+    let MailboxStartReceipt {
         handed,
         run,
         session,
         inbox,
         ..
-    } = crashed_start_receipt(true);
+    } = mailbox_start_receipt(MailboxStart::CrashBeforePrompt, true);
     assert!(
         matches!(&handed.agent, Some(Handoff::Unknown { run: ended, .. }) if *ended == run),
         "{handed:?}"
@@ -9516,12 +9532,37 @@ fn an_unread_message_whose_run_fails_unsent_is_held_again() {
     if isolated("an_unread_message_whose_run_fails_unsent_is_held_again").is_some() {
         return;
     }
-    let CrashedStart { handed, stored, .. } = crashed_start_receipt(false);
+    let MailboxStartReceipt { handed, stored, .. } =
+        mailbox_start_receipt(MailboxStart::CrashBeforePrompt, false);
     assert!(
         matches!(&handed.agent, Some(Handoff::Held { .. })),
         "{handed:?}"
     );
     assert_eq!(stored.state, Delivery::Pending, "it waits to arrive again");
+}
+
+#[test]
+fn a_message_read_before_its_claude_run_is_interrupted_is_sent_as_read() {
+    use crate::agent_execution::mailbox::{Handoff, State as Delivery};
+    if isolated("a_message_read_before_its_claude_run_is_interrupted_is_sent_as_read").is_some() {
+        return;
+    }
+    let MailboxStartReceipt {
+        handed,
+        run,
+        session,
+        inbox,
+        stored,
+    } = mailbox_start_receipt(MailboxStart::ExitBeforeResult, true);
+    assert!(
+        matches!(&handed.agent, Some(Handoff::Unknown { run: ended, .. }) if *ended == run),
+        "{handed:?}"
+    );
+    let sent = &handed.delivery.sent.message;
+    assert_eq!(Some(sent.id), inbox, "the receipt is for the message read");
+    assert_eq!(sent.state, Delivery::Read, "{handed:?}");
+    assert_eq!(sent.to.session, Some(session));
+    assert_eq!(stored.state, Delivery::Read);
 }
 
 #[test]
