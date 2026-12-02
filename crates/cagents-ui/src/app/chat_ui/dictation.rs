@@ -275,10 +275,8 @@ impl Runtime {
         ) else {
             return;
         };
-        for bookmark in self.attachment_bookmarks.values_mut() {
-            bookmark.changed(&change);
-        }
-        self.cancel_invalid_attachment_jobs();
+        self.attachment_inserts.track_edit(&change);
+        self.attachment_inserts.cancel_invalid();
         self.scan_for_file_mentions = true;
         self.refresh_reference_counts();
         let undo_change = change.clone();
@@ -368,10 +366,8 @@ impl Runtime {
         );
         if let Some(change) = attachment_draft::edit(&mut self.composer, text_editor::Edit::Delete)
         {
-            for bookmark in self.attachment_bookmarks.values_mut() {
-                bookmark.changed(&change);
-            }
-            self.cancel_invalid_attachment_jobs();
+            self.attachment_inserts.track_edit(&change);
+            self.attachment_inserts.cancel_invalid();
             // Discarding is a step too, so undo brings the words back.
             self.composer_undo.record(
                 change,
