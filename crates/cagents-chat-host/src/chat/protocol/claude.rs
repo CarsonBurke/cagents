@@ -12078,26 +12078,33 @@ impl Claude {
         let mut append = super::HistoryAppend {
             after: tail.after.clone(),
             items: Vec::new(),
+            relocate: Vec::new(),
         };
+        let gap = tail.shown.then(|| tail.item().id);
         match history.refresh_tail(self.saved_root.as_deref(), &mut step, &mut append) {
-            // A complete live envelope has already supplied this carrier.
-            // Its block offsets and settled state take precedence.
-            Ok(Some(record))
-                if !self
-                    .carrier_items
-                    .contains_key(string(&record.frame, "uuid")) =>
-            {
-                match self.replay_history_page(&[record]) {
-                    Ok(replay) => {
-                        for event in replay.events {
-                            match event {
-                                Event::Item(item) => append.items.push(item),
-                                event => step.events.push(event),
+            Ok(Some(record)) => {
+                let carrier = string(&record.frame, "uuid");
+                if let Some(ids) = self.carrier_items.get(carrier) {
+                    // Live supplied the row bodies. The saved record now
+                    // tells us where they belong, even if a new turn began
+                    // before that carrier reached stdout.
+                    if !self.carrier_parent.contains_key(carrier) {
+                        append.after = gap.or(append.after);
+                        append.relocate.clone_from(ids);
+                    }
+                } else {
+                    match self.replay_history_page(&[record]) {
+                        Ok(replay) => {
+                            for event in replay.events {
+                                match event {
+                                    Event::Item(item) => append.items.push(item),
+                                    event => step.events.push(event),
+                                }
                             }
                         }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "Cannot replay a completed Claude transcript record")
+                        Err(error) => {
+                            tracing::warn!(%error, "Cannot replay a completed Claude transcript record")
+                        }
                     }
                 }
             }
@@ -12111,9 +12118,9 @@ impl Claude {
                 }
                 tracing::warn!(%error, "Cannot reread a Claude transcript tail");
             }
-            Ok(_) => {}
+            Ok(None) => {}
         }
-        if !append.items.is_empty() {
+        if !append.items.is_empty() || !append.relocate.is_empty() {
             self.stop_earlier_steps(&mut append.items);
             step.history_append = Some(append);
         }

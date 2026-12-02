@@ -421,6 +421,8 @@ pub struct Step {
 pub struct HistoryAppend {
     pub after: Option<String>,
     pub items: Vec<crate::chat::Item>,
+    /// Rows already supplied live by this record. Keep their cached contents.
+    pub relocate: Vec<String>,
 }
 /// Account identity verified during initialize on the actual server connection.
 /// A holder can retain it when the account directory is subsequently removed.
