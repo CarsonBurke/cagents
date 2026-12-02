@@ -2613,6 +2613,62 @@ fn missing_install_commit_cannot_advertise_durable_continuity() {
         chat::NativeContinuity::ReconnectOnly
     );
 }
+
+#[test]
+fn an_unanswered_fresh_installation_requires_proof_from_the_same_attachment() {
+    for (committed, superseded) in [(true, false), (false, false), (true, true)] {
+        let mut fixture = resident_fixture();
+        fixture.server.installed = false;
+        let mut actor = RemoteActor::fixture_at(fixture.server.socket.clone());
+        let remote = Arc::get_mut(&mut actor.0).unwrap();
+        remote.identity = fixture.server.identity.clone();
+        remote.proof = fixture.server.proof.clone();
+        remote.epoch = fixture.server.epoch;
+        remote.installed.store(false, Ordering::Release);
+        *remote.state.get_mut().unwrap() = Arc::new(fixture.server.resident().unwrap());
+        let (startup, _startup_peer) = UnixStream::pair().unwrap();
+        *remote.startup.get_mut().unwrap() = Some(startup);
+
+        let result = thread::scope(|scope| {
+            let helper = scope.spawn(|| {
+                let server = &mut fixture.server;
+                let (control, _) = crate::descriptor::accept(&server.listener).unwrap();
+                let request: Invocation = receive(&control, TIMEOUT).unwrap();
+                assert_eq!(request.method, "commit");
+                if committed {
+                    server.invoke(request).unwrap();
+                }
+                if superseded {
+                    server.epoch = uuid::Uuid::new_v4();
+                }
+                // Drop the ACK even though the real helper may have applied the commit.
+                control.shutdown(std::net::Shutdown::Both).unwrap();
+
+                let mut ready = libc::pollfd {
+                    fd: server.listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: the listener and initialized pollfd live through this call.
+                let readable =
+                    unsafe { libc::poll(&mut ready, 1, (TIMEOUT * 2).as_millis() as i32) };
+                assert_eq!(readable, 1, "the proxy never asked the helper for proof");
+                let (control, _) = crate::descriptor::accept(&server.listener).unwrap();
+                let request: Invocation = receive(&control, TIMEOUT).unwrap();
+                assert_eq!(request.method, "state", "never resend the commit");
+                send(&control, &server.invoke(request), TIMEOUT).unwrap();
+            });
+            let result = actor.commit_installation();
+            helper.join().unwrap();
+            result
+        });
+        let proved = committed && !superseded;
+        assert_eq!(result.is_ok(), proved, "{result:?}");
+        assert_eq!(actor.state().installed, proved);
+        assert_eq!(actor.0.startup.lock().unwrap().is_none(), proved);
+    }
+}
+
 #[test]
 fn acknowledged_install_cannot_be_reversed_by_an_inflight_precommit_observation() {
     let root = tempfile::tempdir_in("/var/tmp").unwrap();
