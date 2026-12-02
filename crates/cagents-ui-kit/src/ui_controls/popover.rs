@@ -2886,4 +2886,70 @@ mod tests {
         assert_eq!(send_at(40.0, true, &[redraw.clone()]), [Seen::Close]);
         assert!(send_at(40.0, true, &[redraw]).is_empty());
     }
+
+    /// A dialog on a surface of its own leaves its copy in the window to
+    /// take the window's keys: the copy, laid out but not drawn, keeps a
+    /// keyboard-modal dialog modal there, so no key reaches what it covers,
+    /// as it didn't while the window drew the dialog (#5925). Without the
+    /// modal, the keys pass through.
+    #[test]
+    fn a_hidden_dialogs_keyboard_modal_takes_the_windows_keys() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::event::Status;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Point, Size, keyboard, mouse};
+
+        fn press(key: keyboard::Key) -> Event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                key,
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        }
+
+        let mut renderer = headless_renderer();
+        let keys = [
+            press(keyboard::Key::Character("w".into())),
+            press(keyboard::Key::Named(keyboard::key::Named::Tab)),
+            press(keyboard::Key::Named(keyboard::key::Named::Enter)),
+        ];
+        let mut statuses = |modal: bool, kept: InWindow| {
+            let content = cosmic::iced::widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill);
+            let content = if modal {
+                crate::interaction::keyboard_modal(content)
+            } else {
+                content.into()
+            };
+            let mut ui = UserInterface::build(
+                dialog_in_window::<()>(content, kept),
+                Size::new(400.0, 300.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            let (_, statuses) = ui.update(
+                &keys,
+                mouse::Cursor::Available(Point::new(200.0, 150.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            statuses
+        };
+        for kept in [InWindow::Hidden, InWindow::Opening, InWindow::Shown] {
+            assert_eq!(
+                statuses(true, kept),
+                [Status::Captured; 3],
+                "{kept:?}: a key left a modal dialog"
+            );
+        }
+        assert_eq!(statuses(false, InWindow::Hidden), [Status::Ignored; 3]);
+    }
 }
