@@ -353,7 +353,7 @@ enum NoticeKey {
     SurfaceVisibility,
     /// Committing this exact project/worktree/path identity.
     GitCommit(ActiveWorktreeKey),
-    /// Saving this chat's return to a terminal.
+    /// Returning this chat to a terminal, or saving that it did.
     ChatReturn(CardId),
     /// Closing this chat, which the daemon refused.
     ChatClose(CardId),

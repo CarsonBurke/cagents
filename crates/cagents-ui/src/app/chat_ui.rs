@@ -12980,6 +12980,19 @@ impl Cagents {
             _ => None,
         }
     }
+    /// Says that the chat in `card` stays where it is, and why.
+    fn report_return_failed(&mut self, card: CardId, reason: String) -> Task<Message> {
+        let pane = self
+            .notice_pane_name(card)
+            .unwrap_or_else(|| "a conversation".to_owned());
+        self.status = Some(
+            TransientNotice::error(format!("Could not return {pane} to a terminal."))
+                .with_details(reason)
+                .with_key(NoticeKey::ChatReturn(card))
+                .answering_request(),
+        );
+        cosmic::task::message(Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(card)))
+    }
     /// Whether this terminal is being switched to native chat.
     pub(super) fn terminal_switch_pending(&self, card: CardId) -> bool {
         matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(_)))
@@ -17346,8 +17359,7 @@ impl Cagents {
                     if close {
                         return self.begin_chat_close(card);
                     }
-                    self.status = Some(TransientNotice::error(error));
-                    return Task::none();
+                    return self.report_return_failed(card, error);
                 }
                 if !self
                     .card_state(card)
@@ -20578,24 +20590,16 @@ impl Cagents {
                             runtime.refresh_session();
                             runtime.terminal_handoff_stopped = true;
                         }
-                        let pane = self
-                            .notice_pane_name(target.card)
-                            .unwrap_or_else(|| "a conversation".to_owned());
-                        self.status = Some(
-                            TransientNotice::error(format!(
-                                "Could not return {pane} to a terminal."
-                            ))
-                            .with_details(failure.message)
-                            .answering_request(),
-                        );
+                        let report = self.report_return_failed(target.card, failure.message);
                         self.reread_chat_activity(target);
                         return if close {
                             self.begin_chat_close(target.card)
                         } else {
-                            Task::none()
+                            report
                         };
                     }
                 };
+                self.resolve_notice(NoticeKey::ChatReturn(target.card));
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
