@@ -223,7 +223,12 @@ impl Subagents {
 
     /// Shows a subagent's step in its own transcript. `None` when `update`
     /// is one of the parent's own.
-    pub fn step(&mut self, update: &Value, live: bool) -> Option<Vec<Event>> {
+    pub fn step(
+        &mut self,
+        update: &Value,
+        live: bool,
+        questions: Option<(&super::question_records::Records, &str)>,
+    ) -> Option<Vec<Event>> {
         let id = update["toolCallId"].as_str()?;
         let child = child_of(id)?.to_owned();
         let mut events = Vec::new();
@@ -295,7 +300,7 @@ impl Subagents {
             );
         }
         let known = self.children.get_mut(&child)?;
-        if let Some((item, content)) = known.calls.merge(update) {
+        if let Some((item, content)) = known.calls.merge(update, questions) {
             events.push(Event::SubagentItem {
                 id: known.subagent.clone(),
                 item: tool_item(item, content),
@@ -459,9 +464,14 @@ impl Subagents {
     /// Keeps `record`, what became of the questions the subagent's call
     /// `id` asked, as that call's output; nothing when the call is not a
     /// subagent's, or already has an output.
-    pub fn answered(&mut self, id: &str, record: String) -> Option<Event> {
+    pub fn answered(
+        &mut self,
+        id: &str,
+        record: String,
+        questions: Option<(&super::question_records::Records, &str)>,
+    ) -> Option<Event> {
         let child = self.children.get_mut(child_of(id)?)?;
-        let (item, content) = child.calls.answered(id, record)?;
+        let (item, content) = child.calls.answered(id, record, questions)?;
         Some(Event::SubagentItem {
             id: child.subagent.clone(),
             item: tool_item(item, content),

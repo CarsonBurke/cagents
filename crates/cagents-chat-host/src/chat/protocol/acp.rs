@@ -42,6 +42,7 @@ use super::elicitation;
 mod history;
 pub mod muse;
 mod prompt;
+mod question_records;
 mod rpc;
 mod subagents;
 #[cfg(test)]
@@ -247,12 +248,18 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
         Some(model) => Some(Setting::Model { model, reasoning }),
         None => reasoning.map(Setting::Reasoning),
     };
+    let question_records = if launch.provider == crate::agent::Provider::Antigravity {
+        question_records::Records::for_launch(&launch.recipe)
+    } else {
+        None
+    };
     Ok((
         spec,
         Acp {
             profile,
             cwd,
             resume: launch.session_id.clone(),
+            question_records,
             settings: [selection, mode.map(Setting::Mode)]
                 .into_iter()
                 .flatten()
@@ -415,6 +422,7 @@ impl Asks {
             return None;
         };
         Some(match (outcome, form) {
+            (Outcome::Answered(_), _) if fields.iter().any(|field| field.secret) => return None,
             (Outcome::Answered(content), Some(form)) if !fields.is_empty() => {
                 form.summary(content, fields)
             }
@@ -462,6 +470,7 @@ struct Acp {
     first_run_mode: Option<ConfirmedChoice>,
     commands: Vec<SlashCommand>,
     replay: Option<history::Replay>,
+    question_records: Option<question_records::Records>,
     calls: tools::Calls,
     subagents: subagents::Subagents,
     segment: Option<Segment>,
@@ -506,6 +515,7 @@ impl Acp {
             first_run_mode: None,
             commands: Vec::new(),
             replay: None,
+            question_records: None,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
             segment: None,
@@ -1541,7 +1551,7 @@ impl Acp {
         let known_parent_call = self.calls.contains(&call_id);
         let live = self.turn.is_some() && self.replay.is_none();
         let child = if self.profile.subagents {
-            self.subagents.step(call, live)
+            self.subagents.step(call, live, None)
         } else {
             None
         };
@@ -1555,7 +1565,7 @@ impl Acp {
                 if self.profile.subagents {
                     step.events.extend(self.subagents.invoked(call, live));
                 }
-                if let Some((id, content)) = self.calls.merge(call) {
+                if let Some((id, content)) = self.calls.merge(call, None) {
                     self.segment = None;
                     step.events.push(Event::Item(tool_item(id, content)));
                 }
@@ -1795,9 +1805,11 @@ impl Acp {
     /// card is gone.
     fn record(&mut self, permission: &Permission, record: String, events: &mut Vec<Event>) {
         // A subagent's call is kept with the subagent's own steps.
+        let questions = self.question_records.as_ref().zip(self.session.as_deref());
         if permission.subagent.is_some() {
-            events.extend(self.subagents.answered(&permission.call, record));
-        } else if let Some((id, content)) = self.calls.answered(&permission.call, record) {
+            events.extend(self.subagents.answered(&permission.call, record, questions));
+        } else if let Some((id, content)) = self.calls.answered(&permission.call, record, questions)
+        {
             events.push(Event::Item(tool_item(id, content)));
         }
     }
@@ -1905,10 +1917,11 @@ impl Acp {
                 }
             }
             "tool_call" | "tool_call_update" => {
+                let questions = self.question_records.as_ref().zip(self.session.as_deref());
                 // A subagent's step is its own, not the parent's, though the
                 // turn is at work on it.
                 let child = if self.profile.subagents {
-                    self.subagents.step(update, live)
+                    self.subagents.step(update, live, questions)
                 } else {
                     None
                 };
@@ -1932,7 +1945,7 @@ impl Acp {
                     if self.profile.subagents {
                         events.extend(self.subagents.invoked(update, live));
                     }
-                    if let Some((id, content)) = self.calls.merge(update) {
+                    if let Some((id, content)) = self.calls.merge(update, questions) {
                         self.segment = None;
                         events.push(Event::Item(tool_item(id, content)));
                     }

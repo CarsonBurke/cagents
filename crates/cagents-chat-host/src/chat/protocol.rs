@@ -12,6 +12,7 @@ pub mod codex;
 mod elicitation;
 mod image_references;
 pub mod omp;
+mod saved;
 mod terminal_output;
 
 /// The step that shows context a hook added for the model, whichever
