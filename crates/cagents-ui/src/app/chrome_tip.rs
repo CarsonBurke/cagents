@@ -472,8 +472,17 @@ mod tests {
         assert!(app.chrome_tip.shown.is_none());
         assert!(app.chrome_tip.withheld.is_some());
 
-        drop(app.update_browser_menu(super::super::browser_menu::Action::Dismiss));
-        drop(app.reconcile_chrome_tip(Task::none()));
+        // The menu's surface opens, then the shell closes it: the close
+        // reaches both the menu and the tips.
+        let popup = super::super::browser_menu::tests::menu_surface(&app);
+        let size = iced::Size::new(120.0, 60.0);
+        drop(app.update(Message::WindowResized {
+            window: popup,
+            size,
+        }));
+        drop(app.update(Message::WindowCloseRequested(popup)));
+        assert!(!app.browser_menu_open());
+        assert!(!app.chrome_tip_withheld());
         assert!(
             app.chrome_tip
                 .shown
@@ -481,6 +490,29 @@ mod tests {
                 .is_some_and(|shown| shown.source == toolbar)
         );
         assert!(app.chrome_tip.withheld.is_none());
+    }
+
+    /// A withheld tip goes when its own source tells of none, as the
+    /// pointer leaves its control, and stays when another source does.
+    #[test]
+    fn a_withheld_tip_goes_with_its_own_source() {
+        let _surfaces = super::super::chrome_popup::tests::WithSurfaces::on();
+        let (mut app, card) = super::super::browser_menu::tests::app_with_page();
+        let toolbar = TipSource::Toolbar(card);
+        drop(app.open_browser_menu(card, super::super::browser_menu::tests::menu()));
+        drop(app.update_chrome_tip(Action::Shown(toolbar, Some(Box::new(a_tip())))));
+        drop(app.update_chrome_tip(Action::Shown(TipSource::TitleBar, None)));
+        assert!(
+            app.chrome_tip
+                .withheld
+                .as_ref()
+                .is_some_and(|(source, _)| *source == toolbar)
+        );
+        drop(app.update_chrome_tip(Action::Shown(toolbar, None)));
+        assert!(app.chrome_tip.withheld.is_none());
+        drop(app.update_browser_menu(super::super::browser_menu::Action::Dismiss));
+        drop(app.reconcile_chrome_tip(Task::none()));
+        assert!(app.chrome_tip.shown.is_none());
     }
 
     /// Another surface open, such as a text field's own context menu, told
