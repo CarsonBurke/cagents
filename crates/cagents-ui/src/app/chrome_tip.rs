@@ -9,15 +9,24 @@
 //! goes, as it does in the window; the popup takes neither the keyboard nor
 //! the pointer, which stay where they were.
 //!
-//! There is one tip surface at a time, beside the one chrome popup surface
-//! ([`super::chrome_popup`]): a tip can show while a popup is open.
+//! There is one tip surface at a time. The window's popup surfaces form one
+//! chain, from the window, and a popup asked for from the window closes the
+//! others: while a chrome popup ([`super::chrome_popup`]) or a page's menu
+//! ([`super::browser_menu`]) is shown, tips are drawn in the window, as they
+//! were, and one shown is taken down.
 
 use super::*;
 use crate::interaction::{SurfaceTip, TipSide};
 use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{
     Anchor, Gravity,
 };
-use cosmic::iced::runtime::platform_specific::wayland::popup::{SctkPopupSettings, SctkPositioner};
+use cosmic::iced::runtime::platform_specific::{
+    self,
+    wayland::{
+        self as wayland_platform,
+        popup::{self as wayland_popup, SctkPopupSettings, SctkPositioner},
+    },
+};
 
 /// Which chrome a tooltip shown as a surface comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,10 +111,9 @@ impl Cagents {
         source: TipSource,
         content: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        if !super::chrome_popup::surfaces() || self.chrome_tip.in_window {
-            return content;
-        }
-        crate::interaction::tip_host(content, move |tip| {
+        // Always a host, so its content's state outlasts it starting and
+        // stopping to host.
+        crate::interaction::tip_host(content, self.chrome_tip_hosts(source), move |tip| {
             Message::ChromeTip(Action::Shown(source, tip.map(Box::new)))
         })
     }
@@ -122,6 +130,7 @@ impl Cagents {
                     // Another source's tip may have opened since.
                     None if !shown_here => Task::none(),
                     None => self.destroy_chrome_tip(),
+                    Some(tip) if shown_here => self.move_chrome_tip(*tip),
                     Some(tip) => {
                         let destroyed = self.destroy_chrome_tip();
                         destroyed.chain(self.show_chrome_tip(source, *tip))
@@ -140,7 +149,7 @@ impl Cagents {
     }
 
     fn show_chrome_tip(&mut self, source: TipSource, tip: SurfaceTip) -> Task<Message> {
-        if !self.chrome_tip_source_shown(source) {
+        if !self.chrome_tip_hosts(source) {
             return Task::none();
         }
         let Some(parent) = self.core.main_window_id() else {
@@ -184,6 +193,32 @@ impl Cagents {
         ])
     }
 
+    /// Shows `tip` in place of the tip its source shows: the same tip only
+    /// moved, as its chrome slides with the camera, moves where it is,
+    /// without fading in again, where the compositor can move a popup.
+    fn move_chrome_tip(&mut self, tip: SurfaceTip) -> Task<Message> {
+        let Some(shown) = self.chrome_tip.shown.as_mut() else {
+            return Task::none();
+        };
+        let moved = shown.tip.body == tip.body
+            && shown.tip.size == tip.size
+            && shown.ui_scale == self.settings.ui_scale;
+        if !moved || !shown.opened || !crate::window_system::popups_reposition() {
+            let source = shown.source;
+            let destroyed = self.destroy_chrome_tip();
+            return destroyed.chain(self.show_chrome_tip(source, tip));
+        }
+        let window_size = iced::Size::new(self.window_width, self.window_height);
+        let reposition = wayland_popup::Action::Reposition {
+            id: shown.surface,
+            positioner: positioner(&tip, window_size, shown.ui_scale),
+        };
+        shown.tip = tip;
+        cosmic::iced::runtime::task::effect(cosmic::iced::runtime::Action::PlatformSpecific(
+            platform_specific::Action::Wayland(wayland_platform::Action::Popup(reposition)),
+        ))
+    }
+
     fn destroy_chrome_tip(&mut self) -> Task<Message> {
         match self.chrome_tip.shown.take() {
             Some(shown) => {
@@ -202,10 +237,20 @@ impl Cagents {
         }
     }
 
-    /// Whether the chrome `source` names is in the window's view, whose
-    /// tips it would tell of: a host the view stops building tells of none.
-    fn chrome_tip_source_shown(&self, source: TipSource) -> bool {
-        if self.window_layer_open() {
+    /// Whether the chrome `source` names shows its tips on surfaces: the
+    /// view hosts its tips by this, the update shows them by it, and takes
+    /// one shown down once it no longer holds.
+    ///
+    /// A source must be in the window's view, since a host the view stops
+    /// building tells of none, and over a page; and no other popup surface
+    /// may be shown, nor a dialog or the switcher open over the window.
+    fn chrome_tip_hosts(&self, source: TipSource) -> bool {
+        if !super::chrome_popup::surfaces()
+            || self.chrome_tip.in_window
+            || self.window_layer_open()
+            || self.chrome_popup_surface_shown()
+            || self.browser_menu_open()
+        {
             return false;
         }
         match source {
@@ -220,14 +265,13 @@ impl Cagents {
         }
     }
 
-    /// After an update, takes the tip's surface down once its chrome has
-    /// left the view, a dialog or the switcher covers the window, or the
-    /// interface scale has changed under it.
+    /// After an update, takes the tip's surface down once its chrome no
+    /// longer hosts its tips, or the interface scale has changed under it.
     pub(super) fn reconcile_chrome_tip(&mut self, task: Task<Message>) -> Task<Message> {
         let Some(shown) = &self.chrome_tip.shown else {
             return task;
         };
-        if self.chrome_tip_source_shown(shown.source) && shown.ui_scale == self.settings.ui_scale {
+        if self.chrome_tip_hosts(shown.source) && shown.ui_scale == self.settings.ui_scale {
             return task;
         }
         Task::batch([task, self.destroy_chrome_tip()])
@@ -313,5 +357,42 @@ mod tests {
         assert_eq!(placed.anchor_rect.x, 700 - gap);
         assert_eq!(placed.anchor_rect.width, 12 + 2 * gap);
         assert_eq!((placed.anchor_rect.y, placed.anchor_rect.height), (300, 1));
+    }
+
+    /// The view hosts a source's tips by what the update shows them by:
+    /// a page's toolbar only once its page is in, and no chrome while
+    /// another popup surface is shown, which a tip's would close.
+    #[test]
+    fn tips_are_hosted_only_over_a_page_with_no_other_popup_shown() {
+        let _surfaces = super::super::chrome_popup::tests::WithSurfaces::on();
+        let (mut app, card) = super::super::browser_menu::tests::app_with_page();
+        let toolbar = TipSource::Toolbar(card);
+        assert!(app.chrome_tip_hosts(TipSource::TitleBar));
+        assert!(app.chrome_tip_hosts(toolbar));
+
+        drop(app.open_browser_menu(card, super::super::browser_menu::tests::menu()));
+        assert!(!app.chrome_tip_hosts(TipSource::TitleBar));
+        assert!(!app.chrome_tip_hosts(toolbar));
+        drop(app.update_browser_menu(super::super::browser_menu::Action::Dismiss));
+        assert!(app.chrome_tip_hosts(toolbar));
+
+        let page = app.cards.insert(card, CardRuntime::Loading);
+        assert!(
+            !app.chrome_tip_hosts(toolbar),
+            "hosted before its page is in"
+        );
+        assert!(app.chrome_tip_hosts(TipSource::TitleBar));
+        app.cards.insert(card, page.unwrap());
+
+        // A tip shown is taken down once its chrome stops hosting.
+        let tip = tip(
+            TipSide::Below,
+            iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(32.0, 32.0)),
+        );
+        drop(app.update_chrome_tip(Action::Shown(toolbar, Some(Box::new(tip)))));
+        assert!(app.chrome_tip.shown.is_some());
+        drop(app.open_browser_menu(card, super::super::browser_menu::tests::menu()));
+        drop(app.reconcile_chrome_tip(Task::none()));
+        assert!(app.chrome_tip.shown.is_none());
     }
 }

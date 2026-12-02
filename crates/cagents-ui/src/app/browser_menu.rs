@@ -249,6 +249,11 @@ pub enum Action {
 }
 
 impl Cagents {
+    /// Whether a page's menu is open, on a surface of its own.
+    pub(super) fn browser_menu_open(&self) -> bool {
+        self.browser_menu.open.is_some()
+    }
+
     /// Opens the menu a page asked for, in place of any open one.
     pub(super) fn open_browser_menu(&mut self, card: CardId, menu: ContextMenu) -> Task<Message> {
         let closed = self.close_browser_menu(ContextMenuCommand::Dismiss);
@@ -587,10 +592,10 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn menu() -> ContextMenu {
+    pub(in crate::app) fn menu() -> ContextMenu {
         ContextMenu {
             id: 1,
             at: (10.0, 20.0),
@@ -711,7 +716,7 @@ mod tests {
 
     /// The test application with its focused pane a page, and the window
     /// a menu opens over.
-    fn app_with_page() -> (Cagents, CardId) {
+    pub(in crate::app) fn app_with_page() -> (Cagents, CardId) {
         let mut app = super::super::tests::context_inspector_test_app(true);
         app.core.set_main_window_id(Some(window::Id::unique()));
         let card = app.workspace.focused().unwrap();

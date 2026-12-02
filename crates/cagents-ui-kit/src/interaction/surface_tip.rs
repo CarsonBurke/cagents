@@ -86,21 +86,27 @@ impl SurfaceTip {
     }
 }
 
-/// `content`, whose tooltips are shown on surfaces of their own: `on_tip`
-/// is told when one opens, with where and what it is, whenever that
-/// changes, and when it goes. It is also told once, when the host is first
-/// updated, that none is open, so a tip a host the view no longer builds
-/// had told of doesn't outlive it.
+/// `content`, whose tooltips are shown on surfaces of their own while
+/// `hosting`: `on_tip` is told when one opens, with where and what it is,
+/// whenever that changes, and when it goes. It is also told once, when the
+/// host is first updated, or starts hosting again, that none is open, so a
+/// tip a host the view no longer builds had told of doesn't outlive it.
+///
+/// While not `hosting`, its tooltips are drawn in the window, and its owner
+/// is told nothing; a host is kept either way, so that `content`'s state
+/// outlasts the change.
 ///
 /// A tip a [`tooltip_above`] keeps above its control, away from a native
 /// child surface beneath, opens below it here, since its surface is above
 /// those.
 pub fn tip_host<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
+    hosting: bool,
     on_tip: impl Fn(Option<SurfaceTip>) -> Message + 'a,
 ) -> Element<'a, Message> {
     Element::new(TipHost {
         content: content.into(),
+        hosting,
         on_tip: Box::new(on_tip),
     })
 }
@@ -169,10 +175,12 @@ impl Drop for Hosting {
 
 struct TipHost<'a, Message> {
     content: Element<'a, Message>,
+    hosting: bool,
     on_tip: Box<dyn Fn(Option<SurfaceTip>) -> Message + 'a>,
 }
 
-/// What a host last told its owner: `None` until its first update.
+/// What a host last told its owner: `None` until its first update while
+/// hosting.
 #[derive(Default)]
 struct HostState(Option<Option<SurfaceTip>>);
 
@@ -228,6 +236,20 @@ impl<Message> Widget<Message, Theme, Renderer> for TipHost<'_, Message> {
         viewport: &Rectangle,
     ) {
         let told = tree.state.downcast_mut::<HostState>().0.take();
+        if !self.hosting {
+            // Left `None`, so hosting again tells afresh.
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            return;
+        }
         let first = told.is_none();
         let enclosing = CLAIM.replace(Some(Claim {
             shown: told.flatten(),
@@ -306,7 +328,7 @@ impl<Message> Widget<Message, Theme, Renderer> for TipHost<'_, Message> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        let _hosting = Hosting::enter();
+        let _hosting = self.hosting.then(Hosting::enter);
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             layout,
@@ -456,96 +478,139 @@ mod tests {
     use super::*;
     use cosmic::iced::advanced::clipboard;
 
+    const SCREEN: Size = Size::new(600.0, 400.0);
+    const CONTROL: Rectangle = Rectangle {
+        x: 120.0,
+        y: 30.0,
+        width: 32.0,
+        height: 32.0,
+    };
+
+    /// A "Back" tooltip kept above a control at [`CONTROL`], in a host.
+    fn hosted_back(hosting: bool) -> Element<'static, Option<SurfaceTip>> {
+        tip_host(
+            widget::container(tooltip_above(
+                cosmic::iced::widget::Space::new()
+                    .width(CONTROL.width)
+                    .height(CONTROL.height),
+                "Back",
+            ))
+            .padding(cosmic::iced::Padding {
+                left: CONTROL.x,
+                top: CONTROL.y,
+                ..cosmic::iced::Padding::ZERO
+            }),
+            hosting,
+            |tip| tip,
+        )
+    }
+
+    /// Updates `element` with `event`, the pointer at `pointer`: what its
+    /// host told, and whether a tip is drawn in the window.
+    fn step(
+        element: &mut Element<'static, Option<SurfaceTip>>,
+        tree: &mut Tree,
+        event: Event,
+        pointer: Point,
+    ) -> (Vec<Option<SurfaceTip>>, bool) {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let node = element.as_widget_mut().layout(
+            tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, SCREEN),
+        );
+        let viewport = Rectangle::with_size(SCREEN);
+        let mut told = Vec::new();
+        element.as_widget_mut().update(
+            tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(pointer),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut told),
+            &viewport,
+        );
+        let drawn = element
+            .as_widget_mut()
+            .overlay(tree, Layout::new(&node), &renderer, &viewport, Vector::ZERO)
+            .is_some();
+        (told, drawn)
+    }
+
+    fn over() -> Point {
+        Point::new(CONTROL.center_x(), CONTROL.center_y())
+    }
+
+    fn moved(position: Point) -> Event {
+        Event::Mouse(mouse::Event::CursorMoved { position })
+    }
+
+    fn redraw(at: Instant) -> Event {
+        Event::Window(window::Event::RedrawRequested(at))
+    }
+
     /// A host's tooltip isn't drawn in the window: the host tells of it when
     /// it opens, beside its control in the window's coordinates and below
     /// it even when kept above it in the window, and when it goes, and
     /// stays quiet while it stays open where it was.
     #[test]
     fn a_hosted_tip_is_told_of_rather_than_drawn() {
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let screen = Size::new(600.0, 400.0);
-        let control = Rectangle::new(Point::new(120.0, 30.0), Size::new(32.0, 32.0));
-        let mut element: Element<'_, Option<SurfaceTip>> = tip_host(
-            widget::container(tooltip_above(
-                cosmic::iced::widget::Space::new()
-                    .width(control.width)
-                    .height(control.height),
-                "Back",
-            ))
-            .padding(cosmic::iced::Padding {
-                left: control.x,
-                top: control.y,
-                ..cosmic::iced::Padding::ZERO
-            }),
-            |tip| tip,
-        );
+        let mut element = hosted_back(true);
         let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, screen),
-        );
-        let viewport = Rectangle::with_size(screen);
-        let over = Point::new(control.center_x(), control.center_y());
         let away = Point::new(500.0, 300.0);
         let start = Instant::now();
-        let mut step = |event: Event, pointer: Point| {
-            let mut told = Vec::new();
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Available(pointer),
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut told),
-                &viewport,
-            );
-            let drawn = element
-                .as_widget_mut()
-                .overlay(
-                    &mut tree,
-                    Layout::new(&node),
-                    &renderer,
-                    &viewport,
-                    Vector::ZERO,
-                )
-                .is_some();
+        let mut step = |event, pointer| {
+            let (told, drawn) = step(&mut element, &mut tree, event, pointer);
             assert!(!drawn, "a hosted tip is drawn in the window");
             told
         };
         // Told once, at first, that no tip is open.
-        assert_eq!(
-            step(
-                Event::Mouse(mouse::Event::CursorMoved { position: over }),
-                over
-            ),
-            vec![None]
-        );
-        let opened = step(
-            Event::Window(window::Event::RedrawRequested(start + TOOLTIP_DELAY * 2)),
-            over,
-        );
+        assert_eq!(step(moved(over()), over()), vec![None]);
+        let opened = step(redraw(start + TOOLTIP_DELAY * 2), over());
         let [Some(tip)] = opened.as_slice() else {
             panic!("the tip's opening was told as {opened:?}");
         };
-        assert_eq!(tip.anchor, control);
+        assert_eq!(tip.anchor, CONTROL);
         assert_eq!(tip.side, TipSide::Below);
         assert_eq!(tip.body, TipBody::from("Back"));
         assert!(tip.size.width > 0.0 && tip.size.height > 0.0);
-        assert!(
-            step(
-                Event::Window(window::Event::RedrawRequested(start + TOOLTIP_DELAY * 4)),
-                over
-            )
-            .is_empty()
+        assert!(step(redraw(start + TOOLTIP_DELAY * 4), over()).is_empty());
+        assert_eq!(step(moved(away), away), vec![None]);
+    }
+
+    /// A host that isn't hosting draws its tooltips in the window and tells
+    /// of none; hosting again, it tells of the tip open in it.
+    #[test]
+    fn a_host_not_hosting_draws_its_tips_in_the_window() {
+        let mut element = hosted_back(false);
+        let mut tree = Tree::new(&element);
+        let start = Instant::now();
+        assert_eq!(
+            step(&mut element, &mut tree, moved(over()), over()),
+            (vec![], false)
         );
         assert_eq!(
             step(
-                Event::Mouse(mouse::Event::CursorMoved { position: away }),
-                away
+                &mut element,
+                &mut tree,
+                redraw(start + TOOLTIP_DELAY * 2),
+                over()
             ),
-            vec![None]
+            (vec![], true)
+        );
+        let mut element = hosted_back(true);
+        element.as_widget_mut().diff(&mut tree);
+        let (told, drawn) = step(
+            &mut element,
+            &mut tree,
+            redraw(start + TOOLTIP_DELAY * 3),
+            over(),
+        );
+        assert!(!drawn, "a hosted tip is drawn in the window");
+        assert!(
+            matches!(told.as_slice(), [Some(tip)] if tip.anchor == CONTROL),
+            "hosting again told {told:?}"
         );
     }
 

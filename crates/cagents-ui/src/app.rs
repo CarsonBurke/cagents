@@ -20993,7 +20993,14 @@ impl Cagents {
             #[cfg(feature = "integrated-browser")]
             Message::ChromePopup(action) => self.update_chrome_popup(action),
             #[cfg(feature = "integrated-browser")]
-            Message::ChromeTip(action) => self.update_chrome_tip(action),
+            Message::ChromeTip(action) => {
+                // Only the tip's surface and the chrome hosting it read it:
+                // resting on a control rebuilds no projection.
+                if !self.update_tail_may_close_or_commit() {
+                    projection = Projection::Unchanged;
+                }
+                self.update_chrome_tip(action)
+            }
             Message::BrowserAgent(action) => self.update_browser_agent(action),
             #[cfg(feature = "integrated-browser")]
             Message::ClipboardRead {
