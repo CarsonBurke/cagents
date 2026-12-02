@@ -12,6 +12,7 @@ pub mod codex;
 mod elicitation;
 mod image_references;
 pub mod omp;
+mod protobuf;
 mod saved;
 mod terminal_output;
 

@@ -8,14 +8,12 @@
 //! to the parent are not streamed. The turn ends once its subagents have
 //! reported, and a stopped turn fails their commands.
 //!
-//! Nothing says which call started which child session, and subagents
-//! started together first ask in the order they get there, not the order
-//! they were started. A child is therefore matched to a call only on
-//! evidence: the one call of the turn not yet matched, or the one whose
-//! prompt names what the child asks to do. A child that cannot be matched
-//! is provisionally listed under its own session ID. The entries merge
-//! at turn end if later steps identify the invocation, or if matching
-//! other children leaves one possible pair.
+//! Agy's saved invocation result can identify the child that it started.
+//! Without it, a child can be matched by the tool evidence it reports or
+//! by elimination. A child that cannot be matched is provisionally listed
+//! under its own session ID. The entries can merge at turn end once more
+//! evidence is available.
+use super::subagent_records::Records;
 use super::tool_item;
 use super::tools::{self, Calls};
 use crate::chat::{Event, ToolStatus};
@@ -88,6 +86,7 @@ impl ProvisionalChild {
 
 #[derive(Default)]
 pub(super) struct Subagents {
+    records: Option<Records>,
     /// Subagents started this turn that no child has been matched to, with
     /// their prompts, in the order they were started.
     unmatched: Vec<Invocation>,
@@ -118,6 +117,13 @@ pub(super) fn child_of(id: &str) -> Option<&str> {
 }
 
 impl Subagents {
+    pub fn new(records: Option<Records>) -> Self {
+        Self {
+            records,
+            ..Self::default()
+        }
+    }
+
     /// Lists the subagent an `invoke_subagent` call starts, once the call is
     /// under way, and ends it if the call fails. A call still pending, as
     /// while it awaits approval, lists none yet. Replayed, it has ended.
@@ -227,6 +233,7 @@ impl Subagents {
         &mut self,
         update: &Value,
         live: bool,
+        session: Option<&str>,
         questions: Option<(&super::question_records::Records, &str)>,
     ) -> Option<Vec<Event>> {
         let id = update["toolCallId"].as_str()?;
@@ -246,13 +253,12 @@ impl Subagents {
                     events.push(self.begin(listing));
                 }
             }
-            let subagent = known.unwrap_or_else(|| {
-                if live {
-                    self.matched(update).unwrap_or_else(|| child.clone())
-                } else {
-                    child.clone()
-                }
-            });
+            let subagent = known
+                .or_else(|| {
+                    live.then(|| self.match_child(session, &child, update))
+                        .flatten()
+                })
+                .unwrap_or_else(|| child.clone());
             if new && subagent == child {
                 events.push(Event::Subagent {
                     id: child.clone(),
@@ -307,6 +313,26 @@ impl Subagents {
             });
         }
         Some(events)
+    }
+
+    fn recorded_invocation(&self, session: Option<&str>, child: &str) -> Option<String> {
+        let call = self.records.as_ref()?.invocation(session?, child)?;
+        Some(listed(&call))
+    }
+
+    fn match_child(
+        &mut self,
+        session: Option<&str>,
+        child: &str,
+        update: &Value,
+    ) -> Option<String> {
+        if !self.unmatched.is_empty()
+            && let Some(id) = self.recorded_invocation(session, child)
+        {
+            let index = self.unmatched.iter().position(|call| call.id == id)?;
+            return Some(self.unmatched.remove(index).id);
+        }
+        self.matched(update)
     }
 
     /// The call that started this child, when the evidence names one.
@@ -375,11 +401,24 @@ impl Subagents {
 
     /// Waiting until settlement keeps the child's live approval identity
     /// stable and gives other provisional children time to report evidence.
-    fn reconcile(&mut self, events: &mut Vec<Event>) {
+    fn reconcile(&mut self, session: Option<&str>, events: &mut Vec<Event>) {
+        let mut provisional = std::mem::take(&mut self.provisional);
+        // agy may have saved the invocation after the child first asked for
+        // approval. Wait until the request is settled before moving its row.
+        if !self.unmatched.is_empty() {
+            provisional.retain(|child| {
+                let Some(id) = self.recorded_invocation(session, &child.id) else {
+                    return true;
+                };
+                if let Some(index) = self.unmatched.iter().position(|call| call.id == id) {
+                    events.extend(self.merge_child(&child.id, index));
+                }
+                false
+            });
+        }
         if self.incomplete {
             return;
         }
-        let provisional = std::mem::take(&mut self.provisional);
         let mut candidates = Vec::with_capacity(provisional.len());
         let mut mentions = HashMap::<usize, usize>::new();
         for child in provisional {
@@ -501,9 +540,9 @@ impl Subagents {
     /// Ends the turn's subagents with it: finished when it was, stopped
     /// when it was stopped, and otherwise ended, as the turn's own notice
     /// says why. Whatever they still ran stopped with the turn.
-    pub fn settle(&mut self, outcome: Kind) -> Vec<Event> {
+    pub fn settle(&mut self, outcome: Kind, session: Option<&str>) -> Vec<Event> {
         let mut events = Vec::new();
-        self.reconcile(&mut events);
+        self.reconcile(session, &mut events);
         for child in self.children.values_mut() {
             for (item, content) in child.calls.stop_running() {
                 events.push(Event::SubagentItem {

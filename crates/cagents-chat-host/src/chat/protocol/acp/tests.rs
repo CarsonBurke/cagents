@@ -3596,6 +3596,120 @@ fn invoke(call: &str, role: &str, prompt: &str, status: &str) -> Value {
         "rawInput": {"Model": "inherit", "Prompt": prompt, "Role": role, "TypeName": "self"}})
 }
 
+fn write_subagent_record(
+    home: &std::path::Path,
+    parent: &str,
+    call: &str,
+    result_child: &str,
+) -> rusqlite::Connection {
+    fn field(number: u64, value: &[u8]) -> Vec<u8> {
+        fn encode(mut value: u64, output: &mut Vec<u8>) {
+            while value >= 128 {
+                output.push((value as u8 & 127) | 128);
+                value >>= 7;
+            }
+            output.push(value as u8);
+        }
+        let mut output = Vec::new();
+        encode((number << 3) | 2, &mut output);
+        encode(value.len() as u64, &mut output);
+        output.extend(value);
+        output
+    }
+
+    let root = home.join(".gemini/antigravity-cli");
+    let subagents = root.join(format!("brain/{parent}/.system_generated/subagents"));
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(
+        subagents.join(format!("{CHILD}.json")),
+        json!({"conversationId": CHILD, "spawnStepIndex": 7}).to_string(),
+    )
+    .unwrap();
+
+    let conversations = root.join("conversations");
+    std::fs::create_dir_all(&conversations).unwrap();
+    let db = rusqlite::Connection::open(conversations.join(format!("{parent}.db"))).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER,
+                             step_format INTEGER, step_payload BLOB)",
+    )
+    .unwrap();
+    let tool_call = [field(1, call.as_bytes()), field(2, b"invoke_subagent")].concat();
+    let agent = field(5, &field(1, result_child.as_bytes()));
+    let title_parts = [field(9, &field(1, b"Started ")), field(9, &agent)].concat();
+    let result = field(3, &title_parts);
+    let step = [
+        field(5, &field(4, &tool_call)),
+        field(140, &field(2, &result)),
+    ]
+    .concat();
+    db.execute("INSERT INTO steps VALUES (7, 132, 0, ?1)", [step])
+        .unwrap();
+    db
+}
+
+#[test]
+fn an_antigravity_invocation_record_identifies_a_child_among_silent_peers() {
+    for (result_child, saved_before_approval, verifies) in [
+        (CHILD, true, true),
+        (CHILD, false, true),
+        (OTHER_CHILD, true, false),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let mut launch = launch(&[], None);
+        launch.provider = crate::agent::Provider::Antigravity;
+        launch
+            .recipe
+            .environment
+            .insert("HOME".into(), home.path().to_str().unwrap().into());
+        let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
+        let session = ready(&mut acp);
+        let turn = prompt(&mut acp, "Have two subagents check the changes.");
+        for (call, role) in [("call_10", "Release Checker"), ("call_11", "Diff Reviewer")] {
+            acp.receive(update(
+                &session,
+                invoke(call, role, "Check the changes", "completed"),
+            ))
+            .unwrap();
+        }
+        let record = saved_before_approval
+            .then(|| write_subagent_record(home.path(), &session, "call_10", result_child));
+        let step = acp
+            .receive(asks(
+                &session,
+                "child-approval",
+                child_command(CHILD, "call_12", "git diff --check", "pending"),
+            ))
+            .unwrap();
+        let owner = if verifies && saved_before_approval {
+            "tool:call_10"
+        } else {
+            CHILD
+        };
+        assert_eq!(child_steps(&step)[0].0, owner);
+        assert!(
+            listed(&step)
+                .iter()
+                .any(|(id, _, _, waiting)| { *id == owner && *waiting == Some(true) })
+        );
+        // Keep the provider's SQLite connection open through both reads.
+        let _record = record.unwrap_or_else(|| {
+            write_subagent_record(home.path(), &session, "call_10", result_child)
+        });
+        let step = acp
+            .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert_eq!(
+            step.events.iter().any(|event| matches!(
+                event,
+                Event::SubagentMerged { from, into } if from == CHILD && into == "tool:call_10"
+            )),
+            verifies && !saved_before_approval,
+        );
+    }
+}
+
 fn child_command(child: &str, call: &str, line: &str, status: &str) -> Value {
     json!({"sessionUpdate": "tool_call", "toolCallId": format!("{child}:{call}"),
         "name": "run_command", "kind": "execute", "title": line, "status": status,
