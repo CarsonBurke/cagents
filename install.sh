@@ -872,6 +872,7 @@ INSTALL_CENSUS_PATH=${CAGENTS_INSTALL_CENSUS_PATH:-$DOWNLOAD_DIR/update-census.j
 INSTALL_OUTCOME_PATH=${CAGENTS_INSTALL_OUTCOME_PATH:-$DOWNLOAD_DIR/update-outcome.json}
 DAEMON_CHECKPOINTED=0
 OLD_DAEMON_WAS_RUNNING=0
+KEEP_COMPATIBLE_DAEMON=0
 DAEMON_STARTED=0
 DAEMON_START_FAILED=0
 PREUPDATE_NO_SOURCE=0
@@ -1024,7 +1025,7 @@ settle_editor_launchers() {
 # rolls back to a release that cannot report recovery inventory itself.
 verify_update_census() {
     set -- daemon verify-update-census --census "$INSTALL_CENSUS_PATH" \
-        --outcome "$INSTALL_OUTCOME_PATH"
+        --outcome "$INSTALL_OUTCOME_PATH" "$@"
     [ "$STAGE_ONLY" -eq 0 ] || set -- "$@" --allow-absent
     installer_tool "$CANDIDATE_COORDINATOR" "$@" >/dev/null
 }
@@ -2589,6 +2590,7 @@ elif [ "$HAD_CURRENT" -eq 1 ]; then
         case $DAEMON_STATUS in
             running)
                 OLD_DAEMON_WAS_RUNNING=1
+                KEEP_COMPATIBLE_DAEMON=1
                 ;;
             stopped) ;;
             *)
@@ -2630,7 +2632,7 @@ fi
 # options ignore arguments and would start serving. A replacement without
 # them predates every conversion, so it has nothing to undo.
 if [ "$HAD_CURRENT" -eq 1 ] && [ "$DAEMON_DEFERRED" -eq 0 ] \
-    && { [ "$RESTART_DAEMON" -eq 1 ] || [ "$OLD_DAEMON_WAS_RUNNING" -eq 0 ]; } \
+    && [ "$KEEP_COMPATIBLE_DAEMON" -eq 0 ] \
     && supports_store_conversion "$NEW_VERSION_DIR/bin/cagents"; then
     STORE_SCHEMA_BEFORE=$(installer_lease_tool "$NEW_VERSION_DIR/bin/cagents" daemon store-schema) \
         || fail 'cannot read the shared-model store schema; installation was not changed'
@@ -2661,6 +2663,10 @@ ensure_link "$AUTOSTART_MEMBER" "$AUTOSTART_LINK" autostart
 # The sole file-only exception is a proven absent source on an ordinary install.
 if [ "$DAEMON_DEFERRED" -eq 1 ]; then
     : # The installed candidate must not try to start beside the older daemon.
+elif [ "$KEEP_COMPATIBLE_DAEMON" -eq 1 ]; then
+    # The source could exit at any time after the compatibility probe. We
+    # did not capture its store schema, so keep this path free of startup.
+    :
 elif DAEMON_START_ATTEMPTED=1 && installer_start_candidate >/dev/null; then
     :
 else
@@ -2684,7 +2690,11 @@ else
     fi
 fi
 if [ "$DAEMON_START_FAILED" -eq 0 ]; then
-    if ! verify_update_census; then
+    set --
+    if [ "$KEEP_COMPATIBLE_DAEMON" -eq 1 ]; then
+        set -- --require-original
+    fi
+    if ! verify_update_census "$@"; then
         retain_recovery_evidence
         fail 'the installation did not prove that the terminal service and its sessions are ready'
     fi

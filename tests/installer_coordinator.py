@@ -195,7 +195,13 @@ elif args == ['--json', 'daemon', 'status']:
         path.unlink()
         path.write_text('written during the installation\n')
         rewritten.write_text('done\n')
-    print(json.dumps({'ok': True, 'command': 'daemon.status', 'data': {'running': pathlib.Path(os.environ['FIXTURE_DAEMON_STATE']).exists()}},
+    daemon_state = pathlib.Path(os.environ['FIXTURE_DAEMON_STATE'])
+    data = {'running': daemon_state.exists()}
+    if data['running'] and os.environ.get('FIXTURE_EXIT_AFTER_COMPATIBLE_STATUS'):
+        data['daemon_version'] = 'old'
+        daemon_state.unlink()
+        record('compatible-daemon-exited')
+    print(json.dumps({'ok': True, 'command': 'daemon.status', 'data': data},
                      separators=(',', ':')))
 elif args == ['daemon', 'stop', '--require-empty']:
     record('daemon-stop')
@@ -1410,6 +1416,21 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
                       if event["event"] in ("stored-schema", "daemon-start-fixture", "downgrade-store")]
         self.assertEqual(conversion, [("stored-schema", "candidate", None), ("daemon-start-fixture", None, None),
                                       ("downgrade-store", "candidate", "34")])
+        self.assertEqual(os.readlink(self.prefix / "current"), "versions/old")
+
+    def test_compatible_upgrade_does_not_start_a_replacement_if_the_daemon_exits(self):
+        self.installed_cli(guarded=True)
+        Path(self.environment["FIXTURE_DAEMON_STATE"]).touch()
+        self.environment.update(FIXTURE_EXIT_AFTER_COMPATIBLE_STATUS="1",
+                                FIXTURE_EXIT_BEFORE_FINAL_CENSUS="1")
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("the installation did not prove that the terminal service", result.stderr)
+        events = [event["event"] for event in self.events()]
+        self.assertEqual(events.count("compatible-daemon-exited"), 1)
+        self.assertNotIn("daemon-start-fixture", events)
         self.assertEqual(os.readlink(self.prefix / "current"), "versions/old")
 
     def test_failed_update_converts_a_store_the_replacement_created_back_to_the_oldest_schema(self):
