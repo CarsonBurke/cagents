@@ -811,11 +811,13 @@ impl Cagents {
                 }
                 // The switcher's surface waits for the window to draw the
                 // switcher, and hide the pages, first; a dialog's doesn't,
-                // as the window doesn't draw it meanwhile.
+                // as the window doesn't draw it meanwhile. A popup open
+                // with it goes now, rather than staying over the switcher
+                // the window draws.
                 if !self.modal_is_open() && self.chrome_popup.switcher_frame != SwitcherFrame::Drawn
                 {
                     self.chrome_popup.switcher_frame = SwitcherFrame::Awaited;
-                    return task;
+                    return Task::batch([task, self.destroy_chrome_popup()]);
                 }
                 let replaced = self.destroy_chrome_popup();
                 let shown = self.show_chrome_popup(Shows::Modal, iced::Rectangle::default());
@@ -1344,7 +1346,12 @@ mod tests {
         app.window_width = 1600.0;
         app.window_height = 1000.0;
         drop(app.update_chrome_popup(Action::SwitcherDrawn));
+        let frames = |app: &Cagents| {
+            cosmic::iced::advanced::subscription::into_recipes(app.chrome_popup_subscription())
+                .len()
+        };
         for _ in 0..2 {
+            assert_eq!(frames(&app), 0, "no frames are watched between holds");
             app.cycle_right();
             drop(app.reconcile_chrome_popup(Task::none()));
             assert_eq!(app.switcher_in_window(), Some(SwitcherInWindow::Kept));
@@ -1352,7 +1359,9 @@ mod tests {
                 app.switcher_awaits_surface(),
                 "the window draws it meanwhile"
             );
+            assert_eq!(frames(&app), 1, "the window's next frame is watched");
             switcher_drawn(&mut app);
+            assert_eq!(frames(&app), 0, "and no more once it is drawn");
             assert_eq!(
                 shown_surface(&app).map(|(shows, _)| shows),
                 Some(Shows::Modal)
@@ -1362,6 +1371,32 @@ mod tests {
             assert!(app.chrome_popup.shown.is_none());
             assert_eq!(app.chrome_popup.switcher_frame, SwitcherFrame::Unseen);
         }
+    }
+
+    /// A popup shown when the switcher opens goes at once, rather than
+    /// staying over the switcher the window draws until its surface comes.
+    #[test]
+    fn a_popup_goes_while_the_switcher_waits_for_its_frame() {
+        let _surfaces = WithSurfaces::over_a_page();
+        let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.window_width = 1600.0;
+        app.window_height = 1000.0;
+        app.settings.show_status_bar = true;
+        assert!(app.open_chrome_popup_by_itself(Popup::Phone));
+        let opener = shown().anchor;
+        drop(app.update_chrome_popup(Action::Placed(Shows::Popup(Popup::Phone), opener)));
+        assert_eq!(
+            shown_surface(&app).map(|(shows, _)| shows),
+            Some(Shows::Popup(Popup::Phone))
+        );
+        app.cycle_right();
+        drop(app.reconcile_chrome_popup(Task::none()));
+        switcher_drawn(&mut app);
+        assert_eq!(
+            shown_surface(&app).map(|(shows, _)| shows),
+            Some(Shows::Modal)
+        );
     }
 
     /// With no browser page in view, the switcher has nothing to keep in
