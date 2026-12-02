@@ -1,15 +1,29 @@
 //! One editor buffer's language-server attachment and result transitions.
 //!
 //! The shell supplies manager versions and editor intent/caret snapshots, then
-//! runs the returned cancellation or presentation effect. Document lifecycle,
-//! event routing, server policy and notices remain with the shell.
+//! runs the returned cancellation or presentation effect. Each shell decides
+//! which buffers to open and how to present server state.
 
 use crate::{
-    inspector::LspInspectorContext,
     lsp::{
-        LspDiagnostic, LspDocumentId, LspPosition, LspRequestId, LspTextEdit, shift_diagnostics,
+        LocationKind, LspDiagnostic, LspDocumentId, LspLocation, LspManager, LspPosition,
+        LspRequestId, LspTextEdit, shift_diagnostics,
     },
+    repository_widget::{CompletionTarget, LspChangeText, LspIntent, RepositoryRuntime},
 };
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Results {
+    pub diagnostics: Vec<LspDiagnostic>,
+    pub locations: Option<(LocationKind, Vec<LspLocation>)>,
+    pub completions: Vec<CompletionTarget>,
+}
+
+/// Collect the edits after the buffer publishes the intents they describe.
+pub fn take_updates(runtime: &mut RepositoryRuntime) -> (Vec<LspIntent>, Vec<LspTextEdit>) {
+    let intents = runtime.take_lsp_intents();
+    (intents, runtime.take_lsp_edits())
+}
 
 /// One buffer's language-server results, with the buffer version each describes.
 ///
@@ -19,9 +33,9 @@ use crate::{
 /// completion whose edit range describes characters the user has already
 /// replaced, are both silent corruptions, and neither is recoverable by
 /// looking at the answer alone.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AttachmentState {
-    pub context: LspInspectorContext,
+    pub results: Results,
     /// The document, once opened. `None` while no file is open, or when no
     /// configured server claims this file's extension, or another independent
     /// buffer already owns its language-server attachment.
@@ -40,6 +54,14 @@ pub struct AttachmentState {
 }
 
 impl AttachmentState {
+    #[cfg(test)]
+    pub(crate) fn with_results(results: Results) -> Self {
+        Self {
+            results,
+            ..Self::default()
+        }
+    }
+
     /// Retire a request even when a new intent leaves the text/caret unchanged.
     /// The shell cancels the returned request at the manager boundary.
     pub fn reconcile_completion_intent(&mut self, intent: u64) -> Option<LspRequestId> {
@@ -47,7 +69,7 @@ impl AttachmentState {
             return None;
         }
         self.completion_intent = intent;
-        self.context.completions.clear();
+        self.results.completions.clear();
         self.completion_request.take().map(|(request, _)| request)
     }
 
@@ -58,41 +80,66 @@ impl AttachmentState {
     /// keystroke would make the list flicker empty while the user typed. They
     /// are refused at the point of use by version rather than erased here.
     pub fn invalidate_answers(&mut self) {
-        self.context.locations = None;
-        self.context.completions.clear();
+        self.results.locations = None;
+        self.results.completions.clear();
         self.completion_request = None;
         self.hover_request = None;
         self.navigation_request = None;
     }
 
+    /// Synchronize the manager before rebasing the standing diagnostics.
+    /// Returns the obsolete completion for the shell to cancel if it owns it.
+    pub fn synchronize_change(
+        &mut self,
+        manager: &mut LspManager,
+        version: i32,
+        edits: &[LspTextEdit],
+        text: LspChangeText,
+    ) -> Option<LspRequestId> {
+        let previous = self.document.and_then(|doc| manager.document_version(doc));
+        if let Some(doc) = self.document {
+            match text {
+                LspChangeText::Text(text) => manager.change(doc, version, edits, &text),
+                LspChangeText::Snapshot(source) => {
+                    manager.change_snapshot(doc, version, edits, source)
+                }
+            }
+        }
+        let synchronized = self.document.and_then(|doc| manager.document_version(doc));
+        self.document_changed(previous, synchronized, edits)
+    }
+
     /// Rebase only a current standing set through exact edits. An inexact
     /// transition has no safe coordinate mapping, including for native marks.
+    /// Returns the completion request invalidated by the edit.
     pub fn document_changed(
         &mut self,
         previous_version: Option<i32>,
         synchronized_version: Option<i32>,
         edits: &[LspTextEdit],
-    ) {
+    ) -> Option<LspRequestId> {
+        let completion = self.completion_request.map(|(request, _)| request);
         self.invalidate_answers();
         if !edits.is_empty() && self.diagnostics_are_current(previous_version) {
-            shift_diagnostics(&mut self.context.diagnostics, edits);
+            shift_diagnostics(&mut self.results.diagnostics, edits);
             self.diagnostics_version = synchronized_version;
         } else {
             self.clear_diagnostics();
         }
+        completion
     }
 
     /// Forget the standing diagnostics, for a buffer whose server will
     /// republish from scratch or whose coordinates can no longer be mapped.
     pub fn clear_diagnostics(&mut self) {
-        self.context.diagnostics.clear();
+        self.results.diagnostics.clear();
         self.diagnostics_version = None;
     }
 
     /// Forget everything shown for a closed document. Outstanding request
     /// identities stay; their responses no longer route to this buffer.
     pub fn clear_results(&mut self) {
-        self.context = LspInspectorContext::default();
+        self.results = Results::default();
         self.diagnostics_version = None;
     }
 
@@ -128,7 +175,7 @@ impl AttachmentState {
         if document_version != Some(version) {
             return false;
         }
-        self.context.diagnostics = items;
+        self.results.diagnostics = items;
         self.diagnostics_version = Some(version);
         true
     }

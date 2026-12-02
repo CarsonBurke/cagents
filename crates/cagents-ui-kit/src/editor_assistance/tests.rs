@@ -39,7 +39,7 @@ fn stale_diagnostics_do_not_replace_the_standing_set() {
     let mut state = standing_diagnostics();
     for version in [Some(5), Some(3), None] {
         assert!(!state.accept_diagnostics(vec![diagnostic("late")], 4, version));
-        assert_eq!(state.context.diagnostics[0].message, "standing");
+        assert_eq!(state.results.diagnostics[0].message, "standing");
         assert_eq!(state.diagnostics_version, Some(4));
     }
     assert!(state.diagnostics_are_current(Some(4)));
@@ -54,8 +54,8 @@ fn exact_edits_shift_and_redate_current_diagnostics_and_retire_answers() {
     state.completion_requested(LspRequestId(1), at);
     state.hover_requested(LspRequestId(2), at);
     state.navigation_requested(LspRequestId(3));
-    state.context.locations = Some((LocationKind::References, Vec::new()));
-    state.document_changed(
+    state.results.locations = Some((LocationKind::References, Vec::new()));
+    let retired = state.document_changed(
         Some(4),
         Some(5),
         &[LspTextEdit {
@@ -63,15 +63,16 @@ fn exact_edits_shift_and_redate_current_diagnostics_and_retire_answers() {
             new_text: "\n".into(),
         }],
     );
+    assert_eq!(retired, Some(LspRequestId(1)));
     assert_eq!(
-        state.context.diagnostics[0].range.start,
+        state.results.diagnostics[0].range.start,
         LspPosition::new(2, 0)
     );
     assert_eq!(state.diagnostics_version, Some(5));
     assert!(state.completion_request.is_none());
     assert!(state.hover_request.is_none());
     assert!(state.navigation_request.is_none());
-    assert!(state.context.locations.is_none());
+    assert!(state.results.locations.is_none());
 }
 
 #[test]
@@ -84,7 +85,7 @@ fn inexact_edits_and_stale_standing_coordinates_clear_diagnostics() {
     for (previous, edits) in [(Some(4), vec![]), (Some(5), exact.clone()), (None, exact)] {
         let mut state = standing_diagnostics();
         state.document_changed(previous, Some(6), &edits);
-        assert!(state.context.diagnostics.is_empty());
+        assert!(state.results.diagnostics.is_empty());
         assert_eq!(state.diagnostics_version, None);
     }
 }
@@ -94,14 +95,14 @@ fn changed_intent_retires_a_request_even_when_the_caret_returns() {
     let mut state = standing_diagnostics();
     let at = LspPosition::new(0, 0);
     state.completion_requested(LspRequestId(1), at);
-    state.context.locations = Some((LocationKind::References, Vec::new()));
+    state.results.locations = Some((LocationKind::References, Vec::new()));
     assert_eq!(state.reconcile_completion_intent(0), None);
     assert_eq!(state.completion_request, Some((LspRequestId(1), at)));
     assert_eq!(state.reconcile_completion_intent(1), Some(LspRequestId(1)));
     assert_eq!(state.reconcile_completion_intent(2), None);
     assert!(!state.accept_completion(LspRequestId(1), Some(at)));
-    assert!(state.context.locations.is_some());
-    assert_eq!(state.context.diagnostics[0].message, "standing");
+    assert!(state.results.locations.is_some());
+    assert_eq!(state.results.diagnostics[0].message, "standing");
     assert_eq!(state.diagnostics_version, Some(4));
 }
 

@@ -646,6 +646,24 @@ pub enum LspEvent {
     },
 }
 
+impl LspEvent {
+    /// The attachment to which the event is addressed.
+    pub const fn document(&self) -> LspDocumentId {
+        match self {
+            Self::RootDiscovered { doc, .. }
+            | Self::Resources { doc }
+            | Self::Diagnostics { doc, .. }
+            | Self::Completion { doc, .. }
+            | Self::Hover { doc, .. }
+            | Self::Locations { doc, .. }
+            | Self::Status { doc, .. }
+            | Self::Progress { doc, .. }
+            | Self::RequestFailed { doc, .. }
+            | Self::DocumentDesynced { doc, .. } => *doc,
+        }
+    }
+}
+
 /// Why a conversion or request was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LspError {
