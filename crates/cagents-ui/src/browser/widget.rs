@@ -1182,6 +1182,9 @@ mod tests {
         }
         let mut covered = BrowserWidget::<()>::new(&handle).obscured(true);
         covered.diff(&mut tree);
+        // Covered by the window as the engine is told, so the unmap it
+        // commits waits for the window's frame.
+        assert!(handle.mailbox.position().covered());
         let commands = handle.mailbox.drain_coalesced();
         assert_eq!(commands.presented, Some(false));
         assert_eq!(commands.focused, Some(false));
@@ -1194,6 +1197,7 @@ mod tests {
         assert_eq!(handle.mailbox.drain_coalesced().presented, None);
 
         widget.diff(&mut tree);
+        assert!(!handle.mailbox.position().covered());
         assert_eq!(handle.mailbox.drain_coalesced().presented, Some(true));
     }
 

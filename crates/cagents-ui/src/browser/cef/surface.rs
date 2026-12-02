@@ -35,7 +35,7 @@ use wayland_protocols::wp::{
 
 use super::super::{
     SurfacePlacement,
-    fallback::{SharedWayland, SubsurfacePosition, placement_delta},
+    fallback::{ChildSurface, SharedWayland, SubsurfacePosition, placement_delta},
 };
 
 /// Names one buffer of one pane's pool.
@@ -255,7 +255,10 @@ impl Presenter {
             visible,
             _shared: shared,
         };
-        pane.position.attach(pane.subsurface.clone());
+        pane.position.attach(ChildSurface {
+            subsurface: pane.subsurface.clone(),
+            parent: Some(parent),
+        });
         pane.position.take_uncommitted();
         pane.surface.commit();
         Ok(pane)

@@ -12,11 +12,29 @@ use wayland_server::{
     GlobalDispatch, New, Resource,
     protocol::{
         wl_compositor as server_compositor, wl_region as server_region,
-        wl_subcompositor as server_subcompositor, wl_surface as server_surface,
+        wl_subcompositor as server_subcompositor, wl_subsurface as server_subsurface,
+        wl_surface as server_surface,
     },
 };
 
-struct Server;
+/// The compositor's side, which records the requests that order a child
+/// surface's state against its parent's.
+#[derive(Default)]
+struct Server {
+    requests: Vec<Sent>,
+}
+
+/// A request, naming surfaces by their protocol ids.
+#[derive(Debug, PartialEq, Eq)]
+enum Sent {
+    SetSync,
+    SetDesync,
+    PlaceAbove(u32),
+    PlaceBelow(u32),
+    /// A surface's buffer was removed, unmapping it.
+    Unmap(u32),
+    Commit(u32),
+}
 macro_rules! global {
     ($ty:ty) => {
         impl GlobalDispatch<$ty, ()> for Server {
@@ -73,9 +91,65 @@ macro_rules! no_requests {
         }
     };
 }
-no_requests!(server_surface::WlSurface);
+impl ServerDispatch<server_surface::WlSurface, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        surface: &server_surface::WlSurface,
+        request: server_surface::Request,
+        _: &(),
+        _: &ServerHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        let id = surface.id().protocol_id();
+        match request {
+            server_surface::Request::Attach { buffer: None, .. } => {
+                state.requests.push(Sent::Unmap(id));
+            }
+            server_surface::Request::Commit => state.requests.push(Sent::Commit(id)),
+            _ => {}
+        }
+    }
+}
+impl ServerDispatch<server_subcompositor::WlSubcompositor, ()> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &server_subcompositor::WlSubcompositor,
+        request: server_subcompositor::Request,
+        _: &(),
+        _: &ServerHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_subcompositor::Request::GetSubsurface { id, .. } = request {
+            init.init(id, ());
+        }
+    }
+}
+impl ServerDispatch<server_subsurface::WlSubsurface, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &server_subsurface::WlSubsurface,
+        request: server_subsurface::Request,
+        _: &(),
+        _: &ServerHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        state.requests.push(match request {
+            server_subsurface::Request::SetSync => Sent::SetSync,
+            server_subsurface::Request::SetDesync => Sent::SetDesync,
+            server_subsurface::Request::PlaceAbove { sibling } => {
+                Sent::PlaceAbove(sibling.id().protocol_id())
+            }
+            server_subsurface::Request::PlaceBelow { sibling } => {
+                Sent::PlaceBelow(sibling.id().protocol_id())
+            }
+            _ => return,
+        });
+    }
+}
 no_requests!(server_region::WlRegion);
-no_requests!(server_subcompositor::WlSubcompositor);
 no_requests!(server_viewporter::WpViewporter);
 
 struct Fixture {
@@ -105,7 +179,7 @@ impl Fixture {
         let mut owner_state = WaylandDispatch::default();
         connection.display().sync(&qh, ());
         let deadline = Instant::now() + Duration::from_secs(1);
-        let mut state = Server;
+        let mut state = Server::default();
         while !owner_state.complete {
             assert!(Instant::now() < deadline, "owned registry setup deadline");
             pump(&mut display, &mut state, &connection);
@@ -404,4 +478,74 @@ impl RawWaylandSubsurfaceFactory {
         assert_eq!(fixture.until_settled(&factory), CapabilityProbe::Available);
         factory
     }
+}
+
+impl Fixture {
+    /// The requests the compositor has read since this was last asked.
+    fn sent(&mut self) -> Vec<Sent> {
+        self.pump();
+        std::mem::take(&mut self.state.requests)
+    }
+
+    fn global(&self, interface: &str) -> u32 {
+        let global = self.owner_state.globals.iter();
+        global
+            .filter(|global| global.interface == interface)
+            .map(|global| global.name)
+            .next()
+            .unwrap()
+    }
+}
+
+/// The window covers a page on the UI thread before the engine hears it is
+/// hidden, so the engine's unmap waits for the window's commit, which also
+/// puts the page beneath the window should the unmap come after it; and
+/// uncovers it from the window's next commit (#5925).
+#[test]
+fn a_covered_page_is_unmapped_with_the_windows_next_commit() {
+    let mut fixture = Fixture::new();
+    let qh = fixture.owner_queue.handle();
+    let registry = fixture.connection.display().get_registry(&qh, ());
+    let compositor: wl_compositor::WlCompositor =
+        registry.bind(fixture.global("wl_compositor"), 1, &qh, ());
+    let subcompositor: wl_subcompositor::WlSubcompositor =
+        registry.bind(fixture.global("wl_subcompositor"), 1, &qh, ());
+    let window = fixture.surface.clone();
+    let page = compositor.create_surface(&qh, ());
+    let subsurface = subcompositor.get_subsurface(&page, &window, &qh, ());
+    // As the engine's pane presents, on its own cadence.
+    subsurface.set_desync();
+    let position = SubsurfacePosition::default();
+    position.attach(ChildSurface {
+        subsurface,
+        parent: Some(window.clone()),
+    });
+    page.commit();
+    fixture.sent();
+    let (window_id, page_id) = (window.id().protocol_id(), page.id().protocol_id());
+
+    // The UI thread, as it lays out the frame that draws over the page.
+    position.cover(true);
+    // The engine, hearing the page is hidden; then the window's frame.
+    page.attach(None, 0, 0);
+    page.commit();
+    window.commit();
+    assert_eq!(
+        fixture.sent(),
+        [
+            Sent::SetSync,
+            Sent::PlaceBelow(window_id),
+            Sent::Unmap(page_id),
+            Sent::Commit(page_id),
+            Sent::Commit(window_id),
+        ]
+    );
+    // Covering again sends nothing.
+    position.cover(true);
+    assert_eq!(fixture.sent(), []);
+    position.cover(false);
+    assert_eq!(
+        fixture.sent(),
+        [Sent::PlaceAbove(window_id), Sent::SetDesync]
+    );
 }

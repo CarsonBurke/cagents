@@ -795,7 +795,12 @@ impl BrowserHandle {
     /// [`place`](Self::place)'s source rectangle instead, so this only goes
     /// false when the card is entirely off screen or an application overlay
     /// must cover its native child surface.
+    /// Shows or hides the page, from the window's next frame: on the UI
+    /// thread, before that frame is drawn.
     pub fn set_presented(&self, presented: bool) -> Result<(), BrowserError> {
+        // Before the engine hears of it, so the unmap it commits waits for
+        // the window's frame: see `SubsurfacePosition::cover`.
+        self.mailbox.position().cover(!presented);
         self.mailbox
             .update_coalesced(|state| state.presented = Some(presented))
     }

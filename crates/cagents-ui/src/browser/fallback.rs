@@ -685,7 +685,12 @@ impl WaylandLease {
             latched_destination: Cell::new(None),
             latched_source: Cell::new(None),
         };
-        lease.position.attach(lease.subsurface.clone());
+        // Servo's pane isn't covered: synchronized, its swaps would wait on
+        // the window's commits.
+        lease.position.attach(ChildSurface {
+            subsurface: lease.subsurface.clone(),
+            parent: None,
+        });
         lease.apply_placement(lease.attached.get());
         lease.surface.commit();
         lease.host.flush()?;
@@ -751,8 +756,20 @@ impl WaylandLease {
 /// The engine attaches the child once it exists, before committing it, and
 /// detaches it before destroying it; until then the position is kept, and
 /// sent on attaching.
-pub struct SubsurfacePosition<S = wl_subsurface::WlSubsurface> {
+///
+/// The UI thread also covers the child when the window is to draw over its
+/// pane, as under the workspace switcher, and uncovers it after: see
+/// [`SubsurfacePosition::cover`].
+pub struct SubsurfacePosition<S = ChildSurface> {
     state: Mutex<PositionState<S>>,
+}
+
+/// A pane's child surface, as the UI thread places and covers it.
+pub struct ChildSurface {
+    pub(crate) subsurface: wl_subsurface::WlSubsurface,
+    /// The window's surface, for a child the window covers by stacking it
+    /// beneath: `None` for one only moved.
+    pub(crate) parent: Option<wl_surface::WlSurface>,
 }
 
 struct PositionState<S> {
@@ -763,16 +780,44 @@ struct PositionState<S> {
     sent: Option<(i32, i32)>,
     /// Whether the child has been sent a position since it last committed.
     uncommitted: bool,
+    /// Whether the window draws over the pane, so the child is beneath it.
+    covered: bool,
 }
 
-/// A child surface that can be moved within its parent.
+/// A child surface that can be moved within its parent, and covered by it.
 pub trait Positioned {
     fn set_position(&self, x: i32, y: i32);
+
+    /// Puts the child beneath the parent, or back above it, from the
+    /// parent's next commit; while beneath, the child's own commits wait
+    /// for the parent's.
+    fn cover(&self, covered: bool) {
+        let _ = covered;
+    }
 }
 
-impl Positioned for wl_subsurface::WlSubsurface {
+impl Positioned for ChildSurface {
     fn set_position(&self, x: i32, y: i32) {
-        wl_subsurface::WlSubsurface::set_position(self, x, y);
+        self.subsurface.set_position(x, y);
+    }
+
+    fn cover(&self, covered: bool) {
+        let Some(parent) = &self.parent else {
+            return;
+        };
+        if covered {
+            // Synchronized first, so the unmap the engine commits next
+            // waits for the window's frame that draws over the pane; and
+            // stacked beneath, which that frame applies, should the unmap
+            // come after it.
+            self.subsurface.set_sync();
+            self.subsurface.place_below(parent);
+        } else {
+            // Desynchronizing applies a held unmap at once; the frame that
+            // maps the page again is the engine's to commit, as before.
+            self.subsurface.place_above(parent);
+            self.subsurface.set_desync();
+        }
     }
 }
 
@@ -790,6 +835,7 @@ impl<S> Default for SubsurfacePosition<S> {
                 requested: (0, 0),
                 sent: None,
                 uncommitted: false,
+                covered: false,
             }),
         }
     }
@@ -815,9 +861,38 @@ impl<S: Positioned> SubsurfacePosition<S> {
     /// engine's announcement that the pane is ready brings one.
     pub(crate) fn attach(&self, subsurface: S) {
         let mut state = self.state();
+        if state.covered {
+            subsurface.cover(true);
+        }
         state.subsurface = Some(subsurface);
         state.sent = None;
         state.send();
+    }
+
+    /// Covers the child while the window draws over its pane, or uncovers
+    /// it, together with the window's next commit. Called on the UI thread
+    /// before the frame that draws the pane covered or uncovered, and before
+    /// the engine hears of it.
+    ///
+    /// The engine unmaps a covered pane on its own thread, and a child it
+    /// commits apart from the window is unmapped at once: the pane went
+    /// blank before the window's frame drew what covers it, for as long as
+    /// that frame took (#5925). Covered, the child's commits wait for the
+    /// window's, and it is stacked beneath the window from the window's
+    /// next commit, so the page goes in the frame that covers it.
+    #[cfg(test)]
+    pub(crate) fn covered(&self) -> bool {
+        self.state().covered
+    }
+
+    pub(crate) fn cover(&self, covered: bool) {
+        let mut state = self.state();
+        if std::mem::replace(&mut state.covered, covered) == covered {
+            return;
+        }
+        if let Some(subsurface) = &state.subsurface {
+            subsurface.cover(covered);
+        }
     }
 
     /// The engine is about to destroy the child: nothing may be sent to it
@@ -1323,20 +1398,63 @@ mod tests {
         );
     }
 
-    /// Records the positions sent, as the parent's next commit would see them.
+    /// Records the positions sent, as the parent's next commit would see
+    /// them, and whether it was covered or uncovered.
     #[derive(Clone, Default)]
-    struct Child(Arc<Mutex<Vec<(i32, i32)>>>);
+    struct Child {
+        positions: Arc<Mutex<Vec<(i32, i32)>>>,
+        covers: Arc<Mutex<Vec<bool>>>,
+    }
 
     impl Positioned for Child {
         fn set_position(&self, x: i32, y: i32) {
-            self.0.lock().unwrap().push((x, y));
+            self.positions.lock().unwrap().push((x, y));
+        }
+
+        fn cover(&self, covered: bool) {
+            self.covers.lock().unwrap().push(covered);
         }
     }
 
     impl Child {
         fn sent(&self) -> Vec<(i32, i32)> {
-            std::mem::take(&mut self.0.lock().unwrap())
+            std::mem::take(&mut self.positions.lock().unwrap())
         }
+
+        fn covers(&self) -> Vec<bool> {
+            std::mem::take(&mut self.covers.lock().unwrap())
+        }
+    }
+
+    /// A child is covered and uncovered once for each change, and one
+    /// created while its pane is covered starts covered.
+    #[test]
+    fn a_child_is_covered_with_its_pane() {
+        let position = SubsurfacePosition::default();
+        let child = Child::default();
+        position.attach(child.clone());
+        position.cover(false);
+        assert!(
+            child.covers().is_empty(),
+            "an uncovered child was uncovered"
+        );
+        position.cover(true);
+        position.cover(true);
+        assert_eq!(child.covers(), [true]);
+        position.cover(false);
+        assert_eq!(child.covers(), [false]);
+
+        // Covered while hibernating, a pane restored to a new child covers it
+        // before it is placed or first committed.
+        position.cover(true);
+        assert_eq!(child.covers(), [true]);
+        position.detach();
+        position.cover(false);
+        position.cover(true);
+        let restored = Child::default();
+        position.attach(restored.clone());
+        assert_eq!(restored.covers(), [true]);
+        assert!(child.covers().is_empty(), "a detached child was covered");
     }
 
     #[test]
