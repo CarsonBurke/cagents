@@ -5494,8 +5494,10 @@ fn prepare_resume(
     // A successor no lineage records here resumes on its own, as any
     // conversation reopened without an owner to take over.
     if unstarted == Some(retained_resume::Unstarted::Unrecorded) {
+        let predecessor = source.id;
         let mut session = source;
         session.id = TerminalId::new();
+        record_prepared_chat_resume(host, session.id, predecessor, Some(session.id))?;
         return Ok(session);
     }
     let closed =
@@ -5555,12 +5557,22 @@ fn prepare_resume(
     // takes over its lineage, unless another of its sessions runs. The
     // client starts it in a later request, which refuses it if its pane
     // has moved on (`pane_start::validate_known_allocation`).
+    record_prepared_chat_resume(host, session.id, predecessor, root)?;
+    Ok(session)
+}
+
+fn record_prepared_chat_resume(
+    host: &SharedHost,
+    successor: TerminalId,
+    predecessor: TerminalId,
+    root: Option<TerminalId>,
+) -> Result<(), ProtocolError> {
     if let Ok(registry) = super::agent_execution::registry(host) {
         drop(
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .succeed(session.id, predecessor, root, |members| {
+                .prepare_chat_resume(successor, predecessor, root, |members| {
                     host.lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .any_other_live(members, predecessor)
@@ -5568,7 +5580,7 @@ fn prepare_resume(
                 .map_err(retryable_unavailable)?,
         );
     }
-    Ok(session)
+    Ok(())
 }
 
 fn queue_recipient_scope(

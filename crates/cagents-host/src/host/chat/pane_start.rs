@@ -135,7 +135,7 @@ pub(super) fn validate_known_allocation(
     let Some(writer) = writer else { return Ok(()) };
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     if !registry
-        .pane_chat_allocation_is_current(session.id)
+        .pane_chat_allocation_is_current(session.id, session.proof.is_none())
         .map_err(unavailable)?
     {
         return Err(error(REPLACED));
@@ -203,6 +203,13 @@ impl Reservation {
             // below before permitting that same draft's next candidate.
             binding.current == request.source.id
                 || (binding.current == candidate.id && binding.candidate == *candidate)
+                // A stopped typed successor can be replaced by a fresh local
+                // draft. Previously admitted allocations and consumed drafts
+                // convey no authority to make that replacement.
+                || (binding.current != binding.candidate.id
+                    && registry
+                        .can_replace_local_draft(request.card, request.source.id)
+                        .map_err(unavailable)?)
         } else {
             current == &request.source
                 || current == candidate
@@ -246,7 +253,12 @@ impl Reservation {
             token,
         };
         if !registry
-            .bind_pane_chat_start(request.card, binding.as_ref(), candidate)
+            .bind_pane_chat_draft(
+                request.card,
+                binding.as_ref(),
+                candidate,
+                canonical.is_none().then_some(request.source.id),
+            )
             .map_err(unavailable)?
         {
             return Err(pane_changed());
@@ -425,7 +437,13 @@ pub(in crate::host) fn validate_edit(
         };
         // A proved conversation follows the existing explicit resume, account
         // switch and terminal handoff contracts. This fence owns only startup.
-        if !explicitly_claimed && !source.is_unstarted() {
+        if !explicitly_claimed
+            && !source.is_unstarted()
+            && (source.proof.is_some()
+                || !registry
+                    .has_prepared_pane_chat_resume(source.id)
+                    .map_err(unavailable)?)
+        {
             continue;
         }
         if matches!(&pane.kind, CardKind::Chat(desired) if same_launch(&source, desired)) {
@@ -1310,6 +1328,255 @@ for line in sys.stdin:
         let _admission = capacity::Reservation::new(host, &candidate)?;
         drop(Reservation::new(host, &request, &candidate)?);
         Ok(candidate)
+    }
+
+    #[test]
+    fn a_prepared_resume_cannot_start_after_the_shared_pane_changes_source() {
+        let fixture = Fixture::new();
+        let (_, stopped) = after_typed_succession(&fixture);
+        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+        let prepare = || {
+            let mut successor = stopped.clone();
+            successor.id = TerminalId::new();
+            drop(
+                writer
+                    .lock()
+                    .unwrap()
+                    .prepare_chat_resume(successor.id, stopped.id, None, |_| false)
+                    .unwrap(),
+            );
+            successor
+        };
+
+        let prepared = prepare();
+        validate_known_allocation(&fixture.host, &prepared).unwrap();
+
+        let mut fresh = fixture.candidate();
+        crate::host::workspace::edit(&fixture.host, 2, update(&fixture, &stopped, &fresh)).unwrap();
+        assert_eq!(
+            validate_known_allocation(&fixture.host, &prepared)
+                .unwrap_err()
+                .message,
+            REPLACED
+        );
+
+        // A new resume from history leaves the new draft's pane alone.
+        let from_history = prepare();
+        validate_known_allocation(&fixture.host, &from_history).unwrap();
+        assert_eq!(
+            binding(&fixture.host, fixture.request.card).current,
+            prepared.id
+        );
+
+        let request = PaneChatStart {
+            source: fresh.clone(),
+            ..fixture.request.clone()
+        };
+        fresh = fixture.candidate();
+        {
+            let _admission = capacity::Reservation::new(&fixture.host, &fresh).unwrap();
+            drop(Reservation::new(&fixture.host, &request, &fresh).unwrap());
+        }
+        let from_history_after_send = prepare();
+        validate_known_allocation(&fixture.host, &from_history_after_send).unwrap();
+        assert_eq!(
+            binding(&fixture.host, fixture.request.card).current,
+            fresh.id
+        );
+        assert_eq!(
+            fixture.model().views[0].panes[0].kind,
+            CardKind::Chat(fresh)
+        );
+    }
+
+    #[test]
+    fn a_legacy_panes_prepared_resume_stays_revoked_after_its_source_returns() {
+        let fixture = Fixture::new();
+        let draft = &fixture.request.source;
+        let mut stopped = draft.clone();
+        stopped.launch.provider = Provider::Claude;
+        stopped.launch.session_id = Some("earlier-conversation".into());
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, draft, &stopped)).unwrap();
+
+        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+        assert!(
+            writer
+                .lock()
+                .unwrap()
+                .pane_chat_start(fixture.request.card)
+                .unwrap()
+                .is_none()
+        );
+        let prepare = || {
+            let ServerResponse::ChatResumePrepared { session } = super::super::process(
+                &fixture.host,
+                1,
+                ClientRequest::ChatPrepareResume {
+                    source: stopped.clone(),
+                },
+            )
+            .unwrap() else {
+                panic!("expected a prepared resume");
+            };
+            assert_eq!(
+                writer.lock().unwrap().session_lineage(session.id).unwrap(),
+                Some(crate::agent_execution::Lineage(session.id)),
+            );
+            session
+        };
+        let successor = prepare();
+        validate_known_allocation(&fixture.host, &successor).unwrap();
+
+        let fresh = fixture.candidate();
+        {
+            let _start = capacity::Reservation::new(&fixture.host, &successor).unwrap();
+            assert!(
+                crate::host::workspace::edit(&fixture.host, 2, update(&fixture, &stopped, &fresh),)
+                    .is_err(),
+                "the start that won admission must keep its pane"
+            );
+        }
+
+        crate::host::workspace::edit(&fixture.host, 2, update(&fixture, &stopped, &fresh)).unwrap();
+        crate::host::workspace::edit(&fixture.host, 2, update(&fixture, &fresh, &stopped)).unwrap();
+        assert_eq!(
+            super::super::process(
+                &fixture.host,
+                1,
+                ClientRequest::ChatStart {
+                    session: successor,
+                    source: None,
+                    terminate_source: false,
+                    execution_environment: Default::default(),
+                },
+            )
+            .unwrap_err()
+            .message,
+            REPLACED
+        );
+        let prepared = prepare();
+        crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &stopped, &prepared))
+            .unwrap();
+        validate_known_allocation(&fixture.host, &prepared).unwrap();
+
+        let mut revised = prepared.clone();
+        revised
+            .launch
+            .recipe
+            .arguments
+            .push("--different-launch".into());
+        {
+            let _start = capacity::Reservation::new(&fixture.host, &prepared).unwrap();
+            assert!(
+                crate::host::workspace::edit(
+                    &fixture.host,
+                    2,
+                    update(&fixture, &prepared, &revised),
+                )
+                .is_err(),
+                "a same-ID edit must respect an admitted start too"
+            );
+        }
+        crate::host::workspace::edit(&fixture.host, 2, update(&fixture, &prepared, &revised))
+            .unwrap();
+        assert_eq!(
+            validate_known_allocation(&fixture.host, &prepared)
+                .unwrap_err()
+                .message,
+            REPLACED
+        );
+    }
+
+    #[test]
+    fn a_binding_created_before_draft_tracking_cannot_authorize_an_unknown_local_source() {
+        let fixture = Fixture::new();
+        let local = PaneChatStart {
+            card: CardId::new(),
+            allow_local: true,
+            ..fixture.request.clone()
+        };
+        let first = fixture.candidate();
+        let successor = fixture.candidate();
+        {
+            let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+            let mut registry = writer.lock().unwrap();
+            assert!(
+                registry
+                    .bind_pane_chat_start(local.card, None, &first)
+                    .unwrap()
+            );
+            drop(
+                registry
+                    .succeed(successor.id, first.id, None, |_| false)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            Reservation::new(&fixture.host, &local, &fixture.candidate())
+                .err()
+                .unwrap()
+                .message,
+            PANE_CHANGED
+        );
+    }
+
+    #[test]
+    fn a_stopped_local_successor_allows_only_a_fresh_draft_to_take_its_pane() {
+        let fixture = Fixture::new();
+        let local = PaneChatStart {
+            card: CardId::new(),
+            allow_local: true,
+            ..fixture.request.clone()
+        };
+        let first = fixture.candidate();
+        drop(Reservation::new(&fixture.host, &local, &first).unwrap());
+
+        let successor = fixture.candidate();
+        let succession = crate::host::workspace::writer(&fixture.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .succeed(successor.id, first.id, None, |_| false)
+            .unwrap();
+        let fresh = PaneChatStart {
+            source: fixture.candidate(),
+            ..local.clone()
+        };
+        let candidate = fixture.candidate();
+        assert_eq!(
+            Reservation::new(&fixture.host, &fresh, &candidate)
+                .err()
+                .unwrap()
+                .message,
+            PANE_RUNNING
+        );
+        drop(succession);
+        assert_eq!(
+            Reservation::new(&fixture.host, &local, &fixture.candidate())
+                .err()
+                .unwrap()
+                .message,
+            PANE_CHANGED
+        );
+
+        drop(Reservation::new(&fixture.host, &fresh, &candidate).unwrap());
+        assert_eq!(
+            validate_known_allocation(&fixture.host, &successor)
+                .unwrap_err()
+                .message,
+            REPLACED
+        );
+        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+        let history = fixture.candidate();
+        drop(
+            writer
+                .lock()
+                .unwrap()
+                .prepare_chat_resume(history.id, successor.id, None, |_| false)
+                .unwrap(),
+        );
+        validate_known_allocation(&fixture.host, &history).unwrap();
+        assert_eq!(binding(&fixture.host, local.card).current, candidate.id);
     }
 
     #[test]

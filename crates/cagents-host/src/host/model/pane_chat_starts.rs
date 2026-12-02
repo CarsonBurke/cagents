@@ -24,8 +24,8 @@ pub(in crate::host) struct Binding {
 /// The gap is in-process: a successor's start that outlives its request, as
 /// after a prepared resume, is a separate request that checks under the
 /// workspace writer that its allocation is still its pane's current one
-/// (`validate_known_allocation`), so it is refused once a first send has
-/// rebound the pane. A new daemon therefore starts with none listed.
+/// (`validate_known_allocation`), so it is refused once a source edit or
+/// first send has moved the pane on. A new daemon starts with none listed.
 static IN_SUCCESSION: std::sync::Mutex<std::collections::BTreeMap<TerminalId, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
@@ -94,6 +94,56 @@ pub(in crate::host) struct StartView {
     pub identity: Uuid,
     pub view: Option<crate::workspace_model::views::View>,
     pub retired: bool,
+}
+
+pub(super) fn migrate_resume_claims(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "ALTER TABLE pane_chat_starts ADD COLUMN local_source_known INTEGER NOT NULL
+             DEFAULT 0 CHECK(local_source_known IN (0, 1));
+         ALTER TABLE pane_chat_allocations ADD COLUMN first_send TEXT;
+         CREATE TABLE prepared_pane_chat_resumes(
+             allocation TEXT PRIMARY KEY REFERENCES pane_chat_allocations(allocation) ON DELETE CASCADE,
+             pane TEXT NOT NULL REFERENCES pane_chat_starts(pane) ON DELETE CASCADE,
+             revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0, 1))
+         ) STRICT;
+         CREATE INDEX prepared_pane_chat_resumes_by_pane
+             ON prepared_pane_chat_resumes(pane) WHERE revoked=0;
+         CREATE TRIGGER revoke_prepared_pane_chat_resume_on_update
+         AFTER UPDATE OF kind, resource, descriptor ON panes
+         WHEN OLD.kind IS NOT NEW.kind OR OLD.resource IS NOT NEW.resource
+             OR (OLD.kind='chat' AND NEW.kind='chat' AND (
+                 OLD.provider IS NOT NEW.provider OR
+                 json_extract(OLD.descriptor, '$.launch.recipe')
+                     IS NOT json_extract(NEW.descriptor, '$.launch.recipe')
+             ))
+         BEGIN
+             UPDATE prepared_pane_chat_resumes SET revoked=1
+             WHERE pane=OLD.id AND revoked=0 AND (
+                 allocation IS NOT NEW.resource OR (
+                     OLD.resource IS NEW.resource AND OLD.kind='chat' AND NEW.kind='chat'
+                     AND (OLD.provider IS NOT NEW.provider
+                         OR json_extract(NEW.descriptor, '$.proof') IS NULL)
+                 )
+             );
+         END;
+         CREATE TRIGGER revoke_prepared_pane_chat_resume_on_delete
+         AFTER DELETE ON panes
+         BEGIN
+             UPDATE prepared_pane_chat_resumes SET revoked=1 WHERE pane=OLD.id AND revoked=0;
+         END;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn downgrade_resume_claims(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "DROP TRIGGER revoke_prepared_pane_chat_resume_on_update;
+         DROP TRIGGER revoke_prepared_pane_chat_resume_on_delete;
+         DROP TABLE prepared_pane_chat_resumes;
+         ALTER TABLE pane_chat_allocations DROP COLUMN first_send;
+         ALTER TABLE pane_chat_starts DROP COLUMN local_source_known;",
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
@@ -168,16 +218,15 @@ impl Registry {
             .collect()
     }
 
-    pub(in crate::host) fn pane_chat_allocation(
-        &self,
-        allocation: TerminalId,
-    ) -> Result<Option<TerminalId>, String> {
+    #[cfg(test)]
+    fn pane_chat_allocation(&self, allocation: TerminalId) -> Result<Option<TerminalId>, String> {
         allocation_in(&self.db, allocation)
     }
 
     pub(in crate::host) fn pane_chat_allocation_is_current(
         &mut self,
         allocation: TerminalId,
+        proofless: bool,
     ) -> Result<bool, String> {
         // Coordinate with the execution registry's separate SQLite connection,
         // not just this workspace writer's mutex. Capacity is already reserved.
@@ -186,44 +235,307 @@ impl Registry {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let current = allocation_in(&tx, allocation)?;
+        let allowed = match current {
+            None => true,
+            Some(current) if current != allocation => false,
+            Some(_) => match prepared_revoked(&tx, allocation)? {
+                Some(revoked) => !revoked,
+                // An older daemon did not record its pending requests.
+                None if proofless => !matches!(placement_in(&tx, allocation)?, Placement::Detached),
+                None => true,
+            },
+        };
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(current.is_none_or(|current| current == allocation))
+        Ok(allowed)
+    }
+
+    pub(in crate::host) fn has_prepared_pane_chat_resume(
+        &self,
+        allocation: TerminalId,
+    ) -> Result<bool, String> {
+        Ok(prepared_revoked(&self.db, allocation)? == Some(false))
+    }
+
+    /// Older local bindings lack the original draft ID. They cannot tell a
+    /// fresh draft from a copy of the first send that made the binding.
+    pub(in crate::host) fn can_replace_local_draft(
+        &self,
+        pane: CardId,
+        source: TerminalId,
+    ) -> Result<bool, String> {
+        self.db
+            .prepare_cached(
+                "SELECT local_source_known AND NOT EXISTS (
+                     SELECT 1 FROM pane_chat_allocations WHERE allocation=?2
+                 ) FROM pane_chat_starts WHERE pane=?1",
+            )
+            .and_then(|mut statement| {
+                statement.query_row(params![pane.to_string(), source.to_string()], |row| {
+                    row.get(0)
+                })
+            })
+            .map_err(|error| error.to_string())
     }
 
     /// The caller holds the workspace writer while checking the previous
     /// allocation's ownership. An independent writer cannot replace that basis.
+    #[cfg(test)]
     pub(in crate::host) fn bind_pane_chat_start(
         &mut self,
         pane: CardId,
         previous: Option<&Binding>,
         candidate: &Session,
     ) -> Result<bool, String> {
+        self.bind_pane_chat_draft(pane, previous, candidate, None)
+    }
+
+    pub(in crate::host) fn bind_pane_chat_draft(
+        &mut self,
+        pane: CardId,
+        previous: Option<&Binding>,
+        candidate: &Session,
+        local_source: Option<TerminalId>,
+    ) -> Result<bool, String> {
         let current = candidate.id.to_string();
         let candidate = serde_json::to_string(candidate).map_err(|error| error.to_string())?;
         let tx = self.db.transaction().map_err(|error| error.to_string())?;
         let changed = match previous {
             Some(previous) => tx.execute(
-                "UPDATE pane_chat_starts SET candidate=?1,current_allocation=?4 WHERE pane=?2 AND candidate=?3 AND current_allocation=?5",
+                "UPDATE pane_chat_starts SET candidate=?1,current_allocation=?4,
+                 local_source_known=local_source_known AND ?6
+                 WHERE pane=?2 AND candidate=?3 AND current_allocation=?5",
                 params![
                     candidate,
                     pane.to_string(),
                     serde_json::to_string(&previous.candidate).map_err(|error| error.to_string())?,
                     current,
-                    previous.current.to_string()
+                    previous.current.to_string(),
+                    local_source.is_some()
                 ],
             ),
             None => tx.execute(
-                "INSERT OR IGNORE INTO pane_chat_starts(pane,candidate,current_allocation) VALUES(?1,?2,?3)",
-                params![pane.to_string(), candidate, current],
+                "INSERT OR IGNORE INTO pane_chat_starts(pane,candidate,current_allocation,local_source_known)
+                 VALUES(?1,?2,?3,?4)",
+                params![pane.to_string(), candidate, current, local_source.is_some()],
             ),
         }
         .map_err(|error| error.to_string())?;
         if changed == 1 {
-            record_allocation(&tx, &current, &pane.to_string())?;
+            let pane = pane.to_string();
+            record_allocation(&tx, &current, &pane, Some(&current))?;
+            if let Some(source) = local_source {
+                // Remember the consumed draft, including copies waiting to send.
+                record_allocation(&tx, &source.to_string(), &pane, Some(&current))?;
+            }
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(changed == 1)
     }
+}
+
+enum Placement {
+    Unbound,
+    Local(TerminalId),
+    Published {
+        current: TerminalId,
+        shown: TerminalId,
+    },
+    Detached,
+}
+
+fn placement_in(db: &Connection, allocation: TerminalId) -> Result<Placement, String> {
+    let stored = db
+        .prepare_cached(
+            "SELECT b.pane, b.current_allocation, p.id, shown.allocation
+             FROM pane_chat_allocations a JOIN pane_chat_starts b ON b.pane=a.pane
+             LEFT JOIN panes p ON p.id=b.pane
+             LEFT JOIN pane_chat_allocations shown
+               ON shown.pane=p.id AND shown.allocation=p.resource AND p.kind IN ('chat', 'terminal')
+             WHERE a.allocation=?1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_row([allocation.to_string()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?.is_some(),
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .optional()
+        })
+        .map_err(|error| error.to_string())?;
+    let Some((pane, current, published, shown)) = stored else {
+        return Ok(Placement::Unbound);
+    };
+    let current = current
+        .parse()
+        .map_err(|_| "Stored pane allocation is invalid")?;
+    if let Some(shown) = shown {
+        return Ok(Placement::Published {
+            current,
+            shown: shown
+                .parse()
+                .map_err(|_| "Stored pane allocation is invalid")?,
+        });
+    }
+    let pane = pane.parse().map_err(|_| "Stored pane ID is invalid")?;
+    if published || views::store::is_retired(db, pane)? {
+        Ok(Placement::Detached)
+    } else {
+        Ok(Placement::Local(current))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Advancement {
+    Independent,
+    Bound(TerminalId),
+    FirstBinding(CardId),
+}
+
+impl Advancement {
+    pub(super) fn current(self, predecessor: TerminalId) -> TerminalId {
+        match self {
+            Self::Bound(current) => current,
+            _ => predecessor,
+        }
+    }
+
+    pub(super) fn apply(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        predecessor: TerminalId,
+        successor: TerminalId,
+    ) -> Result<(), String> {
+        match self {
+            Self::Independent => return Ok(()),
+            Self::Bound(current) => {
+                if advance(tx, current, successor)? == 1 {
+                    return Ok(());
+                }
+            }
+            Self::FirstBinding(pane) => {
+                let saved = views::store::saved_chat_pane(tx, predecessor)?;
+                if let Some(crate::workspace_model::views::Pane {
+                    kind: crate::model::CardKind::Chat(source),
+                    ..
+                }) = saved.filter(|saved| saved.id == pane)
+                {
+                    let pane = pane.to_string();
+                    let successor = successor.to_string();
+                    tx.execute(
+                        "INSERT INTO pane_chat_starts(pane,candidate,current_allocation)
+                         VALUES(?1,?2,?3)",
+                        params![
+                            pane,
+                            serde_json::to_string(&source).map_err(|e| e.to_string())?,
+                            successor
+                        ],
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let first = source.id.to_string();
+                    record_allocation(tx, &first, &pane, Some(&first))?;
+                    record_allocation(tx, &successor, &pane, Some(&first))?;
+                    return Ok(());
+                }
+            }
+        }
+        Err("This pane changed while its successor was being prepared".into())
+    }
+}
+
+pub(super) fn existing_binding(
+    db: &Connection,
+    predecessor: TerminalId,
+) -> Result<Advancement, String> {
+    Ok(allocation_in(db, predecessor)?.map_or(Advancement::Independent, Advancement::Bound))
+}
+
+/// A history resume must leave the pane's newer conversation alone. A pane
+/// imported without a first send still owns the exact chat it presents.
+pub(super) fn resume_binding(
+    db: &Connection,
+    predecessor: TerminalId,
+) -> Result<Advancement, String> {
+    match placement_in(db, predecessor)? {
+        Placement::Local(current) if same_binding(db, predecessor, current)? != Some(false) => {
+            Ok(Advancement::Bound(current))
+        }
+        Placement::Published { current, shown }
+            if same_binding(db, current, shown)? != Some(false)
+                && match same_binding(db, predecessor, current)? {
+                    Some(same) => same,
+                    None => {
+                        predecessor == shown
+                            || predecessor == current
+                            || Registry::predecessors_in(db, current)?.contains(&predecessor)
+                    }
+                } =>
+        {
+            Ok(Advancement::Bound(current))
+        }
+        Placement::Unbound => {
+            let pane = views::store::chat_pane(db, predecessor)?;
+            if let Some(pane) = pane {
+                let bound: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pane_chat_starts WHERE pane=?1)",
+                        [pane.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if !bound {
+                    return Ok(Advancement::FirstBinding(pane));
+                }
+            }
+            Ok(Advancement::Independent)
+        }
+        _ => Ok(Advancement::Independent),
+    }
+}
+
+/// Allocations from the same first send share a pane even if a typed
+/// succession had to split their execution lineages. Old rows lack this
+/// boundary, so callers preserve their pre-upgrade ownership checks.
+fn same_binding(db: &Connection, a: TerminalId, b: TerminalId) -> Result<Option<bool>, String> {
+    db.prepare_cached(
+        "SELECT CASE WHEN a.first_send IS NULL AND b.first_send IS NULL THEN NULL
+                     ELSE a.first_send IS b.first_send END
+         FROM pane_chat_allocations a, pane_chat_allocations b
+         WHERE a.allocation=?1 AND b.allocation=?2",
+    )
+    .and_then(|mut statement| {
+        statement.query_row(params![a.to_string(), b.to_string()], |row| row.get(0))
+    })
+    .map_err(|error| error.to_string())
+}
+
+fn prepared_revoked(db: &Connection, allocation: TerminalId) -> Result<Option<bool>, String> {
+    db.prepare_cached("SELECT revoked FROM prepared_pane_chat_resumes WHERE allocation=?1")
+        .and_then(|mut statement| {
+            statement
+                .query_row([allocation.to_string()], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// Persist a published preparation before its daemon request returns. A
+/// later pane edit revokes it even if the pane returns to the original source.
+pub(super) fn record_prepared_resume(
+    tx: &rusqlite::Transaction<'_>,
+    successor: TerminalId,
+) -> Result<(), String> {
+    tx.execute(
+        "INSERT INTO prepared_pane_chat_resumes(allocation,pane)
+         SELECT a.allocation,a.pane FROM pane_chat_allocations a
+         JOIN panes p ON p.id=a.pane WHERE a.allocation=?1",
+        [successor.to_string()],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 pub(super) fn allocation_in(
@@ -277,7 +589,14 @@ pub(super) fn advance(
         .map_err(|error| error.to_string())?;
     drop(statement);
     for pane in panes {
-        record_allocation(tx, &successor.to_string(), &pane)?;
+        let first_send: Option<String> = tx
+            .query_row(
+                "SELECT first_send FROM pane_chat_allocations WHERE allocation=?1",
+                [predecessor.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        record_allocation(tx, &successor.to_string(), &pane, first_send.as_deref())?;
     }
     tx.execute(
         "UPDATE pane_chat_starts SET current_allocation=?1 WHERE current_allocation=?2",
@@ -290,10 +609,11 @@ fn record_allocation(
     tx: &rusqlite::Transaction<'_>,
     allocation: &str,
     pane: &str,
+    first_send: Option<&str>,
 ) -> Result<(), String> {
     tx.execute(
-        "INSERT OR IGNORE INTO pane_chat_allocations(allocation,pane) VALUES(?1,?2)",
-        params![allocation, pane],
+        "INSERT OR IGNORE INTO pane_chat_allocations(allocation,pane,first_send) VALUES(?1,?2,?3)",
+        params![allocation, pane, first_send],
     )
     .map_err(|error| error.to_string())?;
     let owner: String = tx

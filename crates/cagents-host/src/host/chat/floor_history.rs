@@ -336,7 +336,7 @@ pub(super) fn prepare_resume(
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .succeed(
+                .prepare_chat_resume(
                     successor.id,
                     source.id,
                     source
