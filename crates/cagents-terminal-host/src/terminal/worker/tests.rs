@@ -1095,6 +1095,7 @@ fn a_host_reveal_reaches_a_worker_whose_command_queue_is_full() {
         .try_command(Command::ReadViewport {
             offset: None,
             rows: None,
+            share_rows: false,
             reply,
         })
         .unwrap();
@@ -2758,6 +2759,81 @@ fn synchronized_update_publishes_only_its_finished_frame() {
     worker.run();
 }
 
+fn read_worker_viewport(
+    worker: &mut Worker,
+    offset: Option<u64>,
+    rows: u16,
+    share_rows: bool,
+) -> Arc<RenderSnapshot> {
+    let (reply, result) = crossbeam_channel::bounded(1);
+    assert!(!worker.handle_command(Command::ReadViewport {
+        offset,
+        rows: Some(rows),
+        share_rows,
+        reply
+    }));
+    result
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn independent_viewport_reads_share_a_window_until_the_parser_changes() {
+    let (mut worker, _) = capture_worker();
+    let history = (0..65)
+        .map(|row| format!("output row {row}\r\n"))
+        .collect::<String>();
+    worker.process_output(history.into_bytes());
+
+    let lone = read_worker_viewport(&mut worker, Some(3), 18, false);
+    let again = read_worker_viewport(&mut worker, Some(3), 18, false);
+    assert_eq!(lone, again);
+    assert!(!Arc::ptr_eq(&lone, &again));
+
+    let first = read_worker_viewport(&mut worker, Some(3), 18, true);
+    let repeated = read_worker_viewport(&mut worker, Some(3), 18, true);
+    assert!(Arc::ptr_eq(&first, &repeated));
+
+    let adjacent = read_worker_viewport(&mut worker, Some(7), 16, true);
+    assert_eq!(adjacent.scroll.offset, 7);
+    assert!(
+        first.lines[4..]
+            .iter()
+            .zip(adjacent.lines.iter())
+            .all(|(before, after)| Arc::ptr_eq(before, after))
+    );
+    let base = worker.published.snapshot.load_full();
+    let independent = visual::capture_viewport(&worker.terminal, &base, Some(7), 16).unwrap();
+    assert_eq!(adjacent, independent);
+
+    worker.published.acknowledge(worker.generation);
+    assert!(!worker.handle_command(Command::ClearScrollback));
+    let cleared = read_worker_viewport(&mut worker, Some(3), 18, true);
+    let base = worker.published.snapshot.load_full();
+    let independent = visual::capture_viewport(&worker.terminal, &base, Some(3), 18).unwrap();
+    assert!(cleared.scroll.total < first.scroll.total);
+    assert_eq!(cleared, independent);
+    assert!(!Arc::ptr_eq(&first.lines[0], &cleared.lines[0]));
+    worker.run();
+}
+
+#[test]
+fn refused_carry_invalidates_an_independent_alternate_screen_viewport() {
+    let (mut worker, _) = capture_worker();
+    worker.process_output(b"primary\x1b[?1049halternate".to_vec());
+    present(&worker);
+    let alternate = read_worker_viewport(&mut worker, Some(0), 5, true);
+    assert!(alternate.scroll.alternate_screen);
+
+    carry_refusal(&mut worker).expect("there is no holder to detach into");
+    let primary = read_worker_viewport(&mut worker, Some(0), 5, true);
+    let uncached = read_worker_viewport(&mut worker, Some(0), 5, false);
+    assert!(!primary.scroll.alternate_screen);
+    assert_eq!(primary, uncached);
+    worker.run();
+}
+
 #[test]
 fn independent_viewport_can_read_a_dirty_parser_without_ack_deadlock() {
     let (mut worker, _) = capture_worker();
@@ -2769,6 +2845,7 @@ fn independent_viewport_can_read_a_dirty_parser_without_ack_deadlock() {
     worker.handle_command(Command::ReadViewport {
         offset: Some(0),
         rows: Some(10),
+        share_rows: false,
         reply,
     });
     let capture = receive
@@ -2796,6 +2873,7 @@ fn independent_viewport_waits_for_the_complete_synchronized_frame() {
     worker.handle_command(Command::ReadViewport {
         offset: Some(0),
         rows: Some(10),
+        share_rows: false,
         reply,
     });
     assert!(receive.try_recv().is_err());
@@ -2828,6 +2906,7 @@ fn assert_waiting_read_settled_by(handoff: impl FnOnce(&mut Worker) -> Option<St
     worker.handle_command(Command::ReadViewport {
         offset: Some(0),
         rows: Some(10),
+        share_rows: false,
         reply: read,
     });
     assert!(answer.try_recv().is_err(), "the read did not wait");
@@ -5997,7 +6076,13 @@ fn asking_whether_input_settled_matches_the_handoff_refusal_and_changes_nothing(
     // A pending read of the screen fails a handoff, which ends it itself, so
     // an update never waits for one.
     let (read, _) = crossbeam_channel::bounded(1);
-    worker.viewport_reads.push((None, None, read, None));
+    worker.viewport_reads.push(ViewportRead {
+        offset: None,
+        rows: None,
+        share_rows: false,
+        reply: read,
+        _permit: None,
+    });
     assert_eq!(ask(&mut worker, false), None);
     assert_eq!(
         worker.input_drained_for_handoff().unwrap_err(),
@@ -6056,7 +6141,13 @@ fn asking_whether_input_settled_matches_the_handoff_refusal_and_changes_nothing(
     );
     // A handoff names a pending read of the screen before control.
     let (read, _) = crossbeam_channel::bounded(1);
-    worker.viewport_reads.push((None, None, read, None));
+    worker.viewport_reads.push(ViewportRead {
+        offset: None,
+        rows: None,
+        share_rows: false,
+        reply: read,
+        _permit: None,
+    });
     assert_eq!(ask(&mut worker, false), Some(InputSettling::Control));
     assert_eq!(
         worker.input_drained_but_holds().unwrap_err(),

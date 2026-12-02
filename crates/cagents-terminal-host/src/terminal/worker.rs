@@ -213,6 +213,7 @@ enum Command {
         offset: Option<u64>,
         /// `None` reads as many rows as the terminal has.
         rows: Option<u16>,
+        share_rows: bool,
         reply: Sender<Result<Arc<RenderSnapshot>, String>>,
     },
     Focus(bool),
@@ -1180,6 +1181,7 @@ impl PublishedState {
                         offset,
                         rows,
                         reply,
+                        ..
                     } => {
                         let _ = reply.send(Ok(history.snapshot_at(
                             offset,
@@ -1913,20 +1915,22 @@ impl TerminalHandle {
         rows: Option<u16>,
         shown: bool,
     ) -> Result<Arc<RenderSnapshot>, String> {
-        self.viewport_snapshot_admitted(offset, rows, shown, || ())
+        self.viewport_snapshot_admitted(offset, rows, shown, false, || ())
     }
 
     /// `shown` says the host has asked this worker to show the terminal.
     /// Until the worker has published a screen since, what it published is a
     /// hibernation marker, nothing, or the screen from before it was hidden.
     /// Such a read is answered on the worker, after the reveal queued ahead
-    /// of it. What `admit` returns is held only while the read is queued to
+    /// of it. `share_rows` allows retention when several views are shown.
+    /// What `admit` returns is held only while the read is queued to
     /// the worker, not while it waits for the frame.
     pub fn viewport_snapshot_admitted<A>(
         &self,
         offset: Option<u64>,
         rows: Option<u16>,
         shown: bool,
+        share_rows: bool,
         admit: impl FnOnce() -> A,
     ) -> Result<Arc<RenderSnapshot>, String> {
         let published = self.snapshot();
@@ -1950,6 +1954,7 @@ impl TerminalHandle {
         let queued = self.try_command(Command::ReadViewport {
             offset,
             rows,
+            share_rows,
             reply,
         });
         drop(admission);
@@ -3589,6 +3594,14 @@ struct InputHandoff {
     resumed: Option<Sender<Result<(), String>>>,
 }
 
+struct ViewportRead {
+    offset: Option<u64>,
+    rows: Option<u16>,
+    share_rows: bool,
+    reply: Sender<Result<Arc<RenderSnapshot>, String>>,
+    _permit: Option<Arc<admission::Permit>>,
+}
+
 struct Worker {
     terminal_id: crate::model::TerminalId,
     launch: LaunchRecipe,
@@ -3619,12 +3632,8 @@ struct Worker {
     visibility: Visibility,
     generation: u64,
     capture_dirty: bool,
-    viewport_reads: Vec<(
-        Option<u64>,
-        Option<u16>,
-        Sender<Result<Arc<RenderSnapshot>, String>>,
-        Option<Arc<admission::Permit>>,
-    )>,
+    viewport_cache: visual::ViewportCache,
+    viewport_reads: Vec<ViewportRead>,
     force_capture: bool,
     /// When a capture was first withheld for the synchronized update still in
     /// progress. `None` while no update is holding the grid back.
@@ -4094,6 +4103,7 @@ impl Worker {
             visibility,
             generation: 0,
             capture_dirty: false,
+            viewport_cache: visual::ViewportCache::default(),
             viewport_reads: Vec::new(),
             force_capture: false,
             synchronized_since: None,
@@ -4402,6 +4412,7 @@ impl Worker {
             }
             self.drain_effects();
             self.publish_bell();
+            let viewport_expiration = self.viewport_cache.expire_idle(Instant::now);
             // Output or a busy input queue must not keep resetting discovery's
             // timeout: an agent can start in an existing shell's process group.
             if self.last_foreground_observation.elapsed() >= self.foreground_poll {
@@ -4448,6 +4459,7 @@ impl Worker {
                                 close.deadline.saturating_duration_since(Instant::now())
                             }))
                             .chain(compression_after)
+                            .chain(viewport_expiration)
                             .min(),
                     )
                 });
@@ -4913,6 +4925,7 @@ impl Worker {
             Command::ReadViewport {
                 offset,
                 rows,
+                share_rows,
                 reply,
             } => {
                 if self.visibility != Visibility::Visible {
@@ -4933,8 +4946,13 @@ impl Worker {
                     });
                     return false;
                 }
-                self.viewport_reads
-                    .push((offset, rows, reply, self.current_admission.clone()));
+                self.viewport_reads.push(ViewportRead {
+                    offset,
+                    rows,
+                    share_rows,
+                    reply,
+                    _permit: self.current_admission.clone(),
+                });
                 if self.capture_dirty {
                     // This explicit next-frame request grants one capture
                     // credit. Waiting for its future ACK would deadlock.
@@ -5199,6 +5217,7 @@ impl Worker {
             }
             Command::SetTheme(theme) => {
                 if self.theme.get() != theme {
+                    self.viewport_cache.clear();
                     match apply_theme(&mut self.terminal, theme) {
                         Ok(()) => {
                             self.theme.set(theme);
@@ -5457,6 +5476,7 @@ impl Worker {
     }
 
     fn set_hidden(&mut self) {
+        self.viewport_cache.clear();
         self.visibility = Visibility::Hidden;
         self.published.stop_presenting();
         // Nothing is published while away, so there is no update to time.
@@ -5488,6 +5508,7 @@ impl Worker {
     }
 
     fn hibernate_visuals(&mut self) {
+        self.viewport_cache.clear();
         self.visibility = Visibility::Hibernated;
         self.published.stop_presenting();
         self.synchronized_since = None;
@@ -5552,6 +5573,9 @@ impl Worker {
     }
 
     fn publish_snapshot(&mut self, force: bool) {
+        // Even a mutation outside the published viewport can change an
+        // independent read without advancing the visible generation.
+        self.viewport_cache.clear();
         self.capture_dirty = true;
         self.force_capture |= force;
         self.capture_if_ready();
@@ -5624,15 +5648,22 @@ impl Worker {
     }
 
     fn finish_viewport_reads(&mut self) {
-        if self.capture_dirty {
+        if self.capture_dirty || self.viewport_reads.is_empty() {
             return;
         }
         let base = self.published.snapshot.load_full();
-        for (offset, rows, reply, _permit) in std::mem::take(&mut self.viewport_reads) {
-            let rows = rows.unwrap_or(base.rows);
-            let result = visual::capture_viewport(&self.terminal, &base, offset, rows)
-                .map_err(|error| error.to_string());
-            let _ = reply.send(result);
+        for request in std::mem::take(&mut self.viewport_reads) {
+            let rows = request.rows.unwrap_or(base.rows);
+            let result = if request.share_rows {
+                self.viewport_cache
+                    .capture(&self.terminal, &base, request.offset, rows)
+            } else {
+                self.viewport_cache.clear();
+                visual::capture_viewport(&self.terminal, &base, request.offset, rows)
+            };
+            let _ = request
+                .reply
+                .send(result.map_err(|error| error.to_string()));
         }
     }
 
@@ -5866,6 +5897,9 @@ impl Worker {
             self.refresh_resume_hint(true);
             self.stop_reading()?;
             self.release_holds_for_handoff()?;
+            // Formatting can leave the parser in the primary screen even
+            // when the holder refuses to detach.
+            self.viewport_cache.clear();
             carry::screen(&mut self.terminal, holder::MAX_SCREEN)
                 .and_then(|screen| self.holder.detach(socket, &screen))?;
             self.carried = true;
@@ -6120,9 +6154,9 @@ impl Worker {
         }
         self.capture_when_ready(false);
         self.finish_viewport_reads();
-        for (_, _, reply, _permit) in std::mem::take(&mut self.viewport_reads) {
-            let _ = reply.send(Err(
-                "Terminal ownership is changing; read its screen again".into()
+        for request in std::mem::take(&mut self.viewport_reads) {
+            let _ = request.reply.send(Err(
+                "Terminal ownership is changing; read its screen again".into(),
             ));
         }
     }
