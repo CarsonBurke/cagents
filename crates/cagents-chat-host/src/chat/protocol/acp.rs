@@ -44,6 +44,7 @@ pub mod muse;
 mod prompt;
 mod question_records;
 mod rpc;
+mod subagent_records;
 mod subagents;
 #[cfg(test)]
 mod tests;
@@ -253,6 +254,9 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
     } else {
         None
     };
+    let subagent_records = (launch.provider == crate::agent::Provider::Antigravity)
+        .then(|| subagent_records::Records::for_launch(&launch.recipe))
+        .flatten();
     Ok((
         spec,
         Acp {
@@ -260,6 +264,7 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
             cwd,
             resume: launch.session_id.clone(),
             question_records,
+            subagents: subagents::Subagents::new(subagent_records),
             settings: [selection, mode.map(Setting::Mode)]
                 .into_iter()
                 .flatten()
@@ -1312,7 +1317,8 @@ impl Acp {
             self.released(unanswered.into_values(), &mut step.events);
             step.events.push(Event::Waiting(false));
         }
-        step.events.extend(self.subagents.settle(kind));
+        step.events
+            .extend(self.subagents.settle(kind, self.session.as_deref()));
         if let Some(message) = notice {
             step.events.push(Event::Error {
                 message,
@@ -1551,7 +1557,8 @@ impl Acp {
         let known_parent_call = self.calls.contains(&call_id);
         let live = self.turn.is_some() && self.replay.is_none();
         let child = if self.profile.subagents {
-            self.subagents.step(call, live, None)
+            self.subagents
+                .step(call, live, self.session.as_deref(), None)
         } else {
             None
         };
@@ -1921,7 +1928,8 @@ impl Acp {
                 // A subagent's step is its own, not the parent's, though the
                 // turn is at work on it.
                 let child = if self.profile.subagents {
-                    self.subagents.step(update, live, questions)
+                    self.subagents
+                        .step(update, live, self.session.as_deref(), questions)
                 } else {
                     None
                 };
