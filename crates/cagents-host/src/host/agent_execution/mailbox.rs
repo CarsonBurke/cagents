@@ -1532,9 +1532,7 @@ impl Handle {
                         accounts
                             .get_or_insert_with(|| super::account_info::Accounts::load(now))
                             .as_ref()
-                            .and_then(|accounts| {
-                                accounts.of(*provider, &handle.execution_environment().0)
-                            })
+                            .and_then(|accounts| accounts.of(*provider, handle))
                     },
                     now,
                 )

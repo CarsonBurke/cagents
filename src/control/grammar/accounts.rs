@@ -33,7 +33,7 @@ pub enum AccountCommand {
     },
     /// Choose the selected daemon's account for new conversations.
     Default {
-        /// Provider whose default changes: claude, codex, or omp (automatic only).
+        /// Provider whose default changes. OMP accepts automatic only.
         #[arg(value_parser = super::agents::parse_provider)]
         provider: crate::agent::Provider,
         /// A full ID from account list (for example claude/system), or automatic.

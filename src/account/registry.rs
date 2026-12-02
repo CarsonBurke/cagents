@@ -3004,6 +3004,35 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_project_choices_override_the_system_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let store = Store::at(root.join("registry"));
+        let provider = Provider::Antigravity;
+        let key = Uuid::new_v4();
+        let home = root.join("linked");
+        let project = root.join("project");
+        let account = Account::linked(provider, key, home.clone());
+        let system = Account::system(provider);
+        store
+            .update(|registry| {
+                registry.link(provider, key, home, None, None, 1).unwrap();
+                registry.set_default(&system);
+                registry.set_project_default(&project, &account);
+            })
+            .unwrap();
+        let registry = store.load().unwrap();
+        assert_eq!(
+            registry.project_default_account(&project, provider, None),
+            account
+        );
+        assert_eq!(
+            registry.project_default_account(&root.join("other"), provider, None),
+            system
+        );
+    }
+
+    #[test]
     fn project_choices_override_global_defaults_and_survive_reload() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::at(directory.path().join("config"));

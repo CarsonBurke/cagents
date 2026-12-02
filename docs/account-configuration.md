@@ -298,8 +298,10 @@ paste-code flow locally and over SSH. A shell where you run `agy` on its own
 uses the system sign-in. Antigravity's XDG configuration, including plugin
 secrets under `~/.config/antigravity` by default, is shared across its homes.
 
-Saved chats retain the home they started with. A saved launch without an
-account home uses the system sign-in. Conversation history lives with its
+A project account choice applies to new Antigravity chats. To set the device's
+default, run `cagents account default agy agy/ACCOUNT-ID`. Saved chats retain
+the home they started with. A saved launch without an account home uses the
+system sign-in. Conversation history lives with its
 home. Use `cagents account remove agy/ACCOUNT-ID --yes` to forget a linked
 or managed Antigravity account and keep its files. Cagents cannot sign the
 account out or transfer its chat history.

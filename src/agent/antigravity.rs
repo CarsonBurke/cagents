@@ -116,6 +116,9 @@ pub fn bind_home(arguments: &mut Vec<String>, home: Option<&Path>) -> Result<(),
 
 pub const ACCOUNT_HOME_UNSUPPORTED: &str = "This Antigravity CLI cannot open a separate account home. Update Antigravity to 1.5.22 or later and retry.";
 
+pub const ACCOUNT_HISTORY_STAYS_HOME: &str =
+    "Antigravity keeps this conversation in its original account home. Resume it on that account.";
+
 pub fn supports_account_home(version: &str) -> bool {
     semver::Version::parse(version.trim().trim_start_matches('v'))
         .is_ok_and(|version| version >= semver::Version::new(1, 5, 22))

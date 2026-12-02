@@ -568,14 +568,40 @@ fn antigravity_managed_signup_and_removal_keep_the_login_in_its_home() {
 #[cfg(target_os = "linux")]
 #[test]
 fn antigravity_agent_reopens_its_exact_conversation_after_a_daemon_crash() {
+    antigravity_reopens_after_crash(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn antigravity_agent_reopens_in_its_linked_account_after_a_daemon_crash() {
+    antigravity_reopens_after_crash(true);
+}
+
+#[cfg(target_os = "linux")]
+fn antigravity_reopens_after_crash(linked: bool) {
     if retained_fixture::run_isolated() {
         return;
     }
     let mut fixture = Fixture::with_claude();
-    let provider = fixture.install_antigravity();
+    let system = fixture.install_antigravity();
     let project = fixture.root.path().join("project");
     let project = project.to_str().unwrap();
     fixture.cli(&["project", "open", project]);
+    let selected = fixture.root.path().join("agy linked");
+    let account = if linked {
+        let token = cagents::agent::antigravity::oauth_token(&selected);
+        fs::create_dir_all(token.parent().unwrap()).unwrap();
+        fs::write(&token, "{}").unwrap();
+        let result = fixture.cli(&["account", "link", "agy", selected.to_str().unwrap()]);
+        let key = result["account"].as_str().unwrap();
+        // If any launch discards the explicit home, the fake system login
+        // refuses it, including after the daemon process changes.
+        fs::write(system.join("signed-out"), "").unwrap();
+        fixture.cli(&["account", "default", "agy", key]);
+        Some(key.to_owned())
+    } else {
+        None
+    };
     let accepted = fixture.cli(&[
         "agent",
         "spawn",
@@ -606,6 +632,14 @@ fn antigravity_agent_reopens_its_exact_conversation_after_a_daemon_crash() {
         sessions.pop().unwrap()
     };
     let original = session(socket);
+    assert_eq!(
+        cagents::agent::antigravity::selected_home(&original.launch.recipe.arguments).unwrap(),
+        linked.then_some(selected.as_path()),
+    );
+    if let Some(account) = account {
+        let status = fixture.cli(&["account", "info", "--account", &account, "--refresh"]);
+        assert!(status.to_string().contains("Gemini Models"), "{status}");
+    }
     let thread = original.launch.session_id.as_ref().unwrap();
     let id = original.id.to_string();
 
@@ -636,6 +670,11 @@ fn antigravity_agent_reopens_its_exact_conversation_after_a_daemon_crash() {
     assert_eq!(sent["run"]["state"], "Succeeded", "{sent}");
     fixture.cli(&["agent", "close", agent]);
 
+    let provider = if linked {
+        selected.join("fixture")
+    } else {
+        system
+    };
     let log = fs::read_to_string(provider.join("frames.log")).unwrap();
     let relevant: Vec<Value> = log
         .lines()
