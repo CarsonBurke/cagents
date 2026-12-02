@@ -728,6 +728,7 @@ class Settings(unittest.TestCase):
         environment = {
             "RUST_BACKTRACE": "1", "RUSTFLAGS": "-Dwarnings", "CARGO_TERM_COLOR": "always",
             "CARGO_PROFILE_DEV_DEBUG": "0", "CAGENTS_LIVE_TESTS": "0",
+            "GHOSTTY_VT_OPTIMIZE": "ReleaseSafe", "GHOSTTY_VT_ARCHIVE_DIR": "/home/u/archives",
             "CAGENTS_STATE_DIR": "/home/u/state", "CAGENTS_BUILD_SLOTS": "2",
             "CARGO_HOME": "/home/u/.cargo", "CARGO_TARGET_DIR": "/t", "CARGO_BUILD_JOBS": "12",
             "HOME": "/home/u", "PATH": "/usr/bin", "CAGENTS_SESSION_TOKEN": "t",
@@ -736,6 +737,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(offload.forwarded_environment(environment), {
             "RUST_BACKTRACE": "1", "RUSTFLAGS": "-Dwarnings", "CARGO_TERM_COLOR": "always",
             "CARGO_PROFILE_DEV_DEBUG": "0", "CAGENTS_LIVE_TESTS": "0",
+            "GHOSTTY_VT_OPTIMIZE": "ReleaseSafe",
         })
 
     def test_settings_naming_files_here_are_found_and_script_settings_are_not(self):
