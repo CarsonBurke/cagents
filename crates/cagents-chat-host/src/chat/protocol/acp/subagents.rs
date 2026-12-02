@@ -21,7 +21,7 @@ use crate::notifications::Kind;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// The child sessions whose steps are kept, as the parent keeps its calls.
+/// The child sessions whose steps are kept, plus any needed by open requests.
 pub(super) const MAX_CHILDREN: usize = 16;
 /// The `invoke_subagent` calls remembered, so a revision of one is not
 /// taken for another subagent.
@@ -247,6 +247,15 @@ impl Subagents {
                 .and_then(|index| self.evicted.remove(index))
                 .map(|(_, subagent)| subagent);
             let new = known.is_none();
+            let recorded = if new && !self.invocations.is_empty() {
+                self.recorded_invocation(session, &child)
+            } else {
+                None
+            };
+            let prior = recorded
+                .as_deref()
+                .is_some_and(|id| self.started_invocation(id) && !self.is_live(id));
+            let live = live && !prior;
             if new && live {
                 // A new child shows that the calls still pending started.
                 for listing in std::mem::take(&mut self.held) {
@@ -254,10 +263,7 @@ impl Subagents {
                 }
             }
             let subagent = known
-                .or_else(|| {
-                    live.then(|| self.match_child(session, &child, update))
-                        .flatten()
-                })
+                .or_else(|| self.match_child(recorded, update, live))
                 .unwrap_or_else(|| child.clone());
             if new && subagent == child {
                 events.push(Event::Subagent {
@@ -286,10 +292,16 @@ impl Subagents {
                     }
                 }
             }
-            if self.order.len() == MAX_CHILDREN
-                && let Some(oldest) = self.order.pop_front()
-                && let Some(gone) = self.children.remove(&oldest)
-            {
+            while self.order.len() >= MAX_CHILDREN {
+                let Some(index) = self.order.iter().position(|id| {
+                    self.children
+                        .get(id)
+                        .is_some_and(|child| !child.calls.has_requests())
+                }) else {
+                    break;
+                };
+                let oldest = self.order.remove(index).unwrap();
+                let gone = self.children.remove(&oldest).unwrap();
                 self.incomplete |= self.provisional.iter().any(|child| child.id == oldest);
                 if self.evicted.len() == MAX_INVOCATIONS {
                     self.evicted.pop_front();
@@ -320,19 +332,29 @@ impl Subagents {
         Some(listed(&call))
     }
 
+    fn started_invocation(&self, id: &str) -> bool {
+        self.invocations
+            .iter()
+            .any(|(call, started)| *started && id.strip_prefix("tool:") == Some(call.as_str()))
+    }
+
     fn match_child(
         &mut self,
-        session: Option<&str>,
-        child: &str,
+        recorded: Option<String>,
         update: &Value,
+        live: bool,
     ) -> Option<String> {
-        if !self.unmatched.is_empty()
-            && let Some(id) = self.recorded_invocation(session, child)
-        {
-            let index = self.unmatched.iter().position(|call| call.id == id)?;
-            return Some(self.unmatched.remove(index).id);
+        if let Some(id) = recorded {
+            if let Some(index) = self.unmatched.iter().position(|call| call.id == id) {
+                return Some(self.unmatched.remove(index).id);
+            }
+            // A child's first step may arrive after its invocation's turn.
+            // Only a saved result can tie it to one of those earlier calls.
+            let assigned = self.children.values().any(|child| child.subagent == id)
+                || self.evicted.iter().any(|(_, subagent)| *subagent == id);
+            return (self.started_invocation(&id) && !assigned).then_some(id);
         }
-        self.matched(update)
+        if live { self.matched(update) } else { None }
     }
 
     /// The call that started this child, when the evidence names one.
@@ -500,6 +522,30 @@ impl Subagents {
         Some(&self.children.get(child_of(id)?)?.calls)
     }
 
+    pub fn request_open(&mut self, id: &str, open: bool) {
+        if let Some(child) = child_of(id).and_then(|id| self.children.get_mut(id)) {
+            child.calls.waiting(id, open);
+        }
+    }
+
+    pub fn reopen_request(&mut self, id: &str) -> Option<Event> {
+        let child = self.children.get_mut(child_of(id)?)?;
+        let (item, content) = child.calls.reopen_request(id)?;
+        Some(Event::SubagentItem {
+            id: child.subagent.clone(),
+            item: tool_item(item, content),
+        })
+    }
+
+    pub fn settle_request(&mut self, id: &str, status: ToolStatus) -> Option<Event> {
+        let child = self.children.get_mut(child_of(id)?)?;
+        let (item, content) = child.calls.settle_request(id, status)?;
+        Some(Event::SubagentItem {
+            id: child.subagent.clone(),
+            item: tool_item(item, content),
+        })
+    }
+
     /// Keeps `record`, what became of the questions the subagent's call
     /// `id` asked, as that call's output; nothing when the call is not a
     /// subagent's, or already has an output.
@@ -537,13 +583,21 @@ impl Subagents {
             .unwrap_or("Subagent")
     }
 
-    /// Ends the turn's subagents with it: finished when it was, stopped
-    /// when it was stopped, and otherwise ended, as the turn's own notice
-    /// says why. Whatever they still ran stopped with the turn.
-    pub fn settle(&mut self, outcome: Kind, session: Option<&str>) -> Vec<Event> {
+    /// Ends the turn's subagents with it. A session Stop can also stop
+    /// the calls of children that were already running in the background.
+    pub fn settle(
+        &mut self,
+        outcome: Kind,
+        session: Option<&str>,
+        stop_background: bool,
+    ) -> Vec<Event> {
         let mut events = Vec::new();
         self.reconcile(session, &mut events);
-        for child in self.children.values_mut() {
+        for child in self
+            .children
+            .values_mut()
+            .filter(|child| stop_background || self.live.contains(&child.subagent))
+        {
             for (item, content) in child.calls.stop_running() {
                 events.push(Event::SubagentItem {
                     id: child.subagent.clone(),
@@ -598,7 +652,7 @@ impl Subagents {
         })
     }
 
-    /// Whether `subagent` is one of this turn's, which can wait on the reader.
+    /// Whether `subagent` is one of this turn's.
     pub fn is_live(&self, subagent: &str) -> bool {
         self.live.iter().any(|live| live == subagent)
     }
@@ -620,13 +674,19 @@ fn listed(id: &str) -> String {
 }
 
 /// Whether the subagent `id` waits for the reader's answer.
-pub(super) fn waiting(id: String, waiting: bool) -> Event {
+pub(super) fn waiting(id: String, waiting: bool, background: bool) -> Event {
     Event::Subagent {
         id,
         kind: String::new(),
         description: String::new(),
-        status: None,
-        background: None,
+        // A request proves the child is active while it needs an answer.
+        // After that the parent stream supplies no child lifecycle signal.
+        status: background.then_some(if waiting {
+            ToolStatus::Running
+        } else {
+            ToolStatus::Ended
+        }),
+        background: background.then_some(true),
         model: None,
         waiting: Some(waiting),
         detail: None,

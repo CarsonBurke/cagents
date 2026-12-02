@@ -8,7 +8,7 @@
 //! the call itself, cannot take a finished step back to running.
 use crate::chat::{ChangeKind, CommandAction, FileChange, ItemContent, ToolStatus};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The same bound the OMP and Codex adapters put on the calls they keep, so
 /// a long session does not carry the arguments of every call it ever made.
@@ -47,12 +47,32 @@ struct Call {
 pub(super) struct Calls {
     calls: HashMap<String, Call>,
     order: VecDeque<String>,
+    /// Calls the reader can still answer, which must retain their transcript.
+    requests: HashSet<String>,
     evicted: bool,
 }
 
 impl Calls {
     pub fn contains(&self, id: &str) -> bool {
         self.calls.contains_key(id)
+    }
+
+    pub fn needs_question_title(&self, id: &str) -> bool {
+        self.calls
+            .get(id)
+            .is_none_or(|call| call.title.is_empty() && call.name.is_empty())
+    }
+
+    pub fn waiting(&mut self, id: &str, open: bool) {
+        if open {
+            self.requests.insert(id.to_owned());
+        } else {
+            self.requests.remove(id);
+        }
+    }
+
+    pub fn has_requests(&self) -> bool {
+        !self.requests.is_empty()
     }
 
     /// Merges a `tool_call`, a `tool_call_update` or a permission request's
@@ -66,8 +86,9 @@ impl Calls {
         let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
         let new = !self.contains(id);
         if new {
-            if self.order.len() == MAX_CALLS
-                && let Some(oldest) = self.order.pop_front()
+            if self.order.len() >= MAX_CALLS
+                && let Some(index) = self.order.iter().position(|id| !self.requests.contains(id))
+                && let Some(oldest) = self.order.remove(index)
             {
                 self.calls.remove(&oldest);
                 self.evicted = true;
@@ -202,6 +223,28 @@ impl Calls {
         live.peek().is_some() && live.all(|call| call.background)
     }
 
+    /// A fresh request proves that a call we stopped at parent settlement
+    /// is still active. A provider result or a reader's refusal stands.
+    pub fn reopen_request(&mut self, id: &str) -> Option<(String, ItemContent)> {
+        let call = self.calls.get_mut(id)?;
+        if call.status != Some(ToolStatus::Stopped) || call.declined {
+            return None;
+        }
+        call.status = Some(ToolStatus::Running);
+        Some((format!("tool:{id}"), call.content()))
+    }
+
+    pub fn settle_request(
+        &mut self,
+        id: &str,
+        status: ToolStatus,
+    ) -> Option<(String, ItemContent)> {
+        self.calls
+            .get_mut(id)?
+            .settle(status)
+            .map(|content| (format!("tool:{id}"), content))
+    }
+
     /// Ends every call still running, as a turn's end does: whatever it was
     /// doing stopped with the turn.
     pub fn stop_running(&mut self) -> Vec<(String, ItemContent)> {
@@ -210,9 +253,8 @@ impl Calls {
             let Some(call) = self.calls.get_mut(id) else {
                 continue;
             };
-            if call.status.is_none_or(ToolStatus::is_live) {
-                call.status = Some(ToolStatus::Stopped);
-                stopped.push((format!("tool:{id}"), call.content()));
+            if let Some(content) = call.settle(ToolStatus::Stopped) {
+                stopped.push((format!("tool:{id}"), content));
             }
         }
         stopped
@@ -263,6 +305,14 @@ impl Calls {
 }
 
 impl Call {
+    fn settle(&mut self, status: ToolStatus) -> Option<ItemContent> {
+        if !self.status.is_none_or(ToolStatus::is_live) {
+            return None;
+        }
+        self.status = Some(status);
+        Some(self.content())
+    }
+
     fn is_question(&self) -> bool {
         self.name == "ask_question" || self.title == "Run ask_question"
     }
