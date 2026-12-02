@@ -247,7 +247,37 @@ fn executable(root: &Path) -> PathBuf {
     let executable = root.join("codex");
     // A real foreground native process accepts canonical provider argv and
     // waits on its PTY. The private Rust peer owns the exact shared thread.
-    fs::write(&source, "#include <unistd.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\nint main(int argc, char **argv) { if (argc > 1 && strcmp(argv[1], \"resume\") == 0) { if (getenv(\"CODEX_API_KEY\")) return 3; puts(\"effective-recipe-ready\"); fflush(stdout); } char byte; while (read(0, &byte, 1) > 0) {} return 0; }\n").unwrap();
+    fs::write(
+        &source,
+        r#"
+#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "resume") == 0) {
+        if (getenv("CODEX_API_KEY")) return 3;
+        puts("effective-recipe-ready");
+        fflush(stdout);
+    }
+    if (access("hold-input", F_OK) == 0) {
+        struct termios state;
+        if (tcgetattr(0, &state)) return 4;
+        cfmakeraw(&state);
+        if (tcsetattr(0, TCSANOW, &state)) return 4;
+        FILE *ready = fopen("input-ready", "w");
+        if (!ready || fclose(ready)) return 4;
+        while (access("read-gate", F_OK) != 0) usleep(10000);
+    }
+    char bytes[4096];
+    while (read(0, bytes, sizeof(bytes)) > 0) {}
+    return 0;
+}
+"#,
+    )
+    .unwrap();
     let command = CommandSpec::new("cc")
         .args([source.to_str().unwrap(), "-o", executable.to_str().unwrap()])
         .timeout(Duration::from_secs(10))
@@ -281,6 +311,9 @@ fn paired_source(mode: &str) -> PairedSource {
         .unwrap()
         .keep();
     let cwd = root.canonicalize().unwrap();
+    if mode == "settling-input" {
+        fs::write(cwd.join("hold-input"), b"").unwrap();
+    }
     let executable = executable(&cwd);
     let home = cwd.join("codex-home");
     fs::create_dir(&home).unwrap();
@@ -315,7 +348,7 @@ fn paired_source(mode: &str) -> PairedSource {
     };
     let exact = crate::model::agent_recovery::bind_session(&fresh, ID).unwrap();
     let issued = match mode {
-        "exact" => exact.clone(),
+        "exact" | "settling-input" => exact.clone(),
         "fresh" | "fresh-chat" => fresh.clone(),
         // The shell leaves a job behind that is no part of the agent's
         // tree, then becomes the agent.
@@ -1210,6 +1243,56 @@ fn a_paired_terminal_running_an_unrelated_job_blocks_the_review() {
         .install_model(crate::host::model::Registry::at(&cwd.join("model.sqlite3")).unwrap());
     close_pair(&host, id, &terminal, &actor);
     peer.finish();
+}
+
+#[test]
+fn settling_input_in_a_paired_terminal_asks_the_confirmed_update_to_retry() {
+    if isolated() {
+        return;
+    }
+    let PairedSource {
+        cwd,
+        peer,
+        host,
+        id,
+        terminal,
+        actor,
+        ..
+    } = paired_source("settling-input");
+    let confirmed =
+        super::update::inspect(&host, crate::update::impact::Policy::Interrupt, false).unwrap();
+    assert!(confirmed.ready());
+    crate::test_timing::eventually("the paired terminal to hold its input", || {
+        cwd.join("input-ready").is_file()
+    });
+    terminal
+        .paste(
+            "x".repeat(1024 * 1024),
+            crate::terminal::PasteOrigin::Clipboard,
+        )
+        .unwrap();
+    crate::test_timing::eventually("input to queue on the paired terminal", || {
+        terminal.input_settling().is_some()
+    });
+    let refusal = prepare_preserving_upgrade(&host, confirmed.capability, false)
+        .expect_err("preparation must leave unread input with its original terminal");
+    assert!(!terminal.is_completed() && !actor.is_completed());
+    fs::write(cwd.join("read-gate"), b"").unwrap();
+    crate::test_timing::eventually("the original paired terminal to read its input", || {
+        terminal.input_settling().is_none()
+    });
+    host.lock()
+        .unwrap()
+        .install_model(crate::host::model::Registry::at(&cwd.join("model.sqlite3")).unwrap());
+    close_pair(&host, id, &terminal, &actor);
+    peer.finish();
+    assert!(
+        refusal
+            .message
+            .contains("input it was sent is still pending"),
+        "{refusal:?}"
+    );
+    assert!(refusal.is_daemon_busy(), "{refusal:?}");
 }
 
 fn close_pair(

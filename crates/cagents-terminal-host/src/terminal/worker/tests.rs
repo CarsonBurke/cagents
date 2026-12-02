@@ -2857,7 +2857,11 @@ fn a_viewport_read_waiting_for_a_synchronized_frame_does_not_hold_back_upgrade_p
     assert_waiting_read_settled_by(|worker| {
         let (reply, prepared) = crossbeam_channel::bounded(1);
         worker.handle_command(Command::PrepareUpgrade(reply));
-        prepared.recv_timeout(Duration::from_secs(5)).unwrap().err()
+        prepared
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .err()
+            .map(|error| error.to_string())
     });
 }
 

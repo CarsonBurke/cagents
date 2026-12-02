@@ -1170,11 +1170,13 @@ fn wrapped_handoff_retains_coalesced_input_and_refuses_before_transfer() {
                 (
                     Command::PrepareUpgrade(reply),
                     Box::new(move || {
-                        result
+                        let error = result
                             .recv_timeout(crate::test_timing::EVENTUALLY)
                             .unwrap()
                             .err()
-                            .expect("Prepare must refuse pending input")
+                            .expect("Prepare must refuse pending input");
+                        assert!(error.is_settling(), "{error}");
+                        error.to_string()
                     }),
                 )
             }
