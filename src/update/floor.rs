@@ -845,6 +845,34 @@ fn reviewed_inventory(
     Ok((preview, list, inventory))
 }
 
+fn reviewed_service_stop(
+    source: &mut impl FloorSource,
+    reviewed: &impact::Preview,
+    listed: &StopList,
+) -> Result<Option<(impact::Preview, ShutdownCapability)>, UpdateError> {
+    let daemon = reviewed.daemon.as_ref().unwrap();
+    // A child can come and go between minting a capability and reading the
+    // stop list again. Refresh once if the reviewed list is still exact.
+    for _ in 0..2 {
+        let capability = source.preflight(daemon)?;
+        let observed = source.observe()?;
+        let (last, last_list, _) = reviewed_inventory(source, observed, true)?;
+        if !reviewed.preserves_stop_consent(&last) || listed.digest() != last_list.digest() {
+            return Ok(None);
+        }
+        let inventory = &last.daemon.as_ref().unwrap().capability;
+        if capability.proof == inventory.proof
+            && capability.inventory_generation == inventory.inventory_generation
+            && capability.live_terminals == inventory.live_terminals
+            && capability.background_subagents == inventory.background_subagents
+            && capability.background_identity == inventory.background_identity
+        {
+            return Ok(Some((last, capability)));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether `outcome` refused the stop and left the service that answered
 /// it serving, as the source's own definite refusals do. A source already
 /// shutting down, or one restarted since, no longer serves what it ran.
@@ -941,16 +969,34 @@ fn quiesce_source(
     let mut completed = Vec::new();
     let mut service_stopped = false;
     let mut background_tasks = 0;
-    let result = quiesce_inner(
-        state,
-        job,
-        confirmed,
-        terminal,
-        source,
-        &mut completed,
-        &mut service_stopped,
-        &mut background_tasks,
-    );
+    let mut renewed = None;
+    let result = loop {
+        match quiesce_inner(
+            state,
+            job,
+            renewed.as_ref().unwrap_or(confirmed),
+            terminal,
+            source,
+            &mut completed,
+            &mut service_stopped,
+            &mut background_tasks,
+        ) {
+            Ok(FloorProgress::Complete) => break Ok(()),
+            Err(error) => break Err(error),
+            Ok(FloorProgress::ReviewAgain(preview)) => {
+                match confirmation::wait_approved(state, job, terminal, *preview, |policy| {
+                    let current = source.observe_policy(policy)?;
+                    if !confirmed.preserves_stop_consent(&current) {
+                        return Err(invalid("The source changed during stop review"));
+                    }
+                    Ok(current)
+                }) {
+                    Ok(preview) => renewed = Some(preview),
+                    Err(error) => break Err(error),
+                }
+            }
+        }
+    };
     // Normal partial failures still publish the chats that already stopped.
     // Finish their optional queue evidence before the worker records that result.
     if let Some(census) = source.final_queue_census()
@@ -960,6 +1006,11 @@ fn quiesce_source(
         tracing::warn!(%error, "could not retain optional final update resume data");
     }
     result.map_err(|error| completed_error(error, &completed, service_stopped, background_tasks))
+}
+
+enum FloorProgress {
+    Complete,
+    ReviewAgain(Box<impact::Preview>),
 }
 
 /// Names what kept the source from checkpointing, as the review did.
@@ -981,9 +1032,9 @@ fn quiesce_inner(
     completed: &mut Vec<super::floor_display::StopItem>,
     service_stopped: &mut bool,
     background_tasks: &mut u64,
-) -> Result<(), UpdateError> {
+) -> Result<FloorProgress, UpdateError> {
     let Some(initial) = &confirmed.daemon else {
-        return Ok(());
+        return Ok(FloorProgress::Complete);
     };
     confirmation::check_cancelled(state, job)?;
     let mut preview = source.observe()?;
@@ -1077,7 +1128,11 @@ fn quiesce_inner(
         let drained_windows = source.close_saved_windows()?;
         confirmation::prepared(state, job)?;
         match source.prepare(&daemon) {
-            Ok(()) => return source.stopped(state, job, false),
+            Ok(()) => {
+                return source
+                    .stopped(state, job, false)
+                    .map(|()| FloorProgress::Complete);
+            }
             Err(source::PrepareError::Refused(error)) => {
                 if drained_windows || acknowledged_only {
                     return Err(error);
@@ -1133,8 +1188,13 @@ fn quiesce_inner(
             continue;
         }
         let latest = if interrupts_after_stop_consent {
+            // The typed answer covers the listed panes that end. Renew the
+            // ordinary review if it no longer covers a turn we would stop.
+            if !service && !preview.covers(&latest) {
+                return Ok(FloorProgress::ReviewAgain(Box::new(preview)));
+            }
             interrupts_after_stop_consent = false;
-            after_stop_consent(state, job, &preview, latest, service, source)?
+            after_stop_consent(state, job, latest, service, source)?
         } else {
             latest
         };
@@ -1178,12 +1238,9 @@ fn quiesce_inner(
         }
         let daemon = fresh.daemon.as_ref().unwrap();
         if service {
-            let capability = source.preflight(daemon)?;
-            let observed = source.observe()?;
-            let (last, last_list, _) = reviewed_inventory(source, observed, true)?;
-            if !fresh.preserves_stop_consent(&last) || listed.digest() != last_list.digest() {
+            let Some((last, capability)) = reviewed_service_stop(source, &fresh, &listed)? else {
                 continue;
-            }
+            };
             confirmation::prepared(state, job)?;
             match source.shutdown(last.daemon.as_ref().unwrap(), capability)? {
                 ShutdownOutcome::Accepted { .. } => {
@@ -1210,7 +1267,9 @@ fn quiesce_inner(
                             )));
                         }
                     }
-                    return source.stopped(state, job, true);
+                    return source
+                        .stopped(state, job, true)
+                        .map(|()| FloorProgress::Complete);
                 }
                 ShutdownOutcome::InventoryChanged { .. } | ShutdownOutcome::Expired => {
                     confirmation::resume_cancellation(state, job)?;
@@ -1314,7 +1373,9 @@ fn quiesce_inner(
             }
             Err(error) => return Err(error.into()),
         }
-        return source.stopped(state, job, false);
+        return source
+            .stopped(state, job, false)
+            .map(|()| FloorProgress::Complete);
     }
 }
 
@@ -1328,7 +1389,6 @@ fn quiesce_inner(
 fn after_stop_consent(
     state: &Path,
     job: &mut UpdateJob,
-    reviewed: &impact::Preview,
     latest: impact::Preview,
     service: bool,
     source: &mut impl FloorSource,
@@ -1336,16 +1396,6 @@ fn after_stop_consent(
     let latest = if service {
         latest
     } else {
-        // The stop list names only what ends. The conversations this
-        // interrupts keep running, so they must still be those reviewed.
-        let (Some(consent), Some(current)) = (&reviewed.daemon, &latest.daemon) else {
-            return Err(invalid("The source disappeared during stop review"));
-        };
-        if let Some(gap) = consent.uncovered(current) {
-            return Err(invalid(format!(
-                "Session ownership changed before interrupting any conversation: {gap}. Review the update again; nothing was stopped."
-            )));
-        }
         settle_interrupts(state, job, latest, source, INTERRUPT_SETTLE)?
     };
     let daemon = latest

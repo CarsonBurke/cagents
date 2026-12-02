@@ -40,6 +40,7 @@ struct FakeSource {
     prepare_refusals: usize,
     prepare_busy: bool,
     shutdown_busy: bool,
+    transient_task_at_shutdown_preflight: bool,
     lose_prepare_ack: bool,
     predicted_service: bool,
     fail_inventory: bool,
@@ -82,6 +83,7 @@ struct FakeSource {
     /// What the census, read before any interruption, refuses.
     preflight_refusal: Option<&'static str>,
     interrupt_pending: Vec<TerminalId>,
+    replace_kept_chat: Option<(TerminalId, Arc<AtomicBool>)>,
     change_after_interrupt: bool,
     cancel_on_interrupt: Option<PathBuf>,
 }
@@ -119,6 +121,23 @@ impl FloorSource for FakeSource {
     }
     fn observe(&mut self) -> Result<impact::Preview, UpdateError> {
         let observed = self.observations.fetch_add(1, Ordering::Release) + 1;
+        if self
+            .replace_kept_chat
+            .as_ref()
+            .is_some_and(|(_, replace)| replace.load(Ordering::Acquire))
+        {
+            let (id, _) = self.replace_kept_chat.take().unwrap();
+            let chat = self
+                .preview
+                .daemon
+                .as_mut()
+                .unwrap()
+                .sessions
+                .iter_mut()
+                .find(|item| item.id == id)
+                .unwrap();
+            chat.identity = "replacement-kept-chat".into();
+        }
         let settling = self
             .preview
             .daemon
@@ -207,6 +226,7 @@ impl FloorSource for FakeSource {
         job: &UpdateJob,
         _: &impact::DaemonImpact,
     ) -> Result<(), UpdateError> {
+        self.event("capture original census");
         let Some(census) = &mut self.queue_census else {
             return Ok(());
         };
@@ -469,7 +489,21 @@ impl FloorSource for FakeSource {
         daemon: &impact::DaemonImpact,
     ) -> Result<ShutdownCapability, UpdateError> {
         self.event("ShutdownV1 Preflight");
-        Ok(daemon.capability.clone())
+        let mut capability = daemon.capability.clone();
+        if self.transient_task_at_shutdown_preflight
+            && self
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "capture record")
+        {
+            self.transient_task_at_shutdown_preflight = false;
+            capability.background_subagents += 1;
+            capability.background_identity = "transient-unreviewed-subagent".into();
+            self.event("shutdown preflight saw a transient subagent");
+        }
+        Ok(capability)
     }
     fn shutdown(
         &mut self,
@@ -477,6 +511,10 @@ impl FloorSource for FakeSource {
         capability: ShutdownCapability,
     ) -> Result<ShutdownOutcome, UpdateError> {
         assert_eq!(daemon.capability.proof, capability.proof);
+        assert_eq!(
+            daemon.capability.background_identity, capability.background_identity,
+            "the shutdown request must bind the reviewed background tasks"
+        );
         if self.shutdown_busy {
             // What `source::Client::confirm_shutdown` says once the source
             // refused the stop as busy past its patience.
@@ -636,6 +674,7 @@ fn fixture() -> FakeSource {
         prepare_refusals: 1,
         prepare_busy: false,
         shutdown_busy: false,
+        transient_task_at_shutdown_preflight: false,
         lose_prepare_ack: false,
         predicted_service: false,
         fail_inventory: false,
@@ -666,6 +705,7 @@ fn fixture() -> FakeSource {
         preflight_refusal: None,
         never_confirm_interrupts: false,
         interrupt_pending: Vec::new(),
+        replace_kept_chat: None,
         change_after_interrupt: false,
         cancel_on_interrupt: None,
     }
@@ -694,7 +734,7 @@ fn acknowledged_only_leaves_the_source_running_if_preparation_is_unavailable() {
             if blocked {
                 vec![]
             } else {
-                vec!["PrepareConfirmedUpgrade refused"]
+                vec!["capture original census", "PrepareConfirmedUpgrade refused"]
             },
             "{error}"
         );
@@ -1401,14 +1441,57 @@ fn a_confirmed_stop_list_interrupts_only_the_turns_the_service_keeps() {
         }
         let interrupt = position("Interrupt acknowledged").expect("the reviewed turn stops");
         let settled = position("provider interruption confirmed").unwrap();
+        let census = position("capture original census").unwrap();
         let close = position("ChatClose acknowledged").unwrap();
         let prepared = position("PrepareConfirmedUpgrade accepted").unwrap();
         assert!(
-            interrupt < settled && settled < close && close < prepared,
+            interrupt < settled && settled < census && census < close && close < prepared,
             "{events:?}"
         );
         assert!(position("ShutdownV1 Confirm").is_none(), "{events:?}");
     }
+}
+
+#[test]
+fn a_changed_kept_conversation_renews_review_before_any_stop() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, interrupted, _) = blocked_interrupt_fixture(false);
+    let replace = Arc::new(AtomicBool::new(false));
+    source.replace_kept_chat = Some((interrupted, replace.clone()));
+    let events = source.events.clone();
+    let worker = spawn_source(source, path, true);
+    let old_stop = await_stop(path);
+    let old_nonce = &old_stop.confirmation.as_ref().unwrap().nonce;
+
+    replace.store(true, Ordering::Release);
+    confirm_stop(path, &old_stop);
+    let renewed = await_prompt(path, |confirmation| {
+        assert!(
+            !worker.is_finished(),
+            "the changed conversation ended the update"
+        );
+        confirmation.stop.is_none()
+            && confirmation.nonce != *old_nonce
+            && confirmation
+                .preview
+                .daemon
+                .as_ref()
+                .unwrap()
+                .sessions
+                .iter()
+                .any(|item| item.id == interrupted && item.identity == "replacement-kept-chat")
+    });
+    assert!(!interrupted_anything(&events));
+    submit(path, &renewed, UpdateChoice::Confirm);
+    let new_stop = await_prompt(path, |confirmation| {
+        confirmation.stop.is_some() && confirmation.nonce != *old_nonce
+    });
+    assert!(!interrupted_anything(&events));
+    confirm_stop(path, &new_stop);
+    let (result, _) = finish(worker);
+    result.unwrap();
+    assert!(interrupted_anything(&events));
 }
 
 /// A conversation the update interrupted once whose provider starts a turn
@@ -2062,8 +2145,8 @@ fn refused_prepare_is_known_before_the_only_destructive_confirmation() {
         }
         let (result, source) = finish(worker);
         assert_eq!(
-            source.events.lock().unwrap()[0],
-            "PrepareConfirmedUpgrade refused"
+            source.events.lock().unwrap()[..2],
+            ["capture original census", "PrepareConfirmedUpgrade refused"]
         );
         if approve {
             result.unwrap();
@@ -2088,7 +2171,7 @@ fn a_source_that_stays_busy_ends_the_update_without_offering_to_stop_sessions() 
     assert!(error.contains("nothing was stopped"), "{error}");
     assert_eq!(
         *source.events.lock().unwrap(),
-        ["PrepareConfirmedUpgrade busy"]
+        ["capture original census", "PrepareConfirmedUpgrade busy"]
     );
     assert_no_destructive_actions(&source);
 }
@@ -2318,9 +2401,9 @@ fn floor_closes_happen_only_after_work_finishes_and_the_single_stop_confirmation
     );
     settled.store(true, Ordering::Release);
     let published = await_stop(directory.path());
-    assert!(
-        events.lock().unwrap().is_empty(),
-        "stop review is not an action"
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["capture original census"]
     );
     let list = published
         .confirmation
@@ -2681,6 +2764,26 @@ fn changed_stop_list_after_consent_requires_a_new_list_before_any_action() {
 }
 
 #[test]
+fn a_transient_subagent_during_shutdown_preflight_refreshes_the_capability() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut source, _, _) = blocked_interrupt_fixture(true);
+    source.transient_task_at_shutdown_preflight = true;
+    let worker = spawn_source(source, directory.path(), true);
+    let review = await_stop(directory.path());
+    confirm_stop(directory.path(), &review);
+
+    let (result, source) = finish(worker);
+    result.unwrap();
+    let events = source.events.lock().unwrap();
+    let transient = events
+        .iter()
+        .position(|event| event == "shutdown preflight saw a transient subagent")
+        .unwrap();
+    assert_eq!(events[transient + 1], "ShutdownV1 Preflight");
+    assert_eq!(events[transient + 2], "ShutdownV1 Confirm");
+}
+
+#[test]
 fn stop_review_keeps_consent_when_only_chat_activity_changes() {
     let directory = tempfile::tempdir().unwrap();
     let mut source = fixture();
@@ -2801,7 +2904,10 @@ fn work_accepted_during_preparation_keeps_the_reviewed_windows_open() {
             .to_string()
             .contains("Existing windows were kept open")
     );
-    assert!(source.events.lock().unwrap().is_empty());
+    assert_eq!(
+        source.events.lock().unwrap().as_slice(),
+        ["capture original census"]
+    );
     source.assert_running_panes_are_unmarked();
 }
 
@@ -3092,7 +3198,10 @@ fn a_window_close_refusal_does_not_request_source_preparation() {
         quiesce_source(directory.path(), &mut job, &preview, false, &mut source).unwrap_err();
 
     assert!(error.to_string().contains("A saved window kept its lease"));
-    assert_eq!(*source.events.lock().unwrap(), ["window close refused"]);
+    assert_eq!(
+        *source.events.lock().unwrap(),
+        ["capture original census", "window close refused"]
+    );
     source.assert_running_panes_are_unmarked();
 }
 
@@ -3115,7 +3224,7 @@ fn draining_windows_does_not_authorize_a_new_stop_review() {
     );
     assert_eq!(
         *source.events.lock().unwrap(),
-        ["PrepareConfirmedUpgrade refused"]
+        ["capture original census", "PrepareConfirmedUpgrade refused"]
     );
     source.assert_running_panes_are_unmarked();
 }
@@ -3138,6 +3247,7 @@ fn ordinary_prepare_reads_no_floor_inventory() {
     assert_eq!(
         *source.events.lock().unwrap(),
         [
+            "capture original census",
             "PrepareConfirmedUpgrade accepted",
             "handoff with checkpoint"
         ]
@@ -3158,7 +3268,10 @@ fn preexisting_checkpoint_refuses_before_prepare_or_destructive_fallback() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("checkpoint already exists"), "{error}");
-    assert!(source.events.lock().unwrap().is_empty());
+    assert_eq!(
+        source.events.lock().unwrap().as_slice(),
+        ["capture original census"]
+    );
     assert_no_destructive_actions(&source);
     assert!(
         confirmation::cancel_at(path, &current.id).unwrap(),
