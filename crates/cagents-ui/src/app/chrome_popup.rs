@@ -264,6 +264,12 @@ impl Cagents {
         self.palette.is_open() || self.chrome_ui.is_renaming()
     }
 
+    /// Whether a chrome popup, the palette, a rename, a dialog or the
+    /// switcher is shown on a surface of its own.
+    pub(super) fn chrome_popup_surface_shown(&self) -> bool {
+        self.chrome_popup.shown.is_some()
+    }
+
     /// Whether the palette or a rename is open in a surface of its own,
     /// which the keyboard is in.
     pub(super) fn window_overlay_holds_surface(&self) -> bool {
@@ -1009,7 +1015,7 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::app::palette_ui::{Action as PaletteAction, MessageBox};
 
@@ -1023,10 +1029,10 @@ mod tests {
     }
 
     /// Surfaces for as long as it lives.
-    struct WithSurfaces;
+    pub(in crate::app) struct WithSurfaces;
 
     impl WithSurfaces {
-        fn on() -> Self {
+        pub(in crate::app) fn on() -> Self {
             SURFACES.set(true);
             Self
         }

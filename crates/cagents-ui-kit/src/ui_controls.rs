@@ -65,6 +65,7 @@ pub use owned::owned;
 pub use placeholder::{Placeholder, placeholder};
 #[cfg(test)]
 pub(crate) use popover::focuses;
+pub(crate) use popover::whole_pixel_surface;
 pub use popover::{
     Close, FocusStep, InWindow, MenuItem, SCROLLING_FRAME, Steer, dialog_in_window,
     escape_dismisses, focus_and_reveal, focus_within, focused_control, menu_anchor, menu_choice,

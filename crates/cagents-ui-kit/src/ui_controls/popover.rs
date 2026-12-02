@@ -345,6 +345,24 @@ fn framed_surface<'a, Message: Clone + 'static>(
     .into()
 }
 
+/// `content`, for the view of a surface of its own that takes the size it
+/// lays out at, made a whole number of its pixels at the interface scale
+/// `scale`; `autosize` names the sizing within the surface.
+pub(crate) fn whole_pixel_surface<'a, Message: 'static>(
+    content: impl Into<Element<'a, Message>>,
+    scale: f32,
+    autosize: widget::Id,
+) -> Element<'a, Message> {
+    cosmic::widget::autosize::autosize(
+        Element::new(WholePixels {
+            content: content.into(),
+            scale,
+        }),
+        autosize,
+    )
+    .into()
+}
+
 /// Where an overlay drawn as its own surface goes, such as the command
 /// palette: `anchor` takes the place in the window it would be drawn at,
 /// and while the overlay is open, `placed` is told where that is, in the
@@ -374,14 +392,7 @@ pub fn overlay_surface<'a, Message: 'static>(
 ) -> Element<'a, Message> {
     static AUTOSIZE: std::sync::LazyLock<widget::Id> =
         std::sync::LazyLock::new(|| widget::Id::new("cagents-overlay-surface"));
-    cosmic::widget::autosize::autosize(
-        Element::new(WholePixels {
-            content: content.into(),
-            scale,
-        }),
-        AUTOSIZE.clone(),
-    )
-    .into()
+    whole_pixel_surface(content, scale, AUTOSIZE.clone())
 }
 
 /// How the window keeps a dialog drawn as a surface of its own: see
