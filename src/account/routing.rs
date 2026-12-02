@@ -507,7 +507,7 @@ mod tests {
                 reading(0.0, 0.3, Some(2_001)),
             ),
         ]);
-        let choose = |model, entries| {
+        let choose = |model, entries: &std::collections::BTreeMap<String, Entry>| {
             select_cached(
                 &registry,
                 None,
