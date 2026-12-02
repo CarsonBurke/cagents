@@ -21,7 +21,7 @@ use crate::{
         ConversationPullRequests, Item, PullRequest, PullRequestState, Read, Review,
     },
 };
-use std::{cmp::Ordering, collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 /// Pull requests kept; beyond these the longest unread go first.
 const KEPT: usize = 4096;
@@ -36,37 +36,67 @@ struct Seen {
     newest: PullRequest,
     /// The checks last read of `newest`'s head.
     checks: Option<SeenChecks>,
+    /// The review last read. Listings that read no checks read no review.
+    review: Option<SeenReview>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct SeenChecks {
+struct SeenReview {
+    updated: Option<jiff::Timestamp>,
     at_unix_ms: u64,
-    /// Only the checks' verdict was read, which counts as one check.
-    verdict_only: bool,
-    counts: Checks,
-    /// Each of them, when they were read one by one.
-    list: Vec<Check>,
     review: Option<Review>,
 }
 
+/// What checks come to: GitHub's verdict on them, which counts as one check,
+/// and their counts, when a read had those and no later verdict contradicts
+/// them.
+#[derive(Debug, Clone, PartialEq)]
+struct SeenChecks {
+    /// When they were last read to come to this.
+    at_unix_ms: u64,
+    /// When they were counted.
+    counted_at_unix_ms: Option<u64>,
+    counts: Checks,
+    /// Each of them, when they were read one by one.
+    list: Vec<Check>,
+}
+
 impl SeenChecks {
-    /// Whether this is a verdict that says no more than `counts`. GitHub's
-    /// verdict has no word for a cancelled or a skipped check, and either one
-    /// for checks of which some failed and some still run.
-    fn only_repeats(&self, counts: Checks) -> bool {
-        self.verdict_only
-            && match self.counts.outcome() {
-                Some(CheckOutcome::Failing | CheckOutcome::Cancelled) => {
-                    counts.failed + counts.cancelled > 0
+    /// The later of `self` and `fresh`, with the detail that agrees with it
+    /// whichever arrived first.
+    fn with(mut self, fresh: Self) -> Self {
+        let agree = verdict(self.counts) == verdict(fresh.counts);
+        if fresh.at_unix_ms > self.at_unix_ms && !agree {
+            return fresh;
+        }
+        // The same read, shown elsewhere with more of it, is in what agrees.
+        if agree || fresh.at_unix_ms == self.at_unix_ms {
+            self.at_unix_ms = self.at_unix_ms.max(fresh.at_unix_ms);
+            if fresh.counted_at_unix_ms > self.counted_at_unix_ms {
+                if fresh.list.is_empty() && fresh.counts == self.counts {
+                    self.counted_at_unix_ms = fresh.counted_at_unix_ms;
+                } else {
+                    self = Self {
+                        at_unix_ms: self.at_unix_ms,
+                        ..fresh
+                    };
                 }
-                Some(CheckOutcome::Pending) => counts.pending > 0,
-                Some(CheckOutcome::Passing | CheckOutcome::Skipped) => matches!(
-                    counts.outcome(),
-                    Some(CheckOutcome::Passing | CheckOutcome::Skipped)
-                ),
-                None => counts.outcome().is_none(),
+            } else if fresh.counts == self.counts && self.list.is_empty() {
+                self.list = fresh.list;
             }
+        }
+        self
     }
+}
+
+/// What GitHub's rollup would say of `counts`, in the app's terms. It has no
+/// word for a cancelled or a skipped check.
+fn verdict(counts: Checks) -> Option<CheckOutcome> {
+    Some(match counts.outcome()? {
+        CheckOutcome::Failing | CheckOutcome::Cancelled => CheckOutcome::Failing,
+        CheckOutcome::Passing | CheckOutcome::Skipped => CheckOutcome::Passing,
+        CheckOutcome::Pending => CheckOutcome::Pending,
+    })
 }
 
 /// How much of a pull request's checks a read has.
@@ -91,6 +121,9 @@ impl Observations {
     ) -> bool {
         read.is_some()
             && pull_requests.iter().fold(false, |changed, (listed, _)| {
+                if self.has_since(read, listed) {
+                    return changed;
+                }
                 let listed = PullRequest {
                     read,
                     ..listed.to_work(false)
@@ -106,6 +139,9 @@ impl Observations {
         read: impl IntoIterator<Item = (&'a crate::github::PullRequest, Option<Read>)>,
     ) -> bool {
         read.into_iter().fold(false, |changed, (found, read)| {
+            if self.has_since(read, found) {
+                return changed;
+            }
             let row = PullRequest {
                 read,
                 ..found.to_work(false)
@@ -152,40 +188,37 @@ impl Observations {
                 checks: known
                     .filter(|known| known.newest.head_oid == seen.head_oid)
                     .and_then(|known| known.checks.clone()),
+                review: known.and_then(|known| known.review.clone()),
             },
         };
-        if let Some(counts) = seen.checks
-            && now.newest.head_oid == seen.head_oid
-            && now.checks.as_ref().is_none_or(|known| {
-                match known.at_unix_ms.cmp(&read.at_unix_ms) {
-                    Ordering::Less => true,
-                    // The same read, shown elsewhere with more of it.
-                    Ordering::Equal => known.list.is_empty(),
-                    Ordering::Greater => false,
-                }
-            })
-        {
-            let mut fresh = SeenChecks {
+        if let Some(counts) = seen.checks {
+            // Checks and reviews are read together, or neither is.
+            let review = SeenReview {
+                updated,
                 at_unix_ms: read.at_unix_ms,
-                verdict_only: matches!(checks, ChecksRead::Verdict),
-                counts,
-                list: match checks {
-                    ChecksRead::Each(list) => list.to_vec(),
-                    ChecksRead::Verdict | ChecksRead::Counts => Vec::new(),
-                },
                 review: seen.review,
             };
-            // What was read in more detail still holds.
-            if let Some(known) = now.checks.take() {
-                if fresh.only_repeats(known.counts) {
-                    fresh.verdict_only = known.verdict_only;
-                    fresh.counts = known.counts;
-                }
-                if fresh.list.is_empty() && fresh.counts == known.counts {
-                    fresh.list = known.list;
-                }
+            if now.review.as_ref().is_none_or(|known| {
+                (known.updated, known.at_unix_ms) < (review.updated, review.at_unix_ms)
+            }) {
+                now.review = Some(review);
             }
-            now.checks = Some(fresh);
+            if now.newest.head_oid == seen.head_oid {
+                let fresh = SeenChecks {
+                    at_unix_ms: read.at_unix_ms,
+                    counted_at_unix_ms: (!matches!(checks, ChecksRead::Verdict))
+                        .then_some(read.at_unix_ms),
+                    counts,
+                    list: match checks {
+                        ChecksRead::Each(list) => list.to_vec(),
+                        ChecksRead::Verdict | ChecksRead::Counts => Vec::new(),
+                    },
+                };
+                now.checks = Some(match now.checks.take() {
+                    Some(known) => known.with(fresh),
+                    None => fresh,
+                });
+            }
         }
         let changed = before.is_none_or(|before| before.shows_otherwise(&now));
         if before.is_none_or(|before| **before != now) {
@@ -193,6 +226,24 @@ impl Observations {
             self.prune();
         }
         changed
+    }
+
+    /// Whether a read of the pull request says nothing new, as a window's
+    /// cached one does.
+    fn has_since(&self, read: Option<Read>, found: &crate::github::PullRequest) -> bool {
+        let Some(read) = read else {
+            return true;
+        };
+        let Some(seen) = self.seen(read.reader, found.url.as_str()) else {
+            return false;
+        };
+        let at = (found.updated_at.parse().ok(), read.at_unix_ms);
+        (seen.updated, seen.read.at_unix_ms) >= at
+            && (found.status_check_rollup.is_none()
+                || seen
+                    .review
+                    .as_ref()
+                    .is_some_and(|review| (review.updated, review.at_unix_ms) >= at))
     }
 
     fn prune(&mut self) {
@@ -222,21 +273,12 @@ impl Observations {
         let seen = self.seen(row.read?.reader, &row.url)?;
         let same_head = row.head_oid == seen.newest.head_oid;
         let checks = match &seen.checks {
-            Some(checks) => row
-                .checks
-                .filter(|counts| same_head && checks.only_repeats(*counts))
-                .or(Some(checks.counts)),
+            Some(checks) => Some(checks.counts),
             None => row.checks.filter(|_| same_head),
         };
-        let review = match &seen.checks {
-            // A finished pull request is read without its review. An open one
-            // without checks has none.
-            Some(checks)
-                if seen.newest.checks.is_none() && seen.newest.state != PullRequestState::Open =>
-            {
-                checks.review
-            }
-            _ => seen.newest.review,
+        let review = match &seen.review {
+            Some(seen) => seen.review,
+            None => seen.newest.review,
         };
         let shown = PullRequest {
             contains_local_head: row.contains_local_head && same_head,
@@ -387,10 +429,14 @@ impl Seen {
         let checks = |seen: &Self| {
             seen.checks.clone().map(|checks| SeenChecks {
                 at_unix_ms: 0,
+                counted_at_unix_ms: None,
                 ..checks
             })
         };
-        undated(self) != undated(other) || checks(self) != checks(other)
+        let review = |seen: &Self| seen.review.as_ref().map(|seen| seen.review);
+        undated(self) != undated(other)
+            || checks(self) != checks(other)
+            || review(self) != review(other)
     }
 }
 
@@ -552,9 +598,9 @@ mod tests {
             ([3, 0, 0, 1, 0], &[failing][..], &[passing, pending][..]),
             ([0, 0, 0, 0, 2], &[passing], &[failing, pending]),
             ([3, 0, 0, 0, 1], &[passing], &[failing, pending]),
-            // One failed while another runs.
-            ([3, 1, 1, 0, 0], &[failing, pending], &[passing]),
-            ([3, 0, 1, 1, 0], &[failing, pending], &[passing]),
+            // While some run, another's failure or end is news.
+            ([3, 1, 1, 0, 0], &[failing], &[passing, pending]),
+            ([3, 0, 1, 1, 0], &[pending], &[passing, failing]),
             ([3, 0, 1, 0, 0], &[pending], &[failing, passing]),
         ] {
             let known = counts(known);
@@ -565,14 +611,41 @@ mod tests {
             for (verdicts, kept) in [(agree, true), (contradict, false)] {
                 for &verdict in verdicts {
                     // Whichever of the two was seen first.
-                    let mut seen = Observations::default();
-                    seen.take(&read(known, 1), ChecksRead::Counts);
-                    seen.take(&read(verdict, 2), ChecksRead::Verdict);
-                    let mut behind = Observations::default();
-                    behind.take(&read(verdict, 2), ChecksRead::Verdict);
-                    let expected = Some(if kept { known } else { verdict });
-                    for seen in [seen, behind] {
-                        assert_eq!(shown(&seen, &read(known, 1)).checks, expected);
+                    let detail = [check("build", CheckState::Passed)];
+                    let older = read(known, 1);
+                    let newer = read(verdict, 2);
+                    let mut first = Observations::default();
+                    first.take(&older, ChecksRead::Each(&detail));
+                    first.take(&newer, ChecksRead::Verdict);
+                    let mut last = Observations::default();
+                    last.take(&newer, ChecksRead::Verdict);
+                    last.take(&older, ChecksRead::Each(&detail));
+                    for seen in [first, last] {
+                        // The board, the inspector and the projects' row.
+                        let expected = if kept { known } else { verdict };
+                        assert_eq!(shown(&seen, &older).checks, Some(expected));
+                        let row = conversation_row(older.clone(), detail.to_vec());
+                        let row = seen.conversation_row(&row).unwrap();
+                        assert_eq!(row.pull_request.unwrap().checks, Some(expected));
+                        assert_eq!(row.checks == detail, kept);
+                        let mut row = SidebarPullRequest::new(
+                            crate::model::ProjectId::new(),
+                            20,
+                            "Retry".into(),
+                            URL.parse().unwrap(),
+                            "retry".into(),
+                            None,
+                            false,
+                            CheckStatus::Unknown,
+                        )
+                        .read_by(older.read);
+                        seen.show_sidebar(&mut row);
+                        let status = match verdict {
+                            verdict if verdict == failing => CheckStatus::Failing,
+                            verdict if verdict == pending => CheckStatus::Pending,
+                            _ => CheckStatus::Passing,
+                        };
+                        assert_eq!(row.checks, status);
                     }
                 }
             }
@@ -586,20 +659,23 @@ mod tests {
         let changes = Some(Review::ChangesRequested);
         let own = reviewed(checked(0, 0, 1), changes);
         seen.take(&own, ChecksRead::Counts);
-        let approved = reviewed(
-            row(URL, PullRequestState::Open, 2, 2),
-            Some(Review::Approved),
-        );
+        let none = Some(Checks::default());
+        let approved = PullRequest {
+            checks: none,
+            ..reviewed(
+                row(URL, PullRequestState::Open, 2, 2),
+                Some(Review::Approved),
+            )
+        };
         seen.take(&approved, ChecksRead::Verdict);
         assert_eq!(shown(&seen, &own).review, Some(Review::Approved));
         let mut seen = Observations::default();
         seen.take(&own, ChecksRead::Counts);
-        // A finished one is listed without its review.
-        seen.take(
-            &row(URL, PullRequestState::Merged, 2, 2),
-            ChecksRead::Verdict,
-        );
-        assert_eq!(shown(&seen, &own).review, changes);
+        // Past the open page, and once finished, it is listed without one.
+        for (state, at) in [(PullRequestState::Open, 2), (PullRequestState::Merged, 3)] {
+            seen.take(&row(URL, state, at, at.into()), ChecksRead::Verdict);
+            assert_eq!(shown(&seen, &own).review, changes);
+        }
     }
 
     #[test]

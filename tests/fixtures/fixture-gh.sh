@@ -58,7 +58,10 @@ if [ -e "$delay_file" ]; then
 fi
 
 daemon_error=$config/fixture-forge-daemon-error
-if [ -f "$daemon_error" ] && [ "$(basename -- "$(readlink -- "/proc/$PPID/exe")")" = cagentsd ]; then
+reader=$(readlink -- "/proc/$PPID/exe" 2>/dev/null || :)
+# A rebuilt executable's running process reads as deleted.
+reader=${reader% (deleted)}
+if [ -f "$daemon_error" ] && [ "${reader##*/}" = cagentsd ]; then
     cat -- "$daemon_error" >&2
     exit 1
 fi
