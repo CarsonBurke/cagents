@@ -81,6 +81,7 @@ pub mod git_marker;
 pub mod git_watch;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod github;
+pub(crate) mod github_failure;
 pub mod github_identity;
 pub(crate) mod github_rate_limit;
 pub mod github_status;

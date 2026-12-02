@@ -2,7 +2,10 @@
 use crate::{
     github_identity::PullRequestKey,
     github_rate_limit::{RateLimit, now},
-    process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
+    process::{
+        CancellationToken, CommandSpec, FAILURE_DETAIL_LIMIT, ProcessExecutor,
+        SystemProcessExecutor,
+    },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -61,18 +64,14 @@ impl<E: ProcessExecutor> StatusService<E> {
             .map_err(|error| {
                 classify_failure(&error.stdout, &error.stderr, resource)
                     .map(StatusError::RateLimited)
-                    .unwrap_or_else(|| StatusError::Message(error.reported_detail()))
+                    .unwrap_or_else(|| StatusError::Message(reported(&error.reported_detail())))
             })?;
         if !output.success {
             if let Some(limit) = classify_failure(&output.stdout, &output.stderr, resource) {
                 return Err(StatusError::RateLimited(limit));
             }
-            return Err(StatusError::Message(
-                output
-                    .require_success(&self.gh)
-                    .unwrap_err()
-                    .reported_detail(),
-            ));
+            let failure = output.require_success(&self.gh).unwrap_err();
+            return Err(StatusError::Message(reported(&failure.reported_detail())));
         }
         let body = response_body(&output.stdout);
         let headers = String::from_utf8_lossy(&output.stdout[..output.stdout.len() - body.len()])
@@ -118,9 +117,9 @@ impl<E: ProcessExecutor> StatusService<E> {
                 .filter_map(|error| error["message"].as_str())
                 .collect::<Vec<_>>()
                 .join("; ");
-            return Err(StatusError::Message(format!(
+            return Err(StatusError::Message(reported(&format!(
                 "GitHub GraphQL error: {messages}"
-            )));
+            ))));
         }
         let data = envelope
             .as_object_mut()
@@ -211,6 +210,18 @@ impl StatusError {
     }
 }
 
+/// A failure as this reports and keeps it: its first line, bounded, without
+/// any credential `gh` or GitHub quoted.
+fn reported(detail: &str) -> String {
+    let line = detail.lines().map(str::trim).find(|line| !line.is_empty());
+    let line = line.unwrap_or_default();
+    let bounded = match line.char_indices().nth(FAILURE_DETAIL_LIMIT) {
+        Some((index, _)) => format!("{}\u{2026}", &line[..index]),
+        None => line.to_owned(),
+    };
+    crate::github_failure::without_credentials(&bounded)
+}
+
 fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<RateLimit> {
     let body = response_body(stdout);
     let headers = String::from_utf8_lossy(&stdout[..stdout.len() - body.len()]);
@@ -268,6 +279,9 @@ fn gh_command(gh: &Path) -> CommandSpec {
         .env("NO_COLOR", "1")
         .env("GH_SPINNER_DISABLED", "1")
         .env("CAGENTS_GH_NONBLOCKING", "1")
+        // Its traces would come before the reason on stderr.
+        .env_remove("GH_DEBUG")
+        .env_remove("DEBUG")
         .env_remove("GH_FORCE_TTY")
         .env_remove("GH_REPO")
         .env_remove("GH_HOST")
@@ -497,7 +511,8 @@ impl Cached {
             source,
             snapshot: self.snapshot.map(ReportedSnapshot::new),
             limitations,
-            error: self.error,
+            // One an earlier CLI kept may be as gh wrote it.
+            error: self.error.as_deref().map(reported),
             retry_at: (self.next_attempt > now).then_some(self.next_attempt),
             outcome: if failed { "failed" } else { "succeeded" },
         }
@@ -2075,6 +2090,51 @@ mod tests {
         assert!(paused.stale);
         assert!(paused.snapshot.is_none());
         assert_eq!(fixture.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_reported_failure_is_bounded_and_quotes_no_credential() {
+        let failed = |stderr: &str| ProcessOutput {
+            success: false,
+            exit_code: Some(1),
+            signal: None,
+            stdout: vec![],
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let read = |output| {
+            let root = private_tempdir();
+            let service = StatusService::new("gh", Fixture::new(vec![output]));
+            let token = CancellationToken::new();
+            let shown = read_fixture(root.path(), "account", &key(), &service, &token).error;
+            let path = root
+                .path()
+                .join(format!("{}.json", target_name("account", &key())));
+            assert_eq!(load::<Cached>(&path).unwrap().unwrap().error, shown);
+            shown.unwrap()
+        };
+        assert_eq!(
+            read(failed("\ngh: HTTP 502 for gho_secret\nmore")),
+            "gh: HTTP 502 for [redacted]"
+        );
+        let long = read(failed(&"x".repeat(FAILURE_DETAIL_LIMIT + 50)));
+        assert_eq!(long.chars().count(), FAILURE_DETAIL_LIMIT + 1);
+        let mut refused = response(serde_json::Value::Null);
+        refused.stdout = format!(
+            "HTTP/2.0 200 OK\r\n\r\n{}",
+            serde_json::json!({"errors": [{"message": "ghp_secret refused"}]})
+        )
+        .into_bytes();
+        assert_eq!(read(refused), "GitHub GraphQL error: [redacted] refused");
+        let kept = Cached {
+            fetched_at: None,
+            snapshot: None,
+            error: Some("fatal: https://me:secret@example.invalid/a".into()),
+            next_attempt: 0,
+        };
+        assert_eq!(
+            kept.report(&key(), "cache", now()).error.unwrap(),
+            "fatal: https://[redacted]@example.invalid/a"
+        );
     }
 
     #[test]
