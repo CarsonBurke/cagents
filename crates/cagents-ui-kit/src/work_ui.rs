@@ -2243,6 +2243,21 @@ fn resets_later(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether two failures give the same reason, apart from what identifies one
+/// request, such as the ID or the time GitHub names in an error, or the port
+/// a connection used.
+fn same_reason(a: &str, b: &str) -> bool {
+    fn lasting(reason: &str) -> impl Iterator<Item = &str> {
+        reason.split_whitespace().map(|word| {
+            let identifies = word.len() >= 8
+                && !word.contains('/')
+                && word.contains(|c: char| c.is_ascii_digit());
+            if identifies { "" } else { word }
+        })
+    }
+    a == b || lasting(a).eq(lasting(b))
+}
+
 /// What the board could not read about the projects in `scope`, one entry
 /// per reason, those affecting the most projects first. A forge reason
 /// shared by projects GitHub answered before and projects it never has is
@@ -2255,7 +2270,7 @@ fn problems<'a>(board: &'a Board, scope: Option<&std::path::Path>) -> Vec<Proble
         let same = |problem: &&mut Problem<'a>| {
             let reason_matches = match (reset, rate_limit_reset(problem.reason)) {
                 (Some(_), Some(_)) => true,
-                _ => problem.reason == reason,
+                _ => same_reason(problem.reason, reason),
             };
             reason_matches && (problem.kind == kind || (problem.kind.forge() && kind.forge()))
         };
@@ -2658,6 +2673,23 @@ mod tests {
             .into_iter()
             .map(|(text, _)| text)
             .collect()
+    }
+
+    #[test]
+    fn one_outage_s_request_details_do_not_make_it_many_problems() {
+        assert!(same_reason(
+            "gh: Something went wrong. Include `A1B2:3C4D:5E6F` when reporting this issue.",
+            "gh: Something went wrong. Include `F9E8:7D6C:5B4A` when reporting this issue.",
+        ));
+        assert!(same_reason(
+            "read tcp 10.0.0.2:54321->140.82.112.6:443: connection reset by peer",
+            "read tcp 10.0.0.2:54399->140.82.112.6:443: connection reset by peer",
+        ));
+        assert!(!same_reason("gh: HTTP 502", "gh: HTTP 404"));
+        assert!(!same_reason(
+            "Could not resolve to a Repository with the name 'me/one12345'.",
+            "Could not resolve to a Repository with the name 'me/two12345'.",
+        ));
     }
 
     #[test]

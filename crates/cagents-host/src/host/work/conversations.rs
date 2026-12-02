@@ -134,7 +134,7 @@ impl State {
     }
 
     fn failed(&mut self, error: &GitHubError) {
-        self.forge_error = Some(error.to_string());
+        self.forge_error = Some(error.reported_detail());
         self.failures = self.failures.saturating_add(1);
         self.failed = Some(Instant::now());
     }
