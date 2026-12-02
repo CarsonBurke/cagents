@@ -180,8 +180,14 @@ class OfflineReviewCache(unittest.TestCase):
             discussion = json.loads(self.graphql(query).stdout.split("\n\n", 1)[1])
             connection = discussion["data"]["repository"]["pullRequest"][section]
             self.assertEqual(connection["pageInfo"], {"hasNextPage": False, "endCursor": None})
-            self.assertEqual([node["id"] for node in connection["nodes"]],
-                             ["IC_fixture57"] if section == "comments" else [])
+            if section == "reviewThreads":
+                thread, = connection["nodes"]
+                self.assertEqual((thread["id"], thread["path"], thread["line"]),
+                                 ("PRRT_fixture57", "src/cache.rs", None))
+                comment, = thread["comments"]["nodes"]
+                self.assertEqual(comment["id"], "PRRC_fixture57")
+            else:
+                self.assertEqual(connection["nodes"], [])
 
         for name, remote_ref, oid in (("head", "refs/pull/57/head", printed["head"]),
                                       ("base", "refs/heads/main", printed["base"])):
@@ -196,7 +202,7 @@ class OfflineReviewCache(unittest.TestCase):
         self.helper("--live")
         error = self.fixture / "home" / ".config" / "fixture-forge-discussion-error"
         error.write_text("gh: Could not resolve host: api.github.com\n")
-        query = "query($number:Int!){pullRequest(number:$number){comments(first:50,after:$cursor){nodes{id}}}}"
+        query = "query($number:Int!){pullRequest(number:$number){reviewThreads(first:50,after:$cursor){nodes{id}}}}"
         output = self.graphql(query, check=False)
         self.assertEqual(output.returncode, 1)
         self.assertEqual(output.stderr, error.read_text())

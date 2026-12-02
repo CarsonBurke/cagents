@@ -2046,31 +2046,23 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn discussion_load_reports_the_redacted_github_error_detail() {
-        use crate::github::GitHubService;
-        use crate::repository::{CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput};
+        use crate::process::ProcessOutput;
         use cosmic::iced::futures::StreamExt;
 
-        struct FailingGitHub;
-
-        impl ProcessExecutor for FailingGitHub {
-            fn execute(
-                &self,
-                _command: &CommandSpec,
-                _cancellation: &CancellationToken,
-            ) -> Result<ProcessOutput, ProcessFailure> {
-                Ok(ProcessOutput {
-                    exit_code: Some(1),
-                    signal: None,
-                    success: false,
-                    stdout: vec![],
-                    stderr: b"gh: Could not resolve host: api.github.com (gho_fixturecredential)\nextra detail\n"
-                        .to_vec(),
-                })
-            }
+        let failure = ProcessOutput {
+            exit_code: Some(1),
+            signal: None,
+            success: false,
+            stdout: vec![],
+            stderr: b"gh: Could not resolve host: api.github.com (gho_fixturecredential)\nextra detail\n"
+                .to_vec(),
         }
-
+        .require_success(Path::new("gh"))
+        .unwrap_err();
+        let api = ScriptedApi::new();
+        *api.conversation_error.lock().unwrap() = Some(failure.into());
         let mut state = ready();
-        state.api = Arc::new(GitHubService::new("gh", Arc::new(FailingGitHub)));
+        state.api = Arc::new(api);
         let mut stream = iced::runtime::task::into_stream(state.load_discussion()).unwrap();
         let Some(iced::runtime::Action::Output(action)) = stream.next().await else {
             panic!("discussion load must produce an action");

@@ -14,8 +14,8 @@
 #       those whose url is under https://github.com/OWNER/NAME/pull/, in file
 #       order. An optional fixtureReviewRequests counts the times the viewer
 #       was asked to review it. A fixtureReviewFiles array enables that PR's
-#       review context, file and discussion reads. fixtureReviewComments
-#       supplies the top-level discussion comments, when present.
+#       review context, file and discussion reads. fixtureReviewThreads
+#       supplies the review threads, when present.
 #   home/.config/fixture-forge-canonical-repository  The canonical OWNER/NAME
 #       to return for case-insensitive matches in repo view.
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
@@ -416,12 +416,12 @@ review_read() {
             | connection(.[$offset:$offset + 100];
                 if length > $offset + 100 then ($offset + 100 | tostring) else null end);
         (if $section == "context" then
-            del(.fixtureReviewFiles, .fixtureReviewComments) + {viewerDidAuthor: (.author.login == $login),
+            del(.fixtureReviewFiles, .fixtureReviewThreads) + {viewerDidAuthor: (.author.login == $login),
                 reviews: connection([]; null), files: files}
          elif $section == "files" then
             {files: files}
-         elif $section == "comments" then
-            {comments: connection(.fixtureReviewComments // []; null)}
+         elif $section == "reviewThreads" then
+            {reviewThreads: connection(.fixtureReviewThreads // []; null)}
          else
             {($section): connection([]; null)}
          end) as $pr

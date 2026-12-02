@@ -3687,6 +3687,7 @@ pub struct ScriptedApi {
     pub viewed: std::sync::Mutex<Vec<(String, bool)>>,
     pub viewed_outcome: std::sync::Mutex<ReviewMutationOutcome<()>>,
     pub conversation: std::sync::Mutex<crate::github::PullRequestConversation>,
+    conversation_error: std::sync::Mutex<Option<crate::github::GitHubError>>,
     pub submitted: std::sync::Mutex<Vec<crate::github::SubmitReviewRequest>>,
     pub context: std::sync::Mutex<Option<ReviewContext>>,
     pub context_calls: std::sync::atomic::AtomicUsize,
@@ -3706,6 +3707,7 @@ impl ScriptedApi {
             viewed: std::sync::Mutex::new(Vec::new()),
             viewed_outcome: std::sync::Mutex::new(ReviewMutationOutcome::Applied(())),
             conversation: std::sync::Mutex::new(Default::default()),
+            conversation_error: Default::default(),
             submitted: std::sync::Mutex::new(Vec::new()),
             context: Default::default(),
             context_calls: Default::default(),
@@ -3813,6 +3815,9 @@ impl GitHubReviewApi for ScriptedApi {
         _key: &PullRequestKey,
         _cancellation: &CancellationToken,
     ) -> Result<crate::github::PullRequestConversation, crate::github::GitHubError> {
+        if let Some(error) = self.conversation_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(self.conversation.lock().unwrap().clone())
     }
 
