@@ -9,6 +9,7 @@
 use std::{fs::File, io, os::fd::BorrowedFd};
 
 use super::{CommandStop, CommandStopReporter, Killer};
+use crate::daemon::{PinnedProcess, holder_registry::Process};
 
 /// A provider's OOM selection unit, which this system never gives: no value
 /// exists, so each method is unreachable.
@@ -17,8 +18,8 @@ pub enum ProviderScope {}
 impl ProviderScope {
     pub fn keep_commands_apart(
         &mut self,
-        _root: u32,
-        _kept: Vec<u32>,
+        _root: &PinnedProcess,
+        _kept: &[Process],
         _reporter: CommandStopReporter,
     ) -> io::Result<()> {
         match *self {}
