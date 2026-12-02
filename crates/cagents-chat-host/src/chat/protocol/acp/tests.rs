@@ -4868,9 +4868,7 @@ fn agy_questions(session: &str) -> Value {
                          "description": "Optional free-form answer to: Which platforms to target?"}}}}})
 }
 
-/// Starts a turn in which Antigravity calls `ask_question` and asks its
-/// questions, and returns the question card.
-fn asked(acp: &mut Acp, session: &str) -> (Step, Request) {
+fn start_question_call(acp: &mut Acp, session: &str) {
     prompt(acp, "ask me");
     acp.receive(update(
         session,
@@ -4879,9 +4877,37 @@ fn asked(acp: &mut Acp, session: &str) -> (Step, Request) {
             "rawInput": {"questions": [{"question": "Which color should the logo use?"}]}}),
     ))
     .unwrap();
+}
+
+/// Starts a turn in which Antigravity calls `ask_question` and asks its
+/// questions, and returns the question card.
+fn asked(acp: &mut Acp, session: &str) -> (Step, Request) {
+    start_question_call(acp, session);
     let step = acp.receive(agy_questions(session)).unwrap();
     let request = request(&step);
     (step, request)
+}
+
+#[test]
+fn a_question_arriving_after_stop_is_cancelled_and_recorded_on_its_call() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    start_question_call(&mut acp, &session);
+    acp.command(Command::Interrupt).unwrap();
+
+    let step = acp.receive(agy_questions(&session)).unwrap();
+
+    assert_eq!(
+        only_write(&step),
+        &json!({"jsonrpc": "2.0", "id": "1", "result": {"action": "cancel"}})
+    );
+    assert!(matches!(
+        step.events.as_slice(),
+        [Event::Item(item)]
+            if item.id == "tool:call_ask"
+                && matches!(&item.content, ItemContent::Tool { output, .. }
+                    if output == "Which color should the logo use?\nStopped before it was answered\n\nWhich platforms to target?\nStopped before it was answered")
+    ));
 }
 
 #[test]
