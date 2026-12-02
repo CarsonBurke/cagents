@@ -609,6 +609,60 @@ impl Cache {
         }
     }
 
+    /// Retains quota after a scheduled read failed. The independent session
+    /// can still advance plan and model information under the probe lock.
+    pub(crate) fn retain_antigravity_quota(
+        &self,
+        key: &str,
+        observed_at: u64,
+        plan: Option<String>,
+        catalog: Option<CatalogObservation>,
+    ) -> bool {
+        let has_quota = |entry: &Entry, now: u64| {
+            entry.snapshot.observed_at <= now.saturating_add(CLOCK_SLACK)
+                && !entry.snapshot.windows.is_empty()
+        };
+        let mut retained = None;
+        let result = self.publish(|document, now| {
+            let entry = document
+                .entries
+                .get_mut(key)
+                .filter(|entry| has_quota(entry, now));
+            retained = Some(entry.is_some());
+            let Some(entry) = entry else {
+                return false;
+            };
+            let mut changed = false;
+            if let Some(plan) = plan
+                && entry.snapshot.observed_at <= observed_at
+            {
+                changed = entry.snapshot.plan_display_name.as_ref() != Some(&plan);
+                entry.snapshot.plan_display_name = Some(plan.clone());
+                if let Some(identity) = &mut entry.identity {
+                    changed |= identity.plan.as_ref() != Some(&plan);
+                    identity.plan = Some(plan);
+                }
+            }
+            if let Some(catalog) = catalog.clone() {
+                changed |= document.record_catalog(Provider::Antigravity, catalog, now);
+            }
+            changed
+        });
+        let retained = retained.unwrap_or_else(|| {
+            let now = crate::chat::now_ms().unwrap_or_default();
+            self.load(now)
+                .get(key)
+                .is_some_and(|entry| has_quota(entry, now))
+        });
+        if retained
+            && result.is_err()
+            && let Some(catalog) = catalog
+        {
+            let _ = self.store_catalog(Provider::Antigravity, catalog);
+        }
+        retained
+    }
+
     /// The entry for `key`, if it was observed less than `within` before
     /// `now` with these same inputs: `fingerprint` describes everything its
     /// answer depends on that can change on this machine, so it still
