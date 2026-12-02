@@ -15,6 +15,19 @@ use std::{
 #[cfg(feature = "ui")]
 const CLAUDE_HISTORY_BYTES: u64 = 8 * 1024 * 1024;
 
+#[cfg(feature = "ui")]
+pub(super) fn open_native_history(launch: &crate::chat::Launch) -> Option<(File, u64)> {
+    let path = crate::agent::native_history_path(launch)?;
+    crate::secure_file::reject_symlink_components(&path).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    metadata.is_file().then(|| (file, metadata.len()))
+}
+
 /// Codex names turns directly. Claude names its root user input, which is
 /// stable across the live stream and a reload of the provider's transcript.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,23 +132,13 @@ impl ResumePoint {
     }
 
     fn read_history(&self, launch: &crate::chat::Launch) -> Option<bool> {
-        let path = crate::agent::native_history_path(launch)?;
-        crate::secure_file::reject_symlink_components(&path).ok()?;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() {
-            return None;
-        }
+        let (file, len) = open_native_history(launch)?;
         match self.provider {
             Provider::Claude => {
-                let history = file.take(metadata.len().min(CLAUDE_HISTORY_BYTES));
+                let history = file.take(len.min(CLAUDE_HISTORY_BYTES));
                 self.claude_history_advanced(BufReader::new(history))
             }
-            Provider::Codex => self.codex_history_advanced(&file, metadata.len()),
+            Provider::Codex => self.codex_history_advanced(&file, len),
             _ => None,
         }
     }

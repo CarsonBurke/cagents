@@ -451,6 +451,7 @@ pub enum Action {
     AccountPicker(Target, bool),
     /// Takes the next step of sending a draft's first message.
     DispatchQueued(Target),
+    RestoredPromptHistory(Target, uuid::Uuid, bool),
     /// Takes back a draft's first message before its conversation has it,
     /// so the draft can be edited or moved again.
     CancelQueued(Target),
@@ -1105,6 +1106,7 @@ impl Action {
             Self::DraftPermissionResolved(..) => "DraftPermissionResolved",
             Self::AccountPicker(..) => "AccountPicker",
             Self::DispatchQueued(..) => "DispatchQueued",
+            Self::RestoredPromptHistory(..) => "RestoredPromptHistory",
             Self::CancelQueued(..) => "CancelQueued",
             Self::RetryRefusedView(..) => "RetryRefusedView",
             Self::Switch(..) => "Switch",
@@ -1379,6 +1381,7 @@ impl Action {
                 | Self::ChatCloseAcknowledgementsFinished { .. }
                 | Self::RetryChatCloseAcknowledgements
                 | Self::DispatchQueued(..)
+                | Self::RestoredPromptHistory(..)
                 | Self::ClearCopied(..)
                 | Self::DisarmInterrupt(..)
                 | Self::Files(..)
@@ -4035,8 +4038,7 @@ pub(super) struct Runtime {
     /// Whether a confirmed update holds this conversation's new turns, as
     /// the update's latest state said, so its queue says why it waits.
     pub(super) update_holds: bool,
-    /// How long restored prompts have waited for the conversation's latest
-    /// messages, to tell whether it already has them.
+    /// The outstanding check for whether this conversation has restored prompts.
     restored_wait: Option<update_held::RestoredWait>,
     resume_guards: Vec<ResumeGuard>,
     /// The place of the next thing the reader writes: a held follow-up's ID,
@@ -14624,7 +14626,10 @@ impl Cagents {
                     return self.dispatch_queued(target);
                 }
             }
-        } else {
+        } else if matches!(
+            runtime.restored_wait,
+            Some(update_held::RestoredWait::Publication { .. })
+        ) {
             // Restored prompts are only waited for while nothing else
             // holds them: a turn that runs long is no reason to give up.
             runtime.restored_wait = None;
@@ -16023,9 +16028,23 @@ impl Cagents {
                     if let Some(queued) = runtime.queued.as_mut() {
                         queued.rechecking = false;
                     }
-                    if let Some(wait) = runtime.restored_wait.as_mut() {
-                        wait.rechecking = false;
+                    if let Some(update_held::RestoredWait::Publication { rechecking, .. }) =
+                        runtime.restored_wait.as_mut()
+                    {
+                        *rechecking = false;
                     }
+                }
+                return self.dispatch_queued(target);
+            }
+            Action::RestoredPromptHistory(target, id, delivered) => {
+                let Some(dropped) = self
+                    .chat_card_runtime_mut(target)
+                    .and_then(|runtime| runtime.accept_restored_history(id, delivered))
+                else {
+                    return Task::none();
+                };
+                if dropped {
+                    self.persist();
                 }
                 return self.dispatch_queued(target);
             }
