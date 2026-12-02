@@ -314,11 +314,14 @@ async fn run_reading(
     if reuse == Reuse::Reading
         && let Some(error) = quota_error.filter(|error| error.retryable())
         && let (Some(cache), Some(key)) = (cache.clone(), key.clone())
-        && let Outcome::Answered { catalog, .. } = &outcome
+        && let Outcome::Answered {
+            snapshot, catalog, ..
+        } = &outcome
     {
+        let (observed_at, plan) = (snapshot.observed_at, snapshot.plan_display_name.clone());
         let catalog = catalog.clone();
         if tokio::task::spawn_blocking(move || {
-            keep_earlier_antigravity_quota(&cache, &key, catalog)
+            cache.retain_antigravity_quota(&key, observed_at, plan, catalog)
         })
         .await
         .unwrap_or_default()
@@ -354,26 +357,6 @@ async fn run_reading(
         .await;
     }
     outcome
-}
-
-/// Preserve earlier quota through a scheduled read failure and still publish
-/// the model list that the independent session handshake returned.
-fn keep_earlier_antigravity_quota(
-    cache: &Cache,
-    key: &str,
-    catalog: Option<CatalogObservation>,
-) -> bool {
-    if !cache
-        .load(now_ms())
-        .get(key)
-        .is_some_and(|entry| !entry.snapshot.windows.is_empty())
-    {
-        return false;
-    }
-    if let Some(catalog) = catalog {
-        let _ = cache.store_catalog(Provider::Antigravity, catalog);
-    }
-    true
 }
 
 enum Prepared {
@@ -3742,13 +3725,13 @@ PATH=/fixture/bin eval "$3"
     }
 
     #[test]
-    fn a_failed_quota_read_keeps_the_earlier_figures_and_publishes_the_new_catalog() {
+    fn a_failed_quota_read_keeps_earlier_figures_and_publishes_the_new_plan_and_catalog() {
         let directory = tempfile::tempdir().unwrap();
         let cache = Cache::at(directory.path().join("cache"));
         let key = "agy:fixture";
         let now = now_ms();
         let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
-        assert!(!keep_earlier_antigravity_quota(&cache, key, None));
+        assert!(!cache.retain_antigravity_quota(key, now, None, None));
         snapshot.windows.push(crate::account::UsageWindow {
             key: "agy:Gemini Models:gemini-5h".into(),
             kind: crate::account::WindowKind::Scoped,
@@ -3758,12 +3741,14 @@ PATH=/fixture/bin eval "$3"
             span_secs: Some(18_000),
             binding: false,
         });
-        let entry = Entry {
-            identity: None,
+        let mut entry = Entry {
+            identity: Some(Identity::default()),
             snapshot,
             inventory_observed_at: Some(now),
         };
-        cache.store(key, entry.clone()).unwrap();
+        cache
+            .store_observed(key, entry.clone(), Some("fixture".into()))
+            .unwrap();
         let catalog = Catalog {
             models: vec![Model {
                 id: "gemini-fixture".into(),
@@ -3774,12 +3759,16 @@ PATH=/fixture/bin eval "$3"
             default_model: None,
             reasoning_defaults: Default::default(),
         };
-        assert!(keep_earlier_antigravity_quota(
-            &cache,
+        assert!(cache.retain_antigravity_quota(
             key,
+            now + 1,
+            Some("Fixture Plan".into()),
             Some(catalog.clone().into())
         ));
+        entry.snapshot.plan_display_name = Some("Fixture Plan".into());
+        entry.identity.as_mut().unwrap().plan = Some("Fixture Plan".into());
         assert_eq!(cache.load(now).get(key), Some(&entry));
+        assert_eq!(cache.unchanged(key, "fixture", now + 1, 2), Some(entry));
         assert_eq!(
             cache.catalogs(now).get(&Provider::Antigravity),
             Some(&catalog)
