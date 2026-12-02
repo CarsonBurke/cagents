@@ -190,6 +190,7 @@ fn selected_account_home_for_start(source: &Session) -> Result<LaunchAccountScop
     LaunchAccountScope::resolve_for_start(
         Provider::Claude,
         &launch.recipe.working_directory,
+        &launch.recipe.arguments,
         |name| {
             launch
                 .recipe

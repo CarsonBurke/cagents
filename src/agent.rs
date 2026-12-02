@@ -712,6 +712,11 @@ impl Provider {
     /// Relative environment paths are interpreted by the child in its own cwd,
     /// never in the cwd of the UI or daemon reading its history.
     pub fn session_root(self, launch: &LaunchRecipe) -> Option<PathBuf> {
+        if self == Self::Antigravity
+            && let Some(home) = antigravity::selected_home(&launch.arguments).ok()?
+        {
+            return Some(home.join("antigravity-cli"));
+        }
         let home = launch
             .working_directory
             .join(launch.environment.get("HOME")?);
