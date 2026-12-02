@@ -447,10 +447,19 @@ pub enum HeldStop {
 
 /// When an adapter's local metadata can be read again, independently of
 /// provider messages on the transport.
-pub enum MetadataWake<'a> {
-    Changed(std::os::fd::BorrowedFd<'a>),
-    RetryAt(std::time::Instant),
-    ChangedOrRetryAt(std::os::fd::BorrowedFd<'a>, std::time::Instant),
+#[derive(Default)]
+pub struct MetadataWake<'a> {
+    pub watches: [Option<std::os::fd::BorrowedFd<'a>>; 2],
+    pub retry_at: Option<std::time::Instant>,
+}
+
+impl MetadataWake<'_> {
+    pub fn retry(at: std::time::Instant) -> Self {
+        Self {
+            retry_at: Some(at),
+            ..Self::default()
+        }
+    }
 }
 
 /// An adapter is confined to one daemon worker. No UI state, subprocesses,

@@ -20,7 +20,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom},
-    os::fd::AsFd as _,
+    os::fd::AsFd,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -58,6 +58,7 @@ const MAX_DOCUMENT: u64 = ATTACHMENTS.max_file_bytes.unwrap();
 const MAX_PAYLOAD: usize = 30 * 1024 * 1024;
 const HISTORY_PAGE: u64 = 4 * 1024 * 1024;
 const TRANSCRIPT_WRITE_GRACE: Duration = Duration::from_secs(5);
+const TRANSCRIPT_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How much of each recorded background task's summary a restored history
 /// keeps; a summary quotes a command that has no description.
 const RECORDED_SUMMARY_BYTES: usize = 4 * 1024;
@@ -5027,7 +5028,7 @@ impl Adapter for Claude {
         if let Some(held) = &self.held_stop_notice
             && !held.shown
         {
-            return Some(super::MetadataWake::RetryAt(
+            return Some(super::MetadataWake::retry(
                 held.since + HELD_STOP_NOTICE_WAIT,
             ));
         }
@@ -5036,7 +5037,7 @@ impl Adapter for Claude {
         if self.busy {
             return None;
         }
-        let title = self
+        let mut title = self
             .titles
             .as_ref()
             .and_then(|titles| titles.metadata_wake());
@@ -5047,25 +5048,11 @@ impl Adapter for Claude {
                 .is_none_or(|id| id == &history.session_id)
             && let Some(tail) = &history.tail
         {
-            use super::MetadataWake;
-            return match title {
-                Some(MetadataWake::Changed(watch))
-                    if tail.watch.is_none()
-                        || !self
-                            .titles
-                            .as_ref()
-                            .is_some_and(|titles| titles.watches(&history.file)) =>
-                {
-                    let retry = tail
-                        .retry_at
-                        .map_or(tail.fallback_at, |at| at.min(tail.fallback_at));
-                    Some(MetadataWake::ChangedOrRetryAt(watch, retry))
-                }
-                // On the same inode, preserve the tail watch installed
-                // before the title watcher existed.
-                Some(MetadataWake::RetryAt(at)) => tail.metadata_wake(Some(at)),
-                _ => tail.metadata_wake(None),
-            };
+            // The path may name a new title inode while the old writer
+            // still holds the incomplete transcript open.
+            let wake = title.get_or_insert_with(Default::default);
+            wake.watches[1] = tail.watch.as_ref().map(AsFd::as_fd);
+            wake.retry_at = wake.retry_at.into_iter().chain(tail.retry_at).min();
         }
         title
     }
@@ -5078,6 +5065,9 @@ impl Adapter for Claude {
             let mut step = Step::default();
             self.show_held_stop_notice(&mut step);
             return Some(step);
+        }
+        if self.busy {
+            return None;
         }
         // Re-arm the watches before reading any bytes that could race them.
         let title = self.session_id.as_ref().and_then(|id| {
@@ -10224,7 +10214,7 @@ struct PendingTail {
     visible: bool,
     shown: bool,
     retry_at: Option<Instant>,
-    fallback_at: Instant,
+    retry_delay: Duration,
     watch: Option<FileWatch>,
 }
 
@@ -10232,18 +10222,11 @@ impl PendingTail {
     fn arm(&mut self, file: &File) {
         self.watch = None;
         self.watch = FileWatches::shared().and_then(|watches| watches.watch(file));
-        self.fallback_at = Instant::now() + TRANSCRIPT_WRITE_GRACE;
-        self.retry_at = self.watch.is_none().then_some(self.fallback_at);
     }
 
-    fn metadata_wake(&self, other_retry: Option<Instant>) -> Option<super::MetadataWake<'_>> {
-        use super::MetadataWake;
-        let retry = self.retry_at.into_iter().chain(other_retry).min();
-        match (self.watch.as_ref(), retry) {
-            (Some(watch), Some(at)) => Some(MetadataWake::ChangedOrRetryAt(watch.as_fd(), at)),
-            (Some(watch), None) => Some(MetadataWake::Changed(watch.as_fd())),
-            (None, at) => at.map(MetadataWake::RetryAt),
-        }
+    fn retry_with_backoff(&mut self) {
+        self.retry_at = Some(Instant::now() + self.retry_delay);
+        self.retry_delay = (self.retry_delay * 2).min(TRANSCRIPT_RETRY_MAX);
     }
 
     fn item(&self) -> Item {
@@ -11352,7 +11335,7 @@ impl History {
                 visible,
                 shown: false,
                 retry_at: None,
-                fallback_at: Instant::now(),
+                retry_delay: TRANSCRIPT_WRITE_GRACE,
                 watch: None,
             };
             // Watch before sampling the end, so an append after the sample
@@ -11363,6 +11346,9 @@ impl History {
                 tail.retry_at = Some(now);
             } else if old_unterminated_tail(&file, end, read_started) {
                 tail.shown = visible;
+                if tail.watch.is_none() {
+                    tail.retry_with_backoff();
+                }
             } else {
                 tail.retry_at = Some(now + TRANSCRIPT_WRITE_GRACE);
             }
@@ -11767,6 +11753,7 @@ impl History {
         let unavailable = |error: std::io::Error| SetupError::Unavailable(error.to_string());
         // Re-arm before reading so a write racing this check wakes us again.
         tail.arm(&self.file);
+        let retry_at = tail.retry_at.take();
         let read_started = SystemTime::now();
         let len = self.file.metadata().map_err(unavailable)?.len();
         let mut line = Vec::new();
@@ -11791,6 +11778,7 @@ impl History {
         if recovered_at.is_none() && len > tail.at {
             if !line.is_empty() {
                 tail.end = tail.at + line.len() as u64;
+                tail.retry_delay = TRANSCRIPT_WRITE_GRACE;
             }
             let damaged = line.len() > MAX_PAYLOAD || line.last() == Some(&b'\n');
             if tail.visible
@@ -11803,7 +11791,18 @@ impl History {
             if damaged {
                 self.tail = None;
             } else if tail.visible && !tail.shown {
-                tail.retry_at = Some(Instant::now() + TRANSCRIPT_WRITE_GRACE);
+                let now = Instant::now();
+                tail.retry_at = Some(
+                    retry_at
+                        .filter(|at| line.is_empty() && *at > now)
+                        .unwrap_or(now + TRANSCRIPT_WRITE_GRACE),
+                );
+            } else if tail.watch.is_none() {
+                if let Some(at) = retry_at.filter(|at| *at > Instant::now()) {
+                    tail.retry_at = Some(at);
+                } else {
+                    tail.retry_with_backoff();
+                }
             }
             return Ok(None);
         }
@@ -12081,30 +12080,38 @@ impl Claude {
             items: Vec::new(),
         };
         match history.refresh_tail(self.saved_root.as_deref(), &mut step, &mut append) {
-            Ok(Some(record)) => match self.replay_history_page(&[record]) {
-                Ok(replay) => {
-                    for event in replay.events {
-                        match event {
-                            Event::Item(item) => append.items.push(item),
-                            event => step.events.push(event),
+            // A complete live envelope has already supplied this carrier.
+            // Its block offsets and settled state take precedence.
+            Ok(Some(record))
+                if !self
+                    .carrier_items
+                    .contains_key(string(&record.frame, "uuid")) =>
+            {
+                match self.replay_history_page(&[record]) {
+                    Ok(replay) => {
+                        for event in replay.events {
+                            match event {
+                                Event::Item(item) => append.items.push(item),
+                                event => step.events.push(event),
+                            }
                         }
                     }
+                    Err(error) => {
+                        tracing::warn!(%error, "Cannot replay a completed Claude transcript record")
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "Cannot replay a completed Claude transcript record")
-                }
-            },
+            }
             Err(error) => {
                 if matches!(error, super::SetupError::Unavailable(_)) {
                     if let Some(tail) = history.tail.as_mut() {
-                        tail.retry_at = Some(Instant::now() + TRANSCRIPT_WRITE_GRACE);
+                        tail.retry_with_backoff();
                     }
                 } else {
                     history.tail = None;
                 }
                 tracing::warn!(%error, "Cannot reread a Claude transcript tail");
             }
-            Ok(None) => {}
+            Ok(_) => {}
         }
         if !append.items.is_empty() {
             self.stop_earlier_steps(&mut append.items);

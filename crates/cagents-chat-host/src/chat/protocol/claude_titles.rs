@@ -73,17 +73,9 @@ impl ClaudeTitles {
             .transcript
             .as_ref()
             .and_then(|saved| saved.watch.as_ref());
-        Some(watch.map_or(MetadataWake::RetryAt(retry_at), |watch| {
-            MetadataWake::Changed(watch.as_fd())
-        }))
-    }
-
-    pub(super) fn watches(&self, file: &File) -> bool {
-        self.transcript.as_ref().is_some_and(|saved| {
-            saved.watch.is_some()
-                && file.metadata().is_ok_and(|metadata| {
-                    metadata.dev() == saved.device && metadata.ino() == saved.inode
-                })
+        Some(MetadataWake {
+            watches: [watch.map(AsFd::as_fd), None],
+            retry_at: watch.is_none().then_some(retry_at),
         })
     }
 

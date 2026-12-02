@@ -2036,7 +2036,7 @@ fn confirmed_claude_session_observes_saved_names_and_idle_updates() {
         json!({"type":"ai-title","sessionId":id,"aiTitle":"Generated encryption review"})
     )
     .unwrap();
-    let Some(super::super::MetadataWake::Changed(watch)) = adapter.metadata_wake() else {
+    let Some(watch) = adapter.metadata_wake().and_then(|wake| wake.watches[0]) else {
         panic!("confirmed transcript is watched while idle");
     };
     let mut poll = libc::pollfd {
@@ -3537,7 +3537,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
         .events;
     assert!(!transcript_order(&events).iter().any(notice));
     // The adapter asks to be woken when the wait runs out, and not before.
-    let Some(crate::chat::protocol::MetadataWake::RetryAt(at)) = adapter.metadata_wake() else {
+    let Some(at) = adapter.metadata_wake().and_then(|wake| wake.retry_at) else {
         panic!("a held stop must ask to be woken");
     };
     assert!(at > Instant::now() && at <= Instant::now() + HELD_STOP_NOTICE_WAIT);
@@ -3554,7 +3554,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
     assert!(
         adapter
             .metadata_wake()
-            .is_none_or(|wake| !matches!(wake, crate::chat::protocol::MetadataWake::RetryAt(_)))
+            .is_none_or(|wake| wake.retry_at.is_none())
     );
     // The answer comes late, saying the stopped turn took the message in.
     events.extend(
@@ -3739,10 +3739,9 @@ fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone
         events.extend(adapter.receive(gone.clone()).unwrap().events);
         assert!(adapter.held_stop_notice.is_none(), "{gone}");
         assert!(
-            adapter.metadata_wake().is_none_or(|wake| !matches!(
-                wake,
-                crate::chat::protocol::MetadataWake::RetryAt(_)
-            )),
+            adapter
+                .metadata_wake()
+                .is_none_or(|wake| wake.retry_at.is_none()),
             "{gone}"
         );
         for frame in [
@@ -14745,94 +14744,12 @@ fn a_paused_transcript_writer_can_finish_the_last_record_in_an_open_reader() {
 }
 
 fn check_paused_writer(old: bool, finishes_during_open: bool) {
-    use super::super::MetadataWake;
-    use std::os::fd::AsRawFd as _;
-
-    let wait_for_change = |reader: &dyn Adapter| {
-        let Some(MetadataWake::Changed(watch) | MetadataWake::ChangedOrRetryAt(watch, _)) =
-            reader.metadata_wake()
-        else {
-            panic!("the reader must watch its incomplete record");
-        };
-        let mut poll = libc::pollfd {
-            fd: watch.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: poll borrows the live watch for this call.
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 500) }, 1);
-    };
-
-    let id = "00000000-0000-4000-8000-000000000001";
-    let fixture = tempfile::tempdir().unwrap();
-    let cwd = fixture.path().canonicalize().unwrap();
-    let config = cwd.join("claude-config");
-    let encoded: String = cwd
-        .to_str()
-        .unwrap()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let project = config.join("projects").join(encoded);
-    std::fs::create_dir_all(&project).unwrap();
-    let transcript = project.join(format!("{id}.jsonl"));
-    let mut writer = File::options()
-        .create_new(true)
-        .append(true)
-        .open(&transcript)
-        .unwrap();
-    let block = |uuid, parent, text| {
-        format!(
-            r#"{{"parentUuid":{},"isSidechain":false,"timestamp":"2026-12-01T10:00:00Z","message":{{"id":"reply","role":"assistant","content":[{{"type":"text","text":{}}}]}},"type":"assistant","uuid":{},"sessionId":{}}}"#,
-            json!(parent),
-            json!(text),
-            json!(uuid),
-            json!(id)
-        )
-    };
-    let answer = block("last", "first-block", "Answer in full");
-    // The text block is complete JSON, but the outer record is still open.
-    let prefix = &answer[..answer.find("}]").unwrap() + 1];
-    writeln!(
-        writer,
-        "{}",
-        claude_line("before", None, "user", "", "Question")
-    )
-    .unwrap();
-    writeln!(
-        writer,
-        "{}",
-        block("first-block", "before", "Opening block")
-    )
-    .unwrap();
-    write!(writer, "{prefix}").unwrap();
-    // Keep this writer open on the same inode and age its incomplete write.
-    if old {
-        writer
-            .set_modified(SystemTime::now() - Duration::from_secs(6))
-            .unwrap();
-    }
-    let launch = Launch {
-        provider: Provider::Claude,
-        session_id: Some(id.into()),
-        recipe: crate::model::LaunchRecipe {
-            program: "claude".into(),
-            arguments: Vec::new(),
-            working_directory: cwd,
-            environment: [("CLAUDE_CONFIG_DIR".into(), config.to_str().unwrap().into())].into(),
-            unset_environment: Default::default(),
-        },
-        draft_model: None,
-    };
-    let open = || create_history_for_start(&launch).unwrap().1;
-
-    let mut reader = open();
-    let finish = |writer: &mut File| writeln!(writer, "{}", &answer[prefix.len()..]).unwrap();
+    let mut fixture = PausedTranscript::new(old);
+    let mut reader = create_history_for_start(&fixture.launch).unwrap().1;
     if finishes_during_open {
-        finish(&mut writer);
-        // Deliver the change before initialize installs the separate title
-        // watch, so only the existing tail watch sees this append.
-        wait_for_change(reader.as_ref());
+        fixture.finish();
+        // Deliver the change before initialize installs the title watch.
+        wait_for_transcript_change(reader.as_ref(), 1);
     }
     let mut resident = HistoryHarness::default();
     resident.apply_step(reader.initialize().unwrap());
@@ -14845,21 +14762,246 @@ fn check_paused_writer(old: bool, finishes_during_open: bool) {
     );
 
     if !finishes_during_open {
-        finish(&mut writer);
+        fixture.finish();
     }
-    wait_for_change(reader.as_ref());
+    wait_for_transcript_change(reader.as_ref(), 1);
     resident.apply_step(reader.refresh_metadata().unwrap());
 
     let mut reopened = HistoryHarness::default();
-    reopened.apply_step(open().initialize().unwrap());
+    let mut fresh = create_history_for_start(&fixture.launch).unwrap().1;
+    reopened.apply_step(fresh.initialize().unwrap());
     let items = resident.items();
     assert_eq!(items, reopened.items());
+    assert_completed_tail(&items);
+    assert!(reader.refresh_metadata().is_none());
+}
+
+fn wait_for_transcript_change(reader: &dyn Adapter, watch: usize) {
+    use std::os::fd::AsRawFd as _;
+
+    let watch = reader.metadata_wake().unwrap().watches[watch]
+        .expect("the reader must watch its transcript");
+    let mut poll = libc::pollfd {
+        fd: watch.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll borrows the live watch for this call.
+    assert_eq!(unsafe { libc::poll(&mut poll, 1, 1000) }, 1);
+}
+
+struct PausedTranscript {
+    _directory: tempfile::TempDir,
+    launch: Launch,
+    path: PathBuf,
+    writer: File,
+    answer: String,
+    split: usize,
+}
+
+impl PausedTranscript {
+    fn new(old: bool) -> Self {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let config = cwd.join("claude-config");
+        let encoded: String = cwd
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let project = config.join("projects").join(encoded);
+        std::fs::create_dir_all(&project).unwrap();
+        let transcript = project.join(format!("{id}.jsonl"));
+        let mut writer = File::options()
+            .create_new(true)
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        let block = |uuid, parent, text| {
+            format!(
+                r#"{{"parentUuid":{},"isSidechain":false,"timestamp":"2026-12-01T10:00:00Z","message":{{"id":"reply","role":"assistant","content":[{{"type":"text","text":{}}}]}},"type":"assistant","uuid":{},"sessionId":{}}}"#,
+                json!(parent),
+                json!(text),
+                json!(uuid),
+                json!(id)
+            )
+        };
+        let answer = block("last", "first-block", "Answer in full");
+        // The text block is complete JSON, but the outer record is still open.
+        let prefix = &answer[..answer.find("}]").unwrap() + 1];
+        writeln!(
+            writer,
+            "{}",
+            claude_line("before", None, "user", "", "Question")
+        )
+        .unwrap();
+        writeln!(
+            writer,
+            "{}",
+            block("first-block", "before", "Opening block")
+        )
+        .unwrap();
+        write!(writer, "{prefix}").unwrap();
+        // Keep this writer open on the same inode and age its incomplete write.
+        if old {
+            writer
+                .set_modified(SystemTime::now() - Duration::from_secs(6))
+                .unwrap();
+        }
+        let launch = Launch {
+            provider: Provider::Claude,
+            session_id: Some(id.into()),
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: cwd,
+                environment: [("CLAUDE_CONFIG_DIR".into(), config.to_str().unwrap().into())].into(),
+                unset_environment: Default::default(),
+            },
+            draft_model: None,
+        };
+        let split = prefix.len();
+        Self {
+            _directory: fixture,
+            launch,
+            path: transcript,
+            writer,
+            answer,
+            split,
+        }
+    }
+
+    fn finish(&mut self) {
+        writeln!(self.writer, "{}", &self.answer[self.split..]).unwrap();
+    }
+
+    fn live_reader(&self) -> (Box<dyn Adapter>, HistoryHarness) {
+        let mut reader = create_for_start(&self.launch).unwrap().1;
+        let mut resident = HistoryHarness::default();
+        let initial = reader.initialize().unwrap();
+        let request = &initial.writes[0]["request_id"];
+        let ready = reader
+            .receive(json!({"type":"control_response",
+                "session_id": self.launch.session_id,
+                "response":{"subtype":"success","request_id":request,"response":{}}}))
+            .unwrap();
+        resident.apply_step(initial);
+        resident.apply_step(ready);
+        (reader, resident)
+    }
+}
+
+fn assert_completed_tail(items: &[Item]) {
     assert_eq!(items.len(), 3);
     assert_eq!(items[2].id, "reply:1");
     assert!(
         matches!(&items[2].content, ItemContent::Text { text, .. } if text == "Answer in full")
     );
+}
+
+#[test]
+fn an_unfinished_tail_on_a_distinct_inode_waits_for_either_watch_without_a_timer() {
+    let mut fixture = PausedTranscript::new(true);
+    let mut reader = create_history_for_start(&fixture.launch).unwrap().1;
+    let mut resident = HistoryHarness::default();
+    resident.apply_step(reader.initialize().unwrap());
+    let replacement = fixture.path.with_extension("replacement");
+    let title = |name| {
+        json!({
+            "type":"custom-title", "sessionId":fixture.launch.session_id,
+            "cwd":fixture.launch.recipe.working_directory,
+            "customTitle":name
+        })
+    };
+    let mut titles = File::create(&replacement).unwrap();
+    writeln!(titles, "{}", title("Replacement")).unwrap();
+    std::fs::rename(replacement, &fixture.path).unwrap();
+    resident.apply_step(reader.refresh_metadata().unwrap());
+    let wake = reader.metadata_wake().unwrap();
+    assert!(wake.watches.iter().all(Option::is_some));
+    assert!(wake.retry_at.is_none());
+
+    writeln!(titles, "{}", title("New title")).unwrap();
+    wait_for_transcript_change(reader.as_ref(), 0);
+    let step = reader.refresh_metadata().unwrap();
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::Session { title: Some(title), .. } if title == "New title"
+    )));
+    assert!(step.history_append.is_none());
+    assert!(reader.metadata_wake().unwrap().retry_at.is_none());
+
+    fixture.finish();
+    wait_for_transcript_change(reader.as_ref(), 1);
+    resident.apply_step(reader.refresh_metadata().unwrap());
+    assert_completed_tail(&resident.items());
+}
+
+#[test]
+fn a_completed_tail_from_disk_and_live_has_one_row_in_either_order() {
+    for disk_first in [true, false] {
+        let mut fixture = PausedTranscript::new(true);
+        let (mut reader, mut resident) = fixture.live_reader();
+        let live = serde_json::from_str(&fixture.answer).unwrap();
+        fixture.finish();
+        if disk_first {
+            resident.apply_step(reader.refresh_metadata().unwrap());
+            assert_completed_tail(&resident.items());
+        }
+        resident.apply_step(reader.receive(live).unwrap());
+        if !disk_first {
+            resident.apply_step(reader.refresh_metadata().unwrap());
+        }
+        assert_completed_tail(&resident.items());
+    }
+}
+
+#[test]
+fn a_tail_retry_stays_pending_while_a_new_turn_is_busy() {
+    let mut fixture = PausedTranscript::new(false);
+    let id = fixture.launch.session_id.as_ref().unwrap();
+    let mut reader = Claude {
+        session_id: Some(id.clone()),
+        history: Some(History::index(File::open(&fixture.path).unwrap(), id).unwrap()),
+        ready: true,
+        ..Default::default()
+    };
+    let mut resident = HistoryHarness::default();
+    resident.apply_step(reader.initialize().unwrap());
+    assert!(reader.metadata_wake().unwrap().retry_at.is_some());
+    let prompt = reader
+        .command(Command::Prompt {
+            text: "Next prompt".into(),
+            attachments: vec![],
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let prompt_row = format!("{}:0", prompt.writes[0]["uuid"].as_str().unwrap());
+    resident.apply_step(prompt);
+    reader
+        .history
+        .as_mut()
+        .unwrap()
+        .tail
+        .as_mut()
+        .unwrap()
+        .retry_at = Some(Instant::now());
+    fixture.finish();
+    assert!(reader.metadata_wake().is_none());
     assert!(reader.refresh_metadata().is_none());
+    assert_eq!(resident.items().len(), 3);
+
+    let result = reader
+        .receive(json!({"type":"result","subtype":"success"}))
+        .unwrap();
+    resident.apply_step(result);
+    assert!(reader.metadata_wake().unwrap().retry_at.is_some());
+    resident.apply_step(reader.refresh_metadata().unwrap());
+    let items = resident.items();
+    assert_completed_tail(&items[..3]);
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[3].id, prompt_row);
 }
 
 /// Each record's uuid, or what a gap in its place skipped.

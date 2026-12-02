@@ -822,10 +822,7 @@ fn an_unconfirmed_first_model_choice_retires_the_session_on_deadline() {
         reasoning: Some("low".into()),
     })
     .unwrap();
-    assert!(matches!(
-        acp.metadata_wake(),
-        Some(MetadataWake::RetryAt(_))
-    ));
+    assert!(acp.metadata_wake().unwrap().retry_at.is_some());
     acp.first_model_deadline = Some(Instant::now());
     let step = acp.refresh_metadata().unwrap();
     assert!(step.writes.is_empty());

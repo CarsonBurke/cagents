@@ -2288,7 +2288,7 @@ impl Adapter for Acp {
     }
 
     fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
-        self.first_model_deadline.map(MetadataWake::RetryAt)
+        self.first_model_deadline.map(MetadataWake::retry)
     }
 
     fn refresh_metadata(&mut self) -> Option<Step> {
