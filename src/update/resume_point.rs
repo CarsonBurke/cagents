@@ -25,7 +25,7 @@ pub(super) fn open_native_history(launch: &crate::chat::Launch) -> Option<(File,
         .open(path)
         .ok()?;
     let metadata = file.metadata().ok()?;
-    metadata.is_file().then(|| (file, metadata.len()))
+    metadata.is_file().then_some((file, metadata.len()))
 }
 
 /// Codex names turns directly. Claude names its root user input, which is
