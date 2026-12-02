@@ -308,27 +308,10 @@ async fn run_reading(
             reset.claude_usage = None;
         }
     }
-    // Only for a scheduled reading: a refresh the reader asked for, a
-    // sign-in's check or a restore wants this check's own answer, which
-    // confirms the sign-in whatever the quota read did.
-    if reuse == Reuse::Reading
-        && let Some(error) = quota_error.filter(|error| error.retryable())
-        && let (Some(cache), Some(key)) = (cache.clone(), key.clone())
-        && let Outcome::Answered {
-            snapshot, catalog, ..
-        } = &outcome
-    {
-        let (observed_at, plan) = (snapshot.observed_at, snapshot.plan_display_name.clone());
-        let catalog = catalog.clone();
-        if tokio::task::spawn_blocking(move || {
-            cache.retain_antigravity_quota(&key, observed_at, plan, catalog)
-        })
-        .await
-        .unwrap_or_default()
-        {
-            return Outcome::Failed(error.detail().into());
-        }
-    }
+    // Scheduled checks keep previous quota through transient failures. An
+    // explicit refresh or sign-in check reports its own answer instead.
+    let retryable_quota_error =
+        quota_error.filter(|error| reuse == Reuse::Reading && error.retryable());
     if let (
         Outcome::Answered {
             identity,
@@ -350,11 +333,25 @@ async fn run_reading(
         // caller receives Answered. Returning earlier lets an immediate
         // post-consume refresh collide with this probe's unfinished write.
         // A cache write failure still leaves the observed answer usable.
-        let _ = tokio::task::spawn_blocking(move || {
-            cache.store_probe(&key, entry, fingerprint, provider, catalog);
+        let published = tokio::task::spawn_blocking(move || {
+            let retained_error = retryable_quota_error.filter(|_| {
+                cache.retain_antigravity_quota(
+                    &key,
+                    entry.snapshot.observed_at,
+                    entry.snapshot.plan_display_name.clone(),
+                    catalog.clone(),
+                )
+            });
+            if retained_error.is_none() {
+                cache.store_probe(&key, entry, fingerprint, provider, catalog);
+            }
             drop(lock);
+            retained_error
         })
         .await;
+        if let Ok(Some(error)) = published {
+            return Outcome::Failed(error.detail().into());
+        }
     }
     outcome
 }
