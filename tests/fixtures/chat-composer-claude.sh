@@ -123,7 +123,9 @@ if [ -f "$history" ]; then
             and any(.message.content[]; .type != "tool_result"))))] | length')
     # A line cut short has no newline, and the next record must not join it.
     # Counted in bytes: a crash can leave NULs, which a shell string drops.
-    if [ -s "$history" ] && [ "$(tail -c 1 -- "$history" | wc -l)" -eq 0 ]; then
+    # A fixture with a separate writer can leave the line for it to finish.
+    if [ ! -f "$config/fixture-active-transcript-writer" ] && [ -s "$history" ] &&
+        [ "$(tail -c 1 -- "$history" | wc -l)" -eq 0 ]; then
         printf '\n' >>"$history"
     fi
 fi

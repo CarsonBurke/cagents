@@ -8,12 +8,13 @@ mod text_copy;
 mod unread;
 use super::observed_at;
 use crate::chat::{
-    Command, CommandAction, Event, Item, ItemContent, Phase, Role, ToolSettlementDetail,
+    Command, CommandAction, Event, Item, ItemContent, Phase, Role, ToolSettlementDetail, ToolStatus,
 };
 use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     os::unix::fs::OpenOptionsExt,
@@ -146,6 +147,14 @@ const EXCERPT_GAP_BYTES: usize = 64;
 /// tiny paths could satisfy the text budget and still overrun the serialized one.
 const ELEMENT_BYTES: usize = 16;
 type Cursor = (i64, usize);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemOrigin {
+    Live,
+    History,
+    RecoveredTail { settles_tools: bool },
+}
+
 /// A page request that slides the window: it keeps the half the reader is in
 /// and fills the other half from further along, so what is on screen stays
 /// loaded. `from` is the old edge in the requested direction; a window that
@@ -289,6 +298,8 @@ pub struct Store {
     /// The earlier page [`Store::fill`] asked for, if any.
     fill: Fill,
     latest_boundary: Option<LatestBoundary>,
+    /// The end of the opening history page, even if that row is retracted.
+    opening_history_end: Option<(String, i64)>,
     pub dirty: bool,
     /// Dirty identities are bounded even while the conversation is hidden.
     changed: Option<std::collections::HashSet<String>>,
@@ -666,6 +677,7 @@ impl Store {
                 room: false,
                 fill: Fill::Idle,
                 latest_boundary: None,
+                opening_history_end: None,
                 messages: None,
                 dirty: true,
                 changed: Some(Default::default()),
@@ -717,14 +729,20 @@ impl Store {
         self.put_inner(item, older).map_err(String::from)
     }
     fn put_inner(&mut self, item: Item, older: bool) -> Result<Option<String>, StoreError> {
-        self.put_at(item, older, None)
+        let origin = if older {
+            ItemOrigin::History
+        } else {
+            ItemOrigin::Live
+        };
+        self.put_at(item, origin, None)
     }
     fn put_at(
         &mut self,
         mut item: Item,
-        older: bool,
+        origin: ItemOrigin,
         assigned: Option<i64>,
     ) -> Result<Option<String>, StoreError> {
+        let older = origin != ItemOrigin::Live;
         let previous: Option<(i64, Vec<u8>, i64)> = self
             .db
             .query_row(
@@ -733,13 +751,26 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let recovered_placeholder = if older && let Some((_, metadata, input_bytes)) = &previous {
+        if older && let Some((_, metadata, input_bytes)) = &previous {
             let cached: Item = postcard::from_bytes(metadata)?;
-            // A completed result can arrive before its call metadata is known.
-            // An indexed replay may classify that exact fallback, but must not
-            // replace a known invocation or change its confirmed outcome.
-            let unclassified = matches!(&cached.content,ItemContent::Tool{name,input,status,..}
-                if name=="Tool"&&input.is_empty()&&*input_bytes==0&&*status!=crate::chat::ToolStatus::Running);
+            // Completing the pending saved record supplies an outcome for a
+            // call whose status was provisional when the transcript opened.
+            let settles_tail = matches!(
+                origin,
+                ItemOrigin::RecoveredTail {
+                    settles_tools: true
+                }
+            ) && matches!(
+                cached.content.status(),
+                Some(ToolStatus::Running | ToolStatus::Stopped)
+            ) && item
+                .content
+                .status()
+                .is_some_and(|status| status != ToolStatus::Running);
+            // Ordinary history overlap can classify only a completed
+            // fallback whose outcome already matches the stored row.
+            let unclassified = matches!(&cached.content, ItemContent::Tool { name, input, status, .. }
+                if name == "Tool" && input.is_empty() && *input_bytes == 0 && *status != ToolStatus::Running);
             let classified = match &item.content {
                 ItemContent::Tool { name, input, .. } => {
                     !name.is_empty() && (name != "Tool" || !input.is_empty())
@@ -747,18 +778,15 @@ impl Store {
                 ItemContent::Changes { .. } | ItemContent::Command { .. } => true,
                 _ => false,
             };
-            if !unclassified
-                || !classified
-                || cached.id != item.id
+            let classifies_fallback =
+                unclassified && classified && cached.content.status() == item.content.status();
+            if cached.id != item.id
                 || cached.role != item.role
-                || cached.content.status() != item.content.status()
+                || !(settles_tail || classifies_fallback)
             {
                 return Ok(None);
             }
-            true
-        } else {
-            false
-        };
+        }
         // An adapter cannot know wall-clock time, so a live observation is
         // stamped where the daemon actually sees it. Replayed history is not
         // something the daemon just watched happen, so it keeps whatever the
@@ -771,7 +799,7 @@ impl Store {
         if let Some((_, metadata, _)) = &previous {
             let old: Item = postcard::from_bytes(metadata)?;
             item.started_at = old.started_at.or(old.at).or(item.started_at);
-            if recovered_placeholder {
+            if older {
                 item.at = item.at.or(old.at);
             }
             if let (
@@ -1122,15 +1150,22 @@ impl Store {
             }
             boundary => boundary,
         };
-        let provider_floor = match self.provider_floor {
-            Some(ordinal) => transaction.query_row(
+        let remap_floor = |ordinal| {
+            transaction.query_row(
                 "SELECT COALESCE(MIN(CASE WHEN old>=?1 THEN new END), MAX(new)+1)
                  FROM ordinal_remap",
                 [ordinal],
-                |row| row.get(0),
-            )?,
-            None => None,
+                |row| row.get::<_, Option<i64>>(0),
+            )
         };
+        let opening_history_end = self
+            .opening_history_end
+            .as_ref()
+            .map(|(id, ordinal)| {
+                remap_floor(*ordinal).map(|mapped| (id.clone(), mapped.unwrap_or(i64::MIN)))
+            })
+            .transpose()?;
+        let provider_floor = self.provider_floor.map(remap_floor).transpose()?.flatten();
         transaction.execute_batch("UPDATE items SET ordinal=(SELECT temporary FROM ordinal_remap WHERE old=items.ordinal);
             UPDATE items SET ordinal=(SELECT new FROM ordinal_remap WHERE temporary=items.ordinal);
             UPDATE file_edits SET ordinal=(SELECT new FROM ordinal_remap WHERE old=file_edits.ordinal) WHERE source='';
@@ -1154,6 +1189,7 @@ impl Store {
         self.pending_earlier = pending_earlier;
         self.pending_pivot = pending_pivot;
         self.latest_boundary = latest_boundary;
+        self.opening_history_end = opening_history_end;
         self.provider_floor = provider_floor;
         self.window_rank = HistoryRank::default();
         self.provider_rank = HistoryRank::default();
@@ -1165,26 +1201,30 @@ impl Store {
         &mut self,
         items: Vec<Item>,
         earlier: bool,
+        mut after: Option<String>,
+        origin: ItemOrigin,
     ) -> Result<Vec<String>, StoreError> {
         let mut run = Vec::new();
-        let mut after = None;
         let mut warnings = Vec::new();
         for item in items {
             if let Some(ordinal) = self.ordinal(&item.id)? {
-                if !run.is_empty() {
-                    let ordinals =
-                        self.history_ordinals(Some(&item.id), after.as_deref(), run.len())?;
-                    for (item, ordinal) in run.drain(..).zip(ordinals) {
-                        if let Some(warning) = self.put_at(item, true, Some(ordinal))? {
-                            warnings.push(warning);
+                // A recovered result can update a tool invoked well before
+                // the tail. New rows from that record still belong at the tail.
+                if !matches!(origin, ItemOrigin::RecoveredTail { .. }) {
+                    if !run.is_empty() {
+                        let ordinals =
+                            self.history_ordinals(Some(&item.id), after.as_deref(), run.len())?;
+                        for (item, ordinal) in run.drain(..).zip(ordinals) {
+                            if let Some(warning) = self.put_at(item, origin, Some(ordinal))? {
+                                warnings.push(warning);
+                            }
                         }
                     }
+                    after = Some(item.id.clone());
                 }
-                after = Some(item.id.clone());
-                // Existing rows normally remain untouched. put_at admits only
-                // the exact completed fallback classification repair, while
-                // preserving this row's ordinal as the history overlap anchor.
-                if let Some(warning) = self.put_at(item, true, Some(ordinal))? {
+                // Keep the existing ordinal even when the recovered tail
+                // settles a tool or replay classifies a fallback row.
+                if let Some(warning) = self.put_at(item, origin, Some(ordinal))? {
                     warnings.push(warning);
                 }
             } else {
@@ -1202,13 +1242,155 @@ impl Store {
                 self.history_ordinals(None, after.as_deref(), run.len())?
             };
             for (item, ordinal) in run.into_iter().zip(ordinals) {
-                if let Some(warning) = self.put_at(item, true, Some(ordinal))? {
+                if let Some(warning) = self.put_at(item, origin, Some(ordinal))? {
                     warnings.push(warning);
                 }
             }
         }
         Ok(warnings)
     }
+
+    pub(super) fn append_history(
+        &mut self,
+        mut append: super::super::protocol::HistoryAppend,
+    ) -> Result<Vec<String>, String> {
+        self.flush_text()?;
+        for item in &mut append.items {
+            self.recognize(item);
+        }
+        let after = if let Some(id) = append.after {
+            if self.ordinal(&id)?.is_some() {
+                Some(id)
+            } else if let Some((_, ordinal)) = self
+                .opening_history_end
+                .as_ref()
+                .filter(|(opening, _)| opening == &id)
+            {
+                // A live row can reuse the deleted anchor's ordinal.
+                self.db
+                    .query_row(
+                        "SELECT id FROM items WHERE ordinal<?1 ORDER BY ordinal DESC LIMIT 1",
+                        [ordinal],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(StoreError::from)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Replay can find a live row by its stable ID even if the adapter's
+        // short-lived carrier cache no longer remembers having emitted it.
+        let order = append
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .chain(append.relocate)
+            .collect();
+        let origin = ItemOrigin::RecoveredTail {
+            settles_tools: append.settles_tools,
+        };
+        let warnings = self.merge_history(append.items, true, after.clone(), origin)?;
+        self.relocate_tail_rows(after.as_deref(), order)?;
+        self.trim_wal();
+        Ok(warnings)
+    }
+
+    fn relocate_tail_rows(
+        &mut self,
+        after: Option<&str>,
+        ids: Vec<String>,
+    ) -> Result<(), StoreError> {
+        let anchor = after.map(|id| self.ordinal(id)).transpose()?.flatten();
+        let after = after.filter(|_| anchor.is_some());
+        let anchor = anchor.unwrap_or(i64::MIN);
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        for id in &ids {
+            if seen.insert(id)
+                && let Some(ordinal) = self.ordinal(id)?
+                && ordinal > anchor
+            {
+                rows.push((id, ordinal));
+            }
+        }
+        let following = self
+            .db
+            .prepare_cached("SELECT ordinal FROM items WHERE ordinal>?1 ORDER BY ordinal LIMIT ?2")?
+            .query_map(params![anchor, rows.len()], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if rows.iter().map(|(_, ordinal)| *ordinal).eq(following) {
+            return Ok(());
+        }
+        let ordinals = self.history_ordinals(None, after, rows.len())?;
+        let transaction = self.db.transaction()?;
+        let mut moved = HashMap::new();
+        let revision = self.file_revision.saturating_add(1);
+        let mut files_moved = false;
+        for ((id, _), ordinal) in rows.iter().zip(ordinals) {
+            // history_ordinals can rebalance the Store before assigning the
+            // new positions. Read the old position in the same transaction.
+            let previous =
+                transaction.query_row("SELECT ordinal FROM items WHERE id=?1", [id], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+            transaction.execute(
+                "UPDATE items SET ordinal=?2 WHERE id=?1",
+                params![id, ordinal],
+            )?;
+            moved.insert(previous, ordinal);
+            if transaction.execute(
+                "UPDATE file_edits SET ordinal=?2 WHERE source='' AND item_id=?1",
+                params![id, ordinal],
+            )? != 0
+            {
+                transaction.execute(
+                    "UPDATE file_totals SET revision=?2 WHERE source='' AND path IN
+                     (SELECT path FROM file_edits WHERE source='' AND item_id=?1)",
+                    params![id, revision],
+                )?;
+                files_moved = true;
+            }
+        }
+        if files_moved {
+            transaction.execute("UPDATE file_metadata SET revision=?1", [revision])?;
+        }
+        transaction.commit()?;
+        if files_moved {
+            self.file_revision = revision;
+        }
+
+        let remap =
+            |(ordinal, part): Cursor| (moved.get(&ordinal).copied().unwrap_or(ordinal), part);
+        for cursor in [
+            &mut self.end,
+            &mut self.first,
+            &mut self.newest,
+            &mut self.middle,
+            &mut self.forward,
+            &mut self.pending_earlier,
+            &mut self.pending_pivot,
+        ] {
+            *cursor = cursor.map(remap);
+        }
+        if let Reading::Held { from } = &mut self.reading {
+            *from = from.map(remap);
+        }
+        self.slide = self.slide.map(|slide| match slide {
+            Slide::Earlier { from } => Slide::Earlier { from: remap(from) },
+            Slide::Later { from } => Slide::Later { from: remap(from) },
+        });
+        self.window_rank = HistoryRank::default();
+        self.provider_rank = HistoryRank::default();
+        for (id, _) in rows {
+            self.changed(id);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
     /// Shows the prompts `seal` sealed as the messages they deliver, from the
     /// next event on.
     pub(crate) fn recognize_messages(
@@ -1538,7 +1720,16 @@ impl Store {
                 let mut seen = std::collections::BTreeSet::new();
                 items.retain(|item| seen.insert(item.id.clone()));
                 let oldest = items.first().map(|item| item.id.clone());
-                let warnings = self.merge_history(items, earlier)?;
+                let opening_end = self
+                    .opening_history_end
+                    .is_none()
+                    .then(|| items.last())
+                    .flatten()
+                    .map(|item| item.id.clone());
+                let warnings = self.merge_history(items, earlier, None, ItemOrigin::History)?;
+                if let Some(id) = opening_end {
+                    self.opening_history_end = self.ordinal(&id)?.map(|ordinal| (id, ordinal));
+                }
                 self.set_file_history_incomplete(has_earlier)?;
                 self.provider_earlier = has_earlier;
                 if let Some(oldest) = oldest {
@@ -1655,6 +1846,7 @@ impl Store {
                 self.room = false;
                 self.fill = Fill::Idle;
                 self.latest_boundary = None;
+                self.opening_history_end = None;
                 self.dirty = true;
                 out.push(Event::Reset { reason });
                 self.trim_wal();
@@ -4597,6 +4789,8 @@ mod tests {
                     history_item("C", "stale"),
                 ],
                 true,
+                None,
+                ItemOrigin::History,
             )
             .unwrap();
         assert_eq!(store.end, Some((ORDINAL_STRIDE, 2)));

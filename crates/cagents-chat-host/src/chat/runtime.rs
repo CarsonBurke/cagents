@@ -3,10 +3,7 @@
 use super::native_holder::NativeExit;
 use super::{
     AgentAddress, Command, Event, Item, ItemContent, Phase, Snapshot, Subagent, ToolStatus,
-    protocol::{
-        Adapter, EmbeddedFrame, HeldStop, MetadataWake, ProcessSpec, SetupError, Step,
-        TransportSpec,
-    },
+    protocol::{Adapter, EmbeddedFrame, HeldStop, ProcessSpec, SetupError, Step, TransportSpec},
 };
 use crate::account::LiveReport;
 use crate::agent::ActivityState;
@@ -3664,35 +3661,30 @@ fn accepts_courier_steer(state: &Snapshot) -> bool {
 }
 
 impl Actor {
-    fn metadata_poll(&self, timeout: i32) -> (libc::pollfd, i32) {
-        let mut watch = libc::pollfd {
-            fd: -1,
+    fn metadata_poll(&self, timeout: i32) -> ([libc::pollfd; 2], i32) {
+        let wake = self.adapter.metadata_wake().unwrap_or_default();
+        let watches = wake.watches.map(|watch| libc::pollfd {
+            fd: watch.map_or(-1, |fd| fd.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
-        };
-        match self.adapter.metadata_wake() {
-            Some(MetadataWake::Changed(fd)) => watch.fd = fd.as_raw_fd(),
-            Some(MetadataWake::RetryAt(at)) => {
-                let delay = at.saturating_duration_since(Instant::now());
-                let millis = delay.as_nanos().div_ceil(1_000_000);
-                let retry = i32::try_from(millis).unwrap_or(i32::MAX);
-                return (
-                    watch,
-                    if timeout < 0 {
-                        retry
-                    } else {
-                        timeout.min(retry)
-                    },
-                );
-            }
-            None => {}
+        });
+        let mut timeout = timeout;
+        if let Some(at) = wake.retry_at {
+            let delay = at.saturating_duration_since(Instant::now());
+            let millis = delay.as_nanos().div_ceil(1_000_000);
+            let retry = i32::try_from(millis).unwrap_or(i32::MAX);
+            timeout = if timeout < 0 {
+                retry
+            } else {
+                timeout.min(retry)
+            };
         }
-        (watch, timeout)
+        (watches, timeout)
     }
 
     fn refresh_metadata(&mut self, changed: bool) -> Result<(), String> {
-        if (changed
-            || matches!(self.adapter.metadata_wake(), Some(MetadataWake::RetryAt(at)) if at <= Instant::now()))
+        if let Some(wake) = self.adapter.metadata_wake()
+            && (changed || wake.retry_at.is_some_and(|at| at <= Instant::now()))
             && let Some(step) = self.adapter.refresh_metadata()
         {
             self.step(step)?;
@@ -3723,14 +3715,15 @@ impl Actor {
             if !self.incoming.is_empty() {
                 continue;
             }
-            let (watch, timeout) = self.metadata_poll(-1);
+            let ([first, second], timeout) = self.metadata_poll(-1);
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
-                watch,
+                first,
+                second,
             ];
             // SAFETY: poll receives initialized entries held by this actor.
             if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } < 0 {
@@ -3741,7 +3734,7 @@ impl Actor {
             }
             let mut buffer = [0; 64];
             while self.wake.read(&mut buffer).is_ok_and(|n| n != 0) {}
-            self.refresh_metadata(fds[1].revents != 0)?;
+            self.refresh_metadata(fds[1..].iter().any(|fd| fd.revents != 0))?;
         }
         Ok(())
     }
@@ -3796,6 +3789,7 @@ impl Actor {
         let mut garbage_total = 0u64;
         let mut last_ignored = None;
         let mut startup_progress = self.started;
+        let mut metadata_changed = false;
         loop {
             if self.stop.load(Ordering::Acquire) {
                 if closing.is_none() {
@@ -3943,6 +3937,11 @@ impl Actor {
             if self.output.len() > FRAME_LIMIT {
                 return Err("Provider stdout frame exceeds 32 MiB".into());
             }
+            // A command or provider frame from the same poll can start a
+            // turn or carry the very record the metadata watch discovered.
+            if !frames_ready {
+                self.refresh_metadata(std::mem::take(&mut metadata_changed))?;
+            }
             // Only a genuinely incomplete line is on the framing deadline.
             if frames_ready || self.output.is_empty() {
                 partial_started = None;
@@ -4063,7 +4062,7 @@ impl Actor {
             } else {
                 -1
             };
-            let (watch, poll_timeout) = self.metadata_poll(timeout);
+            let ([first, second], poll_timeout) = self.metadata_poll(timeout);
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
@@ -4093,7 +4092,8 @@ impl Actor {
                     events: libc::POLLOUT,
                     revents: 0,
                 },
-                watch,
+                first,
+                second,
                 #[cfg(target_os = "macos")]
                 libc::pollfd {
                     fd: self
@@ -4119,7 +4119,7 @@ impl Actor {
             }
             let mut buffer = [0u8; 8192];
             #[cfg(target_os = "macos")]
-            if fds[5].revents != 0
+            if fds[6].revents != 0
                 && let Some(tracker) = self
                     .child
                     .as_mut()
@@ -4197,7 +4197,7 @@ impl Actor {
                     Err(e) => return Err(format!("Provider stderr: {e}")),
                 }
             }
-            self.refresh_metadata(fds[4].revents != 0)?;
+            metadata_changed |= fds[4..6].iter().any(|fd| fd.revents != 0);
         }
     }
     /// Forgets the queued writes the provider can no longer read and nobody
@@ -5070,6 +5070,24 @@ impl Actor {
         // Stop further Store writes, then report the original error after
         // this bounded frame's semantic proof has been published.
         let mut frame_error = None;
+        if let Some(append) = step.history_append {
+            let result = self
+                .store
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .append_history(append);
+            match result {
+                Ok(warnings) => {
+                    self.touch();
+                    step.events
+                        .extend(warnings.into_iter().map(|message| Event::Error {
+                            message,
+                            fatal: false,
+                        }));
+                }
+                Err(error) => frame_error = Some(error),
+            }
+        }
         for event in step.events {
             if matches!(event, Event::TurnStartConfirmed) {
                 if !suppress_current_notification {

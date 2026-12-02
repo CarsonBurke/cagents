@@ -412,8 +412,20 @@ pub struct Step {
     /// Written in order before the next incoming frame is processed.
     pub writes: Vec<Value>,
     pub events: Vec<Event>,
+    /// Persisted rows discovered at an established position after opening.
+    pub history_append: Option<HistoryAppend>,
     /// Private settlement of the adapter's current tracked compaction.
     pub compaction: Option<crate::agent_execution::CompactionOutcome>,
+}
+
+#[derive(Debug)]
+pub struct HistoryAppend {
+    pub after: Option<String>,
+    pub items: Vec<crate::chat::Item>,
+    /// Persisted result blocks can settle a call already present in the Store.
+    pub settles_tools: bool,
+    /// Rows already supplied live by this record. Keep their cached contents.
+    pub relocate: Vec<String>,
 }
 /// Account identity verified during initialize on the actual server connection.
 /// A holder can retain it when the account directory is subsequently removed.
@@ -440,9 +452,19 @@ pub enum HeldStop {
 
 /// When an adapter's local metadata can be read again, independently of
 /// provider messages on the transport.
-pub enum MetadataWake<'a> {
-    Changed(std::os::fd::BorrowedFd<'a>),
-    RetryAt(std::time::Instant),
+#[derive(Default)]
+pub struct MetadataWake<'a> {
+    pub watches: [Option<std::os::fd::BorrowedFd<'a>>; 2],
+    pub retry_at: Option<std::time::Instant>,
+}
+
+impl MetadataWake<'_> {
+    pub fn retry(at: std::time::Instant) -> Self {
+        Self {
+            retry_at: Some(at),
+            ..Self::default()
+        }
+    }
 }
 
 /// An adapter is confined to one daemon worker. No UI state, subprocesses,

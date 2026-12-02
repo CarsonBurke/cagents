@@ -73,9 +73,10 @@ impl ClaudeTitles {
             .transcript
             .as_ref()
             .and_then(|saved| saved.watch.as_ref());
-        Some(watch.map_or(MetadataWake::RetryAt(retry_at), |watch| {
-            MetadataWake::Changed(watch.as_fd())
-        }))
+        Some(MetadataWake {
+            watches: [watch.map(AsFd::as_fd), None],
+            retry_at: watch.is_none().then_some(retry_at),
+        })
     }
 
     pub(super) fn reset(&mut self) {
