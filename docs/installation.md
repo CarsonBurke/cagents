@@ -164,7 +164,9 @@ the same files and launchers as the script installer, so the download can be
 deleted after installation. Later updates are available inside cagents.
 
 Opening an older or equal AppImage opens your installed app. A newer AppImage
-opens the installed app and stages the files for the usual update review.
+opens the installed app and stages the files if it supports staged update review.
+For an installation without that support, follow the
+[cold installation steps](daemon.md#compatible-upgrades).
 
 The AppImage uses the static type-2 runtime with FUSE 3. If FUSE is unavailable,
 mark the file executable and run it with `--appimage-extract-and-run`. That

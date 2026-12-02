@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class AppImageLaunch(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="cagents-appimage-", dir="/var/tmp")
+        directory = tempfile.TemporaryDirectory(prefix="cagents-appimage-")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.home = self.root / "home"
@@ -57,12 +57,19 @@ chmod 0755 "$4/current/bin/cagents"
         path.write_text(contents)
         path.chmod(0o755)
 
-    def installed(self, version):
+    def installed(self, version, *, stage_help="  --stage-only  Stage the update\n"):
         binary = self.prefix / "versions" / version / "bin/cagents"
         binary.parent.mkdir(parents=True)
         (self.prefix / ".cagents-install-root").write_text("cagents install root\n")
         (self.prefix / "current").symlink_to(f"versions/{version}")
-        self.executable(binary, '#!/bin/sh\nprintf "open existing %s\\n" "$1" >>"$CALLS"\n')
+        stage_exit = 2 if stage_help is None else 0
+        self.executable(binary, f'''#!/bin/sh
+if [ "$*" = 'record-deferred-install --help' ]; then
+    printf '%s' '{stage_help or ""}'
+    exit {stage_exit}
+fi
+printf 'open existing %s\\n' "$1" >>"$CALLS"
+''')
 
     def launch(self, version):
         (self.appdir / "VERSION").write_text(version + "\n")
@@ -93,6 +100,33 @@ chmod 0755 "$4/current/bin/cagents"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.log.read_text().splitlines(), [
             "open existing ui", "stage 9.10.0 from versions/9.9.10",
+        ])
+
+    def assert_staging_refused(self, result, installed):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cold installation", result.stderr)
+        self.assertFalse(self.log.exists(), "the old UI or installer was called")
+        self.assertEqual((self.prefix / "current").readlink(), Path("versions") / installed)
+        self.assertFalse((self.prefix / "versions/0.2.6").exists())
+
+    def test_newer_launch_refuses_to_stage_for_an_install_that_cannot_review(self):
+        installed = "0.1.3+local.old"
+        self.installed(installed, stage_help="Options:\n")
+        self.assert_staging_refused(self.launch("0.2.6"), installed)
+
+    def test_newer_launch_refuses_to_stage_when_the_legacy_cli_lacks_the_command(self):
+        installed = "0.1.3"
+        self.installed(installed, stage_help=None)
+        self.assert_staging_refused(self.launch("0.2.6"), installed)
+
+    def test_newer_launch_stages_for_an_early_local_build_with_staging_support(self):
+        self.installed("0.1.3+local.staged")
+
+        result = self.launch("0.2.6")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "open existing ui", "stage 0.2.6 from versions/0.1.3+local.staged",
         ])
 
     def test_foreign_current_link_is_rejected_without_launching_or_installing(self):
