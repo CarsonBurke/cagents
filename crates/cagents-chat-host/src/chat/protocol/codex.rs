@@ -5031,15 +5031,14 @@ impl Codex {
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| params["error"].to_string());
-                // A retry describes work still in progress. Putting it in
-                // Snapshot.error leaves a recovered turn marked as failed.
-                // Child diagnostics must likewise stay in their own timeline
-                // before generic child routing discards parent error state.
-                if params["willRetry"] == true || self.is_child {
-                    if self.is_child
-                        && params["willRetry"] != true
-                        && let Some(turn) = params["turnId"].as_str()
-                    {
+                if params["willRetry"] == true {
+                    // Work is still in progress. Keep the advisory in the
+                    // timeline without giving it terminal error provenance.
+                    step.events.push(transcript_notice("codex-retry", message));
+                } else if self.is_child {
+                    // Child errors stay in the child timeline. Remember an
+                    // explicit error so its later completion can restate it.
+                    if let Some(turn) = params["turnId"].as_str() {
                         self.child_failure = Some((turn.to_owned(), message.clone()));
                     }
                     step.events.push(provider_error_notice(message));
@@ -5136,8 +5135,12 @@ fn unloaded_notice_id(child: &str) -> String {
 /// position. Each occurrence has its own identity so later work and retries
 /// cannot move an old notice to the end or overwrite a previous one.
 fn session_notice(text: String) -> Event {
+    transcript_notice("codex-notice", text)
+}
+
+fn transcript_notice(id_prefix: &str, text: String) -> Event {
     Event::Item(Item {
-        id: format!("codex-notice:{}", uuid::Uuid::new_v4()),
+        id: format!("{id_prefix}:{}", uuid::Uuid::new_v4()),
         role: Role::System,
         content: ItemContent::Text {
             text,

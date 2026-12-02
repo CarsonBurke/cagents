@@ -4580,7 +4580,7 @@ mod tests {
     fn local_notice_keeps_its_position_through_progress_and_history_refresh() {
         let mut store = Store::at(std::env::temp_dir()).unwrap();
         let prompt = history_item("prompt", "Start");
-        let mut notice = history_item("codex-notice:test", "Reconnecting... 1/2");
+        let mut notice = history_item("codex-retry:test", "Reconnecting... 1/2");
         notice.role = Role::System;
         let answer = history_item("answer", "Recovered");
         for item in [prompt.clone(), notice, answer.clone()] {
@@ -4593,7 +4593,7 @@ mod tests {
                 unfetched: None,
             })
             .unwrap();
-        assert_eq!(ids(&mut store), ["prompt", "codex-notice:test", "answer"]);
+        assert_eq!(ids(&mut store), ["prompt", "codex-retry:test", "answer"]);
         let snapshot = store.window().unwrap();
         assert_eq!(snapshot.items[1].role, Role::System);
         assert!(snapshot.items[1].at.is_some());

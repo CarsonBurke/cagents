@@ -2415,6 +2415,13 @@ fn adapter() -> Codex {
     }
 }
 
+fn assert_retry_notice(item: &Item, expected: &str) {
+    assert_eq!(item.role, Role::System);
+    assert!(item.id.starts_with("codex-retry:"));
+    assert!(chat::failure::provider_error_text(Provider::Codex, item).is_none());
+    assert!(matches!(&item.content, ItemContent::Text { text, .. } if text == expected));
+}
+
 #[test]
 fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
     let mut adapter = adapter();
@@ -2424,20 +2431,12 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
     let [Event::Item(item)] = first.events.as_slice() else {
         panic!("{:?}", first.events)
     };
-    assert_eq!(item.role, Role::System);
-    assert_eq!(
-        chat::failure::provider_error_text(Provider::Codex, item),
-        Some("Reconnecting... 1/2")
-    );
-    assert!(chat::failure::provider_error_text(Provider::Claude, item).is_none());
+    assert_retry_notice(item, "Reconnecting... 1/2");
     let [Event::Item(next)] = second.events.as_slice() else {
         panic!("{:?}", second.events)
     };
     assert_ne!(item.id, next.id);
-    assert_eq!(
-        chat::failure::provider_error_text(Provider::Codex, next),
-        Some("Reconnecting... 1/2")
-    );
+    assert_retry_notice(next, "Reconnecting... 1/2");
     for (cause, expected_kind) in [
         (
             "You've hit your limit · resets 1:30pm (America/Los_Angeles)",
@@ -2459,12 +2458,8 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
         let [Event::Item(error)] = retry.events.as_slice() else {
             panic!("retry must remain only a timeline item");
         };
-        assert!(error.id.starts_with("codex-notice:"));
+        assert_retry_notice(error, &raw);
         assert_ne!(error.id, item.id);
-        assert_eq!(
-            chat::failure::provider_error_text(Provider::Codex, error),
-            Some(raw.as_str())
-        );
         assert_eq!(
             chat::failure::Failure::parse(Provider::Codex, &raw)
                 .unwrap()
@@ -2494,26 +2489,34 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
 }
 
 #[test]
-fn child_retry_is_recorded_in_the_child_timeline() {
-    let mut parent = adapter();
-    let mut child = adapter();
-    child.thread = Some("child-thread".into());
-    child.is_child = true;
-    parent
-        .children
-        .insert("child-thread".into(), Box::new(child));
-    let step = parent.receive(json!({"method":"error","params":{"threadId":"child-thread","turnId":"child-turn","willRetry":true,"error":{"message":"Reconnecting... 1/2"}}})).unwrap();
-    let [Event::SubagentItem { id, item }] = step.events.as_slice() else {
-        panic!("A child retry must remain only in its exact child timeline");
-    };
-    assert_eq!(id, "child-thread");
-    assert_eq!(item.role, Role::System);
-    assert!(item.id.starts_with("codex-notice:"));
-    assert_eq!(
-        chat::failure::provider_error_text(Provider::Codex, item),
-        Some("Reconnecting... 1/2")
-    );
-    assert!(chat::failure::provider_error_text(Provider::Claude, item).is_none());
+fn child_retry_stays_advisory_through_completion_or_a_bare_failure() {
+    let retry = "Reconnecting... 1/2";
+    for (outcome, status, detail) in [
+        ("completed", ToolStatus::Succeeded, ""),
+        ("failed", ToolStatus::Failed, "Turn failed"),
+    ] {
+        let (parent, mut frames) = child_error_runtime_fixture();
+        frames.push(json!({"method":"error","params":{"threadId":"child-thread","turnId":"child-turn","willRetry":true,"error":{"message":retry}}}));
+        frames.push(json!({"method":"turn/completed","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":outcome,"items":[]}}}));
+        frames.push(parent_question_after_child_error());
+        let (receipts, state) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+            Box::new(parent),
+            frames,
+            false,
+        );
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].0.kind, crate::notifications::Kind::Waiting);
+        assert_child_error_parent_and_sibling(&state);
+        let child = state
+            .subagents
+            .iter()
+            .find(|child| child.id == "child-thread")
+            .unwrap();
+        assert_eq!(child.status, status);
+        assert_eq!(child.detail, detail);
+        assert_eq!(child.items.len(), 2);
+        assert_retry_notice(&child.items[1], retry);
+    }
 }
 
 #[test]
@@ -2779,13 +2782,13 @@ fn terminal_child_error_originals_survive_actor_store_without_parent_contaminati
         .iter()
         .filter(|item| chat::failure::provider_error_text(Provider::Codex, item).is_some())
         .collect();
-    assert_eq!(notices.len(), 4);
+    assert_eq!(notices.len(), 3);
     assert_eq!(
         notices
             .iter()
             .map(|item| chat::failure::provider_error_text(Provider::Codex, item).unwrap())
             .collect::<Vec<_>>(),
-        [first.as_str(), second, first.as_str(), retry]
+        [first.as_str(), second, first.as_str()]
     );
     assert_eq!(
         notices
@@ -2793,7 +2796,7 @@ fn terminal_child_error_originals_survive_actor_store_without_parent_contaminati
             .map(|item| &item.id)
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
-        4
+        3
     );
     assert!(
         notices
@@ -2805,11 +2808,12 @@ fn terminal_child_error_originals_survive_actor_store_without_parent_contaminati
     assert_eq!(
         child.items.len(),
         6,
-        "Original answer, four failures and unmarked advisory all remain"
+        "Original answer, three failures, retry and warning all remain"
     );
     assert!(
         matches!(&child.items[0].content, ItemContent::Text {text,..} if text == "Original child work")
     );
+    assert_retry_notice(&child.items[4], retry);
     assert!(matches!(&child.items[5].content, ItemContent::Text {text,..} if text == &first));
 }
 
@@ -3005,10 +3009,15 @@ fn sparse_child_diagnostic_shapes_preserve_exact_fallback_without_lifecycle_clai
                 panic!("only an exact child diagnostic is allowed");
             };
             assert_eq!(id, "child-thread");
-            assert_eq!(
-                chat::failure::provider_error_text(Provider::Codex, item),
-                Some(error.to_string().as_str())
-            );
+            let message = error.to_string();
+            if flag == true {
+                assert_retry_notice(item, &message);
+            } else {
+                assert_eq!(
+                    chat::failure::provider_error_text(Provider::Codex, item),
+                    Some(message.as_str())
+                );
+            }
             assert!(observed.writes.is_empty());
             assert!(!parent.busy && !parent.children["child-thread"].busy);
         }
