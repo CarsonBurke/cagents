@@ -25,6 +25,16 @@ const MORE_CHECKS: &str = concat!(
     context!(),
     "}}}}}}}}}"
 );
+/// Open pull requests read per request. Each brings its review and check
+/// state, so a page at a time bounds what one query asks GitHub to compute.
+const OPEN_PAGE: usize = 10;
+/// The search of the viewer's open pull requests, one page of them from
+/// `$openCursor`, with their review and check state.
+fn open_search() -> String {
+    format!(
+        "open:search(query:$open,type:ISSUE,first:$openLimit,after:$openCursor){{pageInfo{{hasNextPage endCursor}} nodes{{...on PullRequest{{{IDENTITY} {REVIEW}}}}}}}"
+    )
+}
 /// Pages of checks read for one pull request, the first included: a
 /// thousand checks. GitHub's state of the rollup covers any beyond.
 const CHECK_PAGES: usize = 10;
@@ -49,20 +59,24 @@ impl<E: ProcessExecutor> GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<AuthoredPullRequests, GitHubError> {
         repository.validate()?;
+        let open = usize::from(open.clamp(1, 100));
+        let first_page = open.min(OPEN_PAGE);
         let query = format!(
-            "query CagentsAuthoredPullRequests($open:String!,$all:String!,$openLimit:Int!,$allLimit:Int!){{viewer{{login}} open:search(query:$open,type:ISSUE,first:$openLimit){{nodes{{...on PullRequest{{{IDENTITY} {REVIEW}}}}}}} all:search(query:$all,type:ISSUE,first:$allLimit){{nodes{{...on PullRequest{{{IDENTITY}}}}}}}}}"
+            "query CagentsAuthoredPullRequests($open:String!,$all:String!,$openLimit:Int!,$allLimit:Int!,$openCursor:String){{viewer{{login}} {} all:search(query:$all,type:ISSUE,first:$allLimit){{nodes{{...on PullRequest{{{IDENTITY}}}}}}}}}",
+            open_search()
         );
         let search = format!(
             "repo:{}/{} is:pr author:@me sort:updated-desc",
             repository.owner, repository.name
         );
+        let open_query = format!("{search} is:open");
         let mut data = self.graphql(
             repository,
             &query,
             vec![
-                ("open", format!("{search} is:open").into()),
+                ("open", open_query.as_str().into()),
                 ("all", search.into()),
-                ("openLimit", GraphQlValue::Int(open.clamp(1, 100).into())),
+                ("openLimit", GraphQlValue::Int(first_page as i64)),
                 ("allLimit", GraphQlValue::Int(all.clamp(1, 100).into())),
             ],
             cancellation,
@@ -73,6 +87,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .filter(|login| !login.is_empty())
             .ok_or_else(|| GitHubError::Inspection("GitHub did not say who is signed in".into()))?
             .to_owned();
+        self.read_more_open(repository, &open_query, open, &mut data, cancellation)?;
         for node in data
             .pointer_mut("/open/nodes")
             .and_then(serde_json::Value::as_array_mut)
@@ -86,6 +101,81 @@ impl<E: ProcessExecutor> GitHubService<E> {
             open: decode_authored(&data, "open", repository)?,
             all: decode_authored(&data, "all", repository)?,
         })
+    }
+
+    /// Appends the open pull requests past the first page to `data`'s, up to
+    /// `limit` of them. GitHub may reorder the search between pages, as a
+    /// pull request is updated; one read twice is kept once, and one that
+    /// moved onto a page already read waits for the next listing, which the
+    /// change that moved it makes due.
+    fn read_more_open(
+        &self,
+        repository: &GitHubRepoKey,
+        search: &str,
+        limit: usize,
+        data: &mut serde_json::Value,
+        cancellation: &CancellationToken,
+    ) -> Result<(), GitHubError> {
+        let Some(open) = data.get_mut("open") else {
+            return Ok(());
+        };
+        let mut page_info = open
+            .as_object_mut()
+            .and_then(|open| open.remove("pageInfo"));
+        let Some(nodes) = open
+            .get_mut("nodes")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return Ok(());
+        };
+        let number =
+            |node: &serde_json::Value| node.get("number").and_then(serde_json::Value::as_u64);
+        while nodes.len() < limit {
+            let Some(cursor) = page_info
+                .as_ref()
+                .filter(|info| info["hasNextPage"] == true)
+                .and_then(|info| info["endCursor"].as_str())
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned)
+            else {
+                break;
+            };
+            let mut page = self.graphql(
+                repository,
+                &format!(
+                    "query CagentsAuthoredOpenPullRequests($open:String!,$openLimit:Int!,$openCursor:String){{{}}}",
+                    open_search()
+                ),
+                vec![
+                    ("open", search.into()),
+                    (
+                        "openLimit",
+                        GraphQlValue::Int((limit - nodes.len()).min(OPEN_PAGE) as i64),
+                    ),
+                    ("openCursor", cursor.into()),
+                ],
+                cancellation,
+            )?;
+            page_info = page
+                .pointer_mut("/open/pageInfo")
+                .map(serde_json::Value::take);
+            let more = page
+                .pointer_mut("/open/nodes")
+                .and_then(serde_json::Value::as_array_mut)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            if more.is_empty() {
+                break;
+            }
+            for node in more {
+                let known = number(&node)
+                    .is_some_and(|found| nodes.iter().any(|known| number(known) == Some(found)));
+                if !known && nodes.len() < limit {
+                    nodes.push(node);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -342,7 +432,7 @@ mod tests {
             arguments
                 .contains(&"all=repo:owner/repo is:pr author:@me sort:updated-desc".to_owned())
         );
-        assert!(arguments.contains(&"openLimit=50".to_owned()));
+        assert!(arguments.contains(&format!("openLimit={OPEN_PAGE}")));
         assert!(arguments.contains(&"allLimit=100".to_owned()));
         assert!(
             arguments
@@ -513,6 +603,75 @@ mod tests {
             listing.open[0].status_check_rollup.as_ref().unwrap().len(),
             100 * CHECK_PAGES
         );
+    }
+
+    fn open_page(numbers: std::ops::Range<u64>, next: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
+            "nodes": numbers.map(|number| node(number, "OPEN")).collect::<Vec<_>>(),
+        })
+    }
+
+    #[test]
+    fn open_pull_requests_are_read_a_page_at_a_time_up_to_the_limit() {
+        let first = serde_json::json!({"data": {
+            "viewer": {"login": "me"},
+            "open": open_page(1..11, Some("open-1")),
+            "all": {"nodes": [node(1, "OPEN")]},
+        }});
+        let mut responses = vec![first];
+        // An update between pages moves 10 onto the next page; it is kept once.
+        responses.push(serde_json::json!({"data": {"open": open_page(10..20, Some("open-2"))}}));
+        for (page, start) in (3..).zip([20, 30, 40, 50]) {
+            responses.push(serde_json::json!({"data": {
+                "open": open_page(start..start + 10, Some(&format!("open-{page}"))),
+            }}));
+        }
+        let (listing, commands) = read(responses);
+        let numbers = listing.open.iter().map(|pr| pr.number).collect::<Vec<_>>();
+        assert_eq!(numbers, (1..51).collect::<Vec<_>>());
+        assert_eq!(
+            commands.len(),
+            6,
+            "fifty open pull requests take six pages here"
+        );
+        let arguments = |command: &CommandSpec| {
+            command
+                .arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            !arguments(&commands[0])
+                .iter()
+                .any(|argument| argument.starts_with("openCursor="))
+        );
+        for (command, cursor) in commands[1..].iter().zip(["open-1", "open-2", "open-3"]) {
+            let arguments = arguments(command);
+            assert!(arguments.contains(&format!("openCursor={cursor}")));
+            assert!(arguments.contains(&format!("openLimit={OPEN_PAGE}")));
+            assert!(
+                !arguments
+                    .iter()
+                    .any(|argument| argument.starts_with("all="))
+            );
+        }
+        // The last page asks only for what the limit leaves.
+        assert!(arguments(&commands[5]).contains(&"openLimit=1".to_owned()));
+    }
+
+    #[test]
+    fn the_last_open_page_ends_the_listing() {
+        let first = serde_json::json!({"data": {
+            "viewer": {"login": "me"},
+            "open": open_page(1..11, Some("open-1")),
+            "all": {"nodes": []},
+        }});
+        let last = serde_json::json!({"data": {"open": open_page(11..14, None)}});
+        let (listing, commands) = read(vec![first, last]);
+        assert_eq!(listing.open.len(), 13);
+        assert_eq!(commands.len(), 2);
     }
 
     #[test]

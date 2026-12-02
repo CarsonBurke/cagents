@@ -97,6 +97,33 @@ class WorkBoardProjects(unittest.TestCase):
         self.helper()
         self.assertEqual(json.loads((self.config / "fixture-forge-prs.json").read_text()), seeds)
 
+    def test_the_open_listing_comes_a_page_at_a_time(self):
+        project = Path(json.loads(self.helper().stdout)["projects"][0])
+        name = project.name
+        (self.config / "fixture-forge-prs.json").write_text(json.dumps([{
+            "number": number, "url": f"https://github.com/octo-org/{name}/pull/{number}",
+            "title": f"Open {number}", "state": "OPEN", "headRefName": f"open-{number}",
+            "baseRefName": "main", "updatedAt": f"2026-11-01T00:00:{number:02}Z",
+            "author": {"login": "fixture"}, "headRepositoryOwner": {"login": "octo-org"},
+            "headRepository": {"name": name}} for number in range(1, 13)]))
+        search = f"repo:octo-org/{name} is:pr author:@me sort:updated-desc"
+        first = self.gh(project, "api", "graphql", "--hostname", "github.com",
+                        "-f", "query=query CagentsAuthoredPullRequests{viewer{login}}",
+                        "-f", f"open={search} is:open", "-f", f"all={search}",
+                        "-F", "openLimit=10", "-F", "allLimit=100")
+        data = json.loads(first.stdout)["data"]
+        self.assertEqual(data["viewer"]["login"], "fixture")
+        self.assertEqual(len(data["all"]["nodes"]), 12)
+        self.assertEqual([node["number"] for node in data["open"]["nodes"]], list(range(12, 2, -1)))
+        self.assertEqual(data["open"]["pageInfo"], {"hasNextPage": True, "endCursor": "10"})
+        rest = self.gh(project, "api", "graphql", "--hostname", "github.com",
+                       "-f", "query=query CagentsAuthoredOpenPullRequests{open}",
+                       "-f", f"open={search} is:open", "-F", "openLimit=10", "-f", "openCursor=10")
+        data = json.loads(rest.stdout)["data"]
+        self.assertEqual(set(data), {"open"})
+        self.assertEqual([node["number"] for node in data["open"]["nodes"]], [2, 1])
+        self.assertFalse(data["open"]["pageInfo"]["hasNextPage"])
+
     def test_a_spent_graphql_quota_fails_as_github_s_and_leaves_rest(self):
         project = Path(json.loads(self.helper().stdout)["projects"][0])
         self.assertEqual(self.authored(project).returncode, 0)
