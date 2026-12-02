@@ -1676,13 +1676,11 @@ impl Acp {
             ));
             return;
         }
-        if stopping || self.turn.is_none() || self.permissions.len() >= MAX_PERMISSIONS {
+        if self.turn.is_none() || self.permissions.len() >= MAX_PERMISSIONS {
             step.writes
                 .push(rpc::result(rpc, json!({"action": "cancel"})));
             return;
         }
-        // Asking is work of the turn's, not a wait on background commands.
-        self.at_work(&mut step.events);
         let message = params["message"].as_str().unwrap_or_default().trim();
         let (asks, fields, actions, description) =
             match elicitation::form(&params["requestedSchema"], elicitation::Dialect::Acp) {
@@ -1749,10 +1747,28 @@ impl Acp {
                     )
                 }
             };
+        let subagent = self.subagents.owner(&call).map(str::to_owned);
+        let permission = Permission {
+            rpc: rpc.clone(),
+            asks,
+            call,
+            subagent,
+        };
+        if stopping {
+            step.writes.push(rpc::result(rpc, permission.cancelled()));
+            self.unanswered(
+                &permission,
+                "Stopped before it was answered",
+                &mut step.events,
+            );
+            return;
+        }
+        // Asking is work of the turn's, not a wait on background commands.
+        self.at_work(&mut step.events);
         self.next_permission += 1;
         let id = format!("acp-permission:{}", self.next_permission);
-        let subagent = self.subagents.owner(&call).map(str::to_owned);
-        let who = match &subagent {
+        let subagent = &permission.subagent;
+        let who = match subagent {
             Some(subagent) => self.subagents.name(subagent).to_string(),
             None => self.profile.label.to_owned(),
         };
@@ -1771,15 +1787,7 @@ impl Acp {
         {
             step.events.push(subagents::waiting(subagent.clone(), true));
         }
-        self.permissions.insert(
-            id,
-            Permission {
-                rpc: rpc.clone(),
-                asks,
-                call,
-                subagent,
-            },
-        );
+        self.permissions.insert(id, permission);
     }
 
     /// Keeps `record`, what became of a form's questions, as the output of

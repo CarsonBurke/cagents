@@ -41,7 +41,8 @@ word:
   question    asks one question with `ask_question`, as Antigravity 1.5.20
               does: a form (`elicitation/create`) to a client that offers
               forms, otherwise numbered prose in the chat, ending the turn;
-              `questions` adds a second one that takes any of its answers
+              `questions` adds a second one that takes any of its answers;
+              `late question` sends the form only after Stop
   form        asks for a plain MCP form: one of fixed choices, and yes or
               no, neither of which takes typed text
   refuse      ends the turn with the `refusal` stop reason
@@ -798,7 +799,7 @@ class Agent:
         elif "form" in words:
             stop = self.form(session)
         elif "question" in words or "questions" in words:
-            stop = self.question(session, both="questions" in words)
+            stop = self.question(session, both="questions" in words, late="late" in words)
         elif "title" in words:
             session.title = "Fixture conversation title"
             self.remember(session)
@@ -1016,7 +1017,7 @@ class Agent:
         self.say(session, "Left config.toml unchanged.")
         return "end_turn"
 
-    def question(self, session, both=False):
+    def question(self, session, both=False, late=False):
         """Antigravity 1.5.20's `ask_question`, as recorded with
         gemini-3.8-flash: the call, then a form to a client that offers
         forms, otherwise the questions as numbered prose and the end of the
@@ -1028,7 +1029,11 @@ class Agent:
                                   "Copy them from the build host over SSH",
                                   "They're on a backup disk; I'll mount it",
                                   "Use the 1-minute bars and resample them"]}]
-        if both:
+        if late:
+            questions = [{"question": "Which color should the logo use?",
+                          "is_multi_select": False,
+                          "options": ["Green", "Red", "Blue"]}]
+        elif both:
             questions.append({"question": "Which symbols should I check first?",
                               "is_multi_select": True,
                               "options": ["SPY", "QQQ", "IWM"]})
@@ -1039,6 +1044,10 @@ class Agent:
                             "toolCallId": call, "name": "ask_question", "args": args,
                             "status": status, "kind": "other", "title": "Run ask_question",
                             "rawInput": args})
+        if late and not self.pause(60, session):
+            session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                            "status": "failed"})
+            return "end_turn"
         if not self.forms:
             self.say(session, "\n" + "\n".join(
                 q["question"] + "\n" + "".join(f"- [{n}] {o}\n" for n, o in enumerate(q["options"], 1))
