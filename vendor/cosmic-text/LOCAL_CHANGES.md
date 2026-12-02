@@ -144,3 +144,12 @@ Overscan for edge fades (cagents #2824)
 Why: an editor inside padding cut its text at the padding's inner edge, so a scrolled draft looked sliced in half (#2824). Drawing the neighboring lines into the padding lets the app fade them out instead.
 
 Coverage: `editor_widget::tests::native_overscan_draws_text_past_the_viewport_and_reports_how_far` in cagents-ui. Remove this patch when upstream can draw text past the scroll viewport.
+
+Plain ASCII shaping (cagents #5200)
+
+Printable ASCII and horizontal tabs resolve to one left-to-right run. Build
+that run directly and use the same font shaping and wrapping as other text.
+ASCII runs also skip the Unicode script lookup for font fallback. A line
+without attribute spans shares its default attributes across glyphs. The
+wrapped_ellipsis contract checks the long-line span allocation and the final
+glyph's source range.

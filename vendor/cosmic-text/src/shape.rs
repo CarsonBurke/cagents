@@ -153,6 +153,7 @@ fn shape_fallback(
     assert_eq!(rtl, span_rtl);
 
     let attrs = attrs_list.get_span(start_run);
+    let has_spans = !attrs_list.spans.is_empty();
     let mut rb_font_features = Vec::new();
 
     // Convert attrs::Feature to harfrust::Feature
@@ -212,7 +213,13 @@ fn shape_fallback(
             missing.push(start_glyph);
         }
 
-        let attrs = attrs_list.get_span(start_glyph);
+        let glyph_attrs;
+        let attrs = if has_spans {
+            glyph_attrs = attrs_list.get_span(start_glyph);
+            &glyph_attrs
+        } else {
+            &attrs
+        };
         let x_advance = pos.x_advance as f32 / font_scale
             + attrs.letter_spacing_opt.map_or(0.0, |spacing| spacing.0);
         let y_advance = pos.y_advance as f32 / font_scale;
@@ -235,7 +242,7 @@ fn shape_fallback(
             //TODO: color should not be related to shaping
             color_opt: attrs.color_opt,
             metadata: attrs.metadata,
-            cache_key_flags: override_fake_italic(attrs.cache_key_flags, font, &attrs),
+            cache_key_flags: override_fake_italic(attrs.cache_key_flags, font, attrs),
             metrics_opt: attrs.metrics_opt.map(Into::into),
         });
     }
@@ -286,18 +293,22 @@ fn shape_run(
         scripts.clear();
         scripts
     };
-    for c in line[start_run..end_run].chars() {
-        match c.script() {
-            Script::Common | Script::Inherited | Script::Latin | Script::Unknown => (),
-            script => {
-                if !scripts.contains(&script) {
-                    scripts.push(script);
+    let run = &line[start_run..end_run];
+    // ASCII scripts are Common or Latin, neither of which guides fallback.
+    if !run.is_ascii() {
+        for c in run.chars() {
+            match c.script() {
+                Script::Common | Script::Inherited | Script::Latin | Script::Unknown => (),
+                script => {
+                    if !scripts.contains(&script) {
+                        scripts.push(script);
+                    }
                 }
             }
         }
     }
 
-    log::trace!("      Run {:?}: '{}'", &scripts, &line[start_run..end_run],);
+    log::trace!("      Run {:?}: '{}'", &scripts, run);
 
     let attrs = attrs_list.get_span(start_run);
 
@@ -309,7 +320,7 @@ fn shape_run(
         &fonts,
         &default_families,
         &scripts,
-        &line[start_run..end_run],
+        run,
         attrs.weight,
     );
 
@@ -1424,59 +1435,78 @@ impl ShapeLine {
         cached_spans.clear();
         cached_spans.extend(spans.drain(..).rev());
 
-        let bidi = unicode_bidi::BidiInfo::new(line, None);
-        let rtl = if bidi.paragraphs.is_empty() {
-            false
-        } else {
-            bidi.paragraphs[0].level.is_rtl()
-        };
+        // Printable ASCII and horizontal tabs form a single LTR run. With
+        // no RTL character or directional control, numbers and neutrals
+        // resolve to the same level as the paragraph.
+        let needs_bidi = line
+            .bytes()
+            .any(|byte| !matches!(byte, b'\t' | b' '..=b'~'));
+        let bidi = needs_bidi.then(|| unicode_bidi::BidiInfo::new(line, None));
+        let rtl = bidi
+            .as_ref()
+            .and_then(|bidi| bidi.paragraphs.first())
+            .is_some_and(|paragraph| paragraph.level.is_rtl());
 
         log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
 
-        for para_info in &bidi.paragraphs {
-            let line_rtl = para_info.level.is_rtl();
-            assert_eq!(line_rtl, rtl);
+        if let Some(bidi) = &bidi {
+            for para_info in &bidi.paragraphs {
+                let line_rtl = para_info.level.is_rtl();
+                assert_eq!(line_rtl, rtl);
 
-            let line_range = para_info.range.clone();
-            let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
+                let line_range = para_info.range.clone();
+                let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(bidi, para_info));
 
-            // Find consecutive level runs. We use this to create Spans.
-            // Each span is a set of characters with equal levels.
-            let mut start = line_range.start;
-            let mut run_level = levels[start];
-            spans.reserve(line_range.end - start + 1);
+                // Find consecutive level runs. We use this to create Spans.
+                // Each span is a set of characters with equal levels.
+                let mut start = line_range.start;
+                let mut run_level = levels[start];
+                spans.reserve(line_range.end - start + 1);
 
-            for (i, &new_level) in levels
-                .iter()
-                .enumerate()
-                .take(line_range.end)
-                .skip(start + 1)
-            {
-                if new_level != run_level {
-                    // End of the previous run, start of a new one.
-                    let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
-                    span.build(
-                        font_system,
-                        line,
-                        attrs_list,
-                        start..i,
-                        line_rtl,
-                        run_level,
-                        shaping,
-                    );
-                    spans.push(span);
-                    start = i;
-                    run_level = new_level;
+                for (i, &new_level) in levels
+                    .iter()
+                    .enumerate()
+                    .take(line_range.end)
+                    .skip(start + 1)
+                {
+                    if new_level != run_level {
+                        // End of the previous run, start of a new one.
+                        let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+                        span.build(
+                            font_system,
+                            line,
+                            attrs_list,
+                            start..i,
+                            line_rtl,
+                            run_level,
+                            shaping,
+                        );
+                        spans.push(span);
+                        start = i;
+                        run_level = new_level;
+                    }
                 }
+                let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+                span.build(
+                    font_system,
+                    line,
+                    attrs_list,
+                    start..line_range.end,
+                    line_rtl,
+                    run_level,
+                    shaping,
+                );
+                spans.push(span);
             }
+        } else if !line.is_empty() {
             let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
             span.build(
                 font_system,
                 line,
                 attrs_list,
-                start..line_range.end,
-                line_rtl,
-                run_level,
+                0..line.len(),
+                false,
+                unicode_bidi::Level::ltr(),
                 shaping,
             );
             spans.push(span);
@@ -2818,7 +2848,10 @@ impl ShapeLine {
                                         font_size,
                                         Some(SpanWordGlyphPos::with_wordglyph(
                                             span_index,
-                                            WordGlyphPos::new(if word.blank { i + 1 } else { i }, 0),
+                                            WordGlyphPos::new(
+                                                if word.blank { i + 1 } else { i },
+                                                0,
+                                            ),
                                         )),
                                         width_opt,
                                         ellipsize,
