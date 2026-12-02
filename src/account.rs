@@ -1883,11 +1883,10 @@ mod tests {
             antigravity.home_directory(&environment(&[("HOME", "/home/a")])),
             Some(PathBuf::from("/home/a/.gemini"))
         );
-        // Its launches resolve that home on their own; with no variable to
-        // export, binding a recipe to it leaves the recipe unchanged.
+        // Its system launches resolve that home without a selector.
         assert_eq!(
             antigravity.launch_home_in(&environment(&[("HOME", "/home/a")])),
-            Some(PathBuf::from("/home/a/.gemini"))
+            None
         );
         // Muse keeps its login in its XDG configuration, which it too
         // resolves on its own.
