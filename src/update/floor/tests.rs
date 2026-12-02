@@ -44,6 +44,7 @@ struct FakeSource {
     transient_task_at_shutdown_confirm: bool,
     lose_prepare_ack: bool,
     predicted_service: bool,
+    predict_service_once: bool,
     fail_inventory: bool,
     existing_checkpoint: bool,
     work_arrives_during_preparation: bool,
@@ -240,6 +241,9 @@ impl FloorSource for FakeSource {
                 .unwrap()
                 .sessions
                 .retain(|item| item.id != id);
+            // A prediction from these straddled reads also sees a transient
+            // owner. Only the following, coherent read can select the scope.
+            self.predict_service_once = true;
         }
         Ok(self.inventory.clone())
     }
@@ -517,7 +521,7 @@ impl FloorSource for FakeSource {
         Ok(record)
     }
     fn predict_service(&mut self, _: &impact::Preview, _: &Inventory) -> Result<bool, UpdateError> {
-        Ok(self.predicted_service)
+        Ok(self.predicted_service || std::mem::take(&mut self.predict_service_once))
     }
     fn preflight(
         &mut self,
@@ -723,6 +727,7 @@ fn fixture() -> FakeSource {
         transient_task_at_shutdown_confirm: false,
         lose_prepare_ack: false,
         predicted_service: false,
+        predict_service_once: false,
         fail_inventory: false,
         existing_checkpoint: false,
         work_arrives_during_preparation: false,
@@ -1639,10 +1644,20 @@ fn a_kept_terminal_that_exits_during_typed_review_requires_a_fresh_review() {
 
 #[test]
 fn a_listed_chat_exiting_between_inventory_reads_refreshes_the_stop_list() {
+    check_exiting_listed_chat(true);
+}
+
+#[test]
+fn the_only_listed_chat_exiting_goes_back_to_the_ordinary_review() {
+    check_exiting_listed_chat(false);
+}
+
+fn check_exiting_listed_chat(has_remaining: bool) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let (mut source, _, removed) = blocked_interrupt_fixture(false);
-    let remaining = add_chat(&mut source, impact::Disposition::Blocked, true);
+    let remaining =
+        has_remaining.then(|| add_chat(&mut source, impact::Disposition::Blocked, true));
     let retire = Arc::new(AtomicBool::new(false));
     source.retire_listed_chat_in_inventory = Some((removed, retire.clone()));
     let worker = spawn_source(source, path, true);
@@ -1651,10 +1666,13 @@ fn a_listed_chat_exiting_between_inventory_reads_refreshes_the_stop_list() {
     confirm_stop(path, &old_stop);
     let renewed = await_prompt(path, |confirmation| {
         confirmation.nonce != old_stop.confirmation.as_ref().unwrap().nonce
-            && confirmation
-                .stop
-                .as_ref()
-                .is_some_and(|list| list.items.len() == 1 && list.items[0].id == remaining)
+            && match (remaining, &confirmation.stop) {
+                (Some(remaining), Some(list)) => {
+                    list.items.len() == 1 && list.items[0].id == remaining
+                }
+                (None, None) => true,
+                _ => panic!("review did not reflect the remaining scope"),
+            }
     });
     submit(path, &renewed, UpdateChoice::Cancel);
     let (result, source) = finish(worker);
@@ -2999,7 +3017,7 @@ fn stop_review_keeps_consent_when_only_chat_activity_changes() {
                 source.inventory.chat_states.insert(chat, "working".into());
             }
             let list = stop_list(&source.preview, &source.inventory, true)?;
-            Ok((source.preview.clone(), list))
+            Ok((source.preview.clone(), Some(list)))
         })
     });
     let first = await_stop(directory.path());

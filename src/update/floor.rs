@@ -1228,10 +1228,6 @@ fn quiesce_inner(
             Err(error) => return Err(error.into()),
         }
     }
-    if !service {
-        let inventory = source.inventory(&daemon, true)?;
-        service = source.predict_service(&preview, &inventory)?;
-    }
     'review: loop {
         let (reviewed, listed) = confirmation::wait_stop(state, job, terminal, || {
             let current = source.observe()?;
@@ -1242,12 +1238,18 @@ fn quiesce_inner(
             {
                 return Err(invalid("The source changed during stop review"));
             }
+            let mut observed_service = service;
             let (current, mut list, _) =
                 reviewed_inventory(source, current, |source, current, inventory| {
-                    service |= needs_service_stop(current.daemon.as_ref().unwrap())
+                    observed_service = service
+                        || needs_service_stop(current.daemon.as_ref().unwrap())
                         || source.predict_service(current, inventory)?;
-                    Ok(service)
+                    Ok(observed_service)
                 })?;
+            service = observed_service;
+            if !service && list.items.is_empty() {
+                return Ok((current, None));
+            }
             // Mint the service capability before asking, then validate it again
             // against a fresh descriptor/job digest immediately before the action.
             if service {
@@ -1257,8 +1259,11 @@ fn quiesce_inner(
                 // Turns were settled before this list; a late one is refused.
                 list.interrupted_turns.clear();
             }
-            Ok((current, list))
+            Ok((current, Some(list)))
         })?;
+        let Some(listed) = listed else {
+            return Ok(FloorProgress::ReviewAgain(Box::new(preview)));
+        };
         let current = source.observe()?;
         let (latest, latest_list, inventory) =
             reviewed_inventory(source, current, |_, _, _| Ok(service))?;
