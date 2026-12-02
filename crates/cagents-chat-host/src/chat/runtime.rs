@@ -1,4 +1,5 @@
 //! Daemon-owned, non-PTY provider actor. Detaching never stops its transport.
+use super::native_holder::Holder;
 #[cfg(target_os = "linux")]
 use super::native_holder::NativeExit;
 use super::{
@@ -46,7 +47,7 @@ pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
 pub(super) use retained_actor::execution_exit::codex_owner_abandoned;
 #[cfg(target_os = "linux")]
-pub(super) use retained_actor::execution_exit::native_holder_exit;
+pub(super) use retained_actor::execution_exit::{native_holder_exit, wait_for_exact_exit};
 #[cfg(any(test, feature = "test-support"))]
 pub use retained_actor::journal::ContinuityLoss;
 pub use retained_actor::journal::OutboxEntry;
@@ -112,7 +113,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_LIMIT: Duration = Duration::from_secs(300);
 // Pipe EOF may precede the kernel's child-exit publication. Do not turn that
 // short interval into an uncertain provider owner, or wait for a live writer.
-const PROTOCOL_EXIT_GRACE: Duration = Duration::from_millis(100);
+pub(super) const PROTOCOL_EXIT_GRACE: Duration = Duration::from_millis(100);
 const PRESENT_INTERVAL: Duration = Duration::from_millis(50);
 /// Frames parsed per poll iteration: bounded so a provider flood cannot starve
 /// the stdin writer or queued UI commands.
@@ -1186,6 +1187,21 @@ impl LocalHandle {
                 // exited instead of waiting out an acknowledgement nobody will send.
                 let cancelled = actor.stop.load(Ordering::Acquire);
                 draining.store(true, Ordering::Release);
+                let result = if !cancelled
+                    && actor.native_holder.as_ref().is_some_and(Holder::memory_exit)
+                {
+                    let detail = result
+                        .as_ref()
+                        .err()
+                        .map_or("The Codex app-server exited.", String::as_str);
+                    Err(memory_exit_report(
+                        crate::daemon::process_scope::Killer::Oomd,
+                        false,
+                        detail,
+                    ))
+                } else {
+                    result
+                };
                 let unexpected_loss = result.is_err() && !cancelled;
                 // Only a run that ended in order left its output consistent,
                 // and only a courier still waiting needs what followed it.
@@ -2998,7 +3014,11 @@ fn spawn_provider(
             .map_err(|error| format!("Cannot start {}: {error}", spec.program))?;
         child.stop_detached = false;
         if let Some(scope) = &mut child.scope
-            && let Err(error) = scope.keep_commands_apart(pid, Vec::new(), wake)
+            && let Err(error) = scope.keep_commands_apart(
+                pid,
+                Vec::new(),
+                crate::daemon::process_scope::CommandStopReporter::Local(wake),
+            )
         {
             tracing::warn!(%error, pid, "cannot monitor provider command cgroups");
         }
@@ -3463,7 +3483,6 @@ thread_local! {
 /// A provider that exited without being asked to, naming memory exhaustion
 /// when the provider's cgroup shows the system ended it for that.
 fn exit_report(child: &ChildGuard, status: std::process::ExitStatus) -> String {
-    use crate::daemon::process_scope::Killer;
     use std::os::unix::process::ExitStatusExt;
     let exited = format!("{}{status}", super::failure::PROVIDER_EXITED);
     let Some(scope) = child.scope.as_ref() else {
@@ -3472,20 +3491,27 @@ fn exit_report(child: &ChildGuard, status: std::process::ExitStatus) -> String {
     let killer = (status.signal() == Some(libc::SIGKILL))
         .then(|| scope.provider_killer())
         .flatten();
-    let out_of_memory = super::failure::PROVIDER_OUT_OF_MEMORY;
     match killer {
-        // A shared cgroup is killed whole.
-        Some(Killer::Oomd) if scope.keeps_commands_apart() => {
-            format!("{out_of_memory} systemd-oomd ended it. {exited}")
-        }
-        Some(Killer::Oomd) => format!(
-            "{out_of_memory} systemd-oomd ended it and the commands it was running. {exited}"
-        ),
-        Some(Killer::Kernel) => {
-            format!("{out_of_memory} The kernel's out-of-memory killer ended it. {exited}")
-        }
+        Some(killer) => memory_exit_report(killer, !scope.keeps_commands_apart(), &exited),
         None => exited,
     }
+}
+
+fn memory_exit_report(
+    killer: crate::daemon::process_scope::Killer,
+    shared_scope: bool,
+    detail: &str,
+) -> String {
+    use crate::daemon::process_scope::Killer;
+    let reason = match killer {
+        Killer::Oomd if shared_scope => "systemd-oomd ended it and the commands it was running.",
+        Killer::Oomd => "systemd-oomd ended it.",
+        Killer::Kernel => "The kernel's out-of-memory killer ended it.",
+    };
+    format!(
+        "{} {reason} {detail}",
+        super::failure::PROVIDER_OUT_OF_MEMORY
+    )
 }
 
 /// One notice for the commands memory exhaustion stopped since the last
@@ -4236,10 +4262,14 @@ impl Actor {
             Some(scope) => scope.take_command_stops(),
             None => return,
         };
+        self.publish_command_stops(&stops);
+    }
+
+    fn publish_command_stops(&mut self, stops: &[crate::daemon::process_scope::CommandStop]) {
         if stops.is_empty() {
             return;
         }
-        let message = command_stop_report(&stops, self.command_stops);
+        let message = command_stop_report(stops, self.command_stops);
         self.command_stops += stops.len();
         self.apply(Event::Error {
             message,

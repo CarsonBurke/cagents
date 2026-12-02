@@ -51,8 +51,8 @@ use std::{
     fs, io,
     io::Write,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{ffi::OsStrExt, fs::DirBuilderExt, net::UnixStream},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::DirBuilderExt},
     },
     path::{Path, PathBuf},
     sync::{
@@ -63,7 +63,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::daemon::process_scope::{CommandStop, Killer};
+use crate::daemon::process_scope::{CommandStop, CommandStopReporter, Killer};
 
 const ROOT: &str = "/sys/fs/cgroup";
 const PROVIDER: &str = "provider";
@@ -146,7 +146,7 @@ impl ProviderScope {
         &mut self,
         root: u32,
         kept: Vec<u32>,
-        wake: Option<UnixStream>,
+        reporter: CommandStopReporter,
     ) -> io::Result<()> {
         let Some(layout) = &self.layout else {
             return Ok(());
@@ -166,7 +166,7 @@ impl ProviderScope {
             next: 0,
             by_head: HashMap::new(),
         };
-        self.sweeper = Some(Sweeper::start(leaves, wake)?);
+        self.sweeper = Some(Sweeper::start(leaves, reporter)?);
         Ok(())
     }
 
@@ -174,6 +174,17 @@ impl ProviderScope {
     /// after the provider has exited; oomd marks a cgroup before killing it.
     pub fn provider_killer(&self) -> Option<Killer> {
         killer(&self.provider)
+    }
+
+    /// Let the daemon retain the same cgroup evidence if the holder dies.
+    pub fn provider_directory(&self) -> BorrowedFd<'_> {
+        self.provider.as_fd()
+    }
+
+    /// An oomd mark describes a kill of the whole leaf. Kernel counters only
+    /// identify the leaf, which the native holder can share with its provider.
+    pub fn provider_oomd_marked(directory: &fs::File) -> bool {
+        oomd_marked(directory)
     }
 
     /// The owner will [`Self::poke`] on all of the provider's output and on
@@ -513,7 +524,6 @@ struct Shared {
     activity_reported: AtomicBool,
     epoch: Instant,
     stops: Mutex<Vec<CommandStop>>,
-    wake: Mutex<Option<UnixStream>>,
 }
 
 impl Shared {
@@ -550,7 +560,7 @@ struct Sweeper {
 }
 
 impl Sweeper {
-    fn start(mut leaves: Leaves, wake: Option<UnixStream>) -> io::Result<Self> {
+    fn start(mut leaves: Leaves, mut reporter: CommandStopReporter) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             // The provider is starting and may start commands at once.
@@ -558,7 +568,6 @@ impl Sweeper {
             activity_reported: AtomicBool::new(false),
             epoch: Instant::now(),
             stops: Mutex::new(Vec::new()),
-            wake: Mutex::new(wake),
         });
         // SAFETY: eventfd takes only an initial count and flags.
         let poke = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
@@ -599,18 +608,26 @@ impl Sweeper {
                         sweep.hasten();
                     }
                     if !stops.is_empty() {
-                        sweep
-                            .stops
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .extend(stops);
-                        if let Some(wake) = sweep
-                            .wake
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .as_mut()
-                        {
-                            let _ = wake.write(&[1]);
+                        match &mut reporter {
+                            CommandStopReporter::Local(wake) => {
+                                sweep
+                                    .stops
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .extend(stops);
+                                if let Some(wake) = wake {
+                                    let _ = wake.write(&[1]);
+                                }
+                            }
+                            CommandStopReporter::Holder(channel) => {
+                                for stop in &stops {
+                                    if let Ok(bytes) = serde_json::to_vec(stop)
+                                        && let Err(error) = channel.send(&bytes)
+                                    {
+                                        tracing::debug!(%error, "Could not deliver command memory notice");
+                                    }
+                                }
+                            }
                         }
                     }
                     let timed = !leaves.by_head.is_empty() && (!leaves.watched() || leaves.created);
@@ -977,7 +994,6 @@ mod tests {
             activity_reported: AtomicBool::new(activity_reported),
             epoch: Instant::now() - age,
             stops: Mutex::new(Vec::new()),
-            wake: Mutex::new(None),
         }
     }
 

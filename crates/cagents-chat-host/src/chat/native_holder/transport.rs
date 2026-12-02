@@ -12,6 +12,7 @@ use crate::{
         codex_temp::{PrivateDir, TEMP_ENV_KEYS},
         holder_registry::{self as registry, Kind, Process, Record},
         owned_children::DetachedWork,
+        process_scope::{CommandStop, CommandStopReporter, ProviderScope},
     },
     model::HostSessionProof,
 };
@@ -23,7 +24,7 @@ use std::{
         fd::{AsFd, AsRawFd, FromRawFd, RawFd},
         unix::{
             fs::MetadataExt,
-            net::{UnixListener, UnixStream},
+            net::{UnixDatagram, UnixListener, UnixStream},
             process::CommandExt,
         },
     },
@@ -140,6 +141,8 @@ enum Request {
     Spawn {
         protocol: u32,
         spawn: Box<Spawn>,
+        #[serde(default)]
+        memory_observation: bool,
     },
     Confirm {
         thread: String,
@@ -171,6 +174,8 @@ enum Request {
         archive_reference: bool,
         #[serde(default)]
         indexed_receipts: bool,
+        #[serde(default)]
+        memory_observation: bool,
     },
     PinnedLaunchDirectory,
     /// Stop the provider and every child of the holder.
@@ -230,6 +235,7 @@ pub struct Holder {
     sparing_release: bool,
     control_peer: Process,
     control_poisoned: bool,
+    memory: Option<MemoryObservation>,
     #[cfg(target_os = "macos")]
     update_server: Option<Process>,
     #[cfg(target_os = "macos")]
@@ -237,7 +243,72 @@ pub struct Holder {
     identity: super::Detached,
 }
 
+struct MemoryObservation {
+    /// The holder retains this socket too, keeping queued reports through
+    /// a daemon handoff. Only the attached daemon consumes them.
+    reports: Option<UnixDatagram>,
+    directory: std::fs::File,
+}
+
 impl Holder {
+    pub(in crate::chat) fn command_stop_fd(&self) -> RawFd {
+        self.memory
+            .as_ref()
+            .and_then(|memory| memory.reports.as_ref())
+            .map_or(-1, AsRawFd::as_raw_fd)
+    }
+
+    pub(in crate::chat) fn take_command_stops(&mut self) -> Vec<CommandStop> {
+        let Some(memory) = &mut self.memory else {
+            return Vec::new();
+        };
+        let Some(reports) = &memory.reports else {
+            return Vec::new();
+        };
+        let mut stops = Vec::new();
+        let mut packet = [0; 128];
+        // Leave further packets readable so ordinary WebSocket traffic gets a turn.
+        for _ in 0..64 {
+            match reports.recv(&mut packet) {
+                Ok(bytes) => {
+                    stops.extend(serde_json::from_slice::<CommandStop>(&packet[..bytes]).ok())
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    tracing::debug!(%error, "Native holder memory notices are unavailable");
+                    memory.reports = None;
+                    break;
+                }
+            }
+        }
+        stops
+    }
+
+    pub(in crate::chat) fn memory_exit(&self) -> bool {
+        let Some(memory) = &self.memory else {
+            return false;
+        };
+        if !ProviderScope::provider_oomd_marked(&memory.directory) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use super::super::runtime::{PROTOCOL_EXIT_GRACE, wait_for_exact_exit};
+            let server = self
+                .identity
+                .server_process
+                .as_ref()
+                .unwrap_or(self.server());
+            // The socket can disappear just before the pidfd becomes ready.
+            wait_for_exact_exit(server, PROTOCOL_EXIT_GRACE).unwrap_or(false)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            false
+        }
+    }
+
     pub(crate) fn pinned_launch_directory(
         &mut self,
     ) -> Result<
@@ -776,19 +847,18 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
             &Request::Spawn {
                 protocol: PROTOCOL,
                 spawn: Box::new(request),
+                memory_observation: true,
             },
             START_TIMEOUT,
         )?;
-        match receive(&control, START_TIMEOUT)? {
-            Some(Report::Started {
+        let (report, memory) = receive_with_memory(&control, START_TIMEOUT)?;
+        match report {
+            Report::Started {
                 protocol,
                 record,
                 directory_pin,
                 sparing_release,
-            }) if protocol == PROTOCOL
-                && record.holder.pid == pid
-                && record.holder.is_current() =>
-            {
+            } if protocol == PROTOCOL && record.holder.pid == pid && record.holder.is_current() => {
                 crate::daemon::process_scope::warn_if_shared(
                     record.holder.pid as u32,
                     record.root.pid as u32,
@@ -799,14 +869,15 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
                         directory_pin,
                         sparing_release,
                     },
+                    memory,
                 ))
             }
-            Some(Report::Failed(error)) => Err(error),
+            Report::Failed(error) => Err(error),
             _ => Err("Native holder did not acknowledge its server".into()),
         }
     })();
     match result {
-        Ok((record, capabilities)) => Ok(Holder {
+        Ok((record, capabilities, memory)) => Ok(Holder {
             control: Some(control),
             release_on_drop: true,
             durable: false,
@@ -815,6 +886,7 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
             // The holder has already answered on its end.
             control_peer: crate::pinned_process::handed_end_peer(creator, record.holder.clone()),
             control_poisoned: false,
+            memory,
             #[cfg(target_os = "macos")]
             update_server: None,
             #[cfg(target_os = "macos")]
@@ -983,11 +1055,13 @@ fn adopt_with_history(
             only_requested_source: !import_history,
             archive_reference: true,
             indexed_receipts: true,
+            memory_observation: true,
         },
         TIMEOUT,
     )?;
-    match receive(&control, TIMEOUT)? {
-        Some(Report::Adopted(recovery)) => {
+    let (report, memory) = receive_with_memory(&control, TIMEOUT)?;
+    match report {
+        Report::Adopted(recovery) => {
             let mut recovery = recovery.import_history()?;
             recovery.validate_original_role(&record.boot, &record.application)?;
             if recovery.source.id != source.id
@@ -1008,6 +1082,7 @@ fn adopt_with_history(
                     sparing_release: capabilities.sparing_release,
                     control_peer: record.holder.clone(),
                     control_poisoned: false,
+                    memory,
                     #[cfg(target_os = "macos")]
                     update_server: None,
                     #[cfg(target_os = "macos")]
@@ -1024,7 +1099,7 @@ fn adopt_with_history(
                 recovery,
             ))
         }
-        Some(Report::Failed(error)) => Err(error),
+        Report::Failed(error) => Err(error),
         _ => Err("Native holder did not acknowledge adoption".into()),
     }
 }
@@ -1072,7 +1147,8 @@ struct Residence {
     release_scope: Option<ReleaseScope>,
     /// This holder's divided cgroup scope, when the user manager gave one.
     /// The commands of the confirmed server are kept apart from it.
-    scope: Option<crate::daemon::process_scope::ProviderScope>,
+    scope: Option<ProviderScope>,
+    memory_reports: Option<(UnixDatagram, Option<UnixDatagram>)>,
     // The holder, which outlives daemon handoffs, owns this directory.
     temp: Option<PrivateDir>,
 }
@@ -1087,7 +1163,7 @@ enum ReleaseScope {
 impl Residence {
     fn start(
         spawn: Spawn,
-        scope: Option<crate::daemon::process_scope::ProviderScope>,
+        scope: Option<ProviderScope>,
         on_spawn: impl FnOnce(),
     ) -> Result<Self, String> {
         // Watch for child exits before creating children so even a very
@@ -1156,8 +1232,15 @@ impl Residence {
             root: Process::read(child.id()).map_err(|error| error.to_string())?,
         };
         let provider_pidfd = pin_provider_process(&record.root)?;
+        let memory_reports = scope.as_ref().and_then(|_| {
+            let (read, write) = UnixDatagram::pair().ok()?;
+            read.set_nonblocking(true).ok()?;
+            write.set_nonblocking(true).ok()?;
+            Some((read, Some(write)))
+        });
         let residence = Self {
             scope,
+            memory_reports,
             provider_pidfd,
             owner_application: crate::instance::APPLICATION_ID.into(),
             indexed_receipts: spawn.indexed_receipts,
@@ -1522,8 +1605,38 @@ impl Residence {
     fn keep_commands_apart(&mut self, server: u32) {
         if let Some(scope) = &mut self.scope {
             let launcher = self.record.root.pid as u32;
-            let _ = scope.keep_commands_apart(server, vec![std::process::id(), launcher], None);
+            let reporter = self
+                .memory_reports
+                .as_mut()
+                .and_then(|(_, sender)| sender.take())
+                .map_or(
+                    CommandStopReporter::Local(None),
+                    CommandStopReporter::Holder,
+                );
+            let _ = scope.keep_commands_apart(server, vec![std::process::id(), launcher], reporter);
         }
+    }
+
+    fn send_with_memory(
+        &self,
+        control: &UnixStream,
+        report: &Report,
+        requested: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let observation = self.scope.as_ref().zip(self.memory_reports.as_ref());
+        if let Some((scope, (reports, _))) = observation.filter(|_| requested) {
+            return crate::descriptor_frame::send_json_with_fds_until(
+                control,
+                report,
+                &[reports.as_fd(), scope.provider_directory()],
+                Instant::now() + timeout,
+                MAX_FRAME,
+                2,
+                crate::descriptor_frame::FrameByteOrder::BigEndian,
+            );
+        }
+        send(control, report, timeout)
     }
 
     fn verify_server(&self, server: &Process) -> Result<(), String> {
@@ -1595,6 +1708,7 @@ impl Residence {
                     only_requested_source,
                     archive_reference,
                     indexed_receipts,
+                    memory_observation,
                 } => {
                     let application =
                         application.unwrap_or_else(|| self.record.application.clone());
@@ -1621,8 +1735,16 @@ impl Residence {
                                     Ok(recovery) => Report::Adopted(recovery),
                                     Err(error) => Report::Failed(error),
                                 };
-                            if send(&control, &report, TIMEOUT).is_ok()
-                                && matches!(report, Report::Adopted(_))
+                            let adopted = matches!(report, Report::Adopted(_));
+                            if self
+                                .send_with_memory(
+                                    &control,
+                                    &report,
+                                    memory_observation && adopted,
+                                    TIMEOUT,
+                                )
+                                .is_ok()
+                                && adopted
                             {
                                 return self.attend(control);
                             }
@@ -1962,6 +2084,32 @@ fn receive<T: DeserializeOwned>(
         .map_err(|error| error.to_string())
 }
 
+/// Old holders acknowledge without descriptors using the same frame format.
+fn receive_with_memory(
+    control: &UnixStream,
+    timeout: Duration,
+) -> Result<(Report, Option<MemoryObservation>), String> {
+    let (report, descriptors) = crate::descriptor_frame::receive_json_with_fds_until(
+        control,
+        Instant::now() + timeout,
+        MAX_FRAME,
+        2,
+        crate::descriptor_frame::FrameByteOrder::BigEndian,
+    )?;
+    let memory = if descriptors.is_empty() {
+        None
+    } else {
+        let [reports, directory] = descriptors
+            .try_into()
+            .map_err(|_| "Native holder returned incomplete memory observation")?;
+        Some(MemoryObservation {
+            reports: Some(reports.into()),
+            directory: directory.into(),
+        })
+    };
+    Ok((report, memory))
+}
+
 fn read_exact(
     control: &UnixStream,
     mut bytes: &mut [u8],
@@ -2031,6 +2179,7 @@ extern "C" fn serve_if_requested() {
         let Some(Request::Spawn {
             protocol: PROTOCOL,
             spawn,
+            memory_observation,
         }) = receive(&control, START_TIMEOUT)?
         else {
             return Err("Missing native holder spawn request".to_owned());
@@ -2056,7 +2205,7 @@ extern "C" fn serve_if_requested() {
                 return Err(error);
             }
         };
-        send(
+        residence.send_with_memory(
             &control,
             &Report::Started {
                 protocol: PROTOCOL,
@@ -2064,6 +2213,7 @@ extern "C" fn serve_if_requested() {
                 directory_pin: true,
                 sparing_release: true,
             },
+            memory_observation,
             START_TIMEOUT,
         )?;
         if residence.attend(control.try_clone().map_err(|error| error.to_string())?) {
@@ -2305,6 +2455,7 @@ while not pathlib.Path('exit-launcher').exists() and time.monotonic() < deadline
             proof: actual_proof,
             application,
             only_requested_source,
+            memory_observation,
             ..
         } = decoded
         else {
@@ -2313,6 +2464,7 @@ while not pathlib.Path('exit-launcher').exists() and time.monotonic() < deadline
         assert_eq!(actual, source);
         assert_eq!(actual_proof, proof);
         assert!(!only_requested_source);
+        assert!(!memory_observation);
         assert!(
             application.is_none(),
             "legacy request invented successor-role authority"
@@ -2953,7 +3105,10 @@ exec /bin/sleep 60
             program: "/bin/sh".into(),
             // Keep the provider shell in place while the test reads its
             // environment. A second exec can race the procfs read.
-            arguments: vec!["-c".into(), "/bin/sleep 60 & wait".into()],
+            arguments: vec![
+                "-c".into(),
+                "/bin/sleep 60 & command=$!; echo \"$command\" > command.pid; wait \"$command\"; exec /bin/sleep 60".into(),
+            ],
             working_directory: working.path().to_owned(),
             environment: BTreeMap::from([("TMPDIR".into(), "tmp-base".into())]),
             unset_environment: Default::default(),
@@ -3029,6 +3184,42 @@ exec /bin/sleep 60
         // The confirmed server's commands get cgroups of their own.
         crate::daemon::process_scope::test_support::assert_commands_apart(record.root.pid as u32);
         holder.preserve();
+        let cgroup = |pid: i32| {
+            let content = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+            content
+                .lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .unwrap()
+                .to_owned()
+        };
+        let provider = cgroup(record.root.pid);
+        let can_stop_command = if let Some(scope) = provider.strip_suffix("/provider") {
+            let command: i32 = std::fs::read_to_string(working.path().join("command.pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let command = cgroup(command);
+            assert!(
+                command
+                    .strip_prefix(scope)
+                    .is_some_and(|leaf| leaf.starts_with("/command-")),
+                "{command} is not a fixture command in {scope}"
+            );
+            let leaf = std::path::Path::new("/sys/fs/cgroup").join(command.trim_start_matches('/'));
+            let path = std::ffi::CString::new(leaf.as_os_str().as_encoded_bytes()).unwrap();
+            for name in [c"user.oomd_ooms", c"user.oomd_kill"] {
+                // SAFETY: the path, key and one-byte value are valid for this call.
+                let result = unsafe {
+                    libc::setxattr(path.as_ptr(), name.as_ptr(), b"1".as_ptr().cast(), 1, 0)
+                };
+                assert_eq!(result, 0, "{}", io::Error::last_os_error());
+            }
+            std::fs::write(leaf.join("cgroup.kill"), "1").unwrap();
+            true
+        } else {
+            false
+        };
         drop(lease);
         let mut successor = first;
         successor.host_incarnation = crate::model::HostIncarnation::new("native-successor");
@@ -3043,8 +3234,34 @@ exec /bin/sleep 60
         let (uncommitted, _) = adopt(&record, &source, &successor).unwrap();
         drop(uncommitted); // Simulate a failed local actor allocation.
         assert!(record.root.is_current());
-        let (adopted, saved) = adopt(&record, &source, &successor).unwrap();
+        let (mut adopted, saved) = adopt(&record, &source, &successor).unwrap();
         assert_eq!(saved.confirmed_thread.as_ref(), Some(&thread));
+        if can_stop_command {
+            let mut event = libc::pollfd {
+                fd: adopted.command_stop_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert!(
+                event.fd >= 0,
+                "the successor has a command-stop wake descriptor"
+            );
+            assert_eq!(unsafe { libc::poll(&mut event, 1, 5_000) }, 1);
+            assert_ne!(event.revents & libc::POLLIN, 0);
+            assert_eq!(
+                adopted.take_command_stops(),
+                vec![CommandStop {
+                    killer: crate::daemon::process_scope::Killer::Oomd,
+                    processes: Some(1)
+                }]
+            );
+            assert!(adopted.take_command_stops().is_empty());
+            assert!(
+                !record.root.exited(),
+                "a stopped command leaves Codex running"
+            );
+            assert!(!adopted.memory_exit());
+        }
         assert!(temp.join(".git").is_dir());
         assert_eq!(saved.execution_environment.0["TMPDIR"], "tmp-base");
         let detached = adopted.preserve();
