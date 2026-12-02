@@ -395,7 +395,7 @@ impl From<GitHubError> for Failure {
     fn from(error: GitHubError) -> Self {
         Self {
             retry_at: error.rate_limit().map(|limit| limit.retry_at),
-            message: error.to_string(),
+            message: error.reported_detail(),
         }
     }
 }
@@ -943,7 +943,12 @@ mod tests {
                 self.calls.lock().unwrap().push("listing");
                 if self.listing_fails.load(Ordering::SeqCst) {
                     *self.listing_failed_at.lock().unwrap() = Some(Instant::now());
-                    return output(false, "HTTP/2.0 502 Bad Gateway\r\n\r\n".into());
+                    return output(false, "HTTP/2.0 502 Bad Gateway\r\n\r\n".into()).map(
+                        |mut failed: ProcessOutput| {
+                            failed.stderr = b"\ngh: HTTP 502 for gho_secret\nmore".to_vec();
+                            failed
+                        },
+                    );
                 }
                 if let Some(reset) = *self.graphql_exhausted_until.lock().unwrap() {
                     return output(
@@ -1174,6 +1179,8 @@ mod tests {
         let mut second = Memory::with_listings(listings.clone());
 
         let error = poll(&mut first, Freshness::Watched).unwrap_err();
+        // What gh said, which an exit status alone would hide.
+        assert_eq!(error.message, "gh: HTTP 502 for [redacted]");
         assert_eq!(poll(&mut second, Freshness::Watched).unwrap_err(), error);
         assert_eq!(forge.take(), ["listing"]);
 
