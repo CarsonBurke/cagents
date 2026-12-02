@@ -5117,25 +5117,61 @@ fn antigravity_questions_are_a_question_card_answered_as_the_form_it_asked() {
     );
 }
 
+fn question_records(data: &std::path::Path, home: &std::path::Path) -> question_records::Records {
+    std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    let recipe = crate::model::LaunchRecipe {
+        program: "agy".into(),
+        arguments: Vec::new(),
+        working_directory: "/work/project".into(),
+        environment: [("HOME".into(), home.to_str().unwrap().into())].into(),
+        unset_environment: Default::default(),
+    };
+    question_records::Records::for_launch_at(data.to_owned(), &recipe).unwrap()
+}
+
+#[test]
+fn an_answer_to_a_field_marked_secret_is_not_saved() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut acp = adapter(&[], None);
+    acp.question_records = Some(question_records(data.path(), home.path()));
+    let session = ready(&mut acp);
+    let (_, request) = asked(&mut acp, &session);
+    // The current wire schema cannot declare a secret field. Exercise the
+    // recording boundary with a field already marked secret.
+    let Asks::Form { fields, .. } = &mut acp.permissions.get_mut(&request.id).unwrap().asks else {
+        panic!("expected a form");
+    };
+    fields
+        .iter_mut()
+        .find(|field| field.id == "q1")
+        .unwrap()
+        .secret = true;
+
+    let step = acp
+        .command(Command::Answer {
+            request_id: request.id,
+            action: "accept".into(),
+            answers: vec![chat::Answer {
+                field: "q1".into(),
+                values: vec!["test secret".into()],
+            }],
+        })
+        .unwrap();
+    assert_eq!(
+        only_write(&step)["result"]["content"]["q1_other"],
+        "test secret"
+    );
+    assert!(data.path().read_dir().unwrap().next().is_none());
+}
+
 #[test]
 fn a_resumed_question_keeps_the_answer_recorded_in_its_own_provider_home() {
     let data = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let other_home = tempfile::tempdir().unwrap();
-    let records = |home: &std::path::Path| {
-        let recipe = crate::model::LaunchRecipe {
-            program: "agy".into(),
-            arguments: Vec::new(),
-            working_directory: "/work/project".into(),
-            environment: [("HOME".into(), home.to_str().unwrap().into())].into(),
-            unset_environment: Default::default(),
-        };
-        question_records::Records::for_launch_at(data.path().to_owned(), &recipe)
-    };
     let mut acp = adapter(&[], None);
-    acp.question_records = records(home.path());
-    std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
-    std::fs::create_dir_all(other_home.path().join(".gemini/antigravity-cli")).unwrap();
+    acp.question_records = Some(question_records(data.path(), home.path()));
     let session = ready(&mut acp);
     let (_, request) = asked(&mut acp, &session);
     let text = "green ".repeat(5_000);
@@ -5152,22 +5188,29 @@ fn a_resumed_question_keeps_the_answer_recorded_in_its_own_provider_home() {
     drop(acp);
 
     let original_session = session.as_str();
-    let replay = |session, selected_home| {
+    let replay = |session, selected_home, named| {
         let mut acp = adapter(&[], Some(session));
-        acp.question_records = records(selected_home);
+        acp.question_records = Some(question_records(data.path(), selected_home));
         let init = acp.initialize().unwrap();
         let load = acp
             .receive(reply(only_write(&init), agy_initialize()))
             .unwrap();
+        if named {
+            acp.receive(update(
+                session,
+                json!({"sessionUpdate": "tool_call", "toolCallId": "call_ask",
+                    "name": "ask_question", "status": "pending"}),
+            ))
+            .unwrap();
+        }
+        let notice = if named {
+            "tool_call_update"
+        } else {
+            "tool_call"
+        };
         acp.receive(update(
             session,
-            json!({"sessionUpdate": "tool_call", "toolCallId": "call_ask",
-                "name": "ask_question", "status": "pending"}),
-        ))
-        .unwrap();
-        acp.receive(update(
-            session,
-            json!({"sessionUpdate": "tool_call_update", "toolCallId": "call_ask",
+            json!({"sessionUpdate": notice, "toolCallId": "call_ask",
             "status": "completed", "content": [
                 {"type": "content", "content": {"type": "text", "text": "Form submitted"}}
             ]}),
@@ -5179,7 +5222,13 @@ fn a_resumed_question_keeps_the_answer_recorded_in_its_own_provider_home() {
             _ => None,
         });
         let [item]: [Item; 1] = history.unwrap().try_into().unwrap();
-        let ItemContent::Tool { output, status, .. } = item.content else {
+        let ItemContent::Tool {
+            name,
+            output,
+            status,
+            ..
+        } = item.content
+        else {
             panic!("expected a tool call");
         };
         assert_eq!(status, ToolStatus::Succeeded);
@@ -5195,6 +5244,9 @@ fn a_resumed_question_keeps_the_answer_recorded_in_its_own_provider_home() {
             if *current == output)
         );
         if session == original_session && selected_home == home.path() {
+            assert_eq!(name, "ask_question");
+        }
+        if named && session == original_session && selected_home == home.path() {
             for index in 0..tools::MAX_CALLS {
                 acp.receive(update(
                     session,
@@ -5217,15 +5269,19 @@ fn a_resumed_question_keeps_the_answer_recorded_in_its_own_provider_home() {
         }
         output
     };
-    let output = replay(&session, home.path());
+    let output = replay(&session, home.path(), true);
     assert_eq!(
         output,
         format!(
             "Which color should the logo use?\nAnswered: {text}\n\nWhich platforms to target?\nNot answered"
         )
     );
-    assert_eq!(replay(&session, other_home.path()), "Form submitted");
-    assert_eq!(replay("another-session", home.path()), "Form submitted");
+    assert_eq!(replay(&session, home.path(), false), output);
+    assert_eq!(replay(&session, other_home.path(), true), "Form submitted");
+    assert_eq!(
+        replay("another-session", home.path(), true),
+        "Form submitted"
+    );
 }
 
 #[test]

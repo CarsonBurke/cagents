@@ -1804,7 +1804,14 @@ impl Acp {
     /// card is gone.
     fn record(&mut self, permission: &Permission, record: String, events: &mut Vec<Event>) {
         // A subagent's call is kept with the subagent's own steps.
-        let questions = self.question_records.as_ref().zip(self.session.as_deref());
+        let questions = self
+            .question_records
+            .as_ref()
+            .zip(self.session.as_deref())
+            .filter(|_| {
+                matches!(&permission.asks, Asks::Form { fields, .. }
+                    if fields.iter().all(|field| !field.secret))
+            });
         if permission.subagent.is_some() {
             events.extend(self.subagents.answered(&permission.call, record, questions));
         } else if let Some((id, content)) = self.calls.answered(&permission.call, record, questions)

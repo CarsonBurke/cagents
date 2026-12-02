@@ -113,9 +113,12 @@ impl Calls {
         if !update["rawOutput"].is_null() {
             call.raw_output = update["rawOutput"].clone();
         }
+        let notice = update["sessionUpdate"].as_str();
         if !call.looked_up_question
             && (call.is_question()
-                || ((new || call.name.is_empty()) && update["sessionUpdate"] == "tool_call_update"))
+                || (call.name.is_empty()
+                    && matches!(notice, Some("tool_call" | "tool_call_update")))
+                || (new && notice == Some("tool_call_update")))
             && let Some((records, session)) = questions
         {
             if call.question_record.is_none() {
