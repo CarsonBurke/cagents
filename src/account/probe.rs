@@ -260,14 +260,18 @@ async fn run_reading(
         ),
     )
     .await;
-    let mut outcome = match probed {
-        Ok(result) => completed_probe(result),
-        Err(_) => Outcome::Failed(format!(
-            "{} did not answer within {} seconds",
-            cli_name(account.provider),
-            TIMEOUT.as_secs()
-        )),
+    let result = match probed {
+        Ok(result) => result,
+        Err(_) => {
+            return Outcome::Failed(format!(
+                "{} did not answer within {} seconds",
+                cli_name(account.provider),
+                TIMEOUT.as_secs()
+            ));
+        }
     };
+    let quota_error = result.as_ref().ok().and_then(|probed| probed.quota_error);
+    let mut outcome = completed_probe(result);
     if let (
         Outcome::Answered {
             identity: Some(identity),
@@ -308,15 +312,19 @@ async fn run_reading(
     // sign-in's check or a restore wants this check's own answer, which
     // confirms the sign-in whatever the quota read did.
     if reuse == Reuse::Reading
-        && let Outcome::Answered { snapshot, .. } = &outcome
-        && let Some(detail) = failed_quota_read(snapshot, || {
-            cache
-                .as_ref()
-                .zip(key.as_ref())
-                .and_then(|(cache, key)| cache.load(now_ms()).remove(key))
-        })
+        && let Some(error) = quota_error.filter(|error| error.retryable())
+        && let (Some(cache), Some(key)) = (cache.clone(), key.clone())
+        && let Outcome::Answered { catalog, .. } = &outcome
     {
-        outcome = Outcome::Failed(detail);
+        let catalog = catalog.clone();
+        if tokio::task::spawn_blocking(move || {
+            keep_earlier_antigravity_quota(&cache, &key, catalog)
+        })
+        .await
+        .unwrap_or_default()
+        {
+            return Outcome::Failed(error.detail().into());
+        }
     }
     if let (
         Outcome::Answered {
@@ -348,21 +356,24 @@ async fn run_reading(
     outcome
 }
 
-/// Why a scheduled check is a failed one, where `snapshot` lacks figures only
-/// because Antigravity's quota read failed after its session confirmed the
-/// sign-in, while the `previous` answer has some. Those are the last known
-/// figures, not none: they are kept as they were, and the check is retried
-/// with a failure's backoff, as any other provider's would be.
-fn failed_quota_read(
-    snapshot: &UsageSnapshot,
-    previous: impl FnOnce() -> Option<Entry>,
-) -> Option<String> {
-    let detail = snapshot.detail.as_deref().filter(|detail| {
-        snapshot.windows.is_empty() && antigravity_usage::failed_to_read(detail)
-    })?;
-    previous()
-        .is_some_and(|previous| !previous.snapshot.windows.is_empty())
-        .then(|| detail.to_owned())
+/// Preserve earlier quota through a scheduled read failure and still publish
+/// the model list that the independent session handshake returned.
+fn keep_earlier_antigravity_quota(
+    cache: &Cache,
+    key: &str,
+    catalog: Option<CatalogObservation>,
+) -> bool {
+    if !cache
+        .load(now_ms())
+        .get(key)
+        .is_some_and(|entry| !entry.snapshot.windows.is_empty())
+    {
+        return false;
+    }
+    if let Some(catalog) = catalog {
+        let _ = cache.store_catalog(Provider::Antigravity, catalog);
+    }
+    true
 }
 
 enum Prepared {
@@ -490,6 +501,7 @@ struct Probed {
     plan_metadata: super::claude::PlanMetadata,
     /// A model response has its own observation, independent of quota.
     catalog: Option<CatalogObservation>,
+    quota_error: Option<antigravity_usage::ReadError>,
 }
 
 impl Probed {
@@ -504,6 +516,7 @@ impl Probed {
             snapshot: UsageSnapshot::state(status, detail, observed_at),
             plan_metadata: Default::default(),
             catalog,
+            quota_error: None,
         }
     }
 
@@ -1818,6 +1831,7 @@ fn finish_claude_probe(
         snapshot,
         plan_metadata,
         catalog,
+        quota_error: None,
     })
 }
 
@@ -2069,6 +2083,7 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, St
         snapshot,
         plan_metadata: Default::default(),
         catalog,
+        quota_error: None,
     })
 }
 
@@ -3727,16 +3742,14 @@ PATH=/fixture/bin eval "$3"
     }
 
     #[test]
-    fn a_failed_quota_read_keeps_the_figures_read_before() {
-        let entry = |windows: Vec<crate::account::UsageWindow>| Entry {
-            identity: None,
-            snapshot: UsageSnapshot {
-                windows,
-                ..UsageSnapshot::state(UsageStatus::Ok, "", 1)
-            },
-            inventory_observed_at: Some(1),
-        };
-        let pooled = crate::account::UsageWindow {
+    fn a_failed_quota_read_keeps_the_earlier_figures_and_publishes_the_new_catalog() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::at(directory.path().join("cache"));
+        let key = "agy:fixture";
+        let now = now_ms();
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+        assert!(!keep_earlier_antigravity_quota(&cache, key, None));
+        snapshot.windows.push(crate::account::UsageWindow {
             key: "agy:Gemini Models:gemini-5h".into(),
             kind: crate::account::WindowKind::Scoped,
             label: "Gemini Models · 5-hour".into(),
@@ -3744,33 +3757,33 @@ PATH=/fixture/bin eval "$3"
             resets_at: None,
             span_secs: Some(18_000),
             binding: false,
+        });
+        let entry = Entry {
+            identity: None,
+            snapshot,
+            inventory_observed_at: Some(now),
         };
-        let timed_out = "Antigravity took too long to report its usage limits.";
-        let unread = UsageSnapshot::state(UsageStatus::Ok, timed_out, 2);
-        assert_eq!(
-            failed_quota_read(&unread, || Some(entry(vec![pooled.clone()]))).as_deref(),
-            Some(timed_out)
-        );
-        // With nothing read before, the confirmed sign-in stands with why
-        // there are no figures.
-        assert_eq!(failed_quota_read(&unread, || Some(entry(vec![]))), None);
-        assert_eq!(failed_quota_read(&unread, || None), None);
-        // An account that reports no quota has none to keep.
-        let none = UsageSnapshot::state(
-            UsageStatus::Ok,
-            "Antigravity didn't return any usage limits for this account.",
-            2,
-        );
-        assert_eq!(
-            failed_quota_read(&none, || Some(entry(vec![pooled.clone()]))),
-            None
-        );
-        // Nor does a check that read figures.
-        let read = UsageSnapshot {
-            windows: vec![pooled.clone()],
-            ..UsageSnapshot::state(UsageStatus::Ok, "", 2)
+        cache.store(key, entry.clone()).unwrap();
+        let catalog = Catalog {
+            models: vec![Model {
+                id: "gemini-fixture".into(),
+                label: "Test model".into(),
+                reasoning: Vec::new(),
+            }],
+            observed_at: now,
+            default_model: None,
+            reasoning_defaults: Default::default(),
         };
-        assert_eq!(failed_quota_read(&read, || Some(entry(vec![pooled]))), None);
+        assert!(keep_earlier_antigravity_quota(
+            &cache,
+            key,
+            Some(catalog.clone().into())
+        ));
+        assert_eq!(cache.load(now).get(key), Some(&entry));
+        assert_eq!(
+            cache.catalogs(now).get(&Provider::Antigravity),
+            Some(&catalog)
+        );
     }
 
     /// The system Claude login's two records, as the probe reads them: the

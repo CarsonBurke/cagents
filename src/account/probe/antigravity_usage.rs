@@ -16,18 +16,33 @@ use crate::account::{UsageWindow, WindowKind, clean_label};
 
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_WINDOWS: usize = 64;
-const UNSUPPORTED: &str =
-    "This version of Antigravity can't report usage limits. Update it to see them.";
-const TIMED_OUT: &str = "Antigravity took too long to report its usage limits.";
-const FAILED: &str = "Antigravity couldn't get this account's usage limits.";
-const UNREADABLE: &str = "Antigravity's usage report couldn't be read.";
-const NO_QUOTA: &str = "Antigravity didn't return any usage limits for this account.";
 
-/// Whether `detail` says this check could not read the quota, rather than
-/// that the account or this version of Antigravity has none to report: a
-/// figure read before still stands as the last known one.
-pub(super) fn failed_to_read(detail: &str) -> bool {
-    [TIMED_OUT, FAILED, UNREADABLE].contains(&detail)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadError {
+    Unsupported,
+    TimedOut,
+    Failed,
+    Unreadable,
+    NoQuota,
+}
+
+impl ReadError {
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Unsupported => {
+                "This version of Antigravity can't report usage limits. Update it to see them."
+            }
+            Self::TimedOut => "Antigravity took too long to report its usage limits.",
+            Self::Failed => "Antigravity couldn't get this account's usage limits.",
+            Self::Unreadable => "Antigravity's usage report couldn't be read.",
+            Self::NoQuota => "Antigravity didn't return any usage limits for this account.",
+        }
+    }
+
+    /// An earlier reading still stands when the provider could not be read.
+    pub fn retryable(self) -> bool {
+        matches!(self, Self::TimedOut | Self::Failed | Self::Unreadable)
+    }
 }
 
 /// What `/usage` reported: each model pool's windows, and whether every
@@ -44,18 +59,18 @@ pub(super) async fn read(
     mut command: Command,
     version: Option<&str>,
     deadline: Instant,
-) -> Result<Observed<Quota>, &'static str> {
+) -> Result<Observed<Quota>, ReadError> {
     // The 1.1.11 release added read-only slash commands to print mode.
     // Earlier versions might send /usage to a model as a prompt.
     let supports_quota = version
         .and_then(|version| semver::Version::parse(version.trim().trim_start_matches('v')).ok())
         .is_some_and(|version| version >= semver::Version::new(1, 1, 11));
     if !supports_quota {
-        return Err(UNSUPPORTED);
+        return Err(ReadError::Unsupported);
     }
     let now = Instant::now();
     if deadline <= now {
-        return Err(TIMED_OUT);
+        return Err(ReadError::TimedOut);
     }
     let deadline = deadline.min(now + QUOTA_TIMEOUT);
     // Ensure the CLI handles /usage locally even if the user's settings
@@ -76,19 +91,21 @@ pub(super) async fn read(
     super::scrub(&mut command, super::SHELL_SCRUBBED_ENVIRONMENT);
     let report = tokio::time::timeout_at(deadline, super::run_json(command))
         .await
-        .map_err(|_| TIMED_OUT)?
-        .map_err(|_| UNREADABLE)?;
+        .map_err(|_| ReadError::TimedOut)?
+        .map_err(|_| ReadError::Unreadable)?;
     Ok(Observed {
         value: quota(&report.value)?,
         observed_at: report.observed_at,
     })
 }
 
-fn quota(report: &Value) -> Result<Quota, &'static str> {
+fn quota(report: &Value) -> Result<Quota, ReadError> {
     if report["status"] != "SUCCESS" {
         return Err(match report["error"].as_str() {
-            Some("/usage failed: no quota summary is available for this account") => NO_QUOTA,
-            _ => FAILED,
+            Some("/usage failed: no quota summary is available for this account") => {
+                ReadError::NoQuota
+            }
+            _ => ReadError::Failed,
         });
     }
     let command = &report["command"];
@@ -96,7 +113,7 @@ fn quota(report: &Value) -> Result<Quota, &'static str> {
         .as_array()
         .filter(|_| command["name"] == "usage")
     else {
-        return Err(UNREADABLE);
+        return Err(ReadError::Unreadable);
     };
     let mut windows = Vec::new();
     let mut pools = 0;
@@ -135,7 +152,7 @@ fn quota(report: &Value) -> Result<Quota, &'static str> {
         }
     }
     if windows.is_empty() {
-        return Err(NO_QUOTA);
+        return Err(ReadError::NoQuota);
     }
     Ok(Quota {
         windows,
@@ -300,24 +317,38 @@ mod tests {
 
     #[test]
     fn distinguishes_a_failed_empty_and_unrecognized_report() {
-        assert_eq!(quota(&json!({"status":"ERROR"})), Err(FAILED));
+        assert_eq!(quota(&json!({"status":"ERROR"})), Err(ReadError::Failed));
         assert_eq!(
             quota(&json!({
                 "status": "ERROR",
                 "error": "/usage failed: no quota summary is available for this account"
             })),
-            Err(NO_QUOTA)
+            Err(ReadError::NoQuota)
         );
         assert_eq!(
             quota(&json!({"status":"SUCCESS", "response": "ordinary prompt output"})),
-            Err(UNREADABLE)
+            Err(ReadError::Unreadable)
         );
         assert_eq!(
             quota(&json!({
                 "status":"SUCCESS", "command":{"name":"usage", "data":{"groups":[]}}
             })),
-            Err(NO_QUOTA)
+            Err(ReadError::NoQuota)
         );
+    }
+
+    #[test]
+    fn temporary_read_failures_are_retried_with_the_previous_quota() {
+        for error in [
+            ReadError::TimedOut,
+            ReadError::Failed,
+            ReadError::Unreadable,
+        ] {
+            assert!(error.retryable());
+        }
+        for error in [ReadError::NoQuota, ReadError::Unsupported] {
+            assert!(!error.retryable());
+        }
     }
 
     #[test]
@@ -352,7 +383,7 @@ mod tests {
                 Instant::now() + QUOTA_TIMEOUT,
             )
             .await;
-            assert_eq!(result.err(), Some(UNSUPPORTED));
+            assert_eq!(result.err(), Some(ReadError::Unsupported));
         }
     }
 
@@ -364,7 +395,7 @@ mod tests {
             Instant::now(),
         )
         .await;
-        assert_eq!(result.err(), Some(TIMED_OUT));
+        assert_eq!(result.err(), Some(ReadError::TimedOut));
     }
 
     #[tokio::test]
@@ -379,6 +410,6 @@ mod tests {
             Instant::now() + Duration::from_millis(100),
         )
         .await;
-        assert_eq!(result.err(), Some(TIMED_OUT));
+        assert_eq!(result.err(), Some(ReadError::TimedOut));
     }
 }

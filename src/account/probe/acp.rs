@@ -18,7 +18,7 @@ use tokio::{process::Command, time::Instant};
 
 use super::{
     CatalogObservation, Identity, Observed, Probed, Session, UsageSnapshot, UsageStatus,
-    antigravity_usage::Quota,
+    antigravity_usage::{Quota, ReadError},
 };
 use crate::{
     account::{Account, status_for},
@@ -256,14 +256,11 @@ fn signed_out(version: Option<&str>, observed_at: u64) -> Probed {
 }
 
 /// A signed-in account, combining its opened session and quota report.
-fn probed(
-    opened: Opened,
-    observed_at: u64,
-    quota: Result<Observed<Quota>, &'static str>,
-) -> Probed {
+fn probed(opened: Opened, observed_at: u64, quota: Result<Observed<Quota>, ReadError>) -> Probed {
     // The session independently confirms sign-in and provides the catalog,
     // so a quota that could not be read leaves a working account whose
     // detail says why it has no figures.
+    let quota_error = quota.as_ref().err().copied();
     let mut snapshot = match quota {
         Ok(Observed {
             value: quota,
@@ -284,7 +281,7 @@ fn probed(
             snapshot.ordinary_usage_allowed = (!quota.exhausted).then_some(true);
             snapshot
         }
-        Err(detail) => UsageSnapshot::state(UsageStatus::Ok, detail, observed_at),
+        Err(error) => UsageSnapshot::state(UsageStatus::Ok, error.detail(), observed_at),
     };
     snapshot.plan_display_name = opened.tier.clone();
     Probed {
@@ -298,6 +295,7 @@ fn probed(
         snapshot,
         plan_metadata: Default::default(),
         catalog: opened.catalog,
+        quota_error,
     }
 }
 
