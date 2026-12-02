@@ -1459,6 +1459,45 @@ mod tests {
         assert_eq!(app.notices.len(), 1);
     }
 
+    /// The pointer still rests on the Switch control, whose tooltip is open,
+    /// when the notices popup opens from the header's other end.
+    #[test]
+    fn a_header_tooltip_does_not_hide_the_notices_popup() {
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use iced::advanced::widget::{Id, Operation};
+        #[derive(Default)]
+        struct Shown(Vec<Id>);
+        impl Operation for Shown {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn container(&mut self, id: Option<&Id>, _: iced::Rectangle) {
+                self.0.extend(id.cloned());
+            }
+        }
+        let section = |id: &'static str| -> Element<'static, Message> {
+            widget::popover(widget::text("anchor"))
+                .popup(widget::container(widget::text(id)).id(Id::new(id)))
+                .into()
+        };
+        let header: Element<'static, Message> = widget::header_bar()
+            .start(section("tooltip"))
+            .end(section("notices"))
+            .into();
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            header,
+            iced::Size::new(800.0, 600.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut shown = Shown::default();
+        ui.operate(&renderer, &mut shown);
+        for id in ["tooltip", "notices"] {
+            assert!(shown.0.contains(&Id::new(id)), "{id} is drawn");
+        }
+    }
+
     #[test]
     fn showing_a_switch_failure_keeps_its_explanation_open() {
         let mut app = super::super::tests::context_inspector_test_app(true);
