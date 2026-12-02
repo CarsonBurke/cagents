@@ -97,8 +97,7 @@ impl Cagents {
         }) else {
             return Task::none();
         };
-        runtime.replace_draft(text_editor::Content::new());
-        runtime.end_history_walk();
+        runtime.replace_edited_draft(text_editor::Content::new());
         self.chat_ui.drafts.remove(&target.card);
         self.persist();
         Task::none()
@@ -107,12 +106,7 @@ impl Cagents {
 
 impl Runtime {
     pub(super) fn has_unsent_text(&self) -> bool {
-        let content = self
-            .history_stash
-            .as_ref()
-            .filter(|_| self.history_cursor.is_some())
-            .map_or(&self.composer, |stash| &stash.composer);
-        !content.is_empty()
+        !self.unsent_composer().is_empty()
     }
 
     pub(super) fn expected_remote_close_error(&self, error: &str) -> bool {

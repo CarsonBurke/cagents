@@ -9557,7 +9557,7 @@ fn publish(runtime: &mut Runtime, handle: &ClientHandle, items: &[chat::Item], g
 fn prose_only_refresh_keeps_prompt_strings_and_turn_group_allocations() {
     let mut items = frame_cost::transcript(1);
     let (mut runtime, handle) = frame_cost::live_runtime(&items);
-    let prompt = runtime.history[0].as_ptr();
+    let prompt = runtime.history.entries()[0].text.as_ptr();
     let turns = runtime.turns.as_ptr();
     let prose = runtime.turns.last().unwrap().prose.as_ptr();
     let ItemContent::Text { text, .. } = &mut items.last_mut().unwrap().content else {
@@ -9566,7 +9566,7 @@ fn prose_only_refresh_keeps_prompt_strings_and_turn_group_allocations() {
     text.push_str(" More streamed text.");
     publish(&mut runtime, &handle, &items, 20);
     assert_eq!(
-        runtime.history[0].as_ptr(),
+        runtime.history.entries()[0].text.as_ptr(),
         prompt,
         "unchanged history strings are not cloned"
     );

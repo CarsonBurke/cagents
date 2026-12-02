@@ -100,6 +100,7 @@ mod closed_draft;
 mod commands;
 use commands::ChosenModel;
 mod completion;
+mod composer_history;
 mod coordination;
 #[cfg(test)]
 mod diagnostic_chronology_tests;
@@ -3971,17 +3972,6 @@ struct FileCompletionMemo {
     indices: Vec<usize>,
 }
 
-/// The draft a walk through sent messages set aside, whole: its text, its
-/// attachments, and the undo history and detached images that belong to
-/// that text. All of it leaves together when the walk makes the message it
-/// shows the draft.
-struct HistoryStash {
-    composer: text_editor::Content<cosmic::Renderer>,
-    attachments: Vec<Attachment>,
-    undo: draft_images::History,
-    detached: Vec<draft_images::Detached>,
-}
-
 /// A plan waiting for the reader's answer: its Markdown, parsed once when it
 /// arrives rather than on every frame, with the text it was parsed from, and
 /// what the reader is writing should change.
@@ -4292,16 +4282,7 @@ pub(super) struct Runtime {
     /// not the picker's own control: the composer, for a picker opened from
     /// it by shortcut or command, or the blocked-permissions control.
     picker_opener: Option<widget::Id>,
-    /// Messages the provider accepted, oldest first, for Up and Down in the
-    /// composer to walk through the way a shell does.
-    history: Vec<String>,
-    history_images: Vec<Vec<Attachment>>,
-    /// Which entry the composer is showing while the reader walks the
-    /// history; `None` while they are writing.
-    history_cursor: Option<usize>,
-    /// The draft that was in the composer when the walk began, restored when
-    /// the walk goes past the newest message.
-    history_stash: Option<HistoryStash>,
+    history: composer_history::PromptHistory,
     /// The most recent transcript viewport, used for history pagination.
     selection_bookmarks: std::cell::RefCell<
         HashMap<Option<String>, std::rc::Rc<std::cell::RefCell<selection::Bookmark>>>,
@@ -4816,6 +4797,7 @@ impl Runtime {
         let mut inserted_file_mention = false;
         match action {
             text_editor::Action::Edit(edit) => {
+                self.end_history_walk();
                 // An edit takes an image's reference whole or not at all.
                 // Undo returns to the cursor as the edit found it once whole,
                 // not to the reference a Backspace beside it selects.
@@ -5458,10 +5440,7 @@ impl Runtime {
         // The draft a walk through sent messages set aside is in `combined`,
         // and its attachments rather than the recalled message's follow it.
         let shown = self.replace_attachments(attachments);
-        let later = match (self.history_cursor.take(), self.history_stash.take()) {
-            (Some(_), stash) => stash.map(|stash| stash.attachments).unwrap_or_default(),
-            (None, _) => shown,
-        };
+        let later = self.history.take_draft_attachments().unwrap_or(shown);
         self.merge_attachments(later);
     }
 
@@ -5599,8 +5578,7 @@ impl Runtime {
                 },
                 selection: None,
             });
-            self.replace_draft(composer);
-            self.end_history_walk();
+            self.replace_edited_draft(composer);
             let previous_count = existing.len();
             self.replace_attachments(existing);
             self.merge_attachments(attachments);
@@ -5768,135 +5746,6 @@ impl Runtime {
                 .find(|message| self.provider_take_back(message))
                 .map(|message| QueueEntry::Provider(message.id.clone())),
         }
-    }
-
-    /// Records a message the provider accepted. The same message sent twice
-    /// in a row is one entry, as a shell keeps it. An active history walk
-    /// keeps its position and unsent draft.
-    #[cfg(test)]
-    fn remember(&mut self, sent: String) {
-        self.remember_with_attachments(sent, Vec::new());
-    }
-    fn remember_with_attachments(&mut self, sent: String, attachments: Vec<Attachment>) {
-        self.history_images
-            .resize_with(self.history.len(), Vec::new);
-        if self.history.last() != Some(&sent) || self.history_images.last() != Some(&attachments) {
-            self.history.push(sent);
-            self.history_images.push(attachments);
-        }
-    }
-
-    /// Returns to the draft saved before browsing sent prompts.
-    fn restore_history_draft(&mut self) {
-        self.history_cursor = None;
-        let Some(stash) = self.history_stash.take() else {
-            self.replace_attachments(Vec::new());
-            self.replace_draft(text_editor::Content::default());
-            return;
-        };
-        self.replace_attachments(stash.attachments);
-        self.replace_draft(stash.composer);
-        // Its own undo history comes back with it.
-        self.composer_undo = stash.undo;
-        self.detached_attachments = stash.detached;
-        self.refresh_reference_counts();
-    }
-
-    /// Makes the message the composer shows the draft, setting aside the
-    /// draft a walk through sent messages kept, with its undo history.
-    fn end_history_walk(&mut self) {
-        self.history_cursor = None;
-        self.history_stash = None;
-    }
-
-    /// Consumes the shown prompt while preserving a draft saved by history.
-    /// The walk shows the draft's chosen files with each recalled prompt, so
-    /// those that just left with it are not restored a second time.
-    fn finish_history_walk_after_send(&mut self, sent: &[Attachment]) {
-        if self.history_cursor.is_some() {
-            if let Some(stash) = self.history_stash.as_mut() {
-                stash.attachments.retain(|attachment| {
-                    attachment.reference.is_some()
-                        || !sent
-                            .iter()
-                            .any(|gone| gone.reference.is_none() && gone.path == attachment.path)
-                });
-            }
-            self.restore_history_draft();
-        } else {
-            self.replace_draft(text_editor::Content::new());
-        }
-    }
-
-    /// Walks the history one message older or newer, showing it in the
-    /// composer. Walking older from the draft keeps the draft; walking newer
-    /// past the newest message brings it back.
-    fn recall(&mut self, older: bool) {
-        let next = match (self.history_cursor, older) {
-            (None, true) => {
-                let Some(newest) = self.history.len().checked_sub(1) else {
-                    return;
-                };
-                self.history_stash = Some(HistoryStash {
-                    composer: std::mem::take(&mut self.composer),
-                    attachments: self.attachments.clone(),
-                    undo: std::mem::replace(&mut self.composer_undo, draft_images::History::new()),
-                    detached: std::mem::take(&mut self.detached_attachments),
-                });
-                Some(newest)
-            }
-            (None, false) => return,
-            (Some(0), true) => return,
-            (Some(index), true) => Some(index - 1),
-            (Some(index), false) if index + 1 < self.history.len() => Some(index + 1),
-            (Some(_), false) => None,
-        };
-        let Some(index) = next else {
-            self.restore_history_draft();
-            return;
-        };
-        let composer = text_editor::Content::with_text(self.history[index].trim_end_matches('\n'));
-        let mut attachments = self
-            .history_stash
-            .as_ref()
-            .map(|stash| stash.attachments.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .filter(|attachment| attachment.reference.is_none())
-            .cloned()
-            .collect::<Vec<_>>();
-        if let Some(images) = self.history_images.get(index) {
-            attachments.extend(images.clone());
-        }
-        self.replace_attachments(attachments);
-        self.history_cursor = next;
-        self.replace_draft(composer);
-    }
-
-    /// Whether Up may reach history, and Down is browsing it. Logical line
-    /// zero is only a candidate: the native editor resolves its wrapped rows
-    /// when handling ComposerUp. Recalled prompts remain whole entries.
-    fn history_navigation(&self) -> (bool, bool) {
-        let browsing = self.history_cursor.is_some();
-        let older =
-            !self.history.is_empty() && (browsing || self.composer.cursor().position.line == 0);
-        (older, browsing)
-    }
-
-    /// Browsing sent prompts does not replace the unsent draft on disk.
-    pub(super) fn unsent_text(&self) -> String {
-        self.history_stash
-            .as_ref()
-            .filter(|_| self.history_cursor.is_some())
-            .map_or(&self.composer, |stash| &stash.composer)
-            .text()
-    }
-
-    fn unsent_attachments(&self) -> &[Attachment] {
-        self.history_stash
-            .as_ref()
-            .filter(|_| self.history_cursor.is_some())
-            .map_or(&self.attachments, |stash| &stash.attachments)
     }
 
     /// Checks carried-over unsent text against the message `echo` names,
@@ -6126,8 +5975,7 @@ impl Runtime {
             return false;
         }
         self.dismiss_suggestion();
-        self.replace_draft(text_editor::Content::with_text(&expected.text));
-        self.end_history_walk();
+        self.replace_edited_draft(text_editor::Content::with_text(&expected.text));
         true
     }
 
@@ -6334,10 +6182,7 @@ impl Runtime {
             picker_focus: 0,
             picker_keyboard: false,
             picker_opener: None,
-            history: Vec::new(),
-            history_images: Vec::new(),
-            history_cursor: None,
-            history_stash: None,
+            history: Default::default(),
             selection_bookmarks: Default::default(),
             selection_document: Default::default(),
             denial_inputs: Default::default(),
@@ -8040,93 +7885,8 @@ impl Runtime {
         {
             self.unseen_activity = true;
         }
-        // Restored and paged conversations carry their own prompt history.
-        // Preserve a recalled index while the reader is walking it.
-        if self.history_cursor.is_none() {
-            let mut prompt_count = 0;
-            self.history_images.clear();
-            let mut prompt: Option<(String, usize, bool)> = None;
-            for item in &snapshot.items {
-                match (&item.role, &item.content) {
-                    (chat::Role::User, ItemContent::Text { text, .. }) => {
-                        // A blank original user block still starts a fresh
-                        // image-only prompt instead of borrowing older prose.
-                        let index = prompt_count;
-                        prompt_count += 1;
-                        if let Some(previous) = self.history.get_mut(index) {
-                            if previous != text {
-                                previous.clone_from(text);
-                            }
-                        } else {
-                            self.history.push(text.clone());
-                        }
-                        self.history_images.push(Vec::new());
-                        let key =
-                            attachment_draft::message_key(self.session.launch.provider, &item.id)
-                                .unwrap_or(&item.id)
-                                .to_owned();
-                        prompt = Some((key, index, text.trim().is_empty()));
-                    }
-                    (
-                        chat::Role::User,
-                        ItemContent::Image {
-                            path,
-                            reference: Some(reference),
-                            ..
-                        },
-                    ) => {
-                        if reference.validate().is_ok() {
-                            // Snapshot paths belong to the producing backend.
-                            // Never synthesize a UI-local store path; replay
-                            // resolves the immutable receipt on that backend.
-                            let attachment = Attachment {
-                                path: path.into(),
-                                reference: Some(reference.clone()),
-                            };
-                            let key = attachment_draft::message_key(
-                                self.session.launch.provider,
-                                &item.id,
-                            )
-                            .unwrap_or(&item.id)
-                            .to_owned();
-                            if prompt
-                                .as_ref()
-                                .is_none_or(|(current, _, _)| current != &key)
-                            {
-                                let index = prompt_count;
-                                prompt_count += 1;
-                                if let Some(previous) = self.history.get_mut(index) {
-                                    previous.clear();
-                                } else {
-                                    self.history.push(String::new());
-                                }
-                                self.history_images.push(Vec::new());
-                                prompt = Some((key, index, true));
-                            }
-                            let (_, index, image_only) = prompt.as_ref().unwrap();
-                            let (index, image_only) = (*index, *image_only);
-                            if image_only {
-                                if !self.history[index].is_empty() {
-                                    self.history[index].push(' ');
-                                }
-                                self.history[index].push_str(&reference.token());
-                            }
-                            self.history_images[index].push(attachment);
-                        }
-                    }
-                    (chat::Role::User, _) => {}
-                    _ => prompt = None,
-                }
-            }
-            self.history.truncate(prompt_count);
-            // Preserve index alignment while omitting empty nonimage records.
-            let pairs = std::mem::take(&mut self.history)
-                .into_iter()
-                .zip(std::mem::take(&mut self.history_images))
-                .filter(|(text, images)| !text.trim().is_empty() || !images.is_empty())
-                .collect::<Vec<_>>();
-            (self.history, self.history_images) = pairs.into_iter().unzip();
-        }
+        self.history
+            .refresh(self.session.launch.provider, &snapshot.items);
         if self
             .selected_subagent
             .as_ref()
@@ -8720,10 +8480,7 @@ impl Runtime {
             // read subscriptions. A connected socket need not own its actor.
             self.release_transcript_caches();
             self.logical_prose.release();
-            if self.history_cursor.is_none() {
-                self.history = Vec::new();
-                self.history_images = Vec::new();
-            }
+            self.history.release_if_idle();
             tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
                 resident_bytes = self.snapshot.transcript_bytes(), cache_entries = 0usize,
                 exposed_presentation_bytes = 0usize);
@@ -8790,10 +8547,7 @@ impl Runtime {
         self.release_transcript_caches();
         self.logical_prose.release();
         Arc::make_mut(&mut self.snapshot).evict_transcript();
-        if self.history_cursor.is_none() {
-            self.history = Vec::new();
-            self.history_images = Vec::new();
-        }
+        self.history.release_if_idle();
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
             resident_bytes = 0usize, cache_entries = 0usize, evicted_bytes = bytes,
             evicted_cache_entries = cache_entries, exposed_presentation_bytes = 0usize);
@@ -8812,10 +8566,7 @@ impl Runtime {
         // Raw parts, complete-read budgets and their subscriptions no longer
         // belong to an actor Resume can retire before its reply arrives.
         self.logical_prose.release();
-        if self.history_cursor.is_none() {
-            self.history = Vec::new();
-            self.history_images = Vec::new();
-        }
+        self.history.release_if_idle();
         // Dropping the old client's interest also drops its resident body
         // synchronously. A concurrent disconnect is handled by Resume itself.
         let _ = self.present();
@@ -14736,8 +14487,7 @@ impl Cagents {
             rechecking: false,
             admission: None,
         });
-        runtime.replace_draft(text_editor::Content::new());
-        runtime.end_history_walk();
+        runtime.replace_edited_draft(text_editor::Content::new());
         runtime.error = None;
         runtime.view_refused = None;
         runtime.composer_note = None;
@@ -18197,7 +17947,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                if runtime.history_cursor.is_some() {
+                if runtime.history.is_browsing() {
                     runtime.recall(true);
                     return Task::none();
                 }
@@ -18251,9 +18001,6 @@ impl Cagents {
                         runtime.composer_note = None;
                         runtime.dismiss_suggestion();
                         runtime.revision = runtime.revision.wrapping_add(1);
-                        // Typing into a recalled message makes it the draft,
-                        // so the next Up starts again from the newest.
-                        runtime.end_history_walk();
                     }
                     // The completion rows follow the word at the caret, so
                     // anything that can change that word starts them afresh.
@@ -18479,10 +18226,7 @@ impl Cagents {
                         text.push('\n');
                     }
                     text.push_str(provided);
-                    // Appending promotes the recalled prompt to the unsent
-                    // draft, just as typing or completing a word does.
-                    runtime.end_history_walk();
-                    runtime.replace_draft(text_editor::Content::with_text(&text));
+                    runtime.replace_edited_draft(text_editor::Content::with_text(&text));
                 }
             }
             Action::SubmitControl(target, mode) => {
@@ -18878,10 +18622,7 @@ impl Cagents {
                         draft.push_str("\n\n");
                     }
                     draft.push_str(&retry);
-                    // Preparing a retry edits the recalled prompt into the
-                    // real unsent draft, just like typing in the composer.
-                    runtime.end_history_walk();
-                    runtime.replace_draft(text_editor::Content::with_text(&draft));
+                    runtime.replace_edited_draft(text_editor::Content::with_text(&draft));
                     runtime.permission_picker = false;
                     return iced::widget::operation::focus(card_control_id(
                         target.card,
