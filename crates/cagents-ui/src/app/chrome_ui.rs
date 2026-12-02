@@ -2309,6 +2309,8 @@ pub enum Popup {
     Device,
     /// The status bar's phone pairing and connections.
     Phone,
+    /// The status bar's usage and accounts for a provider, from its chip.
+    Account(crate::agent::Provider),
 }
 
 impl Popup {
@@ -2321,6 +2323,7 @@ impl Popup {
             Self::Update => super::update_ui::WAITING_CONTROL_ID,
             Self::Device => super::device_ui::MENU_CONTROL_ID,
             Self::Phone => super::phone_ui::CONTROL_ID,
+            Self::Account(provider) => return super::account_ui::chip_id(provider),
         })
     }
 
@@ -2331,20 +2334,35 @@ impl Popup {
             Self::NewTab | Self::Notices | Self::Attention | Self::Update => None,
             Self::Device => Some(widget::Id::new("device.menu.popover")),
             Self::Phone => Some(widget::Id::new("phone.popover")),
+            Self::Account(provider) => Some(widget::Id::new(format!(
+                "account.popover.{}",
+                provider.executable()
+            ))),
         }
     }
 
     /// Which side of its opener the popup opens on: above the status bar's
     /// controls, below the title bar's.
     pub(super) fn opens_above(self) -> bool {
-        matches!(self, Self::Device | Self::Phone)
+        matches!(self, Self::Device | Self::Phone | Self::Account(_))
     }
 
-    /// How the popup closes: see [`crate::ui_controls::Close`].
+    /// Whether the popup's body scrolls as a whole, in a
+    /// [`crate::ui_controls::scrolling_popover`]'s frame.
+    pub(super) fn scrolls(self) -> bool {
+        matches!(self, Self::Phone | Self::Account(_))
+    }
+
+    /// How the popup closes: see [`crate::ui_controls::Close`]. An account
+    /// popover's Escape first withdraws a question it asks.
     pub(super) fn close(self) -> crate::ui_controls::Close<Message> {
-        crate::ui_controls::Close::new(Message::ChromeUi(Action::Close), self.opener(), |opener| {
-            Message::ChromeUi(Action::Dismiss(opener))
-        })
+        let dismiss: fn(widget::Id) -> Message = match self {
+            Self::Account(_) => {
+                |opener| Message::AccountUi(super::account_ui::Action::Escape(opener))
+            }
+            _ => |opener| Message::ChromeUi(Action::Dismiss(opener)),
+        };
+        crate::ui_controls::Close::new(Message::ChromeUi(Action::Close), self.opener(), dismiss)
     }
 }
 
@@ -2722,10 +2740,11 @@ impl Cagents {
             return None;
         }
         if is_escape_press(event) {
-            return Some((
-                self.update_chrome(Action::Dismiss(popup.opener())),
-                Projection::Full,
-            ));
+            let task = match popup {
+                Popup::Account(_) => self.escape_account_popup(popup.opener()),
+                _ => self.update_chrome(Action::Dismiss(popup.opener())),
+            };
+            return Some((task, Projection::Full));
         }
         let backwards = is_tab_press(event).or_else(|| match event {
             keyboard::Event::KeyPressed {
@@ -2833,7 +2852,7 @@ impl Cagents {
             }
             Popup::Update => self.waiting_focus_ring(),
             // Their Tab walks what they draw: see `Popup::focus_scope`.
-            Popup::Device | Popup::Phone => Vec::new(),
+            Popup::Device | Popup::Phone | Popup::Account(_) => Vec::new(),
         }
     }
 
@@ -3385,7 +3404,7 @@ impl Cagents {
             widget::popover::Position::Bottom
         };
         let content = open.then(|| self.chrome_popup_content(popup));
-        if popup == Popup::Phone {
+        if popup.scrolls() {
             crate::ui_controls::scrolling_popover(
                 anchor,
                 content,
@@ -3438,7 +3457,9 @@ impl Cagents {
         // first stop when "Dismiss all" precedes it.
         let ring = self.popup_focus_ring(popup);
         self.chrome_ui.focus_index = match popup {
-            Popup::NewTab | Popup::Attention | Popup::Device | Popup::Phone => 0,
+            Popup::NewTab | Popup::Attention | Popup::Device | Popup::Phone | Popup::Account(_) => {
+                0
+            }
             Popup::Notices => ring
                 .iter()
                 .position(|id| id == NOTICES_CLOSE_ID)
@@ -3500,6 +3521,12 @@ impl Cagents {
                     .focus_scope()
                     .expect("the phone popover has a scope"))
                 .into(),
+            Popup::Account(provider) => widget::container(
+                self.account_popover_content(provider)
+                    .unwrap_or_else(|| iced::widget::Space::new().into()),
+            )
+            .id(popup.focus_scope().expect("an account popover has a scope"))
+            .into(),
         }
     }
 

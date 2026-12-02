@@ -103,6 +103,12 @@ pub(super) const STATUS_BAR_HEIGHT: f32 = 24.0;
 const CHIP_HEIGHT: f32 = 20.0;
 const CHIP_ICON_SIZE: u16 = 12;
 const POPOVER_WIDTH: f32 = 320.0;
+
+/// The width of an account popover's scrolling body.
+pub(super) fn account_popover_width() -> f32 {
+    crate::ui_controls::scrolling_width(POPOVER_WIDTH)
+}
+
 /// Below this window width a chip keeps its glyph and ring and drops its
 /// words, so the bar never pushes against the window edge.
 const COMPACT_WIDTH: f32 = design::OVERLAY_DOCK_BREAKPOINT;
@@ -1788,6 +1794,30 @@ pub enum Action {
 impl Action {
     /// Whether this is the reader acting on the account surfaces, which a
     /// dialog in front of them must stop. Closing a popup never is.
+    /// Whether the action is one a chip's popover sends, which goes on
+    /// while it holds the keyboard as the chrome popup open.
+    pub(super) fn sent_by_popover(&self) -> bool {
+        matches!(
+            self,
+            Self::Popover(_)
+                | Self::Escape(_)
+                | Self::Dismiss(_)
+                | Self::ShowAccount(_)
+                | Self::OpenPane
+                | Self::Refresh(_)
+                | Self::Install(_)
+                | Self::SignIn(_)
+                | Self::SignInWithCode(_)
+                | Self::CancelLogin(_)
+                | Self::UseReportedLogin { .. }
+                | Self::ResetStart(..)
+                | Self::ResetConfirm(_)
+                | Self::ResetCancel(_)
+                | Self::ResetRecover(..)
+                | Self::PreviewRow { .. }
+        )
+    }
+
     pub(super) fn blocked_while_modal(&self) -> bool {
         matches!(
             self,
@@ -3566,7 +3596,7 @@ impl Cagents {
     /// The status bar was shown or hidden, or the Accounts pane opened.
     pub(super) fn accounts_surface_changed(&mut self) -> Task<Message> {
         if !self.settings.show_status_bar {
-            self.account_ui.popover = None;
+            self.close_account_popover();
         }
         self.locate_accounts()
     }
@@ -3581,7 +3611,7 @@ impl Cagents {
         if !focused {
             // An anchored popup outliving the reader's attention would still
             // be open, over stale figures, when they come back.
-            self.account_ui.popover = None;
+            self.close_account_popover();
             self.account_ui.table.close_popups();
         }
         if !regained {
@@ -3619,7 +3649,7 @@ impl Cagents {
     }
 
     fn reset_in_popover(&self, surface: &str) -> bool {
-        surface == "popover" && self.account_ui.popover.is_some()
+        surface == "popover" && self.account_popover().is_some()
     }
 
     /// Whether a usage reset asked on `surface` is in front of the person:
@@ -3640,6 +3670,60 @@ impl Cagents {
         }
     }
 
+    /// The account the open status bar popover shows: a chrome popup, open
+    /// from its provider's chip.
+    fn account_popover(&self) -> Option<&AccountState> {
+        let Some(chrome_ui::Popup::Account(provider)) = self.chrome_ui.open_popup() else {
+            return None;
+        };
+        self.account_ui
+            .popover
+            .as_ref()
+            .and_then(|id| self.account_ui.account(id))
+            .filter(|account| account.account.provider == provider)
+    }
+
+    /// Closes the status bar's account popover; whether it was open.
+    fn close_account_popover(&mut self) -> bool {
+        let open = self.account_popover().is_some();
+        if let Some(popup @ chrome_ui::Popup::Account(_)) = self.chrome_ui.open_popup() {
+            self.chrome_ui.close_popup(popup);
+        }
+        self.account_ui.popover = None;
+        open
+    }
+
+    /// Keeps the account popover's chrome popup and the account it shows
+    /// together, however either went: the popup closing, or another taking
+    /// its place, forgets the account; the account going, or its provider
+    /// being turned off, closes the popup.
+    pub(super) fn reconcile_account_popover(&mut self) {
+        let popup_open = matches!(
+            self.chrome_ui.open_popup(),
+            Some(chrome_ui::Popup::Account(_))
+        );
+        // As long as it has something to show: see `account_popover_content`.
+        let shown = self
+            .account_popover()
+            .is_some_and(|account| self.chip_lead(account.account.provider).is_some());
+        if (popup_open && !shown) || (!popup_open && self.account_ui.popover.is_some()) {
+            self.close_account_popover();
+        }
+    }
+
+    /// Escape in the open account popover or menu: withdraws the question
+    /// it asks, else dismisses it back to `opener`.
+    pub(super) fn escape_account_popup(&mut self, opener: widget::Id) -> Task<Message> {
+        if self.account_popover().is_some() {
+            if let Some(id) = self.usage_reset_asked(true) {
+                return self.update_account_ui(Action::ResetCancel(id));
+            }
+        } else if self.account_forget_asked() {
+            return self.update_account_ui(Action::RemoveCancel);
+        }
+        self.update_account_ui(Action::Dismiss(opener))
+    }
+
     /// The account popups' share of a key event, like the chrome's popups:
     /// a dialog opening closes them, and Escape closes them before anything
     /// behind.
@@ -3647,10 +3731,8 @@ impl Cagents {
     /// to, when one is open.
     fn account_escape_opener(&self) -> Option<widget::Id> {
         let state = &self.account_ui;
-        if let Some(id) = &state.popover {
-            return state
-                .account(id)
-                .map(|account| chip_id(account.account.provider));
+        if let Some(account) = self.account_popover() {
+            return Some(chip_id(account.account.provider));
         }
         if state.table.add_menu {
             return Some(table::add_id());
@@ -3664,11 +3746,11 @@ impl Cagents {
                 state.reset.confirmation = None;
             }
         }
-        if self.account_ui.popover.is_none() && !self.account_ui.table.has_popup() {
+        if self.account_popover().is_none() && !self.account_ui.table.has_popup() {
             return None;
         }
         if self.modal_is_open() {
-            self.account_ui.popover = None;
+            self.close_account_popover();
             self.account_ui.table.close_popups();
             return None;
         }
@@ -4653,16 +4735,10 @@ impl Cagents {
             }
             Action::Escape(opener) => {
                 self.account_ui.escape_answered = true;
-                if self.account_forget_asked() {
-                    return self.update_account_ui(Action::RemoveCancel);
-                }
-                if let Some(id) = self.usage_reset_asked(true) {
-                    return self.update_account_ui(Action::ResetCancel(id));
-                }
-                self.update_account_ui(Action::Dismiss(opener))
+                self.escape_account_popup(opener)
             }
             Action::Dismiss(opener) => {
-                let open = self.account_ui.popover.take().is_some()
+                let open = self.close_account_popover()
                     | std::mem::take(&mut self.account_ui.table.add_menu)
                     | self.account_ui.table.menu.take().is_some();
                 self.account_ui.table.confirm_remove = None;
@@ -4672,13 +4748,25 @@ impl Cagents {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
             Action::Popover(id) => {
-                let id = id.filter(|id| self.account_ui.popover.as_ref() != Some(id));
-                self.account_ui.popover = id.clone();
+                let shown = self.account_popover().map(|account| account.id.clone());
+                let opening = id
+                    .filter(|id| shown.as_ref() != Some(id))
+                    .and_then(|id| Some((self.account_ui.account(&id)?.account.provider, id)));
+                let Some((provider, id)) =
+                    opening.filter(|_| self.settings.show_status_bar && !self.modal_is_open())
+                else {
+                    self.close_account_popover();
+                    return Task::none();
+                };
+                self.account_ui.popover = Some(id.clone());
+                let open = self.open_chrome_popup(chrome_ui::Popup::Account(provider));
                 let now = now_ms();
                 self.account_ui.now_ms = now;
                 // Opening the popover is the reader looking at the figures.
-                id.and_then(|id| self.probe_account(&id, Trigger::Focus, now))
-                    .unwrap_or_else(Task::none)
+                let probe = self
+                    .probe_account(&id, Trigger::Focus, now)
+                    .unwrap_or_else(Task::none);
+                Task::batch([open, probe])
             }
             Action::PreviewRow { id, key, included } => {
                 let Some(account) = self.account_ui.account(&id) else {
@@ -4738,7 +4826,7 @@ impl Cagents {
                 Task::batch([probe, save])
             }
             Action::OpenPane => {
-                self.account_ui.popover = None;
+                self.close_account_popover();
                 self.dismiss_chat_picker();
                 let open = self.open_utility_card(CardKind::Accounts);
                 Task::batch([open, self.accounts_surface_changed()])
@@ -5532,7 +5620,7 @@ impl Cagents {
         }
         let present = state.present;
         if !present && self.account_ui.popover.as_ref() == Some(&id) {
-            self.account_ui.popover = None;
+            self.close_account_popover();
         }
         let remember = learned
             .map(|(key, identity)| self.remember_identity(&id, key, identity))
@@ -5663,7 +5751,7 @@ impl Cagents {
             self.account_ui.preparing_browser_login = Some(owner);
         }
         if crate::device::is_remote() {
-            self.account_ui.popover = None;
+            self.close_account_popover();
             self.account_ui.table.close_popups();
             return cosmic::task::future(async move {
                 let result = tokio::task::spawn_blocking(move || {
@@ -5680,7 +5768,7 @@ impl Cagents {
                 Message::AccountUi(Action::RemoteLogin(id, owner, result))
             });
         }
-        self.account_ui.popover = None;
+        self.close_account_popover();
         self.account_ui.table.close_popups();
         let provider = account.provider;
         cosmic::task::future(async move {
@@ -6121,7 +6209,7 @@ impl Cagents {
         if crate::device::is_remote() {
             let copy_codex_config = self.account_ui.table.own_codex_config;
             self.account_ui.table.close_popups();
-            self.account_ui.popover = None;
+            self.close_account_popover();
             return cosmic::task::future(async move {
                 let result = tokio::task::spawn_blocking(move || {
                     remote_lifecycle(account::remote::Operation::Create {
@@ -6141,7 +6229,7 @@ impl Cagents {
             account::home::CodexConfig::Shared
         };
         self.account_ui.table.close_popups();
-        self.account_ui.popover = None;
+        self.close_account_popover();
         if login_arguments(provider, device).is_none() {
             return Task::none();
         }
@@ -7315,10 +7403,8 @@ impl Cagents {
                 if others == 1 { "" } else { "s" }
             ));
         }
-        let popover_account = state
-            .popover
-            .as_ref()
-            .and_then(|id| state.account(id))
+        let popover_account = self
+            .account_popover()
             .filter(|account| account.account.provider == provider);
         let open = popover_account.is_some() && !self.modal_is_open();
         let mut items: Vec<Element<'_, Message>> = vec![
@@ -7365,24 +7451,26 @@ impl Cagents {
         ))));
         let anchor =
             crate::interaction::tooltip(crate::interaction::hover(button), summary.tooltip);
-        Some(crate::ui_controls::scrolling_popover(
-            anchor,
-            open.then(|| {
-                let shown = popover_account.unwrap_or(lead);
-                let mut sections = vec![self.account_details(shown, now, Placement::Popover)];
-                if others > 0 {
-                    sections.push(design::horizontal_rule());
-                    sections.push(self.account_switcher(provider, &shown.id, now));
-                }
-                self.account_popover_body(provider, sections)
-            }),
-            widget::popover::Position::Top,
-            crate::ui_controls::Close::new(
-                Message::AccountUi(Action::Popover(None)),
-                chip_id(provider),
-                |opener| Message::AccountUi(Action::Escape(opener)),
-            ),
-        ))
+        Some(self.chrome_popover(chrome_ui::Popup::Account(provider), anchor, open))
+    }
+
+    /// What provider `provider`'s open popover shows: the account it is on,
+    /// and the provider's others to switch to. `None` while it isn't open.
+    pub(super) fn account_popover_content(
+        &self,
+        provider: Provider,
+    ) -> Option<Element<'_, Message>> {
+        let shown = self
+            .account_popover()
+            .filter(|account| account.account.provider == provider)?;
+        let now = self.account_ui.now_ms;
+        let (_, others) = self.chip_lead(provider)?;
+        let mut sections = vec![self.account_details(shown, now, Placement::Popover)];
+        if others > 0 {
+            sections.push(design::horizontal_rule());
+            sections.push(self.account_switcher(provider, &shown.id, now));
+        }
+        Some(self.account_popover_body(provider, sections))
     }
 
     fn account_popover_body<'a>(
@@ -7400,7 +7488,7 @@ impl Cagents {
             height,
             crate::ui_controls::SCROLLING_FRAME,
         ))
-        .width(crate::ui_controls::scrolling_width(POPOVER_WIDTH))
+        .width(account_popover_width())
         .into()
     }
 
@@ -10735,13 +10823,17 @@ mod app_tests {
         assert!(app.status_bar().is_some());
         let _ = app.update(Message::AccountUi(Action::Popover(Some(id.clone()))));
         assert_eq!(app.account_ui.popover.as_ref(), Some(&id));
+        // The press on the setting, beyond the popover, closes it first.
+        let _ = app.update(Message::ChromeUi(super::super::chrome_ui::Action::Close));
         let _ = app.update(Message::SettingsChanged {
             field: SettingsField::ShowStatusBar,
             value: "false".into(),
         });
         assert!(!app.settings.show_status_bar);
         assert!(app.status_bar().is_none());
-        assert_eq!(app.account_ui.popover, None);
+        let _ = app.update(Message::AccountUi(Action::Popover(Some(id))));
+        assert_eq!(app.account_ui.popover, None, "no hidden chip opens one");
+        assert_eq!(app.chrome_ui.open_popup(), None);
     }
 
     #[test]
@@ -10760,6 +10852,43 @@ mod app_tests {
         });
         assert_eq!(app.account_ui.popover, None);
         assert!(app.account_key_event(&escape()).is_none());
+    }
+
+    /// A chip's popover is a chrome popup: the one popup open at a time,
+    /// which a press beyond it or another popup closes, and which closes
+    /// once the account it shows goes.
+    #[test]
+    fn a_chips_popover_is_the_one_chrome_popup() {
+        use super::super::chrome_ui::{self, Popup};
+        let mut app = context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        let id = signed_out(&mut app);
+        let provider = app.account_ui.account(&id).unwrap().account.provider;
+        let open = |app: &mut Cagents| {
+            let _ = app.update(Message::AccountUi(Action::Popover(Some(id.clone()))));
+            assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Account(provider)));
+            assert!(app.chrome_ui.is_open(), "it holds the keyboard");
+        };
+        open(&mut app);
+        // Its own actions go on while it holds the keyboard; the Accounts
+        // pane's wait, as they do for any chrome popup.
+        let _ = app.update(Message::AccountUi(Action::AddMenu(true)));
+        assert!(!app.account_ui.table.add_menu, "the pane's menu waits");
+        let _ = app.update(Message::AccountUi(Action::Refresh(id.clone())));
+        assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Account(provider)));
+        let _ = app.update(Message::ChromeUi(chrome_ui::Action::Close));
+        assert_eq!(app.account_ui.popover, None, "a press beyond it closed it");
+        open(&mut app);
+        let _ = app.update(Message::Device(super::super::device_ui::Action::Menu(true)));
+        assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Device));
+        assert_eq!(app.account_ui.popover, None, "the chooser took its place");
+        // A press on the chip, beyond the chooser, closes it first.
+        let _ = app.update(Message::ChromeUi(chrome_ui::Action::Close));
+        open(&mut app);
+        assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Account(provider)));
+        app.account_ui.accounts.clear();
+        let _ = app.update(Message::AccountUi(Action::SaveLive));
+        assert_eq!(app.chrome_ui.open_popup(), None, "its account went");
     }
 
     #[test]
