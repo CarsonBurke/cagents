@@ -1769,6 +1769,96 @@ fn codex_picker_resume_of_an_ended_pane_starts() {
     assert_codex_started(&fixture, &root);
 }
 
+#[cfg(target_os = "linux")]
+fn assert_codex_resume_with_ended_holder(
+    mut fixture: Fixture,
+    root: &std::path::Path,
+    record: &Record,
+) {
+    let ServerResponse::ChatResumePrepared { session } = process_inner(
+        &fixture.host,
+        1,
+        ClientRequest::ChatPrepareResume {
+            source: fixture.source.clone(),
+        },
+    )
+    .expect("Prepare must accept the proved end of this Codex execution") else {
+        panic!("expected a prepared resume");
+    };
+    assert_ne!(session.id, fixture.source.id);
+    assert_eq!(session.launch.session_id, fixture.source.launch.session_id);
+    let directory = registry::directory(record.kind).unwrap();
+    assert_eq!(
+        registry::execution_record(&registry::socket(&directory, record.terminal)).unwrap(),
+        Some(record.clone()),
+        "the check needs the original discovery record to remain after Prepare"
+    );
+    fixture.source = session;
+    assert_codex_started(&fixture, root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_picker_resume_after_native_holder_pid_reuse_starts() {
+    use std::os::unix::process::CommandExt;
+
+    let Some(root) = isolated("codex_picker_resume_after_native_holder_pid_reuse_starts") else {
+        return;
+    };
+    let fixture = codex_start_fixture(&root);
+    let replacement = CodexProcess(
+        std::process::Command::new("/bin/cat")
+            .process_group(0)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut old = registry::Process::read(replacement.0.id() as i32).unwrap();
+    // Model reuse of the numeric PID by the unrelated group leader above.
+    old.start = old
+        .start
+        .checked_sub(1)
+        .filter(|start| *start != 0)
+        .unwrap();
+    let record = fixture.record(old, exited(i32::MAX - 1));
+    assert!(chat::runtime::codex_execution_abandoned(&record.holder, &record.root).unwrap());
+    assert!(!chat::runtime::retained_actor_abandoned(&record.holder, &record.root).unwrap());
+    assert_codex_resume_with_ended_holder(fixture, &root, &record);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_picker_resume_with_ended_same_boot_console_record_starts() {
+    let Some(root) = isolated("codex_picker_resume_with_ended_same_boot_console_record_starts")
+    else {
+        return;
+    };
+    let mut fixture = codex_start_fixture(&root);
+    fixture.source.terminal = Some(Box::new(
+        crate::terminal_ipc::TerminalDescriptor::relaunchable(
+            fixture.source.id,
+            fixture.source.launch.recipe.clone(),
+            None,
+        )
+        .session,
+    ));
+    let record = Record {
+        version: 4,
+        build: None,
+        kind: Kind::Terminal,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot: crate::daemon::read_boot_id().unwrap(),
+        terminal: fixture.source.id,
+        holder: exited(i32::MAX - 1),
+        root: exited(i32::MAX - 2),
+    };
+    let directory = registry::directory(Kind::Terminal).unwrap();
+    crate::secure_file::prepare_private_directory(&directory).unwrap();
+    record.create(&directory).unwrap();
+    assert!(chat::runtime::codex_execution_abandoned(&record.holder, &record.root).unwrap());
+    assert_codex_resume_with_ended_holder(fixture, &root, &record);
+}
+
 #[test]
 fn codex_picker_resume_with_earlier_boot_console_evidence_starts() {
     let Some(root) = isolated("codex_picker_resume_with_earlier_boot_console_evidence_starts")
