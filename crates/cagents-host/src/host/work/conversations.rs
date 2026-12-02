@@ -106,7 +106,7 @@ pub(super) struct Conversations {
 #[derive(Default)]
 struct State {
     watched: BTreeMap<TerminalId, Watched>,
-    /// What GitHub said about pull requests the board does not list, by key.
+    /// What GitHub said about pull requests looked up themselves, by key.
     observed: BTreeMap<PullRequestKeyOrd, Observed>,
     /// Which pull request heads a branch, by (base repository, branch).
     branches: BTreeMap<(RepoKeyOrd, String), BranchLookup>,
@@ -125,6 +125,108 @@ impl State {
         self.failed
             .map(|failed| failed + backoff(self.failures))
             .filter(|&due| due > Instant::now())
+    }
+
+    /// What is worth asking GitHub now, in rank order across conversations, so
+    /// the budget goes to what they worked on before what they mentioned, and
+    /// when the next cached answer is due.
+    fn due_lookups(
+        &self,
+        conversations: &[TerminalId],
+        facts: &BTreeMap<TerminalId, Option<Arc<Facts>>>,
+    ) -> (Vec<(Relation, Lookup)>, Option<Instant>) {
+        let mut cached_deadline = None;
+        let now = Instant::now();
+        let mut lookups: Vec<(Relation, Lookup)> = Vec::new();
+        for conversation in conversations {
+            let (Some(watched), Some(Some(facts))) =
+                (self.watched.get(conversation), facts.get(conversation))
+            else {
+                continue;
+            };
+            let mut mentions = 0;
+            let elsewhere = numbered_elsewhere(
+                watched,
+                facts.project.as_ref().and_then(ProjectFacts::repository),
+                &self.observed,
+            );
+            for (reference, aggregate) in ranked(watched) {
+                // A bare number that means another repository's pull
+                // request, or none, asks nothing and spends no lookup.
+                if bare_elsewhere(reference, &elsewhere)
+                    || matches!(reference, Reference::Bare { .. })
+                        && !matches!(resolve(reference, facts, &self.branches), Resolved::Key(_))
+                {
+                    continue;
+                }
+                let worked_on = aggregate.relation.worked_on();
+                if !worked_on {
+                    mentions += 1;
+                    if mentions > MENTIONS_LOOKED_UP {
+                        break;
+                    }
+                }
+                let lookup = match resolve(reference, facts, &self.branches) {
+                    Resolved::Key(key) => {
+                        let current = facts
+                            .project
+                            .as_ref()
+                            .is_some_and(|project| project.keeps_current(&key));
+                        if current {
+                            continue;
+                        }
+                        if let Some(due) = self
+                            .observed
+                            .get(&key)
+                            .and_then(|read| read.refresh_at(worked_on))
+                            .filter(|&due| due > now)
+                        {
+                            sooner(&mut cached_deadline, due);
+                            continue;
+                        }
+                        Lookup::PullRequest(key)
+                    }
+                    // A name merely checked out may be a path or a branch
+                    // never pushed; GitHub is asked about it only while a
+                    // worktree has it.
+                    Resolved::Branch { branch, .. }
+                        if aggregate.relation == Relation::CheckedOut
+                            && matches!(reference, Reference::Branch { .. })
+                            && !facts
+                                .project
+                                .as_ref()
+                                .is_some_and(|project| project.has_branch(&branch)) =>
+                    {
+                        continue;
+                    }
+                    Resolved::Branch { base, head, branch } => Lookup::Branch {
+                        base: RepoKeyOrd::from(&base),
+                        head: RepoKeyOrd::from(&head),
+                        branch,
+                    },
+                    Resolved::Deferred(due) => {
+                        sooner(&mut cached_deadline, due);
+                        continue;
+                    }
+                    Resolved::Nothing => continue,
+                };
+                match lookups.iter_mut().find(|(_, known)| *known == lookup) {
+                    Some((relation, _)) => *relation = (*relation).min(aggregate.relation),
+                    None => lookups.push((aggregate.relation, lookup)),
+                }
+            }
+        }
+        // A failure ends the pass, so what has failed goes after what has not:
+        // one pull request that always fails would otherwise keep the rest
+        // from being asked about.
+        lookups.sort_by_key(|(relation, lookup)| {
+            let failures = match lookup {
+                Lookup::PullRequest(key) => self.observed.get(key).map_or(0, |read| read.failures),
+                Lookup::Branch { .. } => 0,
+            };
+            (failures, *relation)
+        });
+        (lookups, cached_deadline)
     }
 
     fn succeeded(&mut self) {
@@ -534,21 +636,17 @@ impl ProjectFacts {
         branch: &str,
         observed: &BTreeMap<PullRequestKeyOrd, Observed>,
     ) -> Option<bool> {
-        let (open, head, finished_at) = match self.listed(key) {
-            Some(found) => (
+        let (open, head, finished_at) = match newest(Some(self), key, observed)? {
+            Newest::Listed(found) => (
                 found.state.0 == "OPEN",
                 found.head_ref_oid.as_str(),
                 finished_at(found),
             ),
-            None => {
-                let observation = observed.get(key)?;
-                let found = observation.pull_request.as_ref()?;
-                (
-                    found.state == crate::work::PullRequestState::Open,
-                    found.head_oid.as_str(),
-                    observation.finished_at_unix_ms,
-                )
-            }
+            Newest::Observed(observation, found) => (
+                found.state == crate::work::PullRequestState::Open,
+                found.head_oid.as_str(),
+                observation.finished_at_unix_ms,
+            ),
         };
         Some(
             open || self.local.as_deref().is_some_and(|local| {
@@ -603,6 +701,14 @@ impl ProjectFacts {
             .max_by_key(|worktree| worktree.path.components().count())
     }
 
+    /// Whether the board's listing is what keeps `key` current. While the
+    /// listing cannot be read, an open pull request it last held may since
+    /// have changed, so it is asked about itself; a finished one waits.
+    fn keeps_current(&self, key: &PullRequestKeyOrd) -> bool {
+        self.listed(key)
+            .is_some_and(|found| self.forge_error.is_none() || found.state.0 != "OPEN")
+    }
+
     fn listed(&self, key: &PullRequestKeyOrd) -> Option<&crate::github::PullRequest> {
         let snapshot = self.snapshot.as_deref()?;
         if RepoKeyOrd::from(&snapshot.repository) != key.repository {
@@ -613,6 +719,47 @@ impl ProjectFacts {
             .iter()
             .chain(snapshot.others.values())
             .find(|pull_request| pull_request.number == key.number)
+    }
+}
+
+/// The most recent read of a pull request.
+enum Newest<'a> {
+    /// The board's listing.
+    Listed(&'a crate::github::PullRequest),
+    /// A lookup of the pull request itself.
+    Observed(&'a Observed, &'a PullRequest),
+}
+
+/// The newer of what the board lists for `key` and what a lookup found. The
+/// later `updatedAt` is newer, whichever was read last, since the listing may
+/// be shared or lag; checks move without it, so of equal ones the later read
+/// is.
+fn newest<'a>(
+    project: Option<&'a ProjectFacts>,
+    key: &PullRequestKeyOrd,
+    observed: &'a BTreeMap<PullRequestKeyOrd, Observed>,
+) -> Option<Newest<'a>> {
+    let listed = project.and_then(|project| Some((project, project.listed(key)?)));
+    let observation = observed
+        .get(key)
+        // A listing that has it contradicts "missing", and what was read
+        // before that answer may still be newer than the listing.
+        .filter(|observation| listed.is_some() || !observation.missing)
+        .and_then(|observation| Some((observation, observation.pull_request.as_ref()?)));
+    match (listed, observation) {
+        (Some((project, listed)), Some((observation, found))) => {
+            let updated = |at: &str| at.parse::<jiff::Timestamp>().ok();
+            let of_listing = (updated(&listed.updated_at), project.synced_at_unix_ms);
+            let of_lookup = (updated(&found.updated_at), observation.observed_at_unix_ms);
+            Some(if of_lookup > of_listing {
+                Newest::Observed(observation, found)
+            } else {
+                Newest::Listed(listed)
+            })
+        }
+        (Some((_, listed)), None) => Some(Newest::Listed(listed)),
+        (None, Some((observation, found))) => Some(Newest::Observed(observation, found)),
+        (None, None) => None,
     }
 }
 
@@ -1251,16 +1398,19 @@ impl Handle {
         more
     }
 
+    /// GitHub answered a listing after failing, so the outage lookups backed
+    /// off for is over.
+    pub(super) fn listing_recovered(&self) {
+        self.conversations().succeeded();
+    }
+
     /// Asks GitHub about the few pull requests and branches most worth it.
     fn look_up(
         &self,
         conversations: &[TerminalId],
         facts: &BTreeMap<TerminalId, Option<Arc<Facts>>>,
     ) -> NextPass {
-        let mut cached_deadline = None;
-        // In rank order across conversations, so the budget goes to what
-        // they worked on before what they mentioned.
-        let lookups = {
+        let (lookups, cached_deadline) = {
             let state = self.conversations();
             if let Some(due) = state.lookup_retry() {
                 return NextPass {
@@ -1268,91 +1418,7 @@ impl Handle {
                     reset: None,
                 };
             }
-            let now = Instant::now();
-            let mut lookups: Vec<(Relation, Lookup)> = Vec::new();
-            for conversation in conversations {
-                let (Some(watched), Some(Some(facts))) =
-                    (state.watched.get(conversation), facts.get(conversation))
-                else {
-                    continue;
-                };
-                let mut mentions = 0;
-                let elsewhere = numbered_elsewhere(
-                    watched,
-                    facts.project.as_ref().and_then(ProjectFacts::repository),
-                    &state.observed,
-                );
-                for (reference, aggregate) in ranked(watched) {
-                    // A bare number that means another repository's pull
-                    // request, or none, asks nothing and spends no lookup.
-                    if bare_elsewhere(reference, &elsewhere)
-                        || matches!(reference, Reference::Bare { .. })
-                            && !matches!(
-                                resolve(reference, facts, &state.branches),
-                                Resolved::Key(_)
-                            )
-                    {
-                        continue;
-                    }
-                    let worked_on = aggregate.relation.worked_on();
-                    if !worked_on {
-                        mentions += 1;
-                        if mentions > MENTIONS_LOOKED_UP {
-                            break;
-                        }
-                    }
-                    let lookup = match resolve(reference, facts, &state.branches) {
-                        Resolved::Key(key) => {
-                            let listed = facts
-                                .project
-                                .as_ref()
-                                .is_some_and(|project| project.listed(&key).is_some());
-                            if listed {
-                                continue;
-                            }
-                            if let Some(due) = state
-                                .observed
-                                .get(&key)
-                                .and_then(|read| read.refresh_at(worked_on))
-                                .filter(|&due| due > now)
-                            {
-                                sooner(&mut cached_deadline, due);
-                                continue;
-                            }
-                            Lookup::PullRequest(key)
-                        }
-                        // A name merely checked out may be a path or a branch
-                        // never pushed; GitHub is asked about it only while a
-                        // worktree has it.
-                        Resolved::Branch { branch, .. }
-                            if aggregate.relation == Relation::CheckedOut
-                                && matches!(reference, Reference::Branch { .. })
-                                && !facts
-                                    .project
-                                    .as_ref()
-                                    .is_some_and(|project| project.has_branch(&branch)) =>
-                        {
-                            continue;
-                        }
-                        Resolved::Branch { base, head, branch } => Lookup::Branch {
-                            base: RepoKeyOrd::from(&base),
-                            head: RepoKeyOrd::from(&head),
-                            branch,
-                        },
-                        Resolved::Deferred(due) => {
-                            sooner(&mut cached_deadline, due);
-                            continue;
-                        }
-                        Resolved::Nothing => continue,
-                    };
-                    match lookups.iter_mut().find(|(_, known)| *known == lookup) {
-                        Some((relation, _)) => *relation = (*relation).min(aggregate.relation),
-                        None => lookups.push((aggregate.relation, lookup)),
-                    }
-                }
-            }
-            lookups.sort_by_key(|(relation, _)| *relation);
-            lookups
+            state.due_lookups(conversations, facts)
         };
         let mut next = self.run_lookups(&GitHubService::system("gh"), lookups);
         if let Some(due) = cached_deadline {
@@ -1820,11 +1886,8 @@ fn assemble(
     let mut pull_requests = rows
         .into_iter()
         .filter_map(|(key, (aggregate, current_branch))| {
-            let listed = project
-                .and_then(|project| project.listed(&key))
-                .map(|found| (board::convert(found, false), Detail::of(found)));
-            let observation = observed.get(&key);
-            if listed.is_none() && observation.is_some_and(|observation| observation.missing) {
+            let known = newest(project, &key, observed);
+            if known.is_none() && observed.get(&key).is_some_and(|read| read.missing) {
                 return None;
             }
             // A bare number is shown only once GitHub says it names a pull
@@ -1838,12 +1901,20 @@ fn assemble(
             }) && !watched.references.iter().any(|(reference, _)| {
                 matches!(reference, Reference::PullRequest(other) if *other == key)
             });
-            let (pull_request, detail) = match listed {
-                Some((pull_request, detail)) => (Some(pull_request), detail),
-                None => observation.map_or_else(
-                    || (None, Detail::default()),
-                    |observation| (observation.pull_request.clone(), observation.detail.clone()),
+            let (pull_request, detail, observed_at_unix_ms) = match known {
+                // The board's listing is as old as its last sync, which a
+                // later pass does not change.
+                Some(Newest::Listed(found)) => (
+                    Some(board::convert(found, false)),
+                    Detail::of(found),
+                    project.and_then(|project| project.synced_at_unix_ms),
                 ),
+                Some(Newest::Observed(observation, found)) => (
+                    Some(found.clone()),
+                    observation.detail.clone(),
+                    observation.observed_at_unix_ms,
+                ),
+                None => (None, Detail::default(), None),
             };
             if pull_request.is_none() && named_by_number && !current_branch {
                 return None;
@@ -1865,15 +1936,6 @@ fn assemble(
                     return None;
                 }
             }
-            let observed_at_unix_ms = match (&pull_request, observation) {
-                (Some(_), Some(observation)) if observation.pull_request.is_some() => {
-                    observation.observed_at_unix_ms
-                }
-                // The board's listing is as old as its last sync, which a
-                // later pass does not change.
-                (Some(_), _) => project.and_then(|project| project.synced_at_unix_ms),
-                (None, _) => None,
-            };
             // The key is kept in one case; show the spelling GitHub uses.
             let spelled = GitHubRepoKey::from(&key.repository);
             let canonical = match (&repository, &pull_request) {
