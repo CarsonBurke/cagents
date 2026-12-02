@@ -3670,29 +3670,37 @@ impl Actor {
             events: libc::POLLIN,
             revents: 0,
         };
-        match self.adapter.metadata_wake() {
-            Some(MetadataWake::Changed(fd)) => watch.fd = fd.as_raw_fd(),
-            Some(MetadataWake::RetryAt(at)) => {
-                let delay = at.saturating_duration_since(Instant::now());
-                let millis = delay.as_nanos().div_ceil(1_000_000);
-                let retry = i32::try_from(millis).unwrap_or(i32::MAX);
-                return (
-                    watch,
-                    if timeout < 0 {
-                        retry
-                    } else {
-                        timeout.min(retry)
-                    },
-                );
+        let at = match self.adapter.metadata_wake() {
+            Some(MetadataWake::Changed(fd)) => {
+                watch.fd = fd.as_raw_fd();
+                None
             }
-            None => {}
+            Some(MetadataWake::ChangedOrRetryAt(fd, at)) => {
+                watch.fd = fd.as_raw_fd();
+                Some(at)
+            }
+            Some(MetadataWake::RetryAt(at)) => Some(at),
+            None => None,
+        };
+        let mut timeout = timeout;
+        if let Some(at) = at {
+            let delay = at.saturating_duration_since(Instant::now());
+            let millis = delay.as_nanos().div_ceil(1_000_000);
+            let retry = i32::try_from(millis).unwrap_or(i32::MAX);
+            timeout = if timeout < 0 {
+                retry
+            } else {
+                timeout.min(retry)
+            };
         }
         (watch, timeout)
     }
 
     fn refresh_metadata(&mut self, changed: bool) -> Result<(), String> {
         if (changed
-            || matches!(self.adapter.metadata_wake(), Some(MetadataWake::RetryAt(at)) if at <= Instant::now()))
+            || matches!(self.adapter.metadata_wake(),
+                Some(MetadataWake::RetryAt(at) | MetadataWake::ChangedOrRetryAt(_, at))
+                    if at <= Instant::now()))
             && let Some(step) = self.adapter.refresh_metadata()
         {
             self.step(step)?;
@@ -5070,6 +5078,24 @@ impl Actor {
         // Stop further Store writes, then report the original error after
         // this bounded frame's semantic proof has been published.
         let mut frame_error = None;
+        if let Some(append) = step.history_append {
+            let result = self
+                .store
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .append_history(append);
+            match result {
+                Ok(warnings) => {
+                    self.touch();
+                    step.events
+                        .extend(warnings.into_iter().map(|message| Event::Error {
+                            message,
+                            fatal: false,
+                        }));
+                }
+                Err(error) => frame_error = Some(error),
+            }
+        }
         for event in step.events {
             if matches!(event, Event::TurnStartConfirmed) {
                 if !suppress_current_notification {

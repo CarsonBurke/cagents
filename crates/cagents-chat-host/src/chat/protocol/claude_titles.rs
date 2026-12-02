@@ -78,6 +78,15 @@ impl ClaudeTitles {
         }))
     }
 
+    pub(super) fn watches(&self, file: &File) -> bool {
+        self.transcript.as_ref().is_some_and(|saved| {
+            saved.watch.is_some()
+                && file.metadata().is_ok_and(|metadata| {
+                    metadata.dev() == saved.device && metadata.ino() == saved.inode
+                })
+        })
+    }
+
     pub(super) fn reset(&mut self) {
         self.retry_at = None;
         self.previous = None;

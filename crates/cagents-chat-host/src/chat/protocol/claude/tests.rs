@@ -14705,10 +14705,7 @@ fn a_cut_last_record_marks_a_gap_only_after_the_transcript_has_gone_quiet() {
         "",
         "Answer",
     ));
-    for (old, damaged, expected) in [
-        (false, 0, &["before"][..]),
-        (true, 1, &["before", "1 cut"][..]),
-    ] {
+    for old in [false, true] {
         let mut file = tempfile::tempfile().unwrap();
         writeln!(file, "{before}").unwrap();
         write!(file, "{tail}").unwrap();
@@ -14720,10 +14717,149 @@ fn a_cut_last_record_marks_a_gap_only_after_the_transcript_has_gone_quiet() {
         };
         file.set_modified(modified).unwrap();
 
-        let mut history = History::index(file, id).unwrap();
-        assert_eq!(history.damaged, damaged);
-        assert_eq!(shown(&history.page().unwrap()), expected);
+        let history = History::index(file, id).unwrap();
+        assert_eq!(history.damaged, 0);
+        let mut reader = Claude {
+            session_id: Some(id.into()),
+            history_only: true,
+            history: Some(history),
+            ..Claude::default()
+        };
+        let mut resident = HistoryHarness::default();
+        resident.apply(reader.initialize().unwrap().events);
+        assert_eq!(
+            resident
+                .items()
+                .iter()
+                .any(|item| item.id.starts_with("history-gap:")),
+            old
+        );
     }
+}
+
+#[test]
+fn a_paused_transcript_writer_can_finish_the_last_record_in_an_open_reader() {
+    for (old, finishes_during_open) in [(true, false), (true, true), (false, false)] {
+        check_paused_writer(old, finishes_during_open);
+    }
+}
+
+fn check_paused_writer(old: bool, finishes_during_open: bool) {
+    use super::super::MetadataWake;
+    use std::os::fd::AsRawFd as _;
+
+    let wait_for_change = |reader: &dyn Adapter| {
+        let Some(MetadataWake::Changed(watch) | MetadataWake::ChangedOrRetryAt(watch, _)) =
+            reader.metadata_wake()
+        else {
+            panic!("the reader must watch its incomplete record");
+        };
+        let mut poll = libc::pollfd {
+            fd: watch.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll borrows the live watch for this call.
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 500) }, 1);
+    };
+
+    let id = "00000000-0000-4000-8000-000000000001";
+    let fixture = tempfile::tempdir().unwrap();
+    let cwd = fixture.path().canonicalize().unwrap();
+    let config = cwd.join("claude-config");
+    let encoded: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let project = config.join("projects").join(encoded);
+    std::fs::create_dir_all(&project).unwrap();
+    let transcript = project.join(format!("{id}.jsonl"));
+    let mut writer = File::options()
+        .create_new(true)
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    let block = |uuid, parent, text| {
+        format!(
+            r#"{{"parentUuid":{},"isSidechain":false,"timestamp":"2026-12-01T10:00:00Z","message":{{"id":"reply","role":"assistant","content":[{{"type":"text","text":{}}}]}},"type":"assistant","uuid":{},"sessionId":{}}}"#,
+            json!(parent),
+            json!(text),
+            json!(uuid),
+            json!(id)
+        )
+    };
+    let answer = block("last", "first-block", "Answer in full");
+    // The text block is complete JSON, but the outer record is still open.
+    let prefix = &answer[..answer.find("}]").unwrap() + 1];
+    writeln!(
+        writer,
+        "{}",
+        claude_line("before", None, "user", "", "Question")
+    )
+    .unwrap();
+    writeln!(
+        writer,
+        "{}",
+        block("first-block", "before", "Opening block")
+    )
+    .unwrap();
+    write!(writer, "{prefix}").unwrap();
+    // Keep this writer open on the same inode and age its incomplete write.
+    if old {
+        writer
+            .set_modified(SystemTime::now() - Duration::from_secs(6))
+            .unwrap();
+    }
+    let launch = Launch {
+        provider: Provider::Claude,
+        session_id: Some(id.into()),
+        recipe: crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: cwd,
+            environment: [("CLAUDE_CONFIG_DIR".into(), config.to_str().unwrap().into())].into(),
+            unset_environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    let open = || create_history_for_start(&launch).unwrap().1;
+
+    let mut reader = open();
+    let finish = |writer: &mut File| writeln!(writer, "{}", &answer[prefix.len()..]).unwrap();
+    if finishes_during_open {
+        finish(&mut writer);
+        // Deliver the change before initialize installs the separate title
+        // watch, so only the existing tail watch sees this append.
+        wait_for_change(reader.as_ref());
+    }
+    let mut resident = HistoryHarness::default();
+    resident.apply_step(reader.initialize().unwrap());
+    assert_eq!(
+        resident
+            .items()
+            .iter()
+            .any(|item| item.id.starts_with("history-gap:")),
+        old
+    );
+
+    if !finishes_during_open {
+        finish(&mut writer);
+    }
+    wait_for_change(reader.as_ref());
+    resident.apply_step(reader.refresh_metadata().unwrap());
+
+    let mut reopened = HistoryHarness::default();
+    reopened.apply_step(open().initialize().unwrap());
+    let items = resident.items();
+    assert_eq!(items, reopened.items());
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[2].id, "reply:1");
+    assert!(
+        matches!(&items[2].content, ItemContent::Text { text, .. } if text == "Answer in full")
+    );
+    assert!(reader.refresh_metadata().is_none());
 }
 
 /// Each record's uuid, or what a gap in its place skipped.

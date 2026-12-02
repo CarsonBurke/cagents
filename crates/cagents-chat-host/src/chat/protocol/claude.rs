@@ -13,12 +13,14 @@ use crate::chat::{
     CommandAction, DeliveryKind, Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode,
     Request, Role, Skill, SkillReach, SlashCommand, ToolStatus, Usage, clock_label,
 };
+use crate::fs_watch::{FileWatch, FileWatches};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom},
+    os::fd::AsFd as _,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -55,6 +57,7 @@ const MAX_IMAGE: u64 = ATTACHMENTS.max_image_bytes;
 const MAX_DOCUMENT: u64 = ATTACHMENTS.max_file_bytes.unwrap();
 const MAX_PAYLOAD: usize = 30 * 1024 * 1024;
 const HISTORY_PAGE: u64 = 4 * 1024 * 1024;
+const TRANSCRIPT_WRITE_GRACE: Duration = Duration::from_secs(5);
 /// How much of each recorded background task's summary a restored history
 /// keeps; a summary quotes a command that has no description.
 const RECORDED_SUMMARY_BYTES: usize = 4 * 1024;
@@ -1407,11 +1410,8 @@ impl Claude {
         wire.remove("_cagents_automatic");
         wire.remove("_cagents_side");
         Ok(Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
             writes: vec![json!({"type":"control_request","request_id":id,"request":request})],
-            events: vec![],
+            ..Step::default()
         })
     }
     /// Ask `/btw` the way the CLI does: a control request beside the
@@ -2505,13 +2505,10 @@ impl Claude {
             return Err("Claude permission response must be smaller than 30 MiB".into());
         }
         let mut step = Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
             writes: vec![
                 json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":response}}),
             ],
-            events: vec![],
+            ..Step::default()
         };
         if action == "deny" && string(request, "tool_name") == "AskUserQuestion" {
             let call = request["tool_use_id"].as_str().map(str::to_owned);
@@ -2602,9 +2599,6 @@ impl Claude {
                 string(request, "subtype")
             );
             return Ok(Step {
-                suppress_current_notification: false,
-                notification_preview: None,
-                compaction: None,
                 writes: vec![
                     json!({"type":"control_response", "response":{"subtype":"error", "request_id":id, "error":error}}),
                 ],
@@ -2612,6 +2606,7 @@ impl Claude {
                     message: error,
                     fatal: false,
                 }],
+                ..Step::default()
             });
         }
         let name = required(request, "tool_name")?;
@@ -5041,7 +5036,38 @@ impl Adapter for Claude {
         if self.busy {
             return None;
         }
-        self.titles.as_ref()?.metadata_wake()
+        let title = self
+            .titles
+            .as_ref()
+            .and_then(|titles| titles.metadata_wake());
+        if let Some(history) = &self.history
+            && self
+                .session_id
+                .as_ref()
+                .is_none_or(|id| id == &history.session_id)
+            && let Some(tail) = &history.tail
+        {
+            use super::MetadataWake;
+            return match title {
+                Some(MetadataWake::Changed(watch))
+                    if tail.watch.is_none()
+                        || !self
+                            .titles
+                            .as_ref()
+                            .is_some_and(|titles| titles.watches(&history.file)) =>
+                {
+                    let retry = tail
+                        .retry_at
+                        .map_or(tail.fallback_at, |at| at.min(tail.fallback_at));
+                    Some(MetadataWake::ChangedOrRetryAt(watch, retry))
+                }
+                // On the same inode, preserve the tail watch installed
+                // before the title watcher existed.
+                Some(MetadataWake::RetryAt(at)) => tail.metadata_wake(Some(at)),
+                _ => tail.metadata_wake(None),
+            };
+        }
+        title
     }
     fn refresh_metadata(&mut self) -> Option<Step> {
         if self
@@ -5053,16 +5079,23 @@ impl Adapter for Claude {
             self.show_held_stop_notice(&mut step);
             return Some(step);
         }
-        let id = self.session_id.as_ref()?;
-        let title = self.titles.as_mut()?.refresh(id)?;
-        Some(Step {
-            events: vec![Event::Session {
-                id: id.clone(),
+        // Re-arm the watches before reading any bytes that could race them.
+        let title = self.session_id.as_ref().and_then(|id| {
+            self.titles
+                .as_mut()?
+                .refresh(id)
+                .map(|title| (id.clone(), title))
+        });
+        let mut step = self.refresh_history_tail();
+        if let Some((id, title)) = title {
+            step.events.push(Event::Session {
+                id,
                 title: Some(title),
-            }],
-            ..Step::default()
-        })
+            });
+        }
+        (!step.events.is_empty() || step.history_append.is_some()).then_some(step)
     }
+
     fn initialize(&mut self) -> Result<Step, String> {
         self.initialize_for_start()
             .map_err(|error| error.to_string())
@@ -5262,6 +5295,12 @@ impl Adapter for Claude {
             });
             let mut items = settled(rows);
             self.stop_earlier_steps(&mut items);
+            if let Some(tail) = &mut history.tail {
+                tail.after = items.last().map(|item| item.id.clone());
+                if tail.shown {
+                    items.push(tail.item());
+                }
+            }
             step.events.push(Event::History {
                 unfetched: Some(history.unfetched(from - history.offset, items.len())),
                 items,
@@ -10090,6 +10129,8 @@ fn sidecar_meta(path: &Path) -> Option<Value> {
 // index rather than retaining the full transcript. Never scan other sessions.
 struct History {
     file: File,
+    /// An incomplete final write can still finish on this open descriptor.
+    tail: Option<PendingTail>,
     chain: Vec<Link>,
     offset: usize,
     session_id: String,
@@ -10175,6 +10216,44 @@ impl Gap {
         self.damaged + self.oversized == 0
     }
 }
+
+struct PendingTail {
+    at: u64,
+    end: u64,
+    after: Option<String>,
+    visible: bool,
+    shown: bool,
+    retry_at: Option<Instant>,
+    fallback_at: Instant,
+    watch: Option<FileWatch>,
+}
+
+impl PendingTail {
+    fn arm(&mut self, file: &File) {
+        self.watch = None;
+        self.watch = FileWatches::shared().and_then(|watches| watches.watch(file));
+        self.fallback_at = Instant::now() + TRANSCRIPT_WRITE_GRACE;
+        self.retry_at = self.watch.is_none().then_some(self.fallback_at);
+    }
+
+    fn metadata_wake(&self, other_retry: Option<Instant>) -> Option<super::MetadataWake<'_>> {
+        use super::MetadataWake;
+        let retry = self.retry_at.into_iter().chain(other_retry).min();
+        match (self.watch.as_ref(), retry) {
+            (Some(watch), Some(at)) => Some(MetadataWake::ChangedOrRetryAt(watch.as_fd(), at)),
+            (Some(watch), None) => Some(MetadataWake::Changed(watch.as_fd())),
+            (None, at) => at.map(MetadataWake::RetryAt),
+        }
+    }
+
+    fn item(&self) -> Item {
+        gap_item(Gap {
+            at: self.at,
+            damaged: 1,
+            oversized: 0,
+        })
+    }
+}
 /// A record that could not be read, with what its start still says. Claude
 /// Code writes a record's parent, branch and kind before its content, so a
 /// record cut short, or one too large to read, usually still names them.
@@ -10218,7 +10297,6 @@ impl Skipped {
 fn old_unterminated_tail(file: &File, end: u64, read_started: SystemTime) -> bool {
     // A recent write or a size change may leave a record incomplete in this
     // read. Report damage once the observed end is old and still present.
-    const WRITE_GRACE: Duration = Duration::from_secs(5);
     let Ok(current) = file.metadata() else {
         return false;
     };
@@ -10227,7 +10305,7 @@ fn old_unterminated_tail(file: &File, end: u64, read_started: SystemTime) -> boo
             .modified()
             .ok()
             .and_then(|modified| read_started.duration_since(modified).ok())
-            .is_some_and(|age| age >= WRITE_GRACE)
+            .is_some_and(|age| age >= TRANSCRIPT_WRITE_GRACE)
 }
 
 /// Reads what the start of a record that could not be read still says.
@@ -10747,11 +10825,22 @@ impl History {
             .map_err(|error| error.to_string())
     }
     fn index_for_start(
+        file: File,
+        id: &str,
+        tool_bytes_limit: usize,
+        tool_count_limit: usize,
+        stops: Vec<StopReceipt>,
+    ) -> Result<Self, super::SetupError> {
+        Self::index_through(file, id, tool_bytes_limit, tool_count_limit, stops, None)
+    }
+
+    fn index_through(
         mut file: File,
         id: &str,
         tool_bytes_limit: usize,
         tool_count_limit: usize,
         stops: Vec<StopReceipt>,
+        through: Option<u64>,
     ) -> Result<Self, super::SetupError> {
         use std::io::BufRead as _;
         let read_started = SystemTime::now();
@@ -10761,7 +10850,13 @@ impl History {
         if !metadata.is_file() || metadata.len() > 256 * 1024 * 1024 {
             return Err("Claude transcript must be a regular file smaller than 256 MiB".into());
         }
-        let mut reader = std::io::BufReader::new(&mut file);
+        if through.is_some_and(|end| end > metadata.len()) {
+            return Err(super::SetupError::Unavailable(
+                "Claude transcript changed while rereading its final record".into(),
+            ));
+        }
+        let end = through.unwrap_or(metadata.len());
+        let mut reader = std::io::BufReader::new((&mut file).take(end));
         let mut nodes = HashMap::<String, HistoryNode>::new();
         let mut parents = std::collections::HashSet::new();
         let mut message_offsets = HashMap::<String, usize>::new();
@@ -10776,7 +10871,8 @@ impl History {
         let mut tool_ref_bytes = 0_usize;
         let mut tool_ref_count = 0_usize;
         let mut skipped = Vec::<Skipped>::new();
-        while position < metadata.len() {
+        let mut tail = None;
+        while position < end {
             line.clear();
             let count = std::io::Read::by_ref(&mut reader)
                 .take(MAX_PAYLOAD as u64 + 1)
@@ -10811,15 +10907,14 @@ impl History {
             }
             let (value, count) = match serde_json::from_slice::<Value>(&line) {
                 Ok(value) => (value, count),
-                Err(_)
-                    if position >= metadata.len()
-                        && line.last() != Some(&b'\n')
-                        && !old_unterminated_tail(reader.get_ref(), position, read_started) =>
-                {
-                    // A conversation open elsewhere may still be writing it.
-                    continue;
-                }
                 Err(_) => {
+                    if line.last() != Some(&b'\n') && through.is_none() {
+                        tail = Some((
+                            skipped_record(&line, record_offset as usize, false),
+                            position,
+                        ));
+                        break;
+                    }
                     // A record a crash cut short holds nothing that can be
                     // shown. Claude Code appends its next record to the same
                     // line, and that one is whole.
@@ -11242,6 +11337,37 @@ impl History {
         let mut unplaced = Gap::default();
         let mut gaps = Vec::new();
         let mut parents = history_branches::Parents::new(&nodes, &skipped, &written);
+        let tail = tail.as_ref().map(|(record, end)| {
+            let end = *end;
+            let visible = record.shown()
+                && record
+                    .parent
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_none_or(|parent| parents.resolve(parent, record.at).is_some());
+            let mut tail = PendingTail {
+                at: record.at as u64,
+                end,
+                after: None,
+                visible,
+                shown: false,
+                retry_at: None,
+                fallback_at: Instant::now(),
+                watch: None,
+            };
+            // Watch before sampling the end, so an append after the sample
+            // can wake the adapter even if it happens before its first poll.
+            tail.arm(&file);
+            let now = Instant::now();
+            if file.metadata().is_ok_and(|metadata| metadata.len() != end) {
+                tail.retry_at = Some(now);
+            } else if old_unterminated_tail(&file, end, read_started) {
+                tail.shown = visible;
+            } else {
+                tail.retry_at = Some(now + TRANSCRIPT_WRITE_GRACE);
+            }
+            tail
+        });
         for (record, crossed) in skipped
             .iter()
             .zip(&crossed)
@@ -11314,6 +11440,7 @@ impl History {
         let offset = chain.len();
         let mut history = Self {
             file,
+            tail,
             chain,
             offset,
             session_id: id.into(),
@@ -11624,6 +11751,110 @@ impl History {
         object.remove("supersedes");
         Ok(frame)
     }
+
+    fn refresh_tail(
+        &mut self,
+        saved_root: Option<&Path>,
+        step: &mut Step,
+        append: &mut super::HistoryAppend,
+    ) -> Result<Option<HistoryRecord>, super::SetupError> {
+        use super::SetupError;
+        use std::io::BufRead as _;
+
+        let Some(tail) = &mut self.tail else {
+            return Ok(None);
+        };
+        let unavailable = |error: std::io::Error| SetupError::Unavailable(error.to_string());
+        // Re-arm before reading so a write racing this check wakes us again.
+        tail.arm(&self.file);
+        let read_started = SystemTime::now();
+        let len = self.file.metadata().map_err(unavailable)?.len();
+        let mut line = Vec::new();
+        if len != tail.end && len > tail.at {
+            self.file
+                .seek(SeekFrom::Start(tail.at))
+                .map_err(unavailable)?;
+            std::io::BufReader::new(&mut self.file)
+                .take(MAX_PAYLOAD as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .map_err(unavailable)?;
+        }
+        let recovered_at = if line.is_empty() || line.len() > MAX_PAYLOAD {
+            None
+        } else if serde_json::from_slice::<Value>(&line).is_ok_and(|value| value.is_object()) {
+            Some(tail.at)
+        } else if line.last() == Some(&b'\n') {
+            trailing_record(&line).map(|(at, _)| tail.at + at as u64)
+        } else {
+            None
+        };
+        if recovered_at.is_none() && len > tail.at {
+            if !line.is_empty() {
+                tail.end = tail.at + line.len() as u64;
+            }
+            let damaged = line.len() > MAX_PAYLOAD || line.last() == Some(&b'\n');
+            if tail.visible
+                && !tail.shown
+                && (damaged || old_unterminated_tail(&self.file, tail.end, read_started))
+            {
+                append.items.push(tail.item());
+                tail.shown = true;
+            }
+            if damaged {
+                self.tail = None;
+            } else if tail.visible && !tail.shown {
+                tail.retry_at = Some(Instant::now() + TRANSCRIPT_WRITE_GRACE);
+            }
+            return Ok(None);
+        }
+
+        let record = if let Some(recovered_at) = recovered_at {
+            // Use the normal index for this record's block identities and
+            // tool dependencies. Stop at this line and leave earlier pages
+            // on their original index.
+            let mut file = self.file.try_clone().map_err(unavailable)?;
+            file.rewind().map_err(unavailable)?;
+            let stops = saved_root
+                .and_then(|root| stop_markers::load(root, &self.session_id).ok())
+                .unwrap_or_default();
+            let mut indexed = Self::index_through(
+                file,
+                &self.session_id,
+                32 * 1024 * 1024,
+                200_000,
+                stops,
+                Some(tail.at + line.len() as u64),
+            )?;
+            if let Some(at) = indexed
+                .chain
+                .iter()
+                .position(|link| link.offset() == Some(recovered_at))
+            {
+                indexed.offset = at + 1;
+                indexed.page_for_start()?.pop()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if recovered_at.is_some_and(|at| at != tail.at) {
+            // Claude can recover after a crash by appending a new record to
+            // the broken line. The earlier record is still unreadable.
+            if tail.shown {
+                append.after = Some(tail.item().id);
+            } else if tail.visible {
+                append.items.push(tail.item());
+            }
+        } else if tail.shown {
+            step.events.push(Event::ItemsRemoved {
+                ids: vec![tail.item().id],
+            });
+        }
+        self.tail = None;
+        Ok(record)
+    }
+
     fn page(&mut self) -> Result<Vec<HistoryRecord>, String> {
         self.page_for_start().map_err(|error| error.to_string())
     }
@@ -11831,6 +12062,57 @@ impl History {
 }
 
 impl Claude {
+    fn refresh_history_tail(&mut self) -> Step {
+        let mut step = Step::default();
+        let Some(history) = self.history.as_mut().filter(|history| {
+            !self.busy
+                && self
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|id| id == &history.session_id)
+        }) else {
+            return step;
+        };
+        let Some(tail) = history.tail.as_ref() else {
+            return step;
+        };
+        let mut append = super::HistoryAppend {
+            after: tail.after.clone(),
+            items: Vec::new(),
+        };
+        match history.refresh_tail(self.saved_root.as_deref(), &mut step, &mut append) {
+            Ok(Some(record)) => match self.replay_history_page(&[record]) {
+                Ok(replay) => {
+                    for event in replay.events {
+                        match event {
+                            Event::Item(item) => append.items.push(item),
+                            event => step.events.push(event),
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Cannot replay a completed Claude transcript record")
+                }
+            },
+            Err(error) => {
+                if matches!(error, super::SetupError::Unavailable(_)) {
+                    if let Some(tail) = history.tail.as_mut() {
+                        tail.retry_at = Some(Instant::now() + TRANSCRIPT_WRITE_GRACE);
+                    }
+                } else {
+                    history.tail = None;
+                }
+                tracing::warn!(%error, "Cannot reread a Claude transcript tail");
+            }
+            Ok(None) => {}
+        }
+        if !append.items.is_empty() {
+            self.stop_earlier_steps(&mut append.items);
+            step.history_append = Some(append);
+        }
+        step
+    }
+
     fn elicitation(&mut self, raw: Value) -> Result<Step, String> {
         let id = required(&raw, "request_id")?.to_owned();
         let request = &raw["request"];
@@ -11921,13 +12203,10 @@ impl Claude {
             return Err("Claude elicitation response must be smaller than 30 MiB".into());
         }
         let mut step = Step {
-            suppress_current_notification: false,
-            notification_preview: None,
-            compaction: None,
             writes: vec![
                 json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":response}}),
             ],
-            events: vec![],
+            ..Step::default()
         };
         self.retire(id, &mut step);
         Ok(step)

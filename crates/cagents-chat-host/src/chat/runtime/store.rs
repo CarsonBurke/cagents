@@ -1165,9 +1165,9 @@ impl Store {
         &mut self,
         items: Vec<Item>,
         earlier: bool,
+        mut after: Option<String>,
     ) -> Result<Vec<String>, StoreError> {
         let mut run = Vec::new();
-        let mut after = None;
         let mut warnings = Vec::new();
         for item in items {
             if let Some(ordinal) = self.ordinal(&item.id)? {
@@ -1207,6 +1207,23 @@ impl Store {
                 }
             }
         }
+        Ok(warnings)
+    }
+
+    pub(super) fn append_history(
+        &mut self,
+        mut append: super::super::protocol::HistoryAppend,
+    ) -> Result<Vec<String>, String> {
+        self.flush_text()?;
+        for item in &mut append.items {
+            self.recognize(item);
+        }
+        let after = match append.after {
+            Some(id) if self.ordinal(&id)?.is_some() => Some(id),
+            _ => None,
+        };
+        let warnings = self.merge_history(append.items, true, after)?;
+        self.trim_wal();
         Ok(warnings)
     }
     /// Shows the prompts `seal` sealed as the messages they deliver, from the
@@ -1538,7 +1555,7 @@ impl Store {
                 let mut seen = std::collections::BTreeSet::new();
                 items.retain(|item| seen.insert(item.id.clone()));
                 let oldest = items.first().map(|item| item.id.clone());
-                let warnings = self.merge_history(items, earlier)?;
+                let warnings = self.merge_history(items, earlier, None)?;
                 self.set_file_history_incomplete(has_earlier)?;
                 self.provider_earlier = has_earlier;
                 if let Some(oldest) = oldest {
@@ -4597,6 +4614,7 @@ mod tests {
                     history_item("C", "stale"),
                 ],
                 true,
+                None,
             )
             .unwrap();
         assert_eq!(store.end, Some((ORDINAL_STRIDE, 2)));

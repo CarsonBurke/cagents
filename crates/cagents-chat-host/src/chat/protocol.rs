@@ -411,8 +411,16 @@ pub struct Step {
     /// Written in order before the next incoming frame is processed.
     pub writes: Vec<Value>,
     pub events: Vec<Event>,
+    /// Persisted rows discovered at an established position after opening.
+    pub history_append: Option<HistoryAppend>,
     /// Private settlement of the adapter's current tracked compaction.
     pub compaction: Option<crate::agent_execution::CompactionOutcome>,
+}
+
+#[derive(Debug)]
+pub struct HistoryAppend {
+    pub after: Option<String>,
+    pub items: Vec<crate::chat::Item>,
 }
 /// Account identity verified during initialize on the actual server connection.
 /// A holder can retain it when the account directory is subsequently removed.
@@ -442,6 +450,7 @@ pub enum HeldStop {
 pub enum MetadataWake<'a> {
     Changed(std::os::fd::BorrowedFd<'a>),
     RetryAt(std::time::Instant),
+    ChangedOrRetryAt(std::os::fd::BorrowedFd<'a>, std::time::Instant),
 }
 
 /// An adapter is confined to one daemon worker. No UI state, subprocesses,
