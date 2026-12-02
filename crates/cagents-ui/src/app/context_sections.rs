@@ -910,7 +910,7 @@ impl Cagents {
         let mut panes = Vec::with_capacity(2);
         if inspector::has_problems(lsp) {
             let open = self.context_sections.is_open(Section::Problems);
-            let count = lsp.diagnostics.len();
+            let count = lsp.attachment.results.diagnostics.len();
             let tone = match inspector::worst_severity(lsp) {
                 Some(crate::lsp::LspSeverity::Error) => CountTone::Danger,
                 Some(crate::lsp::LspSeverity::Warning) => CountTone::Warning,
@@ -939,7 +939,7 @@ impl Cagents {
                     .then(|| inspector::problems_view(card, lsp).map(Message::ContextInspector)),
             });
         }
-        if let Some((kind, locations)) = &lsp.locations {
+        if let Some((kind, locations)) = &lsp.attachment.results.locations {
             let open = self.context_sections.is_open(Section::Locations);
             panes.push(Pane {
                 section: Section::Locations,
