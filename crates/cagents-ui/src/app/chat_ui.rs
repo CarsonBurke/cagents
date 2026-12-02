@@ -12980,6 +12980,39 @@ impl Cagents {
             _ => None,
         }
     }
+    /// Shown over a terminal while it is being switched to native chat, which
+    /// can take as long as the daemon does to answer.
+    pub(super) fn terminal_switch_progress(&self, card: CardId) -> Option<Element<'_, Message>> {
+        if !matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(_)))
+            || !matches!(
+                self.card_state(card).map(|state| &state.kind),
+                Some(CardKind::Terminal(_))
+            )
+        {
+            return None;
+        }
+        Some(
+            widget::container(
+                widget::row::with_children(vec![
+                    crate::ui_controls::activity_spinner(16.0, design::accent_color),
+                    design::body("Switching to native chat…").into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+            )
+            .class(cosmic::theme::Container::custom(|theme| {
+                let component = &theme.cosmic().background(false).component;
+                iced::widget::container::Style {
+                    text_color: Some(component.on.into()),
+                    background: Some(iced::Background::Color(component.base.into())),
+                    ..Default::default()
+                }
+            }))
+            .padding([space::S, space::M])
+            .width(Length::Fill)
+            .into(),
+        )
+    }
     pub(super) fn chat_has_parked_runtime(&self, card: CardId) -> bool {
         self.chat_ui.parked.contains_key(&card)
     }
@@ -17200,7 +17233,8 @@ impl Cagents {
                                     "Could not switch {pane} to native chat."
                                 ))
                                 .with_details(failure.message)
-                                .with_key(NoticeKey::ChatAttach(target.card)),
+                                .with_key(NoticeKey::ChatAttach(target.card))
+                                .answering_request(),
                             );
                         }
                         let cleanup = if account_source.is_some() {

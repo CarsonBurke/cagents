@@ -22192,8 +22192,8 @@ fn a_message_naming_several_skills_is_sent_as_one_message() {
     );
 }
 
-#[test]
-fn switching_a_terminal_never_opens_a_conversation_chooser() {
+/// A focused terminal whose Codex is running, as Switch finds it.
+fn live_codex_terminal_app() -> (Cagents, CardId) {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let mut card = crate::app::tests::terminal_card_state();
     let id = card.id;
@@ -22212,6 +22212,12 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
         ..WorkspaceState::default()
     });
     app.workspace = Cagents::rebuild_workspace(&app.durable);
+    (app, id)
+}
+
+#[test]
+fn switching_a_terminal_never_opens_a_conversation_chooser() {
+    let (mut app, id) = live_codex_terminal_app();
     assert!(app.chat_switch_ready(id));
     let _ = app.update(Message::ChatUi(Action::Switch(id)));
     assert!(!app.chat_switch_ready(id));
@@ -22220,6 +22226,7 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
         app.notices.entries.is_empty(),
         "progress is shown in the pane, without a warning"
     );
+    assert!(app.terminal_switch_progress(id).is_some());
     let target = app.chat_ui.phases[&id].target();
     let _ = app.update(Message::ChatUi(Action::Switch(id)));
     assert_eq!(app.chat_ui.phases[&id].target(), target);
@@ -22238,6 +22245,7 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
         &before,
         "a failed switch preserves the terminal"
     );
+    assert!(app.terminal_switch_progress(id).is_none());
     assert!(
         app.chat_switch_ready(id),
         "a failed attachment can be retried"
@@ -22262,6 +22270,39 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
         ),
         "the failure opens its explanation"
     );
+}
+
+/// The health banner speaks for a lost daemon, but not for the switch the
+/// reader asked for: it goes when the daemon answers again, and with no notice
+/// the terminal was simply left running as if nobody had clicked.
+#[test]
+fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
+    use crate::daemon_health::State;
+    let health = State::Unresponsive {
+        since: std::time::SystemTime::UNIX_EPOCH,
+        timeout: Duration::from_secs(30),
+    };
+    let (mut app, id) = live_codex_terminal_app();
+    let _ = app.update(Message::ChatUi(Action::Switch(id)));
+    let target = app.chat_ui.phases[&id].target();
+    let reason = "Timed out waiting for the daemon response";
+    let _ = app.handle_chat_ui_inner(Action::Ready(
+        target,
+        Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+            reason,
+        )))))),
+    ));
+    let notice = app.status.take().expect("the failure is reported");
+    app.report_notice_under(notice, &health);
+    assert_eq!(attach_failure_details(&app, id).as_deref(), Some(reason));
+
+    // A report nobody asked for still leaves it to the banner.
+    app.notices.clear();
+    app.report_notice_under(
+        TransientNotice::error("Could not refresh.").with_details(reason),
+        &health,
+    );
+    assert!(app.notices.is_empty());
 }
 
 #[test]
