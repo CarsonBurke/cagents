@@ -845,6 +845,35 @@ fn reviewed_inventory(
     Ok((preview, list, inventory))
 }
 
+fn kept_chats_covered(reviewed: &impact::Preview, observed: &impact::Preview) -> bool {
+    let kept = |preview: &impact::Preview| {
+        let mut daemon = preview.daemon.clone().unwrap();
+        daemon.blockers.clear();
+        daemon.sessions.retain(|item| {
+            item.kind == impact::SessionKind::NativeChat
+                && item.disposition != impact::Disposition::Blocked
+        });
+        daemon
+    };
+    kept(reviewed).covers(&kept(observed))
+}
+
+fn has_unsettled_chats(preview: &impact::Preview) -> bool {
+    preview
+        .daemon
+        .as_ref()
+        .unwrap()
+        .sessions
+        .iter()
+        .any(|item| {
+            item.kind == impact::SessionKind::NativeChat
+                && matches!(
+                    item.disposition,
+                    impact::Disposition::Interrupted | impact::Disposition::WaitsForIdle
+                )
+        })
+}
+
 fn reviewed_service_stop(
     source: &mut impl FloorSource,
     reviewed: &impact::Preview,
@@ -1160,13 +1189,14 @@ fn quiesce_inner(
             {
                 return Err(invalid("The source changed during stop review"));
             }
-            let (_, _, inventory) = reviewed_inventory(source, current.clone(), true)?;
-            service |= needs_service_stop(current.daemon.as_ref().unwrap())
-                || source.predict_service(&current, &inventory)?;
+            let daemon = current.daemon.as_ref().unwrap();
+            let inventory = source.inventory(daemon, true)?;
+            service |=
+                needs_service_stop(daemon) || source.predict_service(&current, &inventory)?;
             // Mint the service capability before asking, then validate it again
             // against a fresh descriptor/job digest immediately before the action.
             if service {
-                source.preflight(current.daemon.as_ref().unwrap())?;
+                source.preflight(daemon)?;
             }
             let mut list = stop_list(&current, &inventory, service)?;
             if !interrupts_after_stop_consent {
@@ -1187,12 +1217,16 @@ fn quiesce_inner(
         if !reviewed.preserves_stop_consent(&latest) || listed.digest() != latest_list.digest() {
             continue;
         }
+        // Typed consent binds the conversations that end. Before touching
+        // one of them, renew the ordinary review if a chat that stays open
+        // has changed owner or needs settlement we did not plan for.
+        if !service
+            && (!kept_chats_covered(&preview, &latest)
+                || (!interrupts_after_stop_consent && has_unsettled_chats(&latest)))
+        {
+            return Ok(FloorProgress::ReviewAgain(Box::new(preview)));
+        }
         let latest = if interrupts_after_stop_consent {
-            // The typed answer covers the listed panes that end. Renew the
-            // ordinary review if it no longer covers a turn we would stop.
-            if !service && !preview.covers(&latest) {
-                return Ok(FloorProgress::ReviewAgain(Box::new(preview)));
-            }
             interrupts_after_stop_consent = false;
             after_stop_consent(state, job, latest, service, source)?
         } else {
@@ -1235,6 +1269,9 @@ fn quiesce_inner(
         }
         if !latest.preserves_stop_consent(&fresh) || listed.digest() != fresh_list.digest() {
             continue;
+        }
+        if !service && (!kept_chats_covered(&preview, &fresh) || has_unsettled_chats(&fresh)) {
+            return Ok(FloorProgress::ReviewAgain(Box::new(preview)));
         }
         let daemon = fresh.daemon.as_ref().unwrap();
         if service {

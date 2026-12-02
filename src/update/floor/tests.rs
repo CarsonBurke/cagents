@@ -84,6 +84,7 @@ struct FakeSource {
     preflight_refusal: Option<&'static str>,
     interrupt_pending: Vec<TerminalId>,
     replace_kept_chat: Option<(TerminalId, Arc<AtomicBool>)>,
+    replace_kept_chat_on_capture: bool,
     change_after_interrupt: bool,
     cancel_on_interrupt: Option<PathBuf>,
 }
@@ -137,6 +138,7 @@ impl FloorSource for FakeSource {
                 .find(|item| item.id == id)
                 .unwrap();
             chat.identity = "replacement-kept-chat".into();
+            chat.disposition = impact::Disposition::Interrupted;
         }
         let settling = self
             .preview
@@ -377,11 +379,12 @@ impl FloorSource for FakeSource {
             self.late_turn = None;
         }
         self.interrupt_pending.clear();
-        self.preview.daemon.as_mut().unwrap().policy = impact::Policy::WhenIdle;
         Ok(Vec::new())
     }
     fn interrupt_impact(&self) -> Result<impact::DaemonImpact, UpdateError> {
-        Ok(self.preview.daemon.clone().unwrap())
+        let mut daemon = self.preview.daemon.clone().unwrap();
+        daemon.policy = impact::Policy::WhenIdle;
+        Ok(daemon)
     }
     fn close_chat(
         &mut self,
@@ -561,6 +564,12 @@ impl FloorSource for FakeSource {
         Ok(())
     }
     fn capture(&mut self, _: &StopList) -> Result<(), UpdateError> {
+        if self.replace_kept_chat_on_capture {
+            self.replace_kept_chat_on_capture = false;
+            if let Some((_, replace)) = &self.replace_kept_chat {
+                replace.store(true, Ordering::Release);
+            }
+        }
         if let Some(state) = &self.cancel_on_capture {
             let job: UpdateJob = serde_json::from_slice(&fs::read(state.join("status.json"))?)?;
             assert!(confirmation::cancel_at(state, &job.id)?);
@@ -706,6 +715,7 @@ fn fixture() -> FakeSource {
         never_confirm_interrupts: false,
         interrupt_pending: Vec::new(),
         replace_kept_chat: None,
+        replace_kept_chat_on_capture: false,
         change_after_interrupt: false,
         cancel_on_interrupt: None,
     }
@@ -1454,17 +1464,40 @@ fn a_confirmed_stop_list_interrupts_only_the_turns_the_service_keeps() {
 
 #[test]
 fn a_changed_kept_conversation_renews_review_before_any_stop() {
+    for (idle, during_capture) in [(false, false), (true, false), (false, true)] {
+        changed_kept_conversation_requires_review(idle, during_capture);
+    }
+}
+
+fn changed_kept_conversation_requires_review(idle: bool, during_capture: bool) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let (mut source, interrupted, _) = blocked_interrupt_fixture(false);
+    if idle {
+        let item = source
+            .preview
+            .daemon
+            .as_mut()
+            .unwrap()
+            .sessions
+            .iter_mut()
+            .find(|item| item.id == interrupted)
+            .unwrap();
+        item.disposition = impact::Disposition::Resumes;
+    }
     let replace = Arc::new(AtomicBool::new(false));
     source.replace_kept_chat = Some((interrupted, replace.clone()));
+    if during_capture {
+        source.replace_kept_chat_on_capture = true;
+    }
     let events = source.events.clone();
     let worker = spawn_source(source, path, true);
     let old_stop = await_stop(path);
     let old_nonce = &old_stop.confirmation.as_ref().unwrap().nonce;
 
-    replace.store(true, Ordering::Release);
+    if !during_capture {
+        replace.store(true, Ordering::Release);
+    }
     confirm_stop(path, &old_stop);
     let renewed = await_prompt(path, |confirmation| {
         assert!(
@@ -1482,12 +1515,26 @@ fn a_changed_kept_conversation_renews_review_before_any_stop() {
                 .iter()
                 .any(|item| item.id == interrupted && item.identity == "replacement-kept-chat")
     });
-    assert!(!interrupted_anything(&events));
+    let assert_waiting = || {
+        if !during_capture {
+            assert!(!interrupted_anything(&events));
+        }
+        let events = events.lock().unwrap();
+        assert!(
+            !events.iter().any(|event| {
+                event == "ChatClose acknowledged"
+                    || event == "PrepareConfirmedUpgrade accepted"
+                    || event == "ShutdownV1 Confirm"
+            }),
+            "{events:?}"
+        );
+    };
+    assert_waiting();
     submit(path, &renewed, UpdateChoice::Confirm);
     let new_stop = await_prompt(path, |confirmation| {
         confirmation.stop.is_some() && confirmation.nonce != *old_nonce
     });
-    assert!(!interrupted_anything(&events));
+    assert_waiting();
     confirm_stop(path, &new_stop);
     let (result, _) = finish(worker);
     result.unwrap();
