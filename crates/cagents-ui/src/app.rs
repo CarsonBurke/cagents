@@ -14918,18 +14918,20 @@ impl Cagents {
     }
 
     /// Routes one language-server event onto the card whose document it names.
-    fn apply_lsp_event(&mut self, event: LspEvent) {
-        let event = match editor_assistance::route_event(&mut self.lsp, event) {
-            Some(RoutedEvent::Document(event)) => event,
-            Some(RoutedEvent::Discovery { document, status }) => {
+    fn apply_lsp_event(
+        &mut self,
+        event: LspEvent,
+    ) -> Option<(CardId, Vec<crate::lsp::LspLocation>)> {
+        let event = match editor_assistance::route_event(&mut self.lsp, event)? {
+            RoutedEvent::Document(event) => event,
+            RoutedEvent::Discovery { document, status } => {
                 if let Some(card) = self.lsp_documents.get(&document)
                     && let Some(state) = self.lsp_contexts.get_mut(card)
                 {
                     state.context.set_status(status);
                 }
-                return;
+                return None;
             }
-            None => return,
         };
         if matches!(event, LspEvent::Resources { .. } | LspEvent::Status { .. }) {
             for state in self.lsp_contexts.values_mut() {
@@ -14958,38 +14960,33 @@ impl Cagents {
         // An event for a document that has since been closed has no surface to
         // land on, and diagnostics arrive on every recheck, so this is a map
         // rather than a scan of the open cards.
-        let Some(&card) = self.lsp_documents.get(&doc) else {
-            return;
-        };
+        let &card = self.lsp_documents.get(&doc)?;
         self.reconcile_completion_intent(card);
-        let Some(state) = self.lsp_contexts.get_mut(&card) else {
-            return;
-        };
+        let state = self.lsp_contexts.get_mut(&card)?;
         let update = state.context.attachment.apply_event(&self.lsp, event, || {
             match self.cards.get(&card) {
                 Some(CardRuntime::Repository(runtime)) => runtime.cursor_position(),
                 _ => None,
             }
         });
-        let event = match update {
-            Some(DocumentUpdate::Diagnostics) => {
+        let event = match update? {
+            DocumentUpdate::Diagnostics => {
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
                     runtime.set_editor_diagnostics(
                         state.context.attachment.results.diagnostics.clone(),
                     );
                 }
-                return;
+                return None;
             }
-            Some(DocumentUpdate::Completions(items)) => {
+            DocumentUpdate::Completions(items) => {
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
                     runtime.set_editor_completions(items);
                     state.context.attachment.results.completions =
                         runtime.editor_completion_targets(card);
                 }
-                return;
+                return None;
             }
-            Some(DocumentUpdate::Other(event)) => event,
-            None => return,
+            DocumentUpdate::Other(event) => event,
         };
         match event {
             LspEvent::RootDiscovered { .. }
@@ -15005,8 +15002,17 @@ impl Cagents {
                     runtime.set_editor_hover(markdown.as_deref(), Some(at));
                 }
             }
-            LspEvent::Locations { kind, items, .. } => {
+            LspEvent::Locations {
+                kind,
+                items,
+                request,
+                ..
+            } => {
+                let navigation = (kind == crate::lsp::LocationKind::Definition
+                    && state.context.attachment.accept_navigation(request))
+                .then(|| (card, items.clone()));
                 state.context.attachment.results.locations = Some((kind, items));
+                return navigation;
             }
             LspEvent::Status { status, .. } => state.context.set_status(status),
             LspEvent::Progress { progress, .. } => {
@@ -15048,6 +15054,7 @@ impl Cagents {
                 state.refresh_notice();
             }
         }
+        None
     }
 
     /// The LSP results to render beside `card`, if it is showing any.
@@ -21587,26 +21594,7 @@ impl Cagents {
                 close.chain(self.reset_settings())
             }
             Message::Lsp(event) => {
-                let navigation = if let LspEvent::Locations {
-                    doc,
-                    kind: crate::lsp::LocationKind::Definition,
-                    items,
-                    request,
-                    ..
-                } = &event
-                {
-                    self.lsp_documents.get(doc).copied().and_then(|card| {
-                        let state = self.lsp_contexts.get_mut(&card)?;
-                        if !state.context.attachment.accept_navigation(*request) {
-                            return None;
-                        }
-                        Some((card, items.clone()))
-                    })
-                } else {
-                    None
-                };
-                self.apply_lsp_event(event);
-                if let Some((card, locations)) = navigation {
+                if let Some((card, locations)) = self.apply_lsp_event(event) {
                     if locations.len() == 1
                         && let crate::lsp::LspTarget::Workspace { path } = &locations[0].target
                     {

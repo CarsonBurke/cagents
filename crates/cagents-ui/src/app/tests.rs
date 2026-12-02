@@ -9253,10 +9253,9 @@ fn editor_language_results_expand_their_section() {
     let doc = LspDocumentId(1);
     let request = crate::lsp::LspRequestId(1);
     app.lsp_documents.insert(doc, card);
-    lsp_state(&mut app, card)
-        .context
-        .attachment
-        .navigation_requested(request);
+    let attachment = &mut lsp_state(&mut app, card).context.attachment;
+    attachment.document = Some(LspDocumentId(2));
+    attachment.navigation_requested(request);
     app.context_sections.set_open(Section::Locations, false);
     // A response that cannot jump opens the closed inspector from a handler
     // that returns before its message's projection; the inspector still
@@ -9265,12 +9264,17 @@ fn editor_language_results_expand_their_section() {
     app.settle_pane_inspectors();
     assert!(!app.pane_inspectors.is_open(card));
     let (captures, rebinds) = (settings_captures(), source_control_rebinds());
-    let _ = app.update(Message::Lsp(LspEvent::Locations {
+    let answer = LspEvent::Locations {
         doc,
         request,
         kind: crate::lsp::LocationKind::Definition,
         items: Vec::new(),
-    }));
+    };
+    let _ = app.update(Message::Lsp(answer.clone()));
+    assert!(!app.pane_inspectors.is_open(card));
+
+    lsp_state(&mut app, card).context.attachment.document = Some(doc);
+    let _ = app.update(Message::Lsp(answer));
     assert!(app.pane_inspectors.is_open(card));
     assert!(
         app.context_sections.is_open(Section::Locations),
@@ -9282,6 +9286,56 @@ fn editor_language_results_expand_their_section() {
 
 fn lsp_state(app: &mut Cagents, card: CardId) -> &mut LspInspectorState {
     app.lsp_contexts.entry(card).or_default()
+}
+
+#[tokio::test]
+async fn duplicate_editor_can_attach_after_its_language_server_owner_closes() {
+    use crate::settings::{LanguageServerLanguage, LanguageServerSettings};
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = lsp_test_app();
+    app.lsp = LspManager::new(vec![LanguageServerSettings {
+        id: "fixture".into(),
+        languages: vec![LanguageServerLanguage {
+            language_id: "rust".into(),
+            extensions: vec!["rs".into()],
+        }],
+        command: vec![
+            directory
+                .path()
+                .join("absent-server")
+                .to_str()
+                .unwrap()
+                .into(),
+        ],
+        root_markers: Vec::new(),
+        initialization_options: None,
+    }]);
+    let first = repository_card(&mut app, "/repo");
+    let second = repository_card(&mut app, "/repo");
+    for card in [first, second] {
+        let (runtime, _) = RepositoryRuntime::open_fixture(card, "shared.rs", "fn main() {}\n");
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        drop(app.drain_lsp_intents(card));
+    }
+
+    let original = app.lsp_document(first).unwrap();
+    assert_eq!(app.lsp.document_version(original), Some(1));
+    assert!(app.lsp_document(second).is_none());
+    assert!(app.lsp_contexts[&second].blocked_by_other_buffer);
+    assert!(matches!(
+        app.lsp_context(second).unwrap().status,
+        Some(LspStatus::Unavailable { .. })
+    ));
+
+    app.close_lsp_document(first);
+    assert_eq!(app.lsp.document_version(original), None);
+    drop(app.update_lsp(InspectorAction::RestartLanguageServer(second)));
+    let replacement = app.lsp_document(second).unwrap();
+    assert_ne!(replacement, original);
+    assert_eq!(app.lsp.document_version(replacement), Some(1));
+    assert!(!app.lsp_contexts[&second].blocked_by_other_buffer);
+    app.close_lsp_document(second);
 }
 
 fn notice(app: &Cagents) -> Option<&str> {

@@ -17,11 +17,23 @@ fn standing_diagnostics() -> AttachmentState {
     state
 }
 
-#[test]
-fn a_reopened_buffer_accepts_only_the_current_documents_reply() {
-    let mut manager = LspManager::new(Vec::new());
+#[tokio::test]
+async fn a_reopened_buffer_accepts_only_the_current_documents_reply() {
+    use crate::settings::{LanguageServerLanguage, LanguageServerSettings};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut manager = LspManager::new(vec![LanguageServerSettings {
+        id: "fixture".into(),
+        languages: vec![LanguageServerLanguage {
+            language_id: "rust".into(),
+            extensions: vec!["rs".into()],
+        }],
+        command: vec![root.join("absent-server").to_str().unwrap().into()],
+        root_markers: Vec::new(),
+        initialization_options: None,
+    }]);
+    let events = manager.events();
     let mut attachment = AttachmentState::default();
-    let root = Path::new("/workspace");
     let path = root.join("main.rs");
     let text = LspChangeText::from("fn main() {}\n");
     let open = |id| OpenDocument {
@@ -39,23 +51,20 @@ fn a_reopened_buffer_accepts_only_the_current_documents_reply() {
     let current = LspDocumentId(18);
     assert_eq!(
         attachment.open_document(&mut manager, open(old)),
-        LspStatus::Disabled
+        LspStatus::Starting
     );
+    assert_eq!(manager.document_version(old), Some(1));
+    let discovery = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(discovery, LspEvent::RootDiscovered { doc, .. } if doc == old));
     assert_eq!(attachment.close_document(&mut manager), Some(old));
-    assert!(
-        route_event(
-            &mut manager,
-            LspEvent::RootDiscovered {
-                doc: old,
-                ticket: 1,
-                root: root.into()
-            }
-        )
-        .is_none()
-    );
+    assert_eq!(manager.document_version(old), None);
+    assert!(route_event(&mut manager, discovery).is_none());
     assert_eq!(
         attachment.open_document(&mut manager, open(current)),
-        LspStatus::Disabled
+        LspStatus::Starting
     );
 
     let at = LspPosition::new(0, 2);
@@ -76,6 +85,7 @@ fn a_reopened_buffer_accepts_only_the_current_documents_reply() {
         attachment.apply_event(&manager, reply(current), || Some(at)),
         Some(DocumentUpdate::Completions(items)) if items.is_empty()
     ));
+    assert_eq!(attachment.close_document(&mut manager), Some(current));
 }
 
 /// The two versions are equal only when both are known. An application
