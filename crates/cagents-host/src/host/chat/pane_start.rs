@@ -1115,7 +1115,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn a_migrated_local_binding_cannot_treat_an_unknown_old_draft_as_fresh() {
+    fn local_draft_rollback_drops_provenance_and_preserves_pane_ownership() {
         let fixture = Fixture::new();
         let local = PaneChatStart {
             card: CardId::new(),
@@ -1124,35 +1124,72 @@ for line in sys.stdin:
         };
         let first = fixture.candidate();
         let successor = fixture.candidate();
+        drop(Reservation::new(&fixture.host, &local, &first).unwrap());
         {
             let writer = crate::host::workspace::writer(&fixture.host).unwrap();
             let mut registry = writer.lock().unwrap();
-            assert!(
-                registry
-                    .bind_pane_chat_start(local.card, None, &first)
-                    .unwrap()
-            );
             drop(
                 registry
                     .succeed(successor.id, first.id, None, |_| false)
                     .unwrap(),
             );
         }
+        let model = fixture.model();
+        let held = binding(&fixture.host, local.card);
+        let path = fixture._directory.path().join("model.sqlite3");
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let count: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM local_pane_chat_drafts WHERE pane=?1",
+                    [local.card.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "rollback must drop an actual provenance record");
+        }
         let proof = fixture.host.lock().unwrap().proof().clone();
         let retry_candidate = fixture.candidate();
         let arbitrary = fixture.candidate();
         let Fixture {
-            _directory: directory,
+            _directory: _keep_directory,
             host,
             ..
         } = fixture;
         drop(host);
-        let path = directory.path().join("model.sqlite3");
         assert_eq!(Registry::downgrade_at(&path, 41).unwrap(), Some(42));
+        assert_eq!(Registry::stored_schema_at(&path).unwrap(), Some(41));
+
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let table_count: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE name='local_pane_chat_drafts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(table_count, 0);
+        }
 
         let mut replacement = HostState::new(proof);
         replacement.install_model(Registry::at(&path).unwrap());
         let replacement = Arc::new(HostLock::new(replacement));
+        assert_eq!(
+            crate::host::workspace::snapshot(&replacement, None).unwrap(),
+            model
+        );
+        assert_eq!(binding(&replacement, local.card), held);
+        let allocations: std::collections::BTreeSet<_> =
+            crate::host::workspace::writer(&replacement)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .pane_chat_allocations(local.card)
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(allocations, [first.id, successor.id].into());
         let refused = || {
             assert_eq!(
                 Reservation::new(&replacement, &local, &arbitrary)
