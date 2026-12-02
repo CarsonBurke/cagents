@@ -530,6 +530,10 @@ mod tests {
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
                 .current_dir(&key.canonical_path)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_INDEX_FILE")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_SYSTEM", "/dev/null")
                 .args([
