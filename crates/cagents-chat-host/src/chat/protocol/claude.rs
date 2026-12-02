@@ -1078,6 +1078,9 @@ struct Claude {
     /// no further one, which the courier delivers after it instead.
     courier_refused_turn: Option<u64>,
     interruption: Option<bool>,
+    /// Recent Stops sent while a peer message was waiting for its next turn,
+    /// including controls already retired by the other attempt's answer.
+    courier_gap_stops: VecDeque<CourierGapStop>,
     /// What Claude Code last reported of a turn being stopped, which it
     /// goes back to should Claude Code refuse the Stop.
     stopped_detail: String,
@@ -1800,12 +1803,18 @@ impl Claude {
     /// the turn or being folded into it), so it is not coming later: the
     /// courier counts it delivered rather than wait on a start that may not
     /// be reported, and never gives it again.
-    fn release_courier_steers(&mut self, still_queued: &Value, step: &mut Step) {
+    fn release_courier_steers(
+        &mut self,
+        still_queued: &Value,
+        only: Option<&str>,
+        step: &mut Step,
+    ) {
         let Some(held) = still_queued.as_array() else {
             return;
         };
         for (id, submission) in &mut self.submissions {
-            if submission.courier
+            if only.is_none_or(|wanted| wanted == id.as_str())
+                && submission.courier
                 && submission.admitted
                 && !submission.released
                 && !held.iter().any(|uuid| uuid.as_str() == Some(id))
@@ -1845,6 +1854,15 @@ impl Claude {
     fn start_turn(&mut self, step: &mut Step) {
         self.ended_interrupted = false;
         if self.started_generation != Some(self.attention_generation) {
+            if self
+                .courier_gap_stops
+                .iter()
+                .any(|stop| stop.generation == self.attention_generation)
+            {
+                // The previous turn had ended and Claude was holding a peer
+                // message. A Stop sent in that gap belongs to neither turn.
+                self.clear_between_turn_interrupts();
+            }
             // A stop's marker still held for an answer that never came
             // belongs to the turn before.
             self.publish_held_stop_notice(step, false);
@@ -1922,14 +1940,7 @@ impl Claude {
         // request or active turn remains, forget between-turn interruption:
         // this idle generation also identifies the next prompt.
         if self.pending.is_empty() && self.started_generation != Some(self.attention_generation) {
-            self.interruption = None;
-            // This idle generation will also identify the next prompt. Forget
-            // its between-turn interrupts before a late reply can be mistaken
-            // for that prompt's own interrupt or deferred result.
-            self.controls.retain(|_, request| {
-                string(request, "subtype") != "interrupt"
-                    || request["_cagents_turn"].as_u64() != Some(self.attention_generation)
-            });
+            self.clear_between_turn_interrupts();
             // A courier message Claude Code holds for its next turn still
             // keeps the conversation at work.
             let detail = if self.awaiting_courier {
@@ -1945,6 +1956,12 @@ impl Claude {
         if self.retired.len() > 512 {
             self.retired.pop_front();
         }
+    }
+    fn clear_between_turn_interrupts(&mut self) {
+        self.interruption = None;
+        // The same generation identifies the next turn and its own controls.
+        self.controls
+            .retain(|_, request| interrupt_generation(request) != Some(self.attention_generation));
     }
     fn save_stop(&self, session: Option<&str>, stop: &StopReceipt) {
         if let (Some(root), Some(session)) = (&self.saved_root, session)
@@ -5348,6 +5365,21 @@ impl Adapter for Claude {
                 }
                 let mut step =
                     self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
+                if self.awaiting_courier && self.started_generation != Some(generation) {
+                    let held_message = self
+                        .submissions
+                        .iter()
+                        .find(|(_, submission)| submission.courier && !submission.released)
+                        .map(|(id, _)| id.clone());
+                    self.courier_gap_stops.push_back(CourierGapStop {
+                        request_id: string(&step.writes[0], "request_id").to_owned(),
+                        generation,
+                        held_message,
+                    });
+                    if self.courier_gap_stops.len() > MAX_PENDING {
+                        self.courier_gap_stops.pop_front();
+                    }
+                }
                 self.interruption = self.busy.then_some(false);
                 // Until the turn ends it takes nothing more: what is written
                 // meanwhile waits rather than steer into a turn being stopped.
@@ -5851,6 +5883,26 @@ impl Claude {
             "control_response" => {
                 let response = &frame["response"];
                 let id = required(response, "request_id")?;
+                if let Some(stop) = self.courier_gap_stops.iter().find(|stop| {
+                    stop.request_id == id
+                        && (stop.generation != self.attention_generation
+                            || self.started_generation == Some(stop.generation))
+                }) {
+                    // The late answer can settle the message held when Stop
+                    // was pressed. The current turn's Stop has its own answer.
+                    if string(response, "subtype") == "success"
+                        && let Some(held) = stop.held_message.clone()
+                    {
+                        self.release_courier_steers(
+                            &response["response"]["still_queued"],
+                            Some(&held),
+                            &mut step,
+                        );
+                        self.settle_awaiting_courier(&mut step);
+                    }
+                    self.controls.remove(id);
+                    return Ok(step);
+                }
                 let Some(request) = self.controls.remove(id) else {
                     // The turn's end can settle a Stop and forget its
                     // requests first; the answer still says what Claude Code
@@ -5858,7 +5910,7 @@ impl Claude {
                     let still_queued = &response["response"]["still_queued"];
                     let shown = step.events.len();
                     if self.awaiting_courier {
-                        self.release_courier_steers(still_queued, &mut step);
+                        self.release_courier_steers(still_queued, None, &mut step);
                     }
                     // Only a Stop's answer says what Claude Code holds; a
                     // late answer to any other request leaves the notice held.
@@ -5880,6 +5932,7 @@ impl Claude {
                             let shown = step.events.len();
                             self.release_courier_steers(
                                 &response["response"]["still_queued"],
+                                None,
                                 &mut step,
                             );
                             let moved = step.events.len() > shown;
@@ -8752,6 +8805,12 @@ struct HeldStopNotice {
     /// Shown already, as the turn went idle or the wait ran out: a message
     /// the answer says the stopped turn took in then moves it below that.
     shown: bool,
+}
+
+struct CourierGapStop {
+    request_id: String,
+    generation: u64,
+    held_message: Option<String>,
 }
 
 fn interrupt_generation(request: &Value) -> Option<u64> {
