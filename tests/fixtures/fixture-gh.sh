@@ -20,6 +20,8 @@
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
 #   home/.config/fixture-forge-graphql-reset  A Unix timestamp. GraphQL
 #       fails with exhausted primary quota until then; REST still answers.
+#   home/.config/fixture-forge-listing-error  What gh says on stderr as the
+#       Work board's authored listing fails; every other read still answers.
 #   avatars/OWNER.image  Copied into the app's avatar cache, with a fresh
 #       modification time, whenever the app resolves a repository. Any PNG,
 #       JPEG, GIF or WebP up to 1 MiB and 1024x1024 pixels.
@@ -457,6 +459,10 @@ api() {
         # repository as repo:OWNER/NAME and the viewer as @me.
         slug=$(printf '%s\n' "$search_all" | sed -nE 's#.*repo:([^ ]+).*#\1#p')
         trace "api graphql CagentsAuthoredPullRequests repository=$slug"
+        if [ -f "$config/fixture-forge-listing-error" ]; then
+            cat -- "$config/fixture-forge-listing-error" >&2
+            exit 1
+        fi
         require_graphql_quota "$include"
         check_seed
         ! "$include" || headers '200 OK' graphql

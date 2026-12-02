@@ -1821,3 +1821,184 @@ fn invalid_branch_identity_is_displayed_with_escapes_without_a_forge_query() {
     assert_eq!(worktrees[0].branch.as_deref(), Some(r"legacy-\xFF"));
     assert!(worktrees[0].pull_request.is_none());
 }
+
+/// The conversation's row for #1, which it pushed.
+fn pushed_row(
+    facts: &Facts,
+    observed: &BTreeMap<PullRequestKeyOrd, Observed>,
+) -> ConversationPullRequest {
+    let watched = watched(&[(
+        Reference::PullRequest(key("me", 1)),
+        Relation::Pushed,
+        false,
+    )]);
+    assemble(&watched, Some(facts), observed, &BTreeMap::new(), None)
+        .pull_requests
+        .into_iter()
+        .find(|row| row.number == 1)
+        .unwrap()
+}
+
+/// #1 as `state`, updated at `updated`, read at `at`.
+fn observation(state: &str, updated: &str, at: u64) -> BTreeMap<PullRequestKeyOrd, Observed> {
+    let mut found = listed(1, "feat", state);
+    found.updated_at = updated.into();
+    let mut read = observed_now(&found);
+    read.observed_at_unix_ms = Some(at);
+    BTreeMap::from([(key("me", 1), read)])
+}
+
+#[test]
+fn a_newer_observation_outranks_the_board_s_stale_listing() {
+    let facts = facts("/w/app");
+    let merged = observation("MERGED", "2026-11-02T00:00:00Z", 2_000);
+    let row = pushed_row(&facts, &merged);
+    assert_eq!(row.pull_request.unwrap().state, PullRequestState::Merged);
+    assert_eq!(row.observed_at_unix_ms, Some(2_000));
+}
+
+#[test]
+fn the_board_s_newer_listing_outranks_an_older_observation() {
+    // GitHub's own date decides, though the observation was read later.
+    let facts = facts("/w/app");
+    let older = observation("CLOSED", "2026-10-31T00:00:00Z", 2_000);
+    let row = pushed_row(&facts, &older);
+    assert_eq!(row.pull_request.unwrap().state, PullRequestState::Open);
+    assert_eq!(row.observed_at_unix_ms, Some(1_000));
+}
+
+#[test]
+fn of_two_reads_of_the_same_update_the_later_shows() {
+    let facts = facts("/w/app");
+    // Checks move without moving `updatedAt`, so each read has its own.
+    let reread = |at| {
+        let mut observed = observation("OPEN", "2026-11-01T00:00:00Z", at);
+        observed
+            .get_mut(&key("me", 1))
+            .unwrap()
+            .detail
+            .checks
+            .push(Check {
+                name: "build".into(),
+                workflow: "ci".into(),
+                state: CheckState::Passed,
+                url: String::new(),
+            });
+        observed
+    };
+    let row = pushed_row(&facts, &reread(2_000));
+    assert_eq!(row.checks.len(), 1);
+    assert_eq!(row.observed_at_unix_ms, Some(2_000));
+    let row = pushed_row(&facts, &reread(500));
+    assert!(row.checks.is_empty());
+    assert_eq!(row.observed_at_unix_ms, Some(1_000));
+}
+
+#[test]
+fn a_missing_answer_does_not_bring_back_a_stale_listed_row() {
+    let facts = facts("/w/app");
+    let mut observed = observation("MERGED", "2026-11-02T00:00:00Z", 2_000);
+    observed.get_mut(&key("me", 1)).unwrap().missing = true;
+    let row = pushed_row(&facts, &observed);
+    assert_eq!(row.pull_request.unwrap().state, PullRequestState::Merged);
+}
+
+#[test]
+fn a_lookup_that_failed_goes_after_one_that_has_not() {
+    let conversation = TerminalId::new();
+    let mut state = State::default();
+    state.watched.insert(
+        conversation,
+        watched(&[
+            (
+                Reference::PullRequest(key("me", 8)),
+                Relation::Created,
+                false,
+            ),
+            (
+                Reference::PullRequest(key("me", 9)),
+                Relation::Mentioned,
+                false,
+            ),
+        ]),
+    );
+    let due = |state: &State| {
+        state
+            .due_lookups(
+                &[conversation],
+                &BTreeMap::from([(conversation, Some(Arc::new(facts("/w/app"))))]),
+            )
+            .0
+            .into_iter()
+            .filter_map(|(_, lookup)| match lookup {
+                Lookup::PullRequest(key) => Some(key.number),
+                Lookup::Branch { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(due(&state), [8, 9]);
+    state.observed.insert(
+        key("me", 8),
+        Observed {
+            failures: 1,
+            checked: Instant::now().checked_sub(backoff(1)),
+            ..Observed::default()
+        },
+    );
+    assert_eq!(due(&state), [9, 8]);
+}
+
+#[test]
+fn a_recovered_listing_ends_the_lookups_backoff() {
+    let work = Handle::idle(Weak::new());
+    work.conversations()
+        .failed(&GitHubError::NoActiveAccount("github.com".into()));
+    assert!(work.conversations().lookup_retry().is_some());
+    work.listing_recovered();
+    let state = work.conversations();
+    assert!(state.lookup_retry().is_none());
+    assert!(state.forge_error.is_none());
+}
+
+#[test]
+fn an_open_pull_request_is_asked_about_itself_only_while_its_listing_fails() {
+    let conversation = TerminalId::new();
+    let mut state = State::default();
+    state.watched.insert(
+        conversation,
+        watched(&[
+            (
+                Reference::PullRequest(key("me", 1)),
+                Relation::Pushed,
+                false,
+            ),
+            (
+                Reference::PullRequest(key("me", 2)),
+                Relation::Pushed,
+                false,
+            ),
+        ]),
+    );
+    let due = |state: &State, error: Option<&str>| {
+        let mut facts = facts("/w/app");
+        facts.project.as_mut().unwrap().forge_error = error.map(str::to_owned);
+        state
+            .due_lookups(
+                &[conversation],
+                &BTreeMap::from([(conversation, Some(Arc::new(facts)))]),
+            )
+            .0
+            .into_iter()
+            .filter_map(|(_, lookup)| match lookup {
+                Lookup::PullRequest(key) => Some(key.number),
+                Lookup::Branch { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(due(&state, None).is_empty(), "the listing keeps it current");
+    // The merged #2 can wait for the listing.
+    assert_eq!(due(&state, Some("gh: failed")), [1]);
+    // A read just made answers until it is due again.
+    state.observed = observation("MERGED", "2026-11-02T00:00:00Z", 2_000);
+    assert!(due(&state, Some("gh: failed")).is_empty());
+}

@@ -266,6 +266,15 @@ struct Tracked {
     conversation_watched: bool,
 }
 
+/// Whether a poll that took a project's forge from `before` to `after` ended
+/// an outage.
+fn listing_recovered(before: &Forge, after: &Forge) -> bool {
+    matches!(
+        before,
+        Forge::Unavailable { .. } | Forge::Synced { error: Some(_), .. }
+    ) && matches!(after, Forge::Synced { error: None, .. })
+}
+
 impl Tracked {
     fn new(name: String, listings: forge::Listings) -> Self {
         Self {
@@ -1921,8 +1930,12 @@ impl Handle {
                     }
                     _ => previous_forge != tracked.forge,
                 };
+            let recovered = listing_recovered(&previous_forge, &tracked.forge);
             drop(shared);
             self.changed();
+            if recovered {
+                self.listing_recovered();
+            }
             if projection_changed {
                 self.projection_changed();
             }
@@ -3026,6 +3039,28 @@ mod tests {
             message: "GitHub rate limit reached. Retrying at 18:42 UTC".into(),
             retry_at: Some(crate::github::polling::now() + reset_in.as_secs()),
         })
+    }
+
+    #[test]
+    fn a_listing_that_reads_again_ends_the_lookups_outage() {
+        let synced = |error: Option<&str>| Forge::Synced {
+            at_unix_ms: 1_000,
+            error: error.map(str::to_owned),
+        };
+        let unavailable = Forge::Unavailable {
+            reason: "gh: failed".into(),
+        };
+        assert!(listing_recovered(
+            &synced(Some("gh: failed")),
+            &synced(None)
+        ));
+        assert!(listing_recovered(&unavailable, &synced(None)));
+        assert!(!listing_recovered(&synced(None), &synced(None)));
+        assert!(!listing_recovered(&Forge::Pending, &synced(None)));
+        assert!(!listing_recovered(
+            &unavailable,
+            &synced(Some("gh: failed"))
+        ));
     }
 
     /// A rate limit pauses a project until it resets, however it is read or
