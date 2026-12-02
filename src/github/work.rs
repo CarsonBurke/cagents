@@ -27,13 +27,16 @@ impl Reading {
 }
 
 impl PullRequest {
-    /// What the board and lists show of it. Not yet dated by a read.
-    pub fn to_work(&self, contains_local_head: bool) -> work::PullRequest {
-        let state = match self.state.0.as_str() {
+    pub fn work_state(&self) -> PullRequestState {
+        match self.state.0.as_str() {
             "OPEN" => PullRequestState::Open,
             "MERGED" => PullRequestState::Merged,
             _ => PullRequestState::Closed,
-        };
+        }
+    }
+
+    /// What the board and lists show of it. Not yet dated by a read.
+    pub fn to_work(&self, contains_local_head: bool) -> work::PullRequest {
         // Only the open listing reads rollups; elsewhere checks are unknown,
         // not absent.
         let checks = self.status_check_rollup.as_ref().map(|_| {
@@ -80,7 +83,7 @@ impl PullRequest {
             number: self.number,
             title: self.title.clone(),
             url: self.url.to_string(),
-            state,
+            state: self.work_state(),
             draft: self.is_draft,
             head_oid: self.head_ref_oid.clone(),
             contains_local_head,

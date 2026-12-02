@@ -3418,9 +3418,6 @@ pub(crate) fn decode_browser_pull_request(
             "state": state,
             "targetUrl": null
         }]);
-    } else if value.get("commits").is_some() {
-        // Asked for, and there are none, as in gh's shape.
-        value["statusCheckRollup"] = serde_json::json!([]);
     }
     if let Some(owner) = value.pointer("/headRepository/owner").cloned() {
         value["headRepositoryOwner"] = owner;

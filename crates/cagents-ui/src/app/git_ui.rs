@@ -1135,7 +1135,7 @@ impl Cagents {
                     row.revoke_github();
                 }
                 row.github_status = availability.label().into();
-                self.observe_pull_requests(|seen| seen.take_branches(archived.seen()));
+                self.observe_pull_requests(|seen| seen.take_listed(archived.seen()));
                 self.show_listed_pull_requests(project, &availability);
                 self.update_review_binding(project, &availability, binding.map(|binding| *binding));
                 let cleanup = match &availability {
@@ -3640,9 +3640,7 @@ mod tests {
             let mut open = merged.pull_request.clone();
             open.state.0 = "OPEN".into();
             open.updated_at = "2025-12-31T00:00:00Z".into();
-            app.observe_pull_requests(|seen| {
-                seen.take_listing(Some(Read::new("me", 1)), &[(open, Vec::new())])
-            });
+            app.observe_pull_requests(|seen| seen.take_listed([(&open, Some(Read::new("me", 1)))]));
             let archived = ArchivedWorktreePr {
                 read: Some(Read::new(account, 2)),
                 ..merged.clone()
@@ -3658,7 +3656,7 @@ mod tests {
             reopened.state.0 = "OPEN".into();
             reopened.updated_at = "2026-01-02T00:00:00Z".into();
             app.observe_pull_requests(|seen| {
-                seen.take_branches([(&reopened, Some(Read::new("me", 3)))])
+                seen.take_listed([(&reopened, Some(Read::new("me", 3)))])
             });
             [found, badge(&app)]
         };

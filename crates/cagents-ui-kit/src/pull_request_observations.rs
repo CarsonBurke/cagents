@@ -3,13 +3,18 @@
 //! A window polls the pull requests of its projects, and its daemon reads the
 //! Work board's and each inspected conversation's on schedules of its own. One
 //! reader can be behind, or failing, while another has read a pull request
-//! since. Every surface therefore shows its rows as the newest read of each,
-//! so no two of them disagree, and no reader asks GitHub for anything more.
+//! since. Every surface therefore shows whether a pull request is open, its
+//! head and its title as last read by any of them, so no two disagree, and no
+//! reader asks GitHub for anything more.
 //!
 //! The newest read is the one GitHub dates latest (`updatedAt`), so one that
-//! arrives late never hides a newer one; checks move without it, so of the
-//! same update the later read is. A read stands in only for others made with
-//! the same credentials, of the same pull request at the same host.
+//! arrives late never hides a newer one. A read stands in only for others made
+//! with the same credentials, of the same pull request at the same host.
+//!
+//! Checks and reviews are read in different detail by each reader, and checks
+//! move without `updatedAt`, so each surface keeps the ones it read for as
+//! long as they are of the head and of the open or finished pull request it
+//! shows.
 
 use crate::{
     github_identity::PullRequestKey,
@@ -17,8 +22,8 @@ use crate::{
     sidebar::{CheckStatus, SidebarPullRequest},
     ui_controls::WorktreePullRequestState,
     work::{
-        Board, Check, CheckOutcome, CheckState, Checks, ConversationPullRequest,
-        ConversationPullRequests, Item, PullRequest, PullRequestState, Read, Review,
+        Board, ConversationPullRequest, ConversationPullRequests, Item, PullRequest,
+        PullRequestState, Read,
     },
 };
 use std::{collections::HashMap, sync::Arc};
@@ -33,217 +38,109 @@ pub struct Observations(HashMap<(u64, PullRequestKeyOrd), Arc<Seen>>);
 struct Seen {
     updated: Option<jiff::Timestamp>,
     read: Read,
-    newest: PullRequest,
-    /// The checks last read of `newest`'s head.
-    checks: Option<SeenChecks>,
-    /// The review last read. Listings that read no checks read no review.
-    review: Option<SeenReview>,
+    newest: Lifecycle,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct SeenReview {
-    updated: Option<jiff::Timestamp>,
-    at_unix_ms: u64,
-    review: Option<Review>,
+/// What every surface shows alike of a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Lifecycle {
+    title: String,
+    state: PullRequestState,
+    draft: bool,
+    head_oid: String,
+    updated_at: String,
 }
 
-/// What checks come to: GitHub's verdict on them, which counts as one check,
-/// and their counts, when a read had those and no later verdict contradicts
-/// them.
-#[derive(Debug, Clone, PartialEq)]
-struct SeenChecks {
-    /// When they were last read to come to this.
-    at_unix_ms: u64,
-    /// When they were counted.
-    counted_at_unix_ms: Option<u64>,
-    counts: Checks,
-    /// Each of them, when they were read one by one.
-    list: Vec<Check>,
-}
-
-impl SeenChecks {
-    /// The later of `self` and `fresh`, with the detail that agrees with it
-    /// whichever arrived first.
-    fn with(mut self, fresh: Self) -> Self {
-        let agree = verdict(self.counts) == verdict(fresh.counts);
-        if fresh.at_unix_ms > self.at_unix_ms && !agree {
-            return fresh;
+impl Lifecycle {
+    fn of(row: &PullRequest) -> Self {
+        Self {
+            title: row.title.clone(),
+            state: row.state,
+            draft: row.draft,
+            head_oid: row.head_oid.clone(),
+            updated_at: row.updated_at.clone(),
         }
-        // The same read, shown elsewhere with more of it, is in what agrees.
-        if agree || fresh.at_unix_ms == self.at_unix_ms {
-            self.at_unix_ms = self.at_unix_ms.max(fresh.at_unix_ms);
-            if fresh.counted_at_unix_ms > self.counted_at_unix_ms {
-                if fresh.list.is_empty() && fresh.counts == self.counts {
-                    self.counted_at_unix_ms = fresh.counted_at_unix_ms;
-                } else {
-                    self = Self {
-                        at_unix_ms: self.at_unix_ms,
-                        ..fresh
-                    };
-                }
-            } else if fresh.counts == self.counts && self.list.is_empty() {
-                self.list = fresh.list;
-            }
-        }
-        self
     }
-}
 
-/// What GitHub's rollup would say of `counts`, in the app's terms. It has no
-/// word for a cancelled or a skipped check.
-fn verdict(counts: Checks) -> Option<CheckOutcome> {
-    Some(match counts.outcome()? {
-        CheckOutcome::Failing | CheckOutcome::Cancelled => CheckOutcome::Failing,
-        CheckOutcome::Passing | CheckOutcome::Skipped => CheckOutcome::Passing,
-        CheckOutcome::Pending => CheckOutcome::Pending,
-    })
-}
+    fn of_listed(found: &crate::github::PullRequest) -> Self {
+        Self {
+            title: found.title.clone(),
+            state: found.work_state(),
+            draft: found.is_draft,
+            head_oid: found.head_ref_oid.clone(),
+            updated_at: found.updated_at.clone(),
+        }
+    }
 
-/// How much of a pull request's checks a read has.
-#[derive(Debug, Clone, Copy)]
-enum ChecksRead<'a> {
-    /// Their verdict, as one check.
-    Verdict,
-    Counts,
-    Each(&'a [Check]),
+    fn open(&self) -> bool {
+        self.state == PullRequestState::Open
+    }
 }
 
 impl Observations {
-    /// Takes the pull requests a window listed for a project. Reports, as
+    /// Takes the pull requests a window read, as each was read. Reports, as
     /// every taker does, whether any pull request now shows otherwise.
-    pub fn take_listing(
-        &mut self,
-        read: Option<Read>,
-        pull_requests: &[(
-            crate::github::PullRequest,
-            Vec<crate::github::PullRequestCheck>,
-        )],
-    ) -> bool {
-        read.is_some()
-            && pull_requests.iter().fold(false, |changed, (listed, _)| {
-                if self.has_since(read, listed) {
-                    return changed;
-                }
-                let listed = PullRequest {
-                    read,
-                    ..listed.to_work(false)
-                };
-                self.take(&listed, ChecksRead::Verdict) | changed
-            })
-    }
-
-    /// Takes pull requests a window read for its worktrees' branches, as each
-    /// was read.
-    pub fn take_branches<'a>(
+    pub fn take_listed<'a>(
         &mut self,
         read: impl IntoIterator<Item = (&'a crate::github::PullRequest, Option<Read>)>,
     ) -> bool {
         read.into_iter().fold(false, |changed, (found, read)| {
-            if self.has_since(read, found) {
-                return changed;
-            }
-            let row = PullRequest {
-                read,
-                ..found.to_work(false)
-            };
-            let checks = found.work_checks();
-            self.take(&row, ChecksRead::Each(&checks)) | changed
+            self.take(read, found.url.as_str(), &found.updated_at, || {
+                Lifecycle::of_listed(found)
+            }) | changed
         })
     }
 
     pub fn take_board(&mut self, board: &Board) -> bool {
-        let rows = board.items.iter().filter_map(|item| {
-            let pull_request = item.pull_request.as_ref()?;
-            Some((pull_request, ChecksRead::Counts))
-        });
-        rows.fold(false, |changed, (row, checks)| {
-            self.take(row, checks) | changed
-        })
+        let rows = board
+            .items
+            .iter()
+            .filter_map(|item| item.pull_request.as_ref());
+        rows.fold(false, |changed, row| self.take_row(row) | changed)
     }
 
     pub fn take_conversation(&mut self, list: &ConversationPullRequests) -> bool {
-        list.pull_requests.iter().fold(false, |changed, row| {
-            row.pull_request
-                .as_ref()
-                .is_some_and(|pull_request| self.take(pull_request, ChecksRead::Each(&row.checks)))
-                | changed
-        })
+        let rows = list
+            .pull_requests
+            .iter()
+            .filter_map(|row| row.pull_request.as_ref());
+        rows.fold(false, |changed, row| self.take_row(row) | changed)
     }
 
-    fn take(&mut self, seen: &PullRequest, checks: ChecksRead<'_>) -> bool {
-        let (Some(read), Some(key)) = (seen.read, key(&seen.url)) else {
+    fn take_row(&mut self, row: &PullRequest) -> bool {
+        self.take(row.read, &row.url, &row.updated_at, || Lifecycle::of(row))
+    }
+
+    fn take(
+        &mut self,
+        read: Option<Read>,
+        url: &str,
+        updated_at: &str,
+        newest: impl FnOnce() -> Lifecycle,
+    ) -> bool {
+        let (Some(read), Some(key)) = (read, key(url)) else {
             return false;
         };
-        let updated = seen.updated_at.parse().ok();
         let key = (read.reader, key);
+        let updated = updated_at.parse().ok();
         let before = self.0.get(&key);
-        let mut now = match before {
-            Some(known) if (known.updated, known.read.at_unix_ms) >= (updated, read.at_unix_ms) => {
-                Seen::clone(known)
-            }
-            known => Seen {
+        if before.is_some_and(|known| {
+            (known.updated, known.read.at_unix_ms) >= (updated, read.at_unix_ms)
+        }) {
+            return false;
+        }
+        let newest = newest();
+        let changed = before.is_none_or(|known| known.newest != newest);
+        self.0.insert(
+            key,
+            Arc::new(Seen {
                 updated,
                 read,
-                newest: seen.clone(),
-                checks: known
-                    .filter(|known| known.newest.head_oid == seen.head_oid)
-                    .and_then(|known| known.checks.clone()),
-                review: known.and_then(|known| known.review.clone()),
-            },
-        };
-        if let Some(counts) = seen.checks {
-            // Checks and reviews are read together, or neither is.
-            let review = SeenReview {
-                updated,
-                at_unix_ms: read.at_unix_ms,
-                review: seen.review,
-            };
-            if now.review.as_ref().is_none_or(|known| {
-                (known.updated, known.at_unix_ms) < (review.updated, review.at_unix_ms)
-            }) {
-                now.review = Some(review);
-            }
-            if now.newest.head_oid == seen.head_oid {
-                let fresh = SeenChecks {
-                    at_unix_ms: read.at_unix_ms,
-                    counted_at_unix_ms: (!matches!(checks, ChecksRead::Verdict))
-                        .then_some(read.at_unix_ms),
-                    counts,
-                    list: match checks {
-                        ChecksRead::Each(list) => list.to_vec(),
-                        ChecksRead::Verdict | ChecksRead::Counts => Vec::new(),
-                    },
-                };
-                now.checks = Some(match now.checks.take() {
-                    Some(known) => known.with(fresh),
-                    None => fresh,
-                });
-            }
-        }
-        let changed = before.is_none_or(|before| before.shows_otherwise(&now));
-        if before.is_none_or(|before| **before != now) {
-            self.0.insert(key, Arc::new(now));
-            self.prune();
-        }
+                newest,
+            }),
+        );
+        self.prune();
         changed
-    }
-
-    /// Whether a read of the pull request says nothing new, as a window's
-    /// cached one does.
-    fn has_since(&self, read: Option<Read>, found: &crate::github::PullRequest) -> bool {
-        let Some(read) = read else {
-            return true;
-        };
-        let Some(seen) = self.seen(read.reader, found.url.as_str()) else {
-            return false;
-        };
-        let at = (found.updated_at.parse().ok(), read.at_unix_ms);
-        (seen.updated, seen.read.at_unix_ms) >= at
-            && (found.status_check_rollup.is_none()
-                || seen
-                    .review
-                    .as_ref()
-                    .is_some_and(|review| (review.updated, review.at_unix_ms) >= at))
     }
 
     fn prune(&mut self) {
@@ -269,24 +166,28 @@ impl Observations {
 
     /// `row` as the newest read of its pull request has it, when that is
     /// otherwise.
-    fn pull_request(&self, row: &PullRequest) -> Option<(PullRequest, &Seen)> {
+    fn pull_request(&self, row: &PullRequest) -> Option<PullRequest> {
         let seen = self.seen(row.read?.reader, &row.url)?;
-        let same_head = row.head_oid == seen.newest.head_oid;
-        let checks = match &seen.checks {
-            Some(checks) => Some(checks.counts),
-            None => row.checks.filter(|_| same_head),
-        };
-        let review = match &seen.review {
-            Some(seen) => seen.review,
-            None => seen.newest.review,
-        };
-        let shown = PullRequest {
+        let newest = &seen.newest;
+        let own = Lifecycle::of(row);
+        if own == *newest {
+            return None;
+        }
+        let same_head = own.head_oid == newest.head_oid;
+        let same_phase = own.open() == newest.open();
+        let newest = newest.clone();
+        Some(PullRequest {
+            title: newest.title,
+            state: newest.state,
+            draft: newest.draft,
+            head_oid: newest.head_oid,
+            updated_at: newest.updated_at,
             contains_local_head: row.contains_local_head && same_head,
-            checks,
-            review,
-            ..seen.newest.clone()
-        };
-        (shown != *row).then_some((shown, seen))
+            checks: row.checks.filter(|_| same_head && same_phase),
+            review: row.review.filter(|_| same_phase),
+            read: Some(seen.read),
+            ..row.clone()
+        })
     }
 
     /// `board` with each card's pull request as last read by anyone.
@@ -297,12 +198,7 @@ impl Observations {
             .enumerate()
             .filter_map(|(index, item)| {
                 let row = item.pull_request.as_ref()?;
-                let (shown, _) = self.pull_request(row)?;
-                let only_read_again = PullRequest {
-                    read: row.read,
-                    ..shown.clone()
-                } == *row;
-                (!only_read_again).then_some((index, shown))
+                Some((index, self.pull_request(row)?))
             })
             .collect::<Vec<_>>();
         let mut board = board.clone();
@@ -345,33 +241,14 @@ impl Observations {
 
     fn conversation_row(&self, row: &ConversationPullRequest) -> Option<ConversationPullRequest> {
         let own = row.pull_request.as_ref()?;
-        let (shown, seen) = self.pull_request(own)?;
-        let checks = match &seen.checks {
-            Some(checks) if !checks.list.is_empty() && shown.checks == Some(checks.counts) => {
-                checks.list.clone()
-            }
-            _ if shown.head_oid == own.head_oid && outcome(&shown) == outcome(own) => {
-                row.checks.clone()
-            }
-            Some(_) => outcome(&shown)
-                .map(|outcome| Check {
-                    name: "All checks".into(),
-                    workflow: String::new(),
-                    state: match outcome {
-                        CheckOutcome::Passing => CheckState::Passed,
-                        CheckOutcome::Pending => CheckState::Pending,
-                        CheckOutcome::Failing => CheckState::Failed,
-                        CheckOutcome::Cancelled => CheckState::Cancelled,
-                        CheckOutcome::Skipped => CheckState::Skipped,
-                    },
-                    url: format!("{}/checks", shown.url),
-                })
-                .into_iter()
-                .collect(),
-            None => Vec::new(),
+        let shown = self.pull_request(own)?;
+        let checks = if shown.checks == own.checks {
+            row.checks.clone()
+        } else {
+            Vec::new()
         };
         Some(ConversationPullRequest {
-            observed_at_unix_ms: row.observed_at_unix_ms.max(Some(seen.read.at_unix_ms)),
+            observed_at_unix_ms: shown.read.map(|read| read.at_unix_ms),
             // Its lines are those of the head they were counted on.
             diff: row.diff.filter(|_| shown.head_oid == own.head_oid),
             checks,
@@ -391,13 +268,14 @@ impl Observations {
         };
         let newest = &seen.newest;
         let same_head = row.head_oid.as_ref() == Some(&newest.head_oid);
-        let verdict = seen.checks.as_ref().and_then(|seen| seen.counts.outcome());
-        let checks = match verdict {
-            Some(CheckOutcome::Passing | CheckOutcome::Skipped) => CheckStatus::Passing,
-            Some(CheckOutcome::Pending) => CheckStatus::Pending,
-            Some(CheckOutcome::Failing | CheckOutcome::Cancelled) => CheckStatus::Failing,
-            None if same_head => row.checks,
-            None => CheckStatus::Unknown,
+        let own_open = matches!(
+            row.state,
+            Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
+        );
+        let checks = if same_head && own_open == newest.open() {
+            row.checks
+        } else {
+            CheckStatus::Unknown
         };
         let state = Some(match newest.state {
             PullRequestState::Open if newest.draft => WorktreePullRequestState::Draft,
@@ -418,32 +296,6 @@ impl Observations {
     }
 }
 
-impl Seen {
-    /// Whether a surface would show this otherwise than `other`, read times
-    /// apart.
-    fn shows_otherwise(&self, other: &Self) -> bool {
-        let undated = |seen: &Self| PullRequest {
-            read: None,
-            ..seen.newest.clone()
-        };
-        let checks = |seen: &Self| {
-            seen.checks.clone().map(|checks| SeenChecks {
-                at_unix_ms: 0,
-                counted_at_unix_ms: None,
-                ..checks
-            })
-        };
-        let review = |seen: &Self| seen.review.as_ref().map(|seen| seen.review);
-        undated(self) != undated(other)
-            || checks(self) != checks(other)
-            || review(self) != review(other)
-    }
-}
-
-fn outcome(pull_request: &PullRequest) -> Option<CheckOutcome> {
-    pull_request.checks.and_then(Checks::outcome)
-}
-
 fn place(item: &mut Item, now_unix_ms: u64, stale_after_days: u16) {
     let pin = item.pinned.then_some(item.column);
     crate::work::place(item, pin, now_unix_ms, stale_after_days);
@@ -456,6 +308,7 @@ fn key(url: &str) -> Option<PullRequestKeyOrd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work::{Check, CheckState, Checks, Review};
 
     const URL: &str = "https://github.com/acme/widgets/pull/20";
 
@@ -475,26 +328,6 @@ mod tests {
         }
     }
 
-    fn checked(passed: u32, failed: u32, at: u64) -> PullRequest {
-        PullRequest {
-            checks: Some(Checks {
-                passed,
-                failed,
-                ..Default::default()
-            }),
-            ..row(URL, PullRequestState::Open, 1, at)
-        }
-    }
-
-    fn check(name: &str, state: CheckState) -> Check {
-        Check {
-            name: name.into(),
-            workflow: "ci".into(),
-            state,
-            url: String::new(),
-        }
-    }
-
     fn conversation_row(pull_request: PullRequest, checks: Vec<Check>) -> ConversationPullRequest {
         ConversationPullRequest {
             repository: PullRequestKey::from_url(&pull_request.url)
@@ -506,23 +339,22 @@ mod tests {
             current_branch: false,
             observed_at_unix_ms: pull_request.read.map(|read| read.at_unix_ms),
             pull_request: Some(pull_request),
-            diff: None,
+            diff: Some(crate::work::DiffStat {
+                additions: 3,
+                deletions: 1,
+            }),
             checks,
         }
     }
 
     fn shown(seen: &Observations, row: &PullRequest) -> PullRequest {
-        seen.pull_request(row)
-            .map_or_else(|| row.clone(), |(shown, _)| shown)
+        seen.pull_request(row).unwrap_or_else(|| row.clone())
     }
 
     #[test]
     fn a_read_stands_in_only_for_the_same_pull_request_at_the_same_host() {
         let mut seen = Observations::default();
-        seen.take(
-            &row(URL, PullRequestState::Merged, 5, 5),
-            ChecksRead::Counts,
-        );
+        seen.take_row(&row(URL, PullRequestState::Merged, 5, 5));
         for (url, state) in [
             (
                 "https://github.com/ACME/Widgets/pull/20",
@@ -551,189 +383,103 @@ mod tests {
     }
 
     #[test]
-    fn of_one_update_the_later_read_s_checks_show() {
-        let mut seen = Observations::default();
-        let detail = [check("build", CheckState::Passed)];
-        let own = conversation_row(checked(1, 0, 1), detail.to_vec());
-        seen.take(
-            own.pull_request.as_ref().unwrap(),
-            ChecksRead::Each(&detail),
-        );
-        assert!(seen.conversation_row(&own).is_none());
-        // A verdict that agrees replaces nothing more detailed.
-        assert!(!seen.take(&checked(1, 0, 2), ChecksRead::Verdict));
-        assert_eq!(seen.conversation_row(&own).unwrap().checks, detail);
-        // One that disagrees is all that is known.
-        assert!(seen.take(&checked(0, 1, 3), ChecksRead::Verdict));
-        let failing = seen.conversation_row(&own).unwrap();
-        assert_eq!(failing.observed_at_unix_ms, Some(3));
-        assert_eq!(failing.checks.len(), 1);
-        assert_eq!(failing.checks[0].state, CheckState::Failed);
-        // An older read does not bring the pass back.
-        assert!(!seen.take(&checked(1, 0, 2), ChecksRead::Each(&detail)));
-        // The later read of each says which failed, in one list's time.
-        let each = [
-            check("lint", CheckState::Failed),
-            check("build", CheckState::Passed),
-        ];
-        assert!(seen.take(&checked(1, 1, 4), ChecksRead::Counts));
-        assert!(seen.take(&checked(1, 1, 4), ChecksRead::Each(&each)));
-        assert_eq!(seen.conversation_row(&own).unwrap().checks, each);
-    }
-
-    #[test]
-    fn a_verdict_replaces_only_the_counts_it_contradicts() {
-        let counts = |[passed, failed, pending, cancelled, skipped]: [u32; 5]| Checks {
-            passed,
-            failed,
-            pending,
-            cancelled,
-            skipped,
+    fn each_surface_keeps_its_own_checks_while_they_still_apply() {
+        let detail = [Check {
+            name: "build".into(),
+            workflow: "ci".into(),
+            state: CheckState::Pending,
+            url: String::new(),
+        }];
+        let own = PullRequest {
+            checks: Some(Checks {
+                pending: 1,
+                ..Default::default()
+            }),
+            review: Some(Review::Approved),
+            ..row(URL, PullRequestState::Open, 1, 1)
         };
-        let [passing, failing, pending] =
-            [[1, 0, 0, 0, 0], [0, 1, 0, 0, 0], [0, 0, 1, 0, 0]].map(counts);
-        for (known, agree, contradict) in [
-            // GitHub calls a cancelled check a failure, and a skipped one a
-            // success.
-            ([3, 0, 0, 1, 0], &[failing][..], &[passing, pending][..]),
-            ([0, 0, 0, 0, 2], &[passing], &[failing, pending]),
-            ([3, 0, 0, 0, 1], &[passing], &[failing, pending]),
-            // While some run, another's failure or end is news.
-            ([3, 1, 1, 0, 0], &[failing], &[passing, pending]),
-            ([3, 0, 1, 1, 0], &[pending], &[passing, failing]),
-            ([3, 0, 1, 0, 0], &[pending], &[failing, passing]),
-        ] {
-            let known = counts(known);
-            let read = |checks, at| PullRequest {
-                checks: Some(checks),
-                ..checked(0, 0, at)
-            };
-            for (verdicts, kept) in [(agree, true), (contradict, false)] {
-                for &verdict in verdicts {
-                    // Whichever of the two was seen first.
-                    let detail = [check("build", CheckState::Passed)];
-                    let older = read(known, 1);
-                    let newer = read(verdict, 2);
-                    let mut first = Observations::default();
-                    first.take(&older, ChecksRead::Each(&detail));
-                    first.take(&newer, ChecksRead::Verdict);
-                    let mut last = Observations::default();
-                    last.take(&newer, ChecksRead::Verdict);
-                    last.take(&older, ChecksRead::Each(&detail));
-                    for seen in [first, last] {
-                        // The board, the inspector and the projects' row.
-                        let expected = if kept { known } else { verdict };
-                        assert_eq!(shown(&seen, &older).checks, Some(expected));
-                        let row = conversation_row(older.clone(), detail.to_vec());
-                        let row = seen.conversation_row(&row).unwrap();
-                        assert_eq!(row.pull_request.unwrap().checks, Some(expected));
-                        assert_eq!(row.checks == detail, kept);
-                        let mut row = SidebarPullRequest::new(
-                            crate::model::ProjectId::new(),
-                            20,
-                            "Retry".into(),
-                            URL.parse().unwrap(),
-                            "retry".into(),
-                            None,
-                            false,
-                            CheckStatus::Unknown,
-                        )
-                        .read_by(older.read);
-                        seen.show_sidebar(&mut row);
-                        let status = match verdict {
-                            verdict if verdict == failing => CheckStatus::Failing,
-                            verdict if verdict == pending => CheckStatus::Pending,
-                            _ => CheckStatus::Passing,
-                        };
-                        assert_eq!(row.checks, status);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_review_answered_on_a_pull_request_without_checks_shows() {
-        let mut seen = Observations::default();
-        let reviewed = |read: PullRequest, review| PullRequest { review, ..read };
-        let changes = Some(Review::ChangesRequested);
-        let own = reviewed(checked(0, 0, 1), changes);
-        seen.take(&own, ChecksRead::Counts);
-        let none = Some(Checks::default());
-        let approved = PullRequest {
-            checks: none,
-            ..reviewed(
-                row(URL, PullRequestState::Open, 2, 2),
-                Some(Review::Approved),
+        let listed = conversation_row(own.clone(), detail.to_vec());
+        let sidebar = || {
+            let mut row = SidebarPullRequest::new(
+                crate::model::ProjectId::new(),
+                20,
+                "Retry".into(),
+                URL.parse().unwrap(),
+                "retry".into(),
+                None,
+                false,
+                CheckStatus::Pending,
             )
+            .read_by(own.read);
+            row.state = Some(WorktreePullRequestState::Open);
+            row.head_oid = Some("a1".into());
+            row
         };
-        seen.take(&approved, ChecksRead::Verdict);
-        assert_eq!(shown(&seen, &own).review, Some(Review::Approved));
-        let mut seen = Observations::default();
-        seen.take(&own, ChecksRead::Counts);
-        // Past the open page, and once finished, it is listed without one.
-        for (state, at) in [(PullRequestState::Open, 2), (PullRequestState::Merged, 3)] {
-            seen.take(&row(URL, state, at, at.into()), ChecksRead::Verdict);
-            assert_eq!(shown(&seen, &own).review, changes);
-        }
-    }
-
-    #[test]
-    fn lines_belong_to_the_head_they_were_counted_on() {
-        let mut seen = Observations::default();
-        let mut own = conversation_row(checked(1, 0, 1), Vec::new());
-        own.diff = Some(crate::work::DiffStat {
-            additions: 3,
-            deletions: 1,
-        });
-        seen.take(
-            &row(URL, PullRequestState::Merged, 2, 2),
-            ChecksRead::Verdict,
-        );
-        assert_eq!(seen.conversation_row(&own).unwrap().diff, own.diff);
-        let pushed = PullRequest {
-            head_oid: "b2".into(),
-            ..row(URL, PullRequestState::Open, 3, 3)
-        };
-        seen.take(&pushed, ChecksRead::Verdict);
-        assert_eq!(seen.conversation_row(&own).unwrap().diff, None);
-    }
-
-    #[test]
-    fn checks_belong_to_the_head_they_ran_on() {
-        let mut seen = Observations::default();
-        let old = checked(1, 0, 1);
-        seen.take(&old, ChecksRead::Counts);
-        let pushed = PullRequest {
-            head_oid: "b2".into(),
+        let retitled = PullRequest {
+            title: "Retry twice".into(),
             ..row(URL, PullRequestState::Open, 2, 2)
         };
-        seen.take(&pushed, ChecksRead::Counts);
-        assert_eq!(shown(&seen, &old).checks, None);
-        // A late read of the old head.
-        seen.take(&checked(0, 1, 3), ChecksRead::Counts);
-        assert_eq!(shown(&seen, &pushed), pushed);
-        // A finished pull request, listed without them, keeps its head's.
-        let built = PullRequest {
-            checks: old.checks,
-            read: Some(Read::new("me", 4)),
-            ..pushed.clone()
-        };
-        seen.take(&built, ChecksRead::Counts);
-        let merged = PullRequest {
+        let pushed = PullRequest {
             head_oid: "b2".into(),
-            ..row(URL, PullRequestState::Merged, 5, 5)
+            ..retitled.clone()
         };
-        seen.take(&merged, ChecksRead::Verdict);
-        assert_eq!(shown(&seen, &built).checks, built.checks);
-        assert_eq!(shown(&seen, &built).state, PullRequestState::Merged);
+        let merged = row(URL, PullRequestState::Merged, 2, 2);
+        for (newest, checks, review, lines) in [
+            // Nothing of it moved but its title.
+            (&retitled, true, true, true),
+            (&pushed, false, true, false),
+            // No check is left running on a finished one.
+            (&merged, false, false, true),
+        ] {
+            let mut seen = Observations::default();
+            assert!(seen.take_row(newest));
+            let board = shown(&seen, &own);
+            assert_eq!(board.checks, own.checks.filter(|_| checks));
+            assert_eq!(board.review, own.review.filter(|_| review));
+            let inspector = seen.conversation_row(&listed).unwrap();
+            assert_eq!(
+                inspector.checks.as_slice(),
+                if checks { &detail[..] } else { &[] }
+            );
+            assert_eq!(inspector.diff.is_some(), lines);
+            assert_eq!(inspector.pull_request.unwrap(), board);
+            let mut project = sidebar();
+            assert!(seen.show_sidebar(&mut project));
+            assert_eq!(project.title, newest.title);
+            assert_eq!(project.checks == CheckStatus::Pending, checks);
+            assert!(!seen.show_sidebar(&mut project));
+        }
+        // Checks move without `updatedAt`: another's later read of the same
+        // update leaves what each surface read itself.
+        let mut seen = Observations::default();
+        seen.take_row(&own);
+        let later = PullRequest {
+            checks: None,
+            review: None,
+            read: Some(Read::new("me", 2)),
+            ..own.clone()
+        };
+        assert!(!seen.take_row(&later));
+        assert!(seen.pull_request(&own).is_none());
+        assert!(seen.conversation_row(&listed).is_none());
+        assert!(!seen.show_sidebar(&mut sidebar()));
+    }
+
+    #[test]
+    fn an_older_read_changes_nothing() {
+        let mut seen = Observations::default();
+        assert!(seen.take_row(&row(URL, PullRequestState::Open, 7, 7)));
+        // Asked for later, but of an older state, as a lagging search is.
+        assert!(!seen.take_row(&row(URL, PullRequestState::Closed, 5, 9)));
+        let own = row(URL, PullRequestState::Closed, 5, 9);
+        assert_eq!(shown(&seen, &own).state, PullRequestState::Open);
     }
 
     #[test]
     fn a_board_read_again_to_the_same_effect_is_left_as_it_is() {
         let mut seen = Observations::default();
-        let own = checked(1, 0, 1);
-        seen.take(&checked(1, 0, 2), ChecksRead::Verdict);
+        let own = row(URL, PullRequestState::Open, 1, 1);
+        seen.take_row(&row(URL, PullRequestState::Open, 1, 2));
         let board = Arc::new(Board {
             generated_at_unix_ms: 1,
             stale_after_days: 7,
@@ -761,10 +507,7 @@ mod tests {
         assert!(Arc::ptr_eq(&seen.show_board(&board, 1), &board));
         // A merge of a branch with nothing here leaves nothing to land, and
         // a pin stands.
-        seen.take(
-            &row(URL, PullRequestState::Merged, 5, 5),
-            ChecksRead::Counts,
-        );
+        seen.take_row(&row(URL, PullRequestState::Merged, 5, 5));
         let mut pinned = board.clone();
         let item = &mut Arc::make_mut(&mut pinned).items[0];
         (item.pinned, item.column) = (true, crate::work::Column::InProgress);
@@ -781,10 +524,7 @@ mod tests {
         let count = KEPT as u64 + 1;
         for number in 1..=count {
             let url = format!("https://github.com/acme/widgets/pull/{number}");
-            seen.take(
-                &row(&url, PullRequestState::Open, 1, number),
-                ChecksRead::Counts,
-            );
+            seen.take_row(&row(&url, PullRequestState::Open, 1, number));
         }
         assert!(seen.0.len() <= KEPT);
         let newest = format!("https://github.com/acme/widgets/pull/{count}");

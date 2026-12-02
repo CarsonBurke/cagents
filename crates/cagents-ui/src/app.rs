@@ -19606,7 +19606,7 @@ impl Cagents {
                 expected,
             } => {
                 self.observe_pull_requests(|seen| {
-                    seen.take_branches(archived.iter().map(ArchivedWorktreePr::seen))
+                    seen.take_listed(archived.iter().map(ArchivedWorktreePr::seen))
                 });
                 let current = self
                     .refresh_ui

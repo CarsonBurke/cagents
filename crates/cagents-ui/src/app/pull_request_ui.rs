@@ -184,7 +184,9 @@ impl Cagents {
             ..
         } = availability
         {
-            self.observe_pull_requests(|seen| seen.take_listing(*read, pull_requests));
+            self.observe_pull_requests(|seen| {
+                seen.take_listed(pull_requests.iter().map(|(found, _)| (found, *read)))
+            });
         }
         if let Some(project) = self
             .sidebar_model
