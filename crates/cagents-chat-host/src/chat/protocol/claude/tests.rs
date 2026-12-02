@@ -14801,6 +14801,10 @@ struct PausedTranscript {
 
 impl PausedTranscript {
     fn new(old: bool) -> Self {
+        Self::with_opening_blocks(old, 1)
+    }
+
+    fn with_opening_blocks(old: bool, count: usize) -> Self {
         let id = "00000000-0000-4000-8000-000000000001";
         let fixture = tempfile::tempdir().unwrap();
         let cwd = fixture.path().canonicalize().unwrap();
@@ -14819,7 +14823,7 @@ impl PausedTranscript {
             .append(true)
             .open(&transcript)
             .unwrap();
-        let block = |uuid, parent, text| {
+        let block = |uuid: &str, parent: &str, text: &str| {
             format!(
                 r#"{{"parentUuid":{},"isSidechain":false,"timestamp":"2026-12-01T10:00:00Z","message":{{"id":"reply","role":"assistant","content":[{{"type":"text","text":{}}}]}},"type":"assistant","uuid":{},"sessionId":{}}}"#,
                 json!(parent),
@@ -14828,21 +14832,25 @@ impl PausedTranscript {
                 json!(id)
             )
         };
-        let answer = block("last", "first-block", "Answer in full");
-        // The text block is complete JSON, but the outer record is still open.
-        let prefix = &answer[..answer.find("}]").unwrap() + 1];
         writeln!(
             writer,
             "{}",
             claude_line("before", None, "user", "", "Question")
         )
         .unwrap();
-        writeln!(
-            writer,
-            "{}",
-            block("first-block", "before", "Opening block")
-        )
-        .unwrap();
+        let mut parent = "before".to_owned();
+        for index in 0..count {
+            let uuid = if index == 0 {
+                "first-block".into()
+            } else {
+                format!("opening-{index}")
+            };
+            writeln!(writer, "{}", block(&uuid, &parent, "Opening block")).unwrap();
+            parent = uuid;
+        }
+        let answer = block("last", &parent, "Answer in full");
+        // The text block is complete JSON, but the outer record is still open.
+        let prefix = &answer[..answer.find("}]").unwrap() + 1];
         write!(writer, "{prefix}").unwrap();
         // Keep this writer open on the same inode and age its incomplete write.
         if old {
@@ -15001,6 +15009,63 @@ fn a_late_live_copy_of_the_saved_tail_keeps_its_block_ids_after_carrier_eviction
     assert_completed_tail(&resident.items());
 }
 
+#[test]
+fn a_live_tail_uses_its_saved_block_base_after_paging_or_offset_eviction() {
+    for cache_evicted in [false, true] {
+        let mut fixture = PausedTranscript::with_opening_blocks(true, 101);
+        let mut reader = fixture.indexed_reader();
+        let mut resident = HistoryHarness::default();
+        resident.apply_step(reader.initialize().unwrap());
+        resident.apply_step(reader.command(Command::LoadEarlier).unwrap());
+        if cache_evicted {
+            reader.message_offsets.remove(&ScopedId::new(None, "reply"));
+        }
+        let before = resident.items();
+        resident.apply_step(
+            reader
+                .receive(serde_json::from_str(&fixture.answer).unwrap())
+                .unwrap(),
+        );
+        fixture.finish();
+        resident.apply_step(reader.refresh_metadata().unwrap());
+        let items = resident.items();
+        assert_eq!(items.len(), before.len());
+        assert_eq!(items[..102], before[..102]);
+        assert_eq!(items[102].id, "reply:101");
+        assert!(
+            matches!(&items[102].content, ItemContent::Text { text, .. } if text == "Answer in full")
+        );
+    }
+}
+
+#[test]
+fn a_saved_tail_keeps_its_position_when_its_opening_anchor_was_retracted() {
+    for gap_already_shown in [false, true] {
+        let mut fixture = PausedTranscript::new(gap_already_shown);
+        let mut reader = fixture.indexed_reader();
+        let mut resident = HistoryHarness::default();
+        resident.apply_step(reader.initialize().unwrap());
+        resident.apply_step(
+            reader
+                .receive(json!({
+                    "type":"assistant", "uuid":"later", "supersedes":["first-block"],
+                    "message":{"role":"assistant","content":[{"type":"text","text":"Later output"}]}
+                }))
+                .unwrap(),
+        );
+        fixture.finish();
+        resident.apply_step(reader.refresh_metadata().unwrap());
+        let items = resident.items();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["before:0", "reply:1", "later:0"]
+        );
+    }
+}
+
 fn evict_tail_carrier(reader: &mut Claude) {
     assert!(reader.carrier_items.contains_key("last"));
     for carrier in 0..2048 {
@@ -15069,6 +15134,18 @@ fn check_busy_tail_retry(delivery: BusyTailDelivery) {
 
 #[test]
 fn a_completed_saved_tool_result_settles_its_existing_call() {
+    check_saved_tool_result(ToolStatus::Succeeded, "passed");
+}
+
+#[test]
+fn a_completed_saved_tool_result_recovers_a_stopped_call_and_its_output() {
+    check_saved_tool_result(
+        ToolStatus::Stopped,
+        "[Tool call interrupted by user] partial output",
+    );
+}
+
+fn check_saved_tool_result(status: ToolStatus, output: &str) {
     for history_only in [true, false] {
         let mut writer = tempfile::tempfile().unwrap();
         let call = claude_line("call", None, "assistant", "", "Run tests");
@@ -15085,7 +15162,7 @@ fn a_completed_saved_tool_result_settles_its_existing_call() {
             claude_line("between", Some("call"), "assistant", "", "While tests run")
         )
         .unwrap();
-        write!(writer, r#"{{"parentUuid":"between","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"test-call","content":"passed"#).unwrap();
+        write!(writer, r#"{{"parentUuid":"between","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"test-call","content":{},"#, json!(output)).unwrap();
 
         let open = |writer: &File| {
             let mut file = writer.try_clone().unwrap();
@@ -15111,15 +15188,15 @@ fn a_completed_saved_tool_result_settles_its_existing_call() {
         );
 
         writer.seek(SeekFrom::End(0)).unwrap();
-        writeln!(writer, r#""}},{{"type":"text","text":"Continue"}}]}},"type":"user","uuid":"result","sessionId":{}}}"#, json!(id)).unwrap();
+        writeln!(writer, r#""is_error":{}}},{{"type":"text","text":"Continue"}}]}},"type":"user","uuid":"result","sessionId":{}}}"#, status == ToolStatus::Stopped, json!(id)).unwrap();
         resident.apply_step(reader.refresh_metadata().unwrap());
         let mut reopened = HistoryHarness::default();
         reopened.apply_step(open(&writer).initialize().unwrap());
         let items = resident.items();
         assert_eq!(items, reopened.items());
         assert!(matches!(&items[0].content, ItemContent::Command {
-            status: ToolStatus::Succeeded, output, ..
-        } if output == "passed"));
+            status: actual, output: actual_output, ..
+        } if *actual == status && actual_output == output));
     }
 }
 

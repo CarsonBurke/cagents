@@ -152,7 +152,7 @@ type Cursor = (i64, usize);
 enum ItemOrigin {
     Live,
     History,
-    RecoveredTail,
+    RecoveredTail { settles_tools: bool },
 }
 
 /// A page request that slides the window: it keeps the half the reader is in
@@ -298,6 +298,8 @@ pub struct Store {
     /// The earlier page [`Store::fill`] asked for, if any.
     fill: Fill,
     latest_boundary: Option<LatestBoundary>,
+    /// The end of the opening history page, even if that row is retracted.
+    opening_history_end: Option<(String, i64)>,
     pub dirty: bool,
     /// Dirty identities are bounded even while the conversation is hidden.
     changed: Option<std::collections::HashSet<String>>,
@@ -675,6 +677,7 @@ impl Store {
                 room: false,
                 fill: Fill::Idle,
                 latest_boundary: None,
+                opening_history_end: None,
                 messages: None,
                 dirty: true,
                 changed: Some(Default::default()),
@@ -752,14 +755,18 @@ impl Store {
             let cached: Item = postcard::from_bytes(metadata)?;
             // Completing the pending saved record supplies an outcome for a
             // call whose status was provisional when the transcript opened.
-            let settles_tail = origin == ItemOrigin::RecoveredTail
-                && matches!(
-                    cached.content.status(),
-                    Some(ToolStatus::Running | ToolStatus::Stopped)
-                )
-                && item.content.status().is_some_and(|status| {
-                    !matches!(status, ToolStatus::Running | ToolStatus::Stopped)
-                });
+            let settles_tail = matches!(
+                origin,
+                ItemOrigin::RecoveredTail {
+                    settles_tools: true
+                }
+            ) && matches!(
+                cached.content.status(),
+                Some(ToolStatus::Running | ToolStatus::Stopped)
+            ) && item
+                .content
+                .status()
+                .is_some_and(|status| status != ToolStatus::Running);
             // Ordinary history overlap can classify only a completed
             // fallback whose outcome already matches the stored row.
             let unclassified = matches!(&cached.content, ItemContent::Tool { name, input, status, .. }
@@ -1132,17 +1139,26 @@ impl Store {
             Some(Slide::Later { from }) => remap(Some(from))?.map(|from| Slide::Later { from }),
             None => None,
         };
+        let remap_boundary = |ordinal| {
+            transaction.query_row(
+                "SELECT MAX(new) FROM ordinal_remap WHERE old<=?1",
+                [ordinal],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+        };
         let latest_boundary = match self.latest_boundary {
-            Some(LatestBoundary::After(ordinal)) => {
-                let mapped: Option<i64> = transaction.query_row(
-                    "SELECT MAX(new) FROM ordinal_remap WHERE old<=?1",
-                    [ordinal],
-                    |row| row.get(0),
-                )?;
-                Some(mapped.map_or(LatestBoundary::BeforeAll, LatestBoundary::After))
-            }
+            Some(LatestBoundary::After(ordinal)) => Some(
+                remap_boundary(ordinal)?.map_or(LatestBoundary::BeforeAll, LatestBoundary::After),
+            ),
             boundary => boundary,
         };
+        let opening_history_end = self
+            .opening_history_end
+            .as_ref()
+            .map(|(id, ordinal)| {
+                remap_boundary(*ordinal).map(|mapped| (id.clone(), mapped.unwrap_or(i64::MIN)))
+            })
+            .transpose()?;
         let provider_floor = match self.provider_floor {
             Some(ordinal) => transaction.query_row(
                 "SELECT COALESCE(MIN(CASE WHEN old>=?1 THEN new END), MAX(new)+1)
@@ -1175,6 +1191,7 @@ impl Store {
         self.pending_earlier = pending_earlier;
         self.pending_pivot = pending_pivot;
         self.latest_boundary = latest_boundary;
+        self.opening_history_end = opening_history_end;
         self.provider_floor = provider_floor;
         self.window_rank = HistoryRank::default();
         self.provider_rank = HistoryRank::default();
@@ -1195,7 +1212,7 @@ impl Store {
             if let Some(ordinal) = self.ordinal(&item.id)? {
                 // A recovered result can update a tool invoked well before
                 // the tail. New rows from that record still belong at the tail.
-                if origin != ItemOrigin::RecoveredTail {
+                if !matches!(origin, ItemOrigin::RecoveredTail { .. }) {
                     if !run.is_empty() {
                         let ordinals =
                             self.history_ordinals(Some(&item.id), after.as_deref(), run.len())?;
@@ -1243,9 +1260,27 @@ impl Store {
         for item in &mut append.items {
             self.recognize(item);
         }
-        let after = match append.after {
-            Some(id) if self.ordinal(&id)?.is_some() => Some(id),
-            _ => None,
+        let after = if let Some(id) = append.after {
+            if self.ordinal(&id)?.is_some() {
+                Some(id)
+            } else if let Some((_, ordinal)) = self
+                .opening_history_end
+                .as_ref()
+                .filter(|(opening, _)| opening == &id)
+            {
+                self.db
+                    .query_row(
+                        "SELECT id FROM items WHERE ordinal<=?1 ORDER BY ordinal DESC LIMIT 1",
+                        [ordinal],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(StoreError::from)?
+            } else {
+                None
+            }
+        } else {
+            None
         };
         // Replay can find a live row by its stable ID even if the adapter's
         // short-lived carrier cache no longer remembers having emitted it.
@@ -1255,8 +1290,10 @@ impl Store {
             .map(|item| item.id.clone())
             .chain(append.relocate)
             .collect();
-        let warnings =
-            self.merge_history(append.items, true, after.clone(), ItemOrigin::RecoveredTail)?;
+        let origin = ItemOrigin::RecoveredTail {
+            settles_tools: append.settles_tools,
+        };
+        let warnings = self.merge_history(append.items, true, after.clone(), origin)?;
         self.relocate_tail_rows(after.as_deref(), order)?;
         self.trim_wal();
         Ok(warnings)
@@ -1684,7 +1721,16 @@ impl Store {
                 let mut seen = std::collections::BTreeSet::new();
                 items.retain(|item| seen.insert(item.id.clone()));
                 let oldest = items.first().map(|item| item.id.clone());
+                let opening_end = self
+                    .opening_history_end
+                    .is_none()
+                    .then(|| items.last())
+                    .flatten()
+                    .map(|item| item.id.clone());
                 let warnings = self.merge_history(items, earlier, None, ItemOrigin::History)?;
+                if let Some(id) = opening_end {
+                    self.opening_history_end = self.ordinal(&id)?.map(|ordinal| (id, ordinal));
+                }
                 self.set_file_history_incomplete(has_earlier)?;
                 self.provider_earlier = has_earlier;
                 if let Some(oldest) = oldest {
@@ -1801,6 +1847,7 @@ impl Store {
                 self.room = false;
                 self.fill = Fill::Idle;
                 self.latest_boundary = None;
+                self.opening_history_end = None;
                 self.dirty = true;
                 out.push(Event::Reset { reason });
                 self.trim_wal();

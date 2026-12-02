@@ -3192,14 +3192,21 @@ impl Claude {
                 .map(|v| v as usize)
                 .or(recovered_base)
                 .or_else(|| self.carrier_offsets.get(carrier).copied())
-                .unwrap_or_else(|| self.message_offsets.get(&message_key).copied().unwrap_or(0));
+                .unwrap_or_else(|| {
+                    let pending = (!history && child.is_none())
+                        .then(|| self.pending_tail_base(id))
+                        .flatten();
+                    pending
+                        .max(self.message_offsets.get(&message_key).copied())
+                        .unwrap_or(0)
+                });
             // Carrier offsets age out with `carrier_order`. A message's carriers
             // arrive together, so evicting the message first seen longest ago
             // leaves any message still arriving with its offset.
             if !self.carrier_offsets.contains_key(carrier) {
                 self.carrier_offsets.insert(carrier.into(), base);
                 let mut end = base + content.len();
-                if recovered_base.is_some()
+                if (indexed.is_some() || recovered_base.is_some())
                     && let Some(current) = self.message_offsets.get(&message_key)
                 {
                     end = end.max(*current);
@@ -10223,6 +10230,8 @@ struct PendingTail {
     at: u64,
     end: u64,
     after: Option<String>,
+    /// The logical message ID and its next block at the saved boundary.
+    message: Option<(String, usize)>,
     visible: bool,
     shown: bool,
     retry_at: Option<Instant>,
@@ -10257,6 +10266,7 @@ struct Skipped {
     /// Where the record started.
     at: usize,
     uuid: Option<String>,
+    message_id: Option<String>,
     /// The record's parent, `Some(None)` when it recorded none.
     parent: Option<Option<String>>,
     logical_parent: Option<String>,
@@ -10337,7 +10347,7 @@ fn skipped_record(bytes: &[u8], at: usize, oversized: bool) -> Skipped {
                             .next_value::<Option<String>>()?
                             .is_some_and(|team| !team.is_empty());
                     }
-                    "message" => map.next_value_seed(Message(&mut record.kind))?,
+                    "message" => map.next_value_seed(Message(record))?,
                     // An attachment's or progress record's body comes before
                     // its type, and only those records have one, so a record
                     // cut inside it is known not to be a message.
@@ -10357,7 +10367,7 @@ fn skipped_record(bytes: &[u8], at: usize, oversized: bool) -> Skipped {
             Ok(())
         }
     }
-    struct Message<'a>(&'a mut Option<String>);
+    struct Message<'a>(&'a mut Skipped);
     impl<'de> serde::de::DeserializeSeed<'de> for Message<'_> {
         type Value = ();
         fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -10371,14 +10381,22 @@ fn skipped_record(bytes: &[u8], at: usize, oversized: bool) -> Skipped {
         }
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
             while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                if key == "role" {
-                    let role = map.next_value::<Option<String>>()?;
-                    // The record's own type, when it came first, decides.
-                    if self.0.is_none() {
-                        *self.0 = role;
+                match key.as_ref() {
+                    "role" => {
+                        let role = map.next_value::<Option<String>>()?;
+                        // The record's own type, when it came first, decides.
+                        if self.0.kind.is_none() {
+                            self.0.kind = role;
+                        }
                     }
-                } else {
-                    map.next_value::<serde::de::IgnoredAny>()?;
+                    "id" => {
+                        let id = map.next_value::<Option<std::borrow::Cow<'de, str>>>()?;
+                        self.0.message_id =
+                            id.filter(|id| id.len() <= 1024).map(|id| id.into_owned());
+                    }
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
                 }
             }
             Ok(())
@@ -11344,6 +11362,10 @@ impl History {
                 at: record.at as u64,
                 end,
                 after: None,
+                message: record
+                    .message_id
+                    .as_ref()
+                    .and_then(|id| Some((id.clone(), *message_offsets.get(id)?))),
                 visible,
                 shown: false,
                 retry_at: None,
@@ -11853,9 +11875,7 @@ impl History {
         if recovered_at.is_some_and(|at| at != tail.at) {
             // Claude can recover after a crash by appending a new record to
             // the broken line. The earlier record is still unreadable.
-            if tail.shown {
-                append.after = Some(tail.item().id);
-            } else if tail.visible {
+            if !tail.shown && tail.visible {
                 append.items.push(tail.item());
             }
         } else if tail.shown {
@@ -12074,13 +12094,26 @@ impl History {
 }
 
 impl Claude {
-    fn recovered_tail_base(&self, carrier: &str) -> Option<usize> {
-        let history = self.history.as_ref().filter(|history| {
+    fn history_for_session(&self) -> Option<&History> {
+        self.history.as_ref().filter(|history| {
             self.session_id
                 .as_ref()
                 .is_none_or(|id| id == &history.session_id)
-        })?;
-        let (saved, base) = history.recovered_tail.as_ref()?;
+        })
+    }
+
+    fn pending_tail_base(&self, message: &str) -> Option<usize> {
+        let (saved, base) = self
+            .history_for_session()?
+            .tail
+            .as_ref()?
+            .message
+            .as_ref()?;
+        (saved == message).then_some(*base)
+    }
+
+    fn recovered_tail_base(&self, carrier: &str) -> Option<usize> {
+        let (saved, base) = self.history_for_session()?.recovered_tail.as_ref()?;
         (saved == carrier).then_some(*base)
     }
 
@@ -12099,11 +12132,14 @@ impl Claude {
             return step;
         };
         let mut append = super::HistoryAppend {
-            after: tail.after.clone(),
+            after: tail
+                .shown
+                .then(|| tail.item().id)
+                .or_else(|| tail.after.clone()),
             items: Vec::new(),
+            settles_tools: false,
             relocate: Vec::new(),
         };
-        let gap = tail.shown.then(|| tail.item().id);
         match history.refresh_tail(self.saved_root.as_deref(), &mut step, &mut append) {
             Ok(Some(record)) => {
                 let carrier = string(&record.frame, "uuid").to_owned();
@@ -12115,13 +12151,21 @@ impl Claude {
                     // tells us where they belong, even if a new turn began
                     // before that carrier reached stdout.
                     if !self.carrier_parent.contains_key(&carrier) {
-                        append.after = gap.or(append.after);
                         append.relocate.clone_from(ids);
                     }
                     self.carrier_offsets.get(&carrier).copied().or(base)
                 } else {
+                    let settles_tools =
+                        record["message"]["content"]
+                            .as_array()
+                            .is_some_and(|blocks| {
+                                blocks
+                                    .iter()
+                                    .any(|block| string(block, "type") == "tool_result")
+                            });
                     match self.replay_history_page(&[record]) {
                         Ok(replay) => {
+                            append.settles_tools = settles_tools;
                             for event in replay.events {
                                 match event {
                                     Event::Item(item) => append.items.push(item),

@@ -421,6 +421,8 @@ pub struct Step {
 pub struct HistoryAppend {
     pub after: Option<String>,
     pub items: Vec<crate::chat::Item>,
+    /// Persisted result blocks can settle a call already present in the Store.
+    pub settles_tools: bool,
     /// Rows already supplied live by this record. Keep their cached contents.
     pub relocate: Vec<String>,
 }
