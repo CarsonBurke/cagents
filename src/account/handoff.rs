@@ -130,6 +130,9 @@ fn still_named(parent: &fs_safety::Root, name: &OsStr, expected: (u64, u64)) -> 
 /// The source transcript and its place under the alternate account's home.
 fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf), String> {
     let provider = source.launch.provider;
+    if provider == Provider::Antigravity {
+        return Err("Antigravity conversations stay in the account home that owns their history. Open the conversation on its original account.".into());
+    }
     let id = source
         .launch
         .session_id
@@ -155,9 +158,8 @@ fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf),
         Provider::Codex => crate::agent::codex_rollout(&original, id)
             .map_err(|error| format!("{error}; the conversation stays on its original account"))?,
         Provider::Omp => return Err("Omp manages its own account rotation".into()),
-        Provider::Antigravity | Provider::Muse => {
-            return Err(format!("{} manages its own logins", provider.label()));
-        }
+        Provider::Muse => return Err("Muse uses its system sign-in".into()),
+        Provider::Antigravity => unreachable!("Antigravity cannot transfer conversation history"),
     };
     let relative = path
         .strip_prefix(&original)

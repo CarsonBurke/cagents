@@ -266,6 +266,13 @@ fn interactive_recipe(launch: &LaunchRecipe, selector: Selector) -> Option<Launc
             return None;
         }
     }
+    if provider == Provider::Antigravity
+        && let Some(home) = crate::agent::antigravity::selected_home(&arguments)
+            .ok()?
+            .map(std::path::Path::to_path_buf)
+    {
+        crate::agent::antigravity::bind_home(&mut arguments, Some(&home)).ok()?;
+    }
     match selector {
         Selector::Fresh => {}
         Selector::Exact => provider.append_resume(&mut arguments, id?),

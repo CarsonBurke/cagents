@@ -3,10 +3,10 @@
 //! A conversation's launch is the terminal command that runs it, `agy` with
 //! its own options; this turns it into `agy acp` with the options that
 //! command also takes, and the session settings `agy` would have started in.
-//! Telemetry is always off, and cagents never names itself as anything else
-//! to Antigravity or its service.
+//! Telemetry is disabled for the ACP server.
 use super::{Profile, Settings, Startup};
 use crate::agent::Provider;
+use crate::agent::antigravity::{ACP_HOME_ALIAS, HOME_OPTION, selected_home};
 use crate::chat::{self, Launch};
 
 pub static PROFILE: Profile = Profile {
@@ -39,6 +39,12 @@ const CARRIED_SWITCHES: &[&str] = &["--dangerously-skip-permissions", "--sandbox
 fn launch(launch: &Launch) -> Result<Startup, String> {
     let mut settings = Settings::default();
     let mut arguments = vec!["acp".to_owned(), "--disable-telemetry".to_owned()];
+    if let Some(home) = selected_home(&launch.recipe.arguments)? {
+        arguments.extend([
+            HOME_OPTION.into(),
+            home.to_str().expect("home came from argv").into(),
+        ]);
+    }
     let mut given = launch.recipe.arguments.iter();
     while let Some(argument) = given.next() {
         let (name, inline) = argument
@@ -75,6 +81,9 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
                     "Antigravity's native chat resumes a conversation by its ID, not as the most recent one."
                         .into(),
                 );
+            }
+            HOME_OPTION | ACP_HOME_ALIAS => {
+                value()?;
             }
             _ if CARRIED_VALUES.contains(&name) => {
                 let value = value()?;
@@ -116,6 +125,36 @@ mod tests {
             },
             session_id: session.map(str::to_owned),
             draft_model: None,
+        }
+    }
+
+    #[test]
+    fn new_and_resumed_chats_pass_the_selected_home_to_acp() {
+        let id = "98608bab-5eb6-4cf5-8f9b-46019bf29df7";
+        let expected = [
+            "acp",
+            "--disable-telemetry",
+            "--gemini_dir",
+            "/homes/work account",
+        ];
+        assert_eq!(
+            launch(&launch_of(&["--gemini_dir", "/homes/work account"], None))
+                .unwrap()
+                .arguments,
+            expected,
+        );
+        for selector in ["--conversation", "--resume", "-r"] {
+            let launch = launch_of(
+                &["--gemini-dir=/homes/work account", selector, id],
+                Some(id),
+            );
+            let run = |launch: &Launch| super::launch(launch).unwrap().arguments;
+            assert_eq!(run(&launch), expected);
+            let from_terminal = Launch {
+                recipe: launch.terminal_recipe().unwrap(),
+                ..launch
+            };
+            assert_eq!(run(&from_terminal), expected);
         }
     }
 

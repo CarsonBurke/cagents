@@ -667,6 +667,11 @@ impl Launch {
                 }
             } else {
                 arguments.push(argument.clone());
+                if inline.is_none()
+                    && (self.provider.is_cwd_option(flag) || self.provider.is_value_option(flag))
+                {
+                    arguments.push(original.next()?.clone());
+                }
             }
         }
         self.provider.append_resume(&mut arguments, id.into());
