@@ -1139,35 +1139,33 @@ impl Store {
             Some(Slide::Later { from }) => remap(Some(from))?.map(|from| Slide::Later { from }),
             None => None,
         };
-        let remap_boundary = |ordinal| {
+        let latest_boundary = match self.latest_boundary {
+            Some(LatestBoundary::After(ordinal)) => {
+                let mapped: Option<i64> = transaction.query_row(
+                    "SELECT MAX(new) FROM ordinal_remap WHERE old<=?1",
+                    [ordinal],
+                    |row| row.get(0),
+                )?;
+                Some(mapped.map_or(LatestBoundary::BeforeAll, LatestBoundary::After))
+            }
+            boundary => boundary,
+        };
+        let remap_floor = |ordinal| {
             transaction.query_row(
-                "SELECT MAX(new) FROM ordinal_remap WHERE old<=?1",
+                "SELECT COALESCE(MIN(CASE WHEN old>=?1 THEN new END), MAX(new)+1)
+                 FROM ordinal_remap",
                 [ordinal],
                 |row| row.get::<_, Option<i64>>(0),
             )
-        };
-        let latest_boundary = match self.latest_boundary {
-            Some(LatestBoundary::After(ordinal)) => Some(
-                remap_boundary(ordinal)?.map_or(LatestBoundary::BeforeAll, LatestBoundary::After),
-            ),
-            boundary => boundary,
         };
         let opening_history_end = self
             .opening_history_end
             .as_ref()
             .map(|(id, ordinal)| {
-                remap_boundary(*ordinal).map(|mapped| (id.clone(), mapped.unwrap_or(i64::MIN)))
+                remap_floor(*ordinal).map(|mapped| (id.clone(), mapped.unwrap_or(i64::MIN)))
             })
             .transpose()?;
-        let provider_floor = match self.provider_floor {
-            Some(ordinal) => transaction.query_row(
-                "SELECT COALESCE(MIN(CASE WHEN old>=?1 THEN new END), MAX(new)+1)
-                 FROM ordinal_remap",
-                [ordinal],
-                |row| row.get(0),
-            )?,
-            None => None,
-        };
+        let provider_floor = self.provider_floor.map(remap_floor).transpose()?.flatten();
         transaction.execute_batch("UPDATE items SET ordinal=(SELECT temporary FROM ordinal_remap WHERE old=items.ordinal);
             UPDATE items SET ordinal=(SELECT new FROM ordinal_remap WHERE temporary=items.ordinal);
             UPDATE file_edits SET ordinal=(SELECT new FROM ordinal_remap WHERE old=file_edits.ordinal) WHERE source='';
@@ -1268,9 +1266,10 @@ impl Store {
                 .as_ref()
                 .filter(|(opening, _)| opening == &id)
             {
+                // A live row can reuse the deleted anchor's ordinal.
                 self.db
                     .query_row(
-                        "SELECT id FROM items WHERE ordinal<=?1 ORDER BY ordinal DESC LIMIT 1",
+                        "SELECT id FROM items WHERE ordinal<?1 ORDER BY ordinal DESC LIMIT 1",
                         [ordinal],
                         |row| row.get(0),
                     )

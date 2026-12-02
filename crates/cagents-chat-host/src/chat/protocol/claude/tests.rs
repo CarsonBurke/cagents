@@ -15061,7 +15061,8 @@ fn a_saved_tail_keeps_its_position_when_its_opening_anchor_was_retracted() {
                 .iter()
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
-            ["before:0", "reply:1", "later:0"]
+            ["before:0", "reply:1", "later:0"],
+            "gap was shown before recovery: {gap_already_shown}",
         );
     }
 }
