@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     io,
+    ops::Bound::{Included, Unbounded},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
@@ -13,7 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{
+    Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    event::{ModifyKind, RemoveKind},
+};
 
 use crate::{
     model::{ProjectId, WorktreeId},
@@ -440,6 +444,9 @@ pub struct Project {
     pub id: ProjectId,
     pub common_dir: PathBuf,
     pub worktrees: Vec<Worktree>,
+    /// Git still lists these checkouts. Keep detecting their return while
+    /// the owner leaves them out of status reads and displayed rows.
+    unavailable_checkouts: BTreeMap<PathBuf, Option<(u64, u64)>>,
     administration: Option<LinkedAdministration>,
     /// An owner that discarded its status asks for a new baseline even when
     /// removal and re-addition of its watch plan coalesce.
@@ -453,6 +460,19 @@ impl Project {
     /// Identifies the owner's status baseline independently of its watch paths.
     pub fn set_baseline_generation(&mut self, generation: u64) {
         self.baseline_generation = generation;
+    }
+
+    pub fn with_unavailable_checkouts(mut self, paths: BTreeSet<PathBuf>) -> Self {
+        // A directory can return before its Git marker. That changes which
+        // watch can see the marker arrive, even while the row stays hidden.
+        self.unavailable_checkouts = paths
+            .into_iter()
+            .map(|path| {
+                let identity = directory_identity(&path).ok().flatten();
+                (path, identity)
+            })
+            .collect();
+        self
     }
 
     /// The watch plan for `records`, re-reading only what may have moved: a
@@ -646,6 +666,7 @@ impl Project {
             id,
             common_dir,
             worktrees,
+            unavailable_checkouts: BTreeMap::new(),
             administration,
             baseline_generation: previous.map_or(0, |project| project.baseline_generation),
             polling,
@@ -657,9 +678,11 @@ impl Project {
     /// handful per worktree, so they are registered ahead of any content.
     fn metadata_paths(&self) -> BTreeMap<PathBuf, RecursiveMode> {
         let mut paths = BTreeMap::from([(self.common_dir.clone(), RecursiveMode::NonRecursive)]);
-        if let Some(parent) = self.common_dir.parent() {
-            paths.insert(parent.to_owned(), RecursiveMode::NonRecursive);
-        }
+        paths.extend(
+            self.recovery_anchors()
+                .chain(self.unavailable_checkouts.keys().map(PathBuf::as_path))
+                .map(|path| (path.to_owned(), RecursiveMode::NonRecursive)),
+        );
         paths.insert(self.common_dir.join("refs"), RecursiveMode::Recursive);
         paths.insert(
             self.common_dir.join("worktrees"),
@@ -676,9 +699,6 @@ impl Project {
             paths.insert(reftable, RecursiveMode::NonRecursive);
         }
         for worktree in &self.worktrees {
-            if let Some(parent) = worktree.root.parent() {
-                paths.insert(parent.to_owned(), RecursiveMode::NonRecursive);
-            }
             paths.insert(worktree.git_dir.clone(), RecursiveMode::NonRecursive);
             for &name in worktree.metadata.directories.keys() {
                 let mode = if name == "reftable" {
@@ -690,6 +710,18 @@ impl Project {
             }
         }
         paths
+    }
+
+    fn recovery_anchors(&self) -> impl Iterator<Item = &Path> {
+        self.common_dir
+            .parent()
+            .into_iter()
+            .chain(self.worktrees.iter().filter_map(|tree| tree.root.parent()))
+            .chain(
+                self.unavailable_checkouts
+                    .keys()
+                    .filter_map(|root| root.parent()),
+            )
     }
 
     fn catch_up_administrative_watches(
@@ -752,6 +784,15 @@ impl Project {
         }
         let mut change = Change::default();
         for path in &event.paths {
+            if self.unavailable_checkouts.contains_key(path)
+                || path.file_name() == Some(OsStr::new(".git"))
+                    && path
+                        .parent()
+                        .is_some_and(|parent| self.unavailable_checkouts.contains_key(parent))
+            {
+                change.topology = true;
+                change.membership = true;
+            }
             if path == &self.common_dir {
                 change.topology = true;
                 change.membership = true;
@@ -1007,9 +1048,54 @@ struct Pending {
     // Only desired recursive roots are retained, never an unbounded list of
     // failed descendants. A quota error no recursive root accounts for leaves
     // coverage unknown until the next registration rearms every watch.
-    recursive: BTreeMap<PathBuf, BTreeSet<ProjectId>>,
+    watches: WatchOwners,
     quota_rearm: BTreeSet<PathBuf>,
     quota_unknown: BTreeSet<ProjectId>,
+    retired: BTreeSet<PathBuf>,
+}
+
+type OwnersByPath = BTreeMap<PathBuf, BTreeSet<ProjectId>>;
+
+#[derive(Default)]
+struct WatchOwners {
+    paths: Arc<OwnersByPath>,
+    recursive: BTreeSet<PathBuf>,
+    /// Directory claims supplied by a surviving recursive registration.
+    covered: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl WatchOwners {
+    fn new(
+        desired: &BTreeMap<PathBuf, RecursiveMode>,
+        paths: Arc<OwnersByPath>,
+        covered: BTreeMap<PathBuf, PathBuf>,
+    ) -> Self {
+        let recursive = desired
+            .iter()
+            .filter(|(_, mode)| **mode == RecursiveMode::Recursive)
+            .map(|(path, _)| path.clone())
+            .collect();
+        Self {
+            paths,
+            recursive,
+            covered,
+        }
+    }
+
+    fn invalidated_by<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a PathBuf> + 'a {
+        let bound = (Included(path), Unbounded);
+        let direct = self
+            .paths
+            .range::<Path, _>(bound)
+            .take_while(move |(watch, _)| watch.starts_with(path))
+            .map(|(watch, _)| watch);
+        let covered = self
+            .covered
+            .range::<Path, _>(bound)
+            .take_while(move |(claim, _)| claim.starts_with(path))
+            .map(|(_, watch)| watch);
+        direct.chain(covered)
+    }
 }
 
 #[derive(Default)]
@@ -1019,36 +1105,74 @@ struct Configuration {
 }
 
 impl Pending {
-    fn replace_projects(
-        &mut self,
-        projects: &BTreeMap<ProjectId, Arc<Project>>,
-    ) -> BTreeMap<ProjectId, Arc<Project>> {
-        self.changes.retain(|id, _| projects.contains_key(id));
-        self.watched_files.retain(|id, _| projects.contains_key(id));
-        self.roots.clear();
+    fn project_roots(projects: &BTreeMap<ProjectId, Arc<Project>>) -> OwnersByPath {
+        let mut roots = OwnersByPath::new();
         for (&id, project) in projects {
-            self.roots
+            roots
                 .entry(project.common_dir.clone())
                 .or_default()
                 .insert(id);
+            for path in project.unavailable_checkouts.keys() {
+                roots.entry(path.clone()).or_default().insert(id);
+            }
             for worktree in &project.worktrees {
-                self.roots
-                    .entry(worktree.root.clone())
-                    .or_default()
-                    .insert(id);
+                roots.entry(worktree.root.clone()).or_default().insert(id);
                 // Git can resolve a linked worktree's administrative directory
                 // outside both roots. Its direct watch reports that path.
                 if !worktree.git_dir.starts_with(&project.common_dir)
                     && !worktree.git_dir.starts_with(&worktree.root)
                 {
-                    self.roots
+                    roots
                         .entry(worktree.git_dir.clone())
                         .or_default()
                         .insert(id);
                 }
             }
         }
-        std::mem::replace(&mut self.projects, projects.clone())
+        roots
+    }
+
+    fn replace_projects(
+        &mut self,
+        projects: BTreeMap<ProjectId, Arc<Project>>,
+        roots: OwnersByPath,
+    ) -> (BTreeMap<ProjectId, Arc<Project>>, OwnersByPath) {
+        self.changes.retain(|id, _| projects.contains_key(id));
+        self.watched_files.retain(|id, _| projects.contains_key(id));
+        (
+            std::mem::replace(&mut self.projects, projects),
+            std::mem::replace(&mut self.roots, roots),
+        )
+    }
+
+    fn retire_watches(&mut self, event: &Event) -> bool {
+        if !matches!(
+            event.kind,
+            EventKind::Remove(RemoveKind::Any | RemoveKind::Folder | RemoveKind::Other)
+                | EventKind::Modify(ModifyKind::Name(_))
+        ) {
+            return false;
+        }
+        let mut affected = BTreeSet::new();
+        for path in &event.paths {
+            for watch in self.watches.invalidated_by(path) {
+                if self.retired.insert(watch.clone()) {
+                    affected.extend(self.watches.paths[watch].iter().copied());
+                }
+            }
+        }
+        let mut changed = false;
+        for id in affected {
+            if self.projects.contains_key(&id) {
+                let mut change =
+                    Change::recovering(self.watched_files.get(&id).cloned().unwrap_or_default());
+                change.coverage = Some(false);
+                change.recoverable = true;
+                self.changes.entry(id).or_default().merge(change);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn event(&mut self, event: notify::Result<Event>) -> bool {
@@ -1062,13 +1186,14 @@ impl Pending {
                 // have skipped descendants without appearing in error.paths.
                 // Recheck those roots too, preserving nonrecursive watches.
                 if self.quota_rearm.is_empty() {
-                    self.quota_rearm.extend(self.recursive.keys().cloned());
+                    self.quota_rearm
+                        .extend(self.watches.recursive.iter().cloned());
                 }
                 let mut unknown = error.paths.is_empty();
                 for path in &error.paths {
                     if !path
                         .ancestors()
-                        .any(|root| self.recursive.contains_key(root))
+                        .any(|root| self.watches.recursive.contains(root))
                     {
                         unknown = true;
                     }
@@ -1080,6 +1205,7 @@ impl Pending {
                 self.faulted = true;
             }
         }
+        let mut changed = event.as_ref().is_ok_and(|event| self.retire_watches(event));
         let affected = match &event {
             Ok(event) if !event.need_rescan() => event
                 .paths
@@ -1091,7 +1217,6 @@ impl Pending {
                 .collect::<BTreeSet<_>>(),
             _ => self.projects.keys().copied().collect(),
         };
-        let mut changed = false;
         for id in affected {
             let Some(project) = self.projects.get(&id) else {
                 continue;
@@ -1118,26 +1243,23 @@ impl Pending {
         changed
     }
 
-    fn rearm(
-        &mut self,
-        desired: &BTreeMap<PathBuf, RecursiveMode>,
-        owners: &BTreeMap<PathBuf, BTreeSet<ProjectId>>,
-    ) -> Rearm {
-        self.recursive = desired
-            .iter()
-            .filter(|(_, mode)| **mode == RecursiveMode::Recursive)
-            .map(|(path, _)| (path.clone(), owners.get(path).cloned().unwrap_or_default()))
-            .collect();
+    fn rearm(&mut self, watches: WatchOwners) -> (Rearm, WatchOwners) {
+        let old = std::mem::replace(&mut self.watches, watches);
         self.quota_rearm
-            .retain(|path| self.recursive.contains_key(path));
+            .retain(|path| self.watches.recursive.contains(path));
         // Which watches an unattributed quota error cost is unknown, so the
         // next registration rebuilds them all, metadata first, rather than
         // leaving every project polled until it is closed.
         let unknown = !std::mem::take(&mut self.quota_unknown).is_empty();
-        Rearm {
-            all: std::mem::take(&mut self.faulted) || unknown,
-            recursive: std::mem::take(&mut self.quota_rearm),
-        }
+        let mut paths = std::mem::take(&mut self.retired);
+        paths.append(&mut self.quota_rearm);
+        (
+            Rearm {
+                all: std::mem::take(&mut self.faulted) || unknown,
+                paths,
+            },
+            old,
+        )
     }
 
     fn retain_failures(&self, failures: &mut BTreeMap<ProjectId, String>) {
@@ -1153,13 +1275,21 @@ impl Pending {
         for id in self
             .quota_rearm
             .iter()
-            .filter_map(|root| self.recursive.get(root))
+            .filter_map(|root| self.watches.paths.get(root))
             .flatten()
         {
             failures.insert(
                 *id,
                 "file watch limit reached; recursive rearm required".into(),
             );
+        }
+        for id in self
+            .retired
+            .iter()
+            .filter_map(|path| self.watches.paths.get(path))
+            .flatten()
+        {
+            failures.insert(*id, "watched directory changed during registration".into());
         }
         if self.faulted {
             for &id in self.projects.keys() {
@@ -1172,7 +1302,7 @@ impl Pending {
 #[derive(Default)]
 struct Rearm {
     all: bool,
-    recursive: BTreeSet<PathBuf>,
+    paths: BTreeSet<PathBuf>,
 }
 
 struct RegisteredPath {
@@ -1187,9 +1317,11 @@ struct RegisteredPath {
 struct Registrations {
     desired: BTreeMap<PathBuf, RecursiveMode>,
     metadata: BTreeSet<PathBuf>,
-    owners: BTreeMap<PathBuf, BTreeSet<ProjectId>>,
+    owners: OwnersByPath,
     /// Projects whose metadata is not covered: their owner must poll them.
     failures: BTreeMap<ProjectId, String>,
+    /// An absent directory whose return cannot be seen by a surviving watch.
+    missing_anchors: BTreeSet<ProjectId>,
     /// Projects whose metadata is covered but whose wanted file watches are
     /// not all in place, with why.
     content_failures: BTreeMap<ProjectId, String>,
@@ -1227,17 +1359,26 @@ impl Registrations {
     ) -> Self {
         let mut registrations = Self::default();
         let mut checks = limit;
+        let mut absent_metadata = Vec::new();
         for (&id, project) in projects {
             if let Some(reason) = &project.polling {
                 registrations.failures.insert(id, reason.clone());
             }
+            let anchors = project.recovery_anchors().collect::<BTreeSet<_>>();
             for (path, mode) in project.metadata_paths() {
                 match registrations.claim(id, path.clone(), mode, limit, &mut checks, &mut inspect)
                 {
                     Claim::Watched => {
                         registrations.metadata.insert(path);
                     }
-                    Claim::Absent => {}
+                    Claim::Absent => {
+                        // The return of a parent outside the project roots
+                        // does not route a topology event to this project.
+                        if anchors.contains(path.as_path()) {
+                            registrations.missing_anchors.insert(id);
+                        }
+                        absent_metadata.push((id, path));
+                    }
                     Claim::Unreadable(error) => {
                         registrations.failures.insert(id, error);
                     }
@@ -1303,7 +1444,63 @@ impl Registrations {
                 }
             }
         }
+        let absent_paths = absent_metadata
+            .iter()
+            .map(|(_, path)| path.as_path())
+            .collect::<BTreeSet<_>>();
+        for (id, path) in &absent_metadata {
+            // Optional directories such as refs and rebase state can appear
+            // under a live parent watch. An arbitrary recursive ancestor
+            // might only report the return of an intermediate directory
+            // outside this project's event routes. Require a claimed parent
+            // of the first missing component before dropping polling.
+            let parent = path
+                .ancestors()
+                .skip(1)
+                .find(|ancestor| !absent_paths.contains(ancestor));
+            let recovery = parent.filter(|parent| registrations.desired.contains_key(*parent));
+            if let Some(recovery) = recovery {
+                registrations
+                    .owners
+                    .entry(recovery.to_owned())
+                    .or_default()
+                    .insert(*id);
+                registrations.metadata.insert(recovery.to_owned());
+            } else {
+                registrations.missing_anchors.insert(*id);
+            }
+        }
         registrations
+    }
+
+    fn combine_overlapping_watches(&mut self) -> BTreeMap<PathBuf, PathBuf> {
+        // Choose the outermost recursive root, which is the one that actually
+        // survives pruning. Its priority and recovery include every owner
+        // whose own registration is replaced by that watch.
+        let overlaps = self
+            .desired
+            .keys()
+            .filter_map(|path| {
+                let root = path
+                    .ancestors()
+                    .skip(1)
+                    .filter(|ancestor| {
+                        self.desired.get(*ancestor) == Some(&RecursiveMode::Recursive)
+                    })
+                    .last()?;
+                Some((path.clone(), root.to_owned()))
+            })
+            .collect::<BTreeMap<_, _>>();
+        for (path, root) in &overlaps {
+            self.desired.remove(path);
+            if self.metadata.remove(path) {
+                self.metadata.insert(root.clone());
+            }
+            if let Some(owners) = self.owners.remove(path) {
+                self.owners.entry(root.clone()).or_default().extend(owners);
+            }
+        }
+        overlaps
     }
 
     fn unwatched(&mut self, project: ProjectId, worktree: WorktreeId) {
@@ -1497,43 +1694,39 @@ impl Monitor {
                     if watcher.is_err() {
                         watcher = create_watcher();
                     }
-                    let old = state
+                    let roots = Pending::project_roots(&projects);
+                    let new_projects = projects.clone();
+                    let (old, old_roots) = state
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .replace_projects(&projects);
+                        .replace_projects(new_projects, roots);
+                    drop(old_roots);
+                    let mut registrations = Registrations::within(&projects, MAX_DIRECTORIES);
+                    let covered = registrations.combine_overlapping_watches();
                     let Registrations {
-                        mut desired,
+                        desired,
                         metadata,
                         owners,
                         mut failures,
+                        missing_anchors,
                         mut content_failures,
                         mut unwatched,
-                    } = Registrations::within(&projects, MAX_DIRECTORIES);
+                    } = registrations;
                     // The plan's own refusals: registering it again cannot
                     // cover these projects.
-                    let planned = failures
-                        .keys()
-                        .chain(content_failures.keys())
-                        .copied()
-                        .collect::<BTreeSet<_>>();
-                    // A recursive metadata watch already owns its descendants.
-                    // Avoid overlapping registrations, whose removal can also
-                    // remove a descendant's native watch on some backends.
-                    let recursive = desired
-                        .iter()
-                        .filter(|(_, mode)| **mode == RecursiveMode::Recursive)
-                        .map(|(path, _)| path.clone())
-                        .collect::<BTreeSet<_>>();
-                    desired.retain(|path, _| {
-                        !path
-                            .ancestors()
-                            .skip(1)
-                            .any(|ancestor| recursive.contains(ancestor))
-                    });
-                    let rearm = state
+                    let planned_metadata = failures.keys().copied().collect::<BTreeSet<_>>();
+                    let planned_content = content_failures.keys().copied().collect::<BTreeSet<_>>();
+                    let owners = Arc::new(owners);
+                    let watches = WatchOwners::new(&desired, owners.clone(), covered);
+                    let (rearm, old_watches) = state
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .rearm(&desired, &owners);
+                        .rearm(watches);
+                    for id in missing_anchors {
+                        failures
+                            .entry(id)
+                            .or_insert_with(|| "a Git watch recovery directory is missing".into());
+                    }
                     match &mut watcher {
                         Ok(watcher) => reconcile(
                             watcher,
@@ -1549,13 +1742,25 @@ impl Monitor {
                             failures.extend(projects.keys().map(|id| (*id, error.to_string())));
                         }
                     }
-                    let rearmed_metadata = rearm
-                        .recursive
+                    let acquired_recursive = registered
                         .iter()
-                        .filter_map(|path| owners.get(path))
+                        .filter(|(_, watch)| {
+                            watch.acquired && watch.mode == RecursiveMode::Recursive
+                        })
+                        .map(|(path, _)| path);
+                    let rearmed_projects = rearm
+                        .paths
+                        .iter()
+                        // Adding an outer registration removes its former
+                        // direct child watches before native acquisition.
+                        // Catch up each owner that could have missed that gap.
+                        .chain(acquired_recursive)
+                        .flat_map(|path| [owners.get(path), old_watches.paths.get(path)])
+                        .flatten()
                         .flatten()
                         .copied()
                         .collect::<BTreeSet<_>>();
+                    drop(old_watches);
                     let mut watched_files = projects
                         .iter()
                         .map(|(&id, project)| {
@@ -1599,7 +1804,7 @@ impl Monitor {
                         let recovering = before.is_none()
                             || restoring_metadata
                             || rearm.all
-                            || rearmed_metadata.contains(&id);
+                            || rearmed_projects.contains(&id);
                         let mut change = reads_after_registration(
                             project,
                             before,
@@ -1607,6 +1812,14 @@ impl Monitor {
                             &now_unwatched,
                             &acquired,
                         );
+                        if before.is_some_and(|old| {
+                            old.unavailable_checkouts != project.unavailable_checkouts
+                        }) {
+                            // A checkout can return before its recovery
+                            // paths join the event index, even if the
+                            // recovery watch itself was already installed.
+                            change.topology = true;
+                        }
                         if recovering {
                             // The listing and bookkeeping could have moved
                             // before these watches were installed.
@@ -1618,7 +1831,11 @@ impl Monitor {
                         // Acknowledge coverage even when the paths did not change:
                         // this settles fallback after a successful retry.
                         change.coverage = Some(coverage);
-                        change.recoverable = !coverage && !planned.contains(&id);
+                        change.recoverable = if metadata_covered {
+                            !coverage && !planned_content.contains(&id)
+                        } else {
+                            !planned_metadata.contains(&id)
+                        };
                         change.error = failures
                             .remove(&id)
                             .or_else(|| content_failures.remove(&id));
@@ -1688,7 +1905,7 @@ fn reconcile(
     }
     registered.retain(|path, watch| {
         if !rearm.all
-            && !rearm.recursive.contains(path)
+            && !rearm.paths.contains(path)
             && desired.get(path) == Some(&watch.mode)
             && std::fs::symlink_metadata(path)
                 .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == watch.identity)
@@ -2031,6 +2248,7 @@ mod tests {
                     polling: None,
                 },
             ],
+            unavailable_checkouts: BTreeMap::new(),
         }
     }
 
@@ -2898,7 +3116,9 @@ mod tests {
         let event = modified(linked.git_dir.join("locked"));
         let id = project.id;
         let mut pending = Pending::default();
-        pending.replace_projects(&BTreeMap::from([(id, Arc::new(project))]));
+        let projects = BTreeMap::from([(id, Arc::new(project))]);
+        let roots = Pending::project_roots(&projects);
+        pending.replace_projects(projects, roots);
 
         assert!(pending.event(Ok(event)));
         let change = &pending.changes[&id];
@@ -2910,13 +3130,15 @@ mod tests {
     fn bursts_coalesce_and_closing_a_project_removes_its_routing() {
         let project = project(Path::new("/repo"));
         let mut pending = Pending::default();
-        pending.replace_projects(&BTreeMap::from([(project.id, Arc::new(project.clone()))]));
+        let projects = BTreeMap::from([(project.id, Arc::new(project.clone()))]);
+        let roots = Pending::project_roots(&projects);
+        pending.replace_projects(projects, roots);
         for _ in 0..10_000 {
             pending.event(Ok(modified(project.worktrees[0].root.join("src/main.rs"))));
         }
         assert_eq!(pending.changes.len(), 1);
         assert_eq!(pending.changes[&project.id].worktrees.len(), 1);
-        pending.replace_projects(&BTreeMap::new());
+        pending.replace_projects(BTreeMap::new(), OwnersByPath::new());
         pending.event(Ok(modified(project.worktrees[0].root.join("src/main.rs"))));
         assert!(pending.changes.is_empty());
     }
@@ -3586,7 +3808,12 @@ mod tests {
         metadata: &BTreeSet<PathBuf>,
         owners: &BTreeMap<PathBuf, BTreeSet<ProjectId>>,
     ) -> BTreeMap<ProjectId, String> {
-        let rearm = pending.rearm(desired, owners);
+        let watches = WatchOwners::new(
+            desired,
+            Arc::new(owners.clone()),
+            std::mem::take(&mut pending.watches.covered),
+        );
+        let (rearm, _) = pending.rearm(watches);
         let mut failures = BTreeMap::new();
         let mut unadmitted = std::mem::take(&mut watcher.unadmitted);
         reconcile(
@@ -3602,6 +3829,213 @@ mod tests {
         watcher.unadmitted = unadmitted;
         pending.retain_failures(&mut failures);
         failures
+    }
+
+    #[test]
+    fn directory_lifetime_events_rearm_the_same_identity_for_all_recursive_owners() {
+        let directory = tempfile::tempdir().unwrap();
+        let outer = directory.path().join("outer");
+        let inner = outer.join("nested");
+        let metadata = inner.join("project.git");
+        let unrelated = directory.path().join("unrelated");
+        for path in [&metadata, &unrelated] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let projects = [(); 4].map(|_| {
+            let project = Arc::new(project(directory.path()));
+            (project.id, project)
+        });
+        let [(a, _), (b, _), (c, _), (d, _)] = &projects;
+        let [a, b, c, d] = [*a, *b, *c, *d];
+        let mut registrations = Registrations {
+            desired: BTreeMap::from([
+                (outer.clone(), RecursiveMode::Recursive),
+                (inner.clone(), RecursiveMode::Recursive),
+                (metadata.clone(), RecursiveMode::NonRecursive),
+                (unrelated.clone(), RecursiveMode::NonRecursive),
+            ]),
+            metadata: BTreeSet::from([metadata.clone(), unrelated.clone()]),
+            owners: BTreeMap::from([
+                (outer.clone(), BTreeSet::from([a])),
+                (inner.clone(), BTreeSet::from([b])),
+                (metadata, BTreeSet::from([c])),
+                (unrelated.clone(), BTreeSet::from([d])),
+            ]),
+            ..Registrations::default()
+        };
+        let covered = registrations.combine_overlapping_watches();
+        let Registrations {
+            desired,
+            metadata,
+            owners,
+            ..
+        } = registrations;
+        assert_eq!(owners[&outer], BTreeSet::from([a, b, c]));
+        assert_eq!(metadata, BTreeSet::from([outer.clone(), unrelated.clone()]));
+
+        let mut pending = Pending {
+            projects: projects.into_iter().collect(),
+            ..Pending::default()
+        };
+        pending.watches.covered = covered;
+        let mut watcher = LimitedWatcher {
+            capacity: 4,
+            ..LimitedWatcher::default()
+        };
+        let mut registered = BTreeMap::new();
+        let first = registered_transition(
+            &mut pending,
+            &mut watcher,
+            &mut registered,
+            &desired,
+            &metadata,
+            &owners,
+        );
+        assert!(first.is_empty());
+        let identity = registered[&outer].identity;
+
+        // No directory identity changes in the injected backend. An ordinary
+        // file rename must not rearm the enclosing recursive registration.
+        let rename = EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both));
+        pending.event(Ok(Event::new(rename)
+            .add_path(outer.join(".save"))
+            .add_path(outer.join("file"))));
+        assert!(pending.retired.is_empty());
+        let retire = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(inner);
+        assert!(pending.event(Ok(retire.clone())));
+        assert_eq!(pending.retired, BTreeSet::from([outer.clone()]));
+        for id in [a, b, c] {
+            let change = &pending.changes[&id];
+            assert_eq!(change.coverage, Some(false));
+            assert!(change.recoverable && change.topology && change.membership);
+        }
+        assert!(!pending.changes.contains_key(&d));
+
+        watcher.fail.insert(outer.clone());
+        watcher.attempts.clear();
+        let failure = registered_transition(
+            &mut pending,
+            &mut watcher,
+            &mut registered,
+            &desired,
+            &metadata,
+            &owners,
+        );
+        assert_eq!(
+            failure.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([a, b, c])
+        );
+        assert_eq!(watcher.attempts, [outer.clone()]);
+        assert!(registered.contains_key(&unrelated));
+
+        watcher.fail.clear();
+        let retry = registered_transition(
+            &mut pending,
+            &mut watcher,
+            &mut registered,
+            &desired,
+            &metadata,
+            &owners,
+        );
+        assert!(retry.is_empty());
+        assert_eq!(registered[&outer].identity, identity);
+        assert!(registered[&outer].acquired);
+        // A lifetime event received while the new native registration was
+        // in flight must defeat its healthy acknowledgement.
+        assert!(pending.event(Ok(retire)));
+        let mut failures = BTreeMap::new();
+        pending.retain_failures(&mut failures);
+        assert_eq!(
+            failures.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([a, b, c])
+        );
+    }
+
+    #[test]
+    fn missing_recovery_anchors_leave_metadata_polled_until_they_return() {
+        let directory = tempfile::tempdir().unwrap();
+        let removed = directory.path().join("removed");
+        let mut neighbor = project(directory.path());
+        neighbor.worktrees.truncate(1);
+        std::fs::create_dir_all(&neighbor.common_dir).unwrap();
+        let mut project = project(&removed);
+        project.worktrees.truncate(1);
+        let id = project.id;
+        let common = project.common_dir.clone();
+        let projects = BTreeMap::from([(id, Arc::new(project)), (neighbor.id, Arc::new(neighbor))]);
+        let absent = Registrations::within(&projects, MAX_DIRECTORIES);
+        assert_eq!(
+            absent.desired[directory.path()],
+            RecursiveMode::NonRecursive
+        );
+        assert_eq!(absent.missing_anchors, BTreeSet::from([id]));
+        std::fs::create_dir_all(&common).unwrap();
+        let restored = Registrations::within(&projects, MAX_DIRECTORIES);
+        assert!(restored.missing_anchors.is_empty());
+        assert!(restored.desired.contains_key(&common));
+    }
+
+    #[test]
+    fn acquired_recursive_coverage_catches_up_the_owner_of_replaced_watches() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut outer = project(&directory.path().join("outer"));
+        outer.worktrees.truncate(1);
+        let refs = outer.common_dir.join("refs");
+        let mut nested = project(&directory.path().join("nested"));
+        nested.worktrees.truncate(1);
+        nested.common_dir = refs.join("group/remote.git");
+        nested.worktrees[0].git_dir = nested.common_dir.clone();
+        for path in [&nested.common_dir, &nested.worktrees[0].root, &refs] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let id = nested.id;
+        let nested = Arc::new(nested);
+        let (wake, changed) = mpsc::sync_channel(1);
+        let monitor = Monitor::with_watcher(
+            move || {
+                let _ = wake.try_send(());
+            },
+            |_| {
+                Ok(LimitedWatcher {
+                    capacity: 32,
+                    ..LimitedWatcher::default()
+                })
+            },
+        )
+        .unwrap();
+        let next = || {
+            changed.recv_timeout(Duration::from_secs(5)).unwrap();
+            monitor.drain().remove(&id).unwrap()
+        };
+        monitor.configure(vec![nested.clone()]);
+        assert_eq!(next().coverage, Some(true));
+        monitor.configure(vec![Arc::new(outer), nested]);
+        let catch_up = next();
+        assert_eq!(catch_up.coverage, Some(true));
+        assert!(catch_up.references && catch_up.rescan && catch_up.topology);
+    }
+
+    #[test]
+    fn recursive_ancestor_cannot_hide_an_unobserved_metadata_return() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut outer = project(&directory.path().join("outer"));
+        outer.worktrees.truncate(1);
+        let refs = outer.common_dir.join("refs");
+        let mut nested = project(&directory.path().join("nested"));
+        nested.worktrees.truncate(1);
+        nested.worktrees[0].git_dir = refs.join("group/private");
+        for path in [&nested.common_dir, &refs] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let id = nested.id;
+        let private = nested.worktrees[0].git_dir.clone();
+        let projects = BTreeMap::from([(outer.id, Arc::new(outer)), (id, Arc::new(nested))]);
+        let absent = Registrations::within(&projects, MAX_DIRECTORIES);
+        assert_eq!(absent.desired[&refs], RecursiveMode::Recursive);
+        assert_eq!(absent.missing_anchors, BTreeSet::from([id]));
+        std::fs::create_dir_all(private).unwrap();
+        let restored = Registrations::within(&projects, MAX_DIRECTORIES);
+        assert!(restored.missing_anchors.is_empty());
     }
 
     #[test]
@@ -3905,7 +4339,11 @@ mod tests {
         // actually be admitted again before reporting it healthy.
         assert!(watcher.active.contains_key(&content));
         watcher.fail.clear();
-        let rearm = pending.rearm(&desired, &owners);
+        let (rearm, _) = pending.rearm(WatchOwners::new(
+            &desired,
+            Arc::new(owners.clone()),
+            BTreeMap::new(),
+        ));
         let mut failures = BTreeMap::new();
         reconcile(
             &mut watcher,
@@ -3953,7 +4391,7 @@ mod tests {
             )
             .is_empty()
         );
-        assert!(pending.quota_rearm.is_empty() && !pending.recursive.contains_key(&refs));
+        assert!(pending.quota_rearm.is_empty() && !pending.watches.recursive.contains(&refs));
         assert!(
             !registered.contains_key(&refs),
             "removed topology retires its fault and watch"
@@ -4090,7 +4528,11 @@ mod tests {
         ] {
             // An unattributed fault arriving while registration runs without
             // the Pending lock keeps that pass from claiming coverage.
-            let rearm = pending.rearm(&desired, &owners);
+            let (rearm, _) = pending.rearm(WatchOwners::new(
+                &desired,
+                Arc::new(owners.clone()),
+                BTreeMap::new(),
+            ));
             let mut failures = BTreeMap::new();
             reconcile(
                 &mut watcher,

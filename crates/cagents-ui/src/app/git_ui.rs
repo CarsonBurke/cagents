@@ -30,6 +30,7 @@ const READ_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 pub struct Snapshot {
     repository: RepositoryInfo,
     worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
+    unavailable_checkouts: BTreeSet<PathBuf>,
     status_reads: HashMap<WorktreeId, git_watch::StatusRead>,
     heads: HashMap<WorktreeId, GitHubRepoKey>,
     /// The commit pair each worktree's recorded ahead/behind counts were
@@ -816,6 +817,7 @@ impl Cagents {
             Snapshot {
                 repository: repository.clone(),
                 worktrees: loaded.worktrees.clone(),
+                unavailable_checkouts: BTreeSet::new(),
                 status_reads: HashMap::new(),
                 heads: loaded.head_repositories.clone(),
                 tracks: HashMap::new(),
@@ -1417,11 +1419,23 @@ fn read_local_snapshot(
             .into_iter()
             .map(|(record, status)| (record.id, (record, status)))
             .collect::<HashMap<_, _>>();
+        let mut unavailable_checkouts = BTreeSet::new();
         snapshot.worktrees = git
             .list_worktrees(&snapshot.repository.common_dir, &cancellation)
             .map_err(|error| error.to_string())?
             .into_iter()
-            .filter(|record| record.bare || worktree_ui::worktree_directory_available(&record.path))
+            .enumerate()
+            .filter_map(|(index, record)| {
+                // A missing linked marker can make Git discover the primary
+                // repository above the directory and return its status.
+                let available = record.bare
+                    || worktree_ui::worktree_directory_available(&record.path)
+                        && (index == 0 || !checkout_removed(&record.path));
+                if !available {
+                    unavailable_checkouts.insert(record.path.clone());
+                }
+                available.then_some(record)
+            })
             .map(|record| {
                 let status = previous
                     .remove(&record.id)
@@ -1435,6 +1449,7 @@ fn read_local_snapshot(
                 (record, status)
             })
             .collect();
+        snapshot.unavailable_checkouts = unavailable_checkouts;
     }
     // A shared-ref change can only move a worktree's head or its upstream
     // comparison. One ref read for the whole repository says which, so below
@@ -1515,6 +1530,7 @@ fn read_local_snapshot(
             // checkout must not fail its siblings.
             Err(_) if checkout_removed(&record.path) => {
                 vanished.insert(record.id);
+                snapshot.unavailable_checkouts.insert(record.path.clone());
                 continue;
             }
             Err(failure) => {
@@ -1631,6 +1647,7 @@ fn read_local_snapshot(
                         .unwrap_or(git_watch::Interest::Metadata)
                 },
             )
+            .map(|plan| plan.with_unavailable_checkouts(snapshot.unavailable_checkouts.clone()))
         })
         .transpose()
         .unwrap_or_else(|failure| {
@@ -2018,11 +2035,84 @@ mod tests {
         Snapshot {
             repository,
             worktrees,
+            unavailable_checkouts: BTreeSet::new(),
             status_reads,
             heads: HashMap::new(),
             tracks: HashMap::new(),
             archived: Arc::default(),
         }
+    }
+
+    #[test]
+    fn hidden_checkout_keeps_its_recovery_watch() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("repo");
+        let snapshot = fixture(&root);
+        let other_parent = root.join("nested/worktrees");
+        fs::create_dir_all(&other_parent).unwrap();
+        let topic = other_parent.join("topic");
+        git(
+            &root,
+            &["worktree", "add", "-b", "topic", topic.to_str().unwrap()],
+        );
+        let topic = topic.canonicalize().unwrap();
+        let project = ProjectId::new();
+        let topology = || git_watch::Change {
+            topology: true,
+            ..Default::default()
+        };
+        let cancellation = CancellationToken::new();
+        let (present, _) = read_local(project, snapshot, topology(), cancellation.clone()).unwrap();
+        assert!(
+            present
+                .worktrees
+                .iter()
+                .any(|(record, _)| record.path == topic)
+        );
+
+        let away = topic.with_file_name("temporarily-away");
+        fs::rename(&topic, &away).unwrap();
+        let (absent, plan) =
+            read_local(project, present, topology(), cancellation.clone()).unwrap();
+        assert!(
+            !absent
+                .worktrees
+                .iter()
+                .any(|(record, _)| record.path == topic)
+        );
+        let (wake, changed) = std::sync::mpsc::sync_channel(1);
+        let monitor = git_watch::Monitor::start(move || {
+            let _ = wake.try_send(());
+        })
+        .unwrap();
+        let next = || {
+            changed.recv_timeout(Duration::from_secs(5)).unwrap();
+            monitor.drain().remove(&project).unwrap()
+        };
+        monitor.configure(vec![Arc::new(plan.unwrap())]);
+        assert!(next().coverage.is_some());
+        fs::create_dir(&topic).unwrap();
+        let change = next();
+        assert!(change.topology && change.membership);
+        let (empty, plan) = read_local(project, absent, change, cancellation.clone()).unwrap();
+        assert!(
+            !empty
+                .worktrees
+                .iter()
+                .any(|(record, _)| record.path == topic)
+        );
+        monitor.configure(vec![Arc::new(plan.unwrap())]);
+        assert!(next().coverage.is_some());
+        fs::rename(away.join(".git"), topic.join(".git")).unwrap();
+        let change = next();
+        assert!(change.topology && change.membership);
+        let (restored, _) = read_local(project, empty, change, cancellation).unwrap();
+        let (record, _) = restored
+            .worktrees
+            .iter()
+            .find(|(record, _)| record.path == topic)
+            .unwrap();
+        assert_eq!(record.branch.as_deref(), Some("refs/heads/topic"));
     }
 
     #[test]
@@ -2062,6 +2152,7 @@ mod tests {
                 .map(|(record, _)| (record.id, head.clone()))
                 .collect(),
             worktrees: records,
+            unavailable_checkouts: BTreeSet::new(),
             status_reads: HashMap::new(),
             tracks: HashMap::new(),
             archived: Arc::default(),
@@ -2315,6 +2406,7 @@ mod tests {
             Snapshot {
                 repository,
                 worktrees,
+                unavailable_checkouts: BTreeSet::new(),
                 status_reads,
                 heads: HashMap::new(),
                 tracks: HashMap::new(),
@@ -5032,6 +5124,7 @@ printf '[]\n'
         let snapshot = Snapshot {
             repository: loaded.repository.unwrap(),
             worktrees: loaded.worktrees,
+            unavailable_checkouts: BTreeSet::new(),
             status_reads: HashMap::new(),
             heads: loaded.head_repositories,
             tracks: HashMap::new(),
