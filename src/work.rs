@@ -531,6 +531,38 @@ pub struct PullRequest {
     pub checks: Option<Checks>,
     pub review: Option<Review>,
     pub updated_at: String,
+    /// When and as whom GitHub was read, when both are known, which orders
+    /// this with what other readers saw.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_pull_request_reads"
+    )]
+    pub read: Option<Read>,
+}
+
+/// One read of GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Read {
+    /// When it was asked for, by the reader's clock.
+    pub at_unix_ms: u64,
+    /// Whose credentials it was read with. Reads with other credentials may
+    /// see other things, so they never stand in for each other.
+    pub reader: u64,
+}
+
+impl Read {
+    /// A read at `at_unix_ms` under
+    /// [`credential_fingerprint`](crate::github_status::credential_fingerprint),
+    /// which only a digest of identifies here.
+    pub fn new(credential: &str, at_unix_ms: u64) -> Self {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(format!("pull request reader\n{credential}"));
+        let (prefix, _) = digest.split_first_chunk().expect("a digest is 32 bytes");
+        Self {
+            at_unix_ms,
+            reader: u64::from_le_bytes(*prefix),
+        }
+    }
 }
 
 impl PullRequest {
@@ -1028,6 +1060,7 @@ mod tests {
             checks: None,
             review: None,
             updated_at: "2026-10-21T00:00:00Z".into(),
+            read: None,
         }
     }
 

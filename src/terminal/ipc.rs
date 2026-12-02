@@ -453,7 +453,9 @@ use crate::{
 /// Version 262 says when an agent waits for its plan to be reviewed, in its
 /// activity and in notifications. An older client is told it waits for
 /// permission.
-pub const PROTOCOL_VERSION: u16 = 262;
+/// Version 263 appends to a pull request when and as whom GitHub was read. An
+/// older client is sent it without.
+pub const PROTOCOL_VERSION: u16 = 263;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
 pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;
@@ -490,12 +492,13 @@ pub use older_clients::{
     ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
     CHOICES_ONLY, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS,
     NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS,
-    PROJECT_ORDER, QUEUE_HOLDS, RESUMED_PANE_MOVES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
-    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WithoutTrailing,
+    PROJECT_ORDER, PULL_REQUEST_READS, QUEUE_HOLDS, RESUMED_PANE_MOVES, SEND_QUEUED_NOW,
+    SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WithoutTrailing,
     before_acp_reasoning_observations, before_browser_agents, before_choices_only,
-    before_conversation_taking, before_history_extents, before_project_order, before_queue_holds,
-    before_resumed_pane_moves, before_send_queued_now, before_side_questions, decoding_before,
-    decoding_from, encoding_before, encoding_for,
+    before_conversation_taking, before_history_extents, before_project_order,
+    before_pull_request_reads, before_queue_holds, before_resumed_pane_moves,
+    before_send_queued_now, before_side_questions, decoding_before, decoding_from, encoding_before,
+    encoding_for,
 };
 pub use older_clients::{OlderClient, is_cli_peer, older_client};
 

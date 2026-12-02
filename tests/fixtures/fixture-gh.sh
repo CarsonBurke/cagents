@@ -22,6 +22,8 @@
 #       fails with exhausted primary quota until then; REST still answers.
 #   home/.config/fixture-forge-listing-error  What gh says on stderr as the
 #       Work board's authored listing fails; every other read still answers.
+#   home/.config/fixture-forge-daemon-error  What gh says on stderr as every
+#       read by the daemon fails; the windows' reads still answer.
 #   avatars/OWNER.image  Copied into the app's avatar cache, with a fresh
 #       modification time, whenever the app resolves a repository. Any PNG,
 #       JPEG, GIF or WebP up to 1 MiB and 1024x1024 pixels.
@@ -53,6 +55,15 @@ if [ -e "$delay_file" ]; then
         exit 1
     fi
     sleep "$delay"
+fi
+
+daemon_error=$config/fixture-forge-daemon-error
+reader=$(readlink -- "/proc/$PPID/exe" 2>/dev/null || :)
+# A rebuilt executable's running process reads as deleted.
+reader=${reader% (deleted)}
+if [ -f "$daemon_error" ] && [ "${reader##*/}" = cagentsd ]; then
+    cat -- "$daemon_error" >&2
+    exit 1
 fi
 
 login=fixture

@@ -75,7 +75,7 @@ struct PendingInitialArchivedPrs {
     repository: GitHubRepoKey,
     /// No periodic refresh has completed while this lookup is pending.
     gaps: Option<HashMap<WorktreeId, ArchivedPrLookup>>,
-    recent: HashMap<u64, crate::github::PullRequest>,
+    recent: HashMap<u64, (crate::github::PullRequest, Option<crate::work::Read>)>,
 }
 
 impl PendingInitialArchivedPrs {
@@ -92,7 +92,7 @@ fn retain_archived_pr(
     old: &ArchivedWorktreePr,
     repository: &GitHubRepoKey,
     lookup: &ArchivedPrLookup,
-    latest: Option<&crate::github::PullRequest>,
+    latest: Option<(&crate::github::PullRequest, Option<crate::work::Read>)>,
 ) -> Option<ArchivedWorktreePr> {
     let pr = &old.pull_request;
     if crate::github::pull_request_number(&pr.url, repository).ok() != Some(pr.number)
@@ -103,7 +103,7 @@ fn retain_archived_pr(
     }
     // A recent listing can update this PR even when the branch lookup
     // could not prove which PR belongs to the checkout.
-    let pull_request = latest.unwrap_or(pr);
+    let (pull_request, read) = latest.unwrap_or((pr, old.read));
     if pull_request.head_ref_oid != pr.head_ref_oid
         || pull_request.head_ref_name != lookup.branch
         || !pull_request.belongs_to_head(&lookup.source)
@@ -114,6 +114,7 @@ fn retain_archived_pr(
         pull_request: pull_request.clone(),
         worktree: old.worktree,
         validated_head: old.validated_head.clone(),
+        read,
     })
 }
 
@@ -178,8 +179,9 @@ impl Entry {
             crate::github::PullRequest,
             Vec<crate::github::PullRequestCheck>,
         )],
+        read: Option<crate::work::Read>,
     ) {
-        self.remember_unanswered_initial(refresh, repository, recent);
+        self.remember_unanswered_initial(refresh, repository, recent, read);
         let mut associations = refresh.associations.clone();
         associations.extend(
             self.snapshot
@@ -190,8 +192,8 @@ impl Entry {
                     let lookup = refresh.unanswered.get(&old.worktree)?;
                     let latest = recent
                         .iter()
-                        .map(|(latest, _)| latest)
-                        .find(|latest| latest.number == old.pull_request.number);
+                        .map(|(latest, _)| (latest, read))
+                        .find(|(latest, _)| latest.number == old.pull_request.number);
                     retain_archived_pr(old, repository, lookup, latest)
                 }),
         );
@@ -207,6 +209,7 @@ impl Entry {
             crate::github::PullRequest,
             Vec<crate::github::PullRequestCheck>,
         )],
+        read: Option<crate::work::Read>,
     ) {
         let Some(mut pending) = self.pending_initial_archive.take() else {
             return;
@@ -238,7 +241,7 @@ impl Entry {
         // original lookup was pending. That newer answer revokes the proof.
         pending
             .recent
-            .extend(recent.iter().map(|(pr, _)| (pr.number, pr.clone())));
+            .extend(recent.iter().map(|(pr, _)| (pr.number, (pr.clone(), read))));
         pending.gaps = Some(lookups);
         self.pending_initial_archive = Some(pending);
     }
@@ -485,7 +488,10 @@ impl State {
                         association,
                         &pending.repository,
                         lookup,
-                        pending.recent.get(&association.pull_request.number),
+                        pending
+                            .recent
+                            .get(&association.pull_request.number)
+                            .map(|(latest, read)| (latest, *read)),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1071,11 +1077,11 @@ impl Cagents {
                 if let GitHubAvailability::Ready {
                     repository_key,
                     pull_requests,
-                    ..
+                    read,
                 } = &availability
                     && let Some(entry) = self.refresh_ui.git.entries.get_mut(&project)
                 {
-                    entry.refresh_archived(&archived, repository_key, pull_requests);
+                    entry.refresh_archived(&archived, repository_key, pull_requests, *read);
                     self.refresh_ui.git.revalidate_archived(project);
                 } else if let Some(entry) = self.refresh_ui.git.entries.get_mut(&project)
                     && entry
@@ -1102,12 +1108,17 @@ impl Cagents {
                     return Task::none();
                 };
                 row.github_ready = availability.repository_key().is_some();
-                if let GitHubAvailability::Ready { pull_requests, .. } = &availability {
+                if let GitHubAvailability::Ready {
+                    pull_requests,
+                    read,
+                    ..
+                } = &availability
+                {
                     row.replace_pull_requests(
                         pull_requests
                             .iter()
                             .map(|(pr, checks)| {
-                                SidebarPullRequest::from_github(project, pr, checks)
+                                SidebarPullRequest::from_github(project, pr, checks).read_by(*read)
                             })
                             .collect(),
                     );
@@ -1124,6 +1135,8 @@ impl Cagents {
                     row.revoke_github();
                 }
                 row.github_status = availability.label().into();
+                self.observe_pull_requests(|seen| seen.take_listed(archived.seen()));
+                self.show_listed_pull_requests(project, &availability);
                 self.update_review_binding(project, &availability, binding.map(|binding| *binding));
                 let cleanup = match &availability {
                     GitHubAvailability::Ready { pull_requests, .. } => self
@@ -1233,6 +1246,7 @@ impl Cagents {
                             &snapshot.worktrees,
                             &snapshot.archived.associations,
                         );
+                        row.show_newest_pull_requests(&self.pull_request_observations);
                         if let Some(session) = &self.session {
                             let records = catalog_changes(
                                 project,
@@ -3290,7 +3304,7 @@ mod tests {
             GitHubAvailability::Ready {
                 repository_key: key,
                 pull_requests: Vec::new(),
-                refreshed_at: 0,
+                read: None,
             },
         );
         snapshot.archived = Arc::new(ArchivedPrs {
@@ -3298,6 +3312,7 @@ mod tests {
                 pull_request: pr,
                 worktree: snapshot.worktrees[0].0.id,
                 validated_head: snapshot.worktrees[0].0.head_oid.clone().unwrap(),
+                read: None,
             }],
             revision: 0,
         });
@@ -3474,7 +3489,7 @@ mod tests {
                 availability: GitHubAvailability::Ready {
                     repository_key: key,
                     pull_requests: Vec::new(),
-                    refreshed_at: 0,
+                    read: None,
                 },
                 archived,
                 binding: None,
@@ -3560,6 +3575,7 @@ mod tests {
                 pull_request: pr,
                 worktree,
                 validated_head: oid,
+                read: None,
             },
         )
     }
@@ -3603,12 +3619,50 @@ mod tests {
                 availability: GitHubAvailability::Ready {
                     repository_key: key.clone(),
                     pull_requests: Vec::new(),
-                    refreshed_at: 0,
+                    read: None,
                 },
                 archived,
                 binding: None,
             }),
         })
+    }
+
+    #[test]
+    fn a_branch_s_pull_request_shows_its_newest_read() {
+        use crate::{sidebar::WorktreePullRequestState as Shown, work::Read};
+        let directory = tempfile::tempdir().unwrap();
+        let (snapshot, key, merged) = archived_fixture(directory.path());
+        let shown = |account: &str| {
+            let (mut app, project) = catalog_app(&snapshot);
+            apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+            // An earlier poll listed it open; the branch's own read finds it
+            // merged once newer pull requests push it out of the listing.
+            let mut open = merged.pull_request.clone();
+            open.state.0 = "OPEN".into();
+            open.updated_at = "2025-12-31T00:00:00Z".into();
+            app.observe_pull_requests(|seen| seen.take_listed([(&open, Some(Read::new("me", 1)))]));
+            let archived = ArchivedWorktreePr {
+                read: Some(Read::new(account, 2)),
+                ..merged.clone()
+            };
+            archived_remote(&mut app, project.id, &key, vec![archived]);
+            let badge = |app: &Cagents| {
+                let row = &app.sidebar_model.projects[0].worktrees[0];
+                row.pull_request().and_then(|row| row.state)
+            };
+            let found = badge(&app);
+            // It reopens, as the daemon sees before any poll.
+            let mut reopened = merged.pull_request.clone();
+            reopened.state.0 = "OPEN".into();
+            reopened.updated_at = "2026-01-02T00:00:00Z".into();
+            app.observe_pull_requests(|seen| {
+                seen.take_listed([(&reopened, Some(Read::new("me", 3)))])
+            });
+            [found, badge(&app)]
+        };
+        assert_eq!(shown("me"), [Some(Shown::Merged), Some(Shown::Open)]);
+        // Another account's read is its own.
+        assert_eq!(shown("other"), [Some(Shown::Merged); 2]);
     }
 
     #[test]
@@ -4312,7 +4366,7 @@ printf '[]\n'
                         availability: GitHubAvailability::Ready {
                             repository_key: key.clone(),
                             pull_requests: recent,
-                            refreshed_at: 0,
+                            read: None,
                         },
                         archived: ArchivedPrRefresh {
                             associations: vec![merged.clone()],

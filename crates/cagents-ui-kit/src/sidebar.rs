@@ -1001,6 +1001,29 @@ impl SidebarProject {
         self.pull_requests_revision.0
     }
 
+    /// Shows each pull request, in the list and on worktrees, as the newest
+    /// read of it has it, whichever reader made it.
+    pub fn show_newest_pull_requests(
+        &mut self,
+        seen: &crate::pull_request_observations::Observations,
+    ) {
+        let cached = self.cached_display.as_mut().map(|cached| &mut cached.rows);
+        let rows = cached.unwrap_or(&mut self.pull_requests);
+        let changed = rows
+            .iter_mut()
+            .fold(false, |changed, row| seen.show_sidebar(row) | changed);
+        if changed {
+            self.pull_requests_revision = Revision::next();
+        }
+        for worktree in &mut self.worktrees {
+            if let Some(mut row) = worktree.pull_request().cloned()
+                && seen.show_sidebar(&mut row)
+            {
+                worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
+            }
+        }
+    }
+
     pub fn display_pull_requests(&self) -> &[SidebarPullRequest] {
         self.cached_display
             .as_ref()
@@ -1540,9 +1563,19 @@ pub struct SidebarPullRequest {
     pub needs_review: bool,
     pub review_requested_again: bool,
     pub head_oid: Option<String>,
+    /// Whose credentials read it, when known.
+    pub reader: Option<u64>,
 }
 
 impl SidebarPullRequest {
+    /// Read with the credentials of `read`.
+    pub fn read_by(self, read: Option<crate::work::Read>) -> Self {
+        Self {
+            reader: read.map(|read| read.reader),
+            ..self
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         _project_id: ProjectId,
@@ -1567,6 +1600,7 @@ impl SidebarPullRequest {
             needs_review: false,
             review_requested_again: false,
             head_oid: None,
+            reader: None,
         }
     }
 

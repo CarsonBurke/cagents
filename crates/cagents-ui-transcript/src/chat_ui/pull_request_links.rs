@@ -1425,6 +1425,7 @@ pub mod fixture {
                 checks: None,
                 review: None,
                 updated_at: String::new(),
+                read: None,
             }),
             observed_at_unix_ms: None,
             diff: None,

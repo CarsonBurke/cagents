@@ -1105,6 +1105,7 @@ mod tests {
                 }),
                 review: Some(Review::Approved),
                 updated_at: "2026-10-01T00:00:00Z".into(),
+                read: None,
             }),
             linear: Some(LinearTicket {
                 identifier: Some("MAIN-12".into()),

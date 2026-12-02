@@ -6927,6 +6927,11 @@ impl Runtime {
         matches!(self.connection, Connection::Draft)
     }
 
+    /// Has the chat's pull request links labeled again after this update.
+    pub(super) fn relabel_pull_requests(&mut self) {
+        self.pull_request_labels_built_from = None;
+    }
+
     /// Whether the daemon's refusal of a new chat is still what this pane
     /// shows; any later error replaces it.
     fn capacity_refused(&self) -> bool {
@@ -9894,6 +9899,7 @@ impl Cagents {
             self.worktree_paths.generation(),
         );
         let watched = self.inspector_watches(*conversation);
+        let list = &self.pull_request_observations.show_conversation(list);
         let changed = self
             .cards
             .iter_mut()

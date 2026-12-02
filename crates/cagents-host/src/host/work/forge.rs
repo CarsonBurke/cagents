@@ -19,6 +19,7 @@ use crate::{
         remote_repository_key,
     },
     repository::{CancellationToken, RemoteRecord, RepositoryService},
+    work::Read,
 };
 
 /// The user's most recently updated pull requests, in any state.
@@ -62,9 +63,41 @@ pub(super) struct Snapshot {
     pub pull_requests: Vec<PullRequest>,
     /// Pull requests for checked-out branches that someone else opened.
     pub others: BTreeMap<String, PullRequest>,
+    /// When and as whom `pull_requests` was read.
+    #[serde(default)]
+    pub read: Option<Read>,
+    /// When and as whom each of `others` was.
+    #[serde(default)]
+    pub others_read: BTreeMap<String, Read>,
 }
 
 impl Snapshot {
+    /// One of these pull requests, as a board or list shows it.
+    pub fn to_work(
+        &self,
+        pull_request: &PullRequest,
+        contains_local_head: bool,
+    ) -> crate::work::PullRequest {
+        crate::work::PullRequest {
+            read: self.read_of(pull_request),
+            ..pull_request.to_work(contains_local_head)
+        }
+    }
+
+    /// When and as whom one of these pull requests was read.
+    pub fn read_of(&self, pull_request: &PullRequest) -> Option<Read> {
+        let branch = &pull_request.head_ref_name;
+        let other = self
+            .others
+            .get(branch)
+            .is_some_and(|other| std::ptr::eq(other, pull_request));
+        if other {
+            self.others_read.get(branch).copied()
+        } else {
+            self.read
+        }
+    }
+
     /// The pull request a local branch is for: the one at its exact commit,
     /// else an open one, else the most recently updated.
     pub fn for_branch(&self, branch: &str, local_oid: Option<&str>) -> Option<&PullRequest> {
@@ -149,6 +182,10 @@ pub(super) struct Target {
     pub checked_out: Vec<(PathBuf, String, String)>,
 }
 
+/// When a branch's pull request was looked up, at which head, and what was
+/// found, with the read that found it.
+type OtherLookup = (Instant, String, Option<(PullRequest, Option<Read>)>);
+
 /// Facts a poll reuses from earlier ones.
 #[derive(Debug, Clone)]
 pub(super) struct Memory {
@@ -156,7 +193,7 @@ pub(super) struct Memory {
     repository: Option<(GitHubRepoKey, Vec<RemoteRecord>, Instant)>,
     /// Branch to when someone else's pull request was last looked up, at
     /// which head, and what was found.
-    others: BTreeMap<String, (Instant, String, Option<PullRequest>)>,
+    others: BTreeMap<String, OtherLookup>,
     listings: Listings,
 }
 
@@ -262,6 +299,13 @@ struct Listing {
     /// Why that revalidation failed, which a project sharing the listing in
     /// the same cadence reports too rather than showing it as current.
     failed: Option<Failure>,
+}
+
+impl Listing {
+    fn read(&self, key: &ListingKey) -> Read {
+        let at = u64::try_from(self.read_at.as_millisecond()).unwrap_or(0);
+        Read::new(&key.credential, at)
+    }
 }
 
 impl Listing {
@@ -460,13 +504,15 @@ fn read(
         keys.push(repository.clone());
     }
 
-    let pull_requests = listing(&gh, &repository, memory, freshness, cancellation)?;
+    let (pull_requests, read) = listing(&gh, &repository, memory, freshness, cancellation)?;
 
     let mut snapshot = Snapshot {
         repository: repository.clone(),
         remotes: keys,
         pull_requests,
         others: BTreeMap::new(),
+        read,
+        others_read: BTreeMap::new(),
     };
     let mut looked_up = 0;
     memory
@@ -498,12 +544,14 @@ fn read(
                         .insert(branch.clone(), (Instant::now(), oid.clone(), None));
                     continue;
                 };
+                let reading = crate::github::Reading::start();
                 // A lookup that fails is retried next poll; the cards stand.
                 let Ok(found) =
                     gh.resolve_branch_head(&repository, &head, branch, oid, cancellation)
                 else {
                     continue;
                 };
+                let found = found.map(|found| (found, reading.finish()));
                 memory
                     .others
                     .insert(branch.clone(), (Instant::now(), oid.clone(), found.clone()));
@@ -511,8 +559,11 @@ fn read(
             }
             None => continue,
         };
-        if let Some(found) = found {
+        if let Some((found, read)) = found {
             snapshot.others.insert(branch.clone(), found);
+            if let Some(read) = read {
+                snapshot.others_read.insert(branch.clone(), read);
+            }
         }
     }
     Ok(Some(snapshot))
@@ -529,13 +580,13 @@ fn listing<E: crate::repository::ProcessExecutor>(
     memory: &mut Memory,
     freshness: Freshness,
     cancellation: &CancellationToken,
-) -> Result<Vec<PullRequest>, Failure> {
+) -> Result<(Vec<PullRequest>, Option<Read>), Failure> {
     use crate::github_status::credential_fingerprint;
 
     let Ok(credential) = credential_fingerprint() else {
         // Without a credential identity the response cannot be shared.
         return read_listing(gh, repository, Probe::Unknown, cancellation)
-            .map(|listing| listing.pull_requests);
+            .map(|listing| (listing.pull_requests, None));
     };
     let key = ListingKey {
         repository: repository.clone(),
@@ -560,9 +611,13 @@ fn listing<E: crate::repository::ProcessExecutor>(
                         error: error.clone(),
                     },
                 };
-                memory.listings.put(key, cached);
+                memory.listings.put(key.clone(), cached);
             }
-            return result.map(|listing| listing.pull_requests);
+            return result.map(|listing| {
+                let same = credential_fingerprint().is_ok_and(|current| current == key.credential);
+                let read = same.then(|| listing.read(&key));
+                (listing.pull_requests, read)
+            });
         }
     };
     if freshness != Freshness::Fresh
@@ -574,7 +629,10 @@ fn listing<E: crate::repository::ProcessExecutor>(
     {
         return match previous.failed {
             Some(error) => Err(error),
-            None => Ok(previous.pull_requests),
+            None => {
+                let read = previous.read(&key);
+                Ok((previous.pull_requests, Some(read)))
+            }
         };
     }
     // Asked before the listing is read, so a change landing between the two
@@ -591,8 +649,9 @@ fn listing<E: crate::repository::ProcessExecutor>(
     {
         previous.probe = probe.clone();
         let pull_requests = previous.pull_requests.clone();
+        let read = previous.read(&key);
         memory.listings.put(key, CachedListing::Ready(previous));
-        return Ok(pull_requests);
+        return Ok((pull_requests, Some(read)));
     }
     let (probe, recent) = match answer {
         Answer::Current(probe) | Answer::Unknown(probe) => {
@@ -608,7 +667,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
     match read_listing(gh, repository, probe, cancellation) {
         // Read as another account than it would be kept for.
         Ok(read) if !credential_fingerprint().is_ok_and(|current| current == key.credential) => {
-            Ok(read.pull_requests)
+            Ok((read.pull_requests, None))
         }
         Ok(mut read) => {
             // A validator is for one viewer's pull requests, and one read
@@ -619,8 +678,9 @@ fn listing<E: crate::repository::ProcessExecutor>(
                 read.probe = Probe::Unknown;
             }
             let pull_requests = read.pull_requests.clone();
+            let dated = read.read(&key);
             memory.listings.put(key, CachedListing::Ready(read));
-            Ok(pull_requests)
+            Ok((pull_requests, Some(dated)))
         }
         Err(error) => {
             if !cancellation.is_cancelled()
@@ -811,6 +871,8 @@ mod tests {
                 pull_request(1, "elsewhere", "a", "CLOSED", "2026-10-01T00:00:00Z"),
             ],
             others: BTreeMap::new(),
+            read: None,
+            others_read: BTreeMap::new(),
         };
         assert_eq!(snapshot.for_branch("feature", Some("b")).unwrap().number, 2);
         assert_eq!(snapshot.for_branch("feature", Some("z")).unwrap().number, 3);
@@ -1208,8 +1270,8 @@ mod tests {
                     },
                 },
             );
-            assert_eq!(poll(&mut first, Freshness::Watched).unwrap().len(), 1);
-            assert_eq!(poll(&mut second, Freshness::Watched).unwrap().len(), 1);
+            assert_eq!(poll(&mut first, Freshness::Watched).unwrap().0.len(), 1);
+            assert_eq!(poll(&mut second, Freshness::Watched).unwrap().0.len(), 1);
             assert_eq!(forge.take(), ["listing"]);
         }
     }
@@ -1253,8 +1315,10 @@ mod tests {
         poll(&mut first).unwrap();
         let shared = poll(&mut second).unwrap();
         assert_eq!(forge.take(), ["listing"]);
-        assert_eq!(shared.len(), 1);
-        assert_eq!(shared[0].number, 1);
+        assert_eq!(shared.0.len(), 1);
+        assert_eq!(shared.0[0].number, 1);
+        assert_eq!(shared, poll(&mut first).unwrap());
+        assert!(shared.1.is_some());
 
         for _ in 0..2 {
             due(&listings);
@@ -1349,12 +1413,9 @@ mod tests {
             (
                 Instant::now(),
                 "a".repeat(40),
-                Some(pull_request(
-                    1,
-                    "feature",
-                    "a",
-                    "OPEN",
-                    "2026-10-01T00:00:00Z",
+                Some((
+                    pull_request(1, "feature", "a", "OPEN", "2026-10-01T00:00:00Z"),
+                    None,
                 )),
             ),
         );

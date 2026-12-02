@@ -2756,6 +2756,8 @@ mod tests {
                 "url": "https://github.com/me/repo/pull/7"
             })).unwrap()],
                 others: BTreeMap::new(),
+                read: None,
+                others_read: BTreeMap::new(),
             };
         handle.shared().projects.get_mut(&repository).unwrap().hints = Arc::new(snapshot.hints());
         git(
@@ -3350,6 +3352,8 @@ mod tests {
                 pull_request("merged", "MERGED", false),
             ],
             others: BTreeMap::new(),
+            read: None,
+            others_read: BTreeMap::new(),
         }));
         assert!(tracked.live_pin("branch:checked-out"));
         assert!(tracked.live_pin("branch:open"));

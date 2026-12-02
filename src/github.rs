@@ -34,11 +34,13 @@ mod review_batches;
 mod review_refresh;
 pub mod review_requests;
 mod sidebar;
+mod work;
 pub use authored::AuthoredPullRequests;
 pub use conditional::{Revalidation, checks_settling};
 pub use review_batches::VIEWED_BATCH_SIZE;
 pub use review_refresh::ReviewRefresh;
-pub use sidebar::{SidebarProbe, SidebarValidator, append_recent_history};
+pub use sidebar::{SidebarListing, SidebarProbe, SidebarValidator, append_recent_history};
+pub use work::Reading;
 
 const PR_LIST_FIELDS: &str = "id,number,title,state,isDraft,headRefName,headRefOid,headRepository,headRepositoryOwner,baseRefName,baseRefOid,author,updatedAt,mergedAt,closedAt,url,mergeable,mergeStateStatus,reviewDecision,labels,statusCheckRollup";
 const PR_VIEW_FIELDS: &str = "id,number,title,body,state,isDraft,headRefName,headRefOid,headRepository,headRepositoryOwner,baseRefName,baseRefOid,author,createdAt,updatedAt,mergedAt,closedAt,url,mergeable,mergeStateStatus,reviewDecision,labels,additions,deletions,changedFiles,statusCheckRollup";
@@ -1452,7 +1454,8 @@ pub enum GitHubAvailability {
     Ready {
         repository_key: GitHubRepoKey,
         pull_requests: Vec<(PullRequest, Vec<PullRequestCheck>)>,
-        refreshed_at: i64,
+        /// When and as whom they were read, when both are known.
+        read: Option<crate::work::Read>,
     },
     RateLimited {
         limit: polling::RateLimit,

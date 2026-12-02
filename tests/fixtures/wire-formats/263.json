@@ -15228,6 +15228,14 @@
         [
           "updated_at",
           "Str"
+        ],
+        [
+          "read",
+          {
+            "Option": {
+              "Container": "cagents::work::Read"
+            }
+          }
         ]
       ]
     },
@@ -15244,6 +15252,18 @@
         [
           "merged",
           "Unit"
+        ]
+      ]
+    },
+    "cagents::work::Read": {
+      "Struct": [
+        [
+          "at_unix_ms",
+          "U64"
+        ],
+        [
+          "reader",
+          "U64"
         ]
       ]
     },

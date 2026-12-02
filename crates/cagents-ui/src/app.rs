@@ -2530,9 +2530,11 @@ pub struct LoadedRepository {
     head_repositories: HashMap<crate::model::WorktreeId, GitHubRepoKey>,
 }
 
+/// A branch's pull request, and when and as whom it was read.
+type BranchPullRequest = (crate::github::PullRequest, Option<crate::work::Read>);
 type WorktreePrCacheKey = (GitHubRepoKey, GitHubRepoKey, String, String);
 static WORKTREE_PR_CACHE: LazyLock<
-    Mutex<HashMap<WorktreePrCacheKey, (Instant, Option<crate::github::PullRequest>)>>,
+    Mutex<HashMap<WorktreePrCacheKey, (Instant, Option<BranchPullRequest>)>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 static WORKTREE_PR_LOOKUP_LOCK: Mutex<()> = Mutex::new(());
 const WORKTREE_PR_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -2545,9 +2547,15 @@ pub struct ArchivedWorktreePr {
     pull_request: crate::github::PullRequest,
     worktree: crate::model::WorktreeId,
     validated_head: String,
+    /// When and as whom the pull request was read.
+    read: Option<crate::work::Read>,
 }
 
 impl ArchivedWorktreePr {
+    fn seen(&self) -> (&crate::github::PullRequest, Option<crate::work::Read>) {
+        (&self.pull_request, self.read)
+    }
+
     /// Keeps association selection deterministic across resolver workers.
     fn sort_key(&self) -> (u64, crate::model::WorktreeId, &str) {
         (
@@ -2574,6 +2582,14 @@ impl ArchivedWorktreePr {
 pub struct ArchivedPrRefresh {
     associations: Vec<ArchivedWorktreePr>,
     unanswered: HashMap<crate::model::WorktreeId, ArchivedPrLookup>,
+}
+
+impl ArchivedPrRefresh {
+    fn seen(
+        &self,
+    ) -> impl Iterator<Item = (&crate::github::PullRequest, Option<crate::work::Read>)> {
+        self.associations.iter().map(ArchivedWorktreePr::seen)
+    }
 }
 
 /// The exact checkout query that returned no usable answer.
@@ -2692,6 +2708,7 @@ fn attached_worktree_pull_requests(
                                 }
                         })
                         .map(|(_, pr)| pr.clone());
+                    let reading = crate::github::Reading::start();
                     let resolved = match cached {
                         Some(result) => result,
                         None => match github.resolve_branch_head(
@@ -2706,6 +2723,7 @@ fn attached_worktree_pull_requests(
                                     pr.head_ref_oid == *oid
                                         || pr_head_is_ancestor(path, &pr.head_ref_oid, oid)
                                 });
+                                let result = result.map(|pr| (pr, reading.finish()));
                                 WORKTREE_PR_CACHE
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
@@ -2732,7 +2750,7 @@ fn attached_worktree_pull_requests(
                             }
                         },
                     };
-                    if let Some(pr) = resolved {
+                    if let Some((pr, read)) = resolved {
                         refresh
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
@@ -2741,6 +2759,7 @@ fn attached_worktree_pull_requests(
                                 pull_request: pr.clone(),
                                 worktree,
                                 validated_head: oid.clone(),
+                                read,
                             }));
                     }
                 }
@@ -2852,7 +2871,9 @@ fn apply_attached_worktree_prs(
             row.set_pull_request(pr.clone());
         } else if let Some(association) = first_archived.or_else(|| valid_archived().next()) {
             let pr = &association.pull_request;
-            row.set_archived_pull_request(SidebarPullRequest::from_github(project.id, pr, &[]));
+            row.set_archived_pull_request(
+                SidebarPullRequest::from_github(project.id, pr, &[]).read_by(association.read),
+            );
         } else if row.archived_pull_request().is_some_and(|shown| {
             candidates().any(|association| association.pull_request.url == shown.url)
         }) {
@@ -6501,6 +6522,9 @@ pub struct Cagents {
     /// What the projects list of pull requests, by repository and number,
     /// which every chat labels its pull request links from.
     pull_request_board: chat_ui::PullRequestBoard,
+    /// The newest the window has seen of each pull request, which every
+    /// surface shows.
+    pull_request_observations: Arc<crate::pull_request_observations::Observations>,
     workspace_view_generation: u64,
     workspace_scroll_id: widget::Id,
     github_availability: HashMap<ProjectId, GitHubAvailability>,
@@ -18223,6 +18247,7 @@ impl Application for Cagents {
                 .collect(),
             worktree_paths: worktree_ui::WorktreePathIndex::default(),
             pull_request_board: chat_ui::PullRequestBoard::default(),
+            pull_request_observations: Default::default(),
             workspace_view_generation: 0,
             workspace_scroll_id: widget::Id::new("workspace-strip-0"),
             github_availability: HashMap::new(),
@@ -19580,6 +19605,9 @@ impl Cagents {
                 archived,
                 expected,
             } => {
+                self.observe_pull_requests(|seen| {
+                    seen.take_listed(archived.iter().map(ArchivedWorktreePr::seen))
+                });
                 let current = self
                     .refresh_ui
                     .git
@@ -19630,11 +19658,13 @@ impl Cagents {
                                                 branch.strip_prefix("refs/heads/")
                                             })
                                         && row.detached == record.detached
-                                        && row.pull_request() == original.as_ref()
+                                        && row.pull_request().map(|pr| &pr.url)
+                                            == original.as_ref().map(|pr| &pr.url)
                                 })
                         })
                         .collect::<Vec<_>>();
                     apply_attached_worktree_prs(project, &worktrees, &archived);
+                    project.show_newest_pull_requests(&self.pull_request_observations);
                     let recent = if initial.unanswered_only {
                         // The current listing may already make the match
                         // ambiguous. Only use a proof the row could display.
@@ -22296,9 +22326,9 @@ fn load_repository_github(
             });
         let validator = match github.sidebar_probe(&key, revalidate, cancellation) {
             // The probe was answered as this account, so it is signed in.
-            crate::github::SidebarProbe::Unchanged(pull_requests) => {
+            crate::github::SidebarProbe::Unchanged(listed) => {
                 resolved.authenticated = true;
-                return Ok(github_ready(key, pull_requests));
+                return Ok(github_ready(key, listed));
             }
             crate::github::SidebarProbe::Read(validator) => validator,
         };
@@ -22309,7 +22339,7 @@ fn load_repository_github(
             return Err(GitHubAvailability::Unauthenticated);
         }
         resolved.authenticated = true;
-        let pull_requests = github
+        let listed = github
             .sidebar_listing(
                 &key,
                 validator,
@@ -22317,7 +22347,7 @@ fn load_repository_github(
                 cancellation,
             )
             .map_err(GitHubAvailability::from_error)?;
-        Ok(github_ready(key, pull_requests))
+        Ok(github_ready(key, listed))
     })()
     .unwrap_or_else(|unavailable| unavailable);
     (availability, binding)
@@ -22325,18 +22355,19 @@ fn load_repository_github(
 
 fn github_ready(
     repository_key: GitHubRepoKey,
-    pull_requests: Vec<crate::github::PullRequest>,
+    listed: crate::github::SidebarListing,
 ) -> GitHubAvailability {
     GitHubAvailability::Ready {
         repository_key,
-        pull_requests: pull_requests
+        pull_requests: listed
+            .pull_requests
             .into_iter()
             .map(|pull_request| {
                 let checks = pull_request.check_summaries();
                 (pull_request, checks)
             })
             .collect(),
-        refreshed_at: unix_millis(),
+        read: listed.read,
     }
 }
 
