@@ -69,14 +69,17 @@ impl LaunchAccountScope {
     pub fn resolve(
         provider: Provider,
         cwd: &Path,
+        arguments: &[String],
         environment: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self, String> {
-        Self::resolve_for_start(provider, cwd, environment).map_err(|error| error.to_string())
+        Self::resolve_for_start(provider, cwd, arguments, environment)
+            .map_err(|error| error.to_string())
     }
 
     pub fn resolve_for_start(
         provider: Provider,
         cwd: &Path,
+        arguments: &[String],
         environment: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self, ScopeError> {
         let registry = Store::installation().and_then(|store| store.load().ok());
@@ -84,6 +87,7 @@ impl LaunchAccountScope {
         Self::resolve_with_registry_for_start(
             provider,
             cwd,
+            arguments,
             environment,
             registry.as_ref(),
             homes.as_ref(),
@@ -94,17 +98,26 @@ impl LaunchAccountScope {
     fn resolve_with_registry(
         provider: Provider,
         cwd: &Path,
+        arguments: &[String],
         environment: impl Fn(&str) -> Option<OsString>,
         registry: Option<&Registry>,
         homes: Option<&Homes>,
     ) -> Result<Self, String> {
-        Self::resolve_with_registry_for_start(provider, cwd, environment, registry, homes)
-            .map_err(|error| error.to_string())
+        Self::resolve_with_registry_for_start(
+            provider,
+            cwd,
+            arguments,
+            environment,
+            registry,
+            homes,
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn resolve_with_registry_for_start(
         provider: Provider,
         cwd: &Path,
+        arguments: &[String],
         environment: impl Fn(&str) -> Option<OsString>,
         registry: Option<&Registry>,
         homes: Option<&Homes>,
@@ -114,7 +127,17 @@ impl LaunchAccountScope {
                 "The provider launch needs an absolute working directory for account scope".into(),
             );
         }
-        let path = if provider == Provider::Muse {
+        let path = if provider == Provider::Antigravity {
+            match crate::agent::antigravity::selected_home(arguments)? {
+                Some(path) => path.to_path_buf(),
+                None => {
+                    let home = environment("HOME")
+                        .filter(|value| !value.is_empty())
+                        .ok_or("The provider launch has no effective credential home")?;
+                    cwd.join(home).join(".gemini")
+                }
+            }
+        } else if provider == Provider::Muse {
             super::muse_config(&|name| environment(name).and_then(|value| value.into_string().ok()))
                 .map(|path| cwd.join(path))
                 .ok_or("The provider launch has no effective credential home")?
@@ -214,13 +237,45 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn antigravity_scope_uses_argv_and_falls_back_only_when_unselected() {
+        let root = tempfile::tempdir().unwrap();
+        let system = root.path().join(".gemini");
+        let selected = root.path().join("selected");
+        std::fs::create_dir(&system).unwrap();
+        std::fs::create_dir(&selected).unwrap();
+        let resolve = |arguments: &[String]| {
+            LaunchAccountScope::resolve_with_registry(
+                Provider::Antigravity,
+                root.path(),
+                arguments,
+                |name| (name == "HOME").then(|| root.path().as_os_str().to_owned()),
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            resolve(&[]).unwrap().canonical_home,
+            system.canonicalize().unwrap()
+        );
+        let mut arguments = vec!["acp".into()];
+        crate::agent::antigravity::bind_home(&mut arguments, Some(&selected)).unwrap();
+        assert_eq!(
+            resolve(&arguments).unwrap().canonical_home,
+            selected.canonicalize().unwrap()
+        );
+        std::fs::remove_dir(&selected).unwrap();
+        assert!(resolve(&arguments).is_err());
+        assert!(resolve(&["--gemini_dir=".into()]).is_err());
+    }
+
+    #[test]
     fn scope_io_can_be_repaired_but_a_replaced_home_is_permanent() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let parked = root.path().join("parked");
         std::fs::create_dir(&home).unwrap();
         let resolve = || {
-            LaunchAccountScope::resolve_for_start(Provider::Claude, root.path(), |name| {
+            LaunchAccountScope::resolve_for_start(Provider::Claude, root.path(), &[], |name| {
                 (name == "CLAUDE_CONFIG_DIR").then(|| home.clone().into_os_string())
             })
         };
@@ -241,7 +296,7 @@ mod tests {
             Err(ScopeError::Invalid(_))
         ));
         assert!(matches!(
-            LaunchAccountScope::resolve_for_start(Provider::Claude, root.path(), |_| None),
+            LaunchAccountScope::resolve_for_start(Provider::Claude, root.path(), &[], |_| None),
             Err(ScopeError::Invalid(_))
         ));
     }
@@ -290,6 +345,7 @@ mod tests {
             LaunchAccountScope::resolve_with_registry(
                 Provider::Claude,
                 root.path(),
+                &[],
                 |name| environment.get(name).cloned(),
                 None,
                 None,
@@ -313,6 +369,7 @@ mod tests {
             LaunchAccountScope::resolve_with_registry(
                 Provider::Omp,
                 root.path(),
+                &[],
                 |_| None,
                 None,
                 None
@@ -323,6 +380,7 @@ mod tests {
             LaunchAccountScope::resolve_with_registry(
                 Provider::Claude,
                 Path::new("relative-cwd"),
+                &[],
                 |name| environment.get(name).cloned(),
                 None,
                 None
@@ -352,6 +410,7 @@ mod tests {
             LaunchAccountScope::resolve_with_registry(
                 Provider::Codex,
                 root.path(),
+                &[],
                 |name| (name == "CODEX_HOME").then(|| home.as_os_str().to_owned()),
                 Some(registry),
                 None,

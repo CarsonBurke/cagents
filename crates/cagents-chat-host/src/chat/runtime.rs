@@ -825,6 +825,7 @@ impl LocalHandle {
         let scope = crate::account::scope::LaunchAccountScope::resolve(
             source.launch.provider,
             &spec.working_directory,
+            &spec.arguments,
             |name| spec.environment.get(name).map(std::ffi::OsString::from),
         )?;
         super::protocol::claude::apply_spawn_attribution(&mut spec, store.directory());
@@ -942,6 +943,7 @@ impl LocalHandle {
                     crate::account::scope::LaunchAccountScope::resolve(
                         provider,
                         &spec.working_directory,
+                        &spec.arguments,
                         |name| spec.environment.get(name).map(std::ffi::OsString::from),
                     )
                 })

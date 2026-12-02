@@ -238,8 +238,6 @@ pub fn home_variable(provider: Provider) -> Option<&'static str> {
     match provider {
         Provider::Claude => Some("CLAUDE_CONFIG_DIR"),
         Provider::Codex => Some("CODEX_HOME"),
-        // None of these has a home variable of its own: cagents uses only
-        // their system account.
         Provider::Omp | Provider::Antigravity | Provider::Muse => None,
     }
 }
@@ -747,8 +745,8 @@ impl Account {
     }
 
     /// The home a conversation, terminal or sign-in on this account exports
-    /// through its provider's home variable, or `None` when it exports none
-    /// and the CLI resolves its own default.
+    /// through its provider's home variable or option, or `None` when the
+    /// CLI should resolve its own default.
     ///
     /// A managed, linked or selected device's home is always exported, as is
     /// the system account's when cagents itself was started with one, unless
@@ -767,6 +765,9 @@ impl Account {
 
     /// [`Self::launch_home`] against `environment`.
     pub fn launch_home_in(&self, environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        if self.provider == Provider::Antigravity && self.is_system() {
+            return None;
+        }
         let home = self.home_directory(environment)?;
         if !matches!(self.home, AccountHome::System) || self.provider != Provider::Claude {
             return Some(home);
@@ -795,6 +796,13 @@ impl Account {
         recipe: &mut crate::model::LaunchRecipe,
         environment: &dyn Fn(&str) -> Option<String>,
     ) -> Result<(), String> {
+        if self.provider == Provider::Antigravity {
+            return crate::agent::antigravity::bind_home(
+                &mut recipe.arguments,
+                self.launch_home_in(environment).as_deref(),
+            )
+            .map_err(str::to_owned);
+        }
         let Some(variable) = home_variable(self.provider) else {
             return Ok(());
         };
@@ -1875,11 +1883,10 @@ mod tests {
             antigravity.home_directory(&environment(&[("HOME", "/home/a")])),
             Some(PathBuf::from("/home/a/.gemini"))
         );
-        // Its launches resolve that home on their own; with no variable to
-        // export, binding a recipe to it leaves the recipe unchanged.
+        // Its system launches resolve that home without a selector.
         assert_eq!(
             antigravity.launch_home_in(&environment(&[("HOME", "/home/a")])),
-            Some(PathBuf::from("/home/a/.gemini"))
+            None
         );
         // Muse keeps its login in its XDG configuration, which it too
         // resolves on its own.

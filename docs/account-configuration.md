@@ -281,6 +281,21 @@ Keychain locked in the same way. A conversation or terminal whose Antigravity
 was already running when the daemon was upgraded keeps the environment it
 started with until its Antigravity starts again.
 
+### Telemetry and interaction data
+
+Cagents starts Antigravity chats with `agy acp --disable-telemetry`. Google
+documents this flag as disabling telemetry for that ACP server.
+[Antigravity ACP reference](https://antigravity.google/docs/ide/extensions/acp/)
+
+Antigravity saves **Enable Telemetry** with the signed-in Google account. In
+`agy`, open `/config` and turn off **Enable Telemetry** to opt out of Google's
+use of interactions to evaluate, develop and improve its products and machine
+learning technologies. Google continues to use data to provide the service,
+process feedback and keep Antigravity safe. Business accounts have the toggle
+off. Cagents does not set the account preference during account creation.
+[Antigravity account settings](https://antigravity.google/docs/workspace)
+[Google Antigravity terms, section 5](https://antigravity.google/terms)
+
 ### Security
 
 The file is readable and writable only by your user (mode 0600), the same

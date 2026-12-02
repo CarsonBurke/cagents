@@ -5006,10 +5006,11 @@ fn require_same_account_for_direct_resume(
 ) -> Result<(), ProtocolError> {
     use crate::account::scope::LaunchAccountScope;
     let captured = direct_resume_account(&original.handle)?;
-    let selected = LaunchAccountScope::resolve(provider, &spec.working_directory, |name| {
-        spec.environment.get(name).map(std::ffi::OsString::from)
-    })
-    .map_err(retryable_unavailable)?;
+    let selected =
+        LaunchAccountScope::resolve(provider, &spec.working_directory, &spec.arguments, |name| {
+            spec.environment.get(name).map(std::ffi::OsString::from)
+        })
+        .map_err(retryable_unavailable)?;
     require_same_resume_account(captured, &selected)
 }
 
