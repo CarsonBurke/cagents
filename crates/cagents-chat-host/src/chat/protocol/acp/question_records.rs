@@ -1,0 +1,120 @@
+//! Private transcript details omitted by Antigravity's session/load.
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    cell::OnceCell,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+};
+
+use super::super::saved;
+use crate::{agent::Provider, model::LaunchRecipe};
+
+#[derive(Deserialize, Serialize)]
+struct QuestionRecord {
+    call: String,
+    output: String,
+}
+
+impl saved::Fact for QuestionRecord {
+    const KIND: &'static str = "antigravity-question-records";
+    const LABEL: &'static str = "Antigravity question record";
+    // A transcript output is at most 1 MiB plus its truncation note.
+    // JSON escaping can expand one byte to six.
+    const MAX_BYTES: u64 = 7 * 1024 * 1024;
+
+    fn validate_scope(scope: &str) -> Result<(), String> {
+        if scope.len() == 64 && scope.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            Ok(())
+        } else {
+            Err("Invalid Antigravity question record scope".into())
+        }
+    }
+
+    fn identity(&self) -> String {
+        self.call.clone()
+    }
+}
+
+pub(super) struct Records {
+    root: PathBuf,
+    home: PathBuf,
+    fingerprint: OnceCell<Sha256>,
+}
+
+impl Records {
+    pub fn for_launch(recipe: &LaunchRecipe) -> Option<Self> {
+        Self::for_launch_at(saved::root()?, recipe)
+    }
+
+    pub(super) fn for_launch_at(root: PathBuf, recipe: &LaunchRecipe) -> Option<Self> {
+        recipe
+            .environment
+            .get("HOME")
+            .filter(|home| !home.is_empty())?;
+        if recipe.unset_environment.contains("HOME") {
+            return None;
+        }
+        Some(Self {
+            root,
+            home: Provider::Antigravity.session_root(recipe)?,
+            fingerprint: OnceCell::new(),
+        })
+    }
+
+    fn fingerprint(home: &Path) -> Option<Sha256> {
+        let home = home.canonicalize().ok()?;
+        let metadata = home.metadata().ok()?;
+        if !metadata.is_dir() {
+            return None;
+        }
+        let mut scope = Sha256::new();
+        scope.update(b"cagents:antigravity-question-records:v1");
+        scope.update(metadata.dev().to_be_bytes());
+        scope.update(metadata.ino().to_be_bytes());
+        scope.update(home.as_os_str().as_bytes());
+        Some(scope)
+    }
+
+    fn scope(&self, session: &str) -> Option<String> {
+        if self.fingerprint.get().is_none() {
+            let _ = self.fingerprint.set(Self::fingerprint(&self.home)?);
+        }
+        let mut scope = self.fingerprint.get()?.clone();
+        scope.update([0]);
+        scope.update(session.as_bytes());
+        Some(format!("{:x}", scope.finalize()))
+    }
+
+    pub fn save(&self, session: &str, call: &str, output: &str) {
+        let Some(scope) = self.scope(session) else {
+            return;
+        };
+        if let Err(error) = saved::save(
+            &self.root,
+            &scope,
+            &QuestionRecord {
+                call: call_key(call),
+                output: output.to_owned(),
+            },
+        ) {
+            tracing::warn!(%error, "Cannot save Antigravity question record");
+        }
+    }
+
+    pub fn load(&self, session: &str, call: &str) -> Option<String> {
+        match saved::find::<QuestionRecord>(&self.root, &self.scope(session)?, &call_key(call)) {
+            Ok(record) => record
+                .map(|record| record.output)
+                .filter(|output| !output.is_empty()),
+            Err(error) => {
+                tracing::warn!(%error, "Cannot load Antigravity question records");
+                None
+            }
+        }
+    }
+}
+
+fn call_key(call: &str) -> String {
+    format!("{:x}", Sha256::digest(call.as_bytes()))
+}

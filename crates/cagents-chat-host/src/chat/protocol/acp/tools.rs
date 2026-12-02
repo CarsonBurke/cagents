@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 
 /// The same bound the OMP and Codex adapters put on the calls they keep, so
 /// a long session does not carry the arguments of every call it ever made.
-const MAX_CALLS: usize = 128;
+pub(super) const MAX_CALLS: usize = 128;
 /// A step's output is shown whole up to this; past it, its start is kept
 /// with a note, since every revision of a call resends all of it.
 const MAX_OUTPUT: usize = 1024 * 1024;
@@ -27,6 +27,9 @@ struct Call {
     status: Option<ToolStatus>,
     /// Text the call produced, from its `content` blocks.
     output: Option<String>,
+    /// A form answer recorded by the client, independent of provider content.
+    question_record: Option<String>,
+    looked_up_question: bool,
     diffs: Option<Vec<FileChange>>,
     locations: Vec<String>,
     input: Value,
@@ -55,9 +58,14 @@ impl Calls {
     /// Merges a `tool_call`, a `tool_call_update` or a permission request's
     /// `toolCall` into what is known of the call, and returns the step to
     /// show for it.
-    pub fn merge(&mut self, update: &Value) -> Option<(String, ItemContent)> {
+    pub fn merge(
+        &mut self,
+        update: &Value,
+        questions: Option<(&super::question_records::Records, &str)>,
+    ) -> Option<(String, ItemContent)> {
         let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
-        if !self.contains(id) {
+        let new = !self.contains(id);
+        if new {
             if self.order.len() == MAX_CALLS
                 && let Some(oldest) = self.order.pop_front()
             {
@@ -105,22 +113,49 @@ impl Calls {
         if !update["rawOutput"].is_null() {
             call.raw_output = update["rawOutput"].clone();
         }
+        if !call.looked_up_question
+            && (call.is_question()
+                || ((new || call.name.is_empty()) && update["sessionUpdate"] == "tool_call_update"))
+            && let Some((records, session)) = questions
+        {
+            if call.question_record.is_none() {
+                call.question_record = records.load(session, id);
+                if call.question_record.is_some() && call.name.is_empty() {
+                    call.name = "ask_question".to_owned();
+                }
+            }
+            call.looked_up_question = true;
+        }
         Some((format!("tool:{id}"), call.content()))
     }
 
     /// Keeps what the reader answered to the call `id`'s question as its
     /// output, unless the agent reported output of its own, and returns the
     /// step to show for it.
-    pub fn answered(&mut self, id: &str, answer: String) -> Option<(String, ItemContent)> {
+    pub fn answered(
+        &mut self,
+        id: &str,
+        answer: String,
+        questions: Option<(&super::question_records::Records, &str)>,
+    ) -> Option<(String, ItemContent)> {
         let call = self.calls.get_mut(id)?;
-        if call
-            .output
-            .as_ref()
-            .is_some_and(|output| !output.is_empty())
+        if call.question_record.is_some()
+            || call
+                .output
+                .as_ref()
+                .is_some_and(|output| !output.is_empty())
         {
             return None;
         }
-        call.output = Some(answer);
+        if call.is_question()
+            && let Some((records, session)) = questions
+        {
+            let answer = bounded(answer);
+            records.save(session, id, &answer);
+            call.question_record = Some(answer);
+        } else {
+            call.output = Some(answer);
+        }
         Some((format!("tool:{id}"), call.content()))
     }
 
@@ -225,6 +260,10 @@ impl Calls {
 }
 
 impl Call {
+    fn is_question(&self) -> bool {
+        self.name == "ask_question" || self.title == "Run ask_question"
+    }
+
     fn content(&self) -> ItemContent {
         let status = self.status.unwrap_or(ToolStatus::Running);
         if let Some(diffs) = &self.diffs {
@@ -234,9 +273,11 @@ impl Call {
             };
         }
         let output = self
-            .output
-            .clone()
+            .question_record
+            .as_ref()
+            .or(self.output.as_ref())
             .filter(|output| !output.is_empty())
+            .cloned()
             .unwrap_or_else(|| raw_output(&self.raw_output));
         let action = match self.kind.as_str() {
             "execute" => Some(CommandAction::Run),
