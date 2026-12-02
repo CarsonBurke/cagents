@@ -2502,18 +2502,20 @@ impl Claude {
         } else if action == "deny"
             && let Some(tool_use_id) = request["tool_use_id"].as_str()
         {
-            self.permission_denied(
-                None,
-                &json!({
-                    "tool_use_id": tool_use_id,
-                    "tool_name": request["tool_name"],
-                    "tool_input": request["input"],
-                    "decision_reason_type": "userDenied",
-                    "decision_reason": "You denied this request",
-                    "agent_id": request["agent_id"],
-                }),
-                &mut step,
-            )?;
+            let parent = request["parent_tool_use_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .or_else(|| raw["parent_tool_use_id"].as_str());
+            let denial = json!({
+                "tool_use_id": tool_use_id,
+                "tool_name": request["tool_name"],
+                "tool_input": request["input"],
+                "decision_reason_type": "userDenied",
+                "decision_reason": "You denied this request",
+                "agent_id": request["agent_id"],
+                "parent_tool_use_id": parent,
+            });
+            self.permission_denied(denial["parent_tool_use_id"].as_str(), &denial, &mut step)?;
         }
         self.retire(id, &mut step);
         Ok(step)
@@ -9425,28 +9427,35 @@ impl Claude {
             return Ok(());
         }
         let name = required(frame, "tool_name")?;
-        let call = ScopedId::new(parent, id);
-        if !self.blocked_calls.contains(&call) {
+        let agent = frame["agent_id"].as_str().filter(|id| !id.is_empty());
+        let owner = if parent.is_none() {
+            agent.and_then(|agent| self.task_agent(agent, None, false).ok().flatten())
+        } else {
+            None
+        };
+        let parent = parent.or(owner.as_deref());
+        // An unidentified child can report a denial, but cannot mark a
+        // top-level call with the same ID as blocked.
+        let call = (parent.is_some() || agent.is_none()).then(|| ScopedId::new(parent, id));
+        if let Some(call) = &call
+            && !self.blocked_calls.contains(call)
+        {
             // The transcript keeps only the result, which may be just the
             // reason, so the conversation read back later needs this too.
             if let (Some(root), Some(session)) = (&self.saved_root, &self.session_id)
-                && let Err(error) = blocked_calls::save(root, session, &call)
+                && let Err(error) = blocked_calls::save(root, session, call)
             {
                 tracing::warn!(%error, "Cannot save a Claude blocked call");
             }
-            self.blocked_calls.push_back(call);
+            self.blocked_calls.push_back(call.clone());
             if self.blocked_calls.len() > MAX_TOOLS {
                 self.blocked_calls.pop_front();
             }
         }
         let input = if frame["tool_input"].is_object() {
             Some(frame["tool_input"].to_string())
-        } else if parent.is_some() || string(frame, "agent_id").is_empty() {
-            self.tool_inputs.get(&ScopedId::new(parent, id)).cloned()
         } else {
-            // An agent UUID is not a parent tool-use ID. Without the latter,
-            // no cached input can safely be attributed to this advisory.
-            None
+            call.and_then(|call| self.tool_inputs.get(&call).cloned())
         }
         .filter(|input| input.len() <= chat::PermissionDenial::INPUT_LIMIT);
         let bounded = |value: &str| {
