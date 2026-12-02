@@ -20,7 +20,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use stop_markers::Receipt as StopReceipt;
 use streamed_input::StreamedInput;
@@ -10214,6 +10214,22 @@ impl Skipped {
                 || self.logical_parent.is_some())
     }
 }
+
+fn old_unterminated_tail(file: &File, end: u64, read_started: SystemTime) -> bool {
+    // A recent write or a size change may leave a record incomplete in this
+    // read. Report damage once the observed end is old and still present.
+    const WRITE_GRACE: Duration = Duration::from_secs(5);
+    let Ok(current) = file.metadata() else {
+        return false;
+    };
+    current.len() == end
+        && current
+            .modified()
+            .ok()
+            .and_then(|modified| read_started.duration_since(modified).ok())
+            .is_some_and(|age| age >= WRITE_GRACE)
+}
+
 /// Reads what the start of a record that could not be read still says.
 fn skipped_record(bytes: &[u8], at: usize, oversized: bool) -> Skipped {
     struct Record<'a>(&'a mut Skipped);
@@ -10738,6 +10754,7 @@ impl History {
         stops: Vec<StopReceipt>,
     ) -> Result<Self, super::SetupError> {
         use std::io::BufRead as _;
+        let read_started = SystemTime::now();
         let metadata = file
             .metadata()
             .map_err(|e| super::SetupError::Unavailable(e.to_string()))?;
@@ -10794,9 +10811,14 @@ impl History {
             }
             let (value, count) = match serde_json::from_slice::<Value>(&line) {
                 Ok(value) => (value, count),
-                // The last record, still being written by a conversation open
-                // elsewhere, is not damage: it is read whole next time.
-                Err(_) if position >= metadata.len() && line.last() != Some(&b'\n') => continue,
+                Err(_)
+                    if position >= metadata.len()
+                        && line.last() != Some(&b'\n')
+                        && !old_unterminated_tail(reader.get_ref(), position, read_started) =>
+                {
+                    // A conversation open elsewhere may still be writing it.
+                    continue;
+                }
                 Err(_) => {
                     // A record a crash cut short holds nothing that can be
                     // shown. Claude Code appends its next record to the same

@@ -14694,6 +14694,38 @@ fn skipped_records_do_not_cut_the_conversation_short() {
     assert_eq!(page[2]["message"]["content"], "Second");
 }
 
+#[test]
+fn a_cut_last_record_marks_a_gap_only_after_the_transcript_has_gone_quiet() {
+    let id = "00000000-0000-4000-8000-000000000001";
+    let before = claude_line("before", None, "user", "", "Question");
+    let tail = cut(&claude_line(
+        "last",
+        Some("before"),
+        "assistant",
+        "",
+        "Answer",
+    ));
+    for (old, damaged, expected) in [
+        (false, 0, &["before"][..]),
+        (true, 1, &["before", "1 cut"][..]),
+    ] {
+        let mut file = tempfile::tempfile().unwrap();
+        writeln!(file, "{before}").unwrap();
+        write!(file, "{tail}").unwrap();
+        file.rewind().unwrap();
+        let modified = if old {
+            std::time::UNIX_EPOCH + Duration::from_secs(3600)
+        } else {
+            SystemTime::now()
+        };
+        file.set_modified(modified).unwrap();
+
+        let mut history = History::index(file, id).unwrap();
+        assert_eq!(history.damaged, damaged);
+        assert_eq!(shown(&history.page().unwrap()), expected);
+    }
+}
+
 /// Each record's uuid, or what a gap in its place skipped.
 fn shown(page: &[HistoryRecord]) -> Vec<String> {
     page.iter()
