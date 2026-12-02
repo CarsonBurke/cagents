@@ -211,7 +211,6 @@ pub(super) fn selected_account(spec: &Spec) -> Result<Account, String> {
                 preferred,
                 &entries,
                 now,
-                spec.model.as_deref(),
             ))
         }
     }

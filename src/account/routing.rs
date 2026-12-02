@@ -66,22 +66,10 @@ pub fn select_cached(
     preferred: super::Account,
     entries: &std::collections::BTreeMap<String, super::cache::Entry>,
     now: u64,
-    model: Option<&str>,
 ) -> super::Account {
-    let pool = match (preferred.provider, model) {
-        (crate::agent::Provider::Antigravity, Some(model)) => {
-            let Some(pool) = AntigravityPool::for_model(model) else {
-                return preferred;
-            };
-            Some(pool)
-        }
-        _ => None,
-    };
     let entry = |account: &super::Account| account.cache_key().and_then(|key| entries.get(&key));
-    if !entry(&preferred).is_some_and(|entry| {
-        needs_alternate_for(&preferred, &entry.snapshot, now)
-            || pool.and_then(|pool| pool.remaining(&entry.snapshot, now)) == Some(0.0)
-    }) {
+    if !entry(&preferred).is_some_and(|entry| needs_alternate_for(&preferred, &entry.snapshot, now))
+    {
         return preferred;
     }
     registry
@@ -90,116 +78,37 @@ pub fn select_cached(
         .filter(|candidate| {
             candidate.provider == preferred.provider && candidate.id() != preferred.id()
         })
-        .filter_map(|candidate| {
-            let entry = entry(&candidate)?;
-            let snapshot = &entry.snapshot;
-            let allowance = match pool {
-                Some(pool)
-                    if matches!(snapshot.status, UsageStatus::Ok | UsageStatus::Warning)
-                        && snapshot.ordinary_usage_allowed != Some(false) =>
-                {
-                    pool.remaining(snapshot, now).filter(|left| *left > 0.0)
-                }
-                Some(_) => None,
-                None => available(snapshot, now).then(|| {
-                    snapshot
-                        .binding_window()
-                        .map_or(1.0, super::UsageWindow::left)
-                }),
-            }?;
-            candidate
-                .registry_key()
-                .and_then(|key| registry.find(key))
-                .is_none_or(|registered| {
-                    entry
-                        .identity
-                        .as_ref()
-                        .is_some_and(|identity| !registered.conflicts_with(identity))
-                })
-                .then_some((candidate, allowance))
+        .filter(|candidate| {
+            entry(candidate).is_some_and(|entry| {
+                available(&entry.snapshot, now)
+                    && candidate
+                        .registry_key()
+                        .and_then(|key| registry.find(key))
+                        .is_none_or(|registered| {
+                            entry
+                                .identity
+                                .as_ref()
+                                .is_some_and(|identity| !registered.conflicts_with(identity))
+                        })
+            })
         })
-        .max_by(|(left, left_allowance), (right, right_allowance)| {
-            left_allowance
-                .total_cmp(right_allowance)
+        .max_by(|left, right| {
+            let allowance = |account: &super::Account| {
+                entry(account)
+                    .and_then(|entry| entry.snapshot.binding_window())
+                    .map_or(1.0, super::UsageWindow::left)
+            };
+            allowance(left)
+                .total_cmp(&allowance(right))
                 .then_with(|| right.id().cmp(&left.id()))
         })
-        .map(|(account, _)| account)
         .unwrap_or(preferred)
 }
 
-#[cfg(any(feature = "ui", feature = "host"))]
-#[derive(Clone, Copy)]
-enum AntigravityPool {
-    Gemini,
-    ClaudeAndGpt,
-}
-
-#[cfg(any(feature = "ui", feature = "host"))]
-impl AntigravityPool {
-    fn for_model(model: &str) -> Option<Self> {
-        if model.starts_with("gemini-") {
-            Some(Self::Gemini)
-        } else if model.starts_with("claude-") || model.starts_with("gpt-oss-") {
-            Some(Self::ClaudeAndGpt)
-        } else {
-            None
-        }
-    }
-
-    fn remaining(self, snapshot: &UsageSnapshot, now: u64) -> Option<f32> {
-        // Stable bucket IDs identify the group within /usage. All windows
-        // of that group apply, including periods added by the provider.
-        let mut groups =
-            snapshot
-                .windows
-                .iter()
-                .filter_map(Self::bucket)
-                .filter_map(|(group, id)| {
-                    matches!(
-                        (self, id),
-                        (Self::Gemini, "gemini-5h" | "gemini-weekly")
-                            | (Self::ClaudeAndGpt, "3p-5h" | "3p-weekly")
-                    )
-                    .then_some(group)
-                });
-        let group = groups.next()?;
-        if groups.any(|other| other != group) {
-            return None;
-        }
-        let windows = snapshot
-            .windows
-            .iter()
-            .filter(|window| Self::bucket(window).is_some_and(|(name, _)| name == group));
-        if !fresh_windows(snapshot, now, windows.clone())
-            || windows
-                .clone()
-                .any(|window| !(0.0..=1.0).contains(&window.used))
-        {
-            return None;
-        }
-        windows.map(super::UsageWindow::left).reduce(f32::min)
-    }
-
-    fn bucket(window: &super::UsageWindow) -> Option<(&str, &str)> {
-        if window.kind != WindowKind::Scoped {
-            return None;
-        }
-        window.key.strip_prefix("agy:")?.rsplit_once(':')
-    }
-}
-
 fn fresh(snapshot: &UsageSnapshot, now: u64) -> bool {
-    fresh_windows(snapshot, now, snapshot.windows.iter())
-}
-
-fn fresh_windows<'a>(
-    snapshot: &UsageSnapshot,
-    now: u64,
-    mut windows: impl Iterator<Item = &'a super::UsageWindow>,
-) -> bool {
     snapshot.observed_at <= now.saturating_add(schedule::CLOCK_SLACK)
         && now.saturating_sub(snapshot.observed_at) <= schedule::DISPLAY_STALE_AFTER
-        && !windows.any(|window| {
+        && !snapshot.windows.iter().any(|window| {
             window
                 .resets_at
                 .and_then(|reset| u64::try_from(reset).ok())
@@ -425,8 +334,7 @@ mod tests {
                 let restored = &entries[&alternate.cache_key().unwrap()].snapshot;
                 assert_eq!(restored, &snapshot);
                 assert_eq!(available(restored, now), expected);
-                let selected =
-                    select_cached(&registry, None, preferred.clone(), &entries, now, None);
+                let selected = select_cached(&registry, None, preferred.clone(), &entries, now);
                 assert_eq!(
                     selected,
                     if expected {
@@ -442,102 +350,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[cfg(any(feature = "ui", feature = "host"))]
-    #[test]
-    fn an_explicit_antigravity_model_routes_by_its_own_pool() {
-        use crate::{
-            account::{Account, AccountHome, Identity, cache::Entry, registry},
-            agent::Provider,
-        };
-
-        let now = 2_000_000;
-        let fixture = tempfile::tempdir().unwrap();
-        let preferred = Account {
-            provider: Provider::Antigravity,
-            home: AccountHome::SystemAt {
-                path: fixture.path().join("preferred"),
-            },
-        };
-        let key = uuid::Uuid::from_u128(4031);
-        let alternate =
-            Account::linked(Provider::Antigravity, key, fixture.path().join("alternate"));
-        let identity = Identity::default();
-        let mut registry = registry::Registry::default();
-        registry
-            .register(
-                registry::Registered {
-                    key,
-                    provider: Provider::Antigravity,
-                    linked_home: alternate.resolved_home(),
-                    label: None,
-                    email: None,
-                    organization: None,
-                    added_at: now,
-                },
-                &[],
-            )
-            .unwrap();
-        let window = |group: &str, id: &str, used, resets_at| UsageWindow {
-            key: format!("agy:{group}:{id}"),
-            kind: WindowKind::Scoped,
-            label: "Display name".into(),
-            used,
-            resets_at,
-            span_secs: None,
-            binding: false,
-        };
-        let reading = |gemini, others, gemini_reset| Entry {
-            identity: Some(identity.clone()),
-            snapshot: UsageSnapshot {
-                windows: vec![
-                    window("group-1", "gemini-weekly", gemini, gemini_reset),
-                    window("group-2", "3p-weekly", others, None),
-                ],
-                ordinary_usage_allowed: Some(true),
-                ..UsageSnapshot::state(UsageStatus::Ok, "", now)
-            },
-            inventory_observed_at: Some(now),
-        };
-        let mut entries = std::collections::BTreeMap::from([
-            (preferred.cache_key().unwrap(), reading(0.5, 1.0, None)),
-            (
-                alternate.cache_key().unwrap(),
-                reading(0.0, 0.3, Some(2_001)),
-            ),
-        ]);
-        let choose = |model, entries: &std::collections::BTreeMap<String, Entry>| {
-            select_cached(
-                &registry,
-                None,
-                preferred.clone(),
-                entries,
-                now + 2_000,
-                model,
-            )
-        };
-        assert_eq!(choose(Some("claude-sonnet"), &entries), alternate);
-        assert_eq!(choose(Some("gpt-oss-120b-medium"), &entries), alternate);
-        assert_eq!(choose(Some("gemini-flash"), &entries), preferred);
-        assert_eq!(choose(Some("unmapped-model"), &entries), preferred);
-
-        // A new period in a recognized pool can bind it too.
-        entries
-            .get_mut(&alternate.cache_key().unwrap())
-            .unwrap()
-            .snapshot
-            .windows
-            .push(window("group-2", "monthly", 1.0, None));
-        assert_eq!(choose(Some("claude-sonnet"), &entries), preferred);
-
-        // A candidate with only its Gemini pool left cannot supply Claude.
-        entries.insert(alternate.cache_key().unwrap(), reading(0.0, 1.0, None));
-        assert_eq!(choose(Some("claude-sonnet"), &entries), preferred);
-        let primary = entries.get_mut(&preferred.cache_key().unwrap()).unwrap();
-        primary.snapshot.status = UsageStatus::Limited;
-        assert_eq!(choose(None, &entries), alternate);
-        assert_eq!(choose(Some("unmapped-model"), &entries), preferred);
     }
 
     #[cfg(any(feature = "ui", feature = "host"))]
