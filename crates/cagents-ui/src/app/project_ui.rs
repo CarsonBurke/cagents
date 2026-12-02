@@ -3177,15 +3177,14 @@ fn delete_worktree_with(
         .ok();
     close_sessions(target)?;
     let current = || {
-        let records = service
+        service
             .list_worktrees(&target.repository, &cancellation)
-            .map_err(|error| error.to_string())?;
-        refuse_nested_worktrees(&target.path, &records)?;
-        Ok::<_, String>(
-            records
-                .into_iter()
-                .find(|record| record.id == id && record.path == target.path),
-        )
+            .map(|records| {
+                records
+                    .into_iter()
+                    .find(|record| record.id == id && record.path == target.path)
+            })
+            .map_err(|error| error.to_string())
     };
     let Some(mut record) = current()? else {
         return Ok(removed);
@@ -3252,6 +3251,10 @@ fn delete_worktree_with(
     {
         return Err(changed.into());
     }
+    let records = service
+        .list_worktrees(&target.repository, &cancellation)
+        .map_err(|error| error.to_string())?;
+    refuse_nested_worktrees(&target.path, &records)?;
     // Confirmation authorizes discarding this worktree's changes. Git owns
     // directory removal and still refuses locked worktrees with one --force.
     let command = worktree_removal_command(target);
@@ -6281,15 +6284,18 @@ pub(in crate::app) mod tests {
             label: "parent".into(),
         };
 
-        let failure = delete_worktree_with(&target, &service, |_| {
-            panic!("a nested worktree must be detected before closing sessions")
-        })
-        .unwrap_err();
-        assert!(failure.contains("another registered worktree"), "{failure}");
-        assert_eq!(
-            std::fs::read_to_string(&draft).unwrap(),
-            "uncommitted work\n"
-        );
+        let assert_preserved = |draft: &Path| {
+            let failure = delete_worktree_with(&target, &service, |_| {
+                panic!("a nested worktree must be detected before closing sessions")
+            })
+            .unwrap_err();
+            assert!(failure.contains("another registered worktree"), "{failure}");
+            assert_eq!(
+                std::fs::read_to_string(draft).unwrap(),
+                "uncommitted work\n"
+            );
+        };
+        assert_preserved(&draft);
 
         std::fs::remove_dir_all(&nested).unwrap();
         let records = service
@@ -6300,6 +6306,28 @@ pub(in crate::app) mod tests {
                 .iter()
                 .any(|record| { record.path == nested && record.prunable_reason.is_some() })
         );
+
+        let alias = root.join("outside");
+        let moved = parent.join("moved");
+        git(
+            &target.repository,
+            &["worktree", "add", "-b", "moved", alias.to_str().unwrap()],
+        );
+        std::fs::rename(&alias, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &alias).unwrap();
+        let draft = moved.join("draft.txt");
+        std::fs::write(&draft, "uncommitted work\n").unwrap();
+        assert!(
+            service
+                .list_worktrees(&target.repository, &cancellation)
+                .unwrap()
+                .iter()
+                .any(|record| record.path == alias && record.prunable_reason.is_none())
+        );
+        assert_preserved(&draft);
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::remove_dir_all(&moved).unwrap();
+
         delete_worktree_with(&target, &service, |_| Ok(())).unwrap();
         assert!(!parent.exists());
     }

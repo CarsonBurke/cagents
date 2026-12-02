@@ -1147,12 +1147,12 @@ impl PreparedWorktreeRemoval {
             )?;
         }
         check_occupancy()?;
+        self.ensure_current()?;
+        head.check()?;
         let records = service
             .list_worktrees(&self.root, &cancellation)
             .map_err(|error| error.to_string())?;
         crate::repository::refuse_nested_worktrees(path, &records)?;
-        self.ensure_current()?;
-        head.check()?;
         if time_left() < DEVICE_GIT_TIMEOUT {
             return Err(too_late.into());
         }

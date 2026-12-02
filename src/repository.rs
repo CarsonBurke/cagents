@@ -170,17 +170,29 @@ pub struct WorktreeRecord {
 /// A prunable registration can still have files on disk, so only confirmed
 /// absence makes it safe to ignore.
 pub fn refuse_nested_worktrees(path: &Path, records: &[WorktreeRecord]) -> Result<(), String> {
-    let nested = records.iter().any(|record| {
-        record.path != path
-            && record.path.starts_with(path)
-            && (record.prunable_reason.is_none()
-                || !record.path.symlink_metadata().is_err_and(|error| {
-                    matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    )
-                }))
-    });
+    let canonical_parent = path.canonicalize().ok();
+    let nested = records
+        .iter()
+        .filter(|record| record.path != path)
+        .any(|record| {
+            if record.path.starts_with(path) {
+                return record.prunable_reason.is_none()
+                    || !record.path.symlink_metadata().is_err_and(|error| {
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        )
+                    });
+            }
+            // Git can still list a checkout through an alias outside the parent
+            // if the checkout directory was moved by hand.
+            canonical_parent.as_ref().is_some_and(|parent| {
+                record
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|checkout| checkout != *parent && checkout.starts_with(parent))
+            })
+        });
     if nested {
         return Err(
             "This worktree contains another registered worktree. Move or remove it first.".into(),
