@@ -155,8 +155,13 @@ pub(in crate::host) fn guard_predecessor_removal(
     let CardKind::Chat(source) = &before.kind else {
         return Ok(());
     };
-    let same_conversation_after_resume = |session: &Session| {
-        session.id != source.id && same_conversation(&source.launch, &session.launch)
+    // An ended Claude actor can name its conversation in the retirement
+    // receipt after the last pane descriptor was saved.
+    let unnamed_claude = source.has_unnamed_retained_claude_actor();
+    let possible_successor = |session: &Session| {
+        session.id != source.id
+            && (same_conversation(&source.launch, &session.launch)
+                || (unnamed_claude && session.launch.provider == Provider::Claude))
     };
     let starting = state
         .chat_spawning
@@ -167,13 +172,11 @@ pub(in crate::host) fn guard_predecessor_removal(
                 .values()
                 .map(|startup| &startup.requested),
         )
-        .filter(|session| same_conversation_after_resume(session));
+        .filter(|session| possible_successor(session));
     let resident = state
         .chats
         .values()
-        .filter(|record| {
-            same_conversation_after_resume(&record.session) && record.handle.owns_work()
-        })
+        .filter(|record| possible_successor(&record.session) && record.handle.owns_work())
         .map(|record| &record.session);
     for successor in starting.chain(resident) {
         let placement = Registry::chat_placement_in(db, successor.id)?;
@@ -1431,24 +1434,31 @@ for line in sys.stdin:
         .unwrap();
     }
 
-    #[test]
-    fn a_close_of_the_stopped_source_keeps_its_starting_successor_in_the_pane() {
-        let fixture = Fixture::new();
-        let stopped = stopped_omp_pane(&fixture);
-        let model = fixture.model();
+    fn remove_saved_pane(
+        fixture: &Fixture,
+        model: &crate::workspace_model::WorkspaceModel,
+    ) -> ModelEdit {
         let view = &model.views[0];
-        let close = ModelEdit::ChangeView {
+        ModelEdit::ChangeView {
             scope: fixture.scope.clone(),
             expected_revision: view.revision,
             operation: uuid::Uuid::new_v4(),
             change: Change::RemoveSource {
                 registry: model.identity,
-                repository: stopped.launch.recipe.working_directory.clone(),
+                repository: fixture._directory.path().into(),
                 before: view.panes[0].clone(),
                 terminal: None,
                 capture: None,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn a_close_of_the_stopped_source_keeps_its_starting_successor_in_the_pane() {
+        let fixture = Fixture::new();
+        let stopped = stopped_omp_pane(&fixture);
+        let model = fixture.model();
+        let close = remove_saved_pane(&fixture, &model);
 
         let ServerResponse::ChatResumePrepared { session } = super::super::process(
             &fixture.host,
@@ -1489,6 +1499,62 @@ for line in sys.stdin:
             .unwrap();
         crate::host::workspace::edit(&fixture.host, 1, close).unwrap();
         assert!(fixture.model().views[0].panes.is_empty());
+    }
+
+    #[test]
+    fn a_close_of_an_unnamed_claude_source_keeps_its_starting_successor_in_the_pane() {
+        let fixture = Fixture::new();
+        let mut source = fixture.candidate();
+        source.launch.provider = Provider::Claude;
+        source.launch.recipe.program = fixture
+            ._directory
+            .path()
+            .join("claude")
+            .display()
+            .to_string();
+        source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        let mut proof = fixture.host.lock().unwrap().proof().clone();
+        proof.boot_id = BootId::new("previous-boot");
+        source.proof = Some(proof);
+        assert!(source.has_unnamed_retained_claude_actor());
+
+        let from_saved_view = update(&fixture, &fixture.request.source, &source);
+        let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+        assert!(
+            writer
+                .lock()
+                .unwrap()
+                .apply(&from_saved_view)
+                .unwrap()
+                .changed
+        );
+        let model = fixture.model();
+        let close = remove_saved_pane(&fixture, &model);
+
+        // Model the two results of a prepared resume after inspecting the
+        // source's retirement, which may have learned its conversation ID.
+        for conversation in [Some(uuid::Uuid::new_v4().to_string()), None] {
+            let mut successor = source.clone();
+            successor.id = TerminalId::new();
+            successor.proof = None;
+            successor.native_continuity = chat::NativeContinuity::ReconnectOnly;
+            successor.launch.session_id = conversation;
+            assert!(chat::is_retained_resume_successor(&source, &successor));
+            drop(
+                writer
+                    .lock()
+                    .unwrap()
+                    .succeed(successor.id, source.id, None, |_| false)
+                    .unwrap(),
+            );
+            let _admission = capacity::Reservation::new(&fixture.host, &successor)
+                .unwrap()
+                .unwrap();
+            let conflict =
+                crate::host::workspace::edit(&fixture.host, 1, close.clone()).unwrap_err();
+            assert_eq!(conflict.message, Registry::VIEW_REMOVAL_CONFLICT);
+            assert_eq!(fixture.model(), model);
+        }
     }
 
     #[test]
