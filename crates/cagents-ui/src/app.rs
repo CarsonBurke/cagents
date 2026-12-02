@@ -18458,6 +18458,8 @@ impl Application for Cagents {
             ),
             part!("document tone", self.document_tone_subscription()),
             part!("update", self.update_subscription()),
+            #[cfg(feature = "integrated-browser")]
+            part!("chrome popup", self.chrome_popup_subscription()),
             Subscription::run_with(
                 TerminalWakeSource(self.terminal_wake_rx.clone()),
                 terminal_wake_stream,

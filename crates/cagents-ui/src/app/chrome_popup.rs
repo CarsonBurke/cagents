@@ -97,6 +97,25 @@ pub(super) struct State {
     /// The workspace switcher opened with no browser page in view to keep,
     /// so for its hold the window draws it, as it always did.
     switcher_in_window: bool,
+    /// Whether the window has drawn the held switcher yet, which its
+    /// surface waits for.
+    switcher_frame: SwitcherFrame,
+}
+
+/// Whether the window has drawn the workspace switcher it holds. Its
+/// surface is asked for only once it has: asked for in the update that
+/// opens the switcher, the session's first popup surface held up the
+/// window's frame for tens of milliseconds, while the pages it hides went
+/// at once, leaving their panes blank.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SwitcherFrame {
+    /// No switcher is held, or its surface hasn't been wanted yet.
+    #[default]
+    Unseen,
+    /// Its surface waits for the window's next frame.
+    Awaited,
+    /// The window has drawn it.
+    Drawn,
 }
 
 struct Shown {
@@ -127,6 +146,8 @@ pub enum Action {
     /// Dialog surface `0` opened while control `1` had the keyboard in the
     /// window's copy of it.
     ModalFocused(window::Id, Option<widget::Id>),
+    /// The window drew a frame while the switcher's surface waited for one.
+    SwitcherDrawn,
 }
 
 /// How long a surface may take to open before its popup gives up on it:
@@ -225,6 +246,19 @@ impl Shown {
 }
 
 impl Cagents {
+    /// Tells of the window's next frame while the switcher's surface waits
+    /// for it.
+    pub(super) fn chrome_popup_subscription(&self) -> Subscription<Message> {
+        match self.core.main_window_id() {
+            Some(window) if self.chrome_popup.switcher_frame == SwitcherFrame::Awaited => {
+                crate::workspace_widget::animation_frames(window, |_| {
+                    Message::ChromePopup(Action::SwitcherDrawn)
+                })
+            }
+            _ => Subscription::none(),
+        }
+    }
+
     /// Whether the palette or a rename is open over the window.
     fn window_overlay_open(&self) -> bool {
         self.palette.is_open() || self.chrome_ui.is_renaming()
@@ -485,6 +519,14 @@ impl Cagents {
                 }
                 _ => Task::none(),
             },
+            Action::SwitcherDrawn => {
+                // The surface is asked for as the update ends: see
+                // `reconcile_chrome_popup`.
+                if self.chrome_popup.switcher_frame == SwitcherFrame::Awaited {
+                    self.chrome_popup.switcher_frame = SwitcherFrame::Drawn;
+                }
+                Task::none()
+            }
             Action::ModalFocused(surface, control) => {
                 let Some(shown) = self
                     .chrome_popup
@@ -744,6 +786,7 @@ impl Cagents {
             .filter(|shown| shown.shows == Shows::Modal);
         if !self.workspace_switcher_open() {
             self.chrome_popup.switcher_in_window = false;
+            self.chrome_popup.switcher_frame = SwitcherFrame::Unseen;
         }
         // The switcher, opening with no page in view, is drawn in the window
         // for its hold.
@@ -765,6 +808,14 @@ impl Cagents {
                 if self.window_layer_view().is_none() {
                     tracing::warn!("a dialog is open with nothing to show");
                     return Task::batch([task, self.give_up_chrome_popup(Shows::Modal)]);
+                }
+                // The switcher's surface waits for the window to draw the
+                // switcher, and hide the pages, first; a dialog's doesn't,
+                // as the window doesn't draw it meanwhile.
+                if !self.modal_is_open() && self.chrome_popup.switcher_frame != SwitcherFrame::Drawn
+                {
+                    self.chrome_popup.switcher_frame = SwitcherFrame::Awaited;
+                    return task;
                 }
                 let replaced = self.destroy_chrome_popup();
                 let shown = self.show_chrome_popup(Shows::Modal, iced::Rectangle::default());
@@ -1185,6 +1236,17 @@ mod tests {
         took
     }
 
+    /// The window draws the held switcher, whose surface is then asked for.
+    fn switcher_drawn(app: &mut Cagents) {
+        assert!(
+            app.chrome_popup.shown.is_none(),
+            "the surface waits for the window's frame"
+        );
+        assert_eq!(app.chrome_popup.switcher_frame, SwitcherFrame::Awaited);
+        drop(app.update_chrome_popup(Action::SwitcherDrawn));
+        drop(app.reconcile_chrome_popup(Task::none()));
+    }
+
     fn shown_surface(app: &Cagents) -> Option<(Shows, window::Id)> {
         app.chrome_popup
             .shown
@@ -1244,6 +1306,7 @@ mod tests {
         let card = app.workspace.focused().expect("a pane");
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
+        switcher_drawn(&mut app);
         let (shows, surface) = shown_surface(&app).expect("the switcher's surface");
         assert_eq!(shows, Shows::Modal);
         assert!(app.window_layer_open() && !app.modal_is_open());
@@ -1268,6 +1331,37 @@ mod tests {
         drop(app.reconcile_chrome_popup(Task::none()));
         assert!(app.chrome_popup.shown.is_none());
         assert_eq!(app.switcher_in_window(), None);
+    }
+
+    /// Each hold over a page asks for the switcher's surface only once the
+    /// window has drawn the switcher, hiding the pages: a frame drawn
+    /// before the hold, or during the one before, doesn't count.
+    #[test]
+    fn each_holds_surface_waits_for_the_window_to_draw_the_switcher() {
+        let _surfaces = WithSurfaces::over_a_page();
+        let mut app = crate::app::tests::workspace_switcher_test_app_with_pane(3);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.window_width = 1600.0;
+        app.window_height = 1000.0;
+        drop(app.update_chrome_popup(Action::SwitcherDrawn));
+        for _ in 0..2 {
+            app.cycle_right();
+            drop(app.reconcile_chrome_popup(Task::none()));
+            assert_eq!(app.switcher_in_window(), Some(SwitcherInWindow::Kept));
+            assert!(
+                app.switcher_awaits_surface(),
+                "the window draws it meanwhile"
+            );
+            switcher_drawn(&mut app);
+            assert_eq!(
+                shown_surface(&app).map(|(shows, _)| shows),
+                Some(Shows::Modal)
+            );
+            app.cancel_workspace_preview();
+            drop(app.reconcile_chrome_popup(Task::none()));
+            assert!(app.chrome_popup.shown.is_none());
+            assert_eq!(app.chrome_popup.switcher_frame, SwitcherFrame::Unseen);
+        }
     }
 
     /// With no browser page in view, the switcher has nothing to keep in
@@ -1301,6 +1395,7 @@ mod tests {
         assert!(app.workspace_switcher_takes_surface());
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
+        switcher_drawn(&mut app);
         assert_eq!(
             shown_surface(&app).map(|(shows, _)| shows),
             Some(Shows::Modal)
@@ -1341,6 +1436,7 @@ mod tests {
         app.window_height = 1000.0;
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
+        switcher_drawn(&mut app);
         let (_, surface) = shown_surface(&app).expect("the switcher's surface");
         drop(app.chrome_popup_surface_opened(surface));
         assert_eq!(app.switcher_in_window(), Some(SwitcherInWindow::Covered));
@@ -1370,6 +1466,7 @@ mod tests {
         let selected = app.workspace_switcher_selection();
         assert_ne!(selected, previous);
         drop(app.reconcile_chrome_popup(Task::none()));
+        switcher_drawn(&mut app);
         let (_, surface) = shown_surface(&app).expect("the switcher's surface");
         drop(app.chrome_popup_surface_opened(surface));
         drop(app.update_chrome_popup(Action::ModalFocused(surface, None)));
@@ -1401,6 +1498,7 @@ mod tests {
         let card = app.workspace.focused().expect("a pane");
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
+        switcher_drawn(&mut app);
         let (_, surface) = shown_surface(&app).expect("the switcher's surface");
         drop(app.update_chrome_popup(Action::Due(surface)));
         assert!(app.chrome_popup.shown.is_none());
@@ -1417,6 +1515,7 @@ mod tests {
         assert!(app.modal_is_surface());
         app.cycle_right();
         drop(app.reconcile_chrome_popup(Task::none()));
+        switcher_drawn(&mut app);
         assert_eq!(
             shown_surface(&app).map(|(shows, _)| shows),
             Some(Shows::Modal)
@@ -1509,6 +1608,7 @@ mod tests {
         drop(app.select_workspace_preview(19));
         assert!(app.chrome_ui.workspace_switcher_scroll > 0.0);
         drop(app.reconcile_chrome_popup(Task::none()));
+        switcher_drawn(&mut app);
         let (_, surface) = shown_surface(&app).expect("the switcher's surface");
         drop(app.update(Message::WorkspaceSwitcherScrolled { since, offset: 0.0 }));
         drop(app.chrome_popup_surface_opened(surface));
