@@ -3918,6 +3918,14 @@ impl Worker {
                         Some((name.to_owned(), command.get_env(name)?.to_str()?.to_owned()))
                     })
                     .collect();
+                if crate::agent::antigravity::launch_home(&execution)?.is_some() {
+                    crate::agent::antigravity::check_terminal_version(
+                        &execution.program,
+                        &execution.working_directory,
+                        command.get_env("PATH"),
+                        command.get_env("HOME"),
+                    )?;
+                }
                 let _account = crate::account::registry::authorize_spawn(
                     &environment,
                     None,

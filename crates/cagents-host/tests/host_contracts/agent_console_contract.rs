@@ -465,6 +465,108 @@ impl ChatWire {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn antigravity_managed_signup_and_removal_keep_the_login_in_its_home() {
+    use cagents::{
+        account::remote::{Created, Operation as Lifecycle, Settled},
+        agent::Provider,
+        device_service::{Operation, Reply},
+        model::{TerminalContinuity, TerminalId, TerminalSession},
+        terminal::ipc::TerminalSpawnOptions,
+    };
+
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let fixture = Fixture::with_claude();
+    let system = fixture.install_antigravity();
+    fs::write(system.join("signed-out"), "").unwrap();
+    let status = fixture.cli(&["daemon", "status"]);
+    let socket = Path::new(status["socket"].as_str().unwrap());
+    let mut wire = ChatWire::connect(socket);
+    let lifecycle = |wire: &mut ChatWire, operation: Lifecycle| {
+        let response = wire.request(ClientRequest::DeviceOperation {
+            operation: Operation::AccountLifecycle { operation },
+        });
+        let ServerResponse::DeviceOperation {
+            reply: Reply::AccountLifecycle(value),
+        } = response
+        else {
+            panic!("unexpected lifecycle response: {response:?}");
+        };
+        value
+    };
+    let provider = Provider::Antigravity;
+    let created: Created = serde_json::from_value(lifecycle(
+        &mut wire,
+        Lifecycle::Create {
+            provider,
+            copy_codex_config: false,
+        },
+    ))
+    .unwrap();
+    let launch = created.recipe;
+    assert_eq!(
+        cagents::agent::antigravity::selected_home(&launch.arguments),
+        Ok(Some(created.home.as_path())),
+    );
+    let terminal_id = TerminalId::new();
+    let response = wire.request(ClientRequest::Spawn {
+        session: TerminalSession {
+            id: terminal_id,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe: launch.clone(),
+                last_exit: None,
+            },
+            launch,
+        },
+        options: TerminalSpawnOptions::default(),
+    });
+    assert!(
+        matches!(response, ServerResponse::Spawned { .. }),
+        "{response:?}"
+    );
+
+    let token = cagents::agent::antigravity::oauth_token(&created.home);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !token.is_file() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(token.is_file(), "the scoped sign-in never finished");
+    assert!(
+        !cagents::agent::antigravity::oauth_token(&fixture.root.path().join("home/.gemini"))
+            .exists()
+    );
+    wire.request(ClientRequest::ShutdownTerminal { terminal_id });
+
+    let settled: Settled = serde_json::from_value(lifecycle(
+        &mut wire,
+        Lifecycle::Register {
+            provider,
+            key: created.key,
+        },
+    ))
+    .unwrap();
+    assert!(matches!(settled, Settled::Registered { .. }), "{settled:?}");
+    let id = format!("agy/{}", created.key);
+    fixture.cli(&["account", "remove", &id, "--yes"]);
+    assert!(token.is_file());
+    assert!(
+        created
+            .home
+            .parent()
+            .unwrap()
+            .join(format!(".released-{}", created.key))
+            .is_file()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn antigravity_agent_reopens_its_exact_conversation_after_a_daemon_crash() {
     if retained_fixture::run_isolated() {
         return;

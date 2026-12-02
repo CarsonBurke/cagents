@@ -74,8 +74,8 @@ fn fraction(value: f64) -> f32 {
 /// home cagents selected for the launch cagents was started from, which is
 /// that account's and never the system's (see [`inherited_selections`]). It
 /// is never moved or rewritten. A managed home is a directory cagents created for a
-/// further login of the same provider; the CLI is pointed at it through the
-/// same variable, so two accounts never share a credential store.
+/// further login of the same provider. The CLI selects it through its own
+/// home variable or option.
 ///
 /// A managed home is named by the key cagents gave it, and its path is kept
 /// beside the key only so nothing has to recompute it: the key alone decides
@@ -638,8 +638,7 @@ impl Account {
         ]
     }
 
-    /// The providers cagents can add accounts for, in the order they are
-    /// listed.
+    /// The providers with additional sign-ins in the Accounts interface.
     pub const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
 
     /// Providers with a separate home per additional sign-in. Accounts UI
@@ -799,7 +798,8 @@ impl Account {
     }
 
     /// Binds `recipe`'s provider home to this account, replacing whatever
-    /// binding it had: exports [`Self::launch_home`], or, where that is
+    /// binding it had. Antigravity uses an argument and leaves the process
+    /// home alone. For environment-based bindings, exports [`Self::launch_home`], or, where that is
     /// `None` for the system Claude login, unsets the variable, so the CLI
     /// resolves its default as the reader's own `claude` and this account's
     /// probe do, whatever the process that spawns it inherited. A daemon

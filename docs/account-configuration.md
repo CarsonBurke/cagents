@@ -236,7 +236,8 @@ Claude and Codex, which keep their logins in files, kept working.
 
 Cagents sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` on every Antigravity process it
 starts, and Antigravity then keeps its sign-in in
-`~/.gemini/antigravity-cli/antigravity-oauth-token` instead. Every path sets it:
+`antigravity-cli/antigravity-oauth-token` within the selected Antigravity home.
+The system home is `~/.gemini`. Every path sets the variable:
 
 - new conversations and agents
 - conversations resumed or restored after a daemon upgrade, including recipes
@@ -281,19 +282,46 @@ Keychain locked in the same way. A conversation or terminal whose Antigravity
 was already running when the daemon was upgraded keeps the environment it
 started with until its Antigravity starts again.
 
+### Separate Antigravity homes
+
+Use Antigravity 1.5.22 or later for a separate sign-in. A managed account gets
+a private directory under `accounts/agy/<id>` in the data directory on the
+device that runs the agent. To use an existing
+directory, run `cagents account link agy /absolute/antigravity-home`. For a
+remote device, add `--device NAME` and give the path on that device. Point
+to the directory that contains `antigravity-cli/`. The system home
+`~/.gemini` already has an account row.
+
+Cagents passes the selected directory to `agy` as `--gemini_dir` for chats,
+sign-in terminals, account checks and usage. Google sign-in uses the same
+paste-code flow locally and over SSH. A shell where you run `agy` on its own
+uses the system sign-in. Antigravity's XDG configuration, including plugin
+secrets under `~/.config/antigravity` by default, is shared across its homes.
+
+Saved chats retain the home they started with. A saved launch without an
+account home uses the system sign-in. Conversation history lives with its
+home. Use `cagents account remove agy/ACCOUNT-ID --yes` to forget a linked
+or managed Antigravity account and keep its files. Cagents cannot sign the
+account out or transfer its chat history.
+
+The registry uses a newer format while it contains separate Antigravity
+accounts or pending sign-ins. Use this version of cagents to change those
+registrations or start managed accounts while that format is in use.
+
 ### Telemetry and interaction data
 
 Cagents starts Antigravity chats with `agy acp --disable-telemetry`. Google
 documents this flag as disabling telemetry for that ACP server.
 [Antigravity ACP reference](https://antigravity.google/docs/ide/extensions/acp/)
 
-Antigravity saves **Enable Telemetry** with the signed-in Google account. In
-`agy`, open `/config` and turn off **Enable Telemetry** to opt out of Google's
-use of interactions to evaluate, develop and improve its products and machine
+Antigravity saves **Enable Telemetry** with the signed-in Google account. For
+a separate home, open `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy --gemini_dir "/absolute/antigravity-home"`
+and confirm the account. Open `/config` and turn off **Enable Telemetry** to opt
+out of Google's use of interactions to evaluate, develop and improve its products and machine
 learning technologies. Google continues to use data to provide the service,
 process feedback and keep Antigravity safe. Business accounts have the toggle
 off. Cagents does not set the account preference during account creation.
-[Antigravity account settings](https://antigravity.google/docs/workspace)
+[Antigravity CLI settings reference](https://antigravity.google/docs/cli-reference)
 [Google Antigravity terms, section 5](https://antigravity.google/terms)
 
 ### Security
@@ -356,7 +384,7 @@ account was removed and offers another account instead.
 
 ## Registering an existing account home from the CLI
 
-Link one existing Claude or Codex home on the selected device:
+Link an existing Claude, Codex, or Antigravity home on the selected device.
 
 ```sh
 cagents --device local account link codex '/absolute/path/to/selected-codex-home'

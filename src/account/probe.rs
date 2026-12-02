@@ -935,6 +935,59 @@ fn command_with_path(account: &Account, program: &Path, search_path: Option<&OsS
     command
 }
 
+/// Check the CLI before starting a probe or offering a scoped sign-in. Old
+/// versions can use the system keyring, which cannot attest this account home.
+pub(crate) async fn require_antigravity_account_home(
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<(), String> {
+    use crate::agent::antigravity::{ACCOUNT_HOME_UNSUPPORTED, supports_account_home};
+    let mut command = command_with_path(
+        &Account::system(Provider::Antigravity),
+        program,
+        search_path,
+    );
+    command
+        .arg("--version")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut group = Group::spawn(command).await?;
+        let mut output = Vec::new();
+        group
+            .stdout()?
+            .take(4096)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| ACCOUNT_HOME_UNSUPPORTED.to_owned())?;
+        group.finish().await;
+        Ok::<_, String>(output)
+    })
+    .await
+    .map_err(|_| ACCOUNT_HOME_UNSUPPORTED.to_owned())??;
+    let text = std::str::from_utf8(&result).unwrap_or_default();
+    if text.split_ascii_whitespace().any(supports_account_home) {
+        Ok(())
+    } else {
+        Err(ACCOUNT_HOME_UNSUPPORTED.into())
+    }
+}
+
+fn antigravity_command(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<Command, String> {
+    let mut command = command_with_path(account, program, search_path);
+    if let Some(home) = account.launch_home() {
+        let home = home
+            .to_str()
+            .filter(|home| Path::new(home).is_absolute() && !home.contains('\0'))
+            .ok_or("Antigravity needs an absolute account home")?;
+        command.args([crate::agent::antigravity::HOME_OPTION, home]);
+    }
+    Ok(command)
+}
+
 /// Runs the entry point that a new launch uses, or a staged binary awaiting
 /// installation. Merely asking for the version should never trigger an update.
 #[cfg(feature = "host")]
