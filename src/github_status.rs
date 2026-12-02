@@ -64,14 +64,18 @@ impl<E: ProcessExecutor> StatusService<E> {
             .map_err(|error| {
                 classify_failure(&error.stdout, &error.stderr, resource)
                     .map(StatusError::RateLimited)
-                    .unwrap_or_else(|| StatusError::Message(reported(&error.reported_detail())))
+                    .unwrap_or_else(|| StatusError::Message(error.reported_detail()))
             })?;
         if !output.success {
             if let Some(limit) = classify_failure(&output.stdout, &output.stderr, resource) {
                 return Err(StatusError::RateLimited(limit));
             }
-            let failure = output.require_success(&self.gh).unwrap_err();
-            return Err(StatusError::Message(reported(&failure.reported_detail())));
+            return Err(StatusError::Message(
+                output
+                    .require_success(&self.gh)
+                    .unwrap_err()
+                    .reported_detail(),
+            ));
         }
         let body = response_body(&output.stdout);
         let headers = String::from_utf8_lossy(&output.stdout[..output.stdout.len() - body.len()])
@@ -117,9 +121,9 @@ impl<E: ProcessExecutor> StatusService<E> {
                 .filter_map(|error| error["message"].as_str())
                 .collect::<Vec<_>>()
                 .join("; ");
-            return Err(StatusError::Message(reported(&format!(
+            return Err(StatusError::Message(format!(
                 "GitHub GraphQL error: {messages}"
-            ))));
+            )));
         }
         let data = envelope
             .as_object_mut()
@@ -215,11 +219,11 @@ impl StatusError {
 fn reported(detail: &str) -> String {
     let line = detail.lines().map(str::trim).find(|line| !line.is_empty());
     let line = line.unwrap_or_default();
-    let bounded = match line.char_indices().nth(FAILURE_DETAIL_LIMIT) {
+    let line = crate::github_failure::without_credentials(line);
+    match line.char_indices().nth(FAILURE_DETAIL_LIMIT) {
         Some((index, _)) => format!("{}\u{2026}", &line[..index]),
-        None => line.to_owned(),
-    };
-    crate::github_failure::without_credentials(&bounded)
+        None => line,
+    }
 }
 
 fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<RateLimit> {
@@ -877,7 +881,7 @@ fn read_with<E: ProcessExecutor>(
             cached.fetched_at = Some(completed);
             cached.error = None;
         }
-        Err(error) => cached.error = Some(error.to_string()),
+        Err(error) => cached.error = Some(reported(&error.to_string())),
     }
     store(&path, &cached).map_err(|error| error.to_string())?;
     Ok(cached.report(key, "network", completed))
@@ -2125,6 +2129,17 @@ mod tests {
         )
         .into_bytes();
         assert_eq!(read(refused), "GitHub GraphQL error: [redacted] refused");
+        let mut refused = response(serde_json::Value::Null);
+        let message = format!("ghp_secret {}\nmore", "x".repeat(FAILURE_DETAIL_LIMIT));
+        refused.stdout = format!(
+            "HTTP/2.0 200 OK\r\n\r\n{}",
+            serde_json::json!({"errors": [{"message": message}]})
+        )
+        .into_bytes();
+        let shown = read(refused);
+        assert!(shown.starts_with("GitHub GraphQL error: [redacted] xx"));
+        assert!(shown.ends_with("x\u{2026}"));
+        assert_eq!(shown.chars().count(), FAILURE_DETAIL_LIMIT + 1);
         let kept = Cached {
             fetched_at: None,
             snapshot: None,
