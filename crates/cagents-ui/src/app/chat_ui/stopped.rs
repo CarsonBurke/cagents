@@ -74,7 +74,7 @@ impl Runtime {
         let idle = !transitioning
             && self.commands.is_idle()
             && self.attachment_chooser_pending.is_none()
-            && self.pastes_pending == 0;
+            && self.attachment_inserts.count() == 0;
         if self.capacity_refused() {
             return if idle {
                 Readiness::Recovers(Press::Reconnect)
@@ -122,7 +122,7 @@ impl Runtime {
         let enabled = !transitioning
             && self.commands.is_idle()
             && self.attachment_chooser_pending.is_none()
-            && self.pastes_pending == 0
+            && self.attachment_inserts.count() == 0
             && (!saved_history || !snapshot.history_loading);
         if let Some(reopen) = self.start_blocked {
             let guidance = reopen.guidance(unresumable, self.is_draft(), self.update_wait);

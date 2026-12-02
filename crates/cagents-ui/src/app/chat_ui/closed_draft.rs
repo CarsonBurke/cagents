@@ -97,8 +97,7 @@ impl Cagents {
         }) else {
             return Task::none();
         };
-        runtime.replace_draft(text_editor::Content::new());
-        runtime.end_history_walk();
+        runtime.replace_edited_draft(text_editor::Content::new());
         self.chat_ui.drafts.remove(&target.card);
         self.persist();
         Task::none()
@@ -107,12 +106,7 @@ impl Cagents {
 
 impl Runtime {
     pub(super) fn has_unsent_text(&self) -> bool {
-        let content = self
-            .history_stash
-            .as_ref()
-            .filter(|_| self.history_cursor.is_some())
-            .map_or(&self.composer, |stash| &stash.composer);
-        !content.is_empty()
+        !self.unsent_composer().is_empty()
     }
 
     pub(super) fn expected_remote_close_error(&self, error: &str) -> bool {
@@ -126,8 +120,8 @@ impl Runtime {
             && self.followups.is_empty()
             && self.recalling.is_empty()
             && self.attachment_chooser_pending.is_none()
-            && self.pastes_pending == 0
-            && self.image_pastes_saving == 0
+            && self.attachment_inserts.count() == 0
+            && self.attachment_inserts.image_saves() == 0
     }
 
     pub(super) fn closed_draft_controls(&self, transitioning: bool) -> Element<'_, Message> {
@@ -423,12 +417,17 @@ mod tests {
         let (mut app, target, channel, _) = fixture("still mine");
         retire(&mut app, channel, target.card);
         let revision = runtime(&app, target).revision;
-        app.chat_runtime_mut(target).unwrap().pastes_pending = 1;
+        let ticket = app
+            .chat_runtime_mut(target)
+            .unwrap()
+            .begin_attachment_insert();
         assert!(
             actions(app.handle_chat_ui(Action::DiscardClosedDraft(target, revision))).is_empty()
         );
         assert_eq!(runtime(&app, target).unsent_text(), "still mine");
-        app.chat_runtime_mut(target).unwrap().pastes_pending = 0;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .cancel_attachment_insert(ticket.id, None);
         // Exercise the original ordering through actual start/Ready handlers:
         // the replacement is installed before the old canonical tombstone,
         // while its descriptor update has not been acknowledged.

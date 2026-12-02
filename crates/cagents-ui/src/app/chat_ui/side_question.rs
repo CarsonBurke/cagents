@@ -196,7 +196,7 @@ impl Cagents {
             Some("Write a question after /btw.".into())
         } else if !runtime.attachments.is_empty() {
             Some("A side question can't carry attachments. Remove them, or send a message.".into())
-        } else if runtime.pastes_pending > 0 {
+        } else if runtime.attachment_inserts.count() > 0 {
             Some("Wait for the paste to finish, then ask again.".into())
         } else {
             None
