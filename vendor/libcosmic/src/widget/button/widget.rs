@@ -54,6 +54,7 @@ pub struct Button<'a, Message> {
     style: crate::theme::Button,
     variant: Variant<Message>,
     force_enabled: bool,
+    focus_stop: bool,
 }
 
 impl<'a, Message: Clone + 'a> Button<'a, Message> {
@@ -77,6 +78,7 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
             style: crate::theme::Button::default(),
             variant: Variant::Normal,
             force_enabled: false,
+            focus_stop: false,
         }
     }
 
@@ -91,6 +93,7 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
             #[cfg(feature = "a11y")]
             description: None,
             force_enabled: false,
+            focus_stop: false,
             #[cfg(feature = "a11y")]
             label: None,
             content: content.into(),
@@ -244,6 +247,14 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
         self
     }
 
+    /// Keeps the [`Button`] a Tab stop while it is disabled, for one disabled
+    /// for a moment, so the keyboard can rest on it until it is back.
+    #[inline]
+    pub fn focus_stop(mut self, focus_stop: bool) -> Self {
+        self.focus_stop = focus_stop;
+        self
+    }
+
     /// Sets the widget to a selected state.
     ///
     /// Displays a selection indicator on image buttons.
@@ -356,7 +367,7 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
             );
         });
         let state = tree.state.downcast_mut::<State>();
-        if self.on_press.is_some() || self.on_press_down.is_some() {
+        if self.on_press.is_some() || self.on_press_down.is_some() || self.focus_stop {
             operation.focusable(Some(&self.id), layout.bounds(), state);
         } else {
             operation.focusable(Some(&self.id), layout.bounds(), &mut Disabled(state));
@@ -455,7 +466,19 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
         let state = tree.state.downcast_ref::<State>();
 
         let mut styling = if !is_enabled {
-            theme.disabled(&self.style)
+            let disabled = theme.disabled(&self.style);
+            // A button disabled while it holds the keyboard keeps its focus
+            // ring, so the keyboard isn't left somewhere it can't be seen.
+            if state.is_focused {
+                let focused = theme.active(true, self.selected, &self.style);
+                Style {
+                    outline_width: focused.outline_width,
+                    outline_color: focused.outline_color,
+                    ..disabled
+                }
+            } else {
+                disabled
+            }
         } else if is_mouse_over {
             if state.is_pressed {
                 if !self.selected && matches!(self.style, crate::theme::Button::HeaderBar) {
@@ -839,7 +862,9 @@ pub fn update<'a, Message: Clone>(
                     shell.capture_event();
                     return;
                 }
-            } else if on_press_down.is_some() {
+            } else {
+                // Also one disabled between a press and its release: left
+                // pressed, it would take a later release for its own.
                 let state = state();
                 if state.is_pressed {
                     state.is_pressed = false;

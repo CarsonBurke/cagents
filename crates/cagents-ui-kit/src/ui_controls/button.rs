@@ -695,9 +695,9 @@ mod tests {
     }
 
     /// Tab moves through the buttons that can act and passes a disabled one
-    /// over. A button disabled while focused, such as Refresh while it runs,
-    /// keeps the focus, and Tab moves on from it. Operations that locate
-    /// buttons still find a disabled one.
+    /// over. A button disabled while focused keeps the focus, and Tab moves
+    /// on from it. Operations that locate buttons still find a disabled one.
+    /// One kept a stop, as Refresh is while its check runs, remains one.
     #[test]
     fn disabled_buttons_are_not_focus_stops() {
         use cosmic::iced::Size;
@@ -710,7 +710,7 @@ mod tests {
 
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let ids = ["first", "disabled", "last"].map(widget::Id::new);
-        let row = |enabled: [bool; 3]| -> Element<'static, u8> {
+        let row = |enabled: [bool; 3], stays: bool| -> Element<'static, u8> {
             widget::row::with_children(
                 ids.iter()
                     .zip(enabled)
@@ -720,6 +720,7 @@ mod tests {
                             .id(id.clone())
                             .width(Length::Fixed(80.0))
                             .on_press_maybe(enabled.then_some(index as u8))
+                            .focus_stop(stays && index == 1)
                             .into()
                     })
                     .collect::<Vec<_>>(),
@@ -760,7 +761,7 @@ mod tests {
             found.lock().unwrap().clone()
         };
 
-        let mut element = row([true, false, true]);
+        let mut element = row([true, false, true], false);
         let mut tree = Tree::new(&element);
         run(&mut element, &mut tree, Box::new(focusable::focus_next()));
         assert_eq!(focused(&mut element, &mut tree), Some(ids[0].clone()));
@@ -807,14 +808,14 @@ mod tests {
             "operations still find the disabled button"
         );
 
-        let mut element = row([true, true, true]);
+        let mut element = row([true, true, true], false);
         tree.diff(element.as_widget_mut());
         run(
             &mut element,
             &mut tree,
             Box::new(focusable::focus(ids[1].clone())),
         );
-        let mut element = row([true, false, true]);
+        let mut element = row([true, false, true], false);
         tree.diff(element.as_widget_mut());
         assert_eq!(
             focused(&mut element, &mut tree),
@@ -836,6 +837,27 @@ mod tests {
             focused(&mut element, &mut tree),
             Some(ids[0].clone()),
             "and does not return to it"
+        );
+
+        let mut element = row([true, false, true], true);
+        let mut tree = Tree::new(&element);
+        run(&mut element, &mut tree, Box::new(focusable::focus_next()));
+        run(&mut element, &mut tree, Box::new(focusable::focus_next()));
+        assert_eq!(
+            focused(&mut element, &mut tree),
+            Some(ids[1].clone()),
+            "Tab stops at a disabled button kept a stop"
+        );
+        run(
+            &mut element,
+            &mut tree,
+            Box::new(focusable::focus_previous()),
+        );
+        run(&mut element, &mut tree, Box::new(focusable::focus_next()));
+        assert_eq!(
+            focused(&mut element, &mut tree),
+            Some(ids[1].clone()),
+            "and on the way back to it"
         );
     }
 }

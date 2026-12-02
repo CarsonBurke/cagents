@@ -54,12 +54,20 @@ nothing can activate. A disabled button now reports its focus state through a
 wrapper whose `Focusable::is_focus_stop` is false (see
 `vendor/iced-core/README.cagents.md`), so traversal passes it over. It is still
 reported, because the app locates buttons such as a selected tab through focus
-operations. A button disabled while focused keeps its focus, as Refresh does
-while it runs, and Tab moves on from it.
+operations. A button disabled while focused keeps its focus, and Tab moves on
+from it. Where its style rings focus with an outline, it also keeps that
+ring: the disabled style takes the outline of the focused active one, so the
+keyboard isn't left where it can't be seen. A release clears the pressed state
+of a button disabled since its press.
+
+`Button::focus_stop` keeps a disabled button a stop, for one that is disabled
+for a moment, such as Refresh while its check runs and shortly after, so a
+popover still opens on it.
 
 The application regression `disabled_buttons_are_not_focus_stops` in
-`src/ui_controls/button.rs` covers traversal in both directions, locating, and
-disabling a focused button.
+`crates/cagents-ui-kit/src/ui_controls/button.rs` covers traversal in both
+directions, locating, disabling a focused button and one kept a stop. Those in
+`icon_button.rs` there cover a disabled button's focus and release.
 
 # The settings portal reconnects with a backoff
 

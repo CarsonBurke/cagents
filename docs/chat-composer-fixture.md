@@ -374,7 +374,10 @@ initialize response and each turn's `init` omit the active model while keeping
 the catalog and normal turn activity. Remove it to report the resolved model
 on the next turn. To give the account check figures, write a
 `get_usage` control response's inner `response` to `fixture-usage.json`; the
-account check and each conversation read it whenever they ask. For reset
+account check and each conversation read it whenever they ask. To see the
+app while a check runs, write a number of seconds, such as `5`, to
+`fixture-usage-seconds` as well: the fixture answers that much later, reading
+nothing else meanwhile. For reset
 consumption evidence, use the [usage reset scene](fixtures.md#usage-reset-evidence),
 which keeps these reports and subsequent turn frames in step with its fake
 reset state. A live usage change is a

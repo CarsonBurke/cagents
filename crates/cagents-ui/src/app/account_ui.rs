@@ -8128,7 +8128,8 @@ enum Placement {
 }
 
 /// The control that asks an account's CLI again, which says why it cannot
-/// while it cannot.
+/// while it cannot. It stays a Tab stop meanwhile, so a popover whose opening
+/// started a check still opens on it.
 fn refresh_control<'a>(
     account: &AccountState,
     now: Millis,
@@ -8144,6 +8145,7 @@ fn refresh_control<'a>(
     };
     crate::ui_controls::icon_button(Icon::Refresh, label)
         .compact()
+        .focus_stop()
         .on_press_maybe(ready.then(|| Message::AccountUi(Action::Refresh(account.id.clone()))))
 }
 

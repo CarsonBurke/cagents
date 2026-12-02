@@ -388,23 +388,37 @@ pub fn reserve_tab_history<'a, Message: 'a>(
 /// Soft full-bounds hover feedback, including when a child captures the event.
 /// The native animation clock requests frames only until its target is reached.
 pub fn hover<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    hover_with_radius(content, false)
+    hover_with_radius(content, false, true)
+}
+
+/// [`hover`] for a control that comes and goes as enabled: without feedback
+/// while it isn't. Left unwrapped instead, its state, keyboard focus included,
+/// would be lost each time.
+pub fn hover_while<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    enabled: bool,
+) -> Element<'a, Message> {
+    hover_with_radius(content, false, enabled)
 }
 
 /// Hover feedback matching the theme radius used by sidebar row controls.
 pub fn hover_with_theme_radius<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    hover_with_radius(content, true)
+    hover_with_radius(content, true, true)
 }
 
 fn hover_with_radius<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     themed_radius: bool,
+    enabled: bool,
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::Hover { themed_radius },
+        kind: Kind::Hover {
+            themed_radius,
+            enabled,
+        },
         tip: None,
         on_focused_key: None,
     }
@@ -2535,6 +2549,7 @@ enum Kind {
     TabHistory(bool),
     Hover {
         themed_radius: bool,
+        enabled: bool,
     },
     ContextMenu,
     Fade(f32),
@@ -3548,9 +3563,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                         shell.request_redraw_at(deadline);
                     }
                 }
-                // Disabled controls leave the Tab order, so focus a key
-                // brings is on an enabled one. A tip whose control scrolled
-                // out of view waits until it is back.
+                // Focus a key brings is on an enabled control, or on a
+                // disabled one kept a Tab stop, whose tip says why. A tip
+                // whose control scrolled out of view waits until it is back.
                 let mut focused = false;
                 if let Some(deadline) = state
                     .focus
@@ -3687,7 +3702,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             cursor,
             viewport,
         );
-        if let Kind::Hover { themed_radius } = self.kind {
+        if let Kind::Hover {
+            themed_radius,
+            enabled: true,
+        } = self.kind
+        {
             // Keep low-emphasis rows legible against neutral surfaces without
             // turning hover feedback into a selected-state fill.
             let alpha = state.hover.interpolate(0.0, 0.10, state.now);
