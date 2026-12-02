@@ -166,6 +166,29 @@ pub struct WorktreeRecord {
     pub prunable_reason: Option<String>,
 }
 
+/// Keep worktrees that Git would remove along with their registered parent.
+/// A prunable registration can still have files on disk, so only confirmed
+/// absence makes it safe to ignore.
+pub fn refuse_nested_worktrees(path: &Path, records: &[WorktreeRecord]) -> Result<(), String> {
+    let nested = records.iter().any(|record| {
+        record.path != path
+            && record.path.starts_with(path)
+            && (record.prunable_reason.is_none()
+                || !record.path.symlink_metadata().is_err_and(|error| {
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    )
+                }))
+    });
+    if nested {
+        return Err(
+            "This worktree contains another registered worktree. Move or remove it first.".into(),
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DirtyState {
     pub staged: u32,

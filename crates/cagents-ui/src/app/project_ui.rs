@@ -2,7 +2,9 @@ use super::*;
 use crate::project_sessions::{
     ProjectSessionOwnership, ProjectSessionScope, add_saved_owners, shared_project_session_scope,
 };
-use crate::repository::{CommandSpec, ProcessExecutor, RemovedWorktree, SystemProcessExecutor};
+use crate::repository::{
+    CommandSpec, ProcessExecutor, RemovedWorktree, SystemProcessExecutor, refuse_nested_worktrees,
+};
 use crate::{
     github::avatar::{self, OwnerKey},
     model::{ChannelId, WorktreeId},
@@ -3151,6 +3153,7 @@ fn delete_worktree_with(
     if record.lock.locked {
         return Err("The worktree is locked; unlock it explicitly in Git first.".into());
     }
+    refuse_nested_worktrees(&target.path, &records)?;
     // Checked before any session closes, so a refusal leaves everything
     // running. The dialog's consent covers files, not commits it never named.
     service.refuse_losing_detached_commits(&target.repository, record, &cancellation)?;
@@ -3174,14 +3177,15 @@ fn delete_worktree_with(
         .ok();
     close_sessions(target)?;
     let current = || {
-        service
+        let records = service
             .list_worktrees(&target.repository, &cancellation)
-            .map(|records| {
-                records
-                    .into_iter()
-                    .find(|record| record.id == id && record.path == target.path)
-            })
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        refuse_nested_worktrees(&target.path, &records)?;
+        Ok::<_, String>(
+            records
+                .into_iter()
+                .find(|record| record.id == id && record.path == target.path),
+        )
     };
     let Some(mut record) = current()? else {
         return Ok(removed);
@@ -6240,6 +6244,64 @@ pub(in crate::app) mod tests {
             "The primary worktree cannot be deleted."
         );
         assert!(bare.is_dir());
+    }
+
+    #[test]
+    fn local_removal_preserves_a_nested_worktree_before_closing_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let repository = root.join("checkout");
+        let parent = root.join("parent");
+        let nested = parent.join(".worktrees/nested");
+        git(&root, &["init", "-b", "main", "checkout"]);
+        git(&repository, &["commit", "--allow-empty", "-m", "initial"]);
+        git(
+            &repository,
+            &["worktree", "add", "-b", "parent", parent.to_str().unwrap()],
+        );
+        git(
+            &repository,
+            &["worktree", "add", "-b", "nested", nested.to_str().unwrap()],
+        );
+        let draft = nested.join("draft.txt");
+        std::fs::write(&draft, "uncommitted work\n").unwrap();
+        let service = RepositoryService::system("git");
+        let cancellation = CancellationToken::new();
+        let record = service
+            .list_worktrees(&repository, &cancellation)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.path == parent)
+            .unwrap();
+        let target = Target {
+            project: ProjectId::new(),
+            worktree: Some(record.id),
+            repository,
+            path: parent.clone(),
+            label: "parent".into(),
+        };
+
+        let failure = delete_worktree_with(&target, &service, |_| {
+            panic!("a nested worktree must be detected before closing sessions")
+        })
+        .unwrap_err();
+        assert!(failure.contains("another registered worktree"), "{failure}");
+        assert_eq!(
+            std::fs::read_to_string(&draft).unwrap(),
+            "uncommitted work\n"
+        );
+
+        std::fs::remove_dir_all(&nested).unwrap();
+        let records = service
+            .list_worktrees(&target.repository, &cancellation)
+            .unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|record| { record.path == nested && record.prunable_reason.is_some() })
+        );
+        delete_worktree_with(&target, &service, |_| Ok(())).unwrap();
+        assert!(!parent.exists());
     }
 
     #[test]
