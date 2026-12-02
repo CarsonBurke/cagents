@@ -1,6 +1,8 @@
 //! Prove native presentation before changing daemon ownership, and retain the
 //! window slots separately from daemon recovery.
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::instance::{WindowDisplay, WindowDisplays};
 use crate::model::HostSessionProof;
 use std::os::unix::fs::PermissionsExt;
 
@@ -31,6 +33,9 @@ struct SavedWindows {
     retained_daemon: Option<HostSessionProof>,
     #[serde(default)]
     restore_failed: bool,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    displays: Option<WindowDisplays>,
 }
 
 pub(super) fn verify_candidate(
@@ -39,6 +44,7 @@ pub(super) fn verify_candidate(
     has_windows: bool,
     cancellation: &CancellationToken,
     executable: impl FnOnce() -> Result<File, UpdateError>,
+    #[cfg(target_os = "linux")] displays: Option<&WindowDisplays>,
 ) -> Result<bool, UpdateError> {
     // Even a compatible daemon may exit before the saved windows reopen,
     // leaving the new installation responsible for the first startup.
@@ -51,7 +57,14 @@ pub(super) fn verify_candidate(
         UpdatePhase::ClosingWindows,
         "Checking that the new version can open a window",
     )?;
-    match probe(state, executable, cancellation, Duration::from_secs(30)) {
+    match probe(
+        state,
+        executable,
+        cancellation,
+        Duration::from_secs(30),
+        #[cfg(target_os = "linux")]
+        displays,
+    ) {
         Ok(()) => (),
         Err(UpdateError::Cancelled) => return Err(UpdateError::Cancelled),
         Err(error) => {
@@ -69,9 +82,14 @@ pub(super) fn remember_slots(
     job: &UpdateJob,
     slots: Vec<String>,
     retained_daemon: Option<HostSessionProof>,
+    #[cfg(target_os = "linux")] mut displays: Option<WindowDisplays>,
 ) -> Result<(), UpdateError> {
     if slots.is_empty() {
         return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(displays) = &mut displays {
+        displays.slots.retain(|slot, _| slots.contains(slot));
     }
     write_state_file(
         state,
@@ -81,6 +99,8 @@ pub(super) fn remember_slots(
             slots,
             retained_daemon,
             restore_failed: false,
+            #[cfg(target_os = "linux")]
+            displays,
         },
     )
 }
@@ -90,6 +110,7 @@ fn probe(
     executable: impl FnOnce() -> Result<File, UpdateError>,
     cancellation: &CancellationToken,
     timeout: Duration,
+    #[cfg(target_os = "linux")] displays: Option<&WindowDisplays>,
 ) -> Result<(), UpdateError> {
     // Keep Unix socket paths short, and put the executable in the installation's
     // filesystem so a noexec temporary mount does not disable updates. With no
@@ -124,12 +145,46 @@ fn probe(
             ));
         }
     }
+    for (_, name) in PRIVATE_PATHS {
+        fs::create_dir(root.join(name))?;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(displays) = displays {
+        let distinct: std::collections::BTreeSet<&WindowDisplay> =
+            displays.slots.values().collect();
+        let start = Instant::now();
+        for display in distinct {
+            probe_at(
+                &ui,
+                &root,
+                cancellation,
+                timeout.saturating_sub(start.elapsed()),
+                Some(display),
+            )?;
+        }
+        return Ok(());
+    }
+    probe_at(
+        &ui,
+        &root,
+        cancellation,
+        timeout,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+}
+
+fn probe_at(
+    ui: &Path,
+    root: &Path,
+    cancellation: &CancellationToken,
+    timeout: Duration,
+    #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
+) -> Result<(), UpdateError> {
     let mut command = Command::new(ui);
-    command.env_clear().current_dir(&root).arg(PROBE_ARGUMENT);
+    command.env_clear().current_dir(root).arg(PROBE_ARGUMENT);
     for (key, name) in PRIVATE_PATHS {
-        let path = root.join(name);
-        fs::create_dir(&path)?;
-        command.env(key, path);
+        command.env(key, root.join(name));
     }
     // Preserve the desktop and renderer selection without sharing its runtime
     // directory, session bus, activation token or inherited descriptors.
@@ -150,7 +205,10 @@ fn probe(
         }
     }
     #[cfg(target_os = "linux")]
-    configure_display(&mut command)?;
+    match display {
+        Some(display) => display.for_probe(&mut command),
+        None => configure_display(&mut command)?,
+    }
     // SAFETY: Only closes descriptors in the forked child.
     unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
     let mut output = bounded_command_with_stderr(
@@ -218,7 +276,41 @@ fn load(state: &Path, id: &str) -> Result<SavedWindows, UpdateError> {
     if saved.slots.is_empty() {
         return Err(invalid("The update has no saved window slots"));
     }
+    #[cfg(target_os = "linux")]
+    if saved.displays.as_ref().is_some_and(|displays| {
+        displays.slots.len() != saved.slots.len()
+            || saved
+                .slots
+                .iter()
+                .any(|slot| !displays.slots.contains_key(slot))
+    }) {
+        return Err(invalid(
+            "The saved desktop sessions belong to different window slots",
+        ));
+    }
     Ok(saved)
+}
+
+/// A worker that inherited a finished job, or reacquired the fence for
+/// rollback, no longer has the original processes to query.
+#[cfg(target_os = "linux")]
+pub(super) fn restore_displays(
+    guard: &mut crate::instance::UiUpdateGuard,
+    state: &Path,
+    job: &UpdateJob,
+    slots: &[String],
+) -> Result<(), UpdateError> {
+    if !state.join(artifact(&job.id)).try_exists()? {
+        return Ok(());
+    }
+    let saved = load(state, &job.id)?;
+    if saved.version != job.version || slots.iter().any(|slot| !saved.slots.contains(slot)) {
+        return Err(invalid(
+            "The saved desktop sessions belong to a different update",
+        ));
+    }
+    guard.set_window_displays(saved.displays)?;
+    Ok(())
 }
 
 pub(super) fn reopen_failure(
@@ -304,6 +396,8 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
     let confirm_owner = || installed::confirm_window_retry_daemon_ready(&daemon, retained, timeout);
     let serving = confirm_owner()?;
     guard.set_recovery_restore_only();
+    #[cfg(target_os = "linux")]
+    guard.set_window_displays(saved.displays)?;
     let ui = selected.join("bin/cagents-ui");
     let launched = guard.relaunch_missing_window_outcomes(&saved.slots, &ui);
     let (_guard, verified) = crate::instance::UiUpdateGuard::verify_reopened_window_outcomes(
@@ -401,6 +495,8 @@ mod tests {
                 || Ok(candidate(script)),
                 &cancellation,
                 timeout,
+                #[cfg(target_os = "linux")]
+                None,
             );
             assert_eq!(result.is_ok(), success, "{script}: {result:?}");
         }
@@ -436,8 +532,79 @@ printf 'first-frame-v1\n'
             || Ok(candidate(script)),
             &CancellationToken::new(),
             Duration::from_secs(3),
+            #[cfg(target_os = "linux")]
+            None,
         )
         .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_candidate_probes_the_captured_desktops_and_keeps_its_private_runtime() {
+        if isolated_fixture_case(concat!(
+            module_path!(),
+            "::the_candidate_probes_the_captured_desktops_and_keeps_its_private_runtime"
+        )) {
+            return;
+        }
+        let state = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let captured = |data: &[u8]| {
+            fs::write(directory.path().join("environ"), data).unwrap();
+            WindowDisplay::read(directory.path()).unwrap()
+        };
+        let displays = WindowDisplays {
+            boot: crate::model::current_boot_id().unwrap(),
+            slots: [
+                (
+                    "x11".into(),
+                    captured(b"DISPLAY=:99\0XDG_SESSION_TYPE=x11\0XAUTHORITY=/fixture/xauthority\0"),
+                ),
+                (
+                    "wayland".into(),
+                    captured(b"XDG_RUNTIME_DIR=/fixture/runtime\0WAYLAND_DISPLAY=fixture-window\0DBUS_SESSION_BUS_ADDRESS=unix:path=/fixture/bus\0"),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let proof = r#"
+set -eu
+test "${XDG_RUNTIME_DIR%/*}" = "$PWD"
+test -z "${DBUS_SESSION_BUS_ADDRESS+x}"
+case "${DISPLAY-}:${WAYLAND_DISPLAY-}" in
+    :99:) test "$XAUTHORITY" = /fixture/xauthority && test "$XDG_SESSION_TYPE" = x11 ;;
+    :/fixture/runtime/fixture-window) test -z "${XAUTHORITY+x}" ;;
+    *) exit 1 ;;
+esac
+printf 'first-frame-v1\n'
+"#;
+        let run = |script: &str| {
+            probe(
+                state.path(),
+                || Ok(candidate(script)),
+                &CancellationToken::new(),
+                Duration::from_secs(5),
+                Some(&displays),
+            )
+        };
+        run(proof).unwrap();
+        assert!(run("test \"${DISPLAY-}\" = :99 || exit 1\nprintf 'first-frame-v1\\n'").is_err());
+
+        let job = job();
+        let slots = vec!["x11".into()];
+        remember_slots(state.path(), &job, slots.clone(), None, Some(displays)).unwrap();
+        let saved = load(state.path(), &job.id).unwrap();
+        assert_eq!(saved.slots, slots);
+        let mapped = saved.displays.unwrap();
+        assert_eq!(mapped.slots.len(), 1);
+        let mut restored = Command::new("fixture-ui");
+        mapped.slots["x11"].for_probe(&mut restored);
+        assert!(
+            restored.get_envs().any(|(key, value)| {
+                key == "DISPLAY" && value.is_some_and(|value| value == ":99")
+            })
+        );
     }
 
     #[test]
@@ -454,6 +621,8 @@ printf 'first-frame-v1\n'
             || Ok(candidate("printf 'first-frame-v1\\n'; exec /bin/sleep 5")),
             &CancellationToken::new(),
             Duration::from_millis(100),
+            #[cfg(target_os = "linux")]
+            None,
         );
         assert!(
             matches!(
@@ -477,15 +646,27 @@ printf 'first-frame-v1\n'
         let cancellation = CancellationToken::new();
         let slots = vec!["main".into(), "second".into()];
         assert!(
-            !verify_candidate(state.path(), &mut job, false, &cancellation, || {
-                panic!("a headless update must not launch the candidate UI");
-            })
+            !verify_candidate(
+                state.path(),
+                &mut job,
+                false,
+                &cancellation,
+                || panic!("a headless update must not launch the candidate UI"),
+                #[cfg(target_os = "linux")]
+                None,
+            )
             .unwrap()
         );
         assert_eq!(job.phase, UpdatePhase::AwaitingConfirmation);
-        let failure = verify_candidate(state.path(), &mut job, true, &cancellation, || {
-            Ok(candidate("exit 1"))
-        })
+        let failure = verify_candidate(
+            state.path(),
+            &mut job,
+            true,
+            &cancellation,
+            || Ok(candidate("exit 1")),
+            #[cfg(target_os = "linux")]
+            None,
+        )
         .unwrap_err();
         assert!(
             failure
@@ -494,11 +675,25 @@ printf 'first-frame-v1\n'
         );
         assert!(!state.path().join(artifact(&job.id)).exists());
 
-        verify_candidate(state.path(), &mut job, true, &cancellation, || {
-            Ok(candidate("printf 'first-frame-v1\\n'"))
-        })
+        verify_candidate(
+            state.path(),
+            &mut job,
+            true,
+            &cancellation,
+            || Ok(candidate("printf 'first-frame-v1\\n'")),
+            #[cfg(target_os = "linux")]
+            None,
+        )
         .unwrap();
-        remember_slots(state.path(), &job, slots.clone(), None).unwrap();
+        remember_slots(
+            state.path(),
+            &job,
+            slots.clone(),
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .unwrap();
         let saved = load(state.path(), &job.id).unwrap();
         assert_eq!(saved.version, job.version);
         assert!(!saved.restore_failed);
@@ -512,7 +707,15 @@ printf 'first-frame-v1\n'
         let state = prefix.join(".update");
         fs::create_dir(&state).unwrap();
         let job = job();
-        remember_slots(&state, &job, vec!["main".into()], None).unwrap();
+        remember_slots(
+            &state,
+            &job,
+            vec!["main".into()],
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .unwrap();
         let error = || reopen_failure(&state, &job, "workspace initialization failed").to_string();
         let target = Path::new("versions").join(&job.version);
         fs::create_dir_all(prefix.join(&target)).unwrap();
