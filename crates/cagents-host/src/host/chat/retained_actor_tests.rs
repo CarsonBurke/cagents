@@ -5300,17 +5300,32 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
 #[cfg(target_os = "linux")]
 #[test]
 fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
-    resume_exited_claude(false);
+    resume_exited_claude(ExitedClaudeCase::ProviderExit);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_late_switch_failure_can_resume_the_exact_retained_claude_conversation() {
-    resume_exited_claude(true);
+    resume_exited_claude(ExitedClaudeCase::LateSwitchFailure);
 }
 
 #[cfg(target_os = "linux")]
-fn resume_exited_claude(late_switch: bool) {
+#[test]
+fn a_retained_claude_conversation_can_switch_accounts_twice() {
+    resume_exited_claude(ExitedClaudeCase::ConsecutiveSwitches);
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitedClaudeCase {
+    ProviderExit,
+    LateSwitchFailure,
+    ConsecutiveSwitches,
+}
+
+#[cfg(target_os = "linux")]
+fn resume_exited_claude(case: ExitedClaudeCase) {
+    let late_switch = case == ExitedClaudeCase::LateSwitchFailure;
     if crate::retained_fixture::run_isolated() {
         return;
     }
@@ -5424,6 +5439,8 @@ fn resume_exited_claude(late_switch: bool) {
     let original_home = root.join("home/.claude");
     if late_switch {
         fs::write(root.join("leave-detached-work"), "").unwrap();
+    }
+    if case != ExitedClaudeCase::ProviderExit {
         launch.launch.recipe.environment.extend([
             (crate::account::routing::AUTOMATIC_MARKER.into(), "1".into()),
             (
@@ -5473,6 +5490,78 @@ fn resume_exited_claude(late_switch: bool) {
         },
     )
     .unwrap();
+
+    if case == ExitedClaudeCase::ConsecutiveSwitches {
+        let mut source = card;
+        let mut owner = handle;
+        let mut cleanup = Vec::new();
+        for (index, home) in ["first-alternate", "second-alternate"]
+            .into_iter()
+            .enumerate()
+        {
+            let alternate_home = root.join("home").join(home);
+            fs::create_dir(&alternate_home).unwrap();
+            wait_until(
+                || {
+                    matches!(
+                        owner.check_update_readiness(),
+                        Ok(chat::runtime::UpdateReadiness::Idle)
+                    )
+                },
+                "the source actor must settle before its automatic switch",
+            );
+            // The exact readiness reply can be ahead of the proxy's snapshot.
+            let generation = owner
+                .snapshot(None)
+                .expect("live actor snapshot")
+                .generation;
+            let mut replacement = source.clone();
+            replacement.id = TerminalId::new();
+            replacement.proof = None;
+            replacement.native_continuity = Default::default();
+            replacement.launch.recipe.environment.insert(
+                "CLAUDE_CONFIG_DIR".into(),
+                alternate_home.to_str().unwrap().into(),
+            );
+            let id = replacement.id;
+            let response = process(
+                &host,
+                1,
+                ClientRequest::ChatRecoverAccount {
+                    source: source.clone(),
+                    replacement,
+                    idle_generation: Some(generation),
+                    execution_environment: Default::default(),
+                },
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "automatic account switch {} was refused: {error:?}",
+                    index + 1
+                )
+            });
+            let ServerResponse::ChatAttached { session, .. } = response else {
+                panic!("successful automatic account switch did not attach: {response:?}");
+            };
+            assert_eq!(session.id, id);
+            assert_eq!(session.launch.session_id, conversation);
+            let state = host.lock().unwrap();
+            let record = &state.chats[&id];
+            source = record.current_session();
+            owner = record.handle.clone();
+            cleanup.push(Cleanup(owner.actor_identity().unwrap().record));
+        }
+        assert_eq!(
+            lines("launches"),
+            [
+                "new".to_owned(),
+                conversation.clone().unwrap(),
+                conversation.unwrap()
+            ],
+        );
+        process(&host, 1, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
+        return;
+    }
 
     let detached = late_switch.then(|| DetachedFixtureWork::pin(&root));
     let original_sends = if late_switch {
