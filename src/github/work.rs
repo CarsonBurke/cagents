@@ -2,7 +2,29 @@
 //! them, whoever read them.
 
 use super::PullRequest;
-use crate::work::{self, Check, CheckState, Checks, DiffStat, PullRequestState, Review};
+use crate::work::{self, Check, CheckState, Checks, DiffStat, PullRequestState, Read, Review};
+
+/// A read of GitHub under way.
+pub struct Reading {
+    credential: Option<String>,
+    pub at_unix_ms: u64,
+}
+
+impl Reading {
+    pub fn start() -> Self {
+        Self {
+            credential: crate::github_status::credential_fingerprint().ok(),
+            at_unix_ms: super::sidebar::unix_ms(),
+        }
+    }
+
+    /// What it was, unless the account changed meanwhile.
+    pub fn finish(&self) -> Option<Read> {
+        let credential = self.credential.as_deref()?;
+        (crate::github_status::credential_fingerprint().ok()? == credential)
+            .then(|| Read::new(credential, self.at_unix_ms))
+    }
+}
 
 impl PullRequest {
     /// What the board and lists show of it. Not yet dated by a read.

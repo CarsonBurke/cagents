@@ -486,6 +486,11 @@ To fail only the Work board's authored listing, write what gh should say to
 `home/.config/fixture-forge-listing-error`. Every other read still answers;
 remove the file for the listing to recover.
 
+To leave the daemon behind its windows, write what gh should say to
+`home/.config/fixture-forge-daemon-error`. Every read the daemon makes then
+fails, so the Work board and conversation lists keep what they last read, while
+the windows' polls still answer; remove the file for the daemon to recover.
+
 For polling evidence, create `home/.config/fixture-forge-trace`. The forge then
 appends epoch time, parent PID and operation label to
 `home/.config/fixture-forge-requests.tsv` for every command it answers. GraphQL

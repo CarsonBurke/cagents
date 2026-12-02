@@ -233,6 +233,7 @@ fn attached_pr_overrides_reused_branch_without_hiding_unpushed_open_work() {
             pull_request: merged,
             worktree: record.id,
             validated_head: record.head_oid.clone().unwrap(),
+            read: None,
         }],
     );
     assert_eq!(

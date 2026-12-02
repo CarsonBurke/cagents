@@ -266,7 +266,7 @@ pub(super) fn repository_probe_path(repository: &GitHubRepoKey) -> String {
     )
 }
 
-fn unix_ms() -> u64 {
+pub(super) fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {

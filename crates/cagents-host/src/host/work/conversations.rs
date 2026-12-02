@@ -753,7 +753,7 @@ fn newest<'a>(
             let read = project
                 .snapshot
                 .as_deref()
-                .and_then(|snapshot| snapshot.to_work(listed, false).read);
+                .and_then(|snapshot| snapshot.read_of(listed));
             let listed_at = read.map(|read| read.at_unix_ms);
             let listed_at = listed_at.or(project.synced_at_unix_ms);
             let looked_up_at = observation.observed_at_unix_ms;
@@ -1473,7 +1473,7 @@ impl Handle {
                 continue;
             }
 
-            let reading = forge::Reading::start();
+            let reading = crate::github::Reading::start();
             let result = match &lookup {
                 Lookup::Branch { head, branch, .. } => {
                     gh.resolve_branch(&repository, &head.into(), branch, None, cancellation)

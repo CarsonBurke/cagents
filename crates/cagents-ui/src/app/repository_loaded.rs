@@ -173,10 +173,15 @@ impl Cagents {
                     })
                     .collect();
                 let pull_requests = match &loaded.github {
-                    GitHubAvailability::Ready { pull_requests, .. } => pull_requests
+                    GitHubAvailability::Ready {
+                        pull_requests,
+                        read,
+                        ..
+                    } => pull_requests
                         .iter()
                         .map(|(pull_request, checks)| {
                             SidebarPullRequest::from_github(loaded.project.id, pull_request, checks)
+                                .read_by(*read)
                         })
                         .collect(),
                     _ => self
@@ -201,15 +206,6 @@ impl Cagents {
                     pull_requests,
                 )
                 .with_kind(loaded.project.kind);
-                sidebar_project.pull_requests_reader = match &loaded.github {
-                    GitHubAvailability::Ready { read, .. } => read.map(|read| read.reader),
-                    _ => self
-                        .sidebar_model
-                        .projects
-                        .iter()
-                        .find(|project| project.id == project_id)
-                        .and_then(|project| project.pull_requests_reader),
-                };
                 sidebar_project.github_ready = loaded.github.repository_key().is_some();
                 if matches!(loaded.github, GitHubAvailability::Ready { .. }) {
                     apply_attached_worktree_prs(&mut sidebar_project, &loaded.worktrees, &[]);

@@ -52,28 +52,6 @@ const PROBE_PAGE: usize = 20;
 /// schedules the next one, so a lone project still probes every interval.
 const PROBE_FOR: Duration = WATCHED_INTERVAL;
 
-/// A read of GitHub under way.
-pub(super) struct Reading {
-    credential: Option<String>,
-    pub(super) at_unix_ms: u64,
-}
-
-impl Reading {
-    pub(super) fn start() -> Self {
-        Self {
-            credential: crate::github_status::credential_fingerprint().ok(),
-            at_unix_ms: super::now_unix_ms(),
-        }
-    }
-
-    /// What it was, unless the account changed meanwhile.
-    pub(super) fn finish(&self) -> Option<Read> {
-        let credential = self.credential.as_deref()?;
-        (crate::github_status::credential_fingerprint().ok()? == credential)
-            .then(|| Read::new(credential, self.at_unix_ms))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Snapshot {
     pub repository: GitHubRepoKey,
@@ -100,18 +78,23 @@ impl Snapshot {
         pull_request: &PullRequest,
         contains_local_head: bool,
     ) -> crate::work::PullRequest {
+        crate::work::PullRequest {
+            read: self.read_of(pull_request),
+            ..pull_request.to_work(contains_local_head)
+        }
+    }
+
+    /// When and as whom one of these pull requests was read.
+    pub fn read_of(&self, pull_request: &PullRequest) -> Option<Read> {
         let branch = &pull_request.head_ref_name;
         let other = self
             .others
             .get(branch)
             .is_some_and(|other| std::ptr::eq(other, pull_request));
-        crate::work::PullRequest {
-            read: if other {
-                self.others_read.get(branch).copied()
-            } else {
-                self.read
-            },
-            ..pull_request.to_work(contains_local_head)
+        if other {
+            self.others_read.get(branch).copied()
+        } else {
+            self.read
         }
     }
 
@@ -561,7 +544,7 @@ fn read(
                         .insert(branch.clone(), (Instant::now(), oid.clone(), None));
                     continue;
                 };
-                let reading = Reading::start();
+                let reading = crate::github::Reading::start();
                 // A lookup that fails is retried next poll; the cards stand.
                 let Ok(found) =
                     gh.resolve_branch_head(&repository, &head, branch, oid, cancellation)
