@@ -2972,33 +2972,22 @@ impl ClientHandle {
                     wake.as_ref(),
                 )?
             }
-        } else if intent == Intent::Start
+        } else if (intent == Intent::Start
+            || (intent == Intent::RetryStart
+                && session.launch.provider == crate::agent::Provider::Claude))
             && crate::upgrade::floor::load()
                 .is_ok_and(|ledger| ledger.resume_source(&session).is_some())
         {
             // A history projection can match several stopped sources. Only
             // the daemon can verify the exact origin of its mounted reader.
-            let request_id = attach_request;
-            attach_request += 1;
-            codec
-                .write(
-                    &mut stream,
-                    &ClientEnvelope {
-                        version: PROTOCOL_VERSION,
-                        request_id,
-                        proof: Some(proof.clone()),
-                        request: ClientRequest::ChatPrepareResume {
-                            source: session.clone(),
-                        },
-                    },
-                )
-                .map_err(|error| error.to_string())?;
-            let prepared = match receive(
+            let prepared = match startup_request(
                 &mut stream,
                 &mut codec,
-                request_id,
-                Some(&proof),
-                CHAT_ATTACH_TIMEOUT,
+                &mut attach_request,
+                &proof,
+                ClientRequest::ChatPrepareResume {
+                    source: session.clone(),
+                },
             )? {
                 ServerResponse::ChatResumePrepared { session: prepared }
                     if super::is_retained_resume_successor(&session, &prepared) =>

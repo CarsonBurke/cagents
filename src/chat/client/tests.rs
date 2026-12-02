@@ -2579,6 +2579,123 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
     }
 }
 
+#[test]
+fn retrying_a_stopped_claude_resume_prepares_a_fresh_successor() {
+    const CHILD: &str = "CAGENTS_TEST_STOPPED_CLAUDE_RESUME_RETRY";
+    if std::env::var_os(CHILD).is_none() {
+        let fixture = tempfile::tempdir().unwrap();
+        for name in ["home", "data", "config", "cache", "runtime"] {
+            std::fs::create_dir(fixture.path().join(name)).unwrap();
+        }
+        let name = thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", fixture.path().join("home"))
+            .env("XDG_DATA_HOME", fixture.path().join("data"))
+            .env("XDG_CONFIG_HOME", fixture.path().join("config"))
+            .env("XDG_CACHE_HOME", fixture.path().join("cache"))
+            .env("XDG_RUNTIME_DIR", fixture.path().join("runtime"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let old = host_proof("before-update");
+    let live = host_proof("after-update");
+    let mut source = omp_card(Some(CONVERSATION), Some(old.clone()));
+    source.launch.provider = crate::agent::Provider::Claude;
+    source.launch.recipe.program = "claude".into();
+    source.launch.recipe.arguments.clear();
+    source.native_continuity = super::super::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let mut floor = crate::upgrade::floor::Record::new(old, vec![source.clone()], Vec::new());
+    floor.service_stopped = true;
+    floor.save().unwrap();
+
+    let mut reader = source.clone();
+    reader.proof = Some(live.clone());
+    reader.native_continuity = super::super::NativeContinuity::ReconnectOnly;
+    let mut successor = reader.clone();
+    successor.id = crate::model::TerminalId::new();
+    successor.proof = None;
+    let reader_for_daemon = reader.clone();
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let worker = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        let mut reply = |expected: &dyn Fn(ClientRequest), message| {
+            let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            expected(request.request);
+            codec
+                .write(
+                    &mut server,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request.request_id),
+                        proof: live.clone(),
+                        message,
+                    },
+                )
+                .unwrap();
+        };
+        reply(
+            &|request| assert!(matches!(request, ClientRequest::Connect { .. })),
+            ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: live.clone(),
+                    resumed: Vec::new(),
+                },
+            },
+        );
+        reply(
+            &|request| {
+                assert!(
+                    matches!(request, ClientRequest::ChatPrepareResume { source: actual } if actual == reader_for_daemon)
+                )
+            },
+            ServerMessage::Response {
+                response: ServerResponse::ChatResumePrepared {
+                    session: successor.clone(),
+                },
+            },
+        );
+        reply(
+            &|request| {
+                assert!(
+                    matches!(request, ClientRequest::ChatStart { session, source: None, terminate_source: false, .. } if session == successor)
+                )
+            },
+            ServerMessage::Error(ipc::ProtocolError::new(
+                ipc::ProtocolErrorCode::TerminalUnavailable,
+                "Fixture confirmed the exact stopped-update retry",
+                true,
+            )),
+        );
+    });
+    let result = ClientHandle::connect_on(
+        client,
+        reader,
+        Intent::RetryStart,
+        None,
+        false,
+        None,
+        None,
+        None,
+        |_| {},
+    );
+    worker.join().unwrap();
+    let refusal = result.err().unwrap();
+    assert_eq!(refusal.recovery, crate::chat::Recovery::Retry);
+    assert_eq!(
+        refusal.message,
+        "Fixture confirmed the exact stopped-update retry"
+    );
+}
+
 fn negotiate_with_recovery(
     live: &HostSessionProof,
     session: Session,

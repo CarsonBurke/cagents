@@ -848,6 +848,80 @@ fn register_owner(host: &SharedHost, source: &Session, home: &std::path::Path) {
         .unwrap();
 }
 
+fn assert_prepared_home_stays_bound(
+    host: &SharedHost,
+    fixture: &Fixture,
+    prepared: &Session,
+    selector: &std::path::Path,
+    home: &std::path::Path,
+    other: &std::path::Path,
+) {
+    // Only the daemon's durable preparation provides the account identity.
+    let reopened =
+        super::super::model::Registry::at(&fixture.directory.path().join("lost-agent.sqlite"))
+            .unwrap();
+    host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(reopened)));
+    let scope = || retained_resume::prepared_account_for_start(host, prepared, None);
+    assert_eq!(
+        scope().unwrap().unwrap().canonical_home,
+        home.canonicalize().unwrap()
+    );
+    let start = || {
+        process_inner(
+            host,
+            0,
+            ClientRequest::ChatStart {
+                session: prepared.clone(),
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+    };
+    let registry = host.lock().unwrap().execution_registry.take().unwrap();
+    let refusal = start().expect_err("the prepare record must be available before Start");
+    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refusal.retryable);
+    assert_idle(host);
+    host.lock().unwrap().execution_registry = Some(registry);
+
+    let select = |directory: &std::path::Path| {
+        std::fs::remove_file(selector).unwrap();
+        std::os::unix::fs::symlink(directory, selector).unwrap();
+    };
+    select(other);
+    assert!(matches!(
+        scope(),
+        Err(chat::protocol::SetupError::Unavailable(_))
+    ));
+    assert!(!fixture.marker.exists());
+    select(home);
+    let parked = home.with_file_name("parked-claude");
+    std::fs::rename(home, &parked).unwrap();
+    std::fs::create_dir(home).unwrap();
+    assert!(matches!(
+        scope(),
+        Err(chat::protocol::SetupError::Unavailable(_))
+    ));
+    std::fs::remove_dir(home).unwrap();
+    std::fs::rename(parked, home).unwrap();
+
+    let history = fixture.history();
+    assert!(matches!(
+        start().unwrap(),
+        ServerResponse::ChatAttached { session, .. } if session.id == prepared.id
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fixture.marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the original account did not start"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fixture.history(), history);
+}
+
 // Called from the stopped update flow's isolated process, where saving its
 // floor record cannot touch another test's ledger or a real installation.
 pub(super) fn stopped_update_resume_keeps_the_prior_boot_account() {
@@ -900,7 +974,8 @@ pub(super) fn stopped_update_resume_keeps_the_prior_boot_account() {
     std::fs::remove_file(&account).unwrap();
     std::os::unix::fs::symlink(&other_home, &account).unwrap();
     let refusal = prepare().expect_err("the floor reader resumed under another account home");
-    assert_eq!(refusal.code, ProtocolErrorCode::InvalidRequest);
+    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refusal.retryable);
     assert_eq!(refusal.message, retained_resume::PRIOR_BOOT_ACCOUNT_CHANGED);
     {
         let registry = registry(&host);
@@ -920,6 +995,14 @@ pub(super) fn stopped_update_resume_keeps_the_prior_boot_account() {
     assert_ne!(successor.id, source.id);
     assert_eq!(successor.launch.session_id, source.launch.session_id);
     assert!(!fixture.marker.exists(), "preparation started the provider");
+    assert_prepared_home_stays_bound(
+        &host,
+        &fixture,
+        &successor,
+        &account,
+        &original_home,
+        &other_home,
+    );
 }
 
 #[test]
@@ -1015,6 +1098,14 @@ fn an_earlier_boot_resume_keeps_the_account_home_it_ran_under() {
     );
     assert!(!fixture.marker.exists());
     assert_idle(&host);
+    // Re-preparing the unstarted successor must keep its verified scope.
+    let ServerResponse::ChatResumePrepared {
+        session: prepared_again,
+    } = process_inner(&host, 0, ClientRequest::ChatPrepareResume { source: next }).unwrap()
+    else {
+        panic!("expected a successor for the unstarted allocation");
+    };
+    assert_prepared_home_stays_bound(&host, &fixture, &prepared_again, &link, &first, &second);
 }
 
 #[test]

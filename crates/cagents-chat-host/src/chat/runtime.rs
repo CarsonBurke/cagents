@@ -2933,6 +2933,9 @@ fn spawn_provider(
     };
     let _account =
         crate::account::registry::authorize_command(&process).map_err(|e| e.to_string())?;
+    if let Some(context) = &spec.execution {
+        context.verify_prepared_account(&spec.environment)?;
+    }
     if stop.load(Ordering::Acquire) {
         return Err("Provider startup was cancelled before process creation".into());
     }
@@ -3007,6 +3010,9 @@ fn spawn_provider(
         child.scope = scope;
         if stop.load(Ordering::Acquire) {
             return Err("Provider startup was cancelled before exec".into());
+        }
+        if let Some(context) = &spec.execution {
+            context.verify_prepared_account(&spec.environment)?;
         }
         if let Some(temporary) = &mut child._temp {
             temporary.launched();

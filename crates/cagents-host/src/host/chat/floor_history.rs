@@ -299,7 +299,7 @@ pub(super) fn prepare_resume(
             "This conversation is still running, not attached; stop its earlier provider before resuming",
         ));
     }
-    if source
+    let verified_home = if source
         .proof
         .as_ref()
         .is_some_and(|old| old.boot_id == proof.boot_id)
@@ -311,18 +311,21 @@ pub(super) fn prepare_resume(
         ) {
             let retirement =
                 retained_resume::inspect_resume_retirement(host, source).map_err(unavailable)?;
-            if !retained_resume::prepare_resume_verified(host, source, retirement.verified())
-                .map_err(unavailable)?
-            {
-                return Err(unavailable(
-                    "The earlier Claude provider's end could not be proved; nothing was started",
-                ));
-            }
+            Some(
+                retained_resume::prepare_resume_verified_for_start(host, source, retirement.verified())
+                    .map_err(setup_error)?
+                    .ok_or_else(|| unavailable(
+                        "The earlier Claude provider's end could not be proved; nothing was started",
+                    ))?,
+            )
+        } else {
+            None
         }
     } else if source.launch.provider == Provider::Claude {
-        // The next ID has no ownership rows for the old account home.
-        retained_resume::ensure_prior_boot_account_for_start(host, source).map_err(setup_error)?;
-    }
+        retained_resume::prior_boot_account_for_start(host, source).map_err(setup_error)?
+    } else {
+        None
+    };
     super::super::agent_execution::stopped(host, source).map_err(unavailable)?;
     let mut successor = source.clone();
     successor.reset_owned_codex_listener();
@@ -331,27 +334,17 @@ pub(super) fn prepare_resume(
     successor.terminal = None;
     // The client starts the successor in a later request, which refuses it
     // if its pane has moved on (`pane_start::validate_known_allocation`).
-    if let Ok(registry) = super::super::agent_execution::registry(host) {
-        drop(
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .succeed(
-                    successor.id,
-                    source.id,
-                    source
-                        .terminal
-                        .as_ref()
-                        .and_then(|terminal| terminal.recovery_origin),
-                    |members| {
-                        host.lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .any_other_live(members, source.id)
-                    },
-                )
-                .map_err(unavailable)?,
-        );
-    }
+    retained_resume::register_successor(
+        host,
+        &successor,
+        source.id,
+        source
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.recovery_origin),
+        verified_home,
+        &proof.boot_id,
+    )?;
     Ok(Some(successor))
 }
 

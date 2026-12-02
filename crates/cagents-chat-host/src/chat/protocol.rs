@@ -158,6 +158,7 @@ struct LaunchOwnership {
 pub struct ExecutionContext {
     pub directory: Option<std::sync::Arc<std::fs::File>>,
     expected_directory: Option<crate::agent_execution::DirectoryIdentity>,
+    prepared_account: std::sync::OnceLock<crate::account::scope::LaunchAccountScope>,
     ownership: std::sync::Mutex<LaunchOwnership>,
     provider_directory: std::sync::Mutex<Option<PathBuf>>,
 }
@@ -225,6 +226,41 @@ impl ExecutionContext {
             ..Default::default()
         }
     }
+    pub fn bind_prepared_account(
+        &self,
+        scope: crate::account::scope::LaunchAccountScope,
+    ) -> Result<(), SetupError> {
+        match self.prepared_account.set(scope) {
+            Ok(()) => Ok(()),
+            Err(scope) if self.prepared_account.get() == Some(&scope) => Ok(()),
+            Err(_) => {
+                Err("The execution already has a different verified Claude account home".into())
+            }
+        }
+    }
+
+    pub(crate) fn prepared_account(&self) -> Option<&crate::account::scope::LaunchAccountScope> {
+        self.prepared_account.get()
+    }
+
+    pub(crate) fn verify_prepared_account(
+        &self,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if let Some(scope) = self.prepared_account() {
+            let selector = environment
+                .get("CLAUDE_CONFIG_DIR")
+                .map(std::path::Path::new);
+            if selector != Some(scope.canonical_home.as_path()) {
+                return Err("The launch changed the verified Claude account selector".into());
+            }
+            scope
+                .revalidate_for_start()
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn directory_identity(
         &self,
     ) -> Result<Option<crate::agent_execution::DirectoryIdentity>, String> {

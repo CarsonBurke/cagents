@@ -50,6 +50,7 @@ pub(crate) mod fixture_seed;
 pub(super) mod floor;
 pub(super) use execution::{AuthorityError, ResidentRelease, Retained};
 mod lineage;
+pub(super) use lineage::PreparedClaudeAccount;
 mod mailbox;
 pub(super) use execution::{
     AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
@@ -79,7 +80,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 41;
+const SCHEMA_VERSION: u32 = 42;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -1529,6 +1530,10 @@ fn migrate_through(
     if version < 41 && target >= 41 {
         execution::migrate_update_resumptions(tx)?;
         schema::migration_checkpoint(41)?;
+    }
+    if version < 42 && target >= 42 {
+        lineage::migrate_prepared_claude_account(tx)?;
+        schema::migration_checkpoint(42)?;
     }
     Ok(())
 }
