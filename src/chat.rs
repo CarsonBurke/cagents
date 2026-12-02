@@ -2429,7 +2429,28 @@ pub fn codex_agent_task(path: &str) -> Option<String> {
 /// status changes aren't subscribed. It travels in the existing detail field.
 pub const UNLOADED_CHILD_RUNNING: &str = "Last seen running · transcript not loaded";
 
+/// As [`UNLOADED_CHILD_RUNNING`], for a child the listing reported not to be
+/// running. Nothing has read how its last turn ended.
+pub const UNLOADED_CHILD: &str = "Transcript not loaded";
+
 impl Subagent {
+    /// What stands in for the state of a child known only from its provider's
+    /// thread listing, whose transcript this connection doesn't follow. A
+    /// failure is an outcome the listing itself reports, so it is shown.
+    pub fn unloaded(&self) -> Option<&'static str> {
+        match self.status {
+            ToolStatus::Running => self.last_seen_running().then_some(UNLOADED_CHILD_RUNNING),
+            ToolStatus::Failed => None,
+            _ => self.listed_only().then_some(UNLOADED_CHILD),
+        }
+    }
+
+    /// Whether the child is known only from its provider's thread listing.
+    pub fn listed_only(&self) -> bool {
+        self.last_seen_running()
+            || self.status != ToolStatus::Running && self.detail == UNLOADED_CHILD
+    }
+
     pub fn last_seen_running(&self) -> bool {
         self.status == ToolStatus::Running && self.detail == UNLOADED_CHILD_RUNNING
     }

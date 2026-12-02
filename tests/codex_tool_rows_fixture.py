@@ -273,6 +273,30 @@ class CodexToolRowsFixture(unittest.TestCase):
                     "threadId": thread}}, str(home))[0]["result"]
                 self.assertEqual(read["thread"]["status"]["type"], "idle")
 
+    def test_many_settled_children_are_listed_unloaded_in_pages(self):
+        with tempfile.TemporaryDirectory(prefix="codex-settled-", dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            Path(home, "fixture-many-settled-children").touch()
+            scenario = PEER["Scenario"]()
+            call = lambda method, **params: scenario.request(
+                {"id": 1, "method": method, "params": params}, home)[0]["result"]
+            opened = call("thread/start")
+            turn, = opened["initialTurnsPage"]["data"]
+            started = [item["agentThreadId"] for item in turn["items"]]
+            listed, cursor = [], None
+            while True:
+                page = call("thread/list", ancestorThreadId=scenario.thread, limit=32,
+                            **({"cursor": cursor} if cursor else {}))
+                listed += page["data"]
+                cursor = page["nextCursor"]
+                if cursor is None:
+                    break
+            self.assertEqual([child["id"] for child in listed], started[::-1])
+            self.assertEqual({child["status"]["type"] for child in listed}, {"notLoaded"})
+            cut_off = call("thread/resume", threadId=started[3])
+            self.assertEqual(cut_off["thread"]["status"], {"type": "idle"})
+            self.assertEqual(cut_off["initialTurnsPage"]["data"][0]["status"], "interrupted")
+
     def test_interrupt_private_web_scene_fences_delayed_results(self):
         with tempfile.TemporaryDirectory(prefix="codex-web-rows-", dir="/var/tmp") as directory:
             Path(directory, ".cagents-fixture-root").touch()

@@ -853,6 +853,7 @@ impl State {
                 && child.waiting
                 && Failure::parse(provider, &child.detail).is_some()))
                 && !child.detail.trim().is_empty()
+                && !child.listed_only()
             {
                 // A bare status line such as "Turn failed" names no cause of
                 // its own. While the latest proven error is still the child's

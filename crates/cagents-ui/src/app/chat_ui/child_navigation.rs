@@ -59,7 +59,7 @@ fn child_key(id: &str) -> [u8; 32] {
 /// Working children lead, so what is still running is what the reader sees
 /// first; a question or a failure follows them, and finished work goes last.
 fn rank(child: &chat::Subagent) -> u8 {
-    if child.last_seen_running() {
+    if child.unloaded().is_some() {
         return EARLIER;
     }
     match child.status {
@@ -87,7 +87,7 @@ fn finished(child: &chat::Subagent) -> bool {
 }
 
 fn child_icon(child: &chat::Subagent) -> Icon {
-    if child.last_seen_running() {
+    if child.unloaded().is_some() {
         return Icon::History;
     }
     match child.status {
@@ -984,7 +984,7 @@ impl Runtime {
         report: Option<&chat::Item>,
     ) -> String {
         let status = self.native_child_status(child);
-        if child.last_seen_running() {
+        if child.unloaded().is_some() {
             return status.to_owned();
         }
         let detail = child.detail.trim();
@@ -1325,6 +1325,17 @@ mod tests {
             runtime.child_activity(&child, None),
             chat::UNLOADED_CHILD_RUNNING
         );
+    }
+
+    #[test]
+    fn a_listed_unloaded_settled_child_claims_no_outcome() {
+        let mut child = child("earlier", chat::ToolStatus::Succeeded, false);
+        child.detail = chat::UNLOADED_CHILD.into();
+        assert_eq!(Section::of(&child), Section::Earlier);
+        assert_eq!(child_icon(&child), Icon::History);
+        assert!(direct_tabs(std::slice::from_ref(&child), None, None, None).is_empty());
+        let (runtime, _) = super::super::view::prepared_runtime_for_test(&[]);
+        assert_eq!(runtime.child_activity(&child, None), chat::UNLOADED_CHILD);
     }
 
     fn named(id: &str, kind: &str, status: chat::ToolStatus, waiting: bool) -> chat::Subagent {
