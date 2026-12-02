@@ -965,9 +965,9 @@ impl Handle {
 
     pub(super) fn conversation_loop(&self) {
         let owner = Arc::downgrade(&self.0);
-        let mut files = files::Watches::new(move |id| {
+        let mut files = files::Watches::new(move || {
             if let Some(inner) = owner.upgrade() {
-                Handle(inner).input_changed(id);
+                inner.conversations.signal.notify();
             }
         });
         let signal = &self.0.conversations.signal;
@@ -998,7 +998,7 @@ impl Handle {
     /// changed lists. Only watches, retention and incomplete record reads
     /// can need another pass without input.
     fn conversation_pass(&self, host: &SharedHost, files: &mut files::Watches) -> NextPass {
-        let dirty = std::mem::take(
+        let mut dirty = std::mem::take(
             &mut *self
                 .0
                 .conversations
@@ -1006,6 +1006,7 @@ impl Handle {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
         );
+        dirty.extend(files.drain());
         // A recorded conversation is followed from startup even when no
         // window shows it, but its SQLite store is read only after a change.
         let followed = host

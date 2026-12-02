@@ -2650,7 +2650,7 @@ fn shared_preferences_stream_inner(
             let watch_parent = parent.clone();
             let rearm_signal = Arc::clone(&rearm_requested);
             let create = || {
-                notify::RecommendedWatcher::new(
+                cagents::path_watch::PathWatcher::new(
                     move |event: notify::Result<notify::Event>| {
                         if let Some(wake) = shared_preferences_wake(&event, &watched, &watch_parent)
                         {

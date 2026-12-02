@@ -2,47 +2,44 @@
 //! Watching the containing directory keeps file replacement observable.
 
 use super::{Located, TerminalId};
-use notify::{
-    Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _, event::ModifyKind,
-};
+use cagents::path_watch::PathWatcher;
+use notify::{Event, EventKind, RecursiveMode, Watcher as _, event::ModifyKind};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
-type Notify = dyn Fn(TerminalId) + Send + Sync;
+const MAX_PENDING: usize = 256;
+type Notify = dyn Fn() + Send + Sync;
 
 pub(super) struct Watches {
-    watcher: Option<RecommendedWatcher>,
-    sources: Arc<Mutex<BTreeMap<TerminalId, Located>>>,
+    watcher: Option<PathWatcher>,
+    sources: BTreeMap<TerminalId, Located>,
+    // None means the next pass must reread and rearm every transcript.
+    pending: Arc<Mutex<Option<Vec<Event>>>>,
     registered: BTreeMap<PathBuf, (u64, u64)>,
     wake: Arc<Notify>,
-    faulted: Arc<AtomicBool>,
+    faulted: bool,
 }
 
 impl Watches {
-    pub(super) fn new(wake: impl Fn(TerminalId) + Send + Sync + 'static) -> Self {
+    pub(super) fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             watcher: None,
-            sources: Arc::default(),
+            sources: BTreeMap::new(),
+            pending: Arc::new(Mutex::new(Some(Vec::new()))),
             registered: BTreeMap::new(),
             wake: Arc::new(wake),
-            faulted: Arc::default(),
+            faulted: false,
         }
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(TerminalId) -> bool) {
-        let mut sources = self.sources.lock().unwrap_or_else(|p| p.into_inner());
-        let before = sources.len();
-        sources.retain(|id, _| keep(*id));
-        let changed = sources.len() != before;
-        drop(sources);
-        if changed {
+        let before = self.sources.len();
+        self.sources.retain(|id, _| keep(*id));
+        if self.sources.len() != before {
             self.reconcile();
         }
     }
@@ -50,10 +47,7 @@ impl Watches {
     /// Register before scanning so writes racing watch admission are seen
     /// either in that read or in the next notification.
     pub(super) fn cover(&mut self, id: TerminalId, source: &Located) -> bool {
-        self.sources
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id, source.clone());
+        self.sources.insert(id, source.clone());
         self.reconcile();
         self.watcher.is_some()
             && directories(source).all(|path| {
@@ -62,11 +56,48 @@ impl Watches {
             })
     }
 
+    pub(super) fn drain(&mut self) -> BTreeSet<TerminalId> {
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(Vec::new());
+        if pending.as_ref().is_some_and(Vec::is_empty) {
+            return BTreeSet::new();
+        }
+        let rebuild = pending.as_ref().is_none_or(|events| {
+            events.iter().any(|event| {
+                matches!(
+                    event.kind,
+                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+                ) && event.paths.iter().any(|path| {
+                    self.sources
+                        .values()
+                        .any(|source| directory_ancestor(source, path))
+                })
+            })
+        });
+        if rebuild {
+            // Rebuilding can miss a write to any of the subscribed transcripts.
+            self.faulted = true;
+        }
+        self.sources
+            .iter()
+            .filter_map(|(id, source)| {
+                (rebuild
+                    || pending.as_ref().is_some_and(|events| {
+                        events
+                            .iter()
+                            .any(|event| event.paths.iter().any(|path| relevant(source, path)))
+                    }))
+                .then_some(*id)
+            })
+            .collect()
+    }
+
     fn reconcile(&mut self) {
         let desired = self
             .sources
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .values()
             .flat_map(directories)
             .filter_map(|path| identity(path).map(|id| (path.to_owned(), id)))
@@ -76,45 +107,29 @@ impl Watches {
             self.registered.clear();
             return;
         }
-        if self.faulted.swap(false, Ordering::AcqRel) {
+        if std::mem::take(&mut self.faulted) {
             self.watcher = None;
             self.registered.clear();
         }
         if self.watcher.is_none() {
-            let faulted = self.faulted.clone();
-            let sources = self.sources.clone();
+            let pending = self.pending.clone();
             let wake = self.wake.clone();
-            self.watcher = RecommendedWatcher::new(
+            self.watcher = PathWatcher::new(
                 move |event: notify::Result<Event>| {
-                    let sources = sources.lock().unwrap_or_else(|p| p.into_inner());
-                    let rebuild = match &event {
-                        Ok(event) => {
-                            event.need_rescan()
-                                || (matches!(
-                                    event.kind,
-                                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-                                ) && sources.values().any(|source| {
-                                    event
-                                        .paths
-                                        .iter()
-                                        .any(|path| directory_ancestor(source, path))
-                                }))
-                        }
-                        Err(_) => true,
+                    let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
+                    let Some(events) = pending.as_mut() else {
+                        return;
                     };
-                    if rebuild {
-                        // Rebuilding the shared watcher can miss concurrent
-                        // writes to any of its transcripts.
-                        faulted.store(true, Ordering::Release);
-                    }
-                    for (id, source) in sources.iter() {
-                        if rebuild
-                            || event.as_ref().is_ok_and(|event| {
-                                event.paths.iter().any(|path| relevant(source, path))
-                            })
-                        {
-                            wake(*id);
+                    let signal = events.is_empty();
+                    match event {
+                        Ok(event) if !event.need_rescan() && events.len() < MAX_PENDING => {
+                            events.push(event)
                         }
+                        _ => *pending = None,
+                    }
+                    drop(pending);
+                    if signal {
+                        wake();
                     }
                 },
                 notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
@@ -192,8 +207,8 @@ mod tests {
         fs::write(&transcript, "").unwrap();
         let id = TerminalId::new();
         let (send, recv) = mpsc::channel();
-        let mut watches = Watches::new(move |id| {
-            let _ = send.send(id);
+        let mut watches = Watches::new(move || {
+            let _ = send.send(());
         });
         let source = Located {
             format: Format::Claude,
@@ -201,20 +216,30 @@ mod tests {
             transcript: transcript.clone(),
             subagents: Some(subagents.clone()),
         };
-        let wake = || assert_eq!(recv.recv_timeout(Duration::from_secs(3)).unwrap(), id);
+        let wake = |watches: &mut Watches| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                recv.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .unwrap();
+                if watches.drain().contains(&id) {
+                    break;
+                }
+            }
+        };
 
         assert!(watches.cover(id, &source));
         let replacement = root.path().join("new.jsonl");
         fs::write(&replacement, "replacement").unwrap();
         fs::rename(replacement, &transcript).unwrap();
-        wake();
+        wake(&mut watches);
 
         fs::create_dir_all(&subagents).unwrap();
-        wake();
+        wake(&mut watches);
         assert!(watches.cover(id, &source));
         // Drain any further topology notifications from this change.
         for _ in recv.try_iter() {}
+        watches.drain();
         fs::write(subagents.join("agent-1.jsonl"), "new subagent output").unwrap();
-        wake();
+        wake(&mut watches);
     }
 }

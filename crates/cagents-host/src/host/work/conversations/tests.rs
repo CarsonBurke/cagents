@@ -1626,7 +1626,7 @@ fn a_recorded_chat_added_while_the_loop_waits_is_read_without_anything_showing_i
     host.lock().unwrap().work = Some(work.clone());
     let signal = &work.0.conversations.signal;
 
-    let mut files = files::Watches::new(|_| {});
+    let mut files = files::Watches::new(|| {});
     // Nothing to read: the loop would wait for input.
     let observed = signal.observe().unwrap();
     assert_eq!(
@@ -1730,7 +1730,7 @@ fn an_inspected_claude_chat_finds_its_first_transcript_when_a_turn_starts() {
     let queue = Arc::new(crate::host::delivery::DeliveryQueue::new(1, 16));
     work.watch_conversation(&host, 1, id, Arc::downgrade(&queue))
         .unwrap();
-    let mut files = files::Watches::new(|_| {});
+    let mut files = files::Watches::new(|| {});
 
     // Opened before its first prompt: Claude has written no transcript.
     // The inspector has been waiting long enough to back off far.
