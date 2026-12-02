@@ -1297,6 +1297,11 @@ impl Codex {
         let status = agent_status(&metadata["status"]);
         let only_listed_running =
             origin == ChildName::Listed && status == Some(ToolStatus::Running);
+        // A listing that says nothing of an unread child, not last seen
+        // running, must not leave the runtime to take it for a working one.
+        let status = status.or_else(|| {
+            (!load && self.listed_unloaded.get(id) != Some(&true)).then_some(ToolStatus::Ended)
+        });
         let mut newly_loaded = false;
         if discovered && load {
             if self.children.len() >= MAX_LIVE_CHILDREN {
@@ -1410,6 +1415,8 @@ impl Codex {
             .is_some_and(|child| child.subagent_detail == chat::UNLOADED_CHILD_RUNNING);
         let detail = if projecting_unloaded || (!load && status == Some(ToolStatus::Running)) {
             Some(chat::UNLOADED_CHILD_RUNNING.into())
+        } else if !load && status.is_some() {
+            Some(chat::UNLOADED_CHILD.into())
         } else {
             newly_loaded.then(String::new)
         };
@@ -2237,22 +2244,26 @@ impl Codex {
         if !self.is_child || self.busy || self.subagent_detail == chat::UNLOADED_CHILD_RUNNING {
             return;
         }
-        let Some(status) = turn.and_then(|turn| agent_status(&turn["status"])) else {
+        let Some(turn) = turn else {
             return;
         };
-        if status == ToolStatus::Running || self.subagent_status == Some(status) {
+        let (status, detail) = match agent_status(&turn["status"]) {
+            // A turn a thread at rest never ended: the server running it
+            // went away first.
+            Some(ToolStatus::Running) if self.subagent_status == Some(ToolStatus::Failed) => return,
+            Some(ToolStatus::Running) => (ToolStatus::Stopped, String::new()),
+            Some(status) => (status, turn_detail(&turn["status"])),
+            None => return,
+        };
+        if self.subagent_status == Some(status) {
             return;
         }
         self.subagent_status = Some(status);
         self.subagent_waiting = false;
-        self.subagent_detail = turn
-            .map(|turn| turn_detail(&turn["status"]))
-            .unwrap_or_default();
+        self.subagent_detail = detail.clone();
         step.events.push(Event::Status {
             busy: false,
-            detail: turn
-                .map(|turn| turn_detail(&turn["status"]))
-                .unwrap_or_default(),
+            detail,
         });
     }
 
@@ -5241,6 +5252,7 @@ fn agent_task(metadata: &Value) -> Option<String> {
 fn agent_nickname(metadata: &Value) -> Option<&str> {
     metadata["agentNickname"]
         .as_str()
+        .or_else(|| metadata["source"]["subAgent"]["thread_spawn"]["agent_nickname"].as_str())
         .map(str::trim)
         .filter(|name| !name.is_empty())
 }

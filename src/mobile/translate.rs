@@ -159,7 +159,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .iter()
             // The phone aggregates live subagents. Unloaded catalog rows
             // carry a desktop history observation rather than live work.
-            .filter(|agent| !agent.last_seen_running())
+            .filter(|agent| !agent.listed_only())
             .map(|agent| api::Subagent {
                 id: agent.id.clone(),
                 kind: agent.kind.clone(),

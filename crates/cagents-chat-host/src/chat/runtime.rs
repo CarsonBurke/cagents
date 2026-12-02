@@ -6395,18 +6395,20 @@ fn stop_running_steps(items: &mut [Arc<Item>]) {
 /// available for status and selective Stop.
 fn trim_subagents(state: &mut Snapshot) {
     const RICH_HISTORY: usize = 32;
-    // The provider bounds its unloaded listing separately. A catalog row
-    // does not buy history by evicting a followed child's transcript.
+    // The provider bounds its unloaded listing separately. A catalog row,
+    // running or settled, neither evicts a followed child's transcript nor
+    // is itself retired: its notice would then recreate it as a nameless
+    // child that only looks like it is working.
     let mut followed = state
         .subagents
         .iter()
-        .filter(|agent| !agent.last_seen_running())
+        .filter(|agent| !agent.listed_only())
         .count();
     while followed > RICH_HISTORY {
         let Some(finished) = state
             .subagents
             .iter()
-            .position(|agent| !agent.last_seen_running() && !agent.is_live())
+            .position(|agent| !agent.listed_only() && !agent.is_live())
         else {
             break;
         };
@@ -6417,7 +6419,7 @@ fn trim_subagents(state: &mut Snapshot) {
         .subagents
         .iter_mut()
         .rev()
-        .filter(|agent| !agent.last_seen_running())
+        .filter(|agent| !agent.listed_only())
         .skip(RICH_HISTORY)
     {
         agent.items.clear();

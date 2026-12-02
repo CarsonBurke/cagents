@@ -4237,6 +4237,161 @@ fn a_subagent_listing_pages_past_32_children_and_keeps_the_newest_live() {
 }
 
 #[test]
+fn a_reopened_conversation_lists_its_many_settled_subagents_without_working_ones() {
+    let mut parent = adapter();
+    let mut state = chat::Snapshot::default();
+    let project = crate::chat::runtime::project_events_for_test;
+    let id = |index: usize| format!("child-{index:03}");
+    // A new app-server has loaded no child. The conversation's own history
+    // names the oldest ones before the listing is answered, so every live
+    // place is taken by a child nothing has yet said the state of.
+    let items: Vec<Value> = (0..100)
+        .map(|index| {
+            json!({"type":"subAgentActivity","id":format!("spawn-{index}"),"kind":"started",
+                "agentThreadId":id(index),"agentPath":format!("/root/task_{index}")})
+        })
+        .collect();
+    let mut opened = Step::default();
+    parent
+        .page(
+            &json!({"data":[{"id":"turn","status":"completed","itemsView":"full","items":items}],
+                "nextCursor":null}),
+            &mut opened,
+            false,
+        )
+        .unwrap();
+    assert_eq!(resumes(&opened).len(), MAX_LIVE_CHILDREN);
+    let reads = resumes(&opened);
+    project(&mut state, std::mem::take(&mut opened.events));
+
+    // Newest first, a few pages, every child not loaded.
+    let mut request = Step::default();
+    parent
+        .list_children(&mut request, None, 0, Vec::new())
+        .unwrap();
+    let mut next = request.writes[0].clone();
+    let threads: Vec<Value> = (0..100)
+        .rev()
+        .map(|index| {
+            json!({"id":id(index),"parentThreadId":"thread-exact",
+            "status":{"type":if index == 60 { "systemError" } else { "notLoaded" }},
+            "source":{"subAgent":{"thread_spawn":{"parent_thread_id":"thread-exact",
+                "agent_nickname":format!("Nick {index}"),
+                "agent_path":format!("/root/task_{index}")}}}})
+        })
+        .collect();
+    let pages = threads.chunks(32).count();
+    for (page, data) in threads.chunks(32).enumerate() {
+        let cursor = (page + 1 < pages).then(|| format!("page-{}", page + 1));
+        let step = parent
+            .receive(json!({"id":next["id"],"result":{"data":data,"nextCursor":cursor}}))
+            .unwrap();
+        if cursor.is_some() {
+            next = listing(&step).expect("the next page").clone();
+        }
+        project(&mut state, step.events);
+    }
+    // Last, the live children's own reads.
+    for (read, child) in reads {
+        // Two were cut off mid-turn; Codex reports one of them as failed.
+        let cut_off = child == id(3) || child == id(5);
+        let status = if cut_off { "inProgress" } else { "completed" };
+        let thread = if child == id(5) {
+            "systemError"
+        } else {
+            "idle"
+        };
+        let step = parent
+            .receive(json!({"id":read,"result":{
+                "thread":{"id":child,"status":{"type":thread}},
+                "initialTurnsPage":{"data":[{"id":"turn","status":status,"itemsView":"full",
+                    "items":[]}],"nextCursor":null}}}))
+            .unwrap();
+        project(&mut state, step.events);
+    }
+
+    assert_eq!(state.subagent_activity().working, 0);
+    assert!(!state.is_working());
+    assert_eq!(
+        state.subagents.len(),
+        100,
+        "every listed child stays listed"
+    );
+    let find = |index: usize| {
+        state
+            .subagents
+            .iter()
+            .find(|agent| agent.id == id(index))
+            .unwrap()
+    };
+    for index in 0..100 {
+        let agent = find(index);
+        assert_eq!(agent.kind, format!("Nick {index}"));
+        assert_eq!(agent.description, format!("Task {index}"));
+        assert_eq!(agent.listed_only(), index >= 32);
+        assert_eq!(
+            agent.unloaded(),
+            (index >= 32 && index != 60).then_some(chat::UNLOADED_CHILD)
+        );
+        assert_eq!(
+            agent
+                .items
+                .iter()
+                .any(|item| item.id == unloaded_notice_id(&agent.id)),
+            index >= 32
+        );
+    }
+    assert_eq!(find(3).status, ToolStatus::Stopped);
+    assert_eq!(find(4).status, ToolStatus::Succeeded);
+    assert_eq!(find(5).status, ToolStatus::Failed);
+    assert_eq!(find(60).status, ToolStatus::Failed);
+
+    // One that really starts again is working, under its own name.
+    let live = parent
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":"turn-2",
+            "item":{"type":"subAgentActivity","id":"again","kind":"interacted",
+                "agentThreadId":id(90),"agentPath":"/root/task_90"}}}),
+        )
+        .unwrap();
+    project(&mut state, live.events);
+    let working: Vec<_> = state
+        .subagents
+        .iter()
+        .filter(|agent| agent.is_running())
+        .map(|agent| agent.id.as_str())
+        .collect();
+    assert_eq!(working, [id(90)]);
+    let started = state
+        .subagents
+        .iter()
+        .find(|agent| agent.id == id(90))
+        .unwrap();
+    assert_eq!(started.kind, "Nick 90");
+    assert!(!started.listed_only() && started.items.is_empty());
+}
+
+#[test]
+fn a_listed_unread_subagent_of_unknown_status_is_not_shown_working() {
+    let mut parent = adapter();
+    let mut step = Step::default();
+    parent
+        .discover_child_as(
+            "unread",
+            &json!({"parentThreadId":"thread-exact"}),
+            ChildName::Listed,
+            false,
+            false,
+            &mut step,
+        )
+        .unwrap();
+    let mut state = chat::Snapshot::default();
+    crate::chat::runtime::project_events_for_test(&mut state, step.events);
+    assert_eq!(state.subagents[0].status, ToolStatus::Ended);
+    assert!(!state.is_working());
+}
+
+#[test]
 fn sparse_child_discovery_keeps_the_last_observation_until_codex_confirms_state() {
     for (relisted, confirmed, buffered_turn) in [
         (false, false, false),
