@@ -699,6 +699,11 @@ impl Project {
             paths.insert(reftable, RecursiveMode::NonRecursive);
         }
         for worktree in &self.worktrees {
+            // A linked checkout's .git file can move while its directory
+            // and private Git files stay put, including in idle checkouts.
+            paths
+                .entry(worktree.root.clone())
+                .or_insert(RecursiveMode::NonRecursive);
             paths.insert(worktree.git_dir.clone(), RecursiveMode::NonRecursive);
             for &name in worktree.metadata.directories.keys() {
                 let mode = if name == "reftable" {
@@ -735,7 +740,9 @@ impl Project {
                 administration.pending.keys().any(|path| acquired(path))
             });
         for worktree in &self.worktrees {
-            if worktree.git_dir != self.common_dir && acquired(&worktree.git_dir) {
+            if worktree.git_dir != self.common_dir
+                && (acquired(&worktree.git_dir) || acquired(&worktree.root))
+            {
                 change.worktrees.insert(worktree.id);
                 discovery = true;
             }
@@ -1454,10 +1461,10 @@ impl Registrations {
             // might only report the return of an intermediate directory
             // outside this project's event routes. Require a claimed parent
             // of the first missing component before dropping polling.
-            let parent = path
-                .ancestors()
-                .skip(1)
-                .find(|ancestor| !absent_paths.contains(ancestor));
+            let common_dir = &projects[id].common_dir;
+            let parent = path.ancestors().skip(1).find(|ancestor| {
+                !ancestor.starts_with(common_dir) || !absent_paths.contains(ancestor)
+            });
             let recovery = parent.filter(|parent| registrations.desired.contains_key(*parent));
             if let Some(recovery) = recovery {
                 registrations
@@ -1742,19 +1749,20 @@ impl Monitor {
                             failures.extend(projects.keys().map(|id| (*id, error.to_string())));
                         }
                     }
-                    let acquired_recursive = registered
+                    let acquired_shared = registered
                         .iter()
-                        .filter(|(_, watch)| {
-                            watch.acquired && watch.mode == RecursiveMode::Recursive
+                        .filter(|(path, watch)| {
+                            watch.acquired
+                                && (watch.mode == RecursiveMode::Recursive
+                                    || old_watches.covered.contains_key(*path))
                         })
                         .map(|(path, _)| path);
                     let rearmed_projects = rearm
                         .paths
                         .iter()
-                        // Adding an outer registration removes its former
-                        // direct child watches before native acquisition.
-                        // Catch up each owner that could have missed that gap.
-                        .chain(acquired_recursive)
+                        // Switching between direct and recursive coverage
+                        // can leave a gap during acquisition in either direction.
+                        .chain(acquired_shared)
                         .flat_map(|path| [owners.get(path), old_watches.paths.get(path)])
                         .flatten()
                         .flatten()
@@ -2737,14 +2745,10 @@ mod tests {
             plan.unwatched[&id], every,
             "metadata alone is still covered"
         );
-        // The repository's own checkout is the common directory's parent,
-        // which is watched for the worktree list either way.
-        assert!(
-            records[1..]
-                .iter()
-                .all(|record| !plan.desired.contains_key(&record.path)),
-            "no linked working directory is watched"
-        );
+        for record in &records[1..] {
+            assert_eq!(plan.desired[&record.path], RecursiveMode::NonRecursive);
+            assert!(plan.metadata.contains(&record.path));
+        }
 
         // Someone starts working in one: only its index is read, without a
         // change naming it, and the watcher asks for a read once it watches.
@@ -2900,8 +2904,9 @@ mod tests {
             .values()
             .flat_map(|project| project.metadata_paths().into_keys())
             .collect::<BTreeSet<_>>();
-        // Three directories each (root, src, docs): room for two worktrees.
-        let registrations = Registrations::within(&projects, metadata.len() + 6);
+        // The roots are metadata. Two content directories per checkout
+        // leave room to cover two worktrees in full.
+        let registrations = Registrations::within(&projects, metadata.len() + 4);
         assert!(registrations.failures.is_empty());
         let unwatched = registrations
             .unwatched
@@ -3566,6 +3571,42 @@ mod tests {
         drop(original_directory);
     }
 
+    #[test]
+    fn native_watcher_observes_marker_changes_in_metadata_only_checkouts() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut project = project(directory.path());
+        let linked = &mut project.worktrees[1];
+        linked.interest = Interest::Metadata;
+        linked.census = Arc::default();
+        for path in [&project.common_dir, &linked.git_dir, &linked.root] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let marker = linked.root.join(".git");
+        let aside = linked.root.join("marker-aside");
+        std::fs::write(&marker, "gitdir: fixture").unwrap();
+        let (wake, woken) = mpsc::sync_channel(1);
+        let monitor = (
+            Monitor::start(move || {
+                let _ = wake.try_send(());
+            })
+            .unwrap(),
+            woken,
+        );
+        let id = project.id;
+        monitor.0.configure(vec![Arc::new(project)]);
+        wait_for(&monitor, id, "registration", |change| {
+            change.coverage == Some(true)
+        });
+        std::fs::rename(&marker, &aside).unwrap();
+        wait_for(&monitor, id, "marker moved away", |change| {
+            change.topology && change.membership
+        });
+        std::fs::rename(&aside, &marker).unwrap();
+        wait_for(&monitor, id, "marker returned", |change| {
+            change.topology && change.membership
+        });
+    }
+
     /// An injected backend for the real registration transition. By default
     /// each requested root consumes one slot; walk_recursive also counts the
     /// descendant directory marks needed by recursive batch recovery.
@@ -4009,7 +4050,11 @@ mod tests {
         };
         monitor.configure(vec![nested.clone()]);
         assert_eq!(next().coverage, Some(true));
-        monitor.configure(vec![Arc::new(outer), nested]);
+        monitor.configure(vec![Arc::new(outer), nested.clone()]);
+        let catch_up = next();
+        assert_eq!(catch_up.coverage, Some(true));
+        assert!(catch_up.references && catch_up.rescan && catch_up.topology);
+        monitor.configure(vec![nested]);
         let catch_up = next();
         assert_eq!(catch_up.coverage, Some(true));
         assert!(catch_up.references && catch_up.rescan && catch_up.topology);
@@ -4036,6 +4081,22 @@ mod tests {
         std::fs::create_dir_all(private).unwrap();
         let restored = Registrations::within(&projects, MAX_DIRECTORIES);
         assert!(restored.missing_anchors.is_empty());
+    }
+
+    #[test]
+    fn another_projects_missing_directory_cannot_act_as_a_recovery_anchor() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut outer = project(&directory.path().join("outer"));
+        outer.worktrees.truncate(1);
+        let mut nested = project(&directory.path().join("nested"));
+        nested.worktrees.truncate(1);
+        nested.worktrees[0].git_dir = outer.common_dir.join("external");
+        std::fs::create_dir_all(&outer.worktrees[0].root).unwrap();
+        std::fs::create_dir_all(&nested.common_dir).unwrap();
+        let id = nested.id;
+        let projects = BTreeMap::from([(outer.id, Arc::new(outer)), (id, Arc::new(nested))]);
+        let absent = Registrations::within(&projects, MAX_DIRECTORIES);
+        assert_eq!(absent.missing_anchors, BTreeSet::from([id]));
     }
 
     #[test]
