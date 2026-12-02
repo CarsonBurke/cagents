@@ -40,8 +40,11 @@ struct FakeSource {
     prepare_refusals: usize,
     prepare_busy: bool,
     shutdown_busy: bool,
+    transient_task_at_shutdown_preflight: bool,
+    transient_task_at_shutdown_confirm: bool,
     lose_prepare_ack: bool,
     predicted_service: bool,
+    predict_service_once: bool,
     fail_inventory: bool,
     existing_checkpoint: bool,
     work_arrives_during_preparation: bool,
@@ -82,6 +85,10 @@ struct FakeSource {
     /// What the census, read before any interruption, refuses.
     preflight_refusal: Option<&'static str>,
     interrupt_pending: Vec<TerminalId>,
+    replace_kept_chat: Option<(TerminalId, Arc<AtomicBool>)>,
+    replace_kept_chat_on_capture: bool,
+    retire_kept_terminal: Option<Arc<AtomicBool>>,
+    retire_listed_chat_in_inventory: Option<(TerminalId, Arc<AtomicBool>)>,
     change_after_interrupt: bool,
     cancel_on_interrupt: Option<PathBuf>,
 }
@@ -119,6 +126,38 @@ impl FloorSource for FakeSource {
     }
     fn observe(&mut self) -> Result<impact::Preview, UpdateError> {
         let observed = self.observations.fetch_add(1, Ordering::Release) + 1;
+        if self
+            .retire_kept_terminal
+            .as_ref()
+            .is_some_and(|retire| retire.load(Ordering::Acquire))
+        {
+            self.retire_kept_terminal = None;
+            let terminal = self.inventory.terminals.remove(0);
+            self.preview
+                .daemon
+                .as_mut()
+                .unwrap()
+                .sessions
+                .retain(|item| item.id != terminal.session.id);
+        }
+        if self
+            .replace_kept_chat
+            .as_ref()
+            .is_some_and(|(_, replace)| replace.load(Ordering::Acquire))
+        {
+            let (id, _) = self.replace_kept_chat.take().unwrap();
+            let chat = self
+                .preview
+                .daemon
+                .as_mut()
+                .unwrap()
+                .sessions
+                .iter_mut()
+                .find(|item| item.id == id)
+                .unwrap();
+            chat.identity = "replacement-kept-chat".into();
+            chat.disposition = impact::Disposition::Interrupted;
+        }
         let settling = self
             .preview
             .daemon
@@ -189,6 +228,23 @@ impl FloorSource for FakeSource {
         if self.fail_inventory {
             return Err(invalid("this source has no pane inventory API"));
         }
+        if self
+            .retire_listed_chat_in_inventory
+            .as_ref()
+            .is_some_and(|(_, retire)| retire.load(Ordering::Acquire))
+        {
+            let (id, _) = self.retire_listed_chat_in_inventory.take().unwrap();
+            self.inventory.chats.retain(|chat| chat.id != id);
+            self.preview
+                .daemon
+                .as_mut()
+                .unwrap()
+                .sessions
+                .retain(|item| item.id != id);
+            // A prediction from these straddled reads also sees a transient
+            // owner. Only the following, coherent read can select the scope.
+            self.predict_service_once = true;
+        }
         Ok(self.inventory.clone())
     }
     fn preflight_floor(
@@ -207,9 +263,11 @@ impl FloorSource for FakeSource {
         job: &UpdateJob,
         _: &impact::DaemonImpact,
     ) -> Result<(), UpdateError> {
+        self.event("capture original census");
         let Some(census) = &mut self.queue_census else {
             return Ok(());
         };
+        *census = super::super::resume_census::Capture::new();
         for chat in &self.inventory.chats {
             let (work, snapshot) = queued_fixture(chat);
             census.observe(&work, &snapshot);
@@ -357,11 +415,12 @@ impl FloorSource for FakeSource {
             self.late_turn = None;
         }
         self.interrupt_pending.clear();
-        self.preview.daemon.as_mut().unwrap().policy = impact::Policy::WhenIdle;
         Ok(Vec::new())
     }
     fn interrupt_impact(&self) -> Result<impact::DaemonImpact, UpdateError> {
-        Ok(self.preview.daemon.clone().unwrap())
+        let mut daemon = self.preview.daemon.clone().unwrap();
+        daemon.policy = impact::Policy::WhenIdle;
+        Ok(daemon)
     }
     fn close_chat(
         &mut self,
@@ -462,14 +521,28 @@ impl FloorSource for FakeSource {
         Ok(record)
     }
     fn predict_service(&mut self, _: &impact::Preview, _: &Inventory) -> Result<bool, UpdateError> {
-        Ok(self.predicted_service)
+        Ok(self.predicted_service || std::mem::take(&mut self.predict_service_once))
     }
     fn preflight(
         &mut self,
         daemon: &impact::DaemonImpact,
     ) -> Result<ShutdownCapability, UpdateError> {
         self.event("ShutdownV1 Preflight");
-        Ok(daemon.capability.clone())
+        let mut capability = daemon.capability.clone();
+        if self.transient_task_at_shutdown_preflight
+            && self
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "capture record")
+        {
+            self.transient_task_at_shutdown_preflight = false;
+            capability.background_subagents += 1;
+            capability.background_identity = "transient-unreviewed-subagent".into();
+            self.event("shutdown preflight saw a transient subagent");
+        }
+        Ok(capability)
     }
     fn shutdown(
         &mut self,
@@ -477,6 +550,10 @@ impl FloorSource for FakeSource {
         capability: ShutdownCapability,
     ) -> Result<ShutdownOutcome, UpdateError> {
         assert_eq!(daemon.capability.proof, capability.proof);
+        assert_eq!(
+            daemon.capability.background_identity, capability.background_identity,
+            "the shutdown request must bind the reviewed background tasks"
+        );
         if self.shutdown_busy {
             // What `source::Client::confirm_shutdown` says once the source
             // refused the stop as busy past its patience.
@@ -487,6 +564,10 @@ impl FloorSource for FakeSource {
             });
         }
         self.event("ShutdownV1 Confirm");
+        if std::mem::take(&mut self.transient_task_at_shutdown_confirm) {
+            self.event("shutdown refused a transient subagent");
+            return Ok(ShutdownOutcome::InventoryChanged { current_count: 1 });
+        }
         let outcome = self
             .outcomes
             .pop_front()
@@ -523,6 +604,12 @@ impl FloorSource for FakeSource {
         Ok(())
     }
     fn capture(&mut self, _: &StopList) -> Result<(), UpdateError> {
+        if self.replace_kept_chat_on_capture {
+            self.replace_kept_chat_on_capture = false;
+            if let Some((_, replace)) = &self.replace_kept_chat {
+                replace.store(true, Ordering::Release);
+            }
+        }
         if let Some(state) = &self.cancel_on_capture {
             let job: UpdateJob = serde_json::from_slice(&fs::read(state.join("status.json"))?)?;
             assert!(confirmation::cancel_at(state, &job.id)?);
@@ -636,8 +723,11 @@ fn fixture() -> FakeSource {
         prepare_refusals: 1,
         prepare_busy: false,
         shutdown_busy: false,
+        transient_task_at_shutdown_preflight: false,
+        transient_task_at_shutdown_confirm: false,
         lose_prepare_ack: false,
         predicted_service: false,
+        predict_service_once: false,
         fail_inventory: false,
         existing_checkpoint: false,
         work_arrives_during_preparation: false,
@@ -666,6 +756,10 @@ fn fixture() -> FakeSource {
         preflight_refusal: None,
         never_confirm_interrupts: false,
         interrupt_pending: Vec::new(),
+        replace_kept_chat: None,
+        replace_kept_chat_on_capture: false,
+        retire_kept_terminal: None,
+        retire_listed_chat_in_inventory: None,
         change_after_interrupt: false,
         cancel_on_interrupt: None,
     }
@@ -694,7 +788,7 @@ fn acknowledged_only_leaves_the_source_running_if_preparation_is_unavailable() {
             if blocked {
                 vec![]
             } else {
-                vec!["PrepareConfirmedUpgrade refused"]
+                vec!["capture original census", "PrepareConfirmedUpgrade refused"]
             },
             "{error}"
         );
@@ -1401,14 +1495,190 @@ fn a_confirmed_stop_list_interrupts_only_the_turns_the_service_keeps() {
         }
         let interrupt = position("Interrupt acknowledged").expect("the reviewed turn stops");
         let settled = position("provider interruption confirmed").unwrap();
+        let census = position("capture original census").unwrap();
         let close = position("ChatClose acknowledged").unwrap();
         let prepared = position("PrepareConfirmedUpgrade accepted").unwrap();
         assert!(
-            interrupt < settled && settled < close && close < prepared,
+            interrupt < settled && settled < census && census < close && close < prepared,
             "{events:?}"
         );
         assert!(position("ShutdownV1 Confirm").is_none(), "{events:?}");
     }
+}
+
+#[test]
+fn a_changed_kept_conversation_renews_review_before_any_stop() {
+    for (idle, during_capture) in [(false, false), (true, false), (false, true)] {
+        changed_kept_conversation_requires_review(idle, during_capture);
+    }
+}
+
+fn changed_kept_conversation_requires_review(idle: bool, during_capture: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, interrupted, blocked) = blocked_interrupt_fixture(false);
+    if idle {
+        let item = source
+            .preview
+            .daemon
+            .as_mut()
+            .unwrap()
+            .sessions
+            .iter_mut()
+            .find(|item| item.id == interrupted)
+            .unwrap();
+        item.disposition = impact::Disposition::Resumes;
+    }
+    let replace = Arc::new(AtomicBool::new(false));
+    source.replace_kept_chat = Some((interrupted, replace.clone()));
+    if during_capture {
+        source.replace_kept_chat_on_capture = true;
+        source.queue_census = Some(super::super::resume_census::Capture::new());
+    }
+    let blocked = source
+        .inventory
+        .chats
+        .iter()
+        .find(|chat| chat.id == blocked)
+        .unwrap()
+        .clone();
+    let events = source.events.clone();
+    let worker = spawn_source(source, path, true);
+    let old_stop = await_stop(path);
+    let old_nonce = &old_stop.confirmation.as_ref().unwrap().nonce;
+
+    if !during_capture {
+        replace.store(true, Ordering::Release);
+    }
+    confirm_stop(path, &old_stop);
+    let renewed = await_prompt(path, |confirmation| {
+        assert!(
+            !worker.is_finished(),
+            "the changed conversation ended the update"
+        );
+        confirmation.stop.is_none()
+            && confirmation.nonce != *old_nonce
+            && confirmation
+                .preview
+                .daemon
+                .as_ref()
+                .unwrap()
+                .sessions
+                .iter()
+                .any(|item| item.id == interrupted && item.identity == "replacement-kept-chat")
+    });
+    let assert_waiting = || {
+        if !during_capture {
+            assert!(!interrupted_anything(&events));
+        }
+        let events = events.lock().unwrap();
+        assert!(
+            !events.iter().any(|event| {
+                event == "ChatClose acknowledged"
+                    || event == "PrepareConfirmedUpgrade accepted"
+                    || event == "ShutdownV1 Confirm"
+            }),
+            "{events:?}"
+        );
+    };
+    assert_waiting();
+    submit(path, &renewed, UpdateChoice::Confirm);
+    let new_stop = await_prompt(path, |confirmation| {
+        confirmation.stop.is_some() && confirmation.nonce != *old_nonce
+    });
+    assert_waiting();
+    confirm_stop(path, &new_stop);
+    let (result, _) = finish(worker);
+    result.unwrap();
+    assert!(interrupted_anything(&events));
+    if during_capture {
+        let mut job = new_stop;
+        job.phase = super::super::UpdatePhase::Complete;
+        job.in_flight.push(Outcome {
+            work: queued_fixture(&blocked).0,
+            label: String::new(),
+            fate: Fate::Ended,
+            resume: Default::default(),
+            resume_point: None,
+            resume_unverified: false,
+        });
+        super::super::resume_census::enrich(path, &mut job);
+        assert!(
+            job.in_flight[0]
+                .resume
+                .matches_exited_source(&blocked.launch, [1; 32])
+        );
+    }
+}
+
+#[test]
+fn a_kept_terminal_that_exits_during_typed_review_requires_a_fresh_review() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, _, _) = blocked_interrupt_fixture(false);
+    let terminal = source.inventory.terminals[0].session.id;
+    let retire = Arc::new(AtomicBool::new(false));
+    source.retire_kept_terminal = Some(retire.clone());
+    let worker = spawn_source(source, path, true);
+    let old_stop = await_stop(path);
+    retire.store(true, Ordering::Release);
+    confirm_stop(path, &old_stop);
+    let renewed = await_prompt(path, |confirmation| {
+        confirmation.stop.is_none()
+            && confirmation.nonce != old_stop.confirmation.as_ref().unwrap().nonce
+            && confirmation
+                .preview
+                .daemon
+                .as_ref()
+                .unwrap()
+                .sessions
+                .iter()
+                .all(|item| item.id != terminal)
+    });
+    submit(path, &renewed, UpdateChoice::Cancel);
+    let (result, source) = finish(worker);
+    assert!(result.is_err());
+    assert!(!interrupted_anything(&source.events));
+    assert_no_destructive_actions(&source);
+}
+
+#[test]
+fn a_listed_chat_exiting_between_inventory_reads_refreshes_the_stop_list() {
+    check_exiting_listed_chat(true);
+}
+
+#[test]
+fn the_only_listed_chat_exiting_goes_back_to_the_ordinary_review() {
+    check_exiting_listed_chat(false);
+}
+
+fn check_exiting_listed_chat(has_remaining: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut source, _, removed) = blocked_interrupt_fixture(false);
+    let remaining =
+        has_remaining.then(|| add_chat(&mut source, impact::Disposition::Blocked, true));
+    let retire = Arc::new(AtomicBool::new(false));
+    source.retire_listed_chat_in_inventory = Some((removed, retire.clone()));
+    let worker = spawn_source(source, path, true);
+    let old_stop = await_stop(path);
+    retire.store(true, Ordering::Release);
+    confirm_stop(path, &old_stop);
+    let renewed = await_prompt(path, |confirmation| {
+        confirmation.nonce != old_stop.confirmation.as_ref().unwrap().nonce
+            && match (remaining, &confirmation.stop) {
+                (Some(remaining), Some(list)) => {
+                    list.items.len() == 1 && list.items[0].id == remaining
+                }
+                (None, None) => true,
+                _ => panic!("review did not reflect the remaining scope"),
+            }
+    });
+    submit(path, &renewed, UpdateChoice::Cancel);
+    let (result, source) = finish(worker);
+    assert!(result.is_err());
+    assert!(!interrupted_anything(&source.events));
+    assert_no_destructive_actions(&source);
 }
 
 /// A conversation the update interrupted once whose provider starts a turn
@@ -2062,8 +2332,8 @@ fn refused_prepare_is_known_before_the_only_destructive_confirmation() {
         }
         let (result, source) = finish(worker);
         assert_eq!(
-            source.events.lock().unwrap()[0],
-            "PrepareConfirmedUpgrade refused"
+            source.events.lock().unwrap()[..2],
+            ["capture original census", "PrepareConfirmedUpgrade refused"]
         );
         if approve {
             result.unwrap();
@@ -2088,7 +2358,7 @@ fn a_source_that_stays_busy_ends_the_update_without_offering_to_stop_sessions() 
     assert!(error.contains("nothing was stopped"), "{error}");
     assert_eq!(
         *source.events.lock().unwrap(),
-        ["PrepareConfirmedUpgrade busy"]
+        ["capture original census", "PrepareConfirmedUpgrade busy"]
     );
     assert_no_destructive_actions(&source);
 }
@@ -2318,9 +2588,9 @@ fn floor_closes_happen_only_after_work_finishes_and_the_single_stop_confirmation
     );
     settled.store(true, Ordering::Release);
     let published = await_stop(directory.path());
-    assert!(
-        events.lock().unwrap().is_empty(),
-        "stop review is not an action"
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["capture original census"]
     );
     let list = published
         .confirmation
@@ -2681,6 +2951,46 @@ fn changed_stop_list_after_consent_requires_a_new_list_before_any_action() {
 }
 
 #[test]
+fn a_transient_subagent_during_shutdown_preflight_refreshes_the_capability() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut source, _, _) = blocked_interrupt_fixture(true);
+    source.transient_task_at_shutdown_preflight = true;
+    let worker = spawn_source(source, directory.path(), true);
+    let review = await_stop(directory.path());
+    confirm_stop(directory.path(), &review);
+
+    let (result, source) = finish(worker);
+    result.unwrap();
+    let events = source.events.lock().unwrap();
+    let transient = events
+        .iter()
+        .position(|event| event == "shutdown preflight saw a transient subagent")
+        .unwrap();
+    assert_eq!(events[transient + 1], "ShutdownV1 Preflight");
+    assert_eq!(events[transient + 2], "ShutdownV1 Confirm");
+}
+
+#[test]
+fn a_transient_subagent_during_shutdown_confirm_does_not_repeat_the_review() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut source, _, _) = blocked_interrupt_fixture(true);
+    source.transient_task_at_shutdown_confirm = true;
+    let worker = spawn_source(source, directory.path(), true);
+    let review = await_stop(directory.path());
+    confirm_stop(directory.path(), &review);
+
+    let (result, source) = finish(worker);
+    result.unwrap();
+    let events = source.events.lock().unwrap();
+    let transient = events
+        .iter()
+        .position(|event| event == "shutdown refused a transient subagent")
+        .unwrap();
+    assert_eq!(events[transient + 1], "ShutdownV1 Preflight");
+    assert_eq!(events[transient + 2], "ShutdownV1 Confirm");
+}
+
+#[test]
 fn stop_review_keeps_consent_when_only_chat_activity_changes() {
     let directory = tempfile::tempdir().unwrap();
     let mut source = fixture();
@@ -2707,7 +3017,7 @@ fn stop_review_keeps_consent_when_only_chat_activity_changes() {
                 source.inventory.chat_states.insert(chat, "working".into());
             }
             let list = stop_list(&source.preview, &source.inventory, true)?;
-            Ok((source.preview.clone(), list))
+            Ok((source.preview.clone(), Some(list)))
         })
     });
     let first = await_stop(directory.path());
@@ -2801,7 +3111,10 @@ fn work_accepted_during_preparation_keeps_the_reviewed_windows_open() {
             .to_string()
             .contains("Existing windows were kept open")
     );
-    assert!(source.events.lock().unwrap().is_empty());
+    assert_eq!(
+        source.events.lock().unwrap().as_slice(),
+        ["capture original census"]
+    );
     source.assert_running_panes_are_unmarked();
 }
 
@@ -3092,7 +3405,10 @@ fn a_window_close_refusal_does_not_request_source_preparation() {
         quiesce_source(directory.path(), &mut job, &preview, false, &mut source).unwrap_err();
 
     assert!(error.to_string().contains("A saved window kept its lease"));
-    assert_eq!(*source.events.lock().unwrap(), ["window close refused"]);
+    assert_eq!(
+        *source.events.lock().unwrap(),
+        ["capture original census", "window close refused"]
+    );
     source.assert_running_panes_are_unmarked();
 }
 
@@ -3115,7 +3431,7 @@ fn draining_windows_does_not_authorize_a_new_stop_review() {
     );
     assert_eq!(
         *source.events.lock().unwrap(),
-        ["PrepareConfirmedUpgrade refused"]
+        ["capture original census", "PrepareConfirmedUpgrade refused"]
     );
     source.assert_running_panes_are_unmarked();
 }
@@ -3138,6 +3454,7 @@ fn ordinary_prepare_reads_no_floor_inventory() {
     assert_eq!(
         *source.events.lock().unwrap(),
         [
+            "capture original census",
             "PrepareConfirmedUpgrade accepted",
             "handoff with checkpoint"
         ]
@@ -3158,7 +3475,10 @@ fn preexisting_checkpoint_refuses_before_prepare_or_destructive_fallback() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("checkpoint already exists"), "{error}");
-    assert!(source.events.lock().unwrap().is_empty());
+    assert_eq!(
+        source.events.lock().unwrap().as_slice(),
+        ["capture original census"]
+    );
     assert_no_destructive_actions(&source);
     assert!(
         confirmation::cancel_at(path, &current.id).unwrap(),
