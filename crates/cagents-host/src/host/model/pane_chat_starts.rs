@@ -243,7 +243,10 @@ impl Registry {
         candidate: &Session,
         local_draft: Option<TerminalId>,
     ) -> Result<bool, String> {
-        let tx = self.db.transaction().map_err(|error| error.to_string())?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
         if local_draft.is_some()
             && !previous.is_some_and(|binding| {
                 binding.current == candidate.id && binding.candidate == *candidate
