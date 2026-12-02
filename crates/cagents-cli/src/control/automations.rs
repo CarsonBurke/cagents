@@ -2,7 +2,6 @@
 //! identities make confirmations and retries independent of CLI process life.
 use super::*;
 use cagents::automations::{Definition, HistoryCursor, Request, Response};
-use uuid::Uuid;
 
 const MAX_DEFINITION_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -54,7 +53,13 @@ pub(super) fn execute_with_context(
             if Instant::now() >= deadline {
                 break;
             }
-            match poll_proposal(&mut client, authority.clone(), id, deadline)? {
+            match poll_proposal(deadline, |request_deadline| {
+                client.automation_until(
+                    authority.clone(),
+                    Request::Proposal { id },
+                    request_deadline,
+                )
+            })? {
                 Some(current) => reply = current,
                 None => break,
             }
@@ -344,18 +349,14 @@ fn skipped_occurrences_human(firing: &cagents::automations::Firing, now_ms: u64)
 }
 
 fn poll_proposal(
-    client: &mut ControlClient,
-    authority: cagents::agent_execution::Authority,
-    id: Uuid,
     deadline: Instant,
+    request: impl FnOnce(Instant) -> Result<Response, ControlError>,
 ) -> Result<Option<Response>, AppError> {
-    match client.automation_until(
-        authority,
-        Request::Proposal { id },
-        deadline.min(Instant::now() + io_timeout()),
-    ) {
+    let io_deadline = Instant::now() + io_timeout();
+    match request(deadline.min(io_deadline)) {
         Ok(reply) => Ok(Some(reply)),
-        Err(error) if is_timeout_error(&error) && Instant::now() >= deadline => Ok(None),
+        // The socket timeout can fire just before the monotonic deadline.
+        Err(error) if deadline <= io_deadline && is_timeout_error(&error) => Ok(None),
         Err(error) => Err(protocol_error(error)),
     }
 }
@@ -496,6 +497,7 @@ fn read_definition(path: &Path) -> Result<Definition, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn readable_automation_lists_have_headers_empty_states_and_plain_values() {
@@ -752,27 +754,40 @@ mod tests {
                 },
             )
             .unwrap();
-            let request: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
-            assert!(
-                matches!(request.request, ClientRequest::Automation { operation: Request::Proposal { id: received }, .. } if received == id)
-            );
-            thread::sleep(Duration::from_millis(150));
+            // Leave the connection open without replying until the client is done.
+            io::copy(&mut server_stream, &mut io::sink()).unwrap();
         });
         let mut client = ControlClient::from_stream(client_stream).unwrap();
-        assert!(
-            poll_proposal(
-                &mut client,
-                Authority::default(),
-                id,
-                Instant::now() + Duration::from_millis(25)
-            )
-            .unwrap()
-            .is_none()
-        );
-        let outcome = proposal_outcome(&cagents::automations::ProposalState::Pending);
-        assert_eq!(outcome.exit_code(), 3);
+        let result = poll_proposal(Instant::now() + Duration::from_millis(25), |deadline| {
+            client.automation_until(Authority::default(), Request::Proposal { id }, deadline)
+        });
         drop(client);
         server.join().unwrap();
+        assert!(result.unwrap().is_none());
+        let outcome = proposal_outcome(&cagents::automations::ProposalState::Pending);
+        assert_eq!(outcome.exit_code(), 3);
+    }
+
+    #[test]
+    fn proposal_poll_distinguishes_wait_deadline_from_daemon_io_timeout() {
+        let _budget = ordinary_budget::quick();
+        let timeout = || ControlError::ReplyTimeout {
+            timeout: Duration::from_millis(25),
+            error: cagents::terminal::ipc::FrameError::Io(io::ErrorKind::WouldBlock.into()),
+        };
+        let wait_deadline = Instant::now() + io_timeout();
+        let final_poll = poll_proposal(wait_deadline, |request_deadline| {
+            assert_eq!(request_deadline, wait_deadline);
+            Err(timeout())
+        });
+        assert!(final_poll.unwrap().is_none());
+
+        let wait_deadline = Instant::now() + Duration::from_secs(60);
+        let earlier_poll = poll_proposal(wait_deadline, |request_deadline| {
+            assert!(request_deadline < wait_deadline);
+            Err(timeout())
+        });
+        assert_eq!(earlier_poll.unwrap_err().kind, "protocol");
     }
 
     #[test]
