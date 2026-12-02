@@ -5118,6 +5118,7 @@ fn colliding_edit_inputs_and_permission_fallback_keep_their_scope() {
             .iter()
             .any(|event| matches!(event, Event::PermissionDenied(d) if d.tool_input.is_none()))
     );
+    assert!(!adapter.blocked_calls.contains(&ScopedId::new(None, "same")));
     for (parent, name, input) in &calls {
         let denial = adapter.receive(json!({"type":"system","subtype":"permission_denied","parent_tool_use_id":parent,"tool_use_id":"same","tool_name":name,"decision_reason":"denied"})).unwrap();
         assert!(denial.events.iter().any(|event| matches!(event, Event::PermissionDenied(d) if d.tool_input.as_deref().and_then(|v|serde_json::from_str::<Value>(v).ok())==Some(input.clone()))));
@@ -9346,6 +9347,94 @@ fn a_call_denied_in_cagents_reads_as_refused() {
             .and_then(|item| item.content.status()),
         Some(ToolStatus::Denied)
     );
+}
+
+#[test]
+fn a_subagent_denial_keeps_only_the_child_call_blocked() {
+    const SESSION: &str = "0f6c1a52-3b7e-4c1d-9a55-6d2f0e8b7c41";
+    let child_input = json!({"command":"echo child"});
+    let mut request_by_agent = approval("by-agent", "Bash", child_input.clone());
+    request_by_agent["request"]["agent_id"] = json!("worker-task");
+    let mut request_by_parent = approval("by-parent", "Bash", child_input.clone());
+    request_by_parent["parent_tool_use_id"] = json!("worker");
+    for request in [None, Some(request_by_agent), Some(request_by_parent)] {
+        let private = tempfile::tempdir().unwrap();
+        let mut adapter = Claude {
+            ready: true,
+            session_id: Some(SESSION.into()),
+            saved_root: Some(private.path().into()),
+            ..Claude::default()
+        };
+        adapter
+            .receive(scoped_call(
+                None,
+                "worker-launch",
+                "worker",
+                "Agent",
+                json!({"prompt":"Inspect"}),
+            ))
+            .unwrap();
+        adapter
+            .receive(
+                json!({"type":"system","subtype":"task_started","task_id":"worker-task",
+                "tool_use_id":"worker","task_type":"local_agent"}),
+            )
+            .unwrap();
+        adapter
+            .receive(scoped_call(
+                None,
+                "root-call",
+                "tool-1",
+                "Bash",
+                json!({"command":"echo root"}),
+            ))
+            .unwrap();
+        adapter
+            .receive(scoped_call(
+                Some("worker"),
+                "child-call",
+                "tool-1",
+                "Bash",
+                child_input.clone(),
+            ))
+            .unwrap();
+        let denial = if let Some(request) = request {
+            let request_id = string(&request, "request_id").to_owned();
+            adapter.receive(request).unwrap();
+            adapter
+                .command(Command::Answer {
+                    request_id,
+                    action: "deny".into(),
+                    answers: vec![],
+                })
+                .unwrap()
+        } else {
+            adapter
+                .receive(json!({"type":"system","subtype":"permission_denied","agent_id":"worker-task",
+                    "tool_use_id":"tool-1","tool_name":"Bash","decision_reason":"Permission check refused"}))
+                .unwrap()
+        };
+        let child_input = child_input.to_string();
+        assert!(denial.events.iter().any(|event| {
+            matches!(event, Event::PermissionDenied(d) if d.tool_input.as_deref() == Some(child_input.as_str()))
+        }));
+        for (parent, carrier, status) in [
+            (None, "root-result", ToolStatus::Failed),
+            (Some("worker"), "child-result", ToolStatus::Denied),
+        ] {
+            let step = adapter
+                .receive(scoped_result(parent, carrier, "tool-1", true))
+                .unwrap();
+            assert_eq!(
+                scoped_item(&step, parent, "tool-1").content.status(),
+                Some(status)
+            );
+        }
+        assert_eq!(
+            blocked_calls::load(private.path(), SESSION).unwrap(),
+            [ScopedId::new(Some("worker"), "tool-1")]
+        );
+    }
 }
 
 /// Reading a block back from the transcript, where no advisory was saved,

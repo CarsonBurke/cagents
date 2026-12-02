@@ -25,16 +25,13 @@ pub(super) trait Fact: Serialize + DeserializeOwned {
 }
 
 /// Where facts are kept: this instance's local data directory.
-#[cfg(not(test))]
 pub(super) fn root() -> Option<PathBuf> {
+    // An adapter built by another crate's test harness also keeps no facts
+    // unless its test supplies a private root.
+    if cfg!(test) || crate::test_binary::is_test_binary() {
+        return None;
+    }
     Some(crate::instance::project_dirs()?.data_local_dir().to_owned())
-}
-
-/// Tests never keep facts in the person's own data. One that needs them names
-/// its own root, so an adapter a test builds through `create` keeps none.
-#[cfg(test)]
-pub(super) fn root() -> Option<PathBuf> {
-    None
 }
 
 fn file_name(identity: &str) -> String {

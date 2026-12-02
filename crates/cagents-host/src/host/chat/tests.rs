@@ -1188,6 +1188,51 @@ fn upgrade_history_validation_keeps_recorded_home_after_live_working_directory_d
 }
 
 #[test]
+fn claude_adapter_keeps_receipts_out_of_host_test_data() {
+    const CHILD: &str = "CAGENTS_CLAUDE_RECEIPT_ISOLATION_TEST";
+    let Some(root) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        let directory = fixture_test::root("claude-receipts-", &std::env::temp_dir());
+        let root = directory.path();
+        let command = fixture_test::exact(
+            CommandSpec::new(std::env::current_exe().unwrap()),
+            "host::chat::tests::claude_adapter_keeps_receipts_out_of_host_test_data",
+        );
+        fixture_test::run(
+            &fixture_test::private_paths(command, root, root)
+                .env(CHILD, root)
+                .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"))
+                .timeout(Duration::from_secs(30)),
+        );
+        return;
+    };
+    let data = crate::instance::project_dirs().unwrap();
+    assert!(data.data_local_dir().starts_with(&root));
+    let launch = chat::Launch {
+        provider: Provider::Claude,
+        recipe: LaunchRecipe {
+            program: "/bin/false".into(),
+            arguments: Vec::new(),
+            working_directory: root,
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (_, mut adapter) = chat::protocol::create(&launch).unwrap();
+    let step = adapter
+        .receive(json!({"type":"system","subtype":"permission_denied",
+            "tool_use_id":"tool-1","tool_name":"Bash","decision_reason":"Approval required"}))
+        .unwrap();
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::PermissionDenied(_)))
+    );
+    assert!(!data.data_local_dir().join("claude-blocked-calls").exists());
+}
+
+#[test]
 fn removed_claude_account_is_reported_before_missing_resume_history() {
     const CHILD: &str = "CAGENTS_REMOVED_ACCOUNT_HISTORY_TEST";
     if std::env::var_os(CHILD).is_none() {
