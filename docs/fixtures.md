@@ -482,6 +482,10 @@ the reset in its headers and a `RATE_LIMITED` error in its body, and
 and those headers on stderr. REST, a quota of its own, still answers, as does
 `gh auth status`. Remove the file, or let the time pass, to give it back.
 
+To fail only the Work board's authored listing, write what gh should say to
+`home/.config/fixture-forge-listing-error`. Every other read still answers;
+remove the file for the listing to recover.
+
 For polling evidence, create `home/.config/fixture-forge-trace`. The forge then
 appends epoch time, parent PID and operation label to
 `home/.config/fixture-forge-requests.tsv` for every command it answers. GraphQL

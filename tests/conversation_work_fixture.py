@@ -143,6 +143,23 @@ class ConversationWork(unittest.TestCase):
         marker.write_text("1\n")
         self.assertEqual(self.gh("pr", "view", "41", "--json", "number"), {"number": 41})
 
+    def test_a_failing_listing_leaves_other_reads_answering(self):
+        self.helper()
+        marker = self.fixture / "home" / ".config" / "fixture-forge-listing-error"
+        listing = ("gh", "api", "--include", "graphql", "-f", "query=query Test { viewer { login } }",
+                   "-f", "open=repo:octo-org/fixture-app author:@me is:open",
+                   "-f", "all=repo:octo-org/fixture-app author:@me")
+        def read():
+            return subprocess.run(listing, text=True, capture_output=True, env=self.environment())
+        self.assertEqual(read().returncode, 0)
+        marker.write_text("gh: HTTP 502\n")
+        failed = read()
+        self.assertEqual((failed.returncode, failed.stdout, failed.stderr), (1, "", "gh: HTTP 502\n"))
+        self.assertEqual(self.gh("pr", "view", "41", "-R", "octo-org/fixture-app", "--json", "number"),
+                         {"number": 41})
+        marker.unlink()
+        self.assertEqual(read().returncode, 0)
+
     def test_the_frames_name_this_fixture_s_paths_and_commits(self):
         self.helper()
         project = self.fixture / "project"
