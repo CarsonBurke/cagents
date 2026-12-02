@@ -353,7 +353,7 @@ enum NoticeKey {
     SurfaceVisibility,
     /// Committing this exact project/worktree/path identity.
     GitCommit(ActiveWorktreeKey),
-    /// Saving this chat's return to a terminal.
+    /// Returning this chat to a terminal, or saving that it did.
     ChatReturn(CardId),
     /// Closing this chat, which the daemon refused.
     ChatClose(CardId),
@@ -385,6 +385,10 @@ struct TransientNotice {
     /// bug report or a search; drawn beneath the message.
     details: Option<String>,
     key: Option<NoticeKey>,
+    /// Whether this is the only answer to something the reader asked for. The
+    /// daemon's health banner stands in for reports nobody asked for, but it
+    /// can't say that this request failed, and goes once the daemon answers.
+    answers_request: bool,
 }
 
 /// Notices retained for review. Bounded because nothing else bounds them: the
@@ -709,7 +713,23 @@ impl TransientNotice {
             message: message.into(),
             details: None,
             key: None,
+            answers_request: false,
         }
+    }
+
+    /// Keeps the notice when the daemon's health banner is showing.
+    fn answering_request(mut self) -> Self {
+        self.answers_request = true;
+        self
+    }
+
+    /// Whether the daemon's health banner, showing `health`, says all this
+    /// notice would.
+    fn replaced_by(&self, health: &crate::daemon_health::State) -> bool {
+        !self.answers_request
+            && std::iter::once(&self.message)
+                .chain(&self.details)
+                .any(|text| crate::daemon_health::replaces_notice(health, text))
     }
 
     /// Ties the notice to the operation that raised it; see [`NoticeKey`].
@@ -13603,7 +13623,17 @@ impl Cagents {
                 if let Some(strip) = self.terminal_find_view(id) {
                     content.push(strip);
                 }
-                content.push(terminal);
+                // Laid over the terminal rather than above it, so waiting
+                // does not resize the agent that is still running in it. The
+                // stack is there either way, so the terminal's widget keeps
+                // its state as the progress comes and goes.
+                content.push(
+                    iced::widget::stack![terminal]
+                        .extend(self.terminal_switch_progress(id))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into(),
+                );
                 widget::column::with_children(content).height(Length::Fill).into()
             }
             #[cfg(feature = "integrated-browser")]
@@ -16490,12 +16520,15 @@ impl Cagents {
     }
 
     fn report_notice(&mut self, notice: TransientNotice) {
-        if crate::daemon_health::replaces_notice(&notice.message)
-            || notice
-                .details
-                .as_deref()
-                .is_some_and(crate::daemon_health::replaces_notice)
-        {
+        self.report_notice_under(notice, &crate::daemon_health::current());
+    }
+
+    fn report_notice_under(
+        &mut self,
+        notice: TransientNotice,
+        health: &crate::daemon_health::State,
+    ) {
+        if notice.replaced_by(health) {
             // The banner speaks for this outcome now, so an earlier report
             // under the same key would only be giving an outdated reason.
             if let Some(key) = notice.key {

@@ -12982,6 +12982,55 @@ impl Cagents {
             _ => None,
         }
     }
+    /// Says that the chat in `card` stays where it is, and why.
+    fn report_return_failed(&mut self, card: CardId, reason: String) -> Task<Message> {
+        let pane = self
+            .notice_pane_name(card)
+            .unwrap_or_else(|| "a conversation".to_owned());
+        self.status = Some(
+            TransientNotice::error(format!("Could not return {pane} to a terminal."))
+                .with_details(reason)
+                .with_key(NoticeKey::ChatReturn(card))
+                .answering_request(),
+        );
+        cosmic::task::message(Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(card)))
+    }
+    /// Whether this terminal is being switched to native chat.
+    pub(super) fn terminal_switch_pending(&self, card: CardId) -> bool {
+        matches!(self.chat_ui.phases.get(&card), Some(Phase::Starting(_)))
+            && matches!(
+                self.card_state(card).map(|state| &state.kind),
+                Some(CardKind::Terminal(_))
+            )
+    }
+    /// Shown over a terminal while it is being switched to native chat, which
+    /// can take as long as the daemon does to answer.
+    pub(super) fn terminal_switch_progress(&self, card: CardId) -> Option<Element<'_, Message>> {
+        if !self.terminal_switch_pending(card) {
+            return None;
+        }
+        Some(
+            widget::container(
+                widget::row::with_children(vec![
+                    crate::ui_controls::activity_spinner(16.0, design::accent_color),
+                    design::body("Switching to native chat…").into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+            )
+            .class(cosmic::theme::Container::custom(|theme| {
+                let component = &theme.cosmic().background(false).component;
+                iced::widget::container::Style {
+                    text_color: Some(component.on.into()),
+                    background: Some(iced::Background::Color(component.base.into())),
+                    ..Default::default()
+                }
+            }))
+            .padding([space::S, space::M])
+            .width(Length::Fill)
+            .into(),
+        )
+    }
     pub(super) fn chat_has_parked_runtime(&self, card: CardId) -> bool {
         self.chat_ui.parked.contains_key(&card)
     }
@@ -17219,7 +17268,8 @@ impl Cagents {
                                     "Could not switch {pane} to native chat."
                                 ))
                                 .with_details(failure.message)
-                                .with_key(NoticeKey::ChatAttach(target.card)),
+                                .with_key(NoticeKey::ChatAttach(target.card))
+                                .answering_request(),
                             );
                         }
                         let cleanup = if account_source.is_some() {
@@ -17328,8 +17378,7 @@ impl Cagents {
                     if close {
                         return self.begin_chat_close(card);
                     }
-                    self.status = Some(TransientNotice::error(error));
-                    return Task::none();
+                    return self.report_return_failed(card, error);
                 }
                 if !self
                     .card_state(card)
@@ -20560,15 +20609,16 @@ impl Cagents {
                             runtime.refresh_session();
                             runtime.terminal_handoff_stopped = true;
                         }
-                        self.status = Some(TransientNotice::error(failure.message));
+                        let report = self.report_return_failed(target.card, failure.message);
                         self.reread_chat_activity(target);
                         return if close {
                             self.begin_chat_close(target.card)
                         } else {
-                            Task::none()
+                            report
                         };
                     }
                 };
+                self.resolve_notice(NoticeKey::ChatReturn(target.card));
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };

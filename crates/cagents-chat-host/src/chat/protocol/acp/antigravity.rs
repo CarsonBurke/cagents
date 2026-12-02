@@ -6,6 +6,7 @@
 //! Telemetry is always off, and cagents never names itself as anything else
 //! to Antigravity or its service.
 use super::{Profile, Settings, Startup};
+use crate::agent::Provider;
 use crate::chat::{self, Launch};
 
 pub static PROFILE: Profile = Profile {
@@ -59,8 +60,9 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
             "--effort" => settings.reasoning = Some(value()?),
             "--mode" => settings.mode = Some(value()?),
             // The conversation is loaded by the launch's session ID, which
-            // the command must name, so neither can open a different one.
-            "--conversation" => {
+            // the command must name, under any of its documented names, so
+            // none can open a different one.
+            _ if Provider::Antigravity.is_identity_option(name) => {
                 let named = value()?;
                 if launch.session_id.as_deref() != Some(named.as_str()) {
                     return Err(format!(
@@ -212,10 +214,23 @@ mod tests {
 
     #[test]
     fn a_conversation_the_chat_does_not_hold_is_never_opened_in_its_place() {
-        let named = ["--conversation", "98608bab-5eb6-4cf5-8f9b-46019bf29df7"];
-        for session in [None, Some("4b1f2c56-0d1e-4f4c-9a55-0f1e2d3c4b5a")] {
-            assert!(launch(&launch_of(&named, session)).is_err(), "{session:?}");
+        const ID: &str = "98608bab-5eb6-4cf5-8f9b-46019bf29df7";
+        for selector in ["--conversation", "--resume", "-r"] {
+            for named in [
+                vec![selector.to_owned(), ID.to_owned()],
+                vec![format!("{selector}={ID}")],
+            ] {
+                let named = named.iter().map(String::as_str).collect::<Vec<_>>();
+                for session in [None, Some("4b1f2c56-0d1e-4f4c-9a55-0f1e2d3c4b5a")] {
+                    assert!(
+                        launch(&launch_of(&named, session)).is_err(),
+                        "{named:?} {session:?}"
+                    );
+                }
+                let startup = launch(&launch_of(&named, Some(ID)))
+                    .unwrap_or_else(|error| panic!("{named:?}: {error}"));
+                assert_eq!(startup.arguments, ["acp", "--disable-telemetry"]);
+            }
         }
-        assert!(launch(&launch_of(&named, Some(named[1]))).is_ok());
     }
 }
