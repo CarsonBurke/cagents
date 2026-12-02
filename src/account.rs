@@ -379,7 +379,7 @@ pub fn same_but_credential_storage(
 pub fn managed_home_identity(root: &Path, path: &Path) -> Option<(Provider, uuid::Uuid)> {
     let mut components = path.strip_prefix(root).ok()?.components();
     let provider = components.next()?.as_os_str().to_str()?;
-    let provider = Account::PROVIDERS
+    let provider = Account::ISOLATED_PROVIDERS
         .into_iter()
         .find(|candidate| candidate.executable() == provider)?;
     let key = uuid::Uuid::parse_str(components.next()?.as_os_str().to_str()?).ok()?;
@@ -613,7 +613,7 @@ impl Account {
     /// The system accounts, which every installation reports on whether or
     /// not it added any account of its own. Omp brokers its own accounts,
     /// which are found in its usage record rather than listed here.
-    /// Antigravity and Muse have only their system sign-ins.
+    /// Muse has only its system sign-in.
     pub fn system_accounts() -> [Self; 4] {
         [
             Self::system(Provider::Claude),
@@ -626,6 +626,11 @@ impl Account {
     /// The providers cagents can add accounts for, in the order they are
     /// listed.
     pub const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
+
+    /// Providers with a separate home per additional sign-in. Accounts UI
+    /// enrollment remains on `PROVIDERS` until it supports the argv binding.
+    pub const ISOLATED_PROVIDERS: [Provider; 3] =
+        [Provider::Claude, Provider::Codex, Provider::Antigravity];
 
     /// The providers whose usage is reported, in the order they are listed.
     pub const REPORTED: [Provider; 5] = [

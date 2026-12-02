@@ -3918,8 +3918,13 @@ impl Worker {
                         Some((name.to_owned(), command.get_env(name)?.to_str()?.to_owned()))
                     })
                     .collect();
-                let _account = crate::account::registry::authorize_spawn(&environment, None)
-                    .map_err(|error| error.to_string())?;
+                let _account = crate::account::registry::authorize_spawn(
+                    &environment,
+                    None,
+                    &execution.program,
+                    &execution.arguments,
+                )
+                .map_err(|error| error.to_string())?;
                 let mut skill_environment: std::collections::BTreeMap<String, String> = environment;
                 if let Some(home) = command.get_env("HOME").and_then(|value| value.to_str()) {
                     skill_environment.insert("HOME".into(), home.into());

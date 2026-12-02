@@ -6293,6 +6293,7 @@ fn start_terminal_view_owned_reserved(
             &crate::account::launch_credential_overrides(&session.launch),
         )?;
     }
+    super::account_lifecycle::ensure_antigravity_launch(shared, &session.launch)?;
     super::account_lifecycle::ensure_launch(
         shared,
         &session.launch.working_directory,
@@ -6315,6 +6316,7 @@ fn start_terminal_view_owned_reserved(
                 &removals,
             )?;
         }
+        super::account_lifecycle::ensure_antigravity_launch(shared, recipe)?;
         super::account_lifecycle::ensure_launch(
             shared,
             &recipe.working_directory,
