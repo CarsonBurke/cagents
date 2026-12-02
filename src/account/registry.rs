@@ -296,7 +296,7 @@ impl Registry {
                     .filter_map(|account| account.resolved_home()),
             );
         }
-        for provider in Account::PROVIDERS {
+        for provider in Account::ISOLATED_PROVIDERS {
             let name = provider.executable();
             if self.defaults.get(name) != next.defaults.get(name)
                 || self.system_labels.get(name) != next.system_labels.get(name)
@@ -815,7 +815,7 @@ impl Registry {
             self.released.push(key);
         }
         self.released.retain(|released| {
-            super::Account::PROVIDERS
+            super::Account::ISOLATED_PROVIDERS
                 .iter()
                 .any(|provider| homes.is_kept(*provider, *released))
         });
@@ -1127,8 +1127,31 @@ pub fn selection_marker(home_of: impl Fn(&str) -> Option<String>) -> Option<Stri
 pub fn authorize_spawn(
     environment: &std::collections::BTreeMap<String, String>,
     provider: Option<Provider>,
+    program: &str,
+    arguments: &[String],
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-    authorize_installation(|name| environment.get(name).map(Path::new), provider, None)
+    let agy_home = antigravity_home(
+        provider.or_else(|| Provider::from_program(program)),
+        arguments,
+    )?;
+    authorize_installation(
+        |name| environment.get(name).map(Path::new),
+        provider,
+        None,
+        agy_home,
+    )
+}
+
+fn antigravity_home(
+    provider: Option<Provider>,
+    arguments: &[String],
+) -> Result<Option<&Path>, LaunchAccountError> {
+    if provider != Some(Provider::Antigravity) {
+        return Ok(None);
+    }
+    crate::agent::antigravity::selected_home(arguments).map_err(|error| {
+        LaunchAccountError::Unreadable(io::Error::new(io::ErrorKind::InvalidInput, error))
+    })
 }
 
 /// Commands have already selected their explicit provider home. Inspect only
@@ -1150,6 +1173,19 @@ fn authorize_command_for(
     command: &std::process::Command,
     signing_out: Option<(Provider, Uuid)>,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
+    let mut arguments = Vec::new();
+    let provider = command
+        .get_program()
+        .to_str()
+        .and_then(Provider::from_program);
+    if provider == Some(Provider::Antigravity) {
+        arguments.extend(
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        );
+    }
+    let agy_home = antigravity_home(provider, &arguments)?;
     authorize_installation(
         |name| {
             command
@@ -1160,6 +1196,7 @@ fn authorize_command_for(
         },
         None,
         signing_out,
+        agy_home,
     )
 }
 
@@ -1167,12 +1204,14 @@ fn authorize_installation<'a>(
     home_of: impl Fn(&str) -> Option<&'a Path>,
     provider: Option<Provider>,
     signing_out: Option<(Provider, Uuid)>,
+    agy_home: Option<&Path>,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
     match (Store::installation(), Homes::installation()) {
         (Some(store), Some(homes)) => {
-            store.authorize_environment(&homes, home_of, provider, signing_out)
+            store.authorize_homes(&homes, home_of, provider, signing_out, agy_home)
         }
         _ if signing_out.is_some() => Err(sign_out_not_pending()),
+        _ if agy_home.is_some() => Err(unavailable_antigravity_home()),
         _ => Ok(None),
     }
 }
@@ -1184,6 +1223,13 @@ fn sign_out_not_pending() -> LaunchAccountError {
     ))
 }
 
+fn unavailable_antigravity_home() -> LaunchAccountError {
+    LaunchAccountError::Unreadable(io::Error::new(
+        io::ErrorKind::NotFound,
+        "The selected Antigravity home is unavailable. Restore the account or link the home on this device.",
+    ))
+}
+
 impl Store {
     pub fn authorize_launch(
         &self,
@@ -1191,22 +1237,28 @@ impl Store {
         recipe: &crate::model::LaunchRecipe,
         provider: Option<Provider>,
     ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-        self.authorize_environment(
+        let agy_home = antigravity_home(
+            provider.or_else(|| Provider::from_program(&recipe.program)),
+            &recipe.arguments,
+        )?;
+        self.authorize_homes(
             homes,
             |name| recipe.environment.get(name).map(Path::new),
             provider,
             None,
+            agy_home,
         )
     }
 
-    fn authorize_environment<'a>(
+    fn authorize_homes<'a>(
         &self,
         homes: &Homes,
         home_of: impl Fn(&str) -> Option<&'a Path>,
         provider: Option<Provider>,
         signing_out: Option<(Provider, Uuid)>,
+        agy_home: Option<&Path>,
     ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-        let selected: Vec<_> = Account::PROVIDERS
+        let mut selected: Vec<_> = Account::PROVIDERS
             .into_iter()
             .filter(|candidate| provider.is_none_or(|provider| provider == *candidate))
             .filter_map(|provider| {
@@ -1221,7 +1273,7 @@ impl Store {
         {
             return Err(sign_out_not_pending());
         }
-        if selected.is_empty() {
+        if selected.is_empty() && agy_home.is_none() {
             return Ok(None);
         }
         let lock = homes
@@ -1233,6 +1285,20 @@ impl Store {
                 io::ErrorKind::Unsupported,
                 "the accounts were saved by a newer cagents",
             )));
+        }
+        if let Some(path) = agy_home {
+            crate::secure_file::reject_symlink_components(path)
+                .and_then(|()| crate::secure_file::validate_owned_directory(path))
+                .map_err(LaunchAccountError::Unreadable)?;
+            if let Some(identity @ (Provider::Antigravity, _)) = homes.managed_identity(path) {
+                selected.push(identity);
+            } else if !registry.registered().iter().any(|entry| {
+                entry.provider == Provider::Antigravity
+                    && entry.linked_home.as_deref() == Some(path)
+                    && !registry.is_archived(entry.key)
+            }) {
+                return Err(unavailable_antigravity_home());
+            }
         }
         for (provider, key) in selected {
             let archive = registry.archive_state(key);
@@ -1618,7 +1684,7 @@ impl Store {
             if registry.find(key).is_some() {
                 continue;
             }
-            for provider in Account::PROVIDERS {
+            for provider in Account::ISOLATED_PROVIDERS {
                 if !homes.is_released(provider, key)
                     && homes.is_unregistered(&registry, provider, key)
                     && let Err(error) = homes.mark_released(provider, key)
@@ -1777,7 +1843,7 @@ mod provider_name {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Provider, D::Error> {
         let name = String::deserialize(deserializer)?;
-        super::super::Account::PROVIDERS
+        super::super::Account::ISOLATED_PROVIDERS
             .into_iter()
             .find(|provider| provider.executable() == name)
             .ok_or_else(|| D::Error::custom(format!("unknown account provider {name:?}")))
@@ -1789,6 +1855,67 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn antigravity_launch_admission_tracks_the_selected_home() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let store = Store::at(root.join("registry"));
+        let homes = Homes::at(root.join("accounts"));
+        let provider = Provider::Antigravity;
+        let (key, managed) = homes.create(provider, None).unwrap();
+        let system = root.join(".gemini");
+        let linked = root.join("linked");
+        fs::create_dir(&system).unwrap();
+        fs::create_dir(&linked).unwrap();
+        let authorize = |path: Option<&Path>| {
+            let mut recipe = crate::model::LaunchRecipe {
+                program: "agy".into(),
+                arguments: vec![],
+                working_directory: root.clone(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            };
+            crate::agent::antigravity::bind_home(&mut recipe.arguments, path).unwrap();
+            store.authorize_launch(&homes, &recipe, Some(provider))
+        };
+        assert!(authorize(None).unwrap().is_none());
+        assert!(authorize(Some(&managed)).is_err());
+        let linked_key = Uuid::new_v4();
+        store
+            .update(|registry| {
+                registry.begin(provider, key, 1);
+                assert!(
+                    registry
+                        .link(
+                            provider,
+                            Uuid::new_v4(),
+                            system.clone(),
+                            Some(&system),
+                            None,
+                            2
+                        )
+                        .is_err()
+                );
+                registry
+                    .link(provider, linked_key, linked.clone(), Some(&system), None, 2)
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(store.load().unwrap().pending()[0].provider, provider);
+        assert!(authorize(Some(&managed)).unwrap().is_some());
+        assert!(authorize(Some(&linked)).unwrap().is_some());
+        assert!(authorize(Some(&system)).is_err());
+        store
+            .update(|registry| {
+                registry.unregister(linked_key);
+                registry.release(key, &homes);
+            })
+            .unwrap();
+        assert!(authorize(Some(&managed)).is_err());
+        assert!(authorize(Some(&linked)).is_err());
+        assert!(managed.is_dir() && linked.is_dir());
+    }
 
     #[test]
     fn ordinary_account_writes_remain_readable_by_v024() {
@@ -1873,11 +2000,12 @@ mod tests {
         let key = Uuid::new_v4();
         let home = homes.path(provider, key);
         let authorize = |signing_out| {
-            store.authorize_environment(
+            store.authorize_homes(
                 &homes,
                 |name| (name == "CODEX_HOME").then_some(home.as_path()),
                 None,
                 signing_out,
+                None,
             )
         };
         let identity = Some((provider, key));
@@ -1903,11 +2031,12 @@ mod tests {
         assert!(authorize(Some((provider, Uuid::new_v4()))).is_err());
         assert!(
             store
-                .authorize_environment(
+                .authorize_homes(
                     &homes,
                     |name| (name == "CLAUDE_CONFIG_DIR").then_some(home.as_path()),
                     None,
-                    identity
+                    identity,
+                    None,
                 )
                 .is_err()
         );
@@ -2576,11 +2705,12 @@ mod tests {
         assert_eq!(fs::read_to_string(&history).unwrap(), "saved conversation");
         assert!(
             store
-                .authorize_environment(
+                .authorize_homes(
                     &homes,
                     |name| (name == "CLAUDE_CONFIG_DIR").then_some(home.as_path()),
                     Some(Provider::Claude),
-                    None
+                    None,
+                    None,
                 )
                 .unwrap()
                 .is_some()

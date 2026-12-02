@@ -535,7 +535,7 @@ fn managed_codex_start_releases_bundle_lease_before_provider_spawn() {
     // ordinary terminal starts and account operations.
     let environment = BTreeMap::from([("CODEX_HOME".into(), home.to_str().unwrap().into())]);
     assert!(
-        crate::account::registry::authorize_spawn(&environment, None)
+        crate::account::registry::authorize_spawn(&environment, None, "", &[])
             .unwrap()
             .is_some()
     );

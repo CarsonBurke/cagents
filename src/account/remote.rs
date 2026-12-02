@@ -599,17 +599,31 @@ fn change(
             let key = account
                 .registry_key()
                 .ok_or("System accounts cannot be removed")?;
-            let (registry, error) = if account.is_linked() {
-                let (registry, removed) = reservation.commit(|| {
-                    store.try_update_reserved(reservation, |registry| registry.unregister(key))
-                })?;
-                removed.ok_or(
-                    "The linked account registration changed before it could be forgotten",
-                )?;
-                (registry, None::<String>)
-            } else {
+            let retained_antigravity =
+                account.provider == Provider::Antigravity && !account.is_linked();
+            if !account.is_linked() && !retained_antigravity {
                 return Err("File deletion is not available in this build. Your account and its files were kept.".into());
-            };
+            }
+            let (registry, removed) = reservation.commit(|| {
+                let _lifecycle = homes.try_lifecycle_lock()?;
+                store.try_update_reserved_then(
+                    reservation,
+                    |registry| {
+                        let removed = registry.unregister(key);
+                        if removed.is_some() && retained_antigravity {
+                            registry.release(key, &homes);
+                        }
+                        removed
+                    },
+                    |registry| {
+                        if retained_antigravity {
+                            mark_released(&homes, registry, account.provider, key);
+                        }
+                    },
+                )
+            })?;
+            removed.ok_or("The account registration changed before it could be forgotten")?;
+            let error = None::<String>;
             serde_json::to_value((registry, error))
                 .map_err(|error| LifecycleError::Failed(error.to_string()))
         }
@@ -644,14 +658,22 @@ fn release_pending(
     store.try_update_reserved_then(
         reservation,
         |registry| registry.release(key, homes),
-        |registry| {
-            if registry.is_released(key)
-                && let Err(error) = homes.mark_released(provider, key)
-            {
-                tracing::warn!(%error, ?provider, %key, "Could not mark a released sign-in's home");
-            }
-        },
+        |registry| mark_released(homes, registry, provider, key),
     )
+}
+
+#[cfg(feature = "host")]
+fn mark_released(
+    homes: &super::home::Homes,
+    registry: &super::registry::Registry,
+    provider: Provider,
+    key: uuid::Uuid,
+) {
+    if registry.is_released(key)
+        && let Err(error) = homes.mark_released(provider, key)
+    {
+        tracing::warn!(%error, ?provider, %key, "Could not mark a released sign-in's home");
+    }
 }
 
 /// Why a home was not restored.
