@@ -411,18 +411,33 @@ fn observe_new(
 }
 
 impl Interrupts {
-    pub(in crate::update) fn begin(
-        consent: &impact::DaemonImpact,
-        deadline: Instant,
-    ) -> Result<Self, UpdateError> {
-        let mut result = Self {
+    fn new(consent: &impact::DaemonImpact, deadline: Instant) -> Self {
+        let mut scope = consent.clone();
+        for item in &mut scope.sessions {
+            if item.kind == impact::SessionKind::NativeChat
+                && item.disposition == impact::Disposition::Interrupted
+            {
+                // The review predicts the interruption. Record it only
+                // after the source accepts a stop for this conversation.
+                item.disposition = impact::Disposition::Resumes;
+                item.interrupted_subagents.clear();
+            }
+        }
+        Self {
             source: None,
             consent: consent.clone(),
             observations: BTreeMap::new(),
             deadline,
             current: consent.clone(),
-            scope: consent.clone(),
-        };
+            scope,
+        }
+    }
+
+    pub(in crate::update) fn begin(
+        consent: &impact::DaemonImpact,
+        deadline: Instant,
+    ) -> Result<Self, UpdateError> {
+        let mut result = Self::new(consent, deadline);
         if !consent.sessions.iter().any(|item| {
             item.kind == impact::SessionKind::NativeChat
                 && item.disposition == impact::Disposition::Interrupted
@@ -504,7 +519,10 @@ impl Interrupts {
             let Some(observed) = self.observations.get(&item.id) else {
                 continue;
             };
-            if item.kind != impact::SessionKind::NativeChat {
+            if item.kind != impact::SessionKind::NativeChat
+                || (observed.interrupted_generation.is_none()
+                    && observed.stopped_children.is_empty())
+            {
                 continue;
             }
             item.disposition = impact::Disposition::Interrupted;
@@ -1745,6 +1763,17 @@ mod tests {
             if source_waits {
                 assert!(observations[&session.id].waits_for_background);
             }
+            let mut interrupts = Interrupts::new(&consent, deadline);
+            interrupts.observations = observations;
+            interrupts.record_scope();
+            // The wait-only conversation finishes without an interrupt.
+            let observed = interrupts.observations.get_mut(&session.id).unwrap();
+            observed.project(snapshot(&session, 2), false).unwrap();
+            interrupts.record_scope();
+            assert_eq!(
+                interrupts.scope().sessions[0].disposition == impact::Disposition::Interrupted,
+                !source_waits
+            );
             source.finish();
         }
     }

@@ -1472,6 +1472,29 @@ fn a_second_interruption_is_reported_until_it_stops_with_its_subagents() {
 }
 
 #[test]
+fn a_conversation_that_settled_without_a_stop_leaves_no_interruption_report() {
+    let (source, chat) = interrupt_fixture();
+    let reviewed = source.preview.daemon.as_ref().unwrap();
+    let key = (impact::SessionKind::NativeChat, chat);
+    let mut survivors = Survivors::default();
+    survivors.record_interrupt_requests(&source.preview, reviewed);
+    assert!(survivors.unconfirmed_interrupts.contains_key(&key));
+
+    let mut observed = reviewed.clone();
+    let item = observed
+        .sessions
+        .iter_mut()
+        .find(|item| item.id == chat)
+        .unwrap();
+    item.disposition = impact::Disposition::Resumes;
+    survivors.record_interrupt_requests(&source.preview, &observed);
+    survivors.record_settled_interruptions(&source.preview, &observed, &[]);
+    assert!(survivors.prepared_report().is_empty());
+    survivors.record_prepared(&source.preview, &observed);
+    assert!(survivors.prepared_report().is_empty());
+}
+
+#[test]
 fn partial_interruption_effects_are_reported_without_claiming_daemon_preparation() {
     let (mut source, first) = interrupt_fixture();
     let second = add_chat(&mut source, impact::Disposition::Interrupted, true);

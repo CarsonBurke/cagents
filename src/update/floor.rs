@@ -599,8 +599,9 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
     ) -> Result<(), UpdateError> {
         self.survivors
             .record_interrupt_requests(self.reviewed, daemon);
-        self.interrupt_reviewed = Some(daemon.clone());
-        self.interrupts = Some(source::Interrupts::begin(daemon, deadline)?);
+        let interrupts = source::Interrupts::begin(daemon, deadline)?;
+        self.interrupt_reviewed = Some(interrupts.scope().clone());
+        self.interrupts = Some(interrupts);
         Ok(())
     }
     fn pending_interrupts(&mut self) -> Result<Vec<TerminalId>, UpdateError> {
@@ -2254,9 +2255,15 @@ impl Survivors {
     ) {
         for session in &daemon.sessions {
             let key = (session.kind, session.id);
-            if session.disposition != impact::Disposition::Interrupted
-                || self.ended.contains_key(&key)
-            {
+            if self.ended.contains_key(&key) {
+                continue;
+            }
+            if session.disposition != impact::Disposition::Interrupted {
+                // Keep a tentative request until the observer finishes
+                // checking this conversation. A later poll can still stop it.
+                if !pending.contains(&session.id) {
+                    self.unconfirmed_interrupts.remove(&key);
+                }
                 continue;
             }
             let label = reviewed
