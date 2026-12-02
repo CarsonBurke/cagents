@@ -1296,11 +1296,7 @@ impl Cagents {
         .padding([0.0, space::S])
         .id(widget::Id::new(WAITING_CONTROL_ID))
         .on_press_maybe(enabled.then_some(Message::ChromeUi(chrome_ui::Action::ToggleUpdate)));
-        let button: Element<'_, Message> = if enabled {
-            crate::interaction::hover(button)
-        } else {
-            button.into()
-        };
+        let button = crate::interaction::hover_while(button, enabled);
         let anchor = if open {
             button
         } else {

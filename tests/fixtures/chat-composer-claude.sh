@@ -856,6 +856,16 @@ handle_control() {
         # default fixture. An empty success object is not a settings snapshot.
         metadata='{"effective":{},"sources":[]}'
     elif [ "$subtype" = get_usage ] && [ -f "$usage_file" ]; then
+        # fixture-usage-seconds holds the answer back that long, as a slow
+        # account check does, so the app's state while it runs can be seen.
+        if [ -f "$config/fixture-usage-seconds" ]; then
+            usage_seconds=$(sed -n 1p "$config/fixture-usage-seconds")
+            if ! [[ $usage_seconds =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
+                printf '%s\n' "fixture: fixture-usage-seconds must hold seconds, such as 3, not '$usage_seconds'" >&2
+                exit 2
+            fi
+            sleep "$usage_seconds"
+        fi
         metadata=$(jq -c . "$usage_file")
     elif [ "$subtype" = get_context_usage ] && [ -f "$config/fixture-context-usage.json" ]; then
         # Optional context report, as Claude Code 2.1 answers it: totalTokens,
