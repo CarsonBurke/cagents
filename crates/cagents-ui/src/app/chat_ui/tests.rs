@@ -16635,6 +16635,146 @@ fn codex_draft_permissions_follow_the_selected_account_and_explicit_flags() {
     assert_eq!(draft_permission_mode(&recipe, Provider::Codex), None);
 }
 
+fn antigravity_recipe(home: &std::path::Path, arguments: &[&str]) -> LaunchRecipe {
+    LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "agy".into(),
+        arguments: arguments
+            .iter()
+            .map(|argument| (*argument).into())
+            .collect(),
+        working_directory: PathBuf::from(FIXTURE_DIRECTORY),
+        environment: [("HOME".into(), home.to_string_lossy().into_owned())].into(),
+    }
+}
+
+fn save_antigravity_settings(home: &std::path::Path, settings: &str) {
+    let path = crate::agent::antigravity::settings_path(home);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, settings).unwrap();
+}
+
+/// A draft shows what Antigravity's own settings would start it in, and what
+/// the person chooses in its footer is what it starts in over them.
+#[test]
+fn an_antigravity_draft_follows_its_settings_until_the_person_chooses() {
+    let home = tempfile::tempdir().unwrap();
+    let provider = Provider::Antigravity;
+    let mut recipe = antigravity_recipe(home.path(), &[]);
+    let shown = |recipe: &LaunchRecipe| draft_permission_mode(recipe, provider);
+
+    // Nothing saved, and settings that grant nothing, ask.
+    assert_eq!(shown(&recipe).as_deref(), Some("default"));
+    for settings in [
+        r#"{"toolPermission":"request-review"}"#,
+        r#"{"toolPermission":"strict"}"#,
+        r#"{"toolPermission":"proceed-in-sandbox"}"#,
+        r#"{"toolPermission":"unheard-of"}"#,
+        "{",
+    ] {
+        save_antigravity_settings(home.path(), settings);
+        assert_eq!(shown(&recipe).as_deref(), Some("default"), "{settings}");
+    }
+    save_antigravity_settings(home.path(), r#"{"toolPermission":"always-proceed"}"#);
+    assert!(matches!(
+        recipe_permission_mode(&recipe, provider),
+        PermissionPreview::ReadConfig
+    ));
+    assert_eq!(shown(&recipe).as_deref(), Some("bypassPermissions"));
+    // The draft's controls offer it, and say it in Antigravity's words.
+    let draft = draft_snapshot(provider, Vec::new(), None, None);
+    assert!(
+        draft
+            .capabilities
+            .permission_modes
+            .contains(&"bypassPermissions".to_owned())
+    );
+    assert_eq!(
+        view::permission_mode_label(provider, "bypassPermissions"),
+        "Always proceed"
+    );
+    assert_eq!(
+        view::permission_mode_label(provider, "default"),
+        "Ask before edits"
+    );
+
+    // An explicit choice wins over the setting, and is named in the launch.
+    set_draft_permission_mode(&mut recipe, provider, "default");
+    assert_eq!(recipe.arguments, ["--mode", "default"]);
+    assert_eq!(shown(&recipe).as_deref(), Some("default"));
+    set_draft_permission_mode(&mut recipe, provider, "plan");
+    assert_eq!(recipe.arguments, ["--mode", "plan"]);
+    assert_eq!(shown(&recipe).as_deref(), Some("plan"));
+    set_draft_permission_mode(&mut recipe, provider, "bypassPermissions");
+    assert_eq!(recipe.arguments, ["--dangerously-skip-permissions"]);
+    assert_eq!(shown(&recipe).as_deref(), Some("bypassPermissions"));
+    set_draft_permission_mode(&mut recipe, provider, "acceptEdits");
+    assert_eq!(recipe.arguments, ["--mode", "accept-edits"]);
+
+    // A terminal's own switch is what it is, whatever the settings say.
+    save_antigravity_settings(home.path(), r#"{"toolPermission":"strict"}"#);
+    let switched = antigravity_recipe(home.path(), &["--dangerously-skip-permissions"]);
+    assert_eq!(shown(&switched).as_deref(), Some("bypassPermissions"));
+}
+
+/// A window of another device cannot read that device's settings, and does
+/// not read its own computer's for it: the draft keeps asking, as for Claude,
+/// until the device's conversation reports what it started in.
+#[test]
+fn a_device_windows_antigravity_draft_does_not_read_this_computers_settings() {
+    const CHILD: &str = "CAGENTS_TEST_REMOTE_ANTIGRAVITY_DRAFT";
+    let Some(directory) = std::env::var_os(CHILD) else {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::chat_ui::tests::a_device_windows_antigravity_draft_does_not_read_this_computers_settings",
+                "--nocapture",
+            ])
+            .env(CHILD, directory.path())
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated device test failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    let home = directory.join("home");
+    save_antigravity_settings(&home, r#"{"toolPermission":"always-proceed"}"#);
+    let recipe = antigravity_recipe(&home, &[]);
+    assert_eq!(
+        draft_permission_mode(&recipe, Provider::Antigravity).as_deref(),
+        Some("bypassPermissions")
+    );
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    crate::device::select(Some("fixture")).unwrap();
+    assert!(crate::device::is_remote());
+    assert!(matches!(
+        recipe_permission_mode(&recipe, Provider::Antigravity),
+        PermissionPreview::Known(Some(mode)) if mode == "default"
+    ));
+    // What the window's person chose still shows.
+    let switched = antigravity_recipe(&home, &["--dangerously-skip-permissions"]);
+    assert_eq!(
+        draft_permission_mode(&switched, Provider::Antigravity).as_deref(),
+        Some("bypassPermissions")
+    );
+}
+
 #[test]
 fn draft_permission_choice_sets_the_first_turns_launch_policy() {
     let mut recipe = LaunchRecipe {

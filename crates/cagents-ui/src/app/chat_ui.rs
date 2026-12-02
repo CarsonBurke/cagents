@@ -9096,6 +9096,11 @@ fn draft_snapshot(
                     .into_iter()
                     .flat_map(|acp| acp.mode_meanings())
                     .map(str::to_owned)
+                    // Antigravity takes bypass as a switch of its launch.
+                    .chain(
+                        (provider == Provider::Antigravity)
+                            .then(|| chat::ANTIGRAVITY_BYPASS.to_owned()),
+                    )
                     .collect(),
                 Provider::Omp => Vec::new(),
             },
@@ -9196,9 +9201,18 @@ fn recipe_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Permissi
             CodexRecipePolicy::Known(mode) => PermissionPreview::Known(mode.map(str::to_owned)),
             CodexRecipePolicy::Config { .. } => PermissionPreview::ReadConfig,
         },
-        Provider::Antigravity | Provider::Muse => {
-            PermissionPreview::Known(chat::acp_permission_mode(recipe, provider))
+        Provider::Antigravity => {
+            if chat::antigravity_bypasses(recipe) {
+                PermissionPreview::Known(Some(chat::ANTIGRAVITY_BYPASS.into()))
+            } else if chat::antigravity_names_permissions(recipe) || crate::device::is_remote() {
+                // A device's settings are not read here: its daemon follows
+                // them, and its conversation reports what that came to.
+                PermissionPreview::Known(chat::acp_permission_mode(recipe, provider))
+            } else {
+                PermissionPreview::ReadConfig
+            }
         }
+        Provider::Muse => PermissionPreview::Known(chat::acp_permission_mode(recipe, provider)),
         Provider::Omp => PermissionPreview::Known(None),
     }
 }
@@ -9208,6 +9222,15 @@ fn draft_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<St
         PermissionPreview::Known(mode) => mode,
         PermissionPreview::ReadConfig if provider == Provider::Claude => {
             chat::claude_configured_default_mode(recipe).or_else(|| Some("manual".into()))
+        }
+        // What Antigravity's own settings start a conversation in; anything
+        // they leave unsaid or unreadable asks.
+        PermissionPreview::ReadConfig if provider == Provider::Antigravity => {
+            Some(if chat::antigravity_configured_bypass(recipe) {
+                chat::ANTIGRAVITY_BYPASS.into()
+            } else {
+                "default".into()
+            })
         }
         PermissionPreview::ReadConfig => codex_draft_permission_mode(recipe),
     }
@@ -9372,7 +9395,7 @@ fn set_draft_permission_mode(recipe: &mut LaunchRecipe, provider: Provider, mode
         chat::apply_claude_permission_mode(recipe, mode);
         return;
     }
-    if chat::apply_acp_permission_mode(recipe, provider, mode) {
+    if chat::apply_native_permission_mode(recipe, provider, mode) {
         return;
     }
     if provider != Provider::Codex || !matches!(mode, "yolo" | "readOnly" | "workspaceWrite") {

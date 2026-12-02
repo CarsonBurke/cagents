@@ -58,6 +58,9 @@ fn mode_description(provider: Provider, mode: &str) -> &str {
             "Approve edits and safe commands; ask before irreversible actions"
         }
         (Provider::Antigravity, "plan") => "Plan carefully before carrying out a task",
+        (Provider::Antigravity, "bypassPermissions") => {
+            "Run every action without asking for approval"
+        }
         // Muse's.
         (Provider::Muse, "manual") => "Ask for approval when no permission rule covers the action",
         (Provider::Muse, "auto") => "Ask for approval only when the action requires it",

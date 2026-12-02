@@ -9087,6 +9087,8 @@ pub(super) fn permission_mode_label(provider: Provider, mode: &str) -> &str {
         (Provider::Muse, "auto") => "Ask on request",
         (Provider::Muse, "dontAsk") => "Deny unmatched",
         (Provider::Muse, "bypassPermissions") => "Allow all",
+        // Antigravity's own name for its bypass, `always-proceed`.
+        (Provider::Antigravity, "bypassPermissions") => "Always proceed",
         _ => generic_permission_mode_label(mode),
     }
 }

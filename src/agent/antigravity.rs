@@ -254,6 +254,92 @@ pub const MODES: &[(&str, &str)] = &[
     ("plan", "plan"),
 ];
 
+/// The switch that has Antigravity approve every tool request itself. It is
+/// the documented command-line spelling of `toolPermission: always-proceed`,
+/// and the only way its ACP server's documentation gives to skip prompts.
+pub const BYPASS_SWITCH: &str = "--dangerously-skip-permissions";
+
+/// Where Antigravity reads the settings it starts from, under `home`: the
+/// home of the user the agent runs as. Everything here that reads them asks
+/// this, so that a home chosen another way, such as an account's, changes it
+/// in one place.
+#[cfg(any(feature = "ui", feature = "host", test))]
+pub fn settings_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".gemini/antigravity-cli/settings.json")
+}
+
+/// What Antigravity's `toolPermission` setting says the agent may do without
+/// asking, as the CLI reference documents each value (Antigravity 1.5.22,
+/// `antigravity.google/docs/cli/reference`):
+///
+/// - `request-review`, the default, prompts for writes, commands, web and MCP
+///   tools unless an allow rule covers them.
+/// - `strict` prompts before every tool action, even reads an allow rule
+///   covers. It takes precedence over every execution mode.
+/// - `proceed-in-sandbox` runs terminal commands without prompting while they
+///   stay in the terminal sandbox, and asks for writes and anything outside
+///   it; with no sandbox available it behaves as `request-review`.
+/// - `always-proceed` runs commands, web requests and MCP tools without
+///   prompting unless an ask or deny rule matches; the CLI's
+///   `--dangerously-skip-permissions` is the same setting for one session.
+#[cfg(any(feature = "ui", feature = "host", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolPermission {
+    RequestReview,
+    Strict,
+    ProceedInSandbox,
+    AlwaysProceed,
+}
+
+#[cfg(any(feature = "ui", feature = "host", test))]
+impl ToolPermission {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "request-review" => Self::RequestReview,
+            "strict" => Self::Strict,
+            "proceed-in-sandbox" => Self::ProceedInSandbox,
+            "always-proceed" => Self::AlwaysProceed,
+            _ => return None,
+        })
+    }
+
+    /// Whether a conversation that follows this setting asks nothing, which
+    /// only `always-proceed` says. Every other value leaves edits or commands
+    /// asking, which is what Antigravity's own default mode does, so the
+    /// conversation starts there: `strict` asks at least as much, and
+    /// `proceed-in-sandbox` approves nothing cagents could confirm is
+    /// sandboxed, nor any write.
+    pub fn proceeds_without_asking(self) -> bool {
+        self == Self::AlwaysProceed
+    }
+}
+
+/// The `toolPermission` a settings document sets, or `RequestReview` when it
+/// sets none. A document that cannot be read as a JSON object, or that names
+/// a value Antigravity does not document, is `None`: what it means is not
+/// known, so nothing is granted for it. The CLI itself tolerates a leading
+/// byte order mark, and so does this.
+#[cfg(any(feature = "ui", feature = "host", test))]
+pub fn tool_permission(settings: &[u8]) -> Option<ToolPermission> {
+    let text = std::str::from_utf8(settings).ok()?;
+    let settings: serde_json::Value =
+        serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
+    match settings.as_object()?.get("toolPermission") {
+        None => Some(ToolPermission::RequestReview),
+        Some(value) => ToolPermission::parse(value.as_str()?),
+    }
+}
+
+/// Whether the settings at `path` say to proceed without asking. A file that
+/// does not exist sets nothing; one that cannot be read keeps asking.
+#[cfg(any(feature = "ui", feature = "host", test))]
+pub fn settings_proceed_without_asking(path: &std::path::Path) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => tool_permission(&bytes).is_some_and(ToolPermission::proceeds_without_asking),
+        Err(_) => false,
+    }
+}
+
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Antigravity,
     executable: "agy",
@@ -480,5 +566,67 @@ mod tests {
             assert!(chat.starts_with("sign in to Antigravity from cagents, then try again."));
             assert!(chat.contains("not the desktop keyring"), "{chat}");
         }
+    }
+
+    #[test]
+    fn only_always_proceed_is_taken_to_ask_nothing() {
+        let setting =
+            |value: &str| tool_permission(format!(r#"{{"toolPermission":"{value}"}}"#).as_bytes());
+        // Every value the CLI reference documents, and what each grants.
+        for (value, permission, proceeds) in [
+            ("request-review", ToolPermission::RequestReview, false),
+            ("strict", ToolPermission::Strict, false),
+            (
+                "proceed-in-sandbox",
+                ToolPermission::ProceedInSandbox,
+                false,
+            ),
+            ("always-proceed", ToolPermission::AlwaysProceed, true),
+        ] {
+            assert_eq!(setting(value), Some(permission), "{value}");
+            assert_eq!(permission.proceeds_without_asking(), proceeds, "{value}");
+        }
+        // Left unsaid, it is the default, which asks.
+        for settings in [&b"{}"[..], br#"{"agentMode":"auto","model":"x"}"#] {
+            assert_eq!(
+                tool_permission(settings),
+                Some(ToolPermission::RequestReview)
+            );
+        }
+        // Whatever cannot be read or is not a documented value is unknown.
+        for settings in [
+            &br#"{"toolPermission":"always_proceed"}"#[..],
+            br#"{"toolPermission":"ALWAYS-PROCEED"}"#,
+            br#"{"toolPermission":true}"#,
+            br#"{"toolPermission":null}"#,
+            br#"["always-proceed"]"#,
+            br#"{"toolPermission":"always-proceed""#,
+            b"",
+            &[0xff, 0xfe],
+        ] {
+            assert_eq!(tool_permission(settings), None, "{settings:?}");
+        }
+        // A byte order mark, as Windows editors save, is tolerated by the CLI.
+        assert_eq!(
+            tool_permission("\u{feff}{\"toolPermission\":\"always-proceed\"}".as_bytes()),
+            Some(ToolPermission::AlwaysProceed)
+        );
+    }
+
+    #[test]
+    fn settings_that_are_missing_or_unreadable_ask() {
+        let home = tempfile::tempdir().unwrap();
+        let path = settings_path(home.path());
+        assert!(path.ends_with(".gemini/antigravity-cli/settings.json"));
+        assert!(!settings_proceed_without_asking(&path), "missing");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A directory where the file belongs cannot be read.
+        std::fs::create_dir(&path).unwrap();
+        assert!(!settings_proceed_without_asking(&path), "unreadable");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        assert!(settings_proceed_without_asking(&path));
+        std::fs::write(&path, r#"{"toolPermission":"strict"}"#).unwrap();
+        assert!(!settings_proceed_without_asking(&path));
     }
 }

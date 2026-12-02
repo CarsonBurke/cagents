@@ -5897,3 +5897,115 @@ fn a_form_cagents_cannot_show_can_only_be_skipped_and_links_are_refused() {
     assert_eq!(only_write(&step)["error"]["code"], -32602);
     assert!(step.events.is_empty());
 }
+
+/// An Antigravity launch run as the person whose home is `home`.
+fn antigravity_launch(home: &std::path::Path, arguments: &[&str]) -> Launch {
+    let mut launch = launch(arguments, None);
+    launch.provider = crate::agent::Provider::Antigravity;
+    launch.recipe.program = "/usr/bin/agy".into();
+    launch
+        .recipe
+        .environment
+        .insert("HOME".into(), home.to_string_lossy().into_owned());
+    launch
+}
+
+fn save_antigravity_settings(home: &std::path::Path, settings: &str) {
+    let path = crate::agent::antigravity::settings_path(home);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, settings).unwrap();
+}
+
+fn mode_choices(acp: &Acp) -> Vec<String> {
+    match acp.capabilities() {
+        Event::Capabilities(capabilities) => capabilities.permission_modes,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Antigravity's ACP server reports `default` whether or not it was told to
+/// approve everything, so that a conversation which does is not shown, and
+/// never offered, as one that asks.
+#[test]
+fn an_antigravity_that_approves_everything_is_shown_in_that_mode() {
+    let home = tempfile::tempdir().unwrap();
+    let switch = "--dangerously-skip-permissions";
+    let started = |arguments: &[&str]| {
+        let (spec, acp) = prepare(
+            &antigravity::PROFILE,
+            &antigravity_launch(home.path(), arguments),
+        )
+        .unwrap();
+        (
+            spec.arguments.iter().any(|argument| argument == switch),
+            acp,
+        )
+    };
+
+    // The person's own setting, followed as their terminal's agy would.
+    save_antigravity_settings(home.path(), r#"{"toolPermission":"always-proceed"}"#);
+    let (switched, mut acp) = started(&[]);
+    assert!(switched);
+    let session = ready(&mut acp);
+    assert_eq!(mode_choices(&acp), ["bypassPermissions"]);
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "current_mode_update", "currentModeId": "default"}),
+        ))
+        .unwrap();
+    assert_eq!(
+        step.events,
+        [Event::PermissionMode(Some("bypassPermissions".into()))]
+    );
+    // It cannot be put back to asking, and says so; what it is in is a no-op.
+    for mode in ["default", "plan"] {
+        let error = acp
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap_err();
+        assert!(error.contains("can't be put back to asking"), "{error}");
+    }
+    let step = acp
+        .command(Command::SetPermissionMode {
+            mode: "bypassPermissions".into(),
+        })
+        .unwrap();
+    assert!(step.writes.is_empty() && step.events.is_empty());
+
+    // What the launch names wins over the setting, and shows as it is.
+    let (switched, mut acp) = started(&["--mode", "default"]);
+    assert!(!switched);
+    let _ = ready(&mut acp);
+    assert_eq!(
+        mode_choices(&acp),
+        ["default", "acceptEdits", "auto", "plan"]
+    );
+    // A switch the launch carries is the same, whatever the setting says.
+    save_antigravity_settings(home.path(), r#"{"toolPermission":"request-review"}"#);
+    let (switched, mut acp) = started(&[switch]);
+    assert!(switched);
+    let _ = ready(&mut acp);
+    assert_eq!(mode_choices(&acp), ["bypassPermissions"]);
+
+    // Every other setting, an unreadable one and none at all, ask.
+    for settings in [
+        Some(r#"{"toolPermission":"strict"}"#),
+        Some(r#"{"toolPermission":"proceed-in-sandbox"}"#),
+        Some(r#"{"toolPermission":"unheard-of"}"#),
+        Some("{"),
+        None,
+    ] {
+        let path = crate::agent::antigravity::settings_path(home.path());
+        match settings {
+            Some(settings) => save_antigravity_settings(home.path(), settings),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+        let (switched, mut acp) = started(&[]);
+        assert!(!switched, "{settings:?}");
+        let _ = ready(&mut acp);
+        assert_eq!(
+            mode_choices(&acp),
+            ["default", "acceptEdits", "auto", "plan"]
+        );
+    }
+}

@@ -156,6 +156,11 @@ pub struct Settings {
     pub mode: Option<String>,
 }
 
+/// What a conversation that approves every tool request is in, by its
+/// meaning: Antigravity's `--dangerously-skip-permissions`, which is a switch
+/// beside its modes rather than one of them.
+const BYPASS: &str = chat::ANTIGRAVITY_BYPASS;
+
 /// ACP's own sign-in signal, the `auth_required` error code.
 pub fn auth_required(error: &Value) -> bool {
     error["code"].as_i64() == Some(rpc::AUTH_REQUIRED)
@@ -250,6 +255,10 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
         Some(model) => Some(Setting::Model { model, reasoning }),
         None => reasoning.map(Setting::Reasoning),
     };
+    // Antigravity's ACP server shows its `default` mode whether or not it was
+    // told to approve everything.
+    let bypass = launch.provider == crate::agent::Provider::Antigravity
+        && antigravity::bypasses(&spec.arguments);
     let question_records = if launch.provider == crate::agent::Provider::Antigravity {
         question_records::Records::for_launch(&launch.recipe)
     } else {
@@ -268,6 +277,7 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
             subagents: subagents::Subagents::new(subagent_records),
             separate_antigravity_home: launch.provider == crate::agent::Provider::Antigravity
                 && crate::agent::antigravity::selected_home(&launch.recipe.arguments)?.is_some(),
+            bypass,
             settings: [selection, mode.map(Setting::Mode)]
                 .into_iter()
                 .flatten()
@@ -482,6 +492,9 @@ struct Acp {
     commands: Vec<SlashCommand>,
     replay: Option<history::Replay>,
     question_records: Option<question_records::Records>,
+    /// Whether the agent approves every tool request itself, which it shows
+    /// no sign of: its mode stays the one it started in.
+    bypass: bool,
     calls: tools::Calls,
     subagents: subagents::Subagents,
     segment: Option<Segment>,
@@ -528,6 +541,7 @@ impl Acp {
             commands: Vec::new(),
             replay: None,
             question_records: None,
+            bypass: false,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
             segment: None,
@@ -679,6 +693,11 @@ impl Acp {
     /// The modes the session offers, by what each means, in the profile's
     /// order; a mode the profile does not know follows in the agent's own.
     fn permission_modes(&self) -> Vec<String> {
+        // A conversation that approves everything cannot be put back to
+        // asking, since the switch lasts as long as the process.
+        if self.bypass {
+            return vec![BYPASS.to_owned()];
+        }
         let mut modes = self.config.mode_ids();
         modes.sort_by_key(|mode| {
             self.profile
@@ -691,6 +710,16 @@ impl Acp {
             .iter()
             .map(|mode| self.profile.mode_meaning(mode).to_owned())
             .collect()
+    }
+
+    /// What the reader is told the agent's mode `own` means: that nothing
+    /// asks, where the agent was started to approve everything.
+    fn shown_mode(&self, own: &str) -> String {
+        if self.bypass {
+            BYPASS.to_owned()
+        } else {
+            self.profile.mode_meaning(own).to_owned()
+        }
     }
 
     fn compacts(&self) -> bool {
@@ -707,7 +736,7 @@ impl Acp {
                     .into_iter()
                     .map(|event| match event {
                         Event::PermissionMode(Some(mode)) => {
-                            Event::PermissionMode(Some(self.profile.mode_meaning(&mode).to_owned()))
+                            Event::PermissionMode(Some(self.shown_mode(&mode)))
                         }
                         event => event,
                     }),
@@ -2117,9 +2146,7 @@ impl Acp {
             "current_mode_update" => {
                 if let Some(mode) = update["currentModeId"].as_str() {
                     self.config.mode_changed(mode);
-                    events.push(Event::PermissionMode(Some(
-                        self.profile.mode_meaning(mode).to_owned(),
-                    )));
+                    events.push(Event::PermissionMode(Some(self.shown_mode(mode))));
                 }
             }
             "config_option_update" => {
@@ -2728,6 +2755,15 @@ impl Adapter for Acp {
             Command::SetPermissionMode { mode } => {
                 if self.stage != Stage::Ready {
                     return Err(format!("{label} is still starting its conversation."));
+                }
+                if self.bypass {
+                    return if mode == BYPASS {
+                        Ok(Step::default())
+                    } else {
+                        Err(format!(
+                            "{label} was started to approve every action itself and can't be put back to asking. Start a new conversation to change that."
+                        ))
+                    };
                 }
                 let own = self.profile.own_mode(&mode).to_owned();
                 if !self.config.offers_mode(&own) {

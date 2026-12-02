@@ -2969,7 +2969,7 @@ fn start_publishing(
     let mut resume_environment = None;
     if let Some((original, Some(mode))) = direct_resume {
         let mut launch = recorded_process_launch.clone();
-        if !chat::apply_acp_permission_mode(&mut launch.recipe, launch.provider, mode) {
+        if !chat::apply_native_permission_mode(&mut launch.recipe, launch.provider, mode) {
             return Err(unavailable(
                 "The stopped conversation's permission mode cannot be restored.",
             ));

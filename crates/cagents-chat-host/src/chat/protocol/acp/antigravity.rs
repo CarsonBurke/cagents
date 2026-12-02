@@ -6,7 +6,7 @@
 //! Telemetry is disabled for the ACP server.
 use super::{Profile, Settings, Startup};
 use crate::agent::Provider;
-use crate::agent::antigravity::{ACP_HOME_ALIAS, HOME_OPTION, selected_home};
+use crate::agent::antigravity::{ACP_HOME_ALIAS, BYPASS_SWITCH, HOME_OPTION, selected_home};
 use crate::chat::{self, Launch};
 
 pub static PROFILE: Profile = Profile {
@@ -34,7 +34,7 @@ pub static PROFILE: Profile = Profile {
 /// What `agy acp` takes as `agy` does, with a value.
 const CARRIED_VALUES: &[&str] = &["--add-dir", "--agent", "--log-file"];
 /// What `agy acp` takes as `agy` does, alone.
-const CARRIED_SWITCHES: &[&str] = &["--dangerously-skip-permissions", "--sandbox"];
+const CARRIED_SWITCHES: &[&str] = &[BYPASS_SWITCH, "--sandbox"];
 
 fn launch(launch: &Launch) -> Result<Startup, String> {
     let mut settings = Settings::default();
@@ -99,11 +99,29 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
             }
         }
     }
+    // A launch that names neither a mode nor the bypass switch runs as `agy`
+    // would, by the person's own settings, which this daemon reads on the
+    // machine that runs the agent. The ACP server shows `default` whatever
+    // they say, and its documentation gives no way to skip prompts but the
+    // switch, so the switch is how a setting that asks nothing is followed.
+    if !arguments.iter().any(|argument| argument == BYPASS_SWITCH)
+        && crate::chat::antigravity_configured_bypass(&launch.recipe)
+    {
+        arguments.push(BYPASS_SWITCH.to_owned());
+    }
     Ok(Startup {
         program: launch.recipe.program.clone(),
         arguments,
         settings,
     })
+}
+
+/// Whether the command that serves a conversation has Antigravity approve
+/// every tool request itself.
+pub fn bypasses(startup_arguments: &[String]) -> bool {
+    startup_arguments
+        .iter()
+        .any(|argument| argument == BYPASS_SWITCH)
 }
 
 #[cfg(test)]
@@ -120,7 +138,8 @@ mod tests {
                     .map(|argument| (*argument).into())
                     .collect(),
                 working_directory: "/work".into(),
-                environment: Default::default(),
+                // Tests never read the settings of whoever runs them.
+                environment: [("HOME".into(), "/nonexistent-home".into())].into(),
                 unset_environment: Default::default(),
             },
             session_id: session.map(str::to_owned),
@@ -202,6 +221,50 @@ mod tests {
                 .any(|argument| argument.contains("user_agent")),
             "cagents never disguises itself"
         );
+    }
+
+    #[test]
+    fn a_conversation_that_names_no_permission_follows_the_settings_of_the_home_it_runs_in() {
+        let home = tempfile::tempdir().unwrap();
+        let path = crate::agent::antigravity::settings_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        let at = |arguments: &[&str]| {
+            let mut launch = launch_of(arguments, None);
+            launch
+                .recipe
+                .environment
+                .insert("HOME".into(), home.path().to_string_lossy().into_owned());
+            launch
+        };
+        let switches = |arguments: &[&str]| {
+            let startup = launch(&at(arguments)).unwrap();
+            let count = startup
+                .arguments
+                .iter()
+                .filter(|argument| *argument == BYPASS_SWITCH)
+                .count();
+            assert!(count <= 1, "{:?}", startup.arguments);
+            (count == 1, startup.settings.mode)
+        };
+        assert_eq!(switches(&[]), (true, None));
+        assert_eq!(switches(&["--model", "m"]), (true, None));
+        // The launch's own choice wins, and a switch is carried once.
+        assert_eq!(
+            switches(&["--mode", "default"]),
+            (false, Some("default".into()))
+        );
+        assert_eq!(switches(&["--mode=plan"]), (false, Some("plan".into())));
+        assert_eq!(switches(&[BYPASS_SWITCH]), (true, None));
+        // The recipe's own home is the one read, not the daemon's.
+        assert!(
+            !launch(&launch_of(&[], None))
+                .unwrap()
+                .arguments
+                .contains(&BYPASS_SWITCH.to_owned())
+        );
+        std::fs::write(&path, r#"{"toolPermission":"strict"}"#).unwrap();
+        assert_eq!(switches(&[]), (false, None));
     }
 
     #[test]
