@@ -29522,6 +29522,89 @@ fn held_prompts_a_closed_window_sent_are_not_sent_again() {
     );
 }
 
+#[test]
+fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
+    use iced::futures::StreamExt;
+    use std::io::Write as _;
+
+    const THREAD: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b028";
+    const TURN: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b029";
+    let home = tempfile::tempdir().unwrap();
+    let day = home.path().join("sessions/2026/01/01");
+    std::fs::create_dir_all(&day).unwrap();
+    let mut rollout =
+        std::fs::File::create(day.join(format!("rollout-fixture-{THREAD}.jsonl"))).unwrap();
+    writeln!(
+        rollout,
+        "{}",
+        serde_json::json!({"type":"session_meta","payload":{"id":THREAD}})
+    )
+    .unwrap();
+    for (id, text) in [
+        ("first", "Initial message"),
+        ("second", "held one\nheld two"),
+    ] {
+        writeln!(
+            rollout,
+            "{}",
+            serde_json::json!({
+                "type":"event_msg",
+                "payload":{
+                    "type":"item_completed","thread_id":THREAD,"turn_id":TURN,
+                    "item":{"id":id,"type":"UserMessage","content":[{"type":"text","text":text}]},
+                },
+            })
+        )
+        .unwrap();
+    }
+    let (mut app, card, _) = live_app_for(Provider::Codex, Some(THREAD));
+    let target = chat_runtime(&app, card).target;
+    let environment = &mut app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .session
+        .launch
+        .recipe
+        .environment;
+    let home_path = home.path().to_str().unwrap();
+    environment.insert("HOME".into(), home_path.into());
+    environment.insert("CODEX_HOME".into(), home_path.into());
+    let held = held_after(
+        &app,
+        card,
+        &format!("{TURN}/first/input/0"),
+        &["held one", "held two"],
+    );
+    show_said(&mut app, card, &[], |snapshot| {
+        snapshot.has_later = true;
+    });
+    app.chat_ui.held_for_update.insert(card, held);
+    let dispatch = app.dispatch_queued(target);
+    assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+    let answer = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut stream = iced::runtime::task::into_stream(dispatch).expect("history check");
+            match tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
+                Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, true)),
+                )))) => message,
+                _ => panic!("expected matching saved history before any viewport timeout"),
+            }
+        });
+    drop(app.update(answer));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.followups.is_empty());
+    assert!(runtime.commands.in_flight().is_none());
+    assert!(
+        !app.persistent_workspace()
+            .chat_update_held
+            .contains_key(&card)
+    );
+}
+
 /// Held prompts the conversation shows only before the message they were
 /// held behind were not sent: those are earlier messages reading the same.
 /// They go, once.
@@ -29629,12 +29712,12 @@ fn held_prompts_wait_for_the_conversation_to_show_whether_it_has_them() {
     app.chat_ui.held_for_update.insert(card, held);
     drop(app.dispatch_queued(target));
     assert!(chat_runtime(&app, card).commands.in_flight().is_none());
-    app.chat_runtime_mut(target)
-        .unwrap()
-        .restored_wait
-        .as_mut()
-        .unwrap()
-        .since -= update_held::RESTORED_PATIENCE;
+    let Some(update_held::RestoredWait::Publication { since, .. }) =
+        app.chat_runtime_mut(target).unwrap().restored_wait.as_mut()
+    else {
+        panic!("expected the provider publication fallback");
+    };
+    *since -= update_held::RESTORED_PATIENCE;
     drop(app.handle_chat_ui(Action::DispatchQueued(target)));
     let pending = chat_runtime(&app, card)
         .commands

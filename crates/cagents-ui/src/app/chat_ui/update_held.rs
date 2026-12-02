@@ -13,6 +13,7 @@
 //! they are queued ahead of it, unless some of that is already on its way.
 use super::*;
 use crate::model::{HeldPromptAnchor, UpdateHeldPrompt};
+use crate::update::held_prompt_history::{self, holds_lines};
 
 /// How long restored prompts wait for the conversation's latest messages to
 /// show before they go regardless: a conversation whose history never loads,
@@ -30,11 +31,23 @@ pub(super) enum Restored {
     Checked,
 }
 
-/// Restored prompts waiting for the conversation's latest messages.
-pub(super) struct RestoredWait {
-    pub(super) since: Instant,
-    /// Whether a look back is already scheduled.
-    pub(super) rechecking: bool,
+pub(super) enum RestoredWait {
+    Publication { since: Instant, rechecking: bool },
+    History(HistoryWait),
+}
+
+pub(super) struct HistoryWait {
+    id: uuid::Uuid,
+    turn: u64,
+    launch: chat::Launch,
+    batch: Arc<HistoryBatch>,
+}
+
+#[derive(PartialEq, Eq)]
+struct HistoryBatch {
+    ids: Vec<u64>,
+    anchors: Vec<HeldPromptAnchor>,
+    text: String,
 }
 
 /// What looking for restored prompts in the conversation came to.
@@ -42,8 +55,7 @@ pub(super) enum Settled {
     /// Nothing waits on the look: none needed one, or each is now this
     /// window's to send.
     Unchanged,
-    /// The conversation's latest messages are not in view yet; the task
-    /// looks again once the patience for them runs out.
+    /// A history read or the next provider publication settles the batch.
     Waiting(Task<Message>),
     /// The conversation already has them, so they were let go.
     Dropped,
@@ -217,29 +229,115 @@ impl Runtime {
             self.restored_wait = None;
             return Settled::Unchanged;
         }
-        let arrived = match self.restored_arrived(snapshot) {
-            Some(arrived) => arrived,
-            None => {
-                let wait = self.restored_wait.get_or_insert_with(|| RestoredWait {
+        let arrived = self.restored_arrived(snapshot);
+        if arrived == Some(true) {
+            return self.finish_restored_prompts(true);
+        }
+        if !crate::device::is_remote()
+            && let Some(batch) = self.restored_history_batch()
+        {
+            if matches!(&self.restored_wait, Some(RestoredWait::History(_))) {
+                return Settled::Waiting(Task::none());
+            }
+            let id = uuid::Uuid::new_v4();
+            let batch = Arc::new(batch);
+            self.restored_wait = Some(RestoredWait::History(HistoryWait {
+                id,
+                turn: snapshot.turn_generation,
+                launch: self.session.launch.clone(),
+                batch: batch.clone(),
+            }));
+            let session = self.session.clone();
+            return Settled::Waiting(cosmic::task::future(async move {
+                let delivered = tokio::task::spawn_blocking(move || {
+                    held_prompt_history::delivered(&session, &batch.anchors, &batch.text)
+                })
+                .await
+                .unwrap_or(false);
+                Message::ChatUi(Action::RestoredPromptHistory(target, id, delivered))
+            }));
+        }
+        if arrived.is_none() {
+            if !matches!(self.restored_wait, Some(RestoredWait::Publication { .. })) {
+                self.restored_wait = Some(RestoredWait::Publication {
                     since: Instant::now(),
                     rechecking: false,
                 });
-                let waited = wait.since.elapsed();
-                if waited < RESTORED_PATIENCE {
-                    // The snapshot that brings the latest messages brings
-                    // this back; this is for the one that never comes.
-                    if std::mem::replace(&mut wait.rechecking, true) {
-                        return Settled::Waiting(Task::none());
-                    }
-                    let left = RESTORED_PATIENCE - waited;
-                    return Settled::Waiting(cosmic::task::future(async move {
-                        tokio::time::sleep(left).await;
-                        Message::ChatUi(Action::DispatchQueued(target))
-                    }));
-                }
-                false
             }
+            if let Some(RestoredWait::Publication { since, rechecking }) = &mut self.restored_wait
+                && let Some(left) = RESTORED_PATIENCE.checked_sub(since.elapsed())
+            {
+                if std::mem::replace(rechecking, true) {
+                    return Settled::Waiting(Task::none());
+                }
+                return Settled::Waiting(cosmic::task::future(async move {
+                    tokio::time::sleep(left).await;
+                    Message::ChatUi(Action::DispatchQueued(target))
+                }));
+            }
+        }
+        self.finish_restored_prompts(false)
+    }
+
+    fn restored_history_batch(&self) -> Option<HistoryBatch> {
+        let restored = self
+            .followups
+            .iter()
+            .filter(|followup| followup.restored == Some(Restored::Unchecked));
+        let anchors = restored
+            .clone()
+            .map(|followup| followup.anchor.clone())
+            .collect::<Option<Vec<_>>>()?;
+        if anchors.is_empty()
+            || !held_prompt_history::supports(self.session.launch.provider, &anchors)
+        {
+            return None;
+        }
+        let (text, attachments) = combine_followups(restored.clone());
+        let text = text.trim_matches('\n').to_owned();
+        if text.is_empty() || !attachments.is_empty() {
+            return None;
+        }
+        Some(HistoryBatch {
+            ids: restored.map(|followup| followup.id).collect(),
+            anchors,
+            text,
+        })
+    }
+
+    pub(super) fn accept_restored_history(
+        &mut self,
+        id: uuid::Uuid,
+        delivered: bool,
+    ) -> Option<bool> {
+        let Some(RestoredWait::History(wait)) = self.restored_wait.as_ref() else {
+            return None;
         };
+        if wait.id != id {
+            return None;
+        }
+        let latest = self.handle().map(|handle| handle.snapshot())?;
+        let matches = latest.ready
+            && !latest.busy
+            && !latest.exited
+            && latest.turn_generation == wait.turn
+            && self.session.launch == wait.launch
+            && self
+                .restored_history_batch()
+                .is_some_and(|batch| batch == *wait.batch);
+        self.restored_wait = None;
+        Some(
+            matches
+                && matches!(
+                    self.finish_restored_prompts(
+                        delivered || self.restored_arrived(&latest) == Some(true)
+                    ),
+                    Settled::Dropped
+                ),
+        )
+    }
+
+    fn finish_restored_prompts(&mut self, arrived: bool) -> Settled {
         self.restored_wait = None;
         if arrived {
             self.followups
@@ -272,6 +370,18 @@ impl Runtime {
                 _ => return Some(false),
             }
         }
+        let (text, attachments) = combine_followups(restored.into_iter());
+        let text = text.trim_matches('\n');
+        if text.is_empty() || !attachments.is_empty() {
+            return Some(false);
+        }
+        if snapshot
+            .queued_messages
+            .iter()
+            .any(|queued| holds_lines(&queued.text, text, queued.editable))
+        {
+            return Some(true);
+        }
         if snapshot.history_loading || snapshot.has_later {
             return None;
         }
@@ -291,38 +401,12 @@ impl Runtime {
             };
             after = after.max(index + 1);
         }
-        let (text, _) = combine_followups(restored.into_iter());
-        let text = text.trim_matches('\n');
-        if text.is_empty() {
-            return Some(false);
-        }
-        let shown = (after..items.len()).any(|index| {
+        Some((after..items.len()).any(|index| {
             user_message(&items[index]).is_some_and(|(_, message)| {
                 holds_lines(message, text, complete_user_block(snapshot, index, message))
             })
-        });
-        Some(
-            shown
-                || snapshot
-                    .queued_messages
-                    .iter()
-                    .any(|queued| holds_lines(&queued.text, text, queued.editable)),
-        )
+        }))
     }
-}
-
-/// Whether `message` has `part` as whole lines of it, as follow-ups sent
-/// together are. A `message` that may not be `whole` cannot show that its
-/// last line ends where `part` does.
-fn holds_lines(message: &str, part: &str, whole: bool) -> bool {
-    let message = message.trim_end();
-    let starts = std::iter::once(0).chain(message.match_indices('\n').map(|(at, _)| at + 1));
-    starts.into_iter().any(|at| {
-        let Some(rest) = message[at..].strip_prefix(part) else {
-            return false;
-        };
-        rest.starts_with('\n') || rest.is_empty() && whole
-    })
 }
 
 #[cfg(test)]

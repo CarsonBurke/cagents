@@ -26,6 +26,8 @@ mod floor;
 mod floor_display;
 mod floor_prediction;
 mod handoff;
+#[cfg(feature = "ui")]
+pub mod held_prompt_history;
 pub mod in_flight;
 mod installed;
 #[cfg(target_os = "linux")]
