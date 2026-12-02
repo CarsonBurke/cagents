@@ -5162,6 +5162,7 @@ fn an_answer_to_a_field_marked_secret_is_not_saved() {
         only_write(&step)["result"]["content"]["q1_other"],
         "test secret"
     );
+    assert!(items(&step).is_empty());
     assert!(data.path().read_dir().unwrap().next().is_none());
 }
 
