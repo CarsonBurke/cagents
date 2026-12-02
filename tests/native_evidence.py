@@ -213,17 +213,18 @@ STUBS = {
                     *) echo "unsupported UI argument: $1" >&2; exit 2 ;;
                 esac
             done
-            rm -f "$STUB_LOG/ui-absent"
+            # Publish this launch's diagnostics before the harness can see its window.
+            printf '%s\\n' "${CAGENTS_UI_TRACE:-unset}" > "$STUB_LOG/ui-trace"
+            env > "$STUB_LOG/ui-env"
+            printf '%s\\n' "${RUST_LOG:-unset}" > "$STUB_LOG/ui-rust-log"
             # Replace atomically: a polling reader must never see it empty.
             if [ -n "$slot" ]; then
                 printf '%s\\n' "$$" > "$STUB_LOG/ui-peer-pid.$$" && mv -f "$STUB_LOG/ui-peer-pid.$$" "$STUB_LOG/ui-peer-pid"
             else
                 printf '%s\\n' "$$" > "$STUB_LOG/ui-pid.$$" && mv -f "$STUB_LOG/ui-pid.$$" "$STUB_LOG/ui-pid"
             fi
+            rm -f "$STUB_LOG/ui-absent"
             printf '%s\\n' "${arguments[*]}" > "$STUB_LOG/ui-ran"
-            printf '%s\\n' "${CAGENTS_UI_TRACE:-unset}" > "$STUB_LOG/ui-trace"
-            env > "$STUB_LOG/ui-env"
-            printf '%s\\n' "${RUST_LOG:-unset}" > "$STUB_LOG/ui-rust-log"
             exec sleep STUB_UI_SECONDS
         fi
         printf '%s\\n' "$*" >> "$STUB_LOG/cli"
