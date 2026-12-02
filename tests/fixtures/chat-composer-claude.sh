@@ -661,8 +661,7 @@ if [ "$probe" = false ] && [ -f "$turns_file" ]; then
         read -r _ ancestor _ <<<"$stat"
     done
 fi
-# EVENT (started, succeeded or interrupted) and the prompts it took, as a JSON
-# array of the user frames.
+# Turn event and the prompts it took, as a JSON array of the user frames.
 log_turn() {
     [ "$probe" = false ] && [ -f "$turns_file" ] || return 0
     jq -cn --arg event "$1" --argjson frames "${2:-[]}" --arg time "${EPOCHREALTIME/,/.}" --argjson pid "$$" \
@@ -821,6 +820,14 @@ handle_control() {
         metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "$answer" \
             '{still_queued: map(select(type == "object") | .uuid), send_now: $answer}')
     elif [ "$subtype" = interrupt ]; then
+        if [ "$busy" = false ] && [ "${#queued_frames[@]}" -gt 0 ] &&
+            [ -e "$config/fixture-stop-before-queued-turn" ]; then
+            # A Stop in the gap leaves the held messages queued.
+            metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc '{still_queued: map(.uuid)}')
+            jq -cn --arg id "$id" --argjson metadata "$metadata" \
+                '{type:"control_response",response:{subtype:"success",request_id:$id,response:$metadata}}'
+            return 0
+        fi
         # A plain Stop drops what this fixture holds (below), and its answer
         # says so as Claude Code's does.
         metadata='{"still_queued":[]}'
@@ -1008,6 +1015,11 @@ deliver_queued() {
         '{type:"assistant",uuid:("fixture-message-"+$turn),message:{id:("fixture-message-"+$turn),role:"assistant",content:[{type:"text",text:"Got it. Your note reached me while the last step was still running, so I\u2019m picking it up now."}],usage:{input_tokens:4200,output_tokens:40}}}')
     persist_record "$assistant"
     printf '%s\n' "$assistant"
+    if [ -e "$config/fixture-stop-before-queued-turn" ]; then
+        # Keep the queued turn running so the scene can stop it as well.
+        busy=true
+        return
+    fi
     for uuid in "${uuids[@]}"; do
         jq -cn --arg uuid "$uuid" '{type:"command_lifecycle",command_uuid:$uuid,state:"completed"}'
     done
@@ -1150,6 +1162,21 @@ settle_first_turn() {
     fi
     # Then, as Claude Code does, the next turn starts what was queued during
     # this one.
+    if [ "${#queued_frames[@]}" -eq 0 ]; then return; fi
+    if [ -e "$config/fixture-stop-before-queued-turn" ]; then
+        # Give the reader a chance to press Stop before the queued turn starts.
+        log_turn waiting_for_stop
+        while [ "${#queued_frames[@]}" -gt 0 ] && read_frame 30; do
+            case "$(printf '%s' "$frame" | jq -r '[.type, .request.subtype // ""] | join("/")')" in
+                control_request/interrupt)
+                    handle_control "$frame"
+                    break
+                    ;;
+                control_request/*) handle_control "$frame" ;;
+                user/) queue_user "$frame" ;;
+            esac
+        done
+    fi
     if [ "${#queued_frames[@]}" -gt 0 ]; then deliver_queued; fi
 }
 

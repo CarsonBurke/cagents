@@ -3756,6 +3756,156 @@ fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone
 }
 
 #[test]
+fn a_stop_between_turns_does_not_stop_the_held_courier_turn() {
+    for answer_before_start in [true, false] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Claude::default()
+        };
+        adapter
+            .receive(stream(
+                json!({"type":"message_start","message":{"id":"first"}}),
+            ))
+            .unwrap();
+        let delivery = adapter
+            .courier_steer(Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap();
+        let courier = &delivery.writes[0]["uuid"];
+        let lifecycle =
+            |state| json!({"type":"command_lifecycle","command_uuid":courier,"state":state});
+        adapter.receive(lifecycle("queued")).unwrap();
+        adapter
+            .receive(
+                json!({"type":"result","uuid":"first-result","subtype":"success",
+                "terminal_reason":"completed"}),
+            )
+            .unwrap();
+        assert!(adapter.busy_only_for_courier());
+        let previous = adapter.command(Command::Interrupt).unwrap();
+        let previous_answer = reply(
+            previous.writes[0]["request_id"].as_str().unwrap(),
+            json!({"still_queued":[courier]}),
+        );
+        let late_answer = if answer_before_start {
+            let retry = adapter.command(Command::Interrupt).unwrap();
+            adapter.receive(previous_answer).unwrap();
+            reply(
+                retry.writes[0]["request_id"].as_str().unwrap(),
+                json!({"still_queued":[courier]}),
+            )
+        } else {
+            previous_answer
+        };
+        let next = adapter.receive(lifecycle("started")).unwrap();
+        assert_eq!(last_status(&next), Some((true, "Claude command started")));
+        assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+
+        let second = adapter
+            .courier_steer(Command::Prompt {
+                text: "[Message from Test results]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap();
+        adapter
+            .receive(json!({"type":"command_lifecycle","state":"queued",
+                "command_uuid":second.writes[0]["uuid"]}))
+            .unwrap();
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        assert_eq!(stop.writes.len(), 1, "Stop must reach the new turn");
+        assert_eq!(last_status(&stop), Some((true, chat::TURN_STOPPING)));
+        adapter
+            .receive(stop_record_frame(
+                "next-stop",
+                "[Request interrupted by user]",
+            ))
+            .unwrap();
+        assert!(adapter.held_stop_notice.is_some());
+        assert!(adapter.receive(late_answer).unwrap().events.is_empty());
+        assert!(adapter.held_stop_notice.is_some());
+        assert!(adapter.courier_steer_pending());
+        adapter
+            .receive(reply(
+                stop.writes[0]["request_id"].as_str().unwrap(),
+                json!({"still_queued":[]}),
+            ))
+            .unwrap();
+        let result = adapter
+            .receive(
+                json!({"type":"result","uuid":"courier-result","subtype":"success",
+                "terminal_reason":"aborted_streaming"}),
+            )
+            .unwrap();
+        assert_eq!(last_status(&result), Some((false, chat::TURN_INTERRUPTED)));
+    }
+}
+
+#[test]
+fn a_stop_reply_can_settle_a_held_message_after_a_new_stream_starts() {
+    let start = |id| stream(json!({"type":"message_start","message":{"id":id}}));
+    for stop_during_turn in [true, false] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Claude::default()
+        };
+        adapter.receive(start("first")).unwrap();
+        let peer = adapter
+            .courier_steer(Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap();
+        adapter
+            .receive(json!({"type":"command_lifecycle","state":"queued",
+                "command_uuid":peer.writes[0]["uuid"]}))
+            .unwrap();
+        let stop = if stop_during_turn {
+            let stop = adapter.command(Command::Interrupt).unwrap();
+            adapter
+                .receive(stop_record_frame(
+                    "first-stop",
+                    "[Request interrupted by user]",
+                ))
+                .unwrap();
+            Some(stop)
+        } else {
+            None
+        };
+        let reason = if stop_during_turn {
+            "aborted_streaming"
+        } else {
+            "completed"
+        };
+        adapter
+            .receive(
+                json!({"type":"result","uuid":"first-result","subtype":"success",
+                "terminal_reason":reason}),
+            )
+            .unwrap();
+        let stop = stop.unwrap_or_else(|| adapter.command(Command::Interrupt).unwrap());
+        adapter.receive(start("unrelated-next")).unwrap();
+        adapter
+            .receive(reply(
+                stop.writes[0]["request_id"].as_str().unwrap(),
+                json!({"still_queued":[]}),
+            ))
+            .unwrap();
+        assert!(!adapter.courier_steer_pending());
+        assert!(matches!(
+            adapter.take_courier_steer(),
+            Some(Err(crate::chat::runtime::Rejection::Unacknowledged(_)))
+        ));
+    }
+}
+
+#[test]
 fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
     use crate::chat::runtime::Rejection;
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});

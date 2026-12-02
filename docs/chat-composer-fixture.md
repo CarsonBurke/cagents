@@ -420,6 +420,11 @@ it, as Claude Code does. Anything else makes the provider exit with status 2
 and say so. Use this to check what happens to prompts and messages that wait
 behind an agent's run once that run ends.
 
+Create `fixture-stop-before-queued-turn` to pause after a timed turn ends
+with messages queued. A Stop in that gap is acknowledged with the messages
+still queued. The fixture then starts the queued turn and keeps it running
+so a second Stop can end it.
+
 To have every turn take time, the first included, write a whole number of
 seconds to `home/.claude/fixture-turn-seconds`. Each turn then stays busy that
 long, unless it is interrupted first, and ends successfully, so prompts queued
