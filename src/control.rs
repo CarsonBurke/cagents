@@ -1,8 +1,7 @@
 //! Shared control client and command contracts used by the CLI, UI and daemon.
 use std::{
     collections::{BTreeSet, VecDeque},
-    fs,
-    io::{self, Read},
+    fs, io,
     os::{
         fd::{AsFd, AsRawFd},
         unix::net::UnixStream,
@@ -26,10 +25,7 @@ use crate::{
             ProtocolErrorCode, SHUTDOWN_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
             ShutdownCapability, ShutdownOperation, ShutdownOutcome, ShutdownPreflight,
             TerminalDescriptor, TerminalSnapshot, TerminalVisibility,
-            client_session::{
-                DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
-                validate_handshake,
-            },
+            client_session::{DeadlineReader, DeadlineWriter, connect_until},
             read_frame, write_frame,
         },
     },
@@ -41,12 +37,15 @@ mod automation_client;
 #[cfg(test)]
 mod device_peer_tests;
 pub mod grammar;
+mod handshake;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub(crate) mod invocation;
 mod launch;
 pub mod transcript_output;
 mod work_client;
 
+#[cfg(test)]
+use handshake::HandshakePolicy;
 #[cfg(all(feature = "ui", target_os = "linux"))]
 pub(crate) use launch::ui_recovery_deadline;
 pub use launch::{
@@ -497,220 +496,6 @@ impl ControlClient {
     #[doc(hidden)]
     pub fn test_stream(&self) -> &UnixStream {
         &self.stream
-    }
-
-    /// Connect and complete a proof-pinning handshake with no expected proof.
-    pub fn connect(socket_path: &Path) -> Result<Self, ControlError> {
-        Self::connect_observing_socket(socket_path, |_| Ok(()))
-    }
-
-    /// Let a blocking observer hand its owner the cancellation handle before
-    /// the daemon handshake starts. Report pre-handshake capacity refusals so
-    /// the observer can wait for a slot on the same socket.
-    pub fn connect_with_hangup(
-        socket_path: &Path,
-        connected: impl FnOnce(Hangup) -> io::Result<()>,
-    ) -> Result<Self, ControlError> {
-        Self::connect_with_policy(
-            socket_path,
-            |stream| connected(Hangup(stream.try_clone()?)),
-            HandshakePolicy::ReportCapacity,
-        )
-    }
-
-    /// Make the socket available for cancellation before the handshake.
-    pub(crate) fn connect_observing_socket(
-        socket_path: &Path,
-        connected: impl FnOnce(&UnixStream) -> io::Result<()>,
-    ) -> Result<Self, ControlError> {
-        Self::connect_with_policy(
-            socket_path,
-            connected,
-            HandshakePolicy::Correlated(PROTOCOL_VERSION),
-        )
-    }
-
-    fn connect_with_policy(
-        socket_path: &Path,
-        connected: impl FnOnce(&UnixStream) -> io::Result<()>,
-        policy: HandshakePolicy,
-    ) -> Result<Self, ControlError> {
-        #[cfg(feature = "ui")]
-        let health_request = crate::daemon_health::begin();
-        let deadline = Instant::now() + Self::handshake_timeout();
-        let result = (|| {
-            let stream = connect_until(
-                socket_path,
-                deadline.min(Instant::now() + io_timeout()),
-                || false,
-            )
-            .map_err(ControlError::Connect)?;
-            connected(&stream).map_err(ControlError::Configure)?;
-            Self::from_stream_at(
-                stream,
-                deadline,
-                deadline.min(Instant::now() + io_timeout()),
-                policy,
-                None::<fn() -> Instant>,
-            )
-        })();
-        // A capacity close can race with Connect. Repeated observer attempts
-        // must not report a live daemon as unreachable on that evidence.
-        #[cfg(feature = "ui")]
-        if !matches!(policy, HandshakePolicy::ReportCapacity)
-            || !result
-                .as_ref()
-                .is_err_and(ControlError::is_connection_closed)
-        {
-            crate::daemon_health::connection(socket_path, &result, health_request);
-        }
-        result
-    }
-
-    pub fn from_stream(stream: UnixStream) -> Result<Self, ControlError> {
-        let deadline = Instant::now() + Self::handshake_timeout();
-        Self::from_stream_inner(
-            stream,
-            deadline,
-            deadline.min(Instant::now() + io_timeout()),
-        )
-    }
-
-    fn handshake_timeout() -> Duration {
-        if crate::device::is_remote() {
-            REMOTE_HANDSHAKE_TIMEOUT
-        } else {
-            io_timeout()
-        }
-    }
-
-    /// Handshake with a daemon that may still be restoring behind its bound
-    /// listener. The reply may arrive as late as `deadline`, and never gets
-    /// less time than an ordinary handshake.
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn from_stream_until(
-        stream: UnixStream,
-        deadline: Instant,
-    ) -> Result<Self, ControlError> {
-        let deadline = deadline.max(Instant::now() + Self::handshake_timeout());
-        Self::from_stream_with_startup_budget(stream, deadline)
-    }
-
-    /// Complete hello within the remaining startup budget, including the write.
-    pub(crate) fn from_stream_with_startup_budget(
-        stream: UnixStream,
-        deadline: Instant,
-    ) -> Result<Self, ControlError> {
-        Self::from_stream_inner(
-            stream,
-            deadline,
-            deadline.min(Instant::now() + io_timeout()),
-        )
-    }
-
-    /// Consult the restoration deadline only if the ordinary hello budget runs out.
-    pub(crate) fn from_stream_with_startup_deadline(
-        stream: UnixStream,
-        startup_deadline: impl FnOnce() -> Instant,
-    ) -> Result<Self, ControlError> {
-        let now = Instant::now();
-        Self::from_stream_at(
-            stream,
-            now + Self::handshake_timeout(),
-            now + io_timeout(),
-            HandshakePolicy::Correlated(PROTOCOL_VERSION),
-            Some(startup_deadline),
-        )
-    }
-
-    pub fn from_stream_with_deadline(
-        stream: UnixStream,
-        deadline: Instant,
-    ) -> Result<Self, ControlError> {
-        Self::from_stream_inner(stream, deadline, deadline)
-    }
-
-    /// Handshake with an update source at its own protocol number. Only the
-    /// update source client calls this, for a number whose wire is this
-    /// release's for the frozen lifecycle subset.
-    pub(crate) fn from_stream_at_source_protocol(
-        stream: UnixStream,
-        deadline: Instant,
-        protocol: u16,
-    ) -> Result<Self, ControlError> {
-        if !crate::update::source::is_qualified_source(protocol) {
-            return Err(ControlError::UnsupportedVersion { actual: protocol });
-        }
-        Self::from_stream_at(
-            stream,
-            deadline,
-            deadline,
-            HandshakePolicy::Correlated(protocol),
-            None::<fn() -> Instant>,
-        )
-    }
-
-    fn from_stream_inner(
-        stream: UnixStream,
-        deadline: Instant,
-        write_deadline: Instant,
-    ) -> Result<Self, ControlError> {
-        Self::from_stream_at(
-            stream,
-            deadline,
-            write_deadline,
-            HandshakePolicy::Correlated(PROTOCOL_VERSION),
-            None::<fn() -> Instant>,
-        )
-    }
-
-    fn from_stream_at(
-        stream: UnixStream,
-        deadline: Instant,
-        write_deadline: Instant,
-        policy: HandshakePolicy,
-        extend: Option<impl FnOnce() -> Instant>,
-    ) -> Result<Self, ControlError> {
-        crate::descriptor::keep_options_after_shutdown(std::os::fd::AsFd::as_fd(&stream))
-            .map_err(ControlError::Configure)?;
-        stream
-            .set_read_timeout(Some(Self::handshake_timeout()))
-            .map_err(ControlError::Configure)?;
-        stream
-            .set_write_timeout(Some(io_timeout()))
-            .map_err(ControlError::Configure)?;
-        let mut client = HandshakeClient {
-            stream,
-            next_request_id: 1,
-            policy,
-        };
-        let proof = client.handshake(deadline, write_deadline, extend)?;
-        client
-            .stream
-            .set_read_timeout(Some(io_timeout()))
-            .map_err(ControlError::Configure)?;
-        client
-            .stream
-            .set_write_timeout(Some(io_timeout()))
-            .map_err(ControlError::Configure)?;
-        Ok(Self {
-            stream: client.stream,
-            proof,
-            protocol: policy.protocol(),
-            next_request_id: client.next_request_id,
-            observed: VecDeque::new(),
-            observed_model: VecDeque::new(),
-            observed_notifications: VecDeque::new(),
-            mobile_watch: None,
-            mobile_changed: false,
-            observed_work: None,
-            observed_device_stats: None,
-            observed_conversation: None,
-            attached_chats: BTreeSet::new(),
-            terminal_streams: BTreeSet::new(),
-            device_peer: None,
-            attachment: None,
-        })
     }
 
     pub fn proof(&self) -> &HostSessionProof {
@@ -3319,136 +3104,6 @@ fn read_server_frame_from(
     Ok(envelope)
 }
 
-/// Extend a timed-out hello read inside the frame reader, which still holds
-/// any prefix or payload bytes already received on this connection.
-struct HandshakeReplyReader<'a, F> {
-    reader: DeadlineReader<'a>,
-    extend: Option<F>,
-}
-
-impl<F: FnOnce() -> Instant> Read for HandshakeReplyReader<'_, F> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let result = self.reader.read(buffer);
-        if result.as_ref().is_err_and(|error| {
-            matches!(
-                error.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            )
-        }) && let Some(extend) = self.extend.take()
-        {
-            let deadline = extend();
-            if deadline > self.reader.deadline {
-                self.reader.deadline = deadline;
-                return self.reader.read(buffer);
-            }
-        }
-        result
-    }
-}
-
-#[derive(Clone, Copy)]
-enum HandshakePolicy {
-    Correlated(u16),
-    ReportCapacity,
-}
-
-impl HandshakePolicy {
-    fn protocol(self) -> u16 {
-        match self {
-            Self::Correlated(protocol) => protocol,
-            Self::ReportCapacity => PROTOCOL_VERSION,
-        }
-    }
-}
-
-struct HandshakeClient {
-    stream: UnixStream,
-    next_request_id: u64,
-    policy: HandshakePolicy,
-}
-
-impl HandshakeClient {
-    fn handshake(
-        &mut self,
-        deadline: Instant,
-        write_deadline: Instant,
-        extend: Option<impl FnOnce() -> Instant>,
-    ) -> Result<HostSessionProof, ControlError> {
-        let request_id = self.next_request_id;
-        self.next_request_id += 1;
-        let protocol = self.policy.protocol();
-        let request = ClientEnvelope {
-            version: protocol,
-            request_id,
-            proof: None,
-            request: ClientRequest::Connect {
-                expected_host: None,
-                resume: Vec::new(),
-            },
-        };
-        // Defaults keep the original five-second write budget, including when
-        // remote handshakes allow longer reads. Explicit callers retain their
-        // own complete operation deadline for both directions.
-        write_frame(
-            &mut DeadlineWriter::new(&mut self.stream, write_deadline),
-            &request,
-        )?;
-        let started = Instant::now();
-        let mut reader = HandshakeReplyReader {
-            reader: DeadlineReader::new(&mut self.stream, deadline),
-            extend,
-        };
-        let envelope: ServerEnvelope = read_server_frame_from(protocol, &mut reader)
-            .map_err(|error| {
-                reply_error(
-                    error,
-                    Some(reader.reader.deadline.saturating_duration_since(started)),
-                )
-            })?
-            .ok_or(ControlError::ConnectionClosed)?;
-        // The accept loop can reject a client before reading Connect. Only
-        // observers opt into handling this separate, uncorrelated reply.
-        if matches!(self.policy, HandshakePolicy::ReportCapacity)
-            && envelope.version == protocol
-            && envelope.request_id.is_none()
-            && envelope.proof.is_complete()
-            && let ServerMessage::Error(error) = &envelope.message
-            && error.code == ProtocolErrorCode::QueueFull
-        {
-            return Err(ControlError::ConnectionRejected {
-                code: error.code,
-                message: error.message.clone(),
-                retryable: error.retryable,
-            });
-        }
-        validate_handshake(&envelope, protocol, request_id)
-            .cloned()
-            .map_err(|error| match error {
-                HandshakeError::InvalidReply(ReplyError::UnsupportedVersion { actual }) => {
-                    ControlError::UnsupportedVersion { actual }
-                }
-                HandshakeError::InvalidReply(ReplyError::RequestIdMismatch {
-                    expected,
-                    actual,
-                }) => ControlError::RequestIdMismatch { expected, actual },
-                HandshakeError::InvalidReply(ReplyError::IncompleteProof) => {
-                    ControlError::IncompleteProof
-                }
-                HandshakeError::InvalidReply(ReplyError::ProofMismatch) => {
-                    ControlError::ProofMismatch
-                }
-                HandshakeError::Remote(error) => ControlError::Remote {
-                    code: error.code,
-                    message: error.message.clone(),
-                    retryable: error.retryable,
-                },
-                HandshakeError::UnexpectedMessage(message) => ControlError::UnexpectedMessage {
-                    expected: "the connect response",
-                    actual: message_name(message),
-                },
-            })
-    }
-}
 /// How long a reply was awaited, as a person reads it: whole seconds, or a
 /// tenth of a second under one. The budget is often what remained of a
 /// deadline, such as 4.999918217 s of five, which reads as "5 s".
@@ -6991,6 +6646,8 @@ mod tests {
 
     #[test]
     fn upgrade_preview_total_deadline_and_exact_reply_fences_are_preserved() {
+        use std::io::Read as _;
+
         for case in 0..5 {
             let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
             let pinned = proof("session", "boot", "incarnation");
