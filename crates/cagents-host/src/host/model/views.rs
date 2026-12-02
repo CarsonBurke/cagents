@@ -1014,7 +1014,14 @@ impl Registry {
         &self,
         session: crate::model::TerminalId,
     ) -> Result<store::ChatPlacement, String> {
-        store::chat_placement(&self.db, session)
+        Self::chat_placement_in(&self.db, session)
+    }
+
+    pub(in crate::host) fn chat_placement_in(
+        db: &Connection,
+        session: crate::model::TerminalId,
+    ) -> Result<store::ChatPlacement, String> {
+        store::chat_placement(db, session)
     }
 
     pub(in crate::host) fn guard_resumed_chat_move(

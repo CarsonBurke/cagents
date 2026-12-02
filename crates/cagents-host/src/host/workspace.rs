@@ -251,6 +251,13 @@ fn edit_then_guarded<T, G>(
             }
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             state.validate_view_removal(&edit)?;
+            if let ModelEdit::ChangeView {
+                change: Change::RemoveSource { before, .. },
+                ..
+            } = &edit
+            {
+                super::chat::pane_start::guard_predecessor_removal(sql, &state, before)?;
+            }
             if Registry::unbound_terminal_update(sql, &edit)? {
                 let ModelEdit::ChangeView {
                     change: Change::UpdateTerminalSource { before, worker, .. },
