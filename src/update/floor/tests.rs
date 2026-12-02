@@ -1664,8 +1664,11 @@ fn check_exiting_listed_chat(has_remaining: bool) {
     let old_stop = await_stop(path);
     retire.store(true, Ordering::Release);
     confirm_stop(path, &old_stop);
-    let renewed = await_prompt(path, |confirmation| {
-        confirmation.nonce != old_stop.confirmation.as_ref().unwrap().nonce
+    let renewed = await_status(path, |job, confirmation| {
+        // Returning to the ordinary review first publishes a waiting
+        // status for the old scope before observing which chats remain.
+        job.phase == UpdatePhase::AwaitingConfirmation
+            && confirmation.nonce != old_stop.confirmation.as_ref().unwrap().nonce
             && match (remaining, &confirmation.stop) {
                 (Some(remaining), Some(list)) => {
                     list.items.len() == 1 && list.items[0].id == remaining
@@ -1674,9 +1677,25 @@ fn check_exiting_listed_chat(has_remaining: bool) {
                 _ => panic!("review did not reflect the remaining scope"),
             }
     });
-    submit(path, &renewed, UpdateChoice::Cancel);
+    let confirmation = renewed.confirmation.unwrap();
+    assert!(
+        confirmation
+            .preview
+            .daemon
+            .unwrap()
+            .sessions
+            .iter()
+            .all(|item| item.id != removed)
+    );
+    confirmation::decide_at(path, &renewed.id, &confirmation.nonce, UpdateChoice::Cancel).unwrap();
     let (result, source) = finish(worker);
-    assert!(result.is_err());
+    match remaining {
+        Some(_) => assert!(
+            matches!(&result, Err(UpdateError::Refused(refusal)) if !refusal.expired),
+            "{result:?}"
+        ),
+        None => assert!(matches!(result, Err(UpdateError::Cancelled)), "{result:?}"),
+    }
     assert!(!interrupted_anything(&source.events));
     assert_no_destructive_actions(&source);
 }
@@ -1836,11 +1855,19 @@ fn only_a_definite_shutdown_refusal_leaves_the_service_running() {
 }
 
 fn await_prompt(directory: &Path, predicate: impl Fn(&UpdateConfirmation) -> bool) -> UpdateJob {
+    await_status(directory, |_, confirmation| predicate(confirmation))
+}
+
+fn await_status(
+    directory: &Path,
+    predicate: impl Fn(&UpdateJob, &UpdateConfirmation) -> bool,
+) -> UpdateJob {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok(bytes) = fs::read(directory.join("status.json"))
             && let Ok(job) = serde_json::from_slice::<UpdateJob>(&bytes)
-            && job.confirmation.as_ref().is_some_and(&predicate)
+            && let Some(confirmation) = &job.confirmation
+            && predicate(&job, confirmation)
         {
             return job;
         }
