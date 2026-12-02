@@ -1,7 +1,8 @@
 //! Account files can be atomically replaced by any window or CLI.
 
 use super::Handle;
-use notify::{Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
+use cagents::path_watch::PathWatcher;
+use notify::{Event, EventKindMask, RecursiveMode, Watcher};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -14,7 +15,7 @@ use std::{
 pub(super) struct AccountWatch {
     files: Arc<[PathBuf]>,
     changed: Arc<AtomicBool>,
-    watcher: Option<RecommendedWatcher>,
+    watcher: Option<PathWatcher>,
 }
 
 impl AccountWatch {
@@ -54,12 +55,12 @@ impl AccountWatch {
         }
     }
 
-    fn install(&self, courier: &Handle) -> notify::Result<RecommendedWatcher> {
+    fn install(&self, courier: &Handle) -> notify::Result<PathWatcher> {
         let files = Arc::clone(&self.files);
         let changed = Arc::clone(&self.changed);
         let notify_courier = courier.clone();
         let roots = self.roots();
-        let mut watcher = RecommendedWatcher::new(
+        let mut watcher = PathWatcher::new(
             move |event: notify::Result<Event>| {
                 let mut rebuild = event.is_err();
                 let mut relevant = false;

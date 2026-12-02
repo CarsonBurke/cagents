@@ -1,6 +1,7 @@
 //! Bounded filesystem invalidation for Git state. The watcher never runs Git or
 //! GitHub; its coalesced edges ask the owner's cancellable reader to do so. The
 //! window's sidebar and the daemon's Work board each own one.
+
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -13,10 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecursiveMode, Watcher};
 
 use crate::{
     model::{ProjectId, WorktreeId},
+    path_watch::PathWatcher,
     process::ProcessExecutor,
     project_location::{GitDirectories, git_directories},
     repository::{CancellationToken, RepositoryService, WorktreeRecord},
@@ -1402,7 +1404,7 @@ impl Registrations {
     }
 }
 
-/// One native watcher for its owner, with at most one pending change set
+/// One watch subscription for its owner, with at most one pending change set
 /// regardless of event rate. Registration happens on its coordinator, never on
 /// the owner's thread.
 pub struct Monitor {
@@ -1421,7 +1423,7 @@ impl Monitor {
         // would otherwise wake this watcher only to be discarded: ask the
         // kernel for changes alone.
         Self::with_watcher(wake, |handler| {
-            RecommendedWatcher::new(
+            PathWatcher::new(
                 handler,
                 notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
             )
@@ -2744,7 +2746,7 @@ mod tests {
             }
 
             fn kind() -> notify::WatcherKind {
-                RecommendedWatcher::kind()
+                PathWatcher::kind()
             }
         }
 
@@ -4351,6 +4353,27 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")] // Measures inotify worker wakeups through procfs.
     fn reading_watched_files_does_not_wake_the_watcher() {
+        // The native loop now serves the whole process. Measure it in a
+        // fresh test process so other tests' writes cannot wake it.
+        const CHILD: &str = "CAGENTS_TEST_GIT_WATCH_READS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "git_watch::tests::reading_watched_files_does_not_wake_the_watcher",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let directory = tempfile::tempdir().unwrap();
         let mut project = project(directory.path());
         project.worktrees.truncate(1);
@@ -4361,7 +4384,6 @@ mod tests {
         let file = source.join("main.rs");
         std::fs::write(&file, "first").unwrap();
         std::fs::write(worktree.git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        let others = watcher_thread_switches();
         let (wake, woken) = mpsc::sync_channel(1);
         let monitor = (
             Monitor::start(move || {
@@ -4374,11 +4396,8 @@ mod tests {
         wait_for(&monitor, project.id, "initial configuration", |change| {
             change.coverage == Some(true) && change.error.is_none()
         });
-        // This monitor's watcher thread, and any that other tests started
-        // meanwhile, but none that were already running.
-        let mut before = watcher_thread_switches();
-        before.retain(|thread, _| !others.contains_key(thread));
-        assert!(!before.is_empty(), "the watcher thread was not found");
+        let before = watcher_thread_switches();
+        assert_eq!(before.len(), 1, "expected one inotify event thread");
         // What Git status and a compiler do to a checkout: open its files and
         // list its directories, many times over, without changing anything.
         for _ in 0..200 {

@@ -2,9 +2,8 @@
 //! Watching the containing directory keeps file replacement observable.
 
 use super::{Located, TerminalId};
-use notify::{
-    Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _, event::ModifyKind,
-};
+use cagents::path_watch::PathWatcher;
+use notify::{Event, EventKind, RecursiveMode, Watcher as _, event::ModifyKind};
 use std::{
     collections::BTreeMap,
     os::unix::fs::MetadataExt as _,
@@ -18,7 +17,7 @@ use std::{
 type Notify = dyn Fn(TerminalId) + Send + Sync;
 
 pub(super) struct Watches {
-    watcher: Option<RecommendedWatcher>,
+    watcher: Option<PathWatcher>,
     sources: Arc<Mutex<BTreeMap<TerminalId, Located>>>,
     registered: BTreeMap<PathBuf, (u64, u64)>,
     wake: Arc<Notify>,
@@ -84,7 +83,7 @@ impl Watches {
             let faulted = self.faulted.clone();
             let sources = self.sources.clone();
             let wake = self.wake.clone();
-            self.watcher = RecommendedWatcher::new(
+            self.watcher = PathWatcher::new(
                 move |event: notify::Result<Event>| {
                     let sources = sources.lock().unwrap_or_else(|p| p.into_inner());
                     let rebuild = match &event {

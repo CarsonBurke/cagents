@@ -283,7 +283,7 @@ impl Follow {
 /// read is still delivered. A held lease needs its own release notification:
 /// the worker or launch coordinator can exit without writing another status.
 pub struct Observer {
-    files: notify::RecommendedWatcher,
+    files: crate::path_watch::PathWatcher,
     state: Option<PathBuf>,
     watched_state: Option<(u64, u64)>,
     fence: PathBuf,

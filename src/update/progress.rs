@@ -1,8 +1,9 @@
 //! Wake an update follower when the worker publishes a new snapshot.
 
 use super::{UpdateError, cancellation, invalid, running_installation, validate_lock};
+use crate::path_watch::PathWatcher;
 use notify::event::{ModifyKind, RenameMode};
-use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKind, EventKindMask, RecursiveMode, Watcher};
 use std::{
     fs::OpenOptions,
     io,
@@ -27,7 +28,7 @@ pub(super) enum Edge {
 
 #[cfg(feature = "ui")]
 pub struct Changes {
-    _watcher: RecommendedWatcher,
+    _watcher: PathWatcher,
     pending: async_channel::Receiver<()>,
 }
 
@@ -76,7 +77,7 @@ impl Changes {
 }
 
 pub(super) struct TerminalChanges {
-    _watcher: RecommendedWatcher,
+    _watcher: PathWatcher,
     receiver: UnixDatagram,
     sender: Arc<UnixDatagram>,
     available: Arc<AtomicBool>,
@@ -296,7 +297,7 @@ fn watch_file(
     snapshot: PathBuf,
     lease: Option<&Path>,
     report: impl Fn(Edge) + Clone + Send + 'static,
-) -> Result<RecommendedWatcher, UpdateError> {
+) -> Result<PathWatcher, UpdateError> {
     let directory = snapshot.parent().expect("snapshot has a parent").to_owned();
     let watcher = watch_paths(vec![snapshot], &[directory], report.clone())?;
     if let Some(path) = lease {
@@ -309,9 +310,9 @@ pub(super) fn watch_paths(
     paths: Vec<PathBuf>,
     directories: &[PathBuf],
     report: impl Fn(Edge) + Send + 'static,
-) -> Result<RecommendedWatcher, UpdateError> {
+) -> Result<PathWatcher, UpdateError> {
     let watched = directories.to_vec();
-    let mut watcher = RecommendedWatcher::new(
+    let mut watcher = PathWatcher::new(
         move |event: notify::Result<Event>| match event {
             Ok(event)
                 if event.paths.iter().any(|path| watched.contains(path))

@@ -1,5 +1,6 @@
 //! A best-effort wake-up from committed attention. The journal stays the
 //! source of truth for unread state and is never changed by relay delivery.
+
 use std::{
     collections::HashMap,
     io,
@@ -13,8 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cagents::path_watch::PathWatcher;
 use crossbeam_channel::{Receiver, Sender, after, bounded, never, select_biased};
-use notify::{EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKindMask, RecursiveMode, Watcher};
 use serde::Serialize;
 use ureq::{
     config::Config,
@@ -123,18 +125,14 @@ fn settings_watch_root(path: &Path) -> Option<&Path> {
     path.ancestors().skip(1).find(|path| path.is_dir())
 }
 
-fn watch_settings(
-    path: &Path,
-    wake: &Sender<()>,
-    failed: &Arc<AtomicBool>,
-) -> Option<RecommendedWatcher> {
+fn watch_settings(path: &Path, wake: &Sender<()>, failed: &Arc<AtomicBool>) -> Option<PathWatcher> {
     // Watch the directory because saving settings replaces the file. If the
     // first configuration has not been created, watch its nearest ancestor.
     let root = settings_watch_root(path)?;
     let file = path.to_owned();
     let changed = wake.clone();
     let failed = Arc::clone(failed);
-    let mut watcher = RecommendedWatcher::new(
+    let mut watcher = PathWatcher::new(
         move |event: notify::Result<notify::Event>| {
             if event.is_err() {
                 failed.store(true, Ordering::Release);

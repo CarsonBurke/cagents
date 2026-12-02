@@ -99,6 +99,8 @@ pub mod location;
 pub mod mobile;
 pub mod model;
 pub mod notifications;
+#[doc(hidden)]
+pub mod path_watch;
 pub mod performance;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod persistence;
