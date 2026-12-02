@@ -11,9 +11,11 @@
 //!
 //! There is one tip surface at a time. The window's popup surfaces form one
 //! chain, from the window, and a popup asked for from the window closes the
-//! others: while a chrome popup ([`super::chrome_popup`]) or a page's menu
-//! ([`super::browser_menu`]) is shown, tips are drawn in the window, as they
-//! were, and one shown is taken down.
+//! others: while any other surface is open, or a chrome popup
+//! ([`super::chrome_popup`]) or a page's menu ([`super::browser_menu`]) is
+//! asked for, tips are drawn in the window, as they were, and one shown is
+//! taken down. Other surfaces include libcosmic's own, such as a text
+//! field's context menu, which only tell of opening and closing.
 
 use super::*;
 use crate::interaction::{SurfaceTip, TipSide};
@@ -62,7 +64,16 @@ pub(super) struct State {
     /// A tip's surface never opened, so for the rest of the session the
     /// chrome's tips are drawn in the window, as they were.
     in_window: bool,
+    /// The surfaces other than tips' that have opened and not closed.
+    others: HashSet<window::Id>,
+    /// The tips' surfaces asked for last, of which one opening after it was
+    /// taken down, as the shell may still create one it had pending, is
+    /// taken down again rather than counted as another surface.
+    asked: VecDeque<window::Id>,
 }
+
+/// How many of the tips' surfaces asked for are remembered.
+const ASKED: usize = 8;
 
 struct Shown {
     source: TipSource,
@@ -159,6 +170,10 @@ impl Cagents {
         let window_size = iced::Size::new(self.window_width, self.window_height);
         let surface = window::Id::unique();
         let positioner = positioner(&tip, window_size, ui_scale);
+        if self.chrome_tip.asked.len() == ASKED {
+            self.chrome_tip.asked.pop_front();
+        }
+        self.chrome_tip.asked.push_back(surface);
         self.chrome_tip.shown = Some(Shown {
             source,
             tip,
@@ -242,11 +257,13 @@ impl Cagents {
     /// one shown down once it no longer holds.
     ///
     /// A source must be in the window's view, since a host the view stops
-    /// building tells of none, and over a page; and no other popup surface
-    /// may be shown, nor a dialog or the switcher open over the window.
+    /// building tells of none, and a toolbar's page must be in; and no
+    /// other surface may be open or asked for, nor a dialog or the switcher
+    /// open over the window.
     fn chrome_tip_hosts(&self, source: TipSource) -> bool {
         if !super::chrome_popup::surfaces()
             || self.chrome_tip.in_window
+            || !self.chrome_tip.others.is_empty()
             || self.window_layer_open()
             || self.chrome_popup_surface_shown()
             || self.browser_menu_open()
@@ -277,20 +294,31 @@ impl Cagents {
         Task::batch([task, self.destroy_chrome_tip()])
     }
 
-    /// Whether `window` is the tip's surface, which has now opened.
-    pub(super) fn chrome_tip_surface_opened(&mut self, window: window::Id) -> bool {
+    /// Notes that surface `window`, other than the window, has opened or
+    /// resized: if it is a tip's, what becomes of it, and otherwise `None`.
+    pub(super) fn chrome_tip_surface_opened(
+        &mut self,
+        window: window::Id,
+    ) -> Option<Task<Message>> {
         match self.chrome_tip.shown.as_mut() {
             Some(shown) if shown.surface == window => {
                 shown.opened = true;
-                true
+                Some(Task::none())
             }
-            _ => false,
+            _ if self.chrome_tip.asked.contains(&window) => Some(cosmic::surface::surface_task(
+                cosmic::surface::action::destroy_popup(window),
+            )),
+            _ => {
+                self.chrome_tip.others.insert(window);
+                None
+            }
         }
     }
 
     /// Whether `window` was the tip's surface, which the compositor has
     /// closed. The tip shows again the next time its control is rested on.
     pub(super) fn chrome_tip_surface_closed(&mut self, window: window::Id) -> bool {
+        self.chrome_tip.others.remove(&window);
         let closed = self
             .chrome_tip
             .shown
@@ -363,7 +391,7 @@ mod tests {
     /// a page's toolbar only once its page is in, and no chrome while
     /// another popup surface is shown, which a tip's would close.
     #[test]
-    fn tips_are_hosted_only_over_a_page_with_no_other_popup_shown() {
+    fn tips_are_hosted_with_no_other_popup_shown_and_a_toolbar_once_its_page_is_in() {
         let _surfaces = super::super::chrome_popup::tests::WithSurfaces::on();
         let (mut app, card) = super::super::browser_menu::tests::app_with_page();
         let toolbar = TipSource::Toolbar(card);
@@ -394,5 +422,29 @@ mod tests {
         drop(app.open_browser_menu(card, super::super::browser_menu::tests::menu()));
         drop(app.reconcile_chrome_tip(Task::none()));
         assert!(app.chrome_tip.shown.is_none());
+    }
+
+    /// Another surface open, such as a text field's own context menu, keeps
+    /// tips in the window until it closes; a tip's surface opening after it
+    /// was taken down is taken down again, and isn't counted as another.
+    #[test]
+    fn tips_are_drawn_in_the_window_while_another_surface_is_open() {
+        let _surfaces = super::super::chrome_popup::tests::WithSurfaces::on();
+        let (mut app, _) = super::super::browser_menu::tests::app_with_page();
+        let menu = window::Id::unique();
+        assert!(app.chrome_tip_surface_opened(menu).is_none());
+        assert!(!app.chrome_tip_hosts(TipSource::TitleBar));
+        assert!(!app.chrome_tip_surface_closed(menu));
+        assert!(app.chrome_tip_hosts(TipSource::TitleBar));
+
+        let tip = tip(
+            TipSide::Below,
+            iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(32.0, 32.0)),
+        );
+        drop(app.update_chrome_tip(Action::Shown(TipSource::TitleBar, Some(Box::new(tip)))));
+        let surface = app.chrome_tip.shown.as_ref().unwrap().surface;
+        drop(app.update_chrome_tip(Action::Shown(TipSource::TitleBar, None)));
+        assert!(app.chrome_tip_surface_opened(surface).is_some());
+        assert!(app.chrome_tip_hosts(TipSource::TitleBar));
     }
 }

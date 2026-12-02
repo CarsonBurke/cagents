@@ -20338,8 +20338,8 @@ impl Cagents {
                 // Closing a popup must not begin main-window shutdown.
                 if self.core.main_window_id() != Some(window) {
                     #[cfg(feature = "integrated-browser")]
-                    if !self.browser_menu_surface_closed(window)
-                        && !self.chrome_tip_surface_closed(window)
+                    if !self.chrome_tip_surface_closed(window)
+                        && !self.browser_menu_surface_closed(window)
                     {
                         return self.chrome_popup_surface_closed(window);
                     }
@@ -20771,11 +20771,9 @@ impl Cagents {
                 // the workspace switcher, in the popup's few hundred pixels.
                 if self.core.main_window_id() != Some(window) {
                     #[cfg(feature = "integrated-browser")]
-                    return if self.chrome_tip_surface_opened(window) {
-                        Task::none()
-                    } else {
-                        self.chrome_popup_surface_opened(window)
-                    };
+                    return self
+                        .chrome_tip_surface_opened(window)
+                        .unwrap_or_else(|| self.chrome_popup_surface_opened(window));
                     #[cfg(not(feature = "integrated-browser"))]
                     return Task::none();
                 }
