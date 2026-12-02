@@ -72,6 +72,16 @@ pub fn selected_home(arguments: &[String]) -> Result<Option<&Path>, &'static str
     Ok(selected)
 }
 
+/// Read a terminal or native recipe if it runs the Antigravity executable.
+#[cfg(feature = "host")]
+pub fn launch_home(recipe: &crate::model::LaunchRecipe) -> Result<Option<&Path>, &'static str> {
+    if Provider::from_program(&recipe.program) == Some(Provider::Antigravity) {
+        selected_home(&recipe.arguments)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Replace all account-home options without affecting other options or their
 /// operands. The canonical spelling works for both ACP and the top-level CLI.
 pub fn bind_home(arguments: &mut Vec<String>, home: Option<&Path>) -> Result<(), &'static str> {

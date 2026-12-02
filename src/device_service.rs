@@ -1347,6 +1347,36 @@ mod tests {
         assert_eq!(saved.label(&system), Some("Work"));
     }
     #[test]
+    fn remote_antigravity_preferences_cannot_redirect_a_home() {
+        use crate::account::{Account, registry::Store};
+        use crate::agent::Provider;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::at(directory.path());
+        let provider = Provider::Antigravity;
+        let key = uuid::Uuid::new_v4();
+        let home = directory.path().join("linked");
+        let account = Account::linked(provider, key, home.clone());
+        let (current, _) = store
+            .update(|registry| registry.link(provider, key, home, None, None, 0))
+            .unwrap();
+        let mut next = current.clone();
+        next.set_label(&account, Some("Work".into()));
+        let Reply::AccountRegistry(saved) =
+            update_accounts_in(&store, current.revision(), next).unwrap()
+        else {
+            panic!("expected the updated account registry");
+        };
+        let current: crate::account::registry::Registry =
+            serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(current.label(&account), Some("Work"));
+        let mut forged = saved;
+        forged["antigravity_account"][0]["linked_home"] = serde_json::json!("/other/home");
+        let forged = serde_json::from_value(forged).unwrap();
+        assert!(update_accounts_in(&store, current.revision(), forged).is_err());
+    }
+
+    #[test]
     fn image_asset_operation_reads_backend_receipts_and_refuses_foreign_or_missing_identity() {
         crate::chat::attachment_assets::with_test_image(|backend| {
             let reference = backend.reference.as_ref().unwrap();
@@ -3268,10 +3298,13 @@ fn update_accounts_in(
             for key in ["defaults", "project_defaults", "system_labels", "archived"] {
                 document.remove(key);
             }
-            if let Some(accounts) = document
-                .get_mut("account")
-                .and_then(|accounts| accounts.as_array_mut())
-            {
+            for table in ["account", "antigravity_account"] {
+                let Some(accounts) = document
+                    .get_mut(table)
+                    .and_then(serde_json::Value::as_array_mut)
+                else {
+                    continue;
+                };
                 for account in accounts {
                     if let Some(account) = account.as_object_mut() {
                         for key in ["label", "email", "organization"] {

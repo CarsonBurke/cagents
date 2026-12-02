@@ -33,7 +33,8 @@ word:
               to finish (FAKE_ACP_BACKGROUND_SECONDS, default 20); stopping
               the turn fails the command
   subagent    starts a subagent, which asks to run `make check`; refusing
-              it leaves the checks unrun, stopping the turn fails it
+              it leaves the checks unrun, stopping the turn fails it. Add
+              "recorded" for two invocations whose child link is on disk
   garbage     prints a line that is not JSON in the middle of its answer
   files       asks the client to read a file and reports what it was told
   mode        switches its own mode and reports its new config options
@@ -136,6 +137,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -777,7 +779,8 @@ class Agent:
             stop = self.background(session)
         elif "subagent" in words:
             stop = self.subagent(session, parallel="parallel" in words,
-                                 late_identity="late" in words)
+                                 late_identity="late" in words,
+                                 recorded_identity="recorded" in words and SHAPE == "agy")
         elif "garbage" in words:
             self.say(session, "Before the stray line. ")
             noise("fake-acp-agent: a diagnostic line that is not JSON")
@@ -1188,15 +1191,20 @@ class Agent:
         self.say(session, "The build finished.")
         return "end_turn"
 
-    def subagent(self, session, parallel, late_identity):
+    def subagent(self, session, parallel, late_identity, recorded_identity):
         """Antigravity 1.5.17 completes the invocation when the child starts.
         Only steps needing approval reach the parent, with a child session
         prefix on the tool call ID. Loading replays only the invocations."""
-        if parallel or late_identity:
+        two_agents = parallel or late_identity or recorded_identity
+        if two_agents:
             self.invoke_subagent(session, "Diff Reviewer", "Review the changes and report.")
-        self.invoke_subagent(session, "Release Checker",
-                             "Run `make check` in the project and report whether it passes.")
-        self.say(session, "I asked two subagents to work." if parallel or late_identity else
+        task = ("Check whether the release is ready." if recorded_identity else
+                "Run `make check` in the project and report whether it passes.")
+        invoke = self.invoke_subagent(session, "Release Checker", task)
+        child = str(uuid.uuid4())
+        if recorded_identity:
+            self.record_subagent(session, child, invoke)
+        self.say(session, "I asked two subagents to work." if two_agents else
                  "I asked a subagent to run the checks. Waiting for its report.")
         self.usage(session)
         if parallel:
@@ -1204,7 +1212,7 @@ class Agent:
             if review == "cancelled":
                 return review
         checks = self.subagent_command(session, "make check", "All 214 checks passed.\n",
-                                       sparse=late_identity)
+                                       sparse=late_identity, child=child)
         if checks == "cancelled":
             return checks
         if checks == "allowed":
@@ -1222,9 +1230,49 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", **invoke, "status": "in_progress"},
                        record=False)
         session.update({"sessionUpdate": "tool_call", **invoke, "status": "completed"})
+        return invoke["toolCallId"]
 
-    def subagent_command(self, session, line, output, sparse=False):
-        command = {"toolCallId": f"{uuid.uuid4()}:call_{str(uuid.uuid4().int)[:19]}",
+    def record_subagent(self, session, child, call):
+        """Write agy 1.5.22's child snapshot and generic invocation result."""
+        def varint(value):
+            if value < 128:
+                return bytes([value])
+            return bytes([(value & 127) | 128]) + varint(value >> 7)
+
+        def field(number, value):
+            return varint((number << 3) | 2) + varint(len(value)) + value
+
+        root = require_fixture_home("Antigravity data", Path.home() / ".gemini" / APP_DATA)
+        # Use a separate step each time the fixture runs in this session.
+        conversations = root / "conversations"
+        conversations.mkdir(parents=True, exist_ok=True)
+        metadata = field(4, field(1, call.encode()) + field(2, b"invoke_subagent"))
+        title = field(9, field(1, b"Started ")) + field(9, field(5, field(1, child.encode())))
+        payload = field(5, metadata) + field(140, field(2, field(3, title)))
+        path = conversations / f"{session.id}.db"
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            require_fixture_write_target("Antigravity database", f"{path}{suffix}")
+        db = sqlite3.connect(path)
+        try:
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, "
+                           "step_type INTEGER, step_format INTEGER, step_payload BLOB)")
+                idx = db.execute(
+                    "INSERT INTO steps (step_type, step_format, step_payload) VALUES (132, 0, ?)",
+                    (payload,),
+                ).lastrowid
+        finally:
+            db.close()
+        subagents = root / "brain" / session.id / ".system_generated" / "subagents"
+        with open_fixture_write("Antigravity child", subagents / f"{child}.json", "w") as record:
+            json.dump({
+                "conversationId": child, "spawnStepIndex": idx, "state": "ALIVE",
+                "subagentDescriptor": {"role": "Release Checker", "typeName": "self"},
+                "workspaceUris": [],
+            }, record)
+
+    def subagent_command(self, session, line, output, sparse=False, child=None):
+        command = {"toolCallId": f"{child or uuid.uuid4()}:call_{str(uuid.uuid4().int)[:19]}",
                    "name": "run_command", "kind": "execute", "title": line,
                    "rawInput": {"CommandLine": line, "Cwd": session.cwd,
                                 "WaitMsBeforeAsync": 5000}}

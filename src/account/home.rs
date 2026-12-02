@@ -1,8 +1,8 @@
 //! The directories managed accounts keep their logins in.
 //!
 //! A managed account is a provider CLI pointed at a home cagents created for
-//! it, `<data dir>/accounts/<provider>/<key>`, through the CLI's own variable
-//! (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`). The CLI owns everything inside: its
+//! it, `<data dir>/accounts/<provider>/<key>`, through the CLI's home selector
+//! (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or Antigravity's `--gemini_dir`). The CLI owns everything inside: its
 //! login, its history, its caches. cagents creates the directory, links the
 //! reader's own instructions and extensions into it, and preserves it when
 //! a pending sign-in is abandoned. Managed account deletion is unsupported.
@@ -268,7 +268,7 @@ impl Homes {
         registry: &super::registry::Registry,
     ) -> Vec<(Provider, Uuid, Option<std::time::SystemTime>)> {
         let mut found = Vec::new();
-        for provider in super::Account::PROVIDERS {
+        for provider in super::Account::ISOLATED_PROVIDERS {
             let directory = self.provider_directory(provider);
             if crate::secure_file::reject_symlink_components(&directory).is_err()
                 || crate::secure_file::validate_owned_directory(&directory).is_err()
@@ -436,7 +436,7 @@ impl Homes {
     // from discovery, sign-in cleanup, or any product lifecycle request.
     #[cfg(any(test, feature = "test-support"))]
     pub fn finish_removals(&self) {
-        for provider in super::Account::PROVIDERS {
+        for provider in super::Account::ISOLATED_PROVIDERS {
             let directory = self.provider_directory(provider);
             if crate::secure_file::reject_symlink_components(&directory).is_err()
                 || crate::secure_file::validate_owned_directory(&directory).is_err()

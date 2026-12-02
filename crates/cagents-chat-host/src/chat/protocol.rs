@@ -12,6 +12,7 @@ pub mod codex;
 mod elicitation;
 mod image_references;
 pub mod omp;
+mod protobuf;
 mod saved;
 mod terminal_output;
 
@@ -190,7 +191,7 @@ impl PreparedClaudeLaunch {
 
     pub(crate) fn authorize_spawn(
         &self,
-        environment: &BTreeMap<String, String>,
+        spec: &ProcessSpec,
     ) -> Result<
         Option<crate::account::registry::LaunchAccountLease>,
         crate::account::registry::LaunchAccountError,
@@ -199,13 +200,13 @@ impl PreparedClaudeLaunch {
             .into_iter()
             .filter_map(crate::account::home_variable)
             .filter_map(|name| {
-                environment
+                spec.environment
                     .get(name)
                     .map(|value| (name.to_owned(), value.clone()))
             })
             .collect();
         self.restore_selector(&mut selectors);
-        crate::account::registry::authorize_spawn(&selectors, None)
+        crate::account::registry::authorize_spawn(&selectors, None, &spec.program, &spec.arguments)
     }
 
     fn verify(

@@ -706,6 +706,7 @@ fn finish_windows(
     receipt?;
 
     guard.set_restore_policy(handoff.restore_policy);
+    windows::restore_displays(&mut guard, state, job, &handoff.windows)?;
     let ui = layout.version_root.join("bin/cagents-ui");
     let launched = guard.relaunch_missing_window_outcomes(&handoff.windows, &ui);
     // The previous worker or an ordinary launch may already have taken

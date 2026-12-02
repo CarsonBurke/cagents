@@ -164,11 +164,27 @@ the same files and launchers as the script installer, so the download can be
 deleted after installation. Later updates are available inside cagents.
 
 Opening an older or equal AppImage opens your installed app. A newer AppImage
-opens the installed app and stages the files for the usual update review.
+opens the installed app and stages the files if it supports staged update review.
+For an installation without that support, follow the
+[cold installation steps](#cold-installation-for-older-linux-installs).
 
 The AppImage uses the static type-2 runtime with FUSE 3. If FUSE is unavailable,
 mark the file executable and run it with `--appimage-extract-and-run`. That
 opens the same installer after extracting the files to a temporary directory.
+
+### Cold installation for older Linux installs
+
+Save your work, finish or close every hosted session, and quit all cagents
+windows. Use the installed build's CLI to stop the daemon and check its status.
+
+```sh
+cagents daemon stop --require-empty
+cagents daemon status
+```
+
+Once the status reports that the daemon is stopped, use the
+[verified installer](#install-with-the-verified-installer) for the release you
+downloaded. Run the installer without `--restart-daemon`, then reopen cagents.
 
 ## Debian packages
 

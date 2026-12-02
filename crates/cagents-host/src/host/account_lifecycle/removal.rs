@@ -164,6 +164,7 @@ fn ensure_no_detached_holders(
             .as_ref()
             .unwrap_or(&recovery.source.launch);
         let environment = recovery.execution_environment.as_ref();
+        super::ensure_antigravity_launch(host, recipe)?;
         super::ensure_credential_roots(
             host,
             &recipe.working_directory,
@@ -190,6 +191,11 @@ fn uses_home(kind: &CardKind, home: &Home) -> Result<bool, ProtocolError> {
         providers: &[Provider],
         home: &Home,
     ) -> Result<bool, ProtocolError> {
+        if let Some(path) = crate::agent::antigravity::launch_home(recipe).map_err(refusal)?
+            && home.overlaps(&Home::capture(path.to_path_buf()).map_err(refusal)?)
+        {
+            return Ok(true);
+        }
         for provider in providers {
             let Some(variable) = crate::account::home_variable(*provider) else {
                 continue;

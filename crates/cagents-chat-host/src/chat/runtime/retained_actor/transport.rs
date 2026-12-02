@@ -2943,7 +2943,36 @@ impl RemoteActor {
     }
 
     pub fn commit_installation(&self) -> Result<(), String> {
-        self.call::<()>("commit", Value::Null)?;
+        let continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+        match self.answer::<()>("commit", Value::Null) {
+            Ok(answer) => answer?,
+            Err(error) => {
+                let starting = self
+                    .0
+                    .startup
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some();
+                // A fresh helper can commit after its caller's socket deadline.
+                // Its startup stream stays open until this attachment proves
+                // installation. An already installed helper could report that
+                // state without applying this attachment's commit.
+                if !starting
+                    || chat::failure::actor_transport::timed_out(&error).is_none()
+                    || !self
+                        .call::<Option<Resident>>("state", json!([0]))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|state| {
+                            state.installed
+                                && state.close.actor_id == self.0.identity.instance
+                                && state.native_continuity == continuity
+                        })
+                {
+                    return Err(error);
+                }
+            }
+        }
         // Use the same publication fence as the observer. No local revision
         // is invented: the next authentic helper publication owns its clocks.
         {
@@ -2952,8 +2981,7 @@ impl RemoteActor {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             let state = Arc::make_mut(&mut state);
             state.installed = true;
-            state.native_continuity =
-                chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+            state.native_continuity = continuity;
         }
         self.0
             .startup

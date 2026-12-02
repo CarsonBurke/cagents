@@ -35,7 +35,9 @@ const FILE_NAME: &str = "accounts.toml";
 const LOCK_NAME: &str = "accounts.toml.lock";
 const VERSION_WITHOUT_SIGN_OUT: u32 = 5;
 // Older writers would discard pending and confirmed sign-out records.
-const VERSION: u32 = 6;
+const VERSION_WITH_SIGN_OUT: u32 = 6;
+// Older writers cannot preserve the separate Antigravity records.
+const VERSION: u32 = 7;
 /// A registry larger than this is not one cagents wrote.
 const MAX_BYTES: u64 = 256 * 1024;
 
@@ -178,8 +180,8 @@ pub struct Registry {
     /// Names the reader gave the system accounts, by provider executable.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     system_labels: BTreeMap<String, String>,
-    #[serde(default, rename = "account", skip_serializing_if = "Vec::is_empty")]
-    accounts: Vec<Registered>,
+    #[serde(flatten)]
+    records: RegistryRecords,
     /// Hidden homes remain registered and keep their provider files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     archived: Vec<Uuid>,
@@ -190,14 +192,88 @@ pub struct Registry {
     /// archives continue to use their original login for saved sessions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     signed_out: Vec<Uuid>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pending: Vec<Pending>,
     /// Managed homes whose sign-in was given up - it duplicated an account
     /// already listed, or was cancelled - and whose files are kept. They are
     /// not accounts, so restoring the rows a lost list no longer names
     /// leaves them alone even when they hold a working login.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     released: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RegistryRecordsDocument", into = "RegistryRecordsDocument")]
+struct RegistryRecords {
+    accounts: Vec<Registered>,
+    pending: Vec<Pending>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct RegistryRecordsDocument {
+    #[serde(rename = "account", skip_serializing_if = "Vec::is_empty")]
+    accounts: Vec<Registered>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<Pending>,
+    #[serde(rename = "antigravity_account", skip_serializing_if = "Vec::is_empty")]
+    antigravity_accounts: Vec<IndexedRecord<Registered>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    antigravity_pending: Vec<IndexedRecord<Pending>>,
+}
+
+/// Keep Antigravity rows out of the tables consumed by older readers, while
+/// retaining their original position when a current reader joins the tables.
+#[derive(Serialize, Deserialize)]
+struct IndexedRecord<T> {
+    position: usize,
+    #[serde(flatten)]
+    record: T,
+}
+
+fn restore_order<T>(mut records: Vec<T>, separate: Vec<IndexedRecord<T>>) -> Vec<T> {
+    for IndexedRecord { position, record } in separate {
+        records.insert(position.min(records.len()), record);
+    }
+    records
+}
+
+fn separate_antigravity<T>(
+    records: Vec<T>,
+    provider: impl Fn(&T) -> Provider,
+) -> (Vec<T>, Vec<IndexedRecord<T>>) {
+    let mut legacy = Vec::new();
+    let mut antigravity = Vec::new();
+    for (position, record) in records.into_iter().enumerate() {
+        if provider(&record) == Provider::Antigravity {
+            antigravity.push(IndexedRecord { position, record });
+        } else {
+            legacy.push(record);
+        }
+    }
+    (legacy, antigravity)
+}
+
+impl From<RegistryRecordsDocument> for RegistryRecords {
+    fn from(document: RegistryRecordsDocument) -> Self {
+        Self {
+            accounts: restore_order(document.accounts, document.antigravity_accounts),
+            pending: restore_order(document.pending, document.antigravity_pending),
+        }
+    }
+}
+
+impl From<RegistryRecords> for RegistryRecordsDocument {
+    fn from(records: RegistryRecords) -> Self {
+        let (accounts, antigravity_accounts) =
+            separate_antigravity(records.accounts, |account| account.provider);
+        let (pending, antigravity_pending) =
+            separate_antigravity(records.pending, |pending| pending.provider);
+        Self {
+            accounts,
+            pending,
+            antigravity_accounts,
+            antigravity_pending,
+        }
+    }
 }
 
 /// When an accounts file was last written, as its modification time says.
@@ -259,13 +335,14 @@ fn project_key(repository: &Path) -> String {
 impl Registry {
     pub fn contains_managed_home(&self, homes: &Homes, provider: Provider, key: Uuid) -> bool {
         let path = homes.path(provider, key);
-        self.accounts.iter().any(|account| {
+        self.records.accounts.iter().any(|account| {
             (account.provider == provider && account.key == key && account.linked_home.is_none())
                 || account
                     .linked_home
                     .as_ref()
                     .is_some_and(|linked| linked == &path)
         }) || self
+            .records
             .pending
             .iter()
             .any(|pending| pending.provider == provider && pending.key == key)
@@ -275,7 +352,7 @@ impl Registry {
     #[cfg(feature = "host")]
     pub fn changed_account_homes(&self, next: &Self, homes: Option<&Homes>) -> Vec<PathBuf> {
         let mut keys = std::collections::BTreeSet::new();
-        for account in self.accounts.iter().chain(&next.accounts) {
+        for account in self.records.accounts.iter().chain(&next.records.accounts) {
             if self.find(account.key) != next.find(account.key)
                 || self.archive_state(account.key) != next.archive_state(account.key)
             {
@@ -296,7 +373,7 @@ impl Registry {
                     .filter_map(|account| account.resolved_home()),
             );
         }
-        for provider in Account::PROVIDERS {
+        for provider in Account::ISOLATED_PROVIDERS {
             let name = provider.executable();
             if self.defaults.get(name) != next.defaults.get(name)
                 || self.system_labels.get(name) != next.system_labels.get(name)
@@ -352,11 +429,14 @@ impl Registry {
     }
 
     pub fn registered(&self) -> &[Registered] {
-        &self.accounts
+        &self.records.accounts
     }
 
     pub fn find(&self, key: Uuid) -> Option<&Registered> {
-        self.accounts.iter().find(|account| account.key == key)
+        self.records
+            .accounts
+            .iter()
+            .find(|account| account.key == key)
     }
 
     /// Every account, system accounts first and then registered ones in the
@@ -395,7 +475,7 @@ impl Registry {
     /// Includes preserved homes for resolving existing session recipes.
     pub fn all_accounts(&self, homes: Option<&Homes>) -> Vec<Account> {
         let mut accounts: Vec<Account> = Account::system_accounts().into();
-        accounts.extend(self.accounts.iter().filter_map(|registered| {
+        accounts.extend(self.records.accounts.iter().filter_map(|registered| {
             if let Some(path) = &registered.linked_home {
                 Some(Account::linked(
                     registered.provider,
@@ -610,7 +690,11 @@ impl Registry {
                 }
             }
             AccountHome::Managed { key, .. } | AccountHome::Linked { key, .. } => {
-                if let Some(managed) = self.accounts.iter_mut().find(|managed| managed.key == *key)
+                if let Some(managed) = self
+                    .records
+                    .accounts
+                    .iter_mut()
+                    .find(|managed| managed.key == *key)
                 {
                     managed.label = label;
                 }
@@ -630,12 +714,13 @@ impl Registry {
         }
         self.abandon(managed.key);
         match self
+            .records
             .accounts
             .iter_mut()
             .find(|existing| existing.key == managed.key)
         {
             Some(existing) => *existing = managed,
-            None => self.accounts.push(managed),
+            None => self.records.accounts.push(managed),
         }
         Ok(())
     }
@@ -655,7 +740,7 @@ impl Registry {
         {
             return Some(Account::system(managed.provider));
         }
-        let existing = self.accounts.iter().find(|existing| {
+        let existing = self.records.accounts.iter().find(|existing| {
             existing.key != managed.key
                 && !self.is_archived(existing.key)
                 && existing.provider == managed.provider
@@ -695,7 +780,7 @@ impl Registry {
         let retained = self.duplicated(&managed, system, Some(homes));
         let key = managed.key;
         self.abandon(key);
-        self.accounts.push(managed);
+        self.records.accounts.push(managed);
         if let Some(retained) = &retained {
             self.archive_duplicate(key, retained);
         }
@@ -757,7 +842,7 @@ impl Registry {
             }
             return Err("That account home is already listed".into());
         }
-        if let Some(existing) = self.accounts.iter().find(|account| {
+        if let Some(existing) = self.records.accounts.iter().find(|account| {
             account.provider == provider
                 && self.is_archived(account.key)
                 && account
@@ -773,7 +858,7 @@ impl Registry {
             self.clear_archive(key);
             return Ok(key);
         }
-        self.accounts.push(Registered {
+        self.records.accounts.push(Registered {
             key,
             provider,
             linked_home: Some(path),
@@ -787,8 +872,14 @@ impl Registry {
 
     /// Records a home created for a sign-in that is about to start.
     pub fn begin(&mut self, provider: Provider, key: Uuid, started_at: u64) {
-        if self.find(key).is_none() && !self.pending.iter().any(|pending| pending.key == key) {
-            self.pending.push(Pending {
+        if self.find(key).is_none()
+            && !self
+                .records
+                .pending
+                .iter()
+                .any(|pending| pending.key == key)
+        {
+            self.records.pending.push(Pending {
                 key,
                 provider,
                 started_at,
@@ -798,12 +889,12 @@ impl Registry {
 
     /// Sign-ins that have not finished, oldest first.
     pub fn pending(&self) -> &[Pending] {
-        &self.pending
+        &self.records.pending
     }
 
     /// Forgets a sign-in whose home is gone.
     pub fn abandon(&mut self, key: Uuid) {
-        self.pending.retain(|pending| pending.key != key);
+        self.records.pending.retain(|pending| pending.key != key);
     }
 
     /// Forgets a sign-in that was given up while its home is kept, and
@@ -815,7 +906,7 @@ impl Registry {
             self.released.push(key);
         }
         self.released.retain(|released| {
-            super::Account::PROVIDERS
+            super::Account::ISOLATED_PROVIDERS
                 .iter()
                 .any(|provider| homes.is_kept(*provider, *released))
         });
@@ -835,7 +926,12 @@ impl Registry {
     /// recorded login is kept for the reader to see. Only an explicit sign-in
     /// to that account changes it (see [`Self::adopt_identity`]).
     pub fn observe_identity(&mut self, key: Uuid, identity: &Identity) -> Observed {
-        let Some(managed) = self.accounts.iter_mut().find(|managed| managed.key == key) else {
+        let Some(managed) = self
+            .records
+            .accounts
+            .iter_mut()
+            .find(|managed| managed.key == key)
+        else {
             return Observed::Unchanged;
         };
         if managed.conflicts_with(identity) {
@@ -857,7 +953,12 @@ impl Registry {
     /// Replaces the login recorded for a managed account with the one the
     /// reader just signed it in to.
     pub fn adopt_identity(&mut self, key: Uuid, identity: &Identity) -> bool {
-        let Some(managed) = self.accounts.iter_mut().find(|managed| managed.key == key) else {
+        let Some(managed) = self
+            .records
+            .accounts
+            .iter_mut()
+            .find(|managed| managed.key == key)
+        else {
             return false;
         };
         if identity.email.is_none() || managed.identity().same_login(identity) {
@@ -871,10 +972,11 @@ impl Registry {
     /// Forgets a managed account, and its place as a default.
     pub fn unregister(&mut self, key: Uuid) -> Option<Registered> {
         let index = self
+            .records
             .accounts
             .iter()
             .position(|managed| managed.key == key)?;
-        let removed = self.accounts.remove(index);
+        let removed = self.records.accounts.remove(index);
         self.clear_archive(key);
         self.clear_routing_choices(key);
         Some(removed)
@@ -963,10 +1065,22 @@ impl Registry {
     }
 
     fn version_for_write(&self) -> u32 {
-        if self.sign_out_pending.is_empty() && self.signed_out.is_empty() {
+        if self
+            .records
+            .accounts
+            .iter()
+            .any(|account| account.provider == Provider::Antigravity)
+            || self
+                .records
+                .pending
+                .iter()
+                .any(|pending| pending.provider == Provider::Antigravity)
+        {
+            VERSION
+        } else if self.sign_out_pending.is_empty() && self.signed_out.is_empty() {
             VERSION_WITHOUT_SIGN_OUT
         } else {
-            VERSION
+            VERSION_WITH_SIGN_OUT
         }
     }
 }
@@ -1103,6 +1217,7 @@ pub fn selection_marker(home_of: impl Fn(&str) -> Option<String>) -> Option<Stri
         .and_then(|store| read(&store.path()).ok())
         .map(|registry| {
             registry
+                .records
                 .accounts
                 .into_iter()
                 .filter_map(|account| account.linked_home)
@@ -1127,8 +1242,31 @@ pub fn selection_marker(home_of: impl Fn(&str) -> Option<String>) -> Option<Stri
 pub fn authorize_spawn(
     environment: &std::collections::BTreeMap<String, String>,
     provider: Option<Provider>,
+    program: &str,
+    arguments: &[String],
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-    authorize_installation(|name| environment.get(name).map(Path::new), provider, None)
+    let agy_home = antigravity_home(
+        provider.or_else(|| Provider::from_program(program)),
+        arguments,
+    )?;
+    authorize_installation(
+        |name| environment.get(name).map(Path::new),
+        provider,
+        None,
+        agy_home,
+    )
+}
+
+fn antigravity_home(
+    provider: Option<Provider>,
+    arguments: &[String],
+) -> Result<Option<&Path>, LaunchAccountError> {
+    if provider != Some(Provider::Antigravity) {
+        return Ok(None);
+    }
+    crate::agent::antigravity::selected_home(arguments).map_err(|error| {
+        LaunchAccountError::Unreadable(io::Error::new(io::ErrorKind::InvalidInput, error))
+    })
 }
 
 /// Commands have already selected their explicit provider home. Inspect only
@@ -1150,6 +1288,19 @@ fn authorize_command_for(
     command: &std::process::Command,
     signing_out: Option<(Provider, Uuid)>,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
+    let mut arguments = Vec::new();
+    let provider = command
+        .get_program()
+        .to_str()
+        .and_then(Provider::from_program);
+    if provider == Some(Provider::Antigravity) {
+        arguments.extend(
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        );
+    }
+    let agy_home = antigravity_home(provider, &arguments)?;
     authorize_installation(
         |name| {
             command
@@ -1160,6 +1311,7 @@ fn authorize_command_for(
         },
         None,
         signing_out,
+        agy_home,
     )
 }
 
@@ -1167,12 +1319,14 @@ fn authorize_installation<'a>(
     home_of: impl Fn(&str) -> Option<&'a Path>,
     provider: Option<Provider>,
     signing_out: Option<(Provider, Uuid)>,
+    agy_home: Option<&Path>,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
     match (Store::installation(), Homes::installation()) {
         (Some(store), Some(homes)) => {
-            store.authorize_environment(&homes, home_of, provider, signing_out)
+            store.authorize_homes(&homes, home_of, provider, signing_out, agy_home)
         }
         _ if signing_out.is_some() => Err(sign_out_not_pending()),
+        _ if agy_home.is_some() => Err(unavailable_antigravity_home()),
         _ => Ok(None),
     }
 }
@@ -1184,6 +1338,13 @@ fn sign_out_not_pending() -> LaunchAccountError {
     ))
 }
 
+fn unavailable_antigravity_home() -> LaunchAccountError {
+    LaunchAccountError::Unreadable(io::Error::new(
+        io::ErrorKind::NotFound,
+        "The selected Antigravity home is unavailable. Restore the account or link the home on this device.",
+    ))
+}
+
 impl Store {
     pub fn authorize_launch(
         &self,
@@ -1191,22 +1352,28 @@ impl Store {
         recipe: &crate::model::LaunchRecipe,
         provider: Option<Provider>,
     ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-        self.authorize_environment(
+        let agy_home = antigravity_home(
+            provider.or_else(|| Provider::from_program(&recipe.program)),
+            &recipe.arguments,
+        )?;
+        self.authorize_homes(
             homes,
             |name| recipe.environment.get(name).map(Path::new),
             provider,
             None,
+            agy_home,
         )
     }
 
-    fn authorize_environment<'a>(
+    fn authorize_homes<'a>(
         &self,
         homes: &Homes,
         home_of: impl Fn(&str) -> Option<&'a Path>,
         provider: Option<Provider>,
         signing_out: Option<(Provider, Uuid)>,
+        agy_home: Option<&Path>,
     ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-        let selected: Vec<_> = Account::PROVIDERS
+        let mut selected: Vec<_> = Account::PROVIDERS
             .into_iter()
             .filter(|candidate| provider.is_none_or(|provider| provider == *candidate))
             .filter_map(|provider| {
@@ -1221,7 +1388,7 @@ impl Store {
         {
             return Err(sign_out_not_pending());
         }
-        if selected.is_empty() {
+        if selected.is_empty() && agy_home.is_none() {
             return Ok(None);
         }
         let lock = homes
@@ -1233,6 +1400,20 @@ impl Store {
                 io::ErrorKind::Unsupported,
                 "the accounts were saved by a newer cagents",
             )));
+        }
+        if let Some(path) = agy_home {
+            crate::secure_file::reject_symlink_components(path)
+                .and_then(|()| crate::secure_file::validate_owned_directory(path))
+                .map_err(LaunchAccountError::Unreadable)?;
+            if let Some(identity @ (Provider::Antigravity, _)) = homes.managed_identity(path) {
+                selected.push(identity);
+            } else if !registry.registered().iter().any(|entry| {
+                entry.provider == Provider::Antigravity
+                    && entry.linked_home.as_deref() == Some(path)
+                    && !registry.is_archived(entry.key)
+            }) {
+                return Err(unavailable_antigravity_home());
+            }
         }
         for (provider, key) in selected {
             let archive = registry.archive_state(key);
@@ -1425,7 +1606,7 @@ impl Store {
                 }) {
                     return Ok(Ok(()));
                 }
-                if !registry.pending.iter().any(|pending| {
+                if !registry.records.pending.iter().any(|pending| {
                     pending.key == account.key && pending.provider == account.provider
                 }) {
                     return Err(io::Error::new(
@@ -1618,7 +1799,7 @@ impl Store {
             if registry.find(key).is_some() {
                 continue;
             }
-            for provider in Account::PROVIDERS {
+            for provider in Account::ISOLATED_PROVIDERS {
                 if !homes.is_released(provider, key)
                     && homes.is_unregistered(&registry, provider, key)
                     && let Err(error) = homes.mark_released(provider, key)
@@ -1777,7 +1958,7 @@ mod provider_name {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Provider, D::Error> {
         let name = String::deserialize(deserializer)?;
-        super::super::Account::PROVIDERS
+        super::super::Account::ISOLATED_PROVIDERS
             .into_iter()
             .find(|provider| provider.executable() == name)
             .ok_or_else(|| D::Error::custom(format!("unknown account provider {name:?}")))
@@ -1789,6 +1970,114 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn antigravity_records_round_trip_without_entering_older_provider_tables() {
+        #[derive(Deserialize)]
+        struct OlderDocument {
+            version: u32,
+            account: Vec<OlderAccount>,
+        }
+
+        #[derive(Deserialize)]
+        struct OlderAccount {
+            provider: OlderProvider,
+        }
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum OlderProvider {
+            Claude,
+            Codex,
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("registry"));
+        let (registry, ()) = store
+            .update(|registry| {
+                registry
+                    .register(managed(Provider::Antigravity, "agy@fixture.invalid"), &[])
+                    .unwrap();
+                registry
+                    .register(managed(Provider::Codex, "codex@fixture.invalid"), &[])
+                    .unwrap();
+                registry.begin(Provider::Antigravity, Uuid::new_v4(), 1);
+                registry.begin(Provider::Codex, Uuid::new_v4(), 2);
+            })
+            .unwrap();
+        let document = fs::read_to_string(store.path()).unwrap();
+        let older: OlderDocument = toml::from_str(&document).unwrap();
+        assert!(older.version > VERSION_WITH_SIGN_OUT);
+        assert_eq!(older.account.len(), 1);
+        assert_eq!(older.account[0].provider, OlderProvider::Codex);
+        assert_eq!(store.load().unwrap(), registry);
+
+        let wire = serde_json::to_string(&registry).unwrap();
+        let older: OlderDocument = serde_json::from_str(&wire).unwrap();
+        assert_eq!(older.account.len(), 1);
+        assert_eq!(serde_json::from_str::<Registry>(&wire).unwrap(), registry);
+    }
+
+    #[test]
+    fn antigravity_launch_admission_tracks_the_selected_home() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let store = Store::at(root.join("registry"));
+        let homes = Homes::at(root.join("accounts"));
+        let provider = Provider::Antigravity;
+        let (key, managed) = homes.create(provider, None).unwrap();
+        let system = root.join(".gemini");
+        let linked = root.join("linked");
+        fs::create_dir(&system).unwrap();
+        fs::create_dir(&linked).unwrap();
+        let authorize = |path: Option<&Path>| {
+            let mut recipe = crate::model::LaunchRecipe {
+                program: "agy".into(),
+                arguments: vec![],
+                working_directory: root.clone(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            };
+            crate::agent::antigravity::bind_home(&mut recipe.arguments, path).unwrap();
+            store.authorize_launch(&homes, &recipe, Some(provider))
+        };
+        assert!(authorize(None).unwrap().is_none());
+        assert!(authorize(Some(&managed)).is_err());
+        let linked_key = Uuid::new_v4();
+        store
+            .update(|registry| {
+                registry.begin(provider, key, 1);
+                assert!(
+                    registry
+                        .link(
+                            provider,
+                            Uuid::new_v4(),
+                            system.clone(),
+                            Some(&system),
+                            None,
+                            2
+                        )
+                        .is_err()
+                );
+                registry
+                    .link(provider, linked_key, linked.clone(), Some(&system), None, 2)
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(store.load().unwrap().pending()[0].provider, provider);
+        assert!(authorize(Some(&managed)).unwrap().is_some());
+        assert!(authorize(Some(&linked)).unwrap().is_some());
+        assert!(authorize(Some(&system)).is_err());
+        store
+            .update(|registry| {
+                registry.unregister(linked_key);
+                registry.release(key, &homes);
+            })
+            .unwrap();
+        assert!(authorize(Some(&managed)).is_err());
+        assert!(authorize(Some(&linked)).is_err());
+        assert!(managed.is_dir() && linked.is_dir());
+    }
 
     #[test]
     fn ordinary_account_writes_remain_readable_by_v024() {
@@ -1873,11 +2162,12 @@ mod tests {
         let key = Uuid::new_v4();
         let home = homes.path(provider, key);
         let authorize = |signing_out| {
-            store.authorize_environment(
+            store.authorize_homes(
                 &homes,
                 |name| (name == "CODEX_HOME").then_some(home.as_path()),
                 None,
                 signing_out,
+                None,
             )
         };
         let identity = Some((provider, key));
@@ -1903,11 +2193,12 @@ mod tests {
         assert!(authorize(Some((provider, Uuid::new_v4()))).is_err());
         assert!(
             store
-                .authorize_environment(
+                .authorize_homes(
                     &homes,
                     |name| (name == "CLAUDE_CONFIG_DIR").then_some(home.as_path()),
                     None,
-                    identity
+                    identity,
+                    None,
                 )
                 .is_err()
         );
@@ -2140,10 +2431,10 @@ mod tests {
                 registry.begin(Provider::Claude, homes_created[0].0, 1);
                 let mut account = managed(Provider::Claude, "registered@example.com");
                 account.key = homes_created[1].0;
-                registry.accounts.push(account);
+                registry.records.accounts.push(account);
                 let mut linked = managed(Provider::Claude, "linked@example.com");
                 linked.linked_home = Some(homes_created[2].1.clone());
-                registry.accounts.push(linked);
+                registry.records.accounts.push(linked);
             })
             .unwrap();
         store.load_and_sweep(&homes).unwrap();
@@ -2436,9 +2727,9 @@ mod tests {
         let managed_key = Uuid::new_v4();
         let managed_home = homes.path(Provider::Codex, managed_key);
         fs::create_dir_all(&managed_home).unwrap();
-        registry.accounts[0].linked_home = Some(managed_home.clone());
+        registry.records.accounts[0].linked_home = Some(managed_home.clone());
         let selected = managed_home.canonicalize().unwrap();
-        registry.accounts.push(Registered {
+        registry.records.accounts.push(Registered {
             key: managed_key,
             provider: Provider::Codex,
             linked_home: None,
@@ -2468,9 +2759,9 @@ mod tests {
         {
             registry = original.clone();
             let duplicate_key = Uuid::new_v4();
-            let mut duplicate = registry.accounts[0].clone();
+            let mut duplicate = registry.records.accounts[0].clone();
             duplicate.key = duplicate_key;
-            registry.accounts.push(duplicate);
+            registry.records.accounts.push(duplicate);
             if first_archived {
                 registry.archived.push(key);
             }
@@ -2576,11 +2867,12 @@ mod tests {
         assert_eq!(fs::read_to_string(&history).unwrap(), "saved conversation");
         assert!(
             store
-                .authorize_environment(
+                .authorize_homes(
                     &homes,
                     |name| (name == "CLAUDE_CONFIG_DIR").then_some(home.as_path()),
                     Some(Provider::Claude),
-                    None
+                    None,
+                    None,
                 )
                 .unwrap()
                 .is_some()
@@ -3274,12 +3566,13 @@ mod tests {
         let (registry, ()) = store
             .update(|registry| {
                 registry
+                    .records
                     .accounts
                     .push(restorable(registered, "a@example.com"));
                 registry.begin(Provider::Codex, pending, 1);
                 let mut link = managed(Provider::Claude, "linked@example.com");
                 link.linked_home = Some(linked_path.clone());
-                registry.accounts.push(link);
+                registry.records.accounts.push(link);
             })
             .unwrap();
         let _ = linked;
@@ -3351,6 +3644,7 @@ mod tests {
         store
             .update(|registry| {
                 registry
+                    .records
                     .accounts
                     .push(restorable(key, "window@example.com"))
             })

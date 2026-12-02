@@ -2936,7 +2936,7 @@ fn spawn_provider(
         .as_ref()
         .and_then(|context| context.prepared_account())
     {
-        Some(prepared) => prepared.authorize_spawn(&spec.environment),
+        Some(prepared) => prepared.authorize_spawn(spec),
         None => crate::account::registry::authorize_command(&process),
     }
     .map_err(|error| error.to_string())?;

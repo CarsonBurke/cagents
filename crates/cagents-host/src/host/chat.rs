@@ -529,9 +529,14 @@ fn launch_account_error(failure: crate::account::registry::LaunchAccountError) -
     )
 }
 fn check_launch_account(launch: &chat::Launch) -> Result<(), ProtocolError> {
-    crate::account::registry::authorize_spawn(&launch.recipe.environment, Some(launch.provider))
-        .map(drop)
-        .map_err(launch_account_error)
+    crate::account::registry::authorize_spawn(
+        &launch.recipe.environment,
+        Some(launch.provider),
+        &launch.recipe.program,
+        &launch.recipe.arguments,
+    )
+    .map(drop)
+    .map_err(launch_account_error)
 }
 
 fn attached(state: &HostState, client: ClientId, id: TerminalId) -> Result<&Record, ProtocolError> {
@@ -2683,6 +2688,7 @@ fn start_publishing(
         .map(|pane| pane_start::Reservation::new(host, pane, &session))
         .transpose()?;
     let reservation_id = session.id;
+    super::account_lifecycle::ensure_antigravity_launch(host, &session.launch.recipe)?;
     super::account_lifecycle::ensure_launch(
         host,
         &session.launch.recipe.working_directory,
@@ -3598,8 +3604,13 @@ fn start_publishing(
             chat::protocol::TransportSpec::History
                 | chat::protocol::TransportSpec::UnixWebSocket { .. }
         ) {
-            let _account = crate::account::registry::authorize_spawn(&recovery_environment, None)
-                .map_err(launch_account_error)?;
+            let _account = crate::account::registry::authorize_spawn(
+                &recovery_environment,
+                None,
+                &spec.program,
+                &spec.arguments,
+            )
+            .map_err(launch_account_error)?;
             crate::agent_execution::bundled::install(
                 Some(session.launch.provider),
                 &spec.environment,
