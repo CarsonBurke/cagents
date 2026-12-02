@@ -1689,7 +1689,13 @@ fn check_exiting_listed_chat(has_remaining: bool) {
     );
     confirmation::decide_at(path, &renewed.id, &confirmation.nonce, UpdateChoice::Cancel).unwrap();
     let (result, source) = finish(worker);
-    assert!(matches!(result, Err(UpdateError::Cancelled)));
+    match remaining {
+        Some(_) => assert!(
+            matches!(&result, Err(UpdateError::Refused(refusal)) if !refusal.expired),
+            "{result:?}"
+        ),
+        None => assert!(matches!(result, Err(UpdateError::Cancelled)), "{result:?}"),
+    }
     assert!(!interrupted_anything(&source.events));
     assert_no_destructive_actions(&source);
 }
