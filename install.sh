@@ -55,16 +55,29 @@ installer_tool() (
     exec "$@"
 )
 installer_start_candidate() (
-    export CAGENTS_INSTALL_CANDIDATE_DAEMON="$NEW_VERSION_DIR/bin/cagentsd"
     if [ "$#" -gt 0 ]; then
-        exec "$1" daemon start
+        start_cli=$1
+    elif [ "${CAGENTS_UPDATE_RECOVERY_FD:-}" = 193 ] \
+        || [ "${CAGENTS_DAEMON_LEASE_FD:-}" = 3 ]; then
+        # Only the extracted target may receive the release worker's handoff.
+        start_cli=$NEW_VERSION_DIR/bin/cagents
+    else
+        start_cli=$PREFIX/current/bin/cagents
     fi
-    if [ "${CAGENTS_UPDATE_RECOVERY_FD:-}" = 193 ]; then
-        # current could have changed independently to an older CLI that cannot
-        # seal this bundle. Only the extracted target may validate/forward it.
-        exec "$NEW_VERSION_DIR/bin/cagents" daemon start
+    # Probe and execute the same CLI. A saved installer can start an older
+    # release whose CLI and daemon do not strip this marker from child jobs.
+    start_cli=$(installer_tool readlink -f -- "$start_cli") || exit 1
+    [ "$start_cli" -ef "$NEW_VERSION_DIR/bin/cagents" ] \
+        || fail 'the selected version changed before candidate startup'
+    if [ "${CAGENTS_DAEMON_LEASE_FD:-}" != 3 ]; then
+        start_help=$(installer_tool "$start_cli" daemon start --help 2>/dev/null) \
+            || fail 'cannot check whether the candidate supports managed startup'
+        case "$start_help" in
+            *'Installer handoff: CAGENTS_INSTALL_CANDIDATE_DAEMON'*)
+                export CAGENTS_INSTALL_CANDIDATE_DAEMON="$NEW_VERSION_DIR/bin/cagentsd" ;;
+        esac
     fi
-    exec "$PREFIX/current/bin/cagents" daemon start
+    exec "$start_cli" daemon start
 )
 if [ "${CAGENTS_DAEMON_LEASE_FD:-}" = 3 ] \
     || [ "${CAGENTS_UPDATE_RECOVERY_FD:-}" = 193 ]; then

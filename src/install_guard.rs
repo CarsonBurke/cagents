@@ -47,6 +47,9 @@ const RESULT_FD_ENV: &str = "CAGENTS_INSTALL_RESULT_FD";
 const OWNER_CLI_ENV: &str = "CAGENTS_INSTALL_OWNER_CLI";
 /// Names the Linux daemon the installer is starting while it holds the launch fence.
 pub const INSTALL_CANDIDATE_DAEMON_ENV: &str = "CAGENTS_INSTALL_CANDIDATE_DAEMON";
+#[cfg(target_os = "linux")]
+pub(crate) const INSTALL_CANDIDATE_DAEMON_HELP: &str =
+    "Installer handoff: CAGENTS_INSTALL_CANDIDATE_DAEMON";
 pub(crate) const PUBLICATION_FD_ENV: &str = "CAGENTS_INSTALL_PUBLICATION_FD";
 const DEFERRED_RECEIPT: &[u8] = b"{\"version\":1,\"preserve_previous_ui\":true}\n";
 

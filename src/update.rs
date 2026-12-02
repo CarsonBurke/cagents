@@ -3889,15 +3889,31 @@ fn finish_handoff(
             }
             return report_recovery_failure(state, job, invalid(error.to_string()));
         }
-        let mut command = Command::new(installation.prefix.join("current/bin/cagents"));
+        let cli = installation.prefix.join("current/bin/cagents");
+        #[cfg(target_os = "linux")]
+        let starting_candidate =
+            installed::selected_candidate(&installation.prefix, &target).is_ok();
+        #[cfg(target_os = "linux")]
+        let cli = if starting_candidate {
+            target.join("bin/cagents")
+        } else {
+            cli
+        };
+        let mut command = Command::new(&cli);
         command.args(["daemon", "start"]);
         crate::install_guard::sanitize_child_environment(&mut command);
         #[cfg(target_os = "linux")]
-        if installed::selected_candidate(&installation.prefix, &target).is_ok() {
-            command.env(
-                crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV,
-                target.join("bin/cagentsd"),
-            );
+        if starting_candidate {
+            match supports_workspace_candidate(&cli) {
+                Ok(true) => {
+                    command.env(
+                        crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV,
+                        target.join("bin/cagentsd"),
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => return report_recovery_failure(state, job, error),
+            }
         }
         unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
         guard.inherit_for_install(&mut command)?;
@@ -4046,6 +4062,27 @@ fn preflight_recovery_shell(shell: &Path) -> Result<(), UpdateError> {
             "The update needs /bin/bash to preserve recovery ownership: {error}. The source daemon and panes are still running; nothing was changed in the installation"
         ))
     })
+}
+
+#[cfg(target_os = "linux")]
+fn supports_workspace_candidate(cli: &Path) -> Result<bool, UpdateError> {
+    let mut probe = Command::new(cli);
+    probe.args(["daemon", "start", "--help"]);
+    crate::install_guard::sanitize_child_environment(&mut probe);
+    // SAFETY: the probe takes no authority from this worker.
+    unsafe { probe.pre_exec(crate::daemon::seal_inherited_descriptors) };
+    let mut output = bounded_command(
+        &mut probe,
+        "Checking managed daemon startup support",
+        SMALL_ASSET_LIMIT,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )?;
+    let mut help = String::new();
+    output.read_to_string(&mut help)?;
+    Ok(help
+        .lines()
+        .any(|line| line.trim() == crate::install_guard::INSTALL_CANDIDATE_DAEMON_HELP))
 }
 
 fn preflight_candidate_preparation(installer: &File) -> Result<(), UpdateError> {

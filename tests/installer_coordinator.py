@@ -220,6 +220,11 @@ elif args == ['daemon', 'stop', '--require-empty']:
             record('update-started')
         except BlockingIOError:
             record('update-busy')
+elif args == ['daemon', 'start', '--help']:
+    if os.environ.get('FIXTURE_WORKSPACE_START_PROBE_FAILS'):
+        sys.exit(75)
+    if not os.environ.get('FIXTURE_LEGACY_WORKSPACE_START'):
+        print('Installer handoff: CAGENTS_INSTALL_CANDIDATE_DAEMON')
 elif args == ['daemon', 'start']:
     record('daemon-start-fixture', executable=str(pathlib.Path(sys.argv[0]).resolve()),
            workspace_candidate=os.environ.get('CAGENTS_INSTALL_CANDIDATE_DAEMON'))
@@ -1505,6 +1510,28 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
     def test_fresh_install_keeps_files_and_login_autostart_when_daemon_start_fails(self):
         self.environment["FIXTURE_DAEMON_START_FAILS"] = "1"
         self.assert_files_installed_for_login(self.install())
+
+    def test_legacy_candidate_starts_without_the_workspace_marker(self):
+        self.environment.update(
+            FIXTURE_LEGACY_WORKSPACE_START='1',
+            CAGENTS_INSTALL_CANDIDATE_DAEMON='/stale/cagentsd',
+        )
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        starts = [e for e in self.events() if e['event'] == 'daemon-start-fixture']
+        self.assertEqual(len(starts), 1)
+        self.assertIsNone(starts[0]['workspace_candidate'])
+
+    def test_candidate_does_not_start_when_the_workspace_marker_probe_fails(self):
+        self.environment['FIXTURE_WORKSPACE_START_PROBE_FAILS'] = '1'
+
+        result = self.install()
+
+        self.assert_files_installed_for_login(result)
+        self.assertIn('cannot check whether the candidate supports managed startup', result.stderr)
+        self.assertNotIn('daemon-start-fixture', [event['event'] for event in self.events()])
 
     def test_absent_source_install_keeps_files_and_login_autostart_when_daemon_start_fails(self):
         self.installed_cli(guarded=True)

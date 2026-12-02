@@ -4,7 +4,7 @@
 use crate::{cli, user_fixture};
 use cagents::{
     control::ControlClient,
-    daemon::{self, HostLease, RuntimePaths},
+    daemon::{self, HostLease, RuntimePaths, lease_handoff::LeaseHandoff},
     instance::{self, UiUpdateGuard},
     model::HostSessionProof,
     terminal_ipc::StartupState,
@@ -101,7 +101,11 @@ fn inherited_store_maintenance_forwards_reservation_to_matched_daemon() {
 struct WorkspaceDaemon;
 
 impl WorkspaceDaemon {
-    fn start(guard: Option<&UiUpdateGuard>, candidate: bool) -> (Self, ControlClient) {
+    fn start(
+        guard: Option<&UiUpdateGuard>,
+        candidate: bool,
+        lease: Option<&LeaseHandoff>,
+    ) -> (Self, ControlClient) {
         let executable = cli::cagentsd().canonicalize().unwrap();
         let mut command = Command::new(cli::cagents());
         command.args(["daemon", "start"]);
@@ -110,6 +114,9 @@ impl WorkspaceDaemon {
         }
         if candidate {
             command.env("CAGENTS_INSTALL_CANDIDATE_DAEMON", &executable);
+        }
+        if let Some(lease) = lease {
+            lease.inherit(&mut command).unwrap();
         }
         let daemon = Self;
         let output = command.output().unwrap();
@@ -142,7 +149,8 @@ fn a_managed_replacement_with_a_locked_workspace_is_unresolved() {
             .output()
             .unwrap()
     };
-    let (old, mut client) = WorkspaceDaemon::start(None, false);
+    let (old, mut client) = WorkspaceDaemon::start(None, false, None);
+    let paths = RuntimePaths::discover().unwrap();
     let identity = client.workspace_registry_identity().unwrap();
     let fixture = std::env::current_dir().unwrap();
     let census_path = fixture.join("census.json");
@@ -171,7 +179,7 @@ fn a_managed_replacement_with_a_locked_workspace_is_unresolved() {
     );
 
     let guard = UiUpdateGuard::acquire().unwrap();
-    let (candidate, mut client) = WorkspaceDaemon::start(Some(&guard), true);
+    let (candidate, mut client) = WorkspaceDaemon::start(Some(&guard), true, None);
     let state = client.startup_state().unwrap();
     let outcome = run(&[
         "--no-start",
@@ -193,19 +201,35 @@ fn a_managed_replacement_with_a_locked_workspace_is_unresolved() {
         receipt["outcome"]["serving"],
         serde_json::to_value(client.proof()).unwrap()
     );
-    assert!(matches!(state, StartupState::Retained { detail } if detail.contains("workspace")));
+    assert!(matches!(&state, StartupState::Retained { detail } if detail.contains("workspace")));
     assert!(client.workspace_registry_identity().is_err());
+    lock.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(client.startup_state().unwrap(), state);
+    assert!(client.workspace_registry_identity().is_err());
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let candidate_pid = daemon::lease_owner(&paths.lock, client.proof()).unwrap();
     drop(client);
     drop(candidate);
 
-    let (previous, mut client) = WorkspaceDaemon::start(Some(&guard), false);
+    // The released worker already passes both descriptors without the marker.
+    let lease = LeaseHandoff::wait(&paths, candidate_pid).unwrap();
+    let (inherited, mut client) = WorkspaceDaemon::start(Some(&guard), false, Some(&lease));
+    assert!(matches!(
+        client.startup_state().unwrap(),
+        StartupState::Retained { .. }
+    ));
+    drop(lease);
+    drop(client);
+    drop(inherited);
+
+    let (previous, mut client) = WorkspaceDaemon::start(Some(&guard), false, None);
     assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
     assert!(client.workspace_registry_identity().is_err());
     drop(client);
     drop(previous);
     lock.execute_batch("ROLLBACK").unwrap();
 
-    let (_candidate, mut client) = WorkspaceDaemon::start(Some(&guard), true);
+    let (_candidate, mut client) = WorkspaceDaemon::start(Some(&guard), true, None);
     assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
     assert_eq!(client.workspace_registry_identity().unwrap(), identity);
 }
