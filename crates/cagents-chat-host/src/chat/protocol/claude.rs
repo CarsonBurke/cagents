@@ -3359,10 +3359,14 @@ impl Claude {
                         {
                             outcome.settle(&mut item.content);
                         }
-                        if stopped
-                            && let Some(status @ ToolStatus::Running) = item.content.status_mut()
-                        {
-                            *status = ToolStatus::Stopped;
+                        if let Some(status @ ToolStatus::Running) = item.content.status_mut() {
+                            if indexed.is_some_and(|record| {
+                                record.unavailable_results.contains(&position)
+                            }) {
+                                *status = ToolStatus::Ended;
+                            } else if stopped {
+                                *status = ToolStatus::Stopped;
+                            }
                         }
                         // Replayed assistant envelopes must not reset a completed tool result.
                         if !self.completed_tool(child, &item.id) {
@@ -10176,6 +10180,7 @@ struct History {
     result_calls: history_branches::ResultCalls,
     stop_markers: HashMap<u64, Vec<String>>,
     stopped_tools: HashMap<u64, HashMap<usize, u64>>,
+    unavailable_results: HashMap<u64, HashSet<usize>>,
     tool_identities: history_branches::ToolIdentities,
     /// Messages in this conversation that were skipped because they were
     /// damaged, such as cut short by a crash.
@@ -10277,6 +10282,7 @@ struct Skipped {
     sidechain: bool,
     team: bool,
     oversized: bool,
+    oversized_tool_result: Option<String>,
 }
 impl Skipped {
     /// Whether the record could have been a message shown in this
@@ -10468,6 +10474,7 @@ struct HistoryRecord {
     frame: Value,
     stop_markers: Vec<String>,
     stopped_tools: HashSet<usize>,
+    unavailable_results: HashSet<usize>,
     tool_calls: HistoryCalls,
     /// Messages that could not be shown at this point, in place of a record.
     gap: Option<Gap>,
@@ -10897,19 +10904,35 @@ impl History {
             if count > MAX_PAYLOAD {
                 // An oversized record is a tool's output or an attachment;
                 // skip the rest of it and keep the conversation readable.
-                skipped.push(skipped_record(&line, position as usize, true));
+                let mut record = skipped_record(&line, position as usize, true);
                 let mut length = count as u64;
-                while line.last() != Some(&b'\n') {
-                    line.clear();
-                    let more = std::io::Read::by_ref(&mut reader)
-                        .take(MAX_PAYLOAD as u64)
-                        .read_until(b'\n', &mut line)
+                if record.kind.as_deref() == Some("user")
+                    && record.shown()
+                    && record.parent.as_ref().and_then(Option::as_ref).is_some()
+                    && oversized_result::has_header(&line)
+                {
+                    let (result, remaining) = oversized_result::read(&line, &mut reader, id)
                         .map_err(|e| super::SetupError::Unavailable(e.to_string()))?;
-                    if more == 0 {
-                        break;
+                    if let Some(result) = result {
+                        record.uuid = Some(result.carrier);
+                        record.parent = Some(Some(result.parent));
+                        record.oversized_tool_result = Some(result.tool);
                     }
-                    length += more as u64;
+                    length += remaining;
+                } else {
+                    while line.last() != Some(&b'\n') {
+                        line.clear();
+                        let more = std::io::Read::by_ref(&mut reader)
+                            .take(MAX_PAYLOAD as u64)
+                            .read_until(b'\n', &mut line)
+                            .map_err(|e| super::SetupError::Unavailable(e.to_string()))?;
+                        if more == 0 {
+                            break;
+                        }
+                        length += more as u64;
+                    }
                 }
+                skipped.push(record);
                 position += length;
                 continue;
             }
@@ -11167,8 +11190,8 @@ impl History {
                 },
             );
         }
-        for id in retracted {
-            if let Some(node) = nodes.get_mut(&id) {
+        for id in &retracted {
+            if let Some(node) = nodes.get_mut(id) {
                 node.visible = false;
                 node.tool_refs.clear();
                 node.agents.clear();
@@ -11201,11 +11224,14 @@ impl History {
         }
         leaf = leaf.or(fallback);
         // A skipped record whose later copy was read lost nothing.
-        skipped.retain(|record| {
-            record
-                .uuid
-                .as_ref()
-                .is_none_or(|uuid| !nodes.contains_key(uuid))
+        skipped.retain_mut(|record| {
+            let Some(uuid) = &record.uuid else {
+                return true;
+            };
+            if retracted.contains(uuid) {
+                record.oversized_tool_result = None;
+            }
+            !nodes.contains_key(uuid)
         });
         // The main conversation's messages in file order, to find the one a
         // skipped record followed when its parent could not be read.
@@ -11414,6 +11440,7 @@ impl History {
         let history_branches::Index {
             chain: records,
             result_calls,
+            unavailable_results,
             tool_identities,
             ambiguous,
         } = history_branches::index(&nodes, &seen, &mut parents)
@@ -11480,6 +11507,7 @@ impl History {
             result_calls,
             stop_markers,
             stopped_tools,
+            unavailable_results,
             tool_identities,
             damaged,
             oversized,
@@ -11945,6 +11973,11 @@ impl History {
                             .stopped_tools
                             .get(&offset)
                             .map_or_else(HashSet::new, |blocks| blocks.keys().copied().collect()),
+                        unavailable_results: self
+                            .unavailable_results
+                            .get(&offset)
+                            .cloned()
+                            .unwrap_or_default(),
                         tool_calls: HashMap::new(),
                         gap: None,
                     }
@@ -11953,6 +11986,7 @@ impl History {
                     frame: Value::Null,
                     stop_markers: Vec::new(),
                     stopped_tools: HashSet::new(),
+                    unavailable_results: HashSet::new(),
                     tool_calls: HashMap::new(),
                     gap: Some(gap),
                 },
@@ -12310,6 +12344,7 @@ mod history_branches;
 #[cfg(test)]
 mod history_tests;
 mod narration;
+mod oversized_result;
 mod plan;
 use super::saved;
 mod stop_markers;
