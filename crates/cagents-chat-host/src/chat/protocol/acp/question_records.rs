@@ -70,7 +70,7 @@ impl Records {
         }
         let mut scope = Sha256::new();
         scope.update(b"cagents:antigravity-question-records:v1");
-        scope.update(metadata.dev().to_be_bytes());
+        // A mount can get a new device number without changing its directory.
         scope.update(metadata.ino().to_be_bytes());
         scope.update(home.as_os_str().as_bytes());
         Some(scope)
