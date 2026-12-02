@@ -170,6 +170,7 @@ fn saved_untyped_blocks_are_skipped_but_live_frames_stay_strict() {
     let record = HistoryRecord {
         stop_markers: Vec::new(),
         stopped_tools: HashSet::new(),
+        unavailable_results: HashSet::new(),
         frame: frame(content),
         tool_calls: HashMap::new(),
         gap: None,
@@ -6549,6 +6550,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let call = HistoryRecord {
         stop_markers: Vec::new(),
         stopped_tools: HashSet::new(),
+        unavailable_results: HashSet::new(),
         frame: json!({"type":"assistant","uuid":"call","message":{"id":"msg-call","role":"assistant","content":[{"type":"tool_use","id":"toolu_skill","name":"Skill","input":{"skill":"release-notes"}}]}}),
         tool_calls: HashMap::new(),
         gap: None,
@@ -6557,6 +6559,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let instructions = HistoryRecord {
         stop_markers: Vec::new(),
         stopped_tools: HashSet::new(),
+        unavailable_results: HashSet::new(),
         frame: json!({"type":"user","uuid":"instructions","isMeta":true,"sourceToolUseID":"toolu_skill","message":{"role":"user","content":[{"type":"text","text":SKILL_BODY}]}}),
         tool_calls: HashMap::new(),
         gap: None,
@@ -10930,6 +10933,7 @@ fn history_notification_rendering_does_not_settle_live_owners() {
     let record = HistoryRecord {
         stop_markers: Vec::new(),
         stopped_tools: HashSet::new(),
+        unavailable_results: HashSet::new(),
         frame: frame.clone(),
         tool_calls: HashMap::new(),
         gap: None,
@@ -15463,6 +15467,109 @@ fn a_damaged_compaction_boundary_keeps_the_turns_before_it() {
         ["old", "old-a", "summary", "a1"]
     );
     assert_eq!((history.damaged, history.oversized), (0, 0));
+}
+
+#[test]
+fn oversized_tool_output_settles_only_the_call_on_its_saved_branch() {
+    for (complete, parent) in [(false, "original"), (true, "original"), (true, "unknown")] {
+        let mut file = tempfile::tempfile().unwrap();
+        writeln!(
+            file,
+            "{}",
+            claude_line("prompt", None, "user", "", "Run the tests")
+        )
+        .unwrap();
+        for (carrier, command) in [("original", "test settings"), ("sibling", "test profile")] {
+            let mut call: Value =
+                serde_json::from_str(&claude_line(carrier, Some("prompt"), "assistant", "", ""))
+                    .unwrap();
+            call["message"]["content"] = json!([{
+                "type":"tool_use", "id":"same-call", "name":"Bash", "input":{"command":command}
+            }]);
+            writeln!(file, "{call}").unwrap();
+        }
+        if parent == "unknown" {
+            writeln!(
+                file,
+                "{}",
+                cut(&claude_line(
+                    "unrelated",
+                    Some("sibling"),
+                    "user",
+                    "",
+                    "Earlier damaged record"
+                ))
+            )
+            .unwrap();
+        }
+        let session = "00000000-0000-4000-8000-000000000001";
+        let output = "x".repeat(MAX_PAYLOAD);
+        let mut write_result = |parent: &str| {
+            write!(file, r#"{{"parentUuid":"{parent}","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"same-call","content":"{output}"#).unwrap();
+            if complete {
+                writeln!(
+                    file,
+                    r#""}}]}},"type":"user","uuid":"oversized","sessionId":"{session}"}}"#
+                )
+                .unwrap();
+            }
+        };
+        write_result(parent);
+        if complete && parent == "original" {
+            // A compaction can rewrite the same UUID with a new parent.
+            write_result("sibling");
+        }
+        if complete {
+            writeln!(
+                file,
+                "{}",
+                claude_line(
+                    "later",
+                    Some("oversized"),
+                    "assistant",
+                    "",
+                    "The run finished"
+                )
+            )
+            .unwrap();
+        }
+        file.rewind().unwrap();
+        let mut reader = Claude {
+            session_id: Some(session.into()),
+            history: Some(History::index(file, session).unwrap()),
+            ..Default::default()
+        };
+        let mut resident = HistoryHarness::default();
+        resident.apply_step(reader.initialize().unwrap());
+        let items = resident.items();
+        let status = |name| {
+            items
+                .iter()
+                .find_map(|item| match &item.content {
+                    ItemContent::Command {
+                        command, status, ..
+                    } if command == name => Some(*status),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            status("test settings"),
+            if complete && parent == "original" {
+                ToolStatus::Ended
+            } else {
+                ToolStatus::Stopped
+            }
+        );
+        assert_eq!(status("test profile"), ToolStatus::Stopped);
+        assert!(items.iter().any(|item| {
+            item.id.starts_with("history-gap:")
+                && matches!(&item.content, ItemContent::Delivery { body, .. } if body.contains("too large to show"))
+        }));
+        if complete {
+            assert!(items.iter().any(|item| matches!(&item.content, ItemContent::Text { text, .. } if text == "The run finished")));
+        }
+    }
 }
 
 /// A record more than twice the read limit is skipped whole, and the
