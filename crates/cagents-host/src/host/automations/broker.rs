@@ -12,7 +12,10 @@ use uuid::Uuid;
 
 use super::{
     notification_event, notifications,
-    precheck::worker::{LaunchError, Request, Status, Worker},
+    precheck::worker::{
+        LaunchError, Request, Status, Worker, is_retirement_staging_name,
+        reclaim_retirement_staging,
+    },
     schedule::Compiled,
     service,
 };
@@ -1187,6 +1190,15 @@ impl Handle {
         for entry in entries {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
+            if is_retirement_staging_name(name) {
+                let _workers = self.0.workers.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(error) = reclaim_retirement_staging(&self.0.root, &entry)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(%name, %error, "precheck retirement staging file could not be reclaimed");
+                }
+                continue;
+            }
             let (id, revision) = if let Some(id) = name
                 .strip_suffix(".retired")
                 .and_then(|name| Uuid::parse_str(name).ok())

@@ -11,14 +11,24 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, ProjectKind},
         workspace_model::ModelEdit,
     };
-    use std::os::unix::fs::MetadataExt;
+    use std::{io::Write, os::unix::fs::{MetadataExt, OpenOptionsExt}};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Restart {
+        Never,
+        BeforePublication,
+        BeforeAcknowledgement,
+        AfterCompaction,
+    }
+
     for (use_startup_sweep, restart) in [
-        (false, 0),
-        (true, 0),
-        (false, 1),
-        (true, 1),
-        (false, 2),
-        (true, 2),
+        (false, Restart::Never),
+        (true, Restart::Never),
+        (false, Restart::BeforeAcknowledgement),
+        (true, Restart::BeforeAcknowledgement),
+        (false, Restart::AfterCompaction),
+        (true, Restart::AfterCompaction),
+        (true, Restart::BeforePublication),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let mut model = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
@@ -168,22 +178,53 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 .unwrap();
         }
         let owner_directory = root.join(claim.firing.id.to_string());
-        while owner_directory.exists() {
-            if use_startup_sweep {
-                // A bounded new census keeps this oracle on the sweep path if
-                // the first pass reaches the owner just before process exit.
-                *handle.0.cleanup.lock().unwrap() = Some(std::fs::read_dir(&root).unwrap());
-                handle.sweep_prechecks().unwrap();
-            } else {
-                handle.tick(&host).unwrap();
-            }
-            if owner_directory.exists() {
-                assert!(
-                    Instant::now() < deadline,
-                    "Worker never reached actual retirement/ACK"
-                );
+        let retirement = root.join(format!("{}.retired", claim.firing.id));
+        let abandoned_stage = (restart == Restart::BeforePublication).then(|| {
+            loop {
+                let owns_child = {
+                    let mut workers = handle.0.workers.lock().unwrap();
+                    let worker = workers.get_mut(&claim.firing.id).unwrap();
+                    assert!(matches!(worker.status().unwrap(), Status::Complete(_)));
+                    worker.owns_child_for_test()
+                };
+                if !owns_child {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "precheck owner did not exit");
                 std::thread::sleep(Duration::from_millis(10));
             }
+            assert!(owner_directory.is_dir());
+            assert!(!retirement.exists());
+            let stage = root.join(format!(".{}.retired-{}", claim.firing.id, Uuid::new_v4()));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&stage)
+                .unwrap()
+                .write_all(b"{\"version\":")
+                .unwrap();
+            stage
+        });
+        if abandoned_stage.is_none() {
+            while owner_directory.exists() {
+                if use_startup_sweep {
+                    // A bounded new census keeps this oracle on the sweep path if
+                    // the first pass reaches the owner just before process exit.
+                    *handle.0.cleanup.lock().unwrap() = Some(std::fs::read_dir(&root).unwrap());
+                    handle.sweep_prechecks().unwrap();
+                } else {
+                    handle.tick(&host).unwrap();
+                }
+                if owner_directory.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "Worker never reached actual retirement/ACK"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            assert!(retirement.exists(), "durable custody must outlive proof deletion");
         }
         {
             let workers = handle.0.workers.lock().unwrap();
@@ -209,18 +250,13 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 )
                 .unwrap();
             assert_eq!(markers, 0);
-            if restart != 1 {
+            if restart != Restart::BeforeAcknowledgement {
                 model
                     .set_automation_history_ack_failure_for_test(false)
                     .unwrap();
             }
         }
-        let retirement = root.join(format!("{}.retired", claim.firing.id));
-        assert!(
-            retirement.exists(),
-            "durable custody must outlive proof deletion"
-        );
-        if restart == 2 {
+        if restart == Restart::AfterCompaction {
             // Crash on the other side: ACK commits, then the ordinary removed
             // history sweep deletes the firing and its cascading SQLite ACK.
             // The filesystem receipt is still the only cleanup work to replay.
@@ -239,7 +275,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
             assert!(model.automation_firing(claim.firing.id).is_err());
             assert!(retirement.exists());
         }
-        if restart != 0 {
+        if restart != Restart::Never {
             let old_registry = Arc::downgrade(&registry);
             let old_host = Arc::downgrade(&host);
             let old_handle = Arc::downgrade(&handle.0);
@@ -286,6 +322,12 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                     .is_empty()
             );
             handle.sweep_prechecks().unwrap();
+            if let Some(stage) = abandoned_stage {
+                assert!(!stage.exists(), "startup census left the abandoned stage");
+                assert!(!owner_directory.exists(), "startup census left the verified proof");
+                *handle.0.cleanup.lock().unwrap() = Some(std::fs::read_dir(&root).unwrap());
+                assert!(!handle.sweep_prechecks().unwrap());
+            }
         }
         handle.tick(&host).unwrap();
         assert!(
@@ -308,7 +350,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
         assert!(handle.0.workers.lock().unwrap().is_empty());
         handle.tick(&host).unwrap();
         let model = registry.lock().unwrap();
-        if restart != 2 {
+        if restart != Restart::AfterCompaction {
             assert_eq!(
                 model.automation_firing(claim.firing.id).unwrap().state,
                 FiringState::Skipped
@@ -323,7 +365,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(markers, usize::from(restart != 2));
+        assert_eq!(markers, usize::from(restart != Restart::AfterCompaction));
         let runs: usize = fault_db
             .query_row("SELECT count(*) FROM agent_runs", [], |row| row.get(0))
             .unwrap();
