@@ -52,6 +52,7 @@ libc = "0.2.189"
 notify.workspace = true
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+rustix = { version = "1.1.4", features = ["fs"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 semver = "1.0"

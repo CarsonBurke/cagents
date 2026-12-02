@@ -11,7 +11,10 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, ProjectKind},
         workspace_model::ModelEdit,
     };
-    use std::{io::Write, os::unix::fs::{MetadataExt, OpenOptionsExt}};
+    use std::{
+        io::Write,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Restart {
@@ -163,7 +166,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                     .owns_child_for_test(),
                 "observer must preserve the original Child custody before sweep"
             );
-            *handle.0.cleanup.lock().unwrap() = Some(std::fs::read_dir(&root).unwrap());
+            *handle.0.cleanup.lock().unwrap() = Some(open_precheck_census(&root).unwrap());
         }
         {
             let model = registry.lock().unwrap();
@@ -211,7 +214,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 if use_startup_sweep {
                     // A bounded new census keeps this oracle on the sweep path if
                     // the first pass reaches the owner just before process exit.
-                    *handle.0.cleanup.lock().unwrap() = Some(std::fs::read_dir(&root).unwrap());
+                    *handle.0.cleanup.lock().unwrap() = Some(open_precheck_census(&root).unwrap());
                     handle.sweep_prechecks().unwrap();
                 } else {
                     handle.tick(&host).unwrap();
@@ -224,7 +227,10 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
-            assert!(retirement.exists(), "durable custody must outlive proof deletion");
+            assert!(
+                retirement.exists(),
+                "durable custody must outlive proof deletion"
+            );
         }
         {
             let workers = handle.0.workers.lock().unwrap();
@@ -307,7 +313,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 wake: Wake::default(),
                 workers: Mutex::new(BTreeMap::new()),
                 launching: Mutex::default(),
-                cleanup: Mutex::new(Some(std::fs::read_dir(&root).unwrap())),
+                cleanup: Mutex::new(Some(open_precheck_census(&root).unwrap())),
                 attention: Mutex::default(),
                 notifications: Mutex::default(),
                 slots: Mutex::default(),
@@ -324,9 +330,24 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
             handle.sweep_prechecks().unwrap();
             if let Some(stage) = abandoned_stage {
                 assert!(!stage.exists(), "startup census left the abandoned stage");
-                assert!(!owner_directory.exists(), "startup census left the verified proof");
-                *handle.0.cleanup.lock().unwrap() = Some(std::fs::read_dir(&root).unwrap());
+                assert!(
+                    !owner_directory.exists(),
+                    "startup census left the verified proof"
+                );
+                let read_ack = || -> (u64, String) {
+                    fault_db
+                        .query_row(
+                            "SELECT revision,evidence FROM automation_precheck_history_cleanup WHERE firing=?1",
+                            [claim.firing.id.to_string()],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap()
+                };
+                let expected = (claim.firing.revision, "retired".to_string());
+                assert_eq!(read_ack(), expected);
+                *handle.0.cleanup.lock().unwrap() = Some(open_precheck_census(&root).unwrap());
                 assert!(!handle.sweep_prechecks().unwrap());
+                assert_eq!(read_ack(), expected);
             }
         }
         handle.tick(&host).unwrap();

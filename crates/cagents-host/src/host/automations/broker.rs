@@ -8,12 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustix::fs as rfs;
 use uuid::Uuid;
 
 use super::{
     notification_event, notifications,
     precheck::worker::{
-        LaunchError, Request, Status, Worker, is_retirement_staging_name,
+        LaunchError, Request, Status, Worker, is_retirement_staging_name, open_precheck_census,
         reclaim_retirement_staging,
     },
     schedule::Compiled,
@@ -75,8 +76,8 @@ struct Inner {
     // published. Only this daemon's exact in-flight launches defer recovery.
     launching: Mutex<BTreeSet<Uuid>>,
     // One lazy startup census catches receipts left after a committed result
-    // followed by daemon loss. Each wake visits at most 32 owned directories.
-    cleanup: Mutex<Option<std::fs::ReadDir>>,
+    // followed by daemon loss. Each wake visits at most 32 entries.
+    cleanup: Mutex<Option<rfs::Dir>>,
     // Only transactionally pending source edges are transferred. Original
     // journal receipts stay owned until exact source acknowledgement succeeds.
     attention: Mutex<AttentionTransfer>,
@@ -167,7 +168,7 @@ fn warn_history_maintenance(error: &str) {
 
 impl Broker {
     pub(super) fn start(host: &SharedHost, root: PathBuf) -> Result<Self, String> {
-        let cleanup = std::fs::read_dir(&root).map_err(|error| error.to_string())?;
+        let cleanup = open_precheck_census(&root).map_err(|error| error.to_string())?;
         let registry = agent_execution::registry(host)?;
         // Registry admission already succeeded. Optional history housekeeping
         // must not prevent durable delivery or normal coordinator startup.
@@ -1106,7 +1107,7 @@ impl Handle {
                 .map_err(|error| error.to_string())?
                 .is_none()
         {
-            // A census can contain both names, or a cached DirEntry already
+            // A census can contain both names, or a cached directory entry already
             // removed by the first pass. Absence skips work; it proves no ACK.
             return Ok(());
         }
@@ -1172,27 +1173,43 @@ impl Handle {
     }
 
     fn sweep_prechecks(&self) -> Result<bool, String> {
-        let (entries, more) = {
+        let (directory, entries, more) = {
             let mut scan = self.0.cleanup.lock().unwrap_or_else(|p| p.into_inner());
             let Some(iterator) = scan.as_mut() else {
                 return Ok(false);
             };
             let entries = iterator
+                .by_ref()
+                .filter(|result| {
+                    !result
+                        .as_ref()
+                        .is_ok_and(|entry| matches!(entry.file_name().to_bytes(), b"." | b".."))
+                })
                 .take(32)
                 .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            if entries.is_empty() {
+                *scan = None;
+                return Ok(false);
+            }
+            let directory = iterator
+                .fd()
+                .and_then(|fd| rustix::io::fcntl_dupfd_cloexec(fd, 0))
                 .map_err(|error| error.to_string())?;
             let more = entries.len() == 32;
             if !more {
                 *scan = None;
             }
-            (entries, more)
+            (directory, entries, more)
         };
         for entry in entries {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
             if is_retirement_staging_name(name) {
                 let _workers = self.0.workers.lock().unwrap_or_else(|p| p.into_inner());
-                if let Err(error) = reclaim_retirement_staging(&self.0.root, &entry)
+                if let Err(error) =
+                    reclaim_retirement_staging(&directory, entry.file_name(), entry.ino())
                     && error.kind() != std::io::ErrorKind::NotFound
                 {
                     tracing::warn!(%name, %error, "precheck retirement staging file could not be reclaimed");
@@ -1212,10 +1229,24 @@ impl Handle {
                     }
                 };
                 (id, revision)
-            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            } else {
                 let Some(id) = Uuid::parse_str(name).ok() else {
                     continue;
                 };
+                let kind = match entry.file_type() {
+                    rfs::FileType::Unknown => rfs::statat(
+                        &directory,
+                        entry.file_name(),
+                        rfs::AtFlags::SYMLINK_NOFOLLOW,
+                    )
+                    .map_or(rfs::FileType::Unknown, |stat| {
+                        rfs::FileType::from_raw_mode(stat.st_mode)
+                    }),
+                    kind => kind,
+                };
+                if kind != rfs::FileType::Directory {
+                    continue;
+                }
                 let Some(revision) = self
                     .0
                     .registry
@@ -1226,8 +1257,6 @@ impl Handle {
                     continue;
                 };
                 (id, revision)
-            } else {
-                continue;
             };
             self.maintain_precheck_retirement(id, revision);
         }
@@ -1486,6 +1515,51 @@ mod tests {
             slots: Mutex::default(),
         }));
         (directory, host, handle, automation)
+    }
+
+    #[test]
+    fn staging_census_waits_for_publication_to_release_workers() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let (_directory, _host, handle, _) = manual_precheck_fixture();
+        let root = &handle.0.root;
+        crate::secure_file::prepare_private_directory(root).unwrap();
+        let firing = Uuid::new_v4();
+        let stage = root.join(format!(".{firing}.retired-{}", Uuid::new_v4()));
+        let receipt = root.join(format!("{firing}.retired"));
+        let publisher = handle.0.workers.lock().unwrap();
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&stage)
+            .unwrap();
+        *handle.0.cleanup.lock().unwrap() = Some(open_precheck_census(root).unwrap());
+
+        std::thread::scope(|scope| {
+            let (finished, done) = std::sync::mpsc::channel();
+            let handle = &handle;
+            scope.spawn(move || {
+                assert!(!handle.sweep_prechecks().unwrap());
+                finished.send(()).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while handle.0.cleanup.lock().unwrap().is_some() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let enumerated = handle.0.cleanup.lock().unwrap().is_none();
+            let waited = done.recv_timeout(Duration::from_millis(100))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            let published = std::fs::rename(&stage, &receipt);
+            drop(publisher);
+            assert!(enumerated, "the census never reached the staging entry");
+            assert!(
+                waited,
+                "the census completed while the publisher held the lock"
+            );
+            published.unwrap();
+        });
+        assert!(receipt.is_file());
     }
 
     fn overdue_daily_schedule(
@@ -1856,7 +1930,7 @@ mod tests {
             )
             .unwrap();
             if startup {
-                *handle.0.cleanup.lock().unwrap() = Some(std::fs::read_dir(root).unwrap());
+                *handle.0.cleanup.lock().unwrap() = Some(open_precheck_census(root).unwrap());
             } else {
                 handle
                     .0

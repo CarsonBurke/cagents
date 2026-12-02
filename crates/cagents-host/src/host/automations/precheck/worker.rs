@@ -3,12 +3,13 @@
 //! executor, whose waiter threads must never race the supervisor's PID checks.
 
 use std::{
+    ffi::CStr,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsFd, AsRawFd, FromRawFd},
         unix::{
-            fs::{DirEntryExt, MetadataExt, OpenOptionsExt},
+            fs::{MetadataExt, OpenOptionsExt},
             process::CommandExt,
         },
     },
@@ -17,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustix::fs as rfs;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -68,49 +70,60 @@ pub(in crate::host::automations) fn is_retirement_staging_name(name: &str) -> bo
         })
 }
 
+/// Open the exact directory the lazy census will enumerate and clean.
+pub(in crate::host::automations) fn open_precheck_census(root: &Path) -> io::Result<rfs::Dir> {
+    let absolute = std::path::absolute(root)?;
+    // The same sealed Darwin system links permitted for local state stores
+    // can lead to the precheck root. The resolver refuses any other symlink.
+    let path = crate::secure_file::sqlite_path(&absolute);
+    let filesystem = Path::new("/");
+    let relative = path.strip_prefix(filesystem).map_err(io::Error::other)?;
+    let filesystem = fs_safety::Root::open(filesystem)?;
+    let directory = fs_safety::open_beneath(&filesystem, relative).map_err(io::Error::other)?;
+    if !directory.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(rfs::Dir::new(directory)?)
+}
+
 /// The broker holds its workers lock while removing an abandoned stage,
 /// just as it does when publishing a retirement receipt.
 pub(in crate::host::automations) fn reclaim_retirement_staging(
-    root: &Path,
-    entry: &fs::DirEntry,
+    root: impl AsFd,
+    name: &CStr,
+    inode: u64,
 ) -> io::Result<()> {
-    fn io_result<T>(result: Result<T, fs_safety::ResolveError>) -> io::Result<T> {
-        result.map_err(|error| {
-            if error.is_not_found() {
-                io::Error::new(io::ErrorKind::NotFound, error)
-            } else {
-                io::Error::other(error)
-            }
-        })
-    }
-
-    let name = entry.file_name();
-    if !name.to_str().is_some_and(is_retirement_staging_name) {
+    if !name.to_str().is_ok_and(is_retirement_staging_name) {
         return Ok(());
     }
-    crate::secure_file::reject_symlink_components(root)?;
-    let root = fs_safety::Root::open(root)?;
-    let directory = root.metadata()?;
-    if directory.uid() != current_uid() || directory.mode() & 0o077 != 0 {
+    let directory = rfs::fstat(&root)?;
+    if directory.st_uid != current_uid() || directory.st_mode & 0o077 != 0 {
         return Err(io::Error::other("Precheck retirement root is not private"));
     }
 
-    let relative = Path::new(&name);
-    let expected = (directory.dev(), entry.ino());
-    let is_candidate = |meta: &fs::Metadata| {
-        private_metadata(meta, MAX_RETIREMENT_RECORD) && (meta.dev(), meta.ino()) == expected
+    let is_candidate = |stat: rfs::Stat| {
+        rfs::FileType::from_raw_mode(stat.st_mode) == rfs::FileType::RegularFile
+            && stat.st_uid == current_uid()
+            && stat.st_mode & 0o077 == 0
+            && stat.st_nlink == 1
+            && u64::try_from(stat.st_size).is_ok_and(|size| size <= MAX_RETIREMENT_RECORD)
+            && (stat.st_dev, stat.st_ino) == (directory.st_dev, inode)
     };
-    if !is_candidate(&io_result(fs_safety::metadata_beneath(&root, relative))?) {
+    let stat_named = || rfs::statat(&root, name, rfs::AtFlags::SYMLINK_NOFOLLOW);
+    if !is_candidate(stat_named()?) {
         return Ok(());
     }
-    let file = io_result(fs_safety::open_beneath(&root, relative))?;
-    let held = file.metadata()?;
-    let named = io_result(fs_safety::metadata_beneath(&root, relative))?;
-    if !is_candidate(&held) || !is_candidate(&named) {
+    let flags = rfs::OFlags::NOFOLLOW | rfs::OFlags::CLOEXEC | rfs::OFlags::NONBLOCK;
+    #[cfg(target_os = "linux")]
+    let flags = flags | rfs::OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let flags = flags | rfs::OFlags::RDONLY;
+    let file = rfs::openat(&root, name, flags, rfs::Mode::empty())?;
+    if !is_candidate(rfs::fstat(&file)?) || !is_candidate(stat_named()?) {
         return Ok(());
     }
-    io_result(fs_safety::unlink_within(&root, &name))?;
-    fs_safety::sync_directory(&root)
+    rfs::unlinkat(&root, name, rfs::AtFlags::empty())?;
+    Ok(rfs::fsync(&root)?)
 }
 
 fn read_retirement(root: &Path, firing: Uuid) -> io::Result<Option<(Retirement, File)>> {
@@ -845,21 +858,18 @@ fn private_file(path: &Path) -> io::Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     let meta = file.metadata()?;
-    if !private_metadata(&meta, MAX_RECORD) {
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
+        || meta.len() > MAX_RECORD
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Unsafe precheck file",
         ));
     }
     Ok(file)
-}
-
-fn private_metadata(meta: &fs::Metadata, limit: u64) -> bool {
-    meta.is_file()
-        && meta.uid() == current_uid()
-        && meta.mode() & 0o077 == 0
-        && meta.nlink() == 1
-        && meta.len() <= limit
 }
 
 fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
@@ -930,6 +940,8 @@ mod tests {
         };
 
         let abandoned = staging_path();
+        #[cfg(target_os = "linux")]
+        let unreadable = staging_path();
         let unrelated = root.path().join(format!(
             ".{}.retired-{}.tmp",
             Uuid::new_v4(),
@@ -963,27 +975,37 @@ mod tests {
         ] {
             write_private(path, b"partial");
         }
+        #[cfg(target_os = "linux")]
+        {
+            write_private(&unreadable, b"");
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        }
         write_private(&oversized, &vec![0; (MAX_RETIREMENT_RECORD + 1) as usize]);
         fs::set_permissions(&exposed, fs::Permissions::from_mode(0o644)).unwrap();
         fs::hard_link(&linked, &alias).unwrap();
         symlink(&alias, &symbolic).unwrap();
         fs::create_dir(&directory).unwrap();
-        let census = fs::read_dir(root.path())
-            .unwrap()
-            .collect::<io::Result<Vec<_>>>()
-            .unwrap();
+        let mut census = open_precheck_census(root.path()).unwrap();
+        let entries = census.by_ref().collect::<Result<Vec<_>, _>>().unwrap();
         fs::rename(&replaced, &stashed).unwrap();
         write_private(&replaced, b"replacement");
         // Publication can finish while the census waits for the workers lock.
         fs::rename(&active, &published).unwrap();
 
-        for entry in census {
-            if let Err(error) = reclaim_retirement_staging(root.path(), &entry) {
+        for entry in entries {
+            if let Err(error) =
+                reclaim_retirement_staging(census.fd().unwrap(), entry.file_name(), entry.ino())
+            {
                 assert_eq!(error.kind(), io::ErrorKind::NotFound);
-                assert_eq!(entry.path(), active);
+                assert_eq!(
+                    entry.file_name().to_bytes(),
+                    active.file_name().unwrap().as_encoded_bytes()
+                );
             }
         }
         assert!(!abandoned.exists());
+        #[cfg(target_os = "linux")]
+        assert!(!unreadable.exists());
         for path in [
             unrelated,
             noncanonical,
@@ -999,6 +1021,40 @@ mod tests {
         }
         assert_eq!(fs::read(replaced).unwrap(), b"replacement");
         assert_eq!(fs::read(published).unwrap(), b"partial");
+    }
+
+    #[test]
+    fn retirement_staging_uses_the_original_census_directory() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = crate::fixture_tempdir().unwrap();
+        let original = fixture.path().join("parent");
+        let moved = fixture.path().join("moved");
+        let replacement = fixture.path().join("replacement");
+        let name = format!(".{}.retired-{}", Uuid::new_v4(), Uuid::new_v4());
+        for parent in [&original, &replacement] {
+            let root = parent.join("prechecks");
+            crate::secure_file::prepare_private_directory(&root).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join(&name))
+                .unwrap();
+        }
+        let root = original.join("prechecks");
+        let mut census = open_precheck_census(&root).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        symlink(&replacement, &original).unwrap();
+        assert!(open_precheck_census(&root).is_err());
+        let entry = census
+            .by_ref()
+            .map(Result::unwrap)
+            .find(|entry| entry.file_name().to_bytes() == name.as_bytes())
+            .unwrap();
+        reclaim_retirement_staging(census.fd().unwrap(), entry.file_name(), entry.ino()).unwrap();
+        assert!(!moved.join("prechecks").join(&name).exists());
+        assert!(replacement.join("prechecks").join(&name).exists());
     }
 
     #[test]
