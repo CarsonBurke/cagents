@@ -14,7 +14,8 @@
 #       those whose url is under https://github.com/OWNER/NAME/pull/, in file
 #       order. An optional fixtureReviewRequests counts the times the viewer
 #       was asked to review it. A fixtureReviewFiles array enables that PR's
-#       review context, file and discussion reads.
+#       review context, file and discussion reads. fixtureReviewThreads
+#       supplies the review threads, when present.
 #   home/.config/fixture-forge-canonical-repository  The canonical OWNER/NAME
 #       to return for case-insensitive matches in repo view.
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
@@ -24,6 +25,8 @@
 #       Work board's authored listing fails; every other read still answers.
 #   home/.config/fixture-forge-daemon-error  What gh says on stderr as every
 #       read by the daemon fails; the windows' reads still answer.
+#   home/.config/fixture-forge-discussion-error  What gh says on stderr
+#       when loading discussion, while the review context and files still load.
 #   avatars/OWNER.image  Copied into the app's avatar cache, with a fresh
 #       modification time, whenever the app resolves a repository. Any PNG,
 #       JPEG, GIF or WebP up to 1 MiB and 1024x1024 pixels.
@@ -391,6 +394,14 @@ pr() {
 
 review_read() {
     review_section=$1
+    case $review_section in
+        reviewThreads | comments | reviews)
+            if [ -f "$config/fixture-forge-discussion-error" ]; then
+                cat -- "$config/fixture-forge-discussion-error" >&2
+                exit 1
+            fi
+            ;;
+    esac
     check_seed
     found=$(seeded "$owner/$name" | jq -c --argjson number "${number:-0}" '
         first(.[] | select(.number == $number and (.fixtureReviewFiles | type) == "array")) // empty')
@@ -405,10 +416,12 @@ review_read() {
             | connection(.[$offset:$offset + 100];
                 if length > $offset + 100 then ($offset + 100 | tostring) else null end);
         (if $section == "context" then
-            del(.fixtureReviewFiles) + {viewerDidAuthor: (.author.login == $login),
+            del(.fixtureReviewFiles, .fixtureReviewThreads) + {viewerDidAuthor: (.author.login == $login),
                 reviews: connection([]; null), files: files}
          elif $section == "files" then
             {files: files}
+         elif $section == "reviewThreads" then
+            {reviewThreads: connection(.fixtureReviewThreads // []; null)}
          else
             {($section): connection([]; null)}
          end) as $pr
