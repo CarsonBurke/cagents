@@ -13,9 +13,12 @@
 //! chain, from the window, and a popup asked for from the window closes the
 //! others: while any other surface is open, or a chrome popup
 //! ([`super::chrome_popup`]) or a page's menu ([`super::browser_menu`]) is
-//! asked for, tips are drawn in the window, as they were, and one shown is
-//! taken down. Other surfaces include libcosmic's own, such as a text
-//! field's context menu, which only tell of opening and closing.
+//! asked for, the chrome's tips are withheld, as a desktop's are while a
+//! menu is open, and one shown is taken down; drawn in the window, a
+//! toolbar's would be hidden under its page. A tip still open once that
+//! surface closes is shown then. Other surfaces include libcosmic's own,
+//! such as a text field's context menu, which only tell of opening and
+//! closing.
 
 use super::*;
 use crate::interaction::{SurfaceTip, TipSide};
@@ -70,6 +73,9 @@ pub(super) struct State {
     /// taken down, as the shell may still create one it had pending, is
     /// taken down again rather than counted as another surface.
     asked: VecDeque<window::Id>,
+    /// The tip open while another surface is, which its own would close:
+    /// shown once none is, if it is still open.
+    withheld: Option<(TipSource, SurfaceTip)>,
 }
 
 /// How many of the tips' surfaces asked for are remembered.
@@ -137,6 +143,23 @@ impl Cagents {
                     .shown
                     .as_ref()
                     .is_some_and(|shown| shown.source == source);
+                if self.chrome_tip_withheld() {
+                    self.chrome_tip.withheld = tip.map(|tip| (source, *tip)).or_else(|| {
+                        self.chrome_tip
+                            .withheld
+                            .take()
+                            .filter(|(withheld, _)| *withheld != source)
+                    });
+                    return self.destroy_chrome_tip();
+                }
+                if self
+                    .chrome_tip
+                    .withheld
+                    .as_ref()
+                    .is_some_and(|(withheld, _)| *withheld == source)
+                {
+                    self.chrome_tip.withheld = None;
+                }
                 match tip {
                     // Another source's tip may have opened since.
                     None if !shown_here => Task::none(),
@@ -160,7 +183,7 @@ impl Cagents {
     }
 
     fn show_chrome_tip(&mut self, source: TipSource, tip: SurfaceTip) -> Task<Message> {
-        if !self.chrome_tip_hosts(source) {
+        if !self.chrome_tip_hosts(source) || self.chrome_tip_withheld() {
             return Task::none();
         }
         let Some(parent) = self.core.main_window_id() else {
@@ -258,15 +281,11 @@ impl Cagents {
     ///
     /// A source must be in the window's view, since a host the view stops
     /// building tells of none, and a toolbar's page must be in; and no
-    /// other surface may be open or asked for, nor a dialog or the switcher
-    /// open over the window.
+    /// dialog or the switcher may be open over the window, which hides the
+    /// pages. A hosted tip may still be withheld: see
+    /// [`Self::chrome_tip_withheld`].
     fn chrome_tip_hosts(&self, source: TipSource) -> bool {
-        if !super::chrome_popup::surfaces()
-            || self.chrome_tip.in_window
-            || !self.chrome_tip.others.is_empty()
-            || self.window_layer_open()
-            || self.chrome_popup_surface_shown()
-            || self.browser_menu_open()
+        if !super::chrome_popup::surfaces() || self.chrome_tip.in_window || self.window_layer_open()
         {
             return false;
         }
@@ -282,16 +301,46 @@ impl Cagents {
         }
     }
 
+    /// Whether another surface is open, or asked for, that a tip's would
+    /// close, so the chrome's tips aren't shown.
+    fn chrome_tip_withheld(&self) -> bool {
+        !self.chrome_tip.others.is_empty()
+            || self.chrome_popup_surface_shown()
+            || self.browser_menu_open()
+    }
+
     /// After an update, takes the tip's surface down once its chrome no
-    /// longer hosts its tips, or the interface scale has changed under it.
+    /// longer hosts its tips, or the interface scale has changed under it,
+    /// keeping it to show again while another surface withholds it; and
+    /// shows a withheld tip once nothing does.
     pub(super) fn reconcile_chrome_tip(&mut self, task: Task<Message>) -> Task<Message> {
-        let Some(shown) = &self.chrome_tip.shown else {
-            return task;
-        };
-        if self.chrome_tip_hosts(shown.source) && shown.ui_scale == self.settings.ui_scale {
+        if let Some(shown) = &self.chrome_tip.shown {
+            if !self.chrome_tip_hosts(shown.source) || shown.ui_scale != self.settings.ui_scale {
+                return Task::batch([task, self.destroy_chrome_tip()]);
+            }
+            if self.chrome_tip_withheld() {
+                let withheld = (shown.source, shown.tip.clone());
+                let destroyed = self.destroy_chrome_tip();
+                self.chrome_tip.withheld = Some(withheld);
+                return Task::batch([task, destroyed]);
+            }
             return task;
         }
-        Task::batch([task, self.destroy_chrome_tip()])
+        let Some((source, _)) = &self.chrome_tip.withheld else {
+            return task;
+        };
+        // A host that stops hosting tells afresh when it starts again.
+        if !self.chrome_tip_hosts(*source) {
+            self.chrome_tip.withheld = None;
+            return task;
+        }
+        if self.chrome_tip_withheld() {
+            return task;
+        }
+        let Some((source, tip)) = self.chrome_tip.withheld.take() else {
+            return task;
+        };
+        Task::batch([task, self.show_chrome_tip(source, tip)])
     }
 
     /// Notes that surface `window`, other than the window, has opened or
@@ -315,8 +364,9 @@ impl Cagents {
         }
     }
 
-    /// Whether `window` was the tip's surface, which the compositor has
-    /// closed. The tip shows again the next time its control is rested on.
+    /// Notes that surface `window`, other than the window, has closed:
+    /// whether it was the tip's, which the compositor has closed. The tip
+    /// shows again the next time its control is rested on.
     pub(super) fn chrome_tip_surface_closed(&mut self, window: window::Id) -> bool {
         self.chrome_tip.others.remove(&window);
         let closed = self
@@ -387,21 +437,22 @@ mod tests {
         assert_eq!((placed.anchor_rect.y, placed.anchor_rect.height), (300, 1));
     }
 
-    /// The view hosts a source's tips by what the update shows them by:
-    /// a page's toolbar only once its page is in, and no chrome while
-    /// another popup surface is shown, which a tip's would close.
+    fn a_tip() -> SurfaceTip {
+        tip(
+            TipSide::Below,
+            iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(32.0, 32.0)),
+        )
+    }
+
+    /// The view hosts a source's tips by what the update shows them by: a
+    /// page's toolbar only once its page is in. While a page's menu is open,
+    /// a tip shown is taken down and kept, and shown again once it closes.
     #[test]
-    fn tips_are_hosted_with_no_other_popup_shown_and_a_toolbar_once_its_page_is_in() {
+    fn a_tip_is_withheld_while_a_pages_menu_is_open_and_a_toolbar_hosts_once_its_page_is_in() {
         let _surfaces = super::super::chrome_popup::tests::WithSurfaces::on();
         let (mut app, card) = super::super::browser_menu::tests::app_with_page();
         let toolbar = TipSource::Toolbar(card);
         assert!(app.chrome_tip_hosts(TipSource::TitleBar));
-        assert!(app.chrome_tip_hosts(toolbar));
-
-        drop(app.open_browser_menu(card, super::super::browser_menu::tests::menu()));
-        assert!(!app.chrome_tip_hosts(TipSource::TitleBar));
-        assert!(!app.chrome_tip_hosts(toolbar));
-        drop(app.update_browser_menu(super::super::browser_menu::Action::Dismiss));
         assert!(app.chrome_tip_hosts(toolbar));
 
         let page = app.cards.insert(card, CardRuntime::Loading);
@@ -412,39 +463,62 @@ mod tests {
         assert!(app.chrome_tip_hosts(TipSource::TitleBar));
         app.cards.insert(card, page.unwrap());
 
-        // A tip shown is taken down once its chrome stops hosting.
-        let tip = tip(
-            TipSide::Below,
-            iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(32.0, 32.0)),
-        );
-        drop(app.update_chrome_tip(Action::Shown(toolbar, Some(Box::new(tip)))));
+        drop(app.update_chrome_tip(Action::Shown(toolbar, Some(Box::new(a_tip())))));
         assert!(app.chrome_tip.shown.is_some());
         drop(app.open_browser_menu(card, super::super::browser_menu::tests::menu()));
+        // Still hosted, so not drawn in the window under the page.
+        assert!(app.chrome_tip_hosts(toolbar));
         drop(app.reconcile_chrome_tip(Task::none()));
         assert!(app.chrome_tip.shown.is_none());
+        assert!(app.chrome_tip.withheld.is_some());
+
+        drop(app.update_browser_menu(super::super::browser_menu::Action::Dismiss));
+        drop(app.reconcile_chrome_tip(Task::none()));
+        assert!(
+            app.chrome_tip
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.source == toolbar)
+        );
+        assert!(app.chrome_tip.withheld.is_none());
     }
 
-    /// Another surface open, such as a text field's own context menu, keeps
-    /// tips in the window until it closes; a tip's surface opening after it
-    /// was taken down is taken down again, and isn't counted as another.
+    /// Another surface open, such as a text field's own context menu, told
+    /// of only by its opening and closing, withholds tips until it closes,
+    /// even while an update is being prepared; a tip's surface opening after
+    /// it was taken down is taken down again, and isn't counted as another.
     #[test]
-    fn tips_are_drawn_in_the_window_while_another_surface_is_open() {
+    fn tips_are_withheld_while_another_surface_is_open() {
         let _surfaces = super::super::chrome_popup::tests::WithSurfaces::on();
         let (mut app, _) = super::super::browser_menu::tests::app_with_page();
+        let size = iced::Size::new(120.0, 60.0);
         let menu = window::Id::unique();
-        assert!(app.chrome_tip_surface_opened(menu).is_none());
-        assert!(!app.chrome_tip_hosts(TipSource::TitleBar));
-        assert!(!app.chrome_tip_surface_closed(menu));
-        assert!(app.chrome_tip_hosts(TipSource::TitleBar));
+        drop(app.update(Message::WindowResized { window: menu, size }));
+        assert!(app.chrome_tip_withheld());
+        let shown =
+            app.update_chrome_tip(Action::Shown(TipSource::TitleBar, Some(Box::new(a_tip()))));
+        drop(app.reconcile_chrome_tip(shown));
+        assert!(app.chrome_tip.shown.is_none());
+        assert!(app.chrome_tip.withheld.is_some());
 
-        let tip = tip(
-            TipSide::Below,
-            iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(32.0, 32.0)),
-        );
-        drop(app.update_chrome_tip(Action::Shown(TipSource::TitleBar, Some(Box::new(tip)))));
-        let surface = app.chrome_tip.shown.as_ref().unwrap().surface;
+        app.update_prepared = true;
+        drop(app.update(Message::WindowCloseRequested(menu)));
+        app.update_prepared = false;
+        assert!(!app.chrome_tip_withheld());
+        let surface = app
+            .chrome_tip
+            .shown
+            .as_ref()
+            .expect("the withheld tip is shown once the menu closes")
+            .surface;
+
         drop(app.update_chrome_tip(Action::Shown(TipSource::TitleBar, None)));
-        assert!(app.chrome_tip_surface_opened(surface).is_some());
-        assert!(app.chrome_tip_hosts(TipSource::TitleBar));
+        assert!(app.chrome_tip.shown.is_none());
+        drop(app.update(Message::WindowResized {
+            window: surface,
+            size,
+        }));
+        assert!(!app.chrome_tip_withheld());
+        assert!(app.chrome_tip.withheld.is_none());
     }
 }
