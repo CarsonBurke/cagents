@@ -1178,6 +1178,10 @@ impl Handle {
             let Some(iterator) = scan.as_mut() else {
                 return Ok(false);
             };
+            let directory = iterator
+                .fd()
+                .and_then(|fd| rustix::io::fcntl_dupfd_cloexec(fd, 0))
+                .map_err(|error| error.to_string())?;
             let entries = iterator
                 .by_ref()
                 .filter(|result| {
@@ -1187,14 +1191,6 @@ impl Handle {
                 })
                 .take(32)
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
-            if entries.is_empty() {
-                *scan = None;
-                return Ok(false);
-            }
-            let directory = iterator
-                .fd()
-                .and_then(|fd| rustix::io::fcntl_dupfd_cloexec(fd, 0))
                 .map_err(|error| error.to_string())?;
             let more = entries.len() == 32;
             if !more {
@@ -1539,7 +1535,7 @@ mod tests {
         std::thread::scope(|scope| {
             let (finished, done) = std::sync::mpsc::channel();
             let handle = &handle;
-            scope.spawn(move || {
+            let sweep = scope.spawn(move || {
                 assert!(!handle.sweep_prechecks().unwrap());
                 finished.send(()).unwrap();
             });
@@ -1552,6 +1548,7 @@ mod tests {
                 == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
             let published = std::fs::rename(&stage, &receipt);
             drop(publisher);
+            sweep.join().unwrap();
             assert!(enumerated, "the census never reached the staging entry");
             assert!(
                 waited,

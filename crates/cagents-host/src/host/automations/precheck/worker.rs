@@ -76,13 +76,22 @@ pub(in crate::host::automations) fn open_precheck_census(root: &Path) -> io::Res
     // The same sealed Darwin system links permitted for local state stores
     // can lead to the precheck root. The resolver refuses any other symlink.
     let path = crate::secure_file::sqlite_path(&absolute);
-    let filesystem = Path::new("/");
-    let relative = path.strip_prefix(filesystem).map_err(io::Error::other)?;
-    let filesystem = fs_safety::Root::open(filesystem)?;
-    let directory = fs_safety::open_beneath(&filesystem, relative).map_err(io::Error::other)?;
-    if !directory.metadata()?.is_dir() {
-        return Err(io::ErrorKind::NotADirectory.into());
+    let search = rfs::OFlags::from_bits_retain(fs_safety::DIRECTORY_HANDLE.cast_unsigned())
+        | rfs::OFlags::NOFOLLOW
+        | rfs::OFlags::CLOEXEC;
+    let mut directory = rfs::open("/", search, rfs::Mode::empty())?;
+    // Follow actual directory components, including a configured path's `..`,
+    // without looking up an ancestor by name again after opening it.
+    for component in path.components().skip(1) {
+        directory = rfs::openat(
+            &directory,
+            component.as_os_str(),
+            search,
+            rfs::Mode::empty(),
+        )?;
     }
+    let read = rfs::OFlags::RDONLY | rfs::OFlags::DIRECTORY | rfs::OFlags::CLOEXEC;
+    let directory = rfs::openat(directory, ".", read, rfs::Mode::empty())?;
     Ok(rfs::Dir::new(directory)?)
 }
 
@@ -1043,10 +1052,11 @@ mod tests {
                 .unwrap();
         }
         let root = original.join("prechecks");
-        let mut census = open_precheck_census(&root).unwrap();
+        let configured_root = root.join("../prechecks");
+        let mut census = open_precheck_census(&configured_root).unwrap();
         fs::rename(&original, &moved).unwrap();
         symlink(&replacement, &original).unwrap();
-        assert!(open_precheck_census(&root).is_err());
+        assert!(open_precheck_census(&configured_root).is_err());
         let entry = census
             .by_ref()
             .map(Result::unwrap)
