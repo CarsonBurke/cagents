@@ -68,6 +68,8 @@ pub(super) fn screen(terminal: &mut Terminal<'_>, budget: usize) -> Result<Vec<u
 const RESET: &[u8] = b"\x1b[0m";
 const HOME: &[u8] = b"\x1b[H";
 const NEWLINE: &[u8] = b"\r\n";
+const HISTORY_BLOCK_ROWS: u32 = 16 * 1024;
+const HISTORY_SUB_BLOCK_ROWS: u32 = 1024;
 
 /// The active area with everything that is not content: modes, scrolling
 /// region, tab stops, keyboard protocols, working directory, cursor style
@@ -106,13 +108,12 @@ fn active(terminal: &Terminal<'_>) -> Result<Vec<u8>, ghostty_vt::Error> {
 }
 
 /// The newest scrollback that fits in `budget` bytes, without a final line
-/// break. Try the whole range with a bounded writer for the common case.
-/// On overflow, work backward by storage page, then find the first row
-/// that fits inside the one remaining page.
+/// break. Work backward in blocks aligned to storage pages. Shrink the
+/// first overflowing block to find the first row that fits.
 fn history(terminal: &Terminal<'_>, budget: usize) -> Result<Vec<u8>, ghostty_vt::Error> {
     let after =
         u32::try_from(terminal.scrollback_rows()?).map_err(|_| ghostty_vt::Error::InvalidValue)?;
-    if after == 0 {
+    if after == 0 || budget == 0 {
         return Ok(Vec::new());
     }
     let right = terminal.cols()?.saturating_sub(1);
@@ -120,52 +121,67 @@ fn history(terminal: &Terminal<'_>, budget: usize) -> Result<Vec<u8>, ghostty_vt
         x: right,
         y: after - 1,
     }))?;
-    if let Some(all) = formatted_history(terminal, 0, &end, true, budget)? {
-        return Ok(all);
-    }
     if !terminal.has_failed_resize()
-        && let Some(history) = history_by_page(terminal, after, end.clone(), right, budget)?
+        && let Some(history) = history_by_block(terminal, after, end.clone(), right, budget)?
     {
         return Ok(history);
     }
     // A partial resize can leave pages at different widths. Let Ghostty
     // select each interior page at its own width in a single selection.
+    if let Some(all) = formatted_history(terminal, 0, &end, true, budget)? {
+        return Ok(all);
+    }
     Ok(fit_history(terminal, 1..after, &end, true, budget)?.unwrap_or_default())
 }
 
-fn history_by_page<'t>(
+fn history_by_block<'t>(
     terminal: &'t Terminal<'_>,
     mut after: u32,
     mut end: GridRef<'t>,
     right: u16,
     budget: usize,
 ) -> Result<Option<Vec<u8>>, ghostty_vt::Error> {
-    let mut pages = Vec::new();
+    let mut blocks = Vec::new();
     let mut used = 0;
+    let mut block_rows = HISTORY_BLOCK_ROWS;
     loop {
-        let top = (after - 1).saturating_sub(u32::from(end.page_row()));
-        let last_page = pages.is_empty();
-        let separator = if last_page { 0 } else { NEWLINE.len() };
+        let page_top = (after - 1).saturating_sub(u32::from(end.page_row()));
+        let last_block = blocks.is_empty();
+        let separator = if last_block { 0 } else { NEWLINE.len() };
         let Some(remaining) = (budget - used).checked_sub(separator) else {
             break;
         };
-        let page = if top == 0 && last_page {
-            // This is the same range that already exceeded the budget.
-            None
+        // Ghostty walks the page list from the oldest page to order each
+        // selection. Group pages so large histories need fewer such walks.
+        let row = after.saturating_sub(block_rows);
+        let top = if row == 0 {
+            0
+        } else if row < page_top {
+            let start = terminal.grid_ref(Point::History(PointCoordinate { x: 0, y: row }))?;
+            row - u32::from(start.page_row())
         } else {
-            formatted_history(terminal, top, &end, last_page, remaining)?
+            page_top
         };
-        match page {
-            Some(page) => {
-                used += page.len() + separator;
-                pages.push(page);
+
+        match formatted_history(terminal, top, &end, last_block, remaining)? {
+            Some(block) => {
+                used += block.len() + separator;
+                blocks.push(block);
+            }
+            None if top < page_top => {
+                block_rows = if block_rows == HISTORY_BLOCK_ROWS && after > HISTORY_SUB_BLOCK_ROWS {
+                    HISTORY_SUB_BLOCK_ROWS
+                } else {
+                    0
+                };
+                continue;
             }
             None => {
                 if let Some(page) =
-                    fit_history(terminal, top + 1..after, &end, last_page, remaining)?
+                    fit_history(terminal, top + 1..after, &end, last_block, remaining)?
                 {
                     used += page.len() + separator;
-                    pages.push(page);
+                    blocks.push(page);
                 }
                 break;
             }
@@ -187,14 +203,14 @@ fn history_by_page<'t>(
     // Untrimmed VT ends each physical row except the last with CRLF.
     // Ghostty closes page-local style and hyperlinks at the end of each
     // storage page. Joining at those same boundaries preserves its output.
-    let mut pages = pages.into_iter().rev();
-    let mut history = pages.next().unwrap_or_default();
+    let mut blocks = blocks.into_iter().rev();
+    let mut history = blocks.next().unwrap_or_default();
     history
         .try_reserve_exact(used - history.len())
         .map_err(|_| ghostty_vt::Error::OutOfMemory)?;
-    for page in pages {
+    for block in blocks {
         history.extend_from_slice(NEWLINE);
-        history.extend_from_slice(&page);
+        history.extend_from_slice(&block);
     }
     Ok(Some(history))
 }
@@ -431,11 +447,11 @@ mod tests {
         let mut terminal = Terminal::new(TerminalOptions {
             cols: COLS,
             rows: ROWS,
-            max_scrollback: 2 * 1024 * 1024,
+            max_scrollback: 8 * 1024 * 1024,
         })
         .unwrap();
         terminal.vt_write(b"\x1b[44m\x1b]8;id=fixture;https://example.com/build\x1b\\");
-        for line in 0..2048 {
+        for line in 0..10_000 {
             if line % 5 == 0 {
                 terminal.vt_write(b"\r\n\r\n");
             }
@@ -452,7 +468,8 @@ mod tests {
         };
         let newest = terminal.scrollback_rows().unwrap() as u32 - 1;
         let end = row_end(newest);
-        let preceding = newest - u32::from(end.page_row()) - 1;
+        let first_block = newest + 1 - HISTORY_BLOCK_ROWS;
+        let preceding = first_block - u32::from(row_end(first_block).page_row()) - 1;
         let wanted = preceding - u32::from(row_end(preceding).page_row()) / 2;
         assert!(wanted > 0);
         let exact = |first| {
