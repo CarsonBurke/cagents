@@ -3031,6 +3031,8 @@ fn perform_update(
             ));
         }
     }
+    let target_root = installation.prefix.join("versions").join(&release.version);
+    let target_daemon = target_root.join("bin/cagentsd");
     let mut install_result = (|| {
         if confirmed.replaces_daemon {
             // A failed prepare can strand an immutable Prepared checkpoint.
@@ -3069,11 +3071,6 @@ fn perform_update(
             survivors,
             &mut guard,
         )?;
-        let target_daemon = installation
-            .prefix
-            .join("versions")
-            .join(&release.version)
-            .join("bin/cagentsd");
         if confirmed.replaces_daemon {
             survivors.authorize_successor(
                 &target_daemon,
@@ -3128,8 +3125,15 @@ fn perform_update(
         survivors,
         &guard,
     );
-    // Do not let a recovery UI autostart the frozen previous executable while
-    // ownership or Prepared recovery is unresolved.
+    #[cfg(target_os = "linux")]
+    if recovery_result.is_err()
+        && crate::daemon::running_executable()
+            .is_ok_and(|executable| executable.as_ref() == Some(&target_daemon))
+    {
+        guard.set_fallback_executable(target_root.join("bin/cagents-ui"));
+        guard.set_recovery_restore_only();
+        guard.leave_launch_fence_with_successor();
+    }
     recovery_result?;
     let slots = guard.reopened_slots();
     let reopen_result = guard

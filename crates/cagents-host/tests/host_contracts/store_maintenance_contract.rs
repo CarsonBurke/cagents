@@ -19,9 +19,8 @@ use std::{
             process::CommandExt,
         },
     },
-    process::{Child, Command, Output, Stdio},
-    thread,
-    time::{Duration, Instant},
+    process::{Command, Output},
+    time::Duration,
 };
 
 fn maintenance(lock: &File, slot: i32, arguments: &[&str]) -> Output {
@@ -99,47 +98,35 @@ fn inherited_store_maintenance_forwards_reservation_to_matched_daemon() {
     }
 }
 
-struct WorkspaceDaemon(Child);
+struct WorkspaceDaemon;
 
 impl WorkspaceDaemon {
     fn start(guard: Option<&UiUpdateGuard>, candidate: bool) -> (Self, ControlClient) {
         let executable = cli::cagentsd().canonicalize().unwrap();
-        let mut command = Command::new(&executable);
-        command.stdin(Stdio::null()).stdout(Stdio::null());
+        let mut command = Command::new(cli::cagents());
+        command.args(["daemon", "start"]);
         if let Some(guard) = guard {
             guard.inherit_for_install(&mut command).unwrap();
         }
         if candidate {
             command.env("CAGENTS_INSTALL_CANDIDATE_DAEMON", &executable);
         }
-        let mut daemon = Self(command.spawn().unwrap());
+        let daemon = Self;
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
         let socket = RuntimePaths::discover().unwrap().socket;
-        let deadline = Instant::now() + Duration::from_secs(25);
-        loop {
-            assert!(daemon.0.try_wait().unwrap().is_none(), "daemon exited");
-            if let Ok(client) = ControlClient::connect(&socket) {
-                return (daemon, client);
-            }
-            assert!(Instant::now() < deadline, "daemon did not open its socket");
-            thread::sleep(Duration::from_millis(20));
-        }
+        (daemon, ControlClient::connect(&socket).unwrap())
     }
 }
 
 impl Drop for WorkspaceDaemon {
     fn drop(&mut self) {
-        if self.0.try_wait().unwrap().is_none() {
-            // SAFETY: this child is owned and has not been reaped.
-            unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while self.0.try_wait().unwrap().is_none() {
-                if Instant::now() >= deadline {
-                    self.0.kill().unwrap();
-                    self.0.wait().unwrap();
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+        // The User fixture has its own runtime and a single daemon at a time.
+        if let Err(error) = daemon::terminate_daemon_from_lock(Duration::from_secs(5)) {
+            assert!(
+                std::thread::panicking(),
+                "could not stop the fixture daemon: {error}"
+            );
         }
     }
 }
@@ -198,6 +185,13 @@ fn a_managed_replacement_with_a_locked_workspace_is_unresolved() {
     assert!(
         !outcome.status.success(),
         "unexpected usable recovery: {state:?} {outcome:?}"
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_reader(File::open(&outcome_path).unwrap()).unwrap();
+    assert_eq!(receipt["outcome"]["state"], "unverified");
+    assert_eq!(
+        receipt["outcome"]["serving"],
+        serde_json::to_value(client.proof()).unwrap()
     );
     assert!(matches!(state, StartupState::Retained { detail } if detail.contains("workspace")));
     assert!(client.workspace_registry_identity().is_err());
