@@ -746,6 +746,11 @@ fn read_listing<E: crate::repository::ProcessExecutor>(
 ) -> Result<Listing, Failure> {
     let read_at = jiff::Timestamp::now();
     let read = gh.authored_pull_requests(repository, OPEN, AUTHORED, cancellation)?;
+    // Check pagination can stop at the first page on cancellation. The
+    // daemon must keep its last completed listing in that case.
+    if cancellation.is_cancelled() {
+        return Err("GitHub listing was cancelled".to_owned().into());
+    }
     Ok(Listing {
         at: Instant::now(),
         read_at,
@@ -942,6 +947,7 @@ mod tests {
         /// How the probe fails, if it does: a status line.
         probe_fails: std::sync::Mutex<Option<&'static str>>,
         listing_fails: std::sync::atomic::AtomicBool,
+        cancel_after_listing: std::sync::atomic::AtomicBool,
         listing_failed_at: std::sync::Mutex<Option<Instant>>,
         /// When the listing's GraphQL quota resets, while it is spent.
         graphql_exhausted_until: std::sync::Mutex<Option<u64>>,
@@ -962,6 +968,7 @@ mod tests {
                 pending: false.into(),
                 probe_fails: Default::default(),
                 listing_fails: false.into(),
+                cancel_after_listing: false.into(),
                 listing_failed_at: Default::default(),
                 graphql_exhausted_until: Default::default(),
                 listed: std::sync::Mutex::new(FIRST.into()),
@@ -984,7 +991,7 @@ mod tests {
         fn execute(
             &self,
             command: &CommandSpec,
-            _: &CancellationToken,
+            cancellation: &CancellationToken,
         ) -> Result<ProcessOutput, ProcessFailure> {
             use std::sync::atomic::Ordering;
             let arguments = command
@@ -1031,9 +1038,18 @@ mod tests {
                 let listed = self.listed.lock().unwrap().clone();
                 let mut open =
                     serde_json::to_value(pull_request(1, "feature", "a", "OPEN", &listed)).unwrap();
-                open["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
+                let mut contexts = serde_json::json!({"nodes": [
                     {"__typename": "CheckRun", "name": "ci", "status": checks, "conclusion": "SUCCESS"}
-                ]}}}}]});
+                ]});
+                if self.cancel_after_listing.load(Ordering::SeqCst) {
+                    contexts["totalCount"] = 2.into();
+                    contexts["pageInfo"] =
+                        serde_json::json!({"hasNextPage": true, "endCursor": "remaining-checks"});
+                    cancellation.cancel();
+                }
+                open["commits"] = serde_json::json!({"nodes": [
+                    {"commit": {"statusCheckRollup": {"contexts": contexts}}}
+                ]});
                 let body = serde_json::json!({"data": {
                     "viewer": {"login": "me"},
                     "open": {"nodes": [open]},
@@ -1067,6 +1083,20 @@ mod tests {
                 ),
             )
         }
+    }
+
+    #[test]
+    fn cancelled_listing_is_discarded() {
+        let forge = Forge::new();
+        forge
+            .cancel_after_listing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let gh = GitHubService::new("gh", forge.clone());
+        let cancellation = CancellationToken::new();
+        let result = read_listing(&gh, &key("me"), Probe::Unknown, &cancellation);
+        assert!(cancellation.is_cancelled());
+        assert_eq!(forge.take(), ["listing"]);
+        assert!(result.is_err());
     }
 
     #[test]
