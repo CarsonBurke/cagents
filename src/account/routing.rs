@@ -147,22 +147,29 @@ impl AntigravityPool {
     }
 
     fn remaining(self, snapshot: &UsageSnapshot, now: u64) -> Option<f32> {
-        let windows = snapshot.windows.iter().filter(|window| {
-            if window.kind != WindowKind::Scoped {
-                return false;
-            }
-            // The bucket IDs come from /usage. The pool and window names in
-            // the surrounding key may change without changing these IDs.
-            let bucket = window
-                .key
-                .strip_prefix("agy:")
-                .and_then(|key| key.rsplit_once(':'));
-            matches!(
-                (self, bucket.map(|(_, id)| id)),
-                (Self::Gemini, Some("gemini-5h" | "gemini-weekly"))
-                    | (Self::ClaudeAndGpt, Some("3p-5h" | "3p-weekly"))
-            )
-        });
+        // Stable bucket IDs identify the group within /usage. All windows
+        // of that group apply, including periods added by the provider.
+        let mut groups =
+            snapshot
+                .windows
+                .iter()
+                .filter_map(Self::bucket)
+                .filter_map(|(group, id)| {
+                    matches!(
+                        (self, id),
+                        (Self::Gemini, "gemini-5h" | "gemini-weekly")
+                            | (Self::ClaudeAndGpt, "3p-5h" | "3p-weekly")
+                    )
+                    .then_some(group)
+                });
+        let group = groups.next()?;
+        if groups.any(|other| other != group) {
+            return None;
+        }
+        let windows = snapshot
+            .windows
+            .iter()
+            .filter(|window| Self::bucket(window).is_some_and(|(name, _)| name == group));
         if !fresh_windows(snapshot, now, windows.clone())
             || windows
                 .clone()
@@ -171,6 +178,13 @@ impl AntigravityPool {
             return None;
         }
         windows.map(super::UsageWindow::left).reduce(f32::min)
+    }
+
+    fn bucket(window: &super::UsageWindow) -> Option<(&str, &str)> {
+        if window.kind != WindowKind::Scoped {
+            return None;
+        }
+        window.key.strip_prefix("agy:")?.rsplit_once(':')
     }
 }
 
@@ -465,28 +479,26 @@ mod tests {
                 &[],
             )
             .unwrap();
-        let reading = |gemini, others, gemini_reset| {
-            let window = |id: &str, used, resets_at| UsageWindow {
-                key: format!("agy:relabelled:{id}"),
-                kind: WindowKind::Scoped,
-                label: "Display name".into(),
-                used,
-                resets_at,
-                span_secs: None,
-                binding: false,
-            };
-            Entry {
-                identity: Some(identity.clone()),
-                snapshot: UsageSnapshot {
-                    windows: vec![
-                        window("gemini-weekly", gemini, gemini_reset),
-                        window("3p-weekly", others, None),
-                    ],
-                    ordinary_usage_allowed: Some(true),
-                    ..UsageSnapshot::state(UsageStatus::Ok, "", now)
-                },
-                inventory_observed_at: Some(now),
-            }
+        let window = |group: &str, id: &str, used, resets_at| UsageWindow {
+            key: format!("agy:{group}:{id}"),
+            kind: WindowKind::Scoped,
+            label: "Display name".into(),
+            used,
+            resets_at,
+            span_secs: None,
+            binding: false,
+        };
+        let reading = |gemini, others, gemini_reset| Entry {
+            identity: Some(identity.clone()),
+            snapshot: UsageSnapshot {
+                windows: vec![
+                    window("group-1", "gemini-weekly", gemini, gemini_reset),
+                    window("group-2", "3p-weekly", others, None),
+                ],
+                ordinary_usage_allowed: Some(true),
+                ..UsageSnapshot::state(UsageStatus::Ok, "", now)
+            },
+            inventory_observed_at: Some(now),
         };
         let mut entries = std::collections::BTreeMap::from([
             (preferred.cache_key().unwrap(), reading(0.5, 1.0, None)),
@@ -509,6 +521,15 @@ mod tests {
         assert_eq!(choose(Some("gpt-oss-120b-medium"), &entries), alternate);
         assert_eq!(choose(Some("gemini-flash"), &entries), preferred);
         assert_eq!(choose(Some("unmapped-model"), &entries), preferred);
+
+        // A new period in a recognized pool can bind it too.
+        entries
+            .get_mut(&alternate.cache_key().unwrap())
+            .unwrap()
+            .snapshot
+            .windows
+            .push(window("group-2", "monthly", 1.0, None));
+        assert_eq!(choose(Some("claude-sonnet"), &entries), preferred);
 
         // A candidate with only its Gemini pool left cannot supply Claude.
         entries.insert(alternate.cache_key().unwrap(), reading(0.0, 1.0, None));

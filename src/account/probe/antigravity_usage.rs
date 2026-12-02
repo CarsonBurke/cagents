@@ -118,22 +118,34 @@ fn quota(report: &Value) -> Result<Quota, ReadError> {
     let mut windows = Vec::new();
     let mut pools = 0;
     let mut exhausted_pools = 0;
+    let mut unreadable = false;
     for group in groups {
         let Some(pool) = group["name"].as_str().and_then(clean_label) else {
+            unreadable = true;
+            continue;
+        };
+        let Some(buckets) = group["buckets"].as_array() else {
+            unreadable = true;
             continue;
         };
         let pool_id = group["id"].as_str().and_then(clean_label);
         let pool_key = pool_id.as_deref().unwrap_or(&pool);
         let mut own: Vec<UsageWindow> = Vec::new();
-        for bucket in group["buckets"].as_array().into_iter().flatten() {
+        for bucket in buckets {
             if windows.len() + own.len() == MAX_WINDOWS {
                 break;
             }
-            if let Some(window) = window(&pool, pool_key, bucket)
-                && !windows
-                    .iter()
-                    .chain(&own)
-                    .any(|existing: &UsageWindow| existing.key == window.key)
+            if bucket["disabled"] == true {
+                continue;
+            }
+            let Some(window) = window(&pool, pool_key, bucket) else {
+                unreadable = true;
+                continue;
+            };
+            if !windows
+                .iter()
+                .chain(&own)
+                .any(|existing: &UsageWindow| existing.key == window.key)
             {
                 own.push(window);
             }
@@ -152,7 +164,11 @@ fn quota(report: &Value) -> Result<Quota, ReadError> {
         }
     }
     if windows.is_empty() {
-        return Err(ReadError::NoQuota);
+        return Err(if unreadable {
+            ReadError::Unreadable
+        } else {
+            ReadError::NoQuota
+        });
     }
     Ok(Quota {
         windows,
@@ -161,9 +177,6 @@ fn quota(report: &Value) -> Result<Quota, ReadError> {
 }
 
 fn window(pool: &str, pool_key: &str, bucket: &Value) -> Option<UsageWindow> {
-    if bucket["disabled"] == true {
-        return None;
-    }
     let remaining = bucket["remaining_fraction"]
         .as_f64()
         .filter(|fraction| (0.0..=1.0).contains(fraction))?;
@@ -349,6 +362,22 @@ mod tests {
         for error in [ReadError::NoQuota, ReadError::Unsupported] {
             assert!(!error.retryable());
         }
+    }
+
+    #[test]
+    fn malformed_enabled_buckets_do_not_mean_no_quota() {
+        let report = |bucket| {
+            json!({
+                "status": "SUCCESS",
+                "command": {"name":"usage", "data":{"groups":[
+                    {"name":"Gemini Models", "buckets":[bucket]}
+                ]}}
+            })
+        };
+        let invalid = json!({"id":"gemini-5h", "window":"5h", "remaining_fraction":-1});
+        let disabled = json!({"id":"gemini-5h", "window":"5h", "disabled":true});
+        assert_eq!(quota(&report(invalid)), Err(ReadError::Unreadable));
+        assert_eq!(quota(&report(disabled)), Err(ReadError::NoQuota));
     }
 
     #[test]

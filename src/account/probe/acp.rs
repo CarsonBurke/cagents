@@ -898,6 +898,7 @@ mod tests {
         assert!(unavailable.identity.is_some());
         assert!(unavailable.catalog.is_some());
         assert!(unavailable.snapshot.windows.is_empty());
+        assert_eq!(unavailable.quota_error, Some(ReadError::NoQuota));
         // Quota it could not read is no evidence of an allowance.
         assert_eq!(unavailable.snapshot.ordinary_usage_allowed, None);
         assert_eq!(
