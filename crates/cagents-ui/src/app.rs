@@ -14,6 +14,8 @@ mod chat_close;
 mod chat_ui;
 #[cfg(feature = "integrated-browser")]
 mod chrome_popup;
+#[cfg(feature = "integrated-browser")]
+mod chrome_tip;
 mod chrome_ui;
 use cagents_ui_transcript::command_text;
 mod context_sections;
@@ -5568,6 +5570,8 @@ pub enum Message {
     BrowserMenu(browser_menu::Action),
     #[cfg(feature = "integrated-browser")]
     ChromePopup(chrome_popup::Action),
+    #[cfg(feature = "integrated-browser")]
+    ChromeTip(chrome_tip::Action),
     BrowserAgent(browser_agents::Action),
     RetryCard(CardId),
     /// Enter pressed on an ended terminal's final screen.
@@ -6415,6 +6419,9 @@ pub struct Cagents {
     /// The chrome popup shown as a surface of its own, if one is.
     #[cfg(feature = "integrated-browser")]
     chrome_popup: chrome_popup::State,
+    /// The chrome's tooltip shown as a surface of its own, if one is.
+    #[cfg(feature = "integrated-browser")]
+    chrome_tip: chrome_tip::State,
     terminal_teardowns: Vec<JoinHandle<()>>,
     #[cfg(feature = "integrated-browser")]
     browser_factory: Option<Arc<RawWaylandSubsurfaceFactory>>,
@@ -13324,8 +13331,11 @@ impl Cagents {
                 Some(CardRuntime::Loading) | None => true,
                 _ => false,
             };
+            // Its tips open over the page, which draws over what the window
+            // draws.
+            let toolbar = self.chrome_tips(chrome_tip::TipSource::Toolbar(id), toolbar.into());
             let mut rows: Vec<Element<'a, Message>> =
-                vec![toolbar.into(), crate::design::horizontal_rule()];
+                vec![toolbar, crate::design::horizontal_rule()];
             rows.extend(self.browser_agent_notices(id, session.id));
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
@@ -18138,6 +18148,8 @@ impl Application for Cagents {
             browser_menu: browser_menu::State::default(),
             #[cfg(feature = "integrated-browser")]
             chrome_popup: chrome_popup::State::default(),
+            #[cfg(feature = "integrated-browser")]
+            chrome_tip: chrome_tip::State::default(),
             terminal_teardowns: Vec::new(),
             #[cfg(feature = "integrated-browser")]
             browser_factory: None,
@@ -19005,6 +19017,8 @@ impl Application for Cagents {
         let task = self.reconcile_browser_menu(task);
         #[cfg(feature = "integrated-browser")]
         let task = self.reconcile_chrome_popup(task);
+        #[cfg(feature = "integrated-browser")]
+        let task = self.reconcile_chrome_tip(task);
         self.reconcile_phone_popover();
         let task = self.resume_deferred_update_review(task);
         let task = self.finish_update(
@@ -20324,7 +20338,9 @@ impl Cagents {
                 // Closing a popup must not begin main-window shutdown.
                 if self.core.main_window_id() != Some(window) {
                     #[cfg(feature = "integrated-browser")]
-                    if !self.browser_menu_surface_closed(window) {
+                    if !self.browser_menu_surface_closed(window)
+                        && !self.chrome_tip_surface_closed(window)
+                    {
                         return self.chrome_popup_surface_closed(window);
                     }
                     return Task::none();
@@ -20755,7 +20771,11 @@ impl Cagents {
                 // the workspace switcher, in the popup's few hundred pixels.
                 if self.core.main_window_id() != Some(window) {
                     #[cfg(feature = "integrated-browser")]
-                    return self.chrome_popup_surface_opened(window);
+                    return if self.chrome_tip_surface_opened(window) {
+                        Task::none()
+                    } else {
+                        self.chrome_popup_surface_opened(window)
+                    };
                     #[cfg(not(feature = "integrated-browser"))]
                     return Task::none();
                 }
@@ -20972,6 +20992,8 @@ impl Cagents {
             Message::BrowserMenu(action) => self.update_browser_menu(action),
             #[cfg(feature = "integrated-browser")]
             Message::ChromePopup(action) => self.update_chrome_popup(action),
+            #[cfg(feature = "integrated-browser")]
+            Message::ChromeTip(action) => self.update_chrome_tip(action),
             Message::BrowserAgent(action) => self.update_browser_agent(action),
             #[cfg(feature = "integrated-browser")]
             Message::ClipboardRead {

@@ -32,6 +32,15 @@ pub enum TipBody<'a> {
 }
 
 impl<'a> TipBody<'a> {
+    /// The same tooltip, owning everything it says, for a surface that
+    /// shows it after the view that named it is gone.
+    pub fn into_owned(self) -> TipBody<'static> {
+        match self {
+            Self::Text(text) => TipBody::Text(Cow::Owned(text.into_owned())),
+            Self::Rich(tip) => TipBody::Rich(tip.into_owned()),
+        }
+    }
+
     /// What the tooltip names: its whole label, or a rich tip's title. This
     /// is what a control that shows the tip is called.
     pub fn title(&self) -> &str {
@@ -198,6 +207,19 @@ impl<'a> RichTip<'a> {
         &self.title
     }
 
+    pub fn into_owned(self) -> RichTip<'static> {
+        RichTip {
+            title: Cow::Owned(self.title.into_owned()),
+            shortcut: self.shortcut.map(KeyChord::into_owned),
+            rows: self.rows.into_iter().map(TipRow::into_owned).collect(),
+            notes: self
+                .notes
+                .into_iter()
+                .map(|(text, tone)| (Cow::Owned(text.into_owned()), tone))
+                .collect(),
+        }
+    }
+
     pub fn shortcut_chord(&self) -> Option<&KeyChord<'a>> {
         self.shortcut.as_ref()
     }
@@ -271,6 +293,18 @@ impl<'a> TipRow<'a> {
             value: TipValue::Shortcut(chord.into()),
             detail: None,
             tone: TipTone::Primary,
+        }
+    }
+
+    fn into_owned(self) -> TipRow<'static> {
+        TipRow {
+            label: Cow::Owned(self.label.into_owned()),
+            value: match self.value {
+                TipValue::Text(text) => TipValue::Text(Cow::Owned(text.into_owned())),
+                TipValue::Shortcut(chord) => TipValue::Shortcut(chord.into_owned()),
+            },
+            detail: self.detail.map(|detail| Cow::Owned(detail.into_owned())),
+            tone: self.tone,
         }
     }
 

@@ -4386,6 +4386,10 @@ impl Cagents {
             .spacing(space::XXS)
             .align_y(Alignment::Center);
         let header = self.native_header(tabs, Some(actions.into()), true);
+        // Its tips open over the panes, and a browser page draws over what
+        // the window draws.
+        #[cfg(feature = "integrated-browser")]
+        let header = self.chrome_tips(super::chrome_tip::TipSource::TitleBar, header);
         widget::column::with_children(vec![header, crate::design::horizontal_rule(), content])
             .width(Length::Fill)
             .height(Length::Fill)

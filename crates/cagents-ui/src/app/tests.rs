@@ -12006,6 +12006,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         browser_menu: browser_menu::State::default(),
         #[cfg(feature = "integrated-browser")]
         chrome_popup: chrome_popup::State::default(),
+        #[cfg(feature = "integrated-browser")]
+        chrome_tip: chrome_tip::State::default(),
         terminal_teardowns: Vec::new(),
         terminal_review_card: None,
         terminal_review_revision: 0,

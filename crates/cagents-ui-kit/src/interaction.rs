@@ -31,6 +31,8 @@ mod keycap;
 pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints};
 mod rich_tip;
 pub use rich_tip::{RichTip, TipBody, TipRow, TipTone, find as find_tips};
+mod surface_tip;
+pub use surface_tip::{SurfaceTip, TipSide, tip_host, tip_surface};
 
 use crate::design::space;
 
@@ -2571,15 +2573,20 @@ struct Tip<'a, Message> {
 
 impl<'a, Message: 'a> Tip<'a, Message> {
     fn content(&mut self) -> &mut Element<'a, Message> {
-        self.content.get_or_insert_with(|| match &self.label {
-            TipBody::Text(label) => tip_surface(label.clone()),
-            TipBody::Rich(tip) => rich_tip::surface(tip.clone()),
-        })
+        self.content.get_or_insert_with(|| tip_content(&self.label))
+    }
+}
+
+/// What a tip's surface holds for `label`.
+fn tip_content<'a, Message: 'a>(label: &TipBody<'a>) -> Element<'a, Message> {
+    match label {
+        TipBody::Text(label) => tip_label_surface(label.clone()),
+        TipBody::Rich(tip) => rich_tip::surface(tip.clone()),
     }
 }
 
 /// What a tooltip's surface holds: its label, padded and wrapped.
-fn tip_surface<'a, Message: 'a>(label: Cow<'a, str>) -> Element<'a, Message> {
+fn tip_label_surface<'a, Message: 'a>(label: Cow<'a, str>) -> Element<'a, Message> {
     // The shell's type scale owns this size. Tooltip text is the whole
     // content of its surface rather than secondary metadata beside something
     // else, so it takes the body role; `design::caption` also mutes its
@@ -2605,7 +2612,7 @@ pub struct PartTip<Message> {
 
 impl<Message: 'static> PartTip<Message> {
     pub fn new(label: Arc<str>, hovered: Instant) -> Self {
-        let content = tip_surface(Cow::Owned(label.to_string()));
+        let content = tip_label_surface(Cow::Owned(label.to_string()));
         let tree = Tree::new(&content);
         Self {
             label,
@@ -2938,6 +2945,48 @@ impl<Message> Effect<'_, Message> {
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut focus);
         focus.0
+    }
+}
+
+impl<'a, Message: 'a> Effect<'a, Message> {
+    /// Tells the host this tooltip is in that its tip is open: see
+    /// [`tip_host`].
+    fn claim_surface_tip(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) {
+        let Some(tip) = self.tip.as_mut() else {
+            return;
+        };
+        // A scrollable lays its content out where it would be unscrolled,
+        // and surfaces are placed in the window's coordinates.
+        let bounds = layout.bounds() - layout.virtual_offset();
+        let pointer = tree.state.downcast_ref::<State>().tip_pointer;
+        let (anchor, side) = match tip.placement {
+            // Above the window's native child surfaces, a tip kept above
+            // them opens below its control as any other does.
+            TipPlacement::Below | TipPlacement::Above => (bounds, TipSide::Below),
+            TipPlacement::Beside => {
+                let level = pointer.map_or(bounds.center_y(), |pointer| bounds.y + pointer.y);
+                (
+                    Rectangle::new(Point::new(bounds.x, level), Size::new(bounds.width, 0.0)),
+                    TipSide::Leading,
+                )
+            }
+        };
+        let Tip { label, content, .. } = tip;
+        let label: &TipBody<'a> = label;
+        surface_tip::claim(anchor, side, label, || {
+            let content = content.get_or_insert_with(|| tip_content(label));
+            if tree.children.len() < 2 {
+                tree.children.push(Tree::new(&*content));
+            }
+            content
+                .as_widget_mut()
+                .layout(
+                    &mut tree.children[1],
+                    renderer,
+                    &layout::Limits::new(Size::ZERO, Size::INFINITE),
+                )
+                .size()
+        });
     }
 }
 
@@ -3528,12 +3577,18 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     }
                     shell.request_redraw();
                 }
-                if state.tooltip.is_animating(now) {
+                // A hosted tip's surface fades it in itself, and goes as
+                // the tip starts to fade out.
+                let hosted = surface_tip::hosted();
+                if state.tooltip.is_animating(now) && !hosted {
                     shell.request_redraw();
                 } else if !visible && state.tip_open {
                     state.tip_open = false;
                     shell.invalidate_layout();
                     shell.request_redraw();
+                }
+                if hosted && visible && state.tip_open {
+                    self.claim_surface_tip(tree, layout, renderer);
                 }
             }
             _ => {}
@@ -3674,7 +3729,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if matches!(self.kind, Kind::RevealWidth { progress, .. } if progress < 1.0) {
             return None;
         }
-        let tip_open = tree.state.downcast_ref::<State>().tip_open;
+        // A host's tips are shown on surfaces of their own.
+        let tip_open = tree.state.downcast_ref::<State>().tip_open && !surface_tip::hosted();
         if let Some(tip) = self.tip.as_mut().filter(|_| tip_open)
             && tree.children.len() < 2
         {
@@ -3689,9 +3745,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             translation,
         );
         let state = tree.state.downcast_ref::<State>();
-        if state.tip_open
-            && let Some(tip) = &mut self.tip
-        {
+        if tip_open && let Some(tip) = &mut self.tip {
             let placement = tip.placement;
             let tip = overlay::Element::new(Box::new(TipOverlay {
                 content: tip.content(),
@@ -3828,43 +3882,68 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for TipOverlay<'_, '_, 
         layout: Layout<'_>,
         cursor: mouse::Cursor,
     ) {
-        if self.progress <= 0.0 {
-            return;
-        }
-        // The same surface as every other floating element
-        // (`design::elevated`), faded as two primitives rather than by
-        // deriving and serializing an entire theme per frame.
-        let component = &theme.current_container().component;
-        let fade = |color: Color| Color {
-            a: color.a * self.progress,
-            ..color
-        };
-        let mut style = *style;
-        style.text_color = fade(component.on.into());
-        renderer.with_layer(layout.bounds(), |renderer| {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: layout.bounds(),
-                    border: cosmic::iced::Border {
-                        color: fade(crate::design::component_rule(theme)),
-                        width: crate::design::BORDER_WIDTH,
-                        radius: crate::design::RADIUS_S.into(),
-                    },
-                    ..Default::default()
-                },
-                fade(component.base.into()),
-            );
-            self.content.as_widget().draw(
-                self.tree,
-                renderer,
-                theme,
-                &style,
-                layout,
-                cursor,
-                &layout.bounds(),
-            );
-        });
+        draw_tip(
+            self.content,
+            self.tree,
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            self.progress,
+        );
     }
+}
+
+/// Draws a tip's `content`, laid out at `layout`, on its surface, faded in
+/// to `progress`.
+#[allow(clippy::too_many_arguments)]
+fn draw_tip<Message>(
+    content: &Element<'_, Message>,
+    tree: &Tree,
+    renderer: &mut Renderer,
+    theme: &Theme,
+    style: &renderer::Style,
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+    progress: f32,
+) {
+    if progress <= 0.0 {
+        return;
+    }
+    // The same surface as every other floating element
+    // (`design::elevated`), faded as two primitives rather than by
+    // deriving and serializing an entire theme per frame.
+    let component = &theme.current_container().component;
+    let fade = |color: Color| Color {
+        a: color.a * progress,
+        ..color
+    };
+    let mut style = *style;
+    style.text_color = fade(component.on.into());
+    renderer.with_layer(layout.bounds(), |renderer| {
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: layout.bounds(),
+                border: cosmic::iced::Border {
+                    color: fade(crate::design::component_rule(theme)),
+                    width: crate::design::BORDER_WIDTH,
+                    radius: crate::design::RADIUS_S.into(),
+                },
+                ..Default::default()
+            },
+            fade(component.base.into()),
+        );
+        content.as_widget().draw(
+            tree,
+            renderer,
+            theme,
+            &style,
+            layout,
+            cursor,
+            &layout.bounds(),
+        );
+    });
 }
 
 struct FadedTheme {
