@@ -6501,6 +6501,9 @@ pub struct Cagents {
     /// What the projects list of pull requests, by repository and number,
     /// which every chat labels its pull request links from.
     pull_request_board: chat_ui::PullRequestBoard,
+    /// The newest the window has seen of each pull request, which every
+    /// surface shows.
+    pull_request_observations: Arc<crate::pull_request_observations::Observations>,
     workspace_view_generation: u64,
     workspace_scroll_id: widget::Id,
     github_availability: HashMap<ProjectId, GitHubAvailability>,
@@ -18223,6 +18226,7 @@ impl Application for Cagents {
                 .collect(),
             worktree_paths: worktree_ui::WorktreePathIndex::default(),
             pull_request_board: chat_ui::PullRequestBoard::default(),
+            pull_request_observations: Default::default(),
             workspace_view_generation: 0,
             workspace_scroll_id: widget::Id::new("workspace-strip-0"),
             github_availability: HashMap::new(),
@@ -19635,6 +19639,7 @@ impl Cagents {
                         })
                         .collect::<Vec<_>>();
                     apply_attached_worktree_prs(project, &worktrees, &archived);
+                    project.show_newest_pull_requests(&self.pull_request_observations);
                     let recent = if initial.unanswered_only {
                         // The current listing may already make the match
                         // ambiguous. Only use a proof the row could display.
@@ -22296,9 +22301,9 @@ fn load_repository_github(
             });
         let validator = match github.sidebar_probe(&key, revalidate, cancellation) {
             // The probe was answered as this account, so it is signed in.
-            crate::github::SidebarProbe::Unchanged(pull_requests) => {
+            crate::github::SidebarProbe::Unchanged(listed) => {
                 resolved.authenticated = true;
-                return Ok(github_ready(key, pull_requests));
+                return Ok(github_ready(key, listed));
             }
             crate::github::SidebarProbe::Read(validator) => validator,
         };
@@ -22309,7 +22314,7 @@ fn load_repository_github(
             return Err(GitHubAvailability::Unauthenticated);
         }
         resolved.authenticated = true;
-        let pull_requests = github
+        let listed = github
             .sidebar_listing(
                 &key,
                 validator,
@@ -22317,7 +22322,7 @@ fn load_repository_github(
                 cancellation,
             )
             .map_err(GitHubAvailability::from_error)?;
-        Ok(github_ready(key, pull_requests))
+        Ok(github_ready(key, listed))
     })()
     .unwrap_or_else(|unavailable| unavailable);
     (availability, binding)
@@ -22325,18 +22330,19 @@ fn load_repository_github(
 
 fn github_ready(
     repository_key: GitHubRepoKey,
-    pull_requests: Vec<crate::github::PullRequest>,
+    listed: crate::github::SidebarListing,
 ) -> GitHubAvailability {
     GitHubAvailability::Ready {
         repository_key,
-        pull_requests: pull_requests
+        pull_requests: listed
+            .pull_requests
             .into_iter()
             .map(|pull_request| {
                 let checks = pull_request.check_summaries();
                 (pull_request, checks)
             })
             .collect(),
-        refreshed_at: unix_millis(),
+        read: listed.read,
     }
 }
 

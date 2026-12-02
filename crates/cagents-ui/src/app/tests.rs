@@ -382,7 +382,7 @@ fn opening_a_pull_request_does_not_guess_main_or_the_first_branch() {
         GitHubAvailability::Ready {
             repository_key: repository,
             pull_requests: Vec::new(),
-            refreshed_at: 1,
+            read: None,
         },
     );
     let selected = PathBuf::from("/repo/selected");
@@ -4455,7 +4455,7 @@ fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
         GitHubAvailability::Ready {
             repository_key: dialog.repository.clone(),
             pull_requests: Vec::new(),
-            refreshed_at: 0,
+            read: None,
         },
     );
 }
@@ -4937,7 +4937,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
         GitHubAvailability::Ready {
             repository_key: dialog.repository.clone(),
             pull_requests: Vec::new(),
-            refreshed_at: 0,
+            read: None,
         },
     );
     let _ = app.update(Message::Sidebar(SidebarAction::CreatePullRequest {
@@ -12074,6 +12074,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         projected_protections: Default::default(),
         known_worktree_roots: worktree_ui::KnownWorktreeRoots::default(),
         worktree_paths: worktree_ui::WorktreePathIndex::default(),
+        pull_request_observations: Default::default(),
         pull_request_board: chat_ui::PullRequestBoard::default(),
         workspace_view_generation: 0,
         workspace_scroll_id: widget::Id::new("workspace-strip-0"),
@@ -15568,7 +15569,7 @@ pub(super) fn pull_request_test_app(numbers: &[u64]) -> (Cagents, ProjectId) {
                 )
             })
             .collect(),
-        refreshed_at: 0,
+        read: None,
     };
     app.update_review_binding(project, &availability, None);
     app.github_availability.insert(project, availability);

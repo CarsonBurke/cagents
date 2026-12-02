@@ -201,6 +201,15 @@ impl Cagents {
                     pull_requests,
                 )
                 .with_kind(loaded.project.kind);
+                sidebar_project.pull_requests_reader = match &loaded.github {
+                    GitHubAvailability::Ready { read, .. } => read.map(|read| read.reader),
+                    _ => self
+                        .sidebar_model
+                        .projects
+                        .iter()
+                        .find(|project| project.id == project_id)
+                        .and_then(|project| project.pull_requests_reader),
+                };
                 sidebar_project.github_ready = loaded.github.repository_key().is_some();
                 if matches!(loaded.github, GitHubAvailability::Ready { .. }) {
                     apply_attached_worktree_prs(&mut sidebar_project, &loaded.worktrees, &[]);
@@ -230,6 +239,7 @@ impl Cagents {
                 } else {
                     self.sidebar_model.projects.push(sidebar_project);
                 }
+                self.show_listed_pull_requests(project_id, &loaded.github);
                 self.order_sidebar_projects();
                 self.sync_worktree_operation_rows();
                 self.sidebar_model.data_state = SidebarDataState::Ready;

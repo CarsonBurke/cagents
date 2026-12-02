@@ -1,0 +1,105 @@
+//! Pull requests as the Work board, a conversation's list and a window show
+//! them, whoever read them.
+
+use super::PullRequest;
+use crate::work::{self, Check, CheckState, Checks, DiffStat, PullRequestState, Review};
+
+impl PullRequest {
+    /// What the board and lists show of it. Not yet dated by a read.
+    pub fn to_work(&self, contains_local_head: bool) -> work::PullRequest {
+        let state = match self.state.0.as_str() {
+            "OPEN" => PullRequestState::Open,
+            "MERGED" => PullRequestState::Merged,
+            _ => PullRequestState::Closed,
+        };
+        // Only the open listing reads rollups; elsewhere checks are unknown,
+        // not absent.
+        let checks = self.status_check_rollup.as_ref().map(|_| {
+            let mut checks = Checks::default();
+            for check in self.check_summaries() {
+                match check.work_state() {
+                    Some(CheckState::Passed) => checks.passed += 1,
+                    Some(CheckState::Failed) => checks.failed += 1,
+                    Some(CheckState::Pending) => checks.pending += 1,
+                    Some(CheckState::Cancelled) => checks.cancelled += 1,
+                    Some(CheckState::Skipped) => checks.skipped += 1,
+                    None => {}
+                }
+            }
+            // Checks GitHub did not list still count toward its verdict: one
+            // beyond them that fails or runs is at least one more of those.
+            // GitHub's FAILURE also covers a cancelled or timed-out check, which
+            // a full listing would count as cancelled; past the listed checks
+            // there is no telling, so it counts as the failure GitHub reports.
+            let unlisted = self.has_unlisted_checks();
+            match self
+                .status_check_state
+                .as_ref()
+                .map(|state| state.0.as_str())
+            {
+                Some("FAILURE" | "ERROR") if unlisted && checks.failed == 0 => checks.failed = 1,
+                Some("PENDING" | "EXPECTED") if unlisted && checks.pending == 0 => {
+                    checks.pending = 1
+                }
+                _ => {}
+            }
+            checks
+        });
+        let review = self
+            .review_decision
+            .as_ref()
+            .and_then(|decision| match decision.0.as_str() {
+                "APPROVED" => Some(Review::Approved),
+                "CHANGES_REQUESTED" => Some(Review::ChangesRequested),
+                "REVIEW_REQUIRED" => Some(Review::Required),
+                _ => None,
+            });
+        work::PullRequest {
+            number: self.number,
+            title: self.title.clone(),
+            url: self.url.to_string(),
+            state,
+            draft: self.is_draft,
+            head_oid: self.head_ref_oid.clone(),
+            contains_local_head,
+            checks,
+            review,
+            updated_at: self.updated_at.clone(),
+            read: None,
+        }
+    }
+
+    /// The lines it adds and removes, when they were read.
+    pub fn work_diff(&self) -> Option<DiffStat> {
+        self.additions
+            .zip(self.deletions)
+            .map(|(additions, deletions)| DiffStat {
+                additions,
+                deletions,
+            })
+    }
+
+    /// Its head's checks, failing first.
+    pub fn work_checks(&self) -> Vec<Check> {
+        let mut checks = self
+            .check_summaries()
+            .into_iter()
+            .filter_map(|check| {
+                let state = check.work_state()?;
+                Some(Check {
+                    name: check.name,
+                    workflow: check.workflow,
+                    state,
+                    url: check.link.to_string(),
+                })
+            })
+            .collect::<Vec<_>>();
+        checks.sort_by(|a, b| {
+            a.state
+                .cmp(&b.state)
+                .then_with(|| a.workflow.cmp(&b.workflow))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        checks
+    }
+}

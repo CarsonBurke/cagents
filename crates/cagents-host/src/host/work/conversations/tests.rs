@@ -71,6 +71,8 @@ fn facts(directory: &str) -> Facts {
                 remotes: vec![repo("me"), repo("upstream")],
                 pull_requests: vec![listed(1, "feat", "OPEN"), listed(2, "old", "MERGED")],
                 others: BTreeMap::new(),
+                read: None,
+                others_read: BTreeMap::new(),
             })),
             local: Some(Arc::new(local)),
             forge_error: None,
@@ -225,7 +227,10 @@ fn the_list_ranks_worked_on_first_and_marks_the_current_branch() {
         (branch(None, "feat"), Relation::Pushed, false),
     ]);
     let mut observed = BTreeMap::new();
-    observed.insert(key("other", 7), observed_now(&listed(7, "x", "OPEN")));
+    observed.insert(
+        key("other", 7),
+        observed_now(&listed(7, "x", "OPEN"), now_unix_ms(), None),
+    );
     let list = assemble(&watched, Some(&facts), &observed, &BTreeMap::new(), None);
     assert_eq!(list.repository, Some(repo("me")));
     assert_eq!(
@@ -347,7 +352,10 @@ fn numbers_appear_only_once_github_says_they_are_pull_requests() {
         ),
     ]);
     let mut observed = BTreeMap::new();
-    observed.insert(key("me", 40), observed_now(&listed(40, "x", "OPEN")));
+    observed.insert(
+        key("me", 40),
+        observed_now(&listed(40, "x", "OPEN"), now_unix_ms(), None),
+    );
     observed.insert(
         key("me", 41),
         Observed {
@@ -416,7 +424,7 @@ fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere(
     for number in [339, 40, 41, 42, 50, 60] {
         observed.insert(
             key("me", number),
-            observed_now(&listed(number, "x", "OPEN")),
+            observed_now(&listed(number, "x", "OPEN"), now_unix_ms(), None),
         );
     }
     observed.insert(
@@ -1843,7 +1851,7 @@ fn pushed_row(
 fn observation(state: &str, updated: &str, at: u64) -> BTreeMap<PullRequestKeyOrd, Observed> {
     let mut found = listed(1, "feat", state);
     found.updated_at = updated.into();
-    let mut read = observed_now(&found);
+    let mut read = observed_now(&found, now_unix_ms(), None);
     read.observed_at_unix_ms = Some(at);
     BTreeMap::from([(key("me", 1), read)])
 }
@@ -1865,6 +1873,28 @@ fn the_board_s_newer_listing_outranks_an_older_observation() {
     let row = pushed_row(&facts, &older);
     assert_eq!(row.pull_request.unwrap().state, PullRequestState::Open);
     assert_eq!(row.observed_at_unix_ms, Some(1_000));
+}
+
+#[test]
+fn an_observation_by_another_account_shows_only_while_it_is_the_later_read() {
+    let mut facts = facts("/w/app");
+    let project = facts.project.as_mut().unwrap();
+    Arc::make_mut(project.snapshot.as_mut().unwrap()).read = Some(Read::new("second", 1_000));
+    let by = |account: &str, at| {
+        // GitHub dates it later, whoever read it.
+        let mut observed = observation("MERGED", "2026-11-02T00:00:00Z", at);
+        let read = observed.get_mut(&key("me", 1)).unwrap();
+        read.pull_request.as_mut().unwrap().read = Some(Read::new(account, at));
+        observed
+    };
+    let state = |observed: &_| pushed_row(&facts, observed).pull_request.unwrap();
+    assert_eq!(state(&by("second", 500)).state, PullRequestState::Merged);
+    let listed = state(&by("first", 500));
+    assert_eq!(listed.state, PullRequestState::Open);
+    assert_eq!(listed.read, Some(Read::new("second", 1_000)));
+    let looked_up = state(&by("first", 2_000));
+    assert_eq!(looked_up.state, PullRequestState::Merged);
+    assert_eq!(looked_up.read, Some(Read::new("first", 2_000)));
 }
 
 #[test]

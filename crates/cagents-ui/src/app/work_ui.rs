@@ -43,6 +43,11 @@ impl Cagents {
     }
 
     pub(super) fn update_work_ui(&mut self, action: Action) -> Task<Message> {
+        if let Action::Watched(_, Watch::Board { board, .. }) = &action {
+            self.observe_pull_requests(|seen| seen.take_board(board));
+            self.work_ui
+                .show_pull_requests(&self.pull_request_observations);
+        }
         let effect = self.work_ui.update(action);
         self.fold_worktrees_filter(false);
         let Some(effect) = effect else {

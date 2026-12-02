@@ -10,9 +10,8 @@ use crate::{
     agent::{ActivityState, Provider},
     model::TerminalId,
     work::{
-        Activity, ActivitySource, Board, CheckState, Checks, Column, Forge, Head, Item, ItemKey,
-        LinearTicket, Project, PullRequest, PullRequestState, Review, Session, TicketSource,
-        Worktree,
+        Activity, ActivitySource, Board, Column, Forge, Head, Item, ItemKey, LinearTicket, Project,
+        PullRequest, PullRequestState, Session, TicketSource, Worktree,
     },
 };
 
@@ -287,7 +286,7 @@ fn project_items(
                 ItemKey::Branch(name.clone()),
                 Some(crate::work::branch_display(&crate::work::branch_name(name))),
             );
-            item.pull_request = Some(convert(pull_request, false));
+            item.pull_request = Some(snapshot.to_work(pull_request, false));
             item.linear = branch_ticket(name, context.tickets);
             item.last_activity = pull_request_activity(item.pull_request.as_ref());
             let pinned = pin(&item.key);
@@ -321,71 +320,7 @@ fn pull_request_for(
                 .copied()
                 .unwrap_or(false)
     });
-    Some(convert(pull_request, contains))
-}
-
-pub(super) fn convert(
-    pull_request: &crate::github::PullRequest,
-    contains_local_head: bool,
-) -> PullRequest {
-    let state = match pull_request.state.0.as_str() {
-        "OPEN" => PullRequestState::Open,
-        "MERGED" => PullRequestState::Merged,
-        _ => PullRequestState::Closed,
-    };
-    // Only the open listing reads rollups; elsewhere checks are unknown,
-    // not absent.
-    let checks = pull_request.status_check_rollup.as_ref().map(|_| {
-        let mut checks = Checks::default();
-        for check in pull_request.check_summaries() {
-            match check.work_state() {
-                Some(CheckState::Passed) => checks.passed += 1,
-                Some(CheckState::Failed) => checks.failed += 1,
-                Some(CheckState::Pending) => checks.pending += 1,
-                Some(CheckState::Cancelled) => checks.cancelled += 1,
-                Some(CheckState::Skipped) => checks.skipped += 1,
-                None => {}
-            }
-        }
-        // Checks GitHub did not list still count toward its verdict: one
-        // beyond them that fails or runs is at least one more of those.
-        // GitHub's FAILURE also covers a cancelled or timed-out check, which
-        // a full listing would count as cancelled; past the listed checks
-        // there is no telling, so it counts as the failure GitHub reports.
-        let unlisted = pull_request.has_unlisted_checks();
-        match pull_request
-            .status_check_state
-            .as_ref()
-            .map(|state| state.0.as_str())
-        {
-            Some("FAILURE" | "ERROR") if unlisted && checks.failed == 0 => checks.failed = 1,
-            Some("PENDING" | "EXPECTED") if unlisted && checks.pending == 0 => checks.pending = 1,
-            _ => {}
-        }
-        checks
-    });
-    let review =
-        pull_request
-            .review_decision
-            .as_ref()
-            .and_then(|decision| match decision.0.as_str() {
-                "APPROVED" => Some(Review::Approved),
-                "CHANGES_REQUESTED" => Some(Review::ChangesRequested),
-                "REVIEW_REQUIRED" => Some(Review::Required),
-                _ => None,
-            });
-    PullRequest {
-        number: pull_request.number,
-        title: pull_request.title.clone(),
-        url: pull_request.url.to_string(),
-        state,
-        draft: pull_request.is_draft,
-        head_oid: pull_request.head_ref_oid.clone(),
-        contains_local_head,
-        checks,
-        review,
-        updated_at: pull_request.updated_at.clone(),
-    }
+    Some(project.snapshot?.to_work(pull_request, contains))
 }
 
 /// A card with no local activity at all is dated by its pull request.
@@ -436,6 +371,7 @@ fn short_ref(refname: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work::{Checks, Review};
     use crate::{github::GitHubRepoKey, work::Comparison};
 
     #[test]
@@ -512,6 +448,8 @@ mod tests {
             remotes: vec![key],
             pull_requests,
             others: BTreeMap::new(),
+            read: None,
+            others_read: BTreeMap::new(),
         }
     }
 
@@ -818,7 +756,7 @@ mod tests {
                 .collect(),
         );
         assert_eq!(
-            convert(&pr, true).checks,
+            pr.to_work(true).checks,
             Some(Checks {
                 passed: 2,
                 failed: 6,
@@ -850,7 +788,7 @@ mod tests {
                 }))
                 .unwrap(),
             ]);
-            assert_eq!(convert(&pr, true).checks, Some(expected));
+            assert_eq!(pr.to_work(true).checks, Some(expected));
         }
     }
 
@@ -872,7 +810,7 @@ mod tests {
             ("SUCCESS", CheckOutcome::Passing),
         ] {
             pr.status_check_state = Some(crate::github::RemoteValue(state.into()));
-            let checks = convert(&pr, true).checks.unwrap();
+            let checks = pr.to_work(true).checks.unwrap();
             assert_eq!(checks.passed, 100, "{state}");
             assert_eq!(checks.outcome(), Some(expected), "{state}");
         }
@@ -881,7 +819,7 @@ mod tests {
         pr.status_check_count = Some(100);
         pr.status_check_state = Some(crate::github::RemoteValue("FAILURE".into()));
         assert_eq!(
-            convert(&pr, true).checks.unwrap().outcome(),
+            pr.to_work(true).checks.unwrap().outcome(),
             Some(CheckOutcome::Passing)
         );
     }
@@ -889,10 +827,10 @@ mod tests {
     #[test]
     fn checks_and_reviews_are_read_only_where_the_listing_has_them() {
         let mut open = pull_request("feature", "feature-oid", "OPEN", false);
-        assert_eq!(convert(&open, true).checks, None);
+        assert_eq!(open.to_work(true).checks, None);
         open.status_check_rollup = Some(Vec::new());
         open.review_decision = Some(crate::github::RemoteValue("CHANGES_REQUESTED".into()));
-        let converted = convert(&open, true);
+        let converted = open.to_work(true);
         assert_eq!(converted.checks, Some(Checks::default()));
         assert_eq!(converted.review, Some(Review::ChangesRequested));
     }

@@ -1102,7 +1102,13 @@ impl Cagents {
                     return Task::none();
                 };
                 row.github_ready = availability.repository_key().is_some();
-                if let GitHubAvailability::Ready { pull_requests, .. } = &availability {
+                if let GitHubAvailability::Ready {
+                    pull_requests,
+                    read,
+                    ..
+                } = &availability
+                {
+                    row.pull_requests_reader = read.map(|read| read.reader);
                     row.replace_pull_requests(
                         pull_requests
                             .iter()
@@ -1124,6 +1130,7 @@ impl Cagents {
                     row.revoke_github();
                 }
                 row.github_status = availability.label().into();
+                self.show_listed_pull_requests(project, &availability);
                 self.update_review_binding(project, &availability, binding.map(|binding| *binding));
                 let cleanup = match &availability {
                     GitHubAvailability::Ready { pull_requests, .. } => self
@@ -1233,6 +1240,7 @@ impl Cagents {
                             &snapshot.worktrees,
                             &snapshot.archived.associations,
                         );
+                        row.show_newest_pull_requests(&self.pull_request_observations);
                         if let Some(session) = &self.session {
                             let records = catalog_changes(
                                 project,
@@ -3290,7 +3298,7 @@ mod tests {
             GitHubAvailability::Ready {
                 repository_key: key,
                 pull_requests: Vec::new(),
-                refreshed_at: 0,
+                read: None,
             },
         );
         snapshot.archived = Arc::new(ArchivedPrs {
@@ -3474,7 +3482,7 @@ mod tests {
                 availability: GitHubAvailability::Ready {
                     repository_key: key,
                     pull_requests: Vec::new(),
-                    refreshed_at: 0,
+                    read: None,
                 },
                 archived,
                 binding: None,
@@ -3603,7 +3611,7 @@ mod tests {
                 availability: GitHubAvailability::Ready {
                     repository_key: key.clone(),
                     pull_requests: Vec::new(),
-                    refreshed_at: 0,
+                    read: None,
                 },
                 archived,
                 binding: None,
@@ -4312,7 +4320,7 @@ printf '[]\n'
                         availability: GitHubAvailability::Ready {
                             repository_key: key.clone(),
                             pull_requests: recent,
-                            refreshed_at: 0,
+                            read: None,
                         },
                         archived: ArchivedPrRefresh {
                             associations: vec![merged.clone()],

@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::design::list;
+use crate::pull_request_observations::Observations;
 use crate::work::{
     Check, ConversationPullRequest, ConversationPullRequests, ConversationWorktree,
     TranscriptCoverage,
@@ -157,6 +158,9 @@ thread_local! {
 pub struct State {
     pub(super) conversation: Option<TerminalId>,
     revision: u64,
+    /// What the daemon listed.
+    listed: Option<Arc<ConversationPullRequests>>,
+    /// `listed` as shown: each pull request as the window last saw it.
     list: Option<Arc<ConversationPullRequests>>,
     /// The daemon could not be asked for a list, and none has arrived. The
     /// watch keeps trying.
@@ -259,7 +263,7 @@ struct Chosen {
 }
 
 impl State {
-    pub(super) fn update(&mut self, watch: Watch) {
+    pub(super) fn update(&mut self, watch: Watch, seen: &Observations) {
         match watch {
             Watch::Listed {
                 conversation,
@@ -280,8 +284,8 @@ impl State {
                 if unread(&list) && self.list.is_some() {
                     return;
                 }
-                self.list = Some(list);
-                self.work_count = self.count_work();
+                self.listed = Some(list);
+                self.show_pull_requests(seen);
             }
             // The last list stays: it is what was true, and the daemon's own
             // health is reported elsewhere.
@@ -295,6 +299,16 @@ impl State {
                 tracing::debug!(%conversation, %error, "conversation pull requests unavailable")
             }
         }
+    }
+
+    /// Shows the list's pull requests as the newest read the window has seen,
+    /// and returns the conversation when that changed the list.
+    pub(super) fn show_pull_requests(&mut self, seen: &Observations) -> Option<TerminalId> {
+        let shown = seen.show_conversation(self.listed.as_ref()?);
+        let changed = self.list.as_ref() != Some(&shown);
+        self.list = Some(shown);
+        self.work_count = self.count_work();
+        changed.then_some(self.conversation).flatten()
     }
 
     /// The inspected conversation's latest list, with its revision.
@@ -1555,6 +1569,7 @@ mod tests {
                 checks: None,
                 review: None,
                 updated_at: String::new(),
+                read: None,
             }),
             observed_at_unix_ms: None,
             diff: None,
@@ -1599,30 +1614,37 @@ mod tests {
         assert!(state.retarget(Some(conversation)));
         // Retargeting to the conversation it already follows keeps it.
         assert!(!state.retarget(Some(conversation)));
-        state.update(listed(
-            conversation,
-            2,
-            vec![row(1, Relation::Created)],
-            true,
-        ));
+        state.update(
+            listed(conversation, 2, vec![row(1, Relation::Created)], true),
+            &Observations::default(),
+        );
         assert_eq!(state.rows().len(), 1);
         // An older revision on the same connection is not newer.
-        state.update(listed(conversation, 1, Vec::new(), false));
+        state.update(
+            listed(conversation, 1, Vec::new(), false),
+            &Observations::default(),
+        );
         assert_eq!(state.rows().len(), 1);
         // A reconnection starts its revisions again.
-        state.update(listed(
-            conversation,
-            1,
-            vec![row(1, Relation::Created), row(2, Relation::Mentioned)],
-            true,
-        ));
+        state.update(
+            listed(
+                conversation,
+                1,
+                vec![row(1, Relation::Created), row(2, Relation::Mentioned)],
+                true,
+            ),
+            &Observations::default(),
+        );
         assert_eq!(state.work(None, &|_| true).len(), 1);
         assert!(state.mentioned(false).is_empty(), "unless the settings ask");
         assert_eq!(state.mentioned(true).len(), 1);
         assert!(state.lists_work());
         assert_eq!(state.phase(), Phase::Listed);
         // Another conversation's list is not this one's.
-        state.update(listed(TerminalId::new(), 9, Vec::new(), true));
+        state.update(
+            listed(TerminalId::new(), 9, Vec::new(), true),
+            &Observations::default(),
+        );
         assert_eq!(state.rows().len(), 2);
         // The next conversation's list is read afresh.
         assert!(state.retarget(Some(TerminalId::new())));
@@ -1644,12 +1666,15 @@ mod tests {
             conversation,
             error: "refused".to_owned(),
         };
-        state.update(lost());
+        state.update(lost(), &Observations::default());
         assert_eq!(state.phase(), Phase::Unavailable);
-        state.update(listed(conversation, 1, Vec::new(), true));
+        state.update(
+            listed(conversation, 1, Vec::new(), true),
+            &Observations::default(),
+        );
         assert_eq!(state.phase(), Phase::Listed, "an empty list is listed");
         // A list that arrived stays what was true when the watch is lost.
-        state.update(lost());
+        state.update(lost(), &Observations::default());
         assert_eq!(state.phase(), Phase::Listed);
         // Another conversation starts reading again.
         state.retarget(Some(TerminalId::new()));
@@ -1661,12 +1686,10 @@ mod tests {
         let conversation = TerminalId::new();
         let mut state = State::default();
         state.retarget(Some(conversation));
-        state.update(listed(
-            conversation,
-            5,
-            vec![row(4, Relation::Created)],
-            true,
-        ));
+        state.update(
+            listed(conversation, 5, vec![row(4, Relation::Created)], true),
+            &Observations::default(),
+        );
         assert!(state.lists_work());
         // A restarted daemon lists the conversation afresh before reading
         // its transcript again.
@@ -1677,16 +1700,22 @@ mod tests {
             transcript: TranscriptCoverage::Pending,
             ..(*list).clone()
         });
-        state.update(Watch::Listed {
-            conversation,
-            revision: 1,
-            list: unread,
-            first: true,
-        });
+        state.update(
+            Watch::Listed {
+                conversation,
+                revision: 1,
+                list: unread,
+                first: true,
+            },
+            &Observations::default(),
+        );
         assert!(state.lists_work(), "the work it listed stays");
         assert_eq!(state.phase(), Phase::Listed);
         // The read that follows is what replaces it, even when it finds none.
-        state.update(listed(conversation, 2, Vec::new(), false));
+        state.update(
+            listed(conversation, 2, Vec::new(), false),
+            &Observations::default(),
+        );
         assert!(!state.lists_work());
         assert_eq!(state.phase(), Phase::Listed);
     }
@@ -1718,12 +1747,18 @@ mod tests {
         };
         // The daemon lists a conversation before it has read its transcript:
         // that says nothing yet, so it is not "no work".
-        state.update(pending(1, Vec::new()));
+        state.update(pending(1, Vec::new()), &Observations::default());
         assert_eq!(state.phase(), Phase::Reading);
         // What a partly read transcript named is shown while the rest is read.
-        state.update(pending(2, vec![row(4, Relation::Created)]));
+        state.update(
+            pending(2, vec![row(4, Relation::Created)]),
+            &Observations::default(),
+        );
         assert_eq!(state.phase(), Phase::Listed);
-        state.update(listed(conversation, 3, Vec::new(), false));
+        state.update(
+            listed(conversation, 3, Vec::new(), false),
+            &Observations::default(),
+        );
         assert_eq!(
             state.phase(),
             Phase::Listed,
@@ -1769,7 +1804,7 @@ mod tests {
 
     /// `watch` arriving and its rows placed, with no worktree of its own.
     fn show(state: &mut State, watch: Watch) {
-        state.update(watch);
+        state.update(watch, &Observations::default());
         state.place(None, &|_| true);
     }
 
@@ -2015,7 +2050,7 @@ mod tests {
         // `a_listed` says so.
         let fill = |state: &mut State, watch: Watch, a_listed: bool| -> Vec<String> {
             let openable = |path: &Path| path == here || (a_listed && path == Path::new("/a"));
-            state.update(watch);
+            state.update(watch, &Observations::default());
             state.place(Some(here), &openable);
             state
                 .work(Some(here), &openable)
@@ -2205,12 +2240,10 @@ mod tests {
             let mut state = State::default();
             let conversation = TerminalId::new();
             state.retarget(Some(conversation));
-            state.update(with_worktrees(
-                conversation,
-                1,
-                vec![pull_request],
-                Vec::new(),
-            ));
+            state.update(
+                with_worktrees(conversation, 1, vec![pull_request], Vec::new()),
+                &Observations::default(),
+            );
             let work = state.work(None, &|_| true);
             let mut element = view(
                 card,
@@ -2319,18 +2352,21 @@ mod tests {
         // A lone worktree's row is one line, beside the pull requests' two.
         let mut unread = row(5, Relation::Pushed);
         unread.pull_request = None;
-        state.update(with_worktrees(
-            conversation,
-            1,
-            vec![
-                created,
-                row(2, Relation::Pushed),
-                unread,
-                row(3, Relation::Mentioned),
-                row(4, Relation::Mentioned),
-            ],
-            vec![worktree("/repo/notes", None)],
-        ));
+        state.update(
+            with_worktrees(
+                conversation,
+                1,
+                vec![
+                    created,
+                    row(2, Relation::Pushed),
+                    unread,
+                    row(3, Relation::Mentioned),
+                    row(4, Relation::Mentioned),
+                ],
+                vec![worktree("/repo/notes", None)],
+            ),
+            &Observations::default(),
+        );
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let keys: Vec<WorkKey> = state.work(None, &|_| true).iter().map(Work::key).collect();
         // Shown work, whether it was chosen and so unfolds its checks, and
@@ -2394,7 +2430,10 @@ mod tests {
         let rows = || vec![row(1, Relation::Created), row(2, Relation::Pushed)];
         let show = |state: &mut State, conversation| {
             state.retarget(Some(conversation));
-            state.update(listed(conversation, 1, rows(), true));
+            state.update(
+                listed(conversation, 1, rows(), true),
+                &Observations::default(),
+            );
         };
         let shown = |state: &State, choices: &Choices| {
             let work = state.work(None, &|_| true);
@@ -2428,12 +2467,10 @@ mod tests {
         let mut choices = Choices::default();
         let conversation = TerminalId::new();
         state.retarget(Some(conversation));
-        state.update(listed(
-            conversation,
-            1,
-            vec![row(1, Relation::Created)],
-            true,
-        ));
+        state.update(
+            listed(conversation, 1, vec![row(1, Relation::Created)], true),
+            &Observations::default(),
+        );
         let key = WorkKey::PullRequest {
             repository: repo("me"),
             number: 1,
@@ -2464,12 +2501,15 @@ mod tests {
         };
         let mut list = Arc::unwrap_or_clone(list);
         list.worktrees = vec![worktree("/elsewhere", None)];
-        state.update(Watch::Listed {
-            conversation,
-            revision: 1,
-            list: Arc::new(list),
-            first: true,
-        });
+        state.update(
+            Watch::Listed {
+                conversation,
+                revision: 1,
+                list: Arc::new(list),
+                first: true,
+            },
+            &Observations::default(),
+        );
         let here = Path::new("/scratch");
         let listed = |openable: &dyn Fn(&Path) -> bool| {
             state
@@ -2511,12 +2551,15 @@ mod tests {
         };
         let mut list = Arc::unwrap_or_clone(list);
         list.worktrees = vec![worktree("/feature", Some(2)), worktree("/scratch", None)];
-        state.update(Watch::Listed {
-            conversation,
-            revision: 1,
-            list: Arc::new(list),
-            first: true,
-        });
+        state.update(
+            Watch::Listed {
+                conversation,
+                revision: 1,
+                list: Arc::new(list),
+                first: true,
+            },
+            &Observations::default(),
+        );
         let here = Path::new("/scratch");
         let work = state.work(Some(here), &|_| true);
         // Mentions are not work, and #2's worktree is shown on its row.
@@ -2589,12 +2632,10 @@ mod tests {
         let choices = Choices::default();
         let conversation = TerminalId::new();
         state.retarget(Some(conversation));
-        state.update(listed(
-            conversation,
-            1,
-            vec![row(1, Relation::Created)],
-            true,
-        ));
+        state.update(
+            listed(conversation, 1, vec![row(1, Relation::Created)], true),
+            &Observations::default(),
+        );
         let here = Path::new("/main");
         let work = state.work(Some(here), &|_| true);
         assert_eq!(work.len(), 2);
@@ -2607,12 +2648,10 @@ mod tests {
             Some(WorkKey::Worktree(PathBuf::from("/main")))
         );
         // A conversation that worked on nothing has no Work at all.
-        state.update(listed(
-            conversation,
-            2,
-            vec![row(1, Relation::Mentioned)],
-            false,
-        ));
+        state.update(
+            listed(conversation, 2, vec![row(1, Relation::Mentioned)], false),
+            &Observations::default(),
+        );
         assert!(state.work(Some(here), &|_| true).is_empty());
     }
 

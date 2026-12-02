@@ -15,7 +15,7 @@ use super::{
         delivery::{DeliveryQueue, Outbound},
         state::{ClientId, SharedHost},
     },
-    Handle, Signal, board, forge,
+    Handle, Signal, forge,
     items::Items,
     now_unix_ms,
     transcript::{self, Format, Reader},
@@ -29,7 +29,7 @@ use crate::{
     terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
     work::{
         Check, ConversationPullRequest, ConversationPullRequests, ConversationWorktree, DiffStat,
-        PullRequest, TranscriptCoverage,
+        PullRequest, Read, TranscriptCoverage,
     },
 };
 use std::{
@@ -750,9 +750,25 @@ fn newest<'a>(
     match (listed, observation) {
         (Some((project, listed)), Some((observation, found))) => {
             let updated = |at: &str| at.parse::<jiff::Timestamp>().ok();
-            let of_listing = (updated(&listed.updated_at), project.synced_at_unix_ms);
-            let of_lookup = (updated(&found.updated_at), observation.observed_at_unix_ms);
-            Some(if of_lookup > of_listing {
+            let read = project
+                .snapshot
+                .as_deref()
+                .and_then(|snapshot| snapshot.to_work(listed, false).read);
+            let listed_at = read.map(|read| read.at_unix_ms);
+            let listed_at = listed_at.or(project.synced_at_unix_ms);
+            let looked_up_at = observation.observed_at_unix_ms;
+            let other_account = read
+                .zip(found.read)
+                .is_some_and(|(read, found)| read.reader != found.reader);
+            let newer = if other_account {
+                // What another account saw says nothing of this one's, so
+                // the account in use now is the one to show.
+                looked_up_at > listed_at
+            } else {
+                (updated(&found.updated_at), looked_up_at)
+                    > (updated(&listed.updated_at), listed_at)
+            };
+            Some(if newer {
                 Newest::Observed(observation, found)
             } else {
                 Newest::Listed(listed)
@@ -1457,6 +1473,7 @@ impl Handle {
                 continue;
             }
 
+            let reading = forge::Reading::start();
             let result = match &lookup {
                 Lookup::Branch { head, branch, .. } => {
                     gh.resolve_branch(&repository, &head.into(), branch, None, cancellation)
@@ -1465,6 +1482,7 @@ impl Handle {
                     .view_with_timeout(&key.into(), cancellation, LOOKUP_TIMEOUT)
                     .map(Some),
             };
+            let read = result.is_ok().then(|| reading.finish()).flatten();
             reads += 1;
             // A fresh rate limit answers the lookup without invalidating
             // existing observations or holding up other hosts. A reset too
@@ -1499,11 +1517,11 @@ impl Handle {
                         if let Some(found) = &found
                             && let Ok(key) = PullRequestKey::new(repository, found.number)
                         {
-                            let read = observed_now(found);
-                            if let Some(due) = read.refresh_at(relation.worked_on()) {
+                            let observed = observed_now(found, reading.at_unix_ms, read);
+                            if let Some(due) = observed.refresh_at(relation.worked_on()) {
                                 sooner(&mut next.deadline, due);
                             }
-                            state.observed.insert((&key).into(), read);
+                            state.observed.insert((&key).into(), observed);
                         }
                         let checked = Instant::now();
                         if found.is_none() {
@@ -1520,7 +1538,7 @@ impl Handle {
                     Lookup::PullRequest(key) => {
                         let entry = state.observed.entry(key).or_default();
                         if let Some(found) = found {
-                            *entry = observed_now(&found);
+                            *entry = observed_now(&found, reading.at_unix_ms, read);
                         } else {
                             entry.checked = Some(Instant::now());
                             entry.missing = true;
@@ -1577,41 +1595,25 @@ struct Detail {
 
 impl Detail {
     fn of(found: &crate::github::PullRequest) -> Self {
-        let diff = found
-            .additions
-            .zip(found.deletions)
-            .map(|(additions, deletions)| DiffStat {
-                additions,
-                deletions,
-            });
-        let mut checks = found
-            .check_summaries()
-            .into_iter()
-            .filter_map(|check| {
-                let state = check.work_state()?;
-                Some(Check {
-                    name: check.name,
-                    workflow: check.workflow,
-                    state,
-                    url: check.link.to_string(),
-                })
-            })
-            .collect::<Vec<_>>();
-        checks.sort_by(|a, b| {
-            a.state
-                .cmp(&b.state)
-                .then_with(|| a.workflow.cmp(&b.workflow))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        Self { diff, checks }
+        Self {
+            diff: found.work_diff(),
+            checks: found.work_checks(),
+        }
     }
 }
 
-fn observed_now(found: &crate::github::PullRequest) -> Observed {
+fn observed_now(
+    found: &crate::github::PullRequest,
+    at_unix_ms: u64,
+    read: Option<Read>,
+) -> Observed {
     Observed {
-        pull_request: Some(board::convert(found, false)),
+        pull_request: Some(PullRequest {
+            read,
+            ..found.to_work(false)
+        }),
         detail: Detail::of(found),
-        observed_at_unix_ms: Some(now_unix_ms()),
+        observed_at_unix_ms: Some(at_unix_ms),
         finished_at_unix_ms: finished_at(found),
         checked: Some(Instant::now()),
         missing: false,
@@ -1906,7 +1908,9 @@ fn assemble(
                 // The board's listing is as old as its last sync, which a
                 // later pass does not change.
                 Some(Newest::Listed(found)) => (
-                    Some(board::convert(found, false)),
+                    project
+                        .and_then(|project| project.snapshot.as_deref())
+                        .map(|snapshot| snapshot.to_work(found, false)),
                     Detail::of(found),
                     project.and_then(|project| project.synced_at_unix_ms),
                 ),

@@ -10958,6 +10958,256 @@ fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
     );
 }
 
+use crate::work::PullRequestState;
+
+/// One window's readers of acme/widgets#20: its own poll of the project and
+/// the daemon's two lists, as each surface shows what they read.
+struct PullRequestSurfaces {
+    app: Cagents,
+    card: CardId,
+    project: ProjectId,
+    revision: u64,
+}
+
+impl PullRequestSurfaces {
+    fn new() -> Self {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.workspace.resize_viewport(1600.0);
+        let card = live_chat(&mut app, Some("session"));
+        app.open_pane_inspector_now(card);
+        let project = ProjectId::new();
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            crate::repository::RepositoryId(project.as_uuid()),
+            "widgets".into(),
+            "/w/widgets".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        app.repository_generations.insert(project, 1);
+        Self {
+            app,
+            card,
+            project,
+            revision: 0,
+        }
+    }
+
+    /// The window's poll lists #20 as `state`, updated in `minute`.
+    fn poll(&mut self, state: &str, minute: u32, read: Option<crate::work::Read>) {
+        let pull_request: crate::github::PullRequest = serde_json::from_value(serde_json::json!({
+            "number": 20, "title": "Retry stalled daemon handshakes", "state": state,
+            "isDraft": false, "headRefName": "retry", "headRefOid": "a1",
+            "headRepository": {"name": "widgets"}, "headRepositoryOwner": {"login": "acme"},
+            "baseRefName": "main", "updatedAt": format!("2026-12-01T00:{minute:02}:00Z"),
+            "url": "https://github.com/acme/widgets/pull/20",
+        }))
+        .unwrap();
+        drop(
+            self.app
+                .update(Message::GitUi(crate::app::git_ui::Action::Remote {
+                    project: self.project,
+                    generation: 1,
+                    result: Ok(crate::app::git_ui::RemoteRead {
+                        availability: GitHubAvailability::Ready {
+                            repository_key: GitHubRepoKey::new(
+                                "github.com",
+                                None,
+                                "acme",
+                                "widgets",
+                            )
+                            .unwrap(),
+                            pull_requests: vec![(pull_request, Vec::new())],
+                            read,
+                        },
+                        archived: Default::default(),
+                        binding: None,
+                    }),
+                })),
+        );
+    }
+
+    fn daemon_row(
+        state: PullRequestState,
+        minute: u32,
+        read: Option<crate::work::Read>,
+    ) -> crate::work::PullRequest {
+        crate::work::PullRequest {
+            number: 20,
+            title: "Retry stalled daemon handshakes".into(),
+            // Repository names ignore case.
+            url: "https://github.com/Acme/Widgets/pull/20".into(),
+            state,
+            draft: false,
+            head_oid: "a1".into(),
+            contains_local_head: false,
+            checks: Some(crate::work::Checks {
+                pending: 1,
+                ..Default::default()
+            }),
+            review: None,
+            updated_at: format!("2026-12-01T00:{minute:02}:00Z"),
+            read,
+        }
+    }
+
+    /// The daemon lists it for the conversation, its GitHub reads failing.
+    fn list(&mut self, state: PullRequestState, minute: u32, read: Option<crate::work::Read>) {
+        self.revision += 1;
+        let mut list = pull_request_links::fixture::fixture_list();
+        list.forge_error = Some("GitHub could not be read".into());
+        list.pull_requests.retain(|row| row.number == 20);
+        list.pull_requests[0].pull_request = Some(Self::daemon_row(state, minute, read));
+        drop(self.app.update(Message::PullRequestUi(
+            crate::app::pull_request_ui::Action::Conversation(
+                crate::app::pull_request_ui::ConversationWatch::Listed {
+                    conversation: chat_runtime(&self.app, self.card).session.id,
+                    revision: self.revision,
+                    list: Arc::new(list),
+                    first: false,
+                },
+            ),
+        )));
+    }
+
+    /// The daemon's Work board has it.
+    fn board(&mut self, state: PullRequestState, minute: u32, read: Option<crate::work::Read>) {
+        self.revision += 1;
+        let pane = self.app.work_ui.pane();
+        let item = crate::work::Item {
+            project: "/w/widgets".into(),
+            project_name: "widgets".into(),
+            key: crate::work::ItemKey::Branch("retry".into()),
+            branch: Some("retry".into()),
+            worktree: None,
+            head: None,
+            comparison: None,
+            dirty: None,
+            pull_request: Some(Self::daemon_row(state, minute, read)),
+            linear: None,
+            sessions: Vec::new(),
+            last_activity: None,
+            error: None,
+            column: crate::work::Column::InReview,
+            derived: crate::work::Column::InReview,
+            pinned: false,
+        };
+        drop(
+            self.app
+                .update(Message::WorkUi(crate::work_ui::Action::Watched(
+                    pane,
+                    crate::work_ui::Watch::Board {
+                        version: crate::work_ui::BoardVersion {
+                            daemon: Arc::new(HostSessionProof {
+                                host_session_id: crate::model::HostSessionId::new("host"),
+                                boot_id: crate::model::BootId::new("boot"),
+                                host_incarnation: crate::model::HostIncarnation::new("one"),
+                            }),
+                            revision: self.revision,
+                        },
+                        board: Arc::new(crate::work::Board {
+                            generated_at_unix_ms: 1_000,
+                            stale_after_days: 7,
+                            projects: Vec::new(),
+                            items: vec![item],
+                            linear_unavailable: None,
+                        }),
+                        first: false,
+                    },
+                ))),
+        );
+    }
+
+    /// What the chat's link, the projects' rows, the inspector and the Work
+    /// board each show.
+    fn shown(&mut self) -> [Option<crate::sidebar::WorktreePullRequestState>; 4] {
+        use crate::sidebar::WorktreePullRequestState as Shown;
+        drop(self.app.update(Message::ChatUi(Action::Tick)));
+        let key = crate::github_identity::PullRequestKey::from_url(
+            "https://github.com/acme/widgets/pull/20",
+        )
+        .unwrap();
+        let runtime = chat_runtime(&self.app, self.card);
+        let of_row = |row: &crate::work::PullRequest| match row.state {
+            PullRequestState::Open => Shown::Open,
+            PullRequestState::Closed => Shown::Closed,
+            PullRequestState::Merged => Shown::Merged,
+        };
+        [
+            runtime.pull_request_labels.label(&key).glyph,
+            self.app
+                .sidebar_model
+                .projects
+                .last()
+                .unwrap()
+                .display_pull_requests()[0]
+                .state,
+            self.app
+                .pull_request_inspector
+                .conversation_list(runtime.session.id)
+                .and_then(|(_, list)| list.pull_requests[0].pull_request.as_ref().map(of_row)),
+            self.app
+                .work_ui
+                .board()
+                .and_then(|board| board.items[0].pull_request.as_ref().map(of_row)),
+        ]
+    }
+}
+
+fn pull_request_read(account: &str, at_unix_ms: u64) -> Option<crate::work::Read> {
+    Some(crate::work::Read::new(account, at_unix_ms))
+}
+
+#[test]
+fn every_surface_shows_the_newest_read_of_a_pull_request_whoever_made_it() {
+    use crate::sidebar::WorktreePullRequestState::{Closed, Merged, Open};
+    let me = |at| pull_request_read("me", at);
+    let mut window = PullRequestSurfaces::new();
+    // The daemon is behind: the window's poll has seen the merge.
+    window.poll("OPEN", 1, me(1_000));
+    window.list(PullRequestState::Open, 1, me(1_000));
+    window.board(PullRequestState::Open, 1, me(1_000));
+    assert_eq!(window.shown(), [Some(Open); 4]);
+    window.poll("MERGED", 5, me(5_000));
+    assert_eq!(window.shown(), [Some(Merged); 4]);
+    // What the daemon sends again, from its older read, hides none of it,
+    // though it arrives later.
+    window.list(PullRequestState::Open, 1, me(6_000));
+    window.board(PullRequestState::Open, 1, me(6_000));
+    assert_eq!(window.shown(), [Some(Merged); 4]);
+
+    // And the window is behind the daemon, by either of its lists.
+    let mut window = PullRequestSurfaces::new();
+    window.poll("OPEN", 1, me(1_000));
+    window.board(PullRequestState::Open, 1, me(1_000));
+    window.list(PullRequestState::Closed, 5, me(5_000));
+    assert_eq!(window.shown(), [Some(Closed); 4]);
+    window.poll("OPEN", 1, me(6_000));
+    assert_eq!(window.shown(), [Some(Closed); 4]);
+    window.board(PullRequestState::Open, 7, me(7_000));
+    assert_eq!(window.shown(), [Some(Open); 4], "reopened");
+    window.poll("CLOSED", 5, me(5_000));
+    assert_eq!(
+        window.shown(),
+        [Some(Open); 4],
+        "an older read arrives last"
+    );
+}
+
+#[test]
+fn what_one_account_saw_of_a_pull_request_is_not_shown_as_another_s() {
+    use crate::sidebar::WorktreePullRequestState::{Merged, Open};
+    for other in [pull_request_read("other", 9_000), None] {
+        let mut window = PullRequestSurfaces::new();
+        window.list(PullRequestState::Open, 1, pull_request_read("me", 1_000));
+        window.board(PullRequestState::Open, 1, pull_request_read("me", 1_000));
+        window.poll("MERGED", 5, other);
+        let [link, projects, inspector, board] = window.shown();
+        assert_eq!([link, projects], [Some(Merged); 2]);
+        assert_eq!([inspector, board], [Some(Open); 2]);
+    }
+}
+
 #[test]
 fn deferred_title_marker_only_rearms_the_exact_current_candidate_without_an_eager_task() {
     let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
