@@ -183,10 +183,9 @@ if APP_DATA != "antigravity-cli":
 AUTH = os.environ.get("FAKE_ACP_AUTH", "")
 LOG = os.environ.get("FAKE_ACP_LOG")
 WORK = os.environ.get("FAKE_ACP_WORK")
-# Where a process started with `--app-data-dir` keeps what it saves of each
-# session, as agy does under ~/.gemini; None for agy's own directory.
-PROBE_DATA = (os.path.join(AGY_HOME or os.path.expanduser("~/.gemini"), APP_DATA)
-              if APP_DATA != "antigravity-cli" else None)
+AGY_DATA = (Path(AGY_HOME) if AGY_HOME else Path.home() / ".gemini") / APP_DATA
+# A probe adds mock session files to the directory it uses for scratch data.
+PROBE_DATA = AGY_DATA if APP_DATA != "antigravity-cli" else None
 # The tokens Antigravity reports in each prompt's reply.
 USAGE = {"totalTokens": 30, "inputTokens": 20, "outputTokens": 10}
 
@@ -352,7 +351,7 @@ class Session:
             path = os.path.join(data, "muse", "sessions", time.strftime("%Y/%m/%d"),
                                 self.id, ".session.lock")
         else:
-            path = os.path.join(home, ".gemini", APP_DATA, "presence", self.id + ".lock")
+            path = AGY_DATA / "presence" / (self.id + ".lock")
         self.lock = open_fixture_write("presence lock", path, "a")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
 
@@ -1249,7 +1248,7 @@ class Agent:
         def field(number, value):
             return varint((number << 3) | 2) + varint(len(value)) + value
 
-        root = require_fixture_home("Antigravity data", Path.home() / ".gemini" / APP_DATA)
+        root = require_fixture_home("Antigravity data", AGY_DATA)
         # Use a separate step each time the fixture runs in this session.
         conversations = root / "conversations"
         conversations.mkdir(parents=True, exist_ok=True)
