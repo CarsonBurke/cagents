@@ -14877,6 +14877,16 @@ impl PausedTranscript {
         writeln!(self.writer, "{}", &self.answer[self.split..]).unwrap();
     }
 
+    fn indexed_reader(&self) -> Claude {
+        let id = self.launch.session_id.as_ref().unwrap();
+        Claude {
+            session_id: Some(id.clone()),
+            history: Some(History::index(File::open(&self.path).unwrap(), id).unwrap()),
+            ready: true,
+            ..Default::default()
+        }
+    }
+
     fn live_reader(&self) -> (Box<dyn Adapter>, HistoryHarness) {
         let mut reader = create_for_start(&self.launch).unwrap().1;
         let mut resident = HistoryHarness::default();
@@ -14959,23 +14969,56 @@ fn a_completed_tail_from_disk_and_live_has_one_row_in_either_order() {
 
 #[test]
 fn a_tail_retry_stays_pending_while_a_new_turn_is_busy() {
-    check_busy_tail_retry(false);
+    check_busy_tail_retry(BusyTailDelivery::Disk);
 }
 
 #[test]
 fn a_late_live_answer_moves_to_its_saved_position_after_the_busy_turn() {
-    check_busy_tail_retry(true);
+    check_busy_tail_retry(BusyTailDelivery::Live);
 }
 
-fn check_busy_tail_retry(live_first: bool) {
+#[test]
+fn a_saved_tail_recovers_the_live_rows_position_after_carrier_eviction() {
+    check_busy_tail_retry(BusyTailDelivery::Evicted);
+}
+
+#[test]
+fn a_late_live_copy_of_the_saved_tail_keeps_its_block_ids_after_carrier_eviction() {
+    let mut fixture = PausedTranscript::new(true);
+    let mut reader = fixture.indexed_reader();
+    let mut resident = HistoryHarness::default();
+    resident.apply_step(reader.initialize().unwrap());
+    fixture.finish();
+    resident.apply_step(reader.refresh_metadata().unwrap());
+    assert_completed_tail(&resident.items());
+
+    evict_tail_carrier(&mut reader);
+    resident.apply_step(
+        reader
+            .receive(serde_json::from_str(&fixture.answer).unwrap())
+            .unwrap(),
+    );
+    assert_completed_tail(&resident.items());
+}
+
+fn evict_tail_carrier(reader: &mut Claude) {
+    assert!(reader.carrier_items.contains_key("last"));
+    for carrier in 0..2048 {
+        reader.track_carrier(&format!("later-{carrier}"), Vec::new(), None);
+    }
+    assert!(!reader.carrier_items.contains_key("last"));
+    assert!(!reader.carrier_offsets.contains_key("last"));
+}
+
+enum BusyTailDelivery {
+    Disk,
+    Live,
+    Evicted,
+}
+
+fn check_busy_tail_retry(delivery: BusyTailDelivery) {
     let mut fixture = PausedTranscript::new(false);
-    let id = fixture.launch.session_id.as_ref().unwrap();
-    let mut reader = Claude {
-        session_id: Some(id.clone()),
-        history: Some(History::index(File::open(&fixture.path).unwrap(), id).unwrap()),
-        ready: true,
-        ..Default::default()
-    };
+    let mut reader = fixture.indexed_reader();
     let mut resident = HistoryHarness::default();
     resident.apply_step(reader.initialize().unwrap());
     assert!(reader.metadata_wake().unwrap().retry_at.is_some());
@@ -14996,12 +15039,16 @@ fn check_busy_tail_retry(live_first: bool) {
         .as_mut()
         .unwrap()
         .retry_at = Some(Instant::now());
+    let live_first = !matches!(delivery, BusyTailDelivery::Disk);
     if live_first {
         resident.apply_step(
             reader
                 .receive(serde_json::from_str(&fixture.answer).unwrap())
                 .unwrap(),
         );
+    }
+    if matches!(delivery, BusyTailDelivery::Evicted) {
+        evict_tail_carrier(&mut reader);
     }
     fixture.finish();
     assert!(reader.metadata_wake().is_none());

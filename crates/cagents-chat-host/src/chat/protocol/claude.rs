@@ -2967,7 +2967,9 @@ impl Claude {
         }
         // Capture provenance before retractions. A replayed answer is not
         // evidence that a blocked child resumed.
-        let fresh_live_carrier = !history && !self.carrier_items.contains_key(carrier);
+        let fresh_live_carrier = !history
+            && !self.carrier_items.contains_key(carrier)
+            && self.recovered_tail_base(carrier).is_none();
         self.retract(&frame["supersedes"], step)?;
         let message = PreparedMessage::prepare(frame, carrier, None, history, &mut HashMap::new())?;
         self.apply_message(message, step, history, fresh_live_carrier);
@@ -3184,9 +3186,11 @@ impl Claude {
         } = content
         {
             let message_key = ScopedId::new(child, id);
+            let recovered_base = self.recovered_tail_base(carrier);
             let base = frame["_cagents_block_base"]
                 .as_u64()
                 .map(|v| v as usize)
+                .or(recovered_base)
                 .or_else(|| self.carrier_offsets.get(carrier).copied())
                 .unwrap_or_else(|| self.message_offsets.get(&message_key).copied().unwrap_or(0));
             // Carrier offsets age out with `carrier_order`. A message's carriers
@@ -3194,9 +3198,15 @@ impl Claude {
             // leaves any message still arriving with its offset.
             if !self.carrier_offsets.contains_key(carrier) {
                 self.carrier_offsets.insert(carrier.into(), base);
+                let mut end = base + content.len();
+                if recovered_base.is_some()
+                    && let Some(current) = self.message_offsets.get(&message_key)
+                {
+                    end = end.max(*current);
+                }
                 if self
                     .message_offsets
-                    .insert(message_key.clone(), base + content.len())
+                    .insert(message_key.clone(), end)
                     .is_none()
                 {
                     self.message_order.push_back(message_key.clone());
@@ -10121,6 +10131,8 @@ struct History {
     file: File,
     /// An incomplete final write can still finish on this open descriptor.
     tail: Option<PendingTail>,
+    /// One completed tail can still arrive live after ordinary carriers age out.
+    recovered_tail: Option<(String, usize)>,
     chain: Vec<Link>,
     offset: usize,
     session_id: String,
@@ -11427,6 +11439,7 @@ impl History {
         let mut history = Self {
             file,
             tail,
+            recovered_tail: None,
             chain,
             offset,
             session_id: id.into(),
@@ -12061,6 +12074,16 @@ impl History {
 }
 
 impl Claude {
+    fn recovered_tail_base(&self, carrier: &str) -> Option<usize> {
+        let history = self.history.as_ref().filter(|history| {
+            self.session_id
+                .as_ref()
+                .is_none_or(|id| id == &history.session_id)
+        })?;
+        let (saved, base) = history.recovered_tail.as_ref()?;
+        (saved == carrier).then_some(*base)
+    }
+
     fn refresh_history_tail(&mut self) -> Step {
         let mut step = Step::default();
         let Some(history) = self.history.as_mut().filter(|history| {
@@ -12083,15 +12106,19 @@ impl Claude {
         let gap = tail.shown.then(|| tail.item().id);
         match history.refresh_tail(self.saved_root.as_deref(), &mut step, &mut append) {
             Ok(Some(record)) => {
-                let carrier = string(&record.frame, "uuid");
-                if let Some(ids) = self.carrier_items.get(carrier) {
+                let carrier = string(&record.frame, "uuid").to_owned();
+                let base = record["_cagents_block_base"]
+                    .as_u64()
+                    .map(|base| base as usize);
+                let completed = if let Some(ids) = self.carrier_items.get(&carrier) {
                     // Live supplied the row bodies. The saved record now
                     // tells us where they belong, even if a new turn began
                     // before that carrier reached stdout.
-                    if !self.carrier_parent.contains_key(carrier) {
+                    if !self.carrier_parent.contains_key(&carrier) {
                         append.after = gap.or(append.after);
                         append.relocate.clone_from(ids);
                     }
+                    self.carrier_offsets.get(&carrier).copied().or(base)
                 } else {
                     match self.replay_history_page(&[record]) {
                         Ok(replay) => {
@@ -12101,11 +12128,18 @@ impl Claude {
                                     event => step.events.push(event),
                                 }
                             }
+                            base
                         }
                         Err(error) => {
-                            tracing::warn!(%error, "Cannot replay a completed Claude transcript record")
+                            tracing::warn!(%error, "Cannot replay a completed Claude transcript record");
+                            None
                         }
                     }
+                };
+                if let Some(base) = completed
+                    && let Some(history) = &mut self.history
+                {
+                    history.recovered_tail = Some((carrier, base));
                 }
             }
             Err(error) => {

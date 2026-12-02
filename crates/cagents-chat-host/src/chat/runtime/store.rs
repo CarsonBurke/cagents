@@ -1247,15 +1247,17 @@ impl Store {
             Some(id) if self.ordinal(&id)?.is_some() => Some(id),
             _ => None,
         };
-        let relocate_after = append
+        // Replay can find a live row by its stable ID even if the adapter's
+        // short-lived carrier cache no longer remembers having emitted it.
+        let order = append
             .items
-            .last()
+            .iter()
             .map(|item| item.id.clone())
-            .or_else(|| after.clone());
-        let warnings = self.merge_history(append.items, true, after, ItemOrigin::RecoveredTail)?;
-        if !append.relocate.is_empty() {
-            self.relocate_tail_rows(relocate_after.as_deref(), append.relocate)?;
-        }
+            .chain(append.relocate)
+            .collect();
+        let warnings =
+            self.merge_history(append.items, true, after.clone(), ItemOrigin::RecoveredTail)?;
+        self.relocate_tail_rows(after.as_deref(), order)?;
         self.trim_wal();
         Ok(warnings)
     }
