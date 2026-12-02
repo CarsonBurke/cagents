@@ -1621,17 +1621,10 @@ impl Residence {
                     ),
                 )
             });
-            match started {
-                Ok(()) => {
-                    if let Some((_, sender)) = &mut self.memory_reports {
-                        *sender = None;
-                    }
-                }
-                Err(error) => tracing::warn!(
-                    %error,
-                    pid = self.provider_pidfd.pid(),
-                    "cannot monitor provider command cgroups"
-                ),
+            if started.is_ok()
+                && let Some((_, sender)) = &mut self.memory_reports
+            {
+                *sender = None;
             }
         }
     }
