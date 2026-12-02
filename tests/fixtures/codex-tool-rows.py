@@ -64,6 +64,8 @@ them, waits for both to report, then answers. The thread listing names each
 child, with its agent path, once its turn has started.
 With CODEX_HOME/fixture-running-child-past-window present, thread/list exposes
 33 active children, with the oldest on the second page. Their turns stay open.
+With CODEX_HOME/fixture-command-pid present, the socket server starts one
+sleeping command and writes its PID there for the native memory-stop fixture.
 """
 
 import sys
@@ -88,6 +90,7 @@ import importlib.util
 import json
 import os
 import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -719,7 +722,10 @@ class Scenario:
             None,
         ) if large_listing else None
         if method == "initialize":
-            result = {"userAgent": "cagents-offline-tool-rows", "codexHome": codex_home}
+            user_agent = "cagents-offline-tool-rows"
+            if (Path(codex_home) / "fixture-command-pid").is_file():
+                user_agent = "cagents/0.162.0 offline memory-stop fixture"
+            result = {"userAgent": user_agent, "codexHome": codex_home}
         elif large_child is not None and method in ("thread/resume", "thread/read"):
             result = {
                 "thread": large_child,
@@ -1081,6 +1087,11 @@ def main():
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
     listener.listen()
+    command_pid = home / "fixture-command-pid"
+    if command_pid.is_file():
+        with atomic_fixture_write("CODEX_HOME", command_pid) as output:
+            command = subprocess.Popen(["/bin/sleep", "300"])
+            output.write(f"{command.pid}\n")
     scenario, request_lock = Scenario(), threading.Lock()
     while True:
         connection, _ = listener.accept()

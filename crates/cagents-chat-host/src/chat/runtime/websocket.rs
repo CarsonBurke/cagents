@@ -124,9 +124,10 @@ fn would_block(error: &WsError) -> bool {
 fn poll(
     socket: &UnixStream,
     wake: &mut UnixStream,
+    command_stops: std::os::fd::RawFd,
     write: bool,
     timeout: i32,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut fds = [
         libc::pollfd {
             fd: socket.as_raw_fd(),
@@ -135,6 +136,11 @@ fn poll(
         },
         libc::pollfd {
             fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: command_stops,
             events: libc::POLLIN,
             revents: 0,
         },
@@ -149,7 +155,7 @@ fn poll(
         let mut bytes = [0; 256];
         while wake.read(&mut bytes).is_ok_and(|n| n != 0) {}
     }
-    Ok(())
+    Ok(fds[2].revents != 0)
 }
 
 /// How long a launched server may spend bringing itself up before it accepts
@@ -447,7 +453,7 @@ impl Actor {
                     // A short bounded wait also handles interrupted writes without
                     // polling a writable socket in a busy loop while awaiting HTTP.
                     let stream = pending.get_mut().get_mut();
-                    poll(&stream.socket, &mut self.wake, false, 50)?;
+                    poll(&stream.socket, &mut self.wake, -1, false, 50)?;
                     stream.budget = 64 * 1024;
                     handshake = pending.handshake();
                 }
@@ -647,7 +653,21 @@ impl Actor {
             } else {
                 -1
             };
-            poll(&socket.get_ref().socket, &mut self.wake, flushing, timeout)?;
+            let command_stops = self
+                .native_holder
+                .as_ref()
+                .map_or(-1, Holder::command_stop_fd);
+            if poll(
+                &socket.get_ref().socket,
+                &mut self.wake,
+                command_stops,
+                flushing,
+                timeout,
+            )? && let Some(holder) = &mut self.native_holder
+            {
+                let stops = holder.take_command_stops();
+                self.publish_command_stops(&stops);
+            }
         }
     }
 
