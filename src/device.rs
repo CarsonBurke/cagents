@@ -2032,7 +2032,8 @@ pub fn environment(
 ) -> std::collections::BTreeMap<String, String> {
     if persistable {
         // An older device service may still report the session its daemon
-        // was started inside; that is never this conversation's.
+        // was started inside, or its login's display and desktop; neither is
+        // this conversation's to keep.
         SELECTED
             .get()
             .and_then(|context| context.environment.get())
@@ -2040,7 +2041,11 @@ pub fn environment(
             .map(|environment| {
                 environment
                     .iter()
-                    .filter(|(name, _)| !crate::agent::is_session_variable(name))
+                    .filter(|(name, _)| {
+                        !crate::agent::is_session_variable(name)
+                            && !crate::instance::GRAPHICAL_SESSION_VARIABLES
+                                .contains(&name.as_str())
+                    })
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect()
             })

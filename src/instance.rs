@@ -4400,6 +4400,35 @@ fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// What a graphical login gives its programs, and imports into the systemd
+/// user manager, to reach the display, the desktop and the login's agents.
+/// Terminals and native agents both receive these, so the two cannot drift.
+///
+/// `WAYLAND_DISPLAY` without `XDG_SESSION_TYPE=wayland` is not enough:
+/// Chromium, for one, then picks X11, whose override-redirect windows reach
+/// the compositor through Xwayland without an app ID and open on the person's
+/// focused workspace instead of where the compositor's rules would put them.
+///
+/// The compositors' IPC sockets are included. A program that already holds
+/// `WAYLAND_DISPLAY` can drive the desktop through the compositor's virtual
+/// input protocols, and the socket sits in the user's own runtime directory,
+/// so withholding its name protects nothing; it only breaks the tools that
+/// move their windows over IPC rather than guess at a socket.
+pub const GRAPHICAL_SESSION_VARIABLES: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "DESKTOP_SESSION",
+    "SSH_AUTH_SOCK",
+    "NIRI_SOCKET",
+    "SWAYSOCK",
+    "I3SOCK",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+];
+
 /// Set by the systemd user unit `cagents daemon boot enable` installs, on the
 /// `cagents daemon start` it runs, and passed on to the daemon that starts.
 ///

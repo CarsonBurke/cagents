@@ -21,18 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// What a graphical login imports into the user manager for its programs to
-/// reach the display, the desktop and the login's agents.
-pub(super) const SESSION_VARIABLES: &[&str] = &[
-    "DISPLAY",
-    "WAYLAND_DISPLAY",
-    "XAUTHORITY",
-    "XDG_CURRENT_DESKTOP",
-    "XDG_SESSION_DESKTOP",
-    "XDG_SESSION_TYPE",
-    "DESKTOP_SESSION",
-    "SSH_AUTH_SOCK",
-];
+/// The variables refreshed: what a graphical login imports into the user
+/// manager, shared with native agents.
+pub(super) use crate::instance::GRAPHICAL_SESSION_VARIABLES as SESSION_VARIABLES;
 
 /// Sets [`SESSION_VARIABLES`] on `command` from the user manager, when this
 /// daemon was started at boot. Unchanged when the user manager cannot say;

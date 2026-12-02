@@ -71,10 +71,12 @@ When you later log in to a desktop that exports its environment to the systemd
 user manager, as GNOME, KDE Plasma and most Wayland compositors do, each
 terminal the daemon launches takes `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
 `SSH_AUTH_SOCK`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`,
-`XDG_SESSION_DESKTOP` and `DESKTOP_SESSION` from the user manager as they are
-at that moment. A variable the user manager doesn't have keeps the daemon's
-own value, and one a session's launch sets itself is never replaced. Terminals
-already running keep the environment they started with. Every daemon that
+`XDG_SESSION_DESKTOP`, `DESKTOP_SESSION` and the compositor's IPC socket
+(`NIRI_SOCKET`, `SWAYSOCK`, `I3SOCK` or `HYPRLAND_INSTANCE_SIGNATURE`) from
+the user manager as they are at that moment. A variable the user manager
+doesn't have keeps the daemon's own value, and one a session's launch sets
+itself is never replaced. Terminals already running keep the environment they
+started with. Every daemon that
 replaces it does the same, such as one an update starts, even when
 `cagents daemon stop` and a new `daemon start` come between, until the user
 manager stops: the next boot with lingering, or your last logout without it.
@@ -84,6 +86,11 @@ unit takes effect from the next boot. A desktop that does not export these
 variables leaves terminals without them;
 `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY SSH_AUTH_SOCK` in
 its startup exports them.
+
+Native agents receive the same variables from the app that starts them, whose
+own environment takes precedence over the daemon's. A conversation never saves
+them: resumed, it takes the session current then, so a socket from an earlier
+login is never handed on.
 
 The unit runs the installation's stable `cagents`: an `install.sh`
 installation's `current/bin/cagents`, whatever its `--prefix`, which every

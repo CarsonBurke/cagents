@@ -357,23 +357,31 @@ pub fn pin_credential_storage(
     }
 }
 
-/// Whether two environments a process was or would be started with differ
-/// only in [`credential_storage`] variables. Every process cagents starts
-/// has its provider's pinned, and a terminal every provider's, so one a
-/// daemon started before cagents pinned them resumes the same as one
-/// started since.
-pub fn same_but_credential_storage(
+/// Whether two environments a process was or would be started with run it
+/// with the same settings, telling apart neither [`credential_storage`] nor
+/// the graphical session's variables.
+///
+/// Every process cagents starts has its provider's credential storage pinned,
+/// and a terminal every provider's, so one a daemon started before cagents
+/// pinned them resumes the same as one started since. The display, desktop
+/// and agent variables ([`crate::instance::GRAPHICAL_SESSION_VARIABLES`])
+/// belong to the login a process runs in, not to its account or
+/// configuration: a successor takes the login current when it starts.
+pub fn same_execution_settings(
     left: &std::collections::BTreeMap<String, String>,
     right: &std::collections::BTreeMap<String, String>,
 ) -> bool {
-    let pinned = |environment: &std::collections::BTreeMap<String, String>| {
+    let settings = |environment: &std::collections::BTreeMap<String, String>| {
         let mut environment = environment.clone();
+        environment.retain(|name, _| {
+            !crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name.as_str())
+        });
         for (name, value) in all_credential_storage() {
             environment.insert(name.to_owned(), value.to_owned());
         }
         environment
     };
-    pinned(left) == pinned(right)
+    settings(left) == settings(right)
 }
 
 /// Recognize only the canonical home namespace owned by this installation.
@@ -1606,18 +1614,36 @@ mod tests {
         let mut pinned = recorded.clone();
         pin_credential_storage(Provider::Antigravity, &mut pinned, &mut Default::default());
         assert_ne!(pinned, recorded);
-        assert!(same_but_credential_storage(&recorded, &pinned));
+        assert!(same_execution_settings(&recorded, &pinned));
         // A recipe that turned it off is overruled, so it resumes pinned too.
         let mut refused = recorded.clone();
         refused.insert(
             crate::agent::antigravity::FILE_TOKEN_STORAGE.into(),
             "0".into(),
         );
-        assert!(same_but_credential_storage(&refused, &pinned));
+        assert!(same_execution_settings(&refused, &pinned));
         // Anything else still counts.
         let mut changed = pinned.clone();
         changed.insert("AGY_SETTING".into(), "other".into());
-        assert!(!same_but_credential_storage(&recorded, &changed));
+        assert!(!same_execution_settings(&recorded, &changed));
+    }
+
+    #[test]
+    fn a_successor_takes_the_login_current_when_it_starts() {
+        let recorded: std::collections::BTreeMap<String, String> = [
+            ("AGY_SETTING".to_owned(), "chosen".to_owned()),
+            ("XDG_SESSION_TYPE".to_owned(), "wayland".to_owned()),
+            (
+                "NIRI_SOCKET".to_owned(),
+                "/run/user/1000/niri.1.sock".to_owned(),
+            ),
+        ]
+        .into();
+        // A daemon started at boot has no session; a later login another socket.
+        let mut restored = recorded.clone();
+        restored.remove("XDG_SESSION_TYPE");
+        restored.insert("NIRI_SOCKET".into(), "/run/user/1000/niri.2.sock".into());
+        assert!(same_execution_settings(&recorded, &restored));
     }
 
     #[test]
