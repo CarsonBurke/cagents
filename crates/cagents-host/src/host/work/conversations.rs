@@ -6,8 +6,9 @@
 //! keeps what they point at, and resolves that against what the Work board
 //! already knows: the conversation's project, its worktrees and branches, and
 //! the pull requests its forge poll found. Only pull requests the board does
-//! not hold are looked up, a few per pass, through the same `gh` budget, and
-//! what was read last is kept while GitHub cannot be reached.
+//! not hold, or holds open while its listing fails, are looked up, a few per
+//! pass, through the same `gh` budget. What was read last is kept while GitHub
+//! cannot be reached, and the newest read of a pull request is the one shown.
 
 use super::{
     super::{
