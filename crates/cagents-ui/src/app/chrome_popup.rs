@@ -629,6 +629,10 @@ impl Cagents {
             Shows::Popup(Popup::Phone) => {
                 super::phone_ui::phone_popover_width() + 2.0 * crate::ui_controls::SCROLLING_FRAME
             }
+            Shows::Popup(Popup::Account(_)) => {
+                super::account_ui::account_popover_width()
+                    + 2.0 * crate::ui_controls::SCROLLING_FRAME
+            }
             Shows::Overlay => self.window_overlay_width(),
             Shows::Modal => 0.0,
         };
@@ -687,7 +691,7 @@ impl Cagents {
                 shows: Shows::Popup(popup),
                 ui_scale,
                 ..
-            }) if *popup == Popup::Phone => crate::ui_controls::scrolling_popover_surface(
+            }) if popup.scrolls() => crate::ui_controls::scrolling_popover_surface(
                 self.chrome_popup_content(*popup),
                 self.popup_close(*popup),
                 *ui_scale,
@@ -1764,7 +1768,11 @@ mod tests {
     fn a_status_bar_popover_opens_above_its_control() {
         let control =
             iced::Rectangle::new(iced::Point::new(1500.0, 978.0), iced::Size::new(60.0, 20.0));
-        for popup in [Popup::Device, Popup::Phone] {
+        for popup in [
+            Popup::Device,
+            Popup::Phone,
+            Popup::Account(crate::agent::Provider::Claude),
+        ] {
             let positioner = positioner(Shows::Popup(popup), control, 1.0, Some((320, 240)));
             assert_eq!(positioner.anchor, Anchor::Top, "{popup:?}");
             assert_eq!(positioner.gravity, Gravity::Top, "{popup:?}");

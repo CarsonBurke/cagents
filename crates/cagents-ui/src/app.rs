@@ -16084,6 +16084,20 @@ impl Cagents {
         }
     }
 
+    /// Whether `message` is the open chrome popup's own, such as an
+    /// account popover's switch of account or its Refresh, rather than one
+    /// aimed past it.
+    fn chrome_popup_answers(&self, message: &Message) -> bool {
+        match message {
+            Message::ChromeUi(_) => true,
+            Message::AccountUi(_) => matches!(
+                self.chrome_ui.open_popup(),
+                Some(chrome_ui::Popup::Account(_))
+            ),
+            _ => false,
+        }
+    }
+
     fn workspace_inputs_blocked(&self) -> bool {
         self.modal_is_open() || self.chrome_ui.is_open() || self.palette.is_open()
     }
@@ -18980,6 +18994,8 @@ impl Application for Cagents {
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
+        // Before the chrome popup's surface follows what is open.
+        self.reconcile_account_popover();
         #[cfg(feature = "integrated-browser")]
         let task = self.reconcile_browser_menu(task);
         #[cfg(feature = "integrated-browser")]
@@ -19136,7 +19152,7 @@ impl Cagents {
         if self.modal_is_open() {
             self.chrome_ui.close();
         } else if self.chrome_ui.is_open()
-            && !matches!(&message, Message::ChromeUi(_))
+            && !self.chrome_popup_answers(&message)
             && user_workspace_message_blocked_while_modal(&message)
         {
             // A menu only dismisses itself under a click elsewhere, but a pane's
