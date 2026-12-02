@@ -106,6 +106,57 @@ pub(in crate::host) struct PreparedClaudeAccount {
     pub scope: LaunchAccountScope,
 }
 
+impl PreparedClaudeAccount {
+    pub(in crate::host) fn matches_home(&self, scope: &LaunchAccountScope, boot: &BootId) -> bool {
+        self.scope.provider == scope.provider
+            && self.scope.canonical_home == scope.canonical_home
+            && self.scope.inode == scope.inode
+            && (&self.boot != boot || self.scope.device == scope.device)
+    }
+}
+
+fn prepared_claude_account_in(
+    db: &Connection,
+    successor: TerminalId,
+) -> Result<Option<PreparedClaudeAccount>, String> {
+    db.query_row(
+        "SELECT prepared_claude_account FROM session_lineages WHERE session_id=?1",
+        [successor.to_string()],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map_err(|error| error.to_string())?
+    .flatten()
+    .map(|raw| serde_json::from_str(&raw).map_err(|error| error.to_string()))
+    .transpose()
+}
+
+/// Transfer the pending home proof to the matching installed actor. Keep the
+/// preparation through discovery and consume it in the census transaction.
+pub(super) fn install_prepared_claude_owner(
+    tx: &Transaction<'_>,
+    source: &crate::chat::Session,
+    boot: &BootId,
+    scope: Result<&LaunchAccountScope, &str>,
+) -> Result<(), String> {
+    let Some(prepared) = prepared_claude_account_in(tx, source.id)? else {
+        return Ok(());
+    };
+    if source.launch.session_id.as_deref() != Some(prepared.conversation.as_str())
+        || !scope.is_ok_and(|scope| prepared.matches_home(scope, boot))
+    {
+        return Err(
+            "Installed actor differs from the prepared Claude conversation or account home".into(),
+        );
+    }
+    tx.execute(
+        "UPDATE session_lineages SET prepared_claude_account=NULL WHERE session_id=?1",
+        [source.id.to_string()],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Reconstructs lineages from the sessions that were issued authority, whose
 /// recorded recovery origins name the root each relaunch descends from, then
 /// moves every child to its parent's lineage.
@@ -441,21 +492,7 @@ impl Registry {
         &self,
         successor: TerminalId,
     ) -> Result<Option<PreparedClaudeAccount>, String> {
-        self.db
-            .prepare_cached(
-                "SELECT prepared_claude_account FROM session_lineages WHERE session_id=?1",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_row([successor.to_string()], |row| {
-                        row.get::<_, Option<String>>(0)
-                    })
-                    .optional()
-            })
-            .map_err(|error| error.to_string())?
-            .flatten()
-            .map(|raw| serde_json::from_str(&raw).map_err(|error| error.to_string()))
-            .transpose()
+        prepared_claude_account_in(&self.db, successor)
     }
 
     fn lineage_members(&self, lineage: Lineage) -> Result<Vec<TerminalId>, String> {

@@ -861,11 +861,10 @@ fn assert_prepared_home_stays_bound(
         super::super::model::Registry::at(&fixture.directory.path().join("lost-agent.sqlite"))
             .unwrap();
     host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(reopened)));
-    let scope = || retained_resume::prepared_account_for_start(host, prepared, None);
-    assert_eq!(
-        scope().unwrap().unwrap().canonical_home,
-        home.canonicalize().unwrap()
-    );
+    let scope = retained_resume::prepared_account_for_start(host, prepared, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(scope.canonical_home, home.canonicalize().unwrap());
     let start = || {
         process_inner(
             host,
@@ -878,35 +877,33 @@ fn assert_prepared_home_stays_bound(
             },
         )
     };
+    let assert_refused = |message: &str| {
+        let refusal = start().expect_err("Start must require its exact prepared account home");
+        assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(refusal.retryable);
+        assert!(refusal.message.contains(message), "{}", refusal.message);
+        assert!(!fixture.marker.exists());
+        assert_idle(host);
+    };
     let registry = host.lock().unwrap().execution_registry.take().unwrap();
-    let refusal = start().expect_err("the prepare record must be available before Start");
-    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
-    assert!(refusal.retryable);
-    assert_idle(host);
+    assert_refused("execution registry is unavailable");
     host.lock().unwrap().execution_registry = Some(registry);
 
     let select = |directory: &std::path::Path| {
         std::fs::remove_file(selector).unwrap();
         std::os::unix::fs::symlink(directory, selector).unwrap();
     };
+    let history = fixture.history();
     select(other);
-    assert!(matches!(
-        scope(),
-        Err(chat::protocol::SetupError::Unavailable(_))
-    ));
-    assert!(!fixture.marker.exists());
+    assert_refused("Claude account home changed");
     select(home);
     let parked = home.with_file_name("parked-claude");
     std::fs::rename(home, &parked).unwrap();
     std::fs::create_dir(home).unwrap();
-    assert!(matches!(
-        scope(),
-        Err(chat::protocol::SetupError::Unavailable(_))
-    ));
+    assert_refused("Claude account home changed");
     std::fs::remove_dir(home).unwrap();
     std::fs::rename(parked, home).unwrap();
 
-    let history = fixture.history();
     assert!(matches!(
         start().unwrap(),
         ServerResponse::ChatAttached { session, .. } if session.id == prepared.id

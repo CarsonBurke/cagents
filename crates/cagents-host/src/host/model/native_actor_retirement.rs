@@ -479,6 +479,14 @@ impl Registry {
                 return tx.commit().map_err(|e| e.to_string());
             }
         }
+        if phase == NativeActorPhase::Installed {
+            super::lineage::install_prepared_claude_owner(
+                &tx,
+                source,
+                &owner.boot,
+                ownership.scope(),
+            )?;
+        }
         tx.execute("INSERT INTO native_actor_ownerships(actor,ownership) VALUES (?1,?2) ON CONFLICT(actor) DO UPDATE SET ownership=excluded.ownership",params![actor.to_string(),encoded]).map_err(|e|e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
@@ -1092,13 +1100,62 @@ mod tests {
         let mut registry = Registry::at(&directory.path().join("registry")).unwrap();
         let (actor, owner, mut source, scope) = fixture(directory.path());
         source.launch.session_id = Some("11111111-1111-4111-8111-111111111111".into());
+        drop(
+            registry
+                .succeed_with_prepared_account(
+                    source.id,
+                    crate::model::TerminalId::new(),
+                    None,
+                    Some(&super::super::PreparedClaudeAccount {
+                        conversation: source.launch.session_id.clone().unwrap(),
+                        boot: owner.boot.clone(),
+                        scope: scope.clone(),
+                    }),
+                    |_| false,
+                )
+                .unwrap(),
+        );
+        registry
+            .register_pending_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .unwrap();
+        assert!(
+            registry
+                .prepared_claude_account(source.id)
+                .unwrap()
+                .is_some()
+        );
+
+        let mut reset = source.clone();
+        reset.launch.session_id = Some("22222222-2222-4222-8222-222222222222".into());
+        let premature_reset = registry
+            .register_native_actor_ownership(actor, &owner, &reset, Ok(&scope))
+            .unwrap_err();
+        assert!(premature_reset.contains("differs from the prepared Claude conversation"));
+        assert!(
+            registry
+                .native_actor_ownership(actor)
+                .unwrap()
+                .unwrap()
+                .is_pending()
+        );
+        assert!(
+            registry
+                .prepared_claude_account(source.id)
+                .unwrap()
+                .is_some()
+        );
+
         registry
             .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
             .unwrap();
-        // The authenticated helper/caller selects this reset projection. This
-        // exercises census persistence, not provider parsing or native execution.
-        let mut reset = source.clone();
-        reset.launch.session_id = Some("22222222-2222-4222-8222-222222222222".into());
+        assert!(
+            registry
+                .prepared_claude_account(source.id)
+                .unwrap()
+                .is_none()
+        );
+
+        // A confirmed conversation reset keeps the installed allocation.
         registry
             .register_native_actor_ownership(actor, &owner, &reset, Ok(&scope))
             .unwrap();

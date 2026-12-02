@@ -308,12 +308,7 @@ pub(super) fn prepared_account_for_start(
         None => selected_account_home_for_start(successor)?,
     };
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let same = if prepared.boot == state.proof().boot_id {
-        same_scope(&prepared.scope, &selected)
-    } else {
-        same_home_across_boots(&prepared.scope, &selected)
-    };
-    if !same {
+    if !prepared.matches_home(&selected, &state.proof().boot_id) {
         return Err(SetupError::Unavailable(
             "The Claude account home changed after Resume was prepared. Restore the original account home and retry".into(),
         ));
