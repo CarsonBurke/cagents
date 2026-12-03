@@ -245,17 +245,21 @@ fn entry_key(message: &Message) -> Option<String> {
             .and_then(|index| KeyboardShortcuts::action_names().get(index))
             .map(|name| format!("command:{name}")),
         Message::Palette(Action::FocusPane(id)) => Some(format!("pane:{id}")),
-        Message::Sidebar(SidebarAction::ActivateRow(activation)) => match activation.row() {
-            SelectionRow::Worktree(_, id) => Some(format!("worktree:{id}")),
-            SelectionRow::Channel(id) => Some(format!("channel:{id}")),
-            SelectionRow::Project(id) => Some(format!("folder:{id}")),
-            SelectionRow::Card(_) => None,
-        },
+        Message::Sidebar(SidebarAction::ActivateRow(activation)) => workspace_key(activation.row()),
         Message::ResumeConversation(resume_ui::Action::Open) => {
             Some("command:resume_conversation".into())
         }
         Message::Sidebar(SidebarAction::OpenWork) => Some("command:open_work".into()),
         _ => None,
+    }
+}
+
+fn workspace_key(row: SelectionRow) -> Option<String> {
+    match row {
+        SelectionRow::Worktree(_, id) => Some(format!("worktree:{id}")),
+        SelectionRow::Channel(id) => Some(format!("channel:{id}")),
+        SelectionRow::Project(id) => Some(format!("folder:{id}")),
+        SelectionRow::Card(_) => None,
     }
 }
 
@@ -554,12 +558,34 @@ impl Cagents {
     }
 
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
-        if let Message::Sidebar(SidebarAction::ActivateRow(activation)) = &message
-            && self.current_sidebar_activation(activation).is_none()
-        {
-            return self.unavailable_palette_result();
+        if let Message::Sidebar(SidebarAction::ActivateRow(activation)) = message {
+            return self.dispatch(Message::Sidebar(SidebarAction::ActivatePaletteWorkspace(
+                activation,
+            )));
         }
-        if let Some(key) = entry_key(&message) {
+        self.close_palette_after_command(entry_key(&message));
+        let command = self.dispatch(message);
+        self.finish_palette_command(command)
+    }
+
+    pub(super) fn finish_palette_workspace_activation(
+        &mut self,
+        row: SelectionRow,
+        accepted: bool,
+        task: Task<Message>,
+    ) -> Task<Message> {
+        if !accepted {
+            if self.status.is_none() {
+                drop(self.unavailable_palette_result());
+            }
+            return task;
+        }
+        self.close_palette_after_command(workspace_key(row));
+        self.finish_palette_command(task)
+    }
+
+    fn close_palette_after_command(&mut self, key: Option<String>) {
+        if let Some(key) = key {
             self.settings
                 .palette_recents
                 .retain(|recent| recent != &key);
@@ -570,7 +596,9 @@ impl Cagents {
         self.palette.move_pane = None;
         self.palette.selected = None;
         self.refresh_palette();
-        let command = self.dispatch(message);
+    }
+
+    fn finish_palette_command(&mut self, command: Task<Message>) -> Task<Message> {
         let save = if self.settings_path.is_some() {
             self.save_settings_task(false)
         } else {

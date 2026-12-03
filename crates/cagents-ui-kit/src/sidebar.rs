@@ -5636,6 +5636,7 @@ impl SidebarState {
             SidebarAction::ToggleCheckouts
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
+            | SidebarAction::ActivatePaletteWorkspace(_)
             | SidebarAction::CancelWorktreeOperation(_)
             | SidebarAction::DismissWorktreeOperation(_)
             | SidebarAction::EditWorktreeOperation(_)
@@ -5727,6 +5728,7 @@ pub enum SidebarAction {
         page: usize,
     },
     ActivateRow(navigation::Activation),
+    ActivatePaletteWorkspace(navigation::Activation),
     NavigateRow {
         row: SelectionRow,
         key: cosmic::iced::keyboard::key::Named,

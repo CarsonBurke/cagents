@@ -197,6 +197,25 @@ impl KnownWorktreeRoots {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Re-read only cached forms the checkout inventory just replaced.
+    fn rebind_listed_roots(&mut self, changed: &HashSet<PathBuf>) {
+        if changed.is_empty() {
+            return;
+        }
+        let canonical = &mut self.canonical;
+        canonical.roots.retain(|_, aliases| {
+            aliases.retain(|path| {
+                if !changed.contains(path) {
+                    return true;
+                }
+                canonical.unresolved.remove(path);
+                canonical.pending.push(path.clone());
+                false
+            });
+            !aliases.is_empty()
+        });
+    }
+
     pub(super) fn iter(&self) -> std::collections::hash_set::Iter<'_, PathBuf> {
         self.roots.iter()
     }
@@ -383,7 +402,17 @@ pub(super) struct WorktreePathIndex {
 enum PathSource {
     Known,
     Folder(ProjectId, WorktreeId),
-    Worktree(ProjectId, WorktreeId),
+    Worktree(ProjectId, WorktreeId, Option<i64>),
+}
+
+impl PathSource {
+    fn checkout(self) -> Option<(ProjectId, WorktreeId, Option<i64>)> {
+        match self {
+            Self::Known => None,
+            Self::Folder(project, worktree) => Some((project, worktree, None)),
+            Self::Worktree(project, worktree, created) => Some((project, worktree, created)),
+        }
+    }
 }
 
 fn path_sources<'a>(
@@ -402,7 +431,7 @@ fn path_sources<'a>(
             .into_iter()
             .chain(project.worktrees.iter().map(|worktree| {
                 (
-                    PathSource::Worktree(project.id, worktree.id),
+                    PathSource::Worktree(project.id, worktree.id, worktree.created_at_unix_ms),
                     worktree.path.as_path(),
                 )
             }))
@@ -412,18 +441,42 @@ fn path_sources<'a>(
 
 impl WorktreePathIndex {
     /// Rebuilds the maps if the known roots or the rows changed.
-    pub(super) fn refresh(&mut self, known: &KnownWorktreeRoots, projects: &[SidebarProject]) {
+    pub(super) fn refresh(
+        &mut self,
+        known: &KnownWorktreeRoots,
+        projects: &[SidebarProject],
+    ) -> HashSet<PathBuf> {
         let unchanged = self
             .built_from
             .iter()
             .map(|(source, path)| (*source, path.as_os_str()))
             .eq(path_sources(known, projects).map(|(source, path)| (source, path.as_os_str())));
         if unchanged {
-            return;
+            return HashSet::new();
         }
         self.generation += 1;
+        let previous = std::mem::take(&mut self.built_from);
+        let previous_rows: HashMap<_, _> = previous
+            .iter()
+            .filter_map(|(source, path)| {
+                let (project, worktree, created) = source.checkout()?;
+                Some(((project, worktree, path.as_path()), created))
+            })
+            .collect();
+        let mut changed = HashSet::new();
         self.built_from = path_sources(known, projects)
-            .map(|(source, path)| (source, path.to_owned()))
+            .map(|(source, path)| {
+                if let Some((project, worktree, created)) = source.checkout()
+                    && previous_rows
+                        .get(&(project, worktree, path))
+                        .is_none_or(|seen| {
+                            seen.zip(created).is_some_and(|(seen, live)| seen != live)
+                        })
+                {
+                    changed.insert(path.to_owned());
+                }
+                (source, path.to_owned())
+            })
             .collect();
         self.roots.clear();
         self.first_row.clear();
@@ -438,7 +491,7 @@ impl WorktreePathIndex {
                         .entry(path.clone())
                         .or_insert((project, worktree));
                 }
-                PathSource::Worktree(project, worktree) => {
+                PathSource::Worktree(project, worktree, _) => {
                     self.roots.insert(path.clone());
                     self.first_row
                         .entry(path.clone())
@@ -450,6 +503,7 @@ impl WorktreePathIndex {
                 }
             }
         }
+        changed
     }
 
     /// The first loaded row, a project folder's or a worktree's, at `path`.
@@ -986,7 +1040,8 @@ impl Cagents {
 
         let form = alias(selected);
         if form.as_deref().is_some_and(|form| {
-            form != selected && !self.known_worktree_roots.is_alias(form, selected)
+            (form != selected || self.known_worktree_roots.contains(selected))
+                && !self.known_worktree_roots.is_alias(form, selected)
         }) {
             return None;
         }
@@ -1002,7 +1057,7 @@ impl Cagents {
                 form == root.as_path() || self.known_worktree_roots.is_alias(form, &root)
             })
         {
-            Some(root)
+            Some(selected.to_owned())
         } else {
             None
         }
@@ -1301,8 +1356,10 @@ impl Cagents {
     /// which rows there are depends on it.
     fn refresh_worktree_paths(&mut self) {
         let generation = self.worktree_paths.generation();
-        self.worktree_paths
+        let changed = self
+            .worktree_paths
             .refresh(&self.known_worktree_roots, &self.sidebar_model.projects);
+        self.known_worktree_roots.rebind_listed_roots(&changed);
         if self.worktree_paths.generation() != generation {
             self.place_inspected_work();
         }
@@ -3313,7 +3370,7 @@ mod tests {
         ]);
         let mut index = WorktreePathIndex::default();
         let mut projects = Vec::new();
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         known.resolve_new(&index);
         let roots = known.canonical.roots.clone();
         assert_eq!(roots[&real.join("existing")], [alias.join("existing")]);
@@ -3323,7 +3380,7 @@ mod tests {
 
         // Nothing new: every form is reused, even once the directory exists.
         std::fs::create_dir_all(real.join("later")).unwrap();
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         known.resolve_new(&index);
         assert_eq!(known.canonical.resolutions, 3);
 
@@ -3346,7 +3403,7 @@ mod tests {
             )],
             Vec::new(),
         ));
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         known.resolve_new(&index);
         let roots = known.canonical.roots.clone();
         assert_eq!(known.canonical.resolutions, 4);
@@ -3358,7 +3415,7 @@ mod tests {
         std::fs::create_dir_all(real.join("new")).unwrap();
         assert!(known.insert(alias.join("new")));
         assert!(!known.insert(alias.join("new")));
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         known.resolve_new(&index);
         let roots = known.canonical.roots.clone();
         assert_eq!(known.canonical.resolutions, 5);
@@ -3377,7 +3434,7 @@ mod tests {
             None,
             None,
         ));
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         known.resolve_new(&index);
         assert_eq!(known.canonical.resolutions, 7, "known, then listed");
         known.resolve_new(&index);
@@ -3656,8 +3713,8 @@ mod tests {
         let folder_key = projects[0].folder_key().unwrap();
         let mut known = KnownWorktreeRoots::from_iter([PathBuf::from("/known")]);
         let mut index = WorktreePathIndex::default();
-        index.refresh(&known, &projects);
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         assert_eq!(
             index.generation(),
             1,
@@ -3684,7 +3741,7 @@ mod tests {
         assert_eq!((&index).resolve(Path::new("/elsewhere")), None);
 
         projects[1].worktrees[1] = row(nested_row, "/root/moved");
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         assert_eq!(index.generation(), 2, "a moved row rebuilds the index");
         assert_eq!(index.rows(Path::new("/root/nested")), []);
         assert_eq!(
@@ -3693,7 +3750,7 @@ mod tests {
         );
 
         known.insert("/admitted".into());
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         assert_eq!(
             index.generation(),
             3,
@@ -3705,7 +3762,7 @@ mod tests {
         );
 
         let folder_project = projects.remove(0);
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         assert_eq!(
             index.generation(),
             4,
@@ -3718,7 +3775,7 @@ mod tests {
         );
 
         projects.push(folder_project);
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         assert_eq!(index.generation(), 5, "an added project rebuilds the index");
         assert_eq!(
             index.first_row(Path::new("/root")),
@@ -3726,7 +3783,7 @@ mod tests {
             "the first project listing a path owns its attention"
         );
         projects.swap(0, 1);
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         assert_eq!(
             index.generation(),
             6,
@@ -3738,7 +3795,7 @@ mod tests {
         );
 
         projects[0].kind = ProjectKind::Git;
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         assert_eq!(
             index.generation(),
             7,
@@ -3750,7 +3807,7 @@ mod tests {
             "without its folder key, the project's own row is first"
         );
         projects[1].kind = ProjectKind::Folder;
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         assert_eq!(
             index.generation(),
             8,
@@ -3762,7 +3819,7 @@ mod tests {
             Some((folder, folder_row))
         );
         projects.swap(0, 1);
-        index.refresh(&known, &projects);
+        let _ = index.refresh(&known, &projects);
         assert_eq!(
             index.first_row(Path::new("/root")),
             Some((became_folder.project_id, became_folder.worktree_id)),

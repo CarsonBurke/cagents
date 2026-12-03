@@ -13,8 +13,16 @@ enum OpenRow {
         project: ProjectId,
         directory: PathBuf,
     },
-    Channel(ChannelId),
+    Channel {
+        id: ChannelId,
+        linked: Option<LinkedCheckout>,
+    },
     Card(CardId),
+}
+
+struct LinkedCheckout {
+    repository: PathBuf,
+    checkout: PathBuf,
 }
 
 impl OpenRow {
@@ -25,7 +33,17 @@ impl OpenRow {
                 project: current.project().id,
                 directory: Cagents::sidebar_checkout_directory(current).expect("a checkout row"),
             },
-            Current::Channel(_, channel) => Self::Channel(channel.id),
+            Current::Channel(project, channel) => Self::Channel {
+                id: channel.id,
+                linked: channel
+                    .navigation_binding()
+                    .filter(|binding| binding.checkout_listed)
+                    .and_then(|binding| binding.checkout.clone())
+                    .map(|checkout| LinkedCheckout {
+                        repository: project.repository.clone(),
+                        checkout,
+                    }),
+            },
             Current::Card(_, card) => Self::Card(card.id),
         }
     }
@@ -86,9 +104,9 @@ impl Cagents {
         }
     }
 
-    fn activate_sidebar_row(&mut self, activation: Activation) -> Task<Message> {
+    fn activate_sidebar_row(&mut self, activation: Activation) -> (bool, Task<Message>) {
         let Some(current) = self.current_sidebar_activation(&activation) else {
-            return Task::none();
+            return (false, Task::none());
         };
         if activation.opens_workspace() {
             return self.open_sidebar_row(OpenRow::current(current));
@@ -98,10 +116,10 @@ impl Cagents {
             .expect("a project heading action");
         let task = self.dispatch(Message::Sidebar(action));
         self.select_sidebar_rows(activation.row(), SelectionIntent::Navigate);
-        task
+        (true, task)
     }
 
-    fn open_sidebar_row(&mut self, target: OpenRow) -> Task<Message> {
+    fn open_sidebar_row(&mut self, target: OpenRow) -> (bool, Task<Message>) {
         let (row, accepted, task) = match target {
             OpenRow::Checkout {
                 row,
@@ -109,7 +127,7 @@ impl Cagents {
                 directory,
             } => {
                 if self.refuse_in_deleting_worktree(&directory) {
-                    return Task::none();
+                    return (false, Task::none());
                 }
                 let (accepted, task) = self.open_sidebar_checkout(project, directory);
                 if accepted {
@@ -122,14 +140,17 @@ impl Cagents {
                 }
                 (row, accepted, task)
             }
-            OpenRow::Channel(channel_id) => {
-                if self.channel_ui.is_deleting(channel_id) {
-                    return Task::none();
+            OpenRow::Channel { id, linked } => {
+                if self.channel_ui.is_deleting(id)
+                    || linked
+                        .is_some_and(|linked| !self.sidebar_channel_checkout_matches(id, &linked))
+                {
+                    return (false, Task::none());
                 }
-                let task = self.handle_channel_ui(channel_ui::Action::Open(channel_id));
+                let task = self.handle_channel_ui(channel_ui::Action::Open(id));
                 (
-                    SelectionRow::Channel(channel_id),
-                    self.durable.active_channel == Some(channel_id),
+                    SelectionRow::Channel(id),
+                    self.durable.active_channel == Some(id),
                     task,
                 )
             }
@@ -157,7 +178,20 @@ impl Cagents {
         if accepted {
             self.select_sidebar_rows(row, SelectionIntent::Navigate);
         }
-        task
+        (accepted, task)
+    }
+
+    fn sidebar_channel_checkout_matches(&self, id: ChannelId, expected: &LinkedCheckout) -> bool {
+        use crate::workspace_model::{canonical_checkout, canonical_repository};
+        if crate::device::is_remote() {
+            return true;
+        }
+        let Some(directory) = self.channel_directory(id) else {
+            return false;
+        };
+        canonical_repository(&expected.repository)
+            .and_then(|repository| canonical_checkout(&repository, &directory))
+            .is_ok_and(|checkout| checkout.as_ref() == Some(&expected.checkout))
     }
 
     pub(super) fn update_sidebar(&mut self, action: SidebarAction) -> Handled {
@@ -251,21 +285,34 @@ impl Cagents {
         };
         let action = match action {
             SidebarAction::ActivateRow(activation) => {
-                return ControlFlow::Break(self.activate_sidebar_row(activation));
+                return ControlFlow::Break(self.activate_sidebar_row(activation).1);
+            }
+            SidebarAction::ActivatePaletteWorkspace(activation) => {
+                let row = activation.row();
+                let (accepted, task) = self.activate_sidebar_row(activation);
+                return ControlFlow::Break(
+                    self.finish_palette_workspace_activation(row, accepted, task),
+                );
             }
             action
             @ (SidebarAction::OpenRepository { .. } | SidebarAction::OpenWorktree { .. }) => {
                 let target =
                     Current::for_action(&self.sidebar_model, &action).map(OpenRow::current);
                 return ControlFlow::Break(
-                    target.map_or_else(Task::none, |target| self.open_sidebar_row(target)),
+                    target.map_or_else(Task::none, |target| self.open_sidebar_row(target).1),
                 );
             }
             SidebarAction::OpenChannel { channel_id } => {
-                return ControlFlow::Break(self.open_sidebar_row(OpenRow::Channel(channel_id)));
+                return ControlFlow::Break(
+                    self.open_sidebar_row(OpenRow::Channel {
+                        id: channel_id,
+                        linked: None,
+                    })
+                    .1,
+                );
             }
             SidebarAction::OpenCard { card } => {
-                return ControlFlow::Break(self.open_sidebar_row(OpenRow::Card(card)));
+                return ControlFlow::Break(self.open_sidebar_row(OpenRow::Card(card)).1);
             }
             action => action,
         };
@@ -375,6 +422,7 @@ impl Cagents {
                 self.handle_project_action(project_ui::Action::Command { project_id, worktree_id, command })
             }
             SidebarAction::ActivateRow(_)
+            | SidebarAction::ActivatePaletteWorkspace(_)
             | SidebarAction::OpenRepository { .. }
             | SidebarAction::OpenWorktree { .. }
             | SidebarAction::OpenChannel { .. }

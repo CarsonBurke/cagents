@@ -3593,7 +3593,11 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
     if let Message::ChannelUi(action) = message {
         return !action.answers_own_dialog();
     }
-    if let Message::Sidebar(SidebarAction::ActivateRow(activation)) = message {
+    if let Message::Sidebar(
+        SidebarAction::ActivateRow(activation)
+        | SidebarAction::ActivatePaletteWorkspace(activation),
+    ) = message
+    {
         return activation.opens_workspace();
     }
     matches!(
@@ -4758,7 +4762,10 @@ impl LspInspectorState {
 /// The workspace a sidebar action opens, if it opens one.
 fn workspace_destination(action: &SidebarAction) -> Option<WorkspaceDestination> {
     match action {
-        SidebarAction::ActivateRow(activation) if activation.opens_workspace() => {
+        SidebarAction::ActivateRow(activation)
+        | SidebarAction::ActivatePaletteWorkspace(activation)
+            if activation.opens_workspace() =>
+        {
             match activation.row() {
                 sidebar::SelectionRow::Project(id) => Some(WorkspaceDestination::Folder(id)),
                 sidebar::SelectionRow::Worktree(_, id) => Some(WorkspaceDestination::Worktree(id)),
