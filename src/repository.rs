@@ -8312,7 +8312,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// `rm --cached` and `commit` all refresh the index. A repository that
     /// arrived as an archive carries its own `.git/config`, so without this a
     /// single click on Stage would run code the repository chose.
-    pub(crate) fn git_base(&self, repository: &Path, literal_pathspecs: bool) -> CommandSpec {
+    pub fn git_base(&self, repository: &Path, literal_pathspecs: bool) -> CommandSpec {
         self.git_options(Some(repository), literal_pathspecs)
     }
 
@@ -8486,11 +8486,11 @@ impl WorktreeHeadLock {
     }
 }
 
-/// A cooperative Git index guard. Git writers respect `index.lock`; clients
+/// A cooperative Git file guard. Git writers respect lock files; clients
 /// that deliberately replace another writer's lock violate that protocol.
-/// Never publish index bytes or remove a foreign/stale lock. A crash leaves
+/// Never publish file bytes or remove a foreign/stale lock. A crash leaves
 /// the same stale-lock evidence Git itself leaves, requiring explicit recovery.
-pub(crate) struct GitFileLock {
+pub struct GitFileLock {
     parent: fs_safety::Root,
     name: OsString,
     file: fs::File,
@@ -8517,7 +8517,7 @@ impl GitFileLock {
 
     /// Lock an actual registered administrative directory already retained by
     /// its common namespace, without reopening a mutable checkout locator.
-    pub(crate) fn acquire_beneath(parent: &fs_safety::Root, name: &OsStr) -> Result<Self, String> {
+    pub fn acquire_beneath(parent: &fs_safety::Root, name: &OsStr) -> Result<Self, String> {
         if !matches!(
             (
                 Path::new(name).components().next(),
@@ -8573,7 +8573,9 @@ impl GitFileLock {
         })
     }
 
-    pub(crate) fn retained_identity(&self) -> Result<(u64, u64), String> {
+    /// Returns the retained lock's device and inode while its name still
+    /// resolves to it.
+    pub fn retained_identity(&self) -> Result<(u64, u64), String> {
         use std::os::unix::fs::MetadataExt;
         self.owns_lock()?;
         let metadata = self.file.metadata().map_err(|error| error.to_string())?;
@@ -8605,7 +8607,8 @@ impl GitFileLock {
         Ok(())
     }
 
-    pub(crate) fn check(&self) -> Result<(), String> {
+    /// Verifies that the lock and its parent directory still name the retained files.
+    pub fn check(&self) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let opened = self.parent.metadata().map_err(|error| error.to_string())?;
         let named = fs::metadata(self.parent.path()).map_err(|error| error.to_string())?;
@@ -14871,7 +14874,7 @@ impl WorktreeJournal {
 impl<E: ProcessExecutor> RepositoryService<E> {
     /// Resolve only the currently authorized invocation's checkout. Callers
     /// still bind its physical marker to retained metadata before using it.
-    pub(crate) fn invocation_worktree(
+    pub fn invocation_worktree(
         &self,
         repository: &Path,
         cancellation: &CancellationToken,
@@ -14885,7 +14888,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// Read its explicit common-local worktree setting through this service's
     /// existing executor; a linked-worktree invocation must not rediscover or
     /// grant command authority to a foreign checkout just to resolve it.
-    pub(crate) fn configured_primary_worktree(
+    pub fn configured_primary_worktree(
         &self,
         repository: &Path,
         cancellation: &CancellationToken,
@@ -14898,7 +14901,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         attach_repository_process(parse_path_line(&output.stdout, "primary_worktree"), &output)
     }
 
-    pub(crate) fn uses_files_ref_storage(
+    /// Checks that the repository uses Git's loose and packed files backend.
+    pub fn uses_files_ref_storage(
         &self,
         repository: &Path,
         cancellation: &CancellationToken,

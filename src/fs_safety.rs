@@ -37,7 +37,7 @@ use std::{
     fs::{File, Metadata},
     io::{self, Read},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::ffi::{OsStrExt, OsStringExt},
     },
     path::{Component, Path, PathBuf},
@@ -121,6 +121,12 @@ const NO_ATTRIBUTE: libc::c_int = libc::ENOATTR;
 pub struct Root {
     directory: OwnedFd,
     path: PathBuf,
+}
+
+impl AsFd for Root {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.directory.as_fd()
+    }
 }
 
 impl Root {

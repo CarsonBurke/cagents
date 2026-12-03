@@ -11,9 +11,12 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{Read, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
     },
     path::{Path, PathBuf},
 };
@@ -28,7 +31,7 @@ fn anchor(root: &Root) -> PathBuf {
     PathBuf::from(format!(
         "/proc/{}/fd/{}/.",
         std::process::id(),
-        root.descriptor()
+        root.as_fd().as_raw_fd()
     ))
 }
 fn identity(root: &Root) -> Result<(u64, u64), String> {
