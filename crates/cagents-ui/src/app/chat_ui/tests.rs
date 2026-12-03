@@ -27546,6 +27546,60 @@ fn assert_draft_kept_without_copy(f: &mut LiveSharedRecovery, canonical: &chat::
 }
 
 #[test]
+fn retained_live_model_upgrade_retry_restores_composer_selection() {
+    let mut f = live_shared_recovery_fixture();
+    let target = project_live_shared_recovery(&mut f);
+    let fault = rusqlite::Connection::open(f._directory.path().join("state.sqlite3")).unwrap();
+    fault.execute_batch("CREATE TRIGGER refuse_recovery BEFORE UPDATE OF content_json ON cards WHEN NEW.content_json != OLD.content_json BEGIN SELECT RAISE(ABORT, 'fixture refused recovery'); END;").unwrap();
+    let handle = live_shared_recovery_handle(&f);
+    let checkpoint = f.app.update(Message::ChatUi(Action::Ready(
+        target,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    let receipt = account_commit_reply(checkpoint);
+    assert!(matches!(
+        &receipt,
+        Message::ChatUi(Action::UpgradeCommitted(_, _, Err(error)))
+            if error.contains("fixture refused recovery")
+    ));
+    fault
+        .execute_batch("DROP TRIGGER refuse_recovery;")
+        .unwrap();
+    drop(f.app.update(receipt));
+    assert!(matches!(
+        f.app.cards.get(&f.card),
+        Some(CardRuntime::Failed(_))
+    ));
+    let canonical = f.canonical.clone();
+    assert_draft_kept_without_copy(&mut f, &canonical);
+
+    drop(f.app.update(Message::RetryCard(f.card)));
+    let attempt = f
+        .app
+        .chat_ui
+        .attempt(f.card)
+        .expect("Retry attaches the chat");
+    assert_eq!(attempt.intent, chat::Intent::Restore);
+    let retry = attempt.target;
+    let reattached = Arc::new(ClientHandle::fixture(
+        canonical.clone(),
+        Snapshot {
+            session_id: canonical.launch.session_id.clone(),
+            ready: true,
+            ..Snapshot::default()
+        },
+    ));
+    answer_start(&mut f.app, retry, Ok(reattached));
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.connected());
+    assert_eq!(runtime.session, canonical);
+    assert_eq!(runtime.composer.text(), f.draft);
+    assert_eq!(runtime.composer.cursor(), f.cursor);
+    assert_eq!(runtime.composer.selection(), f.selection);
+    assert!(runtime.queued.is_none() && runtime.followups.is_empty());
+}
+
+#[test]
 fn retained_live_model_upgrade_first_identity_and_bound_reset_require_the_same_exact_checkpoint() {
     for first_identity in [true, false] {
         let mut f =
