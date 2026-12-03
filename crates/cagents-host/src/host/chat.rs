@@ -2523,9 +2523,10 @@ fn publication_refusal(
     proof: &HostSessionProof,
     reservation_id: TerminalId,
     reservation: &Session,
+    shutdown_transfer: bool,
 ) -> Option<ProtocolError> {
     const MESSAGE: &str = "Native startup ownership changed before attachment publication";
-    let transient = state.shutting_down
+    let transient = (state.shutting_down && !shutdown_transfer)
         || require_unreserved_terminals(state, session).is_err()
         || state.proof() != proof
         || state
@@ -2539,6 +2540,24 @@ fn publication_refusal(
     } else {
         None
     }
+}
+
+fn retained_shutdown_transfer(
+    state: &HostState,
+    source: &Session,
+    context: Option<&Arc<chat::protocol::ExecutionContext>>,
+) -> bool {
+    // The ordinary stop may already be accepted while its reply is still
+    // being queued and the accept loop has yet to reserve the exit gate.
+    state.shutting_down
+        && !state.has_committed_upgrade()
+        && state
+            .native_actor_startups
+            .get(&source.id)
+            .is_some_and(|pending| {
+                !pending.local
+                    && context.is_some_and(|context| pending.matches_owner(source, context))
+            })
 }
 
 #[derive(Clone, Copy)]
@@ -3620,6 +3639,11 @@ fn start_publishing(
                 .clone()
                 .ok_or_else(|| unavailable("Retained startup lost its pinned execution context"))?;
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.shutting_down {
+                return Err(retryable_unavailable(
+                    "Daemon shutdown cancelled chat start",
+                ));
+            }
             require_unreserved_terminals(&state, &session)?;
             if state.native_actor_startups.contains_key(&id) {
                 return Err(retryable_unavailable(
@@ -3819,7 +3843,11 @@ fn start_publishing(
             .map_or(execution_instance, |identity| identity.instance);
         let _ = owner_instance.set(execution_instance);
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down || require_unreserved_terminals(&state, &session).is_err() {
+        let shutdown_transfer =
+            remote && retained_shutdown_transfer(&state, &startup_source, execution.as_ref());
+        if (state.shutting_down && !shutdown_transfer)
+            || require_unreserved_terminals(&state, &session).is_err()
+        {
             drop(state);
             let _ = handle.close();
             return Err(retryable_unavailable(
@@ -3866,10 +3894,12 @@ fn start_publishing(
         };
         // A fast named SDK failure may already prevent a snapshot. Install
         // its exact cleanup owner before observing confirmation or that error.
-        let response = if expected_saved.is_some() {
-            None
+        let response = if expected_saved.is_some() || shutdown_transfer {
+            Ok(None)
         } else {
-            Some(session_snapshot(&record.session, &record.handle).map_err(retryable_unavailable)?)
+            session_snapshot(&record.session, &record.handle)
+                .map(Some)
+                .map_err(retryable_unavailable)
         };
 
         // Agent and pane must follow the new provider before it becomes
@@ -3879,18 +3909,30 @@ fn start_publishing(
             .or_else(|| managed_handoff.as_ref().map(|(registry, _)| registry))
             .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let shutdown_transfer =
+            remote && retained_shutdown_transfer(&state, &startup_source, execution.as_ref());
         if let Some(refusal) = publication_refusal(
             &state,
             &record.session,
             &proof,
             reservation_id,
             &reservation,
+            shutdown_transfer,
         ) {
             drop(state);
             drop(publication_store);
             let _ = record.handle.close();
             return Err(refusal);
         }
+        let response = match response {
+            _ if shutdown_transfer => None,
+            Ok(response) => response,
+            Err(error) => {
+                drop(state);
+                drop(publication_store);
+                return Err(error);
+            }
+        };
         if let Some((previous, _)) = &replacing
             && state
                 .chats
@@ -3993,6 +4035,16 @@ fn start_publishing(
             tracing::warn!(chat=%id, %error, "The agent's directory was not recorded");
         }
         if remote {
+            if shutdown_transfer {
+                // Installation is authenticated and the exact record can now
+                // close semantically. The request must not submit a first turn.
+                if let Some(context) = &execution {
+                    retained_actor::forget_startup(host, &startup_source, context);
+                }
+                return Err(retryable_unavailable(
+                    "Daemon shutdown cancelled chat start",
+                ));
+            }
             installed_handle.wake_retained_outcomes();
             retained_actor::wake(host, id);
             if let Some(expected) = expected_saved {

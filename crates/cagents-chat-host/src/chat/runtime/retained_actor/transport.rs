@@ -38,6 +38,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[path = "startup_observation.rs"]
+pub mod startup_observation;
+
 const ARGUMENT: &str = "--cagents-native-actor";
 pub(super) const PROTOCOL: u32 = 2;
 const CAPABILITY: &str = registry::RETAINED_CLAUDE_CAPABILITY;
@@ -471,7 +475,7 @@ struct Remote {
     /// already detached. See [`DetachedWork`].
     spare_detached: AtomicBool,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
-    startup: Mutex<Option<UnixStream>>,
+    startup: Mutex<Option<StartupConnection>>,
     /// When the reader is next asked to read the conversation again, after a
     /// read failed while the helper was alive.
     reread_at: Mutex<Option<Instant>>,
@@ -482,28 +486,15 @@ struct StartupOwner {
     outcome: Mutex<chat::protocol::LaunchOutcome>,
     finished: std::sync::Condvar,
 }
-struct StartupAttempt {
+
+struct StartupConnection {
+    control: UnixStream,
     owner: Arc<StartupOwner>,
-    handed_off: bool,
+    committing: bool,
 }
-impl Drop for StartupAttempt {
-    fn drop(&mut self) {
-        if !self.handed_off {
-            self.owner.cancelled.store(true, Ordering::Release);
-            if let Some(control) = self
-                .owner
-                .control
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take()
-            {
-                let _ = control.shutdown(std::net::Shutdown::Both);
-            }
-        }
-    }
-}
-impl chat::protocol::LaunchCleanup for StartupOwner {
-    fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {
+
+impl StartupOwner {
+    fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         if let Some(control) = self
             .control
@@ -513,6 +504,30 @@ impl chat::protocol::LaunchCleanup for StartupOwner {
         {
             let _ = control.shutdown(std::net::Shutdown::Both);
         }
+    }
+}
+struct StartupAttempt {
+    owner: Arc<StartupOwner>,
+    handed_off: bool,
+}
+impl Drop for StartupAttempt {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            self.owner.cancel();
+        }
+    }
+}
+impl chat::protocol::LaunchCleanup for StartupOwner {
+    fn request_startup_cancel(&self) {
+        self.cancel();
+    }
+
+    fn startup_cleanup_proof(&self) -> Option<chat::protocol::LaunchOutcome> {
+        self.outcome.try_lock().ok().map(|outcome| *outcome)
+    }
+
+    fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {
+        self.cancel();
         let deadline = Instant::now() + Duration::from_secs(40);
         let mut outcome = self.outcome.lock().unwrap_or_else(|p| p.into_inner());
         while *outcome == chat::protocol::LaunchOutcome::Uncertain {
@@ -1352,16 +1367,29 @@ impl RemoteActor {
         // process group or allowing the provider to appear after cancellation.
         let (publish, incoming) = std::sync::mpsc::sync_channel::<std::process::Child>(1);
         let watcher = owner.clone();
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        let observed = startup_observation::matching(&source, spec.execution.as_ref());
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        let reaped = observed.clone();
         thread::Builder::new()
             .name("cagents-actor-owner".into())
             .spawn(move || {
                 if let Ok(mut child) = incoming.recv() {
-                    let proved = child.wait().is_ok_and(|status| status.code() == Some(73));
+                    let status = child.wait();
+                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    if let Some(observed) = reaped {
+                        let waited = status.as_ref().copied().map_err(ToString::to_string);
+                        let _ = observed.try_send(startup_observation::Event::Reaped(waited));
+                    }
+                    let proved = status.is_ok_and(|status| status.code() == Some(73));
                     if proved {
                         *watcher.outcome.lock().unwrap_or_else(|p| p.into_inner()) =
                             chat::protocol::LaunchOutcome::TeardownProved;
                     }
                     watcher.finished.notify_all();
+                    if proved {
+                        crate::daemon::wake();
+                    }
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -1371,6 +1399,12 @@ impl RemoteActor {
                 return Err("Retained actor launch was cancelled before process creation".into());
             }
             let child = command.spawn().map_err(|error| error.to_string())?;
+            #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+            if let Some(observed) = observed {
+                let _ = observed.try_send(startup_observation::Event::Spawned(
+                    startup_observation::capture(&child),
+                ));
+            }
             *outcome = chat::protocol::LaunchOutcome::Uncertain;
             publish
                 .send(child)
@@ -1386,20 +1420,28 @@ impl RemoteActor {
         }
         let attached: Result<Attached, String> = receive(&control, Duration::from_secs(30))?;
         let attached = attached?;
-        let handle = Self::from_attached(attached, proof, Some(control), notify)?;
+        let startup = StartupConnection {
+            control,
+            owner: owner.clone(),
+            committing: false,
+        };
+        let handle = Self::from_attached(attached, proof, Some(startup), notify)?;
         let record = handle.identity().record;
         crate::daemon::process_scope::warn_if_shared(
             record.holder.pid as u32,
             record.root.pid as u32,
         );
-        if let Some(context) = spec.execution {
-            context.claim_owner(Arc::new(handle.clone()));
-        }
         owner
             .control
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
+        if let Some(context) = spec.execution {
+            context.claim_owner(Arc::new(handle.clone()));
+            if context.startup_cancel_requested() {
+                return Err("Retained actor startup was cancelled before installation".into());
+            }
+        }
         attempt.handed_off = true;
         Ok(handle)
     }
@@ -1505,7 +1547,7 @@ impl RemoteActor {
     fn from_attached(
         attached: Attached,
         proof: HostSessionProof,
-        startup: Option<UnixStream>,
+        startup: Option<StartupConnection>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         if attached.protocol != PROTOCOL {
@@ -1523,7 +1565,7 @@ impl RemoteActor {
     fn from_attached_at(
         attached: Attached,
         proof: HostSessionProof,
-        startup: Option<UnixStream>,
+        startup: Option<StartupConnection>,
         socket: PathBuf,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
@@ -2932,15 +2974,21 @@ impl RemoteActor {
 
     pub fn commit_installation(&self) -> Result<(), String> {
         let continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+        let starting = {
+            let mut startup = self.0.startup.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(startup) = startup.as_mut() {
+                if startup.owner.cancelled.load(Ordering::Acquire) {
+                    return Err("Retained actor startup was cancelled before installation".into());
+                }
+                // Once a commit can reach the helper, even a lost reply must
+                // allow authenticated installation to settle.
+                startup.committing = true;
+            }
+            startup.is_some()
+        };
         match self.answer::<()>("commit", Value::Null) {
             Ok(answer) => answer?,
             Err(error) => {
-                let starting = self
-                    .0
-                    .startup
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .is_some();
                 // A fresh helper can commit after its caller's socket deadline.
                 // Its startup stream stays open until this attachment proves
                 // installation. An already installed helper could report that
@@ -3133,6 +3181,26 @@ impl RemoteActor {
     }
 }
 impl chat::protocol::LaunchCleanup for RemoteActor {
+    fn request_startup_cancel(&self) {
+        let startup = self.0.startup.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(startup) = startup.as_ref()
+            && !startup.committing
+        {
+            startup.owner.cancel();
+            let _ = startup.control.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn startup_cleanup_proof(&self) -> Option<chat::protocol::LaunchOutcome> {
+        self.0
+            .startup
+            .try_lock()
+            .ok()?
+            .as_ref()?
+            .owner
+            .startup_cleanup_proof()
+    }
+
     fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {
         #[cfg(target_os = "linux")]
         self.close()?;
@@ -5302,7 +5370,12 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<(), String>> {
         // SAFETY: the exact helper-only descriptor has been checked as a
         // connected Unix stream socket and is now owned by this dispatch.
         let control = unsafe { UnixStream::from_raw_fd(fd) };
-        let startup: Startup = receive(&control, Duration::from_secs(30))?;
+        let startup: Startup = match receive(&control, Duration::from_secs(30)) {
+            // The socket closed before any startup frame was admitted, so
+            // this helper has no provider or descendants to reap.
+            Err(_) if disconnected(&control).unwrap_or(false) => return Ok(()),
+            result => result?,
+        };
         authorize(
             &control,
             startup

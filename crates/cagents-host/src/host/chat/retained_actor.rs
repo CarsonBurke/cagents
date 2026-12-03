@@ -53,6 +53,14 @@ impl Startup {
     pub(super) fn same_launch(&self, other: &Self) -> bool {
         self.source == other.source && Arc::ptr_eq(&self.context, &other.context)
     }
+
+    pub(in crate::host) fn matches_owner(
+        &self,
+        source: &Session,
+        context: &Arc<chat::protocol::ExecutionContext>,
+    ) -> bool {
+        &self.source == source && Arc::ptr_eq(&self.context, context)
+    }
 }
 
 pub(super) fn local_startup_conflicts(
@@ -66,6 +74,39 @@ pub(super) fn local_startup_conflicts(
                 || same_conversation(&pending.source.launch, &source.launch))
             && retrying.is_none_or(|retrying| !pending.same_launch(retrying))
     })
+}
+
+pub(in crate::host) fn cancel_startups_for_exit(state: &HostState) {
+    for pending in state
+        .native_actor_startups
+        .values()
+        .filter(|pending| !pending.local)
+    {
+        pending.context.request_startup_cancel();
+    }
+}
+
+/// A retained helper has its own sole waiter rather than an exit-drain
+/// ticket. Leave its exact registration in place until that waiter proves
+/// teardown or the installed host record takes custody.
+pub(in crate::host) fn startups_settled_for_exit(state: &mut HostState) -> bool {
+    let mut settled = true;
+    let count = state.native_actor_startups.len();
+    state.native_actor_startups.retain(|_, pending| {
+        if pending.local {
+            return true;
+        }
+        pending.context.request_startup_cancel();
+        let preparing = state.chat_spawning.contains_key(&pending.requested.id)
+            || state.chat_spawning.contains_key(&pending.source.id);
+        let keep = !pending.context.settle_cancelled_startup(preparing);
+        settled &= !keep;
+        keep
+    });
+    if state.native_actor_startups.len() != count {
+        state.inventory_changed();
+    }
+    settled
 }
 
 /// Unit-only HostState fixtures intentionally exercise local transports without

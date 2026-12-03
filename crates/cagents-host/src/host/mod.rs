@@ -1793,6 +1793,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             if ordinary_cleanup_started
                 && !state.ordinary_exit_cleanup_blocked()
+                && chat::retained_actor::startups_settled_for_exit(&mut state)
                 && drain.try_seal_absence()
             {
                 // The startup/reply guard, core seal and registration/reply
@@ -1866,11 +1867,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             Err(error) => Some(error),
         };
         if let Some(error) = fatal {
-            if host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .ordinary_exit_cleanup_blocked()
-            {
+            let cleanup_blocked = {
+                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                state.ordinary_exit_cleanup_blocked()
+                    || (ordinary_exit_drain.is_some()
+                        && !chat::retained_actor::startups_settled_for_exit(&mut state))
+            };
+            if cleanup_blocked {
                 // Preserve 1204's same-listener recovery on a broken socket.
                 // A restored owner may have no reaper epoch to wait for.
                 tracing::error!(%error, "recovery listener failed while original ownership remains retained");
@@ -1942,6 +1945,7 @@ fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryE
             return OrdinaryExit::CommittedUpgrade;
         }
         state.begin_ordinary_exit_control();
+        chat::retained_actor::cancel_startups_for_exit(&state);
         Arc::clone(&state.control_gate)
     };
     let Some(_control) = gate.exit_exclusive(listener_available) else {
@@ -1980,7 +1984,10 @@ fn finish_shutdown_owners(
 ) -> bool {
     let (handles, deliveries) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if !close_deliveries && state.ordinary_exit_cleanup_blocked() {
+        if !close_deliveries
+            && (state.ordinary_exit_cleanup_blocked()
+                || !chat::retained_actor::startups_settled_for_exit(&mut state))
+        {
             return false;
         }
         state.graceful_shutdown()

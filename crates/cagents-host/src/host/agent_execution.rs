@@ -1310,6 +1310,11 @@ fn dispatch(
         let intent = HostedSession::Chat(session.clone());
         let response = super::chat::start_execution(host, EXECUTION_CLIENT, session, context.clone())
             .map_err(|error| {
+                if context.startup_cancel_requested() {
+                    // Ordinary exit owns the exact cleanup wait. This reader
+                    // can leave admission without clearing the durable intent.
+                    return (State::Interrupted, error.message);
+                }
                 // The retained owner joins startup or receives an explicit
                 // helper teardown receipt. A timed-out caller is not proof.
                 let cleanup = context.reconcile_cleanup();

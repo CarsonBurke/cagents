@@ -1128,7 +1128,7 @@ fn publication_retries_transient_changes_and_blocks_a_lost_reservation() {
     state.register_client(1);
     state.chat_spawning.insert(source.id, source.clone());
     let refusal = |state: &HostState, proof: &HostSessionProof| {
-        publication_refusal(state, &source, proof, source.id, &source)
+        publication_refusal(state, &source, proof, source.id, &source, false)
     };
     let retryable = |refusal: Option<ProtocolError>, case: &str| {
         let refusal = refusal.unwrap_or_else(|| panic!("{case} must refuse publication"));
@@ -1146,6 +1146,28 @@ fn publication_retries_transient_changes_and_blocks_a_lost_reservation() {
 
     state.shutting_down = true;
     assert!(retryable(refusal(&state, &proof), "shutdown"));
+    let context = Arc::new(chat::protocol::ExecutionContext::default());
+    assert!(!retained_shutdown_transfer(&state, &source, Some(&context)));
+    state.native_actor_startups.insert(
+        source.id,
+        retained_actor::Startup {
+            source: source.clone(),
+            requested: source.clone(),
+            context: context.clone(),
+            local: false,
+            owned_codex: None,
+            failed_close: None,
+        },
+    );
+    let transfer = retained_shutdown_transfer(&state, &source, Some(&context));
+    assert!(transfer);
+    assert!(publication_refusal(&state, &source, &proof, source.id, &source, transfer).is_none());
+    assert!(!retained_shutdown_transfer(
+        &state,
+        &source,
+        Some(&Arc::new(chat::protocol::ExecutionContext::default()))
+    ));
+    state.native_actor_startups.remove(&source.id);
     state.shutting_down = false;
 
     let mut restarted = proof.clone();

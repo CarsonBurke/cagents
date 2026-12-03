@@ -2626,8 +2626,18 @@ fn an_unanswered_fresh_installation_requires_proof_from_the_same_attachment() {
         remote.epoch = fixture.server.epoch;
         remote.installed.store(false, Ordering::Release);
         *remote.state.get_mut().unwrap() = Arc::new(fixture.server.resident().unwrap());
-        let (startup, _startup_peer) = UnixStream::pair().unwrap();
-        *remote.startup.get_mut().unwrap() = Some(startup);
+        let (control, startup_peer) = UnixStream::pair().unwrap();
+        let owner = Arc::new(StartupOwner {
+            control: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+            outcome: Mutex::new(chat::protocol::LaunchOutcome::Uncertain),
+            finished: std::sync::Condvar::new(),
+        });
+        *remote.startup.get_mut().unwrap() = Some(StartupConnection {
+            control,
+            owner: owner.clone(),
+            committing: false,
+        });
 
         let result = thread::scope(|scope| {
             let helper = scope.spawn(|| {
@@ -2662,6 +2672,11 @@ fn an_unanswered_fresh_installation_requires_proof_from_the_same_attachment() {
             helper.join().unwrap();
             result
         });
+        chat::protocol::LaunchCleanup::request_startup_cancel(&actor);
+        assert!(!owner.cancelled.load(Ordering::Acquire));
+        if result.is_err() {
+            assert!(!disconnected(&startup_peer).unwrap());
+        }
         let proved = committed && !superseded;
         assert_eq!(result.is_ok(), proved, "{result:?}");
         assert_eq!(actor.state().installed, proved);
