@@ -3815,6 +3815,8 @@ mod tests {
         fixture.actor.set_state("busy");
         fixture.actor.set_state("steer-late");
         fixture.pass();
+        // The pass queues the steer without waiting for the actor to take it.
+        fixture.actor.wait_for_held_steer();
         assert_eq!(
             fixture
                 .courier
@@ -3828,6 +3830,10 @@ mod tests {
         fixture.actor.close();
         await_answers(&fixture);
         assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        fixture.restart();
+        fixture.pass();
+        assert_eq!(fixture.actor.prompt_count(), 0, "never given again");
+        fixture.actor.close();
     }
 
     #[test]
