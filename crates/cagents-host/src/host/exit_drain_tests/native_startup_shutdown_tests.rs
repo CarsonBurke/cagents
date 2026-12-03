@@ -715,6 +715,23 @@ fn committed_startup_shutdown(cut: StartupCut) {
         Observation::install(source.clone(), Some(context.clone()))
     };
     let identity = if cut == StartupCut::AwaitingConfirmation {
+        // The provider can answer initialize as soon as the actor is published.
+        // Take the shutdown cut before the host can consume that confirmation.
+        let (arrived, at_confirmation) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let pause = RetainedConfirmation {
+            session: source.id,
+            arrived,
+            resume,
+        };
+        assert!(
+            RETAINED_CONFIRMATION
+                .lock()
+                .unwrap()
+                .replace(pause)
+                .is_none()
+        );
+
         let mut client = Rpc::connect(&paths.socket);
         let requested = source.clone();
         let starting = thread::spawn(move || {
@@ -725,19 +742,24 @@ fn committed_startup_shutdown(cut: StartupCut) {
                 execution_environment: Default::default(),
             })
         });
-        wait_for(|| {
-            let state = host.lock().unwrap();
-            state.chats.contains_key(&source.id)
-                && state.native_actor_startups.contains_key(&source.id)
-        });
+        at_confirmation
+            .recv_timeout(EVENTUALLY)
+            .expect("the named actor did not reach confirmation");
         let identity = observation
             .context
             .get()
             .unwrap()
             .retained_startup_identity()
             .unwrap();
-        host.lock().unwrap().request_shutdown();
+        {
+            let mut state = host.lock().unwrap();
+            assert!(state.chats.contains_key(&source.id));
+            assert!(state.native_actor_startups.contains_key(&source.id));
+            state.request_shutdown();
+            assert!(state.is_shutting_down());
+        }
         crate::daemon::wake();
+        release.send(()).unwrap();
         assert!(starting.join().unwrap().unwrap_err().retryable);
         identity
     } else {

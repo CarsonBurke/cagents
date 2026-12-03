@@ -5346,6 +5346,8 @@ impl RetainedStart {
 
     fn wait(&mut self, host: &SharedHost) -> Result<ServerResponse, ProtocolError> {
         #[cfg(all(test, target_os = "linux"))]
+        super::exit_drain_tests::pause_retained_confirmation(self.source.id);
+        #[cfg(all(test, target_os = "linux"))]
         if self.upgrade_restart
             && let Some(action) =
                 BEFORE_RETAINED_UPGRADE_CONFIRMATION.with(|hook| hook.borrow_mut().take())
