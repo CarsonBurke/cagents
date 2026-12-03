@@ -21,6 +21,9 @@ use std::sync::{
 };
 
 pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace";
+/// What Enter and Send say while the shared workspace holds a first
+/// message back.
+const WORKSPACE_REFUSAL: &str = "The conversation can start once the shared workspace is ready. Try sending then; your message is kept.";
 
 /// A value the whole application shares, such as an admission queue. Each
 /// libtest thread is its own application, so a concurrent test can neither
@@ -371,6 +374,10 @@ const ATTACHMENT_LIMIT_REACHED: &str = "this chat has reached its attachment lim
 /// Why an image a draft's text names could not join a chat whose current
 /// model takes none.
 const IMAGES_NOT_ACCEPTED: &str = "the current model cannot accept images.";
+
+/// What Enter and Send say while the file chooser this composer opened is
+/// still up: what it picks lands in the draft.
+const CHOOSING_REFUSAL: &str = "Finish or cancel the file chooser before sending.";
 
 /// The composer note for images whose references stay as text because
 /// they could not be attached, or `None` when every one was.
@@ -1635,6 +1642,10 @@ const ANTIGRAVITY_ORIGINAL_HOME_NOTE: &str =
     "Your message wasn’t sent. Antigravity keeps this conversation in its original account home.";
 const ANTIGRAVITY_NEW_CHAT_NOTE: &str = "Your message wasn’t sent. Antigravity keeps this conversation in its original account home. You can copy your draft to a new chat on another account.";
 const ANTIGRAVITY_ASK: &str = "default";
+/// The button that links an Antigravity conversation's account home again.
+const RELINK_HOME: &str = "Relink original home";
+/// The button that brings a removed account back for its conversation.
+const RESTORE_ACCOUNT: &str = "Restore account";
 const RELINK_DRAFT_NOTE: &str = "Relink the original account home, then send your draft.";
 
 /// Why sending cannot move a conversation to another account yet: a
@@ -6240,8 +6251,7 @@ impl Runtime {
             && (!self.provider_stopped() || self.has_connected_saved_history(snapshot))
             && !self.closed_elsewhere
             && !self.disconnected
-            && self.queued.is_none()
-            && !self.choosing_attachments();
+            && self.queued.is_none();
         [
             (
                 self.accepts_draft_attachments(),
@@ -6525,6 +6535,14 @@ impl Runtime {
             reasoning: self.snapshot.reasoning.clone(),
         })
     }
+    /// Whether a first message the update restore refused may go again:
+    /// the daemon no longer holds the restore, and the pane offers Send again.
+    fn update_restore_released(&self) -> bool {
+        self.is_draft()
+            && self.start_blocked == Some(blocked_recovery::Reopen::UpdateRecovery)
+            && !self.update_wait.holds()
+    }
+
     /// Lift a permanent first-start refusal once the draft names a different
     /// launch. That refusal and its diagnostic answered the previous one.
     fn release_start_block(&mut self) {
@@ -10626,6 +10644,120 @@ impl Cagents {
         self.keep_unswitched_conversation(card, None);
     }
 
+    /// Why Enter or Send can't send what this composer holds now, or `None`
+    /// when it can go.
+    pub(super) fn chat_send_refusal(&self, target: Target) -> Option<String> {
+        let runtime = self.chat_runtime(target)?;
+        if self.chat_closed_elsewhere(target.card) {
+            return Some(stopped::CLOSED_ELSEWHERE_REFUSAL.into());
+        }
+        let provider = runtime.session.launch.provider.label();
+        if let Some(refusal) = self
+            .chat_transition_refusal(target.card, runtime)
+            .or_else(|| self.account_home_refusal(target.card))
+        {
+            return Some(refusal);
+        }
+        if runtime.workspace_holds_submission(self.workspace_holds_chat_start(target.card)) {
+            return Some(WORKSPACE_REFUSAL.into());
+        }
+        runtime
+            .send_refusal(self.chat_offers_fresh_conversation(target.card))
+            .or_else(|| {
+                (self.chat_awaiting_admission(target.card) || self.chat_start_pending(target.card))
+                    .then(|| {
+                        format!(
+                            "{provider} is still starting. Try sending in a moment; your message is kept."
+                        )
+                    })
+            })
+    }
+
+    /// What Enter or Send says while a removed Antigravity account holds a
+    /// conversation back, naming what its pane shows for it (see
+    /// `account_recovery_controls`). A blocked start says its own reason.
+    fn account_home_refusal(&self, card: CardId) -> Option<String> {
+        if !self.antigravity_account_recovery_required(card) || self.chat_retry_blocked(card) {
+            return None;
+        }
+        let home = self.antigravity_recovery_home(card);
+        let restorable = self
+            .chat_ui
+            .restorable_accounts
+            .get(&card)
+            .filter(|restorable| home.is_none() || restorable.failure.is_none());
+        Some(match restorable {
+            Some(restorable) if restorable.request.is_some() => {
+                "The account's sign-in is being checked. Try sending in a moment; your message is kept."
+                    .into()
+            }
+            Some(_) => stopped::kept_until(RESTORE_ACCOUNT),
+            None => stopped::kept_until(RELINK_HOME),
+        })
+    }
+
+    /// The chat runtime `target` names, on screen or parked.
+    fn chat_runtime(&self, target: Target) -> Option<&Runtime> {
+        match self.cards.get(&target.card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.target == target => Some(runtime),
+            _ => self
+                .chat_ui
+                .parked
+                .get(&target.card)
+                .filter(|runtime| runtime.target == target)
+                .map(Box::as_ref),
+        }
+    }
+
+    /// What Enter or Send would say instead of sending the composer's draft
+    /// now, in the order `handle_chat_action` asks: a `/btw` draft says why
+    /// it can't be asked, once the conversation can take anything here.
+    pub(super) fn composer_send_refusal(&self, target: Target) -> Option<String> {
+        let runtime = self.chat_runtime(target)?;
+        let opening = self.chat_closed_elsewhere(target.card)
+            || self.chat_awaiting_admission(target.card)
+            || self.chat_start_pending(target.card);
+        if !opening && runtime.choosing_attachments() {
+            return Some(CHOOSING_REFUSAL.into());
+        }
+        // Only a draft that starts with a command can be one; the rest is
+        // left unread.
+        let command = runtime
+            .composer
+            .lines()
+            .find(|line| !line.text.trim().is_empty())
+            .is_some_and(|line| {
+                line.text
+                    .trim_start()
+                    .starts_with(completion::COMMAND_SIGIL)
+            });
+        if !opening && command {
+            let draft = runtime.composer.text();
+            if let Some(question) = side_question::invocation(&draft) {
+                return runtime.side_question_refusal(
+                    question,
+                    self.chat_offers_fresh_conversation(target.card),
+                );
+            }
+        }
+        self.chat_send_refusal(target)
+    }
+
+    /// Whether this composer's draft can't be sent now. Where it holds one,
+    /// the composer says why, where Enter or Send was pressed; an empty one
+    /// has nothing to explain.
+    fn refuse_send(&mut self, target: Target) -> bool {
+        let Some(refusal) = self.chat_send_refusal(target) else {
+            return false;
+        };
+        if let Some(runtime) = self.chat_runtime_mut(target)
+            && runtime.composer_has_draft()
+        {
+            runtime.note_attempt(refusal);
+        }
+        true
+    }
+
     /// The Antigravity home refused at start still needs to be linked before
     /// retrying this launch.
     pub(super) fn antigravity_recovery_home(&self, card: CardId) -> Option<&str> {
@@ -10707,7 +10839,7 @@ impl Cagents {
                     .on_press_maybe((!busy).then_some(restore))
                     .into()
             } else {
-                crate::ui_controls::button::primary("Restore account")
+                crate::ui_controls::button::primary(RESTORE_ACCOUNT)
                     .on_press_maybe((!busy).then_some(restore))
                     .into()
             });
@@ -10725,7 +10857,7 @@ impl Cagents {
                     widget::selectable_text(self.account_ui.display_home_path(home))
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .into(),
-                    crate::ui_controls::button::primary("Relink original home")
+                    crate::ui_controls::button::primary(RELINK_HOME)
                         .on_press_maybe((!pending).then(|| {
                             Message::AccountUi(account_ui::Action::RelinkAntigravityHome(
                                 home.to_owned(),
@@ -13287,7 +13419,9 @@ impl Cagents {
         {
             return false;
         }
-        self.status = Some(TransientNotice::warning(WAITING_FOR_WORKSPACE));
+        // Said at the composer, where it was pressed (see
+        // `chat_send_refusal`).
+        self.refuse_send(target);
         true
     }
 
@@ -16615,6 +16749,16 @@ impl Cagents {
         Task::batch(focus.into_iter().chain(std::iter::once(action)))
     }
     fn handle_chat_action(&mut self, action: Action) -> Task<Message> {
+        // A conversation closed in another window, or still opening, takes
+        // nothing here yet; Enter and Send say so at the composer.
+        if let Action::Submit(target, _) = &action
+            && (self.chat_closed_elsewhere(target.card)
+                || self.chat_awaiting_admission(target.card)
+                || self.chat_start_pending(target.card))
+        {
+            self.refuse_send(*target);
+            return Task::none();
+        }
         if let Some(target) = action.mutation_target()
             && (self.chat_awaiting_admission(target.card)
                 || self.chat_start_pending(target.card)
@@ -16631,9 +16775,6 @@ impl Cagents {
         {
             return Task::none();
         }
-        if matches!(&action, Action::Submit(target, _) if self.chat_closed_elsewhere(target.card)) {
-            return Task::none();
-        }
         match action {
             Action::UpdateRecoveryAnswered(answer) => {
                 return self.update_recovery_answered(answer);
@@ -16648,12 +16789,10 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                if runtime.start_blocked != Some(blocked_recovery::Reopen::UpdateRecovery)
-                    || runtime.update_wait.holds()
-                    || !runtime.is_draft()
-                {
+                if !runtime.update_restore_released() {
                     return Task::none();
                 }
+                // Pressed with nothing to send, it still lets the refusal go.
                 runtime.release_start_block();
                 return self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
             }
@@ -18944,22 +19083,30 @@ impl Cagents {
                     return Task::none();
                 };
                 if runtime.choosing_attachments() {
-                    runtime.note_attempt("Finish or cancel the file chooser before sending.");
+                    runtime.note_attempt(CHOOSING_REFUSAL);
                     return Task::none();
                 }
                 // A side question goes beside whatever the conversation is
                 // doing: no account routing, queue or wait for the turn. It
-                // says itself why it can't be asked, where Send would only
-                // stay disabled.
+                // says itself why it can't be asked.
                 if side_question::invocation(&runtime.composer.text()).is_some() {
                     return self.ask_side_question(target);
                 }
-                // Match the disabled Send control before account routing,
-                // paste deferral or queue mutation can consume the draft.
-                // Nothing goes past a first message still on its way; the
-                // draft stays as written.
-                if !runtime.composer_submit_available() {
+                let draft = runtime.is_draft();
+                // Refuse before account routing, paste deferral or queue
+                // mutation can consume the draft. Nothing goes past a first
+                // message still on its way; the draft stays as written.
+                if self.refuse_send(target) {
                     return Task::none();
+                }
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                // A first message the update restore refused may go again
+                // once the restore isn't waited on, as the pane's Send again
+                // sends it. An empty composer has nothing to send again.
+                if runtime.update_restore_released() && runtime.composer_has_draft() {
+                    runtime.release_start_block();
                 }
                 if runtime.attachment_inserts.count() != 0 {
                     match slash_invocation(&runtime.composer.text(), &runtime.snapshot) {
@@ -18989,7 +19136,7 @@ impl Cagents {
                 // Routing an account writes the composer's conversation over
                 // the card's, so a pane on its way elsewhere is left alone and
                 // a conversation the card has left is caught up first.
-                if runtime.is_draft() && self.pane_transfer_pending(target.card) {
+                if draft && self.pane_transfer_pending(target.card) {
                     return self.decline_send(target, PANE_MOVING);
                 }
                 let workspace_admitted = self.shared_views.reopening.is_none()
@@ -19175,6 +19322,9 @@ impl Cagents {
                 match entry {
                     QueueEntry::Local(id) => {
                         if runtime.followup_sending(id) {
+                            runtime.note_attempt(
+                                "That message is already being sent, so it can't be taken back.",
+                            );
                             return Task::none();
                         }
                         let Some(index) = runtime
@@ -19182,6 +19332,9 @@ impl Cagents {
                             .iter()
                             .position(|followup| followup.id == id)
                         else {
+                            runtime.note_attempt(
+                                "That message has already been sent, so it can't be taken back.",
+                            );
                             return Task::none();
                         };
                         let followup = runtime.followups.remove(index);
@@ -19190,16 +19343,32 @@ impl Cagents {
                         return focus;
                     }
                     QueueEntry::Provider(id) => {
+                        let label = runtime.session.launch.provider.label();
+                        if runtime.provider_stopped() {
+                            runtime.note_attempt(format!(
+                                "{label} isn't running, so that message can't be taken back now."
+                            ));
+                            return Task::none();
+                        }
                         let Some(message) = runtime
                             .snapshot
                             .queued_messages
                             .iter()
                             .find(|message| message.id == id)
-                            .filter(|message| runtime.provider_take_back(message))
                             .cloned()
                         else {
+                            // Started on, or taken back elsewhere, since the
+                            // press was offered.
+                            runtime.note_attempt(
+                                "That message has left the queue, so it can't be taken back.",
+                            );
                             return Task::none();
                         };
+                        // One already on its way back, or that can't come
+                        // back whole, says so on its own row.
+                        if !runtime.provider_take_back(&message) {
+                            return Task::none();
+                        }
                         // The message returns to the composer only once the
                         // provider has let go of it: one it has already begun
                         // on stays the turn it became.

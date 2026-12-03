@@ -26,27 +26,22 @@ pub(super) const UNNAMED_AGENT_UNSENT_ATTACHMENTS: &str =
     "Closing also discards your unsent message and its attachments.";
 pub(super) const UNSENDABLE_UNTIL_RESTART: Unsendable = Unsendable {
     placeholder: "Messages can be sent once this conversation reopens",
-    reason: "available once this conversation reopens",
 };
 pub(super) const UNSENDABLE_UNTIL_REOPENED: Unsendable = Unsendable {
     placeholder: "Reopen this conversation to send a message",
-    reason: "reopen this conversation first",
 };
 pub(super) const UNSENDABLE_UNTIL_FRESH: Unsendable = Unsendable {
     placeholder: "Start a new conversation to send a message",
-    reason: "start a new conversation first",
 };
 pub(super) const UNSENDABLE: Unsendable = Unsendable {
     placeholder: "This conversation can't take new messages",
-    reason: "this conversation can't take new messages",
 };
 
-/// Why a refused conversation's composer sends nothing: in its empty field,
-/// and after the name of its disabled Send control.
+/// Why a refused conversation's composer sends nothing, in its empty field;
+/// Enter and Send say it at the composer too (see `Runtime::send_refusal`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Unsendable {
     pub(super) placeholder: &'static str,
-    pub(super) reason: &'static str,
 }
 pub(super) const CLOSE_GUIDANCE: &str = "Details say why. Closing this tab discards any unsent message; the conversation itself isn't deleted.";
 pub(in crate::app) const UPDATE_HEADLINE: &str =

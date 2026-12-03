@@ -930,13 +930,13 @@ fn composer_hint(
 ///
 /// The tooltip shows the chord that presses it, as `enter_sends` binds it,
 /// and the Shift chord for `alternate`, the other way to send that has no
-/// button of its own. In a refused conversation, where no chord sends, it
-/// says why instead (`unsendable`).
+/// button of its own. Where pressing it would send nothing, it says why
+/// instead (`refusal`), as pressing it does at the composer.
 fn submit_control(
     mode: PromptMode,
     alternate: Option<PromptMode>,
     enter_sends: bool,
-    unsendable: Option<blocked_recovery::Unsendable>,
+    refusal: Option<String>,
 ) -> (Icon, crate::interaction::RichTip<'static>) {
     let command = crate::settings::ModifierNames::CURRENT.primary;
     let primary = if enter_sends {
@@ -951,15 +951,8 @@ fn submit_control(
         PromptMode::Queue => "Queue for the next turn",
     };
     let tip = crate::interaction::RichTip::new(verb);
-    let tip = match unsendable {
-        // The reason ends the title's sentence in a name; beneath the
-        // title it is a sentence of its own.
-        Some(unsendable) => {
-            let mut reason = unsendable.reason.chars();
-            tip.note(reason.next().map_or_else(String::new, |first| {
-                format!("{}{}.", first.to_uppercase(), reason.as_str())
-            }))
-        }
+    let tip = match refusal {
+        Some(refusal) => tip.note(refusal),
         None => {
             let instead = match alternate {
                 Some(PromptMode::Queue) => Some("Queue for the next turn"),
@@ -2119,6 +2112,88 @@ impl Cagents {
         }
     }
 
+    /// What `card`'s pane shows it is in the middle of, including a change
+    /// held until the shared workspace can record it.
+    fn chat_pane_transition(&self, card: CardId) -> ViewTransition<'_> {
+        if self.waiting_workspace_chat_transition(card) {
+            ViewTransition::WaitingForWorkspace
+        } else {
+            self.chat_view_transition(card)
+        }
+    }
+
+    /// What Enter and Send say while `card`'s pane is in the middle of a
+    /// change that takes no message, as its status line names the change.
+    /// A draft's first start says its own, which knows whether a first
+    /// message is already on its way.
+    pub(super) fn chat_transition_refusal(
+        &self,
+        card: CardId,
+        runtime: &Runtime,
+    ) -> Option<String> {
+        let provider = runtime.session.launch.provider.label();
+        let phase = self.chat_ui.phases.get(&card);
+        Some(match self.chat_pane_transition(card) {
+            ViewTransition::Idle => return None,
+            ViewTransition::WaitingForWorkspace => {
+                "This conversation is waiting for the shared workspace. Try sending in a moment; your message is kept."
+                    .into()
+            }
+            // The composer still holds the message being sent.
+            ViewTransition::FirstStart if matches!(phase, Some(Phase::SavingDraft { .. })) => {
+                "Your message is being sent.".into()
+            }
+            ViewTransition::FirstStart if runtime.is_draft() => return None,
+            ViewTransition::FirstStart => {
+                "Starting this conversation. Try sending in a moment; your message is kept.".into()
+            }
+            ViewTransition::Resuming => format!(
+                "{provider} is starting again on this conversation. Try sending in a moment; your message is kept."
+            ),
+            ViewTransition::MovingAccount {
+                account,
+                send: Some(PendingSend::Waiting),
+            } => format!(
+                "This message is sent once the conversation has moved to {}. To change it first, press Cancel.",
+                account.unwrap_or("another account")
+            ),
+            ViewTransition::MovingAccount {
+                send: Some(PendingSend::Cancelling),
+                ..
+            } => "Cancelling sending this message. Edit it once that is done.".into(),
+            ViewTransition::MovingAccount {
+                account,
+                send: None,
+            } => format!(
+                "This conversation is moving to {}. Try sending once it has moved; your message is kept.",
+                account.unwrap_or("another account")
+            ),
+            ViewTransition::Connecting => {
+                "Connecting to this conversation. Try sending in a moment; your message is kept."
+                    .into()
+            }
+            ViewTransition::Returning => {
+                "This conversation is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
+                    .into()
+            }
+            // Start a new conversation closes this one and takes the draft
+            // along.
+            ViewTransition::Closing
+                if matches!(phase, Some(Phase::Closing { restart: Some(_), .. })) =>
+            {
+                "A new conversation is starting with your message. Send it once it is ready."
+                    .into()
+            }
+            ViewTransition::Closing => {
+                "This conversation is closing, so it can't take messages.".into()
+            }
+            ViewTransition::SessionChange => {
+                "This conversation is being updated. Try sending in a moment; your message is kept."
+                    .into()
+            }
+        })
+    }
+
     /// The branch the conversation works on; its channel and project are
     /// already named in the tabs and sidebar.
     fn chat_place(&self, directory: &Path) -> Place {
@@ -2182,11 +2257,7 @@ impl Cagents {
                 };
                 let view = runtime.view_with_resets(
                     self.chat_auth_recovery(runtime),
-                    if self.waiting_workspace_chat_transition(card) {
-                        ViewTransition::WaitingForWorkspace
-                    } else {
-                        self.chat_view_transition(card)
-                    },
+                    self.chat_pane_transition(card),
                     self.settings.chat_enter_sends,
                     self.settings.context_usage_display,
                     &self.settings.keyboard_shortcuts,
@@ -2209,6 +2280,7 @@ impl Cagents {
                     self.draft_provider_note(card),
                     self.antigravity_account_recovery_required(card),
                     self.workspace_holds_chat_start(card),
+                    self.composer_send_refusal(runtime.target),
                     self.chat_provider_available(current),
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),
@@ -3938,6 +4010,7 @@ impl Runtime {
             None,
             false,
             false,
+            self.send_refusal(fresh_available),
             true,
             None,
         )
@@ -3962,6 +4035,7 @@ impl Runtime {
         provider_note: Option<String>,
         waiting_for_account_home: bool,
         waiting_for_workspace: bool,
+        send_refusal: Option<String>,
         provider_available: bool,
         pane_title: Option<&str>,
     ) -> Element<'a, Message> {
@@ -4956,12 +5030,10 @@ impl Runtime {
         let unsendable = submission_waits
             .then_some(blocked_recovery::Unsendable {
                 placeholder: WAITING_FOR_WORKSPACE,
-                reason: WAITING_FOR_WORKSPACE,
             })
             .or_else(|| {
                 waiting_for_account_home.then_some(blocked_recovery::Unsendable {
                     placeholder: "Relink to send",
-                    reason: "relink the original account home before sending",
                 })
             })
             .or_else(|| {
@@ -4979,13 +5051,10 @@ impl Runtime {
         // contents. The action handler checks the current draft before sending;
         // tying the binding to a view-time draft snapshot can leave Enter
         // inserting a newline until another pointer event redraws the pane.
-        // A first message still on its way keeps the binding too: Enter then
-        // sends nothing, rather than breaking the line of the next draft.
-        let key_submit = if (available || self.queued.is_some()) && self.start_blocked.is_none() {
-            (modes.first().copied(), modes.get(1).copied())
-        } else {
-            (None, None)
-        };
+        // A composer that can't send now keeps the binding too: Enter then
+        // says why at the composer, rather than break the line of a draft
+        // that is waiting, or do nothing.
+        let key_submit = (modes.first().copied(), modes.get(1).copied());
         // The composer grows with the draft rather than holding a fixed pane:
         // a one-line message should not reserve six lines of the transcript,
         // and a long one should not be read three lines at a time through a
@@ -5064,6 +5133,15 @@ impl Runtime {
                         return Some(text_editor::Binding::Custom(action(
                             Action::CancelAutomaticSend(target.card),
                         )));
+                    }
+                    // Enter says at the composer why the draft can't go yet,
+                    // as it does in a box that takes typing.
+                    if let Some(mode) =
+                        submit_chord(&press, key_submit.0, key_submit.1, enter_sends)
+                    {
+                        return Some(text_editor::Binding::Custom(action(Action::Submit(
+                            target, mode,
+                        ))));
                     }
                     text_editor::Binding::from_key_press(press)
                 })
@@ -5274,20 +5352,28 @@ impl Runtime {
                         PromptMode::Steer if !self.turn_running() => PromptMode::Send,
                         mode => mode,
                     };
-                    let (name, tooltip) = submit_control(shown, alternate, enter_sends, unsendable);
-                    crate::ui_controls::icon_button(name, tooltip)
+                    // Pressed where nothing can be sent, it says why at the
+                    // composer, as Enter does; it is not then drawn as the
+                    // way on, which the pane's recovery is.
+                    let sends = send_refusal.is_none();
+                    let (name, tooltip) =
+                        submit_control(shown, alternate, enter_sends, send_refusal.clone());
+                    let control = crate::ui_controls::icon_button(name, tooltip)
                         .id(card_control_id(target.card, "chat-submit-0"))
-                        .selected(true)
-                        .tone(crate::design::Tone::Themed(design::accent_color))
-                        .on_press_maybe(
-                            (available
-                                && !self.start_blocked.is_some()
-                                && !submission_waits
-                                && !waiting_for_account_home
-                                && !self.provider_coming_up())
-                            .then(|| action(self.submit_action(mode, true))),
-                        )
-                        .into()
+                        .selected(sends)
+                        .on_press(action(if read_only {
+                            // Only ever refused, which a plain submit says.
+                            Action::Submit(target, mode)
+                        } else {
+                            self.submit_action(mode, true)
+                        }));
+                    if sends {
+                        control
+                            .tone(crate::design::Tone::Themed(design::accent_color))
+                            .into()
+                    } else {
+                        control.into()
+                    }
                 }
                 Trailing::Stop => self.stop_control(available),
                 Trailing::Dictate => self.dictation_control(shortcuts, !read_only)?,
@@ -5832,8 +5918,6 @@ impl Runtime {
         control.into()
     }
 
-    /// While a cancel that also stops background subagents waits for its
-    /// second press, what that press stops.
     /// Whether the composer holds something to send: words or attachments.
     pub(super) fn composer_has_draft(&self) -> bool {
         !self.attachments.is_empty()
@@ -5843,6 +5927,8 @@ impl Runtime {
                 .any(|line| !line.text.trim().is_empty())
     }
 
+    /// While a cancel that also stops background subagents waits for its
+    /// second press, what that press stops.
     fn stop_confirmation(&self) -> Option<Element<'_, Message>> {
         let at_stake = self.interrupt_casualties();
         (self.interrupt_armed.is_some() && at_stake > 0).then(|| {
