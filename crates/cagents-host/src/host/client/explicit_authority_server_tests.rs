@@ -10,9 +10,10 @@ use crate::{
         HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalId,
         TerminalSession,
     },
-    terminal::{HostedTerminalHandle, TerminalEvent, TerminalHandle, TerminalSpawnOptions},
+    terminal::{TerminalEvent, TerminalHandle, TerminalSpawnOptions},
     terminal_ipc::TerminalCloseResult,
 };
+use cagents_terminal_client::HostedTerminalHandle;
 use std::{
     cell::RefCell,
     collections::BTreeMap,

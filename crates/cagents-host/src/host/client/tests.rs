@@ -7,10 +7,7 @@ mod reconnect_output {
     use super::*;
     use crate::{
         model::{LaunchRecipe, TerminalContinuity, TerminalSession},
-        terminal::{
-            CellSnapshot, CellText, RenderSnapshot, RenderStreamFixture,
-            RetainedPresentationFixture, RowSnapshot,
-        },
+        terminal::{CellSnapshot, CellText, RenderSnapshot, RenderStreamFixture, RowSnapshot},
     };
 
     fn publish(stream: &RenderStreamFixture, generation: u64, text: &str) {
@@ -164,7 +161,8 @@ mod reconnect_output {
         .unwrap();
         // Real worker publication; the fixture supplies grids without a PTY.
         publish(&stream, 2, "back");
-        let mut screen = snapshot(&host, id, 0).apply(None).unwrap();
+        let mut screen =
+            cagents_terminal_client::apply_snapshot(snapshot(&host, id, 0), None).unwrap();
         if cursor != crate::terminal_ipc::SUPPRESS_GRID_REPLAY {
             assert!(screen.generation > cursor);
         }
@@ -172,7 +170,7 @@ mod reconnect_output {
             publish(&stream, generation, text);
             let next = snapshot(&host, id, screen.generation);
             assert!(next.generation > screen.generation);
-            screen = next.apply(Some(&screen)).unwrap();
+            screen = cagents_terminal_client::apply_snapshot(next, Some(&screen)).unwrap();
             assert_eq!(
                 screen.lines[0]
                     .cells
@@ -186,7 +184,7 @@ mod reconnect_output {
 
     fn retained_frames(visibility: TerminalVisibility, reconnect: bool, overlapping: bool) {
         let (host, id, stream) = terminal();
-        let client = RetainedPresentationFixture::new();
+        let client = cagents_terminal_client::RetainedPresentationFixture::new();
         assert!(client.apply(snapshot_for(&host, 1, id, 0)));
         // Scrolling changes presentation revisions without advancing the worker.
         for _ in 0..99 {

@@ -3,7 +3,7 @@
 use std::{os::unix::net::UnixStream, sync::mpsc, time::Duration};
 
 use super::*;
-use crate::{
+use cagents::{
     agent::Provider,
     mobile::{Lines, Outgoing},
     model::{BootId, HostIncarnation, HostSessionId},
@@ -30,7 +30,7 @@ fn session() -> chat::Session {
         launch: chat::Launch {
             provider: Provider::Claude,
             session_id: None,
-            recipe: crate::model::LaunchRecipe {
+            recipe: cagents::model::LaunchRecipe {
                 program: "claude".into(),
                 arguments: Vec::new(),
                 working_directory: "/fixture/project".into(),
@@ -290,7 +290,7 @@ fn a_retryable_read_keeps_the_checkpoint_for_the_next_retained_presentation() {
 }
 
 fn refresh_read_checkpoint(transient_read: bool) {
-    use crate::notifications::{Event, Evidence, Kind, Notice, Snapshot};
+    use cagents::notifications::{Event, Evidence, Kind, Notice, Snapshot};
 
     let (bridge, daemon) = UnixStream::pair().unwrap();
     daemon.set_read_timeout(Some(WAIT)).unwrap();

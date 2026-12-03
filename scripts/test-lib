@@ -37,6 +37,8 @@ ROOT = Path(__file__).resolve().parents[1]
 LANES = {
     "cli": ("cagents-cli", ROOT / "crates/cagents-cli/Cargo.toml", ()),
     "shared-cli": ("cagents", ROOT / "Cargo.toml", ()),
+    "terminal-client": ("cagents-terminal-client", ROOT / "crates/cagents-terminal-client/Cargo.toml", ()),
+    "terminal-client-ui": ("cagents-terminal-client", ROOT / "crates/cagents-terminal-client/Cargo.toml", ("--features", "ui")),
     "host": ("cagents-host", ROOT / "crates/cagents-host/Cargo.toml", ()),
     "chat-host": ("cagents-chat-host", ROOT / "crates/cagents-chat-host/Cargo.toml", ()),
     "terminal-host": ("cagents-terminal-host", ROOT / "crates/cagents-terminal-host/Cargo.toml", ()),
@@ -48,6 +50,7 @@ LANES = {
     "ui-kit": ("cagents-ui-kit", ROOT / "crates/cagents-ui-kit/Cargo.toml", ()),
     "ui-settings": ("cagents-ui-settings", ROOT / "crates/cagents-ui-settings/Cargo.toml", ()),
     "ui-transcript": ("cagents-ui-transcript", ROOT / "crates/cagents-ui-transcript/Cargo.toml", ()),
+    "ui-terminal": ("cagents-ui-terminal", ROOT / "crates/cagents-ui-terminal/Cargo.toml", ()),
     "browser": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml",
                 ("--features", "browser-protocol-fixture")),
 }
@@ -58,6 +61,7 @@ LANES = {
 # the lanes. The transcript's leaves are checked alone, as main's `transcript`
 # lane is, so an edit to them is not followed by a check of the application.
 CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "host": "host", "chat-host": "host", "terminal-host": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
+              "terminal-client": "cli", "terminal-client-ui": "ui", "ui-terminal": "ui",
               "ui-accounts": "accounts",
               "ui-composer": "composer",
               "ui-settings": "settings",

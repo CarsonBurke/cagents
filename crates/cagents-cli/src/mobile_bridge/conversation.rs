@@ -28,7 +28,7 @@ use std::{
 use cagents_mobile_api as api;
 
 use super::{Failure, Outbox, WatchSocket, daemon_lost, details, translate::Mirror};
-use crate::{
+use cagents::{
     chat,
     control::ControlClient,
     model::{HostSessionProof, TerminalId},
@@ -1007,7 +1007,7 @@ impl Connection {
 }
 
 fn unread_session_notice(
-    snapshot: crate::notifications::Snapshot,
+    snapshot: cagents::notifications::Snapshot,
     chat_id: TerminalId,
 ) -> Option<uuid::Uuid> {
     snapshot
@@ -1015,7 +1015,7 @@ fn unread_session_notice(
         .into_iter()
         .find(|notice| {
             !notice.acknowledged
-                && notice.event.target == crate::notifications::Target::Session(chat_id)
+                && notice.event.target == cagents::notifications::Target::Session(chat_id)
         })
         .map(|notice| notice.id)
 }
@@ -1164,6 +1164,6 @@ fn api_error(code: api::ErrorCode, message: &str) -> api::Error {
     }
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 #[path = "conversation_tests.rs"]
 mod tests;

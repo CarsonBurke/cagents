@@ -7,7 +7,7 @@
 //! it does the card fall back to saying so.
 
 use super::*;
-use crate::terminal::HostedTerminalHandle;
+use cagents_terminal_client::HostedTerminalHandle;
 
 /// How long a restored card waits for the daemon to hand back a final screen.
 const RETAINED_ATTACH_TIMEOUT: Duration = Duration::from_secs(5);

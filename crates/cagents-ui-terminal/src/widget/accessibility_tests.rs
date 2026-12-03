@@ -4,15 +4,12 @@
 use super::*;
 use cagents::{
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe, TerminalId},
-    terminal::{
-        HostedTerminalHandle,
-        ipc::{
-            ClientEnvelope, ClientRequest, FrameCodec, FrameError, MAX_FRAME_BYTES,
-            PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse, TerminalDescriptor,
-            write_frame,
-        },
+    terminal::ipc::{
+        ClientEnvelope, ClientRequest, FrameCodec, FrameError, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+        ServerEnvelope, ServerMessage, ServerResponse, TerminalDescriptor, write_frame,
     },
 };
+use cagents_terminal_client::HostedTerminalHandle;
 use cosmic::iced::advanced::renderer::Headless;
 use iced_accessibility::{
     A11yId,

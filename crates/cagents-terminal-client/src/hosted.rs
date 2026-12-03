@@ -2,9 +2,8 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     net::Shutdown,
-    os::unix::{net::UnixStream, process::CommandExt},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -15,32 +14,21 @@ use std::{
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
-use thiserror::Error;
 
-use crate::{
-    model::{HostSessionProof, TerminalId, TerminalSession},
-    upgrade::handoff::{STARTUP_BASE, StartupInventory},
-};
+use cagents::model::{HostSessionProof, TerminalId, TerminalSession};
 
-#[cfg(any(
-    target_os = "macos",
-    all(test, not(any(feature = "host", feature = "ui")))
-))]
-use super::ipc::client_session::connect_until_with_owner;
-
-use super::{
-    KeyInput, MouseInput, PasteOrigin, RenderSnapshot, TerminalEvent, TerminalSendError,
-    TerminalSize, TerminalWake,
+use cagents::terminal::{
+    HostedTerminalStartError, KeyInput, MouseInput, PasteOrigin, RenderSnapshot, TerminalEvent,
+    TerminalSendError, TerminalSize, TerminalWake,
+    client_session::{
+        DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
+        validate_handshake,
+    },
     ipc::{
         ClientEnvelope, ClientRequest, FrameCodec, FrameError, MAX_FRAME_BYTES, MAX_INPUT_BYTES,
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor, SUPPRESS_GRID_REPLAY,
         ServerEnvelope, ServerMessage, ServerResponse, TerminalScroll, TerminalSnapshot,
-        TerminalSpawnOptions, TerminalVisibility, WireTerminalSize,
-        client_session::{
-            DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
-            validate_handshake,
-        },
-        daemon_socket_path, write_frame,
+        TerminalSpawnOptions, TerminalVisibility, WireTerminalSize, write_frame,
     },
 };
 
@@ -55,8 +43,7 @@ const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 const HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(50);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(1);
-const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
-const DAEMON_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 type WakeCallback = dyn Fn(TerminalWake) + Send + Sync + 'static;
 
@@ -141,62 +128,6 @@ impl Drop for ConnectionRegistration<'_> {
     }
 }
 
-#[derive(Debug, Error)]
-pub enum HostedTerminalStartError {
-    #[error("the expected cagents daemon proof is incomplete")]
-    InvalidProof,
-    #[error("could not locate the cagents daemon socket: {0}")]
-    SocketPath(#[source] io::Error),
-    #[error("could not start the hosted terminal client: {0}")]
-    Worker(#[source] io::Error),
-    #[error("could not locate the running application binary: {0}")]
-    CurrentExecutable(#[source] io::Error),
-    #[error("the sibling cagentsd binary does not exist at {0}")]
-    HostBinaryMissing(PathBuf),
-    #[error(transparent)]
-    EditorInstallation(io::Error),
-    #[error("could not launch cagentsd at {path}: {source}")]
-    LaunchHost {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("cagents daemon did not become ready at {path} within {timeout:?}")]
-    HostReadyTimeout { path: PathBuf, timeout: Duration },
-    #[error("could not complete cagents daemon startup: {0}")]
-    HostStartup(String),
-    #[error("cagents is updating; try again shortly")]
-    UpdateInProgress(#[source] crate::instance::UpdateInProgress),
-    #[error("could not verify the running cagents daemon: {0}")]
-    HostProtocol(#[source] crate::control::ControlError),
-    #[error(
-        "the running daemon uses protocol {actual}; this executable expects {PROTOCOL_VERSION}. Rebuild the matched executables; for a development session, run scripts/run-development --fresh-daemon (this stops its jobs and background subagents)"
-    )]
-    HostIncompatible { actual: u16 },
-    #[error("cagents daemon exited before becoming ready at {path}: {status}")]
-    HostExited { path: PathBuf, status: ExitStatus },
-    /// A daemon in another runtime directory serves this instance's data.
-    #[error("{0}")]
-    StateServedElsewhere(crate::instance::state_claim::StateInUse),
-    #[error("could not connect to the cagents daemon socket at {path}: {source}")]
-    HostSocket {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    /// Connecting to a daemon whose readiness this process does not prove,
-    /// such as a remote device's, failed. Its own words are the caller's.
-    #[error(transparent)]
-    Connect(crate::control::ControlError),
-}
-
-/// A daemon proven ready by the handshake of the connection it hands over.
-#[derive(Debug)]
-pub struct ReadyDaemon {
-    pub socket: PathBuf,
-    pub client: crate::control::ControlClient,
-}
-
 #[derive(Default)]
 struct AttachmentState {
     confirmed: bool,
@@ -258,8 +189,8 @@ struct HostedPublishedState {
     retained: ArcSwapOption<RetainedFrame>,
     generation: AtomicU64,
     event_sequence: AtomicU64,
-    activity: Mutex<Option<crate::model::TerminalOutputActivity>>,
-    agent_activity: Mutex<Option<crate::agent::Activity>>,
+    activity: Mutex<Option<cagents::model::TerminalOutputActivity>>,
+    agent_activity: Mutex<Option<cagents::agent::Activity>>,
     activity_current: AtomicBool,
     acknowledged_generation: AtomicU64,
     acknowledgement_tx: Sender<()>,
@@ -362,7 +293,7 @@ impl HostedPublishedState {
         }
     }
 
-    fn activity(&self) -> Option<crate::model::TerminalOutputActivity> {
+    fn activity(&self) -> Option<cagents::model::TerminalOutputActivity> {
         if !self.activity_current.load(Ordering::Acquire) {
             return None;
         }
@@ -372,7 +303,7 @@ impl HostedPublishedState {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    fn observe_activity(&self, observed: Option<crate::model::TerminalOutputActivity>) {
+    fn observe_activity(&self, observed: Option<cagents::model::TerminalOutputActivity>) {
         let Some(observed) = observed else {
             self.invalidate_activity();
             return;
@@ -406,7 +337,7 @@ impl HostedPublishedState {
     fn observe_agent_activity(
         &self,
         events: &Sender<TerminalEvent>,
-        observed: Option<crate::agent::Activity>,
+        observed: Option<cagents::agent::Activity>,
     ) -> Result<(), TrySendError<TerminalEvent>> {
         let mut current = self
             .agent_activity
@@ -441,7 +372,7 @@ impl HostedPublishedState {
             tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
                 .then(std::time::Instant::now);
         let current = self.snapshot.load();
-        match snapshot.apply(Some(current.as_ref())) {
+        match crate::apply_snapshot(snapshot, Some(current.as_ref())) {
             Ok(resolved) => {
                 self.publish(resolved);
                 if let Some(started) = apply_started {
@@ -855,11 +786,11 @@ enum ClientCommand {
     Focus(bool),
     Resize(TerminalSize),
     Scroll(TerminalScroll),
-    SetTheme(super::TerminalTheme),
+    SetTheme(cagents::terminal::TerminalTheme),
     ClearScrollback,
     CopySelection {
         request: uuid::Uuid,
-        selection: super::SearchMatch,
+        selection: cagents::terminal::SearchMatch,
     },
     Search {
         request: u64,
@@ -1027,7 +958,7 @@ impl HostedTerminalHandle {
     }
 
     /// Follow the current terminal descriptor and live events from its cursor.
-    pub(crate) fn observe_at(
+    pub fn observe_at(
         socket: impl Into<PathBuf>,
         terminal_id: TerminalId,
         expected_host: HostSessionProof,
@@ -1071,7 +1002,7 @@ impl HostedTerminalHandle {
         session: TerminalSession,
         options: impl Into<TerminalSpawnOptions>,
         expected_host: Option<HostSessionProof>,
-        capture: crate::workspace_model::views::CapturedTerminalSource,
+        capture: cagents::workspace_model::views::CapturedTerminalSource,
         wake: impl Fn(TerminalWake) + Send + Sync + 'static,
     ) -> Result<Self, HostedTerminalStartError> {
         Self::start(
@@ -1095,7 +1026,7 @@ impl HostedTerminalHandle {
         session: TerminalSession,
         options: impl Into<TerminalSpawnOptions>,
         expected_host: Option<HostSessionProof>,
-        authority: crate::agent_execution::Authority,
+        authority: cagents::agent_execution::Authority,
         wake: impl Fn(TerminalWake) + Send + Sync + 'static,
     ) -> Result<Self, HostedTerminalStartError> {
         let terminal_id = session.id;
@@ -1249,11 +1180,11 @@ impl HostedTerminalHandle {
         self.inner.published.frame()
     }
 
-    pub fn activity(&self) -> Option<crate::model::TerminalOutputActivity> {
+    pub fn activity(&self) -> Option<cagents::model::TerminalOutputActivity> {
         self.inner.published.activity()
     }
 
-    pub fn agent_activity(&self) -> Option<crate::agent::Activity> {
+    pub fn agent_activity(&self) -> Option<cagents::agent::Activity> {
         *self
             .inner
             .published
@@ -1368,7 +1299,10 @@ impl HostedTerminalHandle {
         self.try_command(ClientCommand::Scroll(TerminalScroll::Row(row)))
     }
 
-    pub fn set_theme(&self, theme: super::TerminalTheme) -> Result<(), TerminalSendError> {
+    pub fn set_theme(
+        &self,
+        theme: cagents::terminal::TerminalTheme,
+    ) -> Result<(), TerminalSendError> {
         self.try_command(ClientCommand::SetTheme(theme))
     }
 
@@ -1390,7 +1324,7 @@ impl HostedTerminalHandle {
     pub fn copy_selection(
         &self,
         request: uuid::Uuid,
-        selection: super::SearchMatch,
+        selection: cagents::terminal::SearchMatch,
     ) -> Result<(), TerminalSendError> {
         self.try_command(ClientCommand::CopySelection { request, selection })
     }
@@ -1487,7 +1421,7 @@ enum ConnectionIntent {
     Spawn(Box<SpawnIntent>),
     AuthorizedSpawn {
         spawn: Box<SpawnIntent>,
-        authority: crate::agent_execution::Authority,
+        authority: cagents::agent_execution::Authority,
     },
 }
 
@@ -1495,7 +1429,7 @@ enum ConnectionIntent {
 struct SpawnIntent {
     session: TerminalSession,
     options: TerminalSpawnOptions,
-    retry_source: Option<crate::workspace_model::views::CapturedTerminalSource>,
+    retry_source: Option<cagents::workspace_model::views::CapturedTerminalSource>,
 }
 
 impl SpawnIntent {
@@ -1522,619 +1456,6 @@ enum PendingRequest {
     Input(&'static str),
     Hibernate,
     Shutdown(Sender<()>),
-}
-/// Returns the per-user daemon socket, starting the sibling `cagentsd` if necessary.
-///
-/// Startup has a bounded base allowance, extended per session for upgrade
-/// restoration. The same allowance bounds authentication to a daemon started
-/// by this call or another launcher. On systemd hosts the daemon runs in its own
-/// user scope, keeping UI cgroup shutdown and memory-pressure kills away from
-/// hosted sessions. Other hosts retain the detached process-group fallback.
-pub fn ensure_daemon_ready() -> Result<PathBuf, HostedTerminalStartError> {
-    ensure_daemon_ready_for(crate::notifications::Application::Cagents)
-}
-
-/// [`ensure_daemon_ready`] for a caller that goes on to talk to the daemon:
-/// the connection that proved it ready is the one returned, so the caller
-/// doesn't connect and handshake again.
-pub fn connect_ready_daemon() -> Result<ReadyDaemon, HostedTerminalStartError> {
-    connect_ready_daemon_for(crate::notifications::Application::Cagents)
-}
-
-pub fn existing_daemon_socket_path() -> io::Result<PathBuf> {
-    match crate::device::existing_socket_path()? {
-        Some(socket) => Ok(socket),
-        None => daemon_socket_path(),
-    }
-}
-
-pub fn ensure_daemon_ready_for(
-    application: crate::notifications::Application,
-) -> Result<PathBuf, HostedTerminalStartError> {
-    prove_daemon_ready(application).map(|(socket, _)| socket)
-}
-
-/// [`connect_ready_daemon`] on behalf of `application`.
-pub fn connect_ready_daemon_for(
-    application: crate::notifications::Application,
-) -> Result<ReadyDaemon, HostedTerminalStartError> {
-    let (socket, client) = prove_daemon_ready(application)?;
-    let client = match client {
-        Some(client) => client,
-        // Nothing proved a remote device's daemon ready, so this connection
-        // is the first to reach it.
-        None => crate::control::ControlClient::connect(&socket)
-            .map_err(HostedTerminalStartError::Connect)?,
-    };
-    Ok(ReadyDaemon { socket, client })
-}
-
-/// The daemon socket and, unless the daemon is a remote device's whose
-/// readiness this process doesn't prove, the connection that proved it ready.
-fn prove_daemon_ready(
-    application: crate::notifications::Application,
-) -> Result<(PathBuf, Option<crate::control::ControlClient>), HostedTerminalStartError> {
-    let socket = daemon_socket_path().map_err(HostedTerminalStartError::SocketPath)?;
-    if crate::instance::window_restore_policy()
-        == crate::instance::WindowRestorePolicy::ExistingOnly
-    {
-        // Background readers and model publishers share this boundary. A
-        // recovery window cannot turn an ordinary reconnect into a new daemon.
-        let client = verify_daemon_protocol(crate::control::ControlClient::connect(&socket))?;
-        return Ok((socket, Some(client)));
-    }
-    if crate::device::is_remote() {
-        return Ok((socket, None));
-    }
-    let client = ensure_daemon_ready_at(&socket, application)?;
-    Ok((socket, Some(client)))
-}
-
-/// [`connect_ready_daemon`] for provider activation requested by a person,
-/// after an attach-only recovery. Its transport is separate from the
-/// window's automatic read-only readers.
-pub fn connect_ready_daemon_for_explicit_action() -> Result<ReadyDaemon, HostedTerminalStartError> {
-    if let Some(socket) = crate::device::socket_path_for_explicit_action()
-        .map_err(HostedTerminalStartError::SocketPath)?
-    {
-        // Nothing proves a selected device's daemon ready, so this
-        // connection is the first to reach it.
-        let client = crate::control::ControlClient::connect(&socket)
-            .map_err(HostedTerminalStartError::Connect)?;
-        return Ok(ReadyDaemon { socket, client });
-    }
-    let socket = daemon_socket_path().map_err(HostedTerminalStartError::SocketPath)?;
-    let client = ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents)?;
-    Ok(ReadyDaemon { socket, client })
-}
-
-/// Proves the daemon at `socket` ready, starting it if nothing listens there,
-/// and returns the connection whose handshake proved it.
-fn ensure_daemon_ready_at(
-    socket: &Path,
-    application: crate::notifications::Application,
-) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    match connect_existing_daemon(socket, Instant::now()) {
-        Ok(Some(client)) => return Ok(client),
-        Ok(None) => {}
-        Err(error) => {
-            if application == crate::notifications::Application::Ceditor
-                && matches!(error, HostedTerminalStartError::HostIncompatible { .. })
-            {
-                let executable = crate::process::current_executable()
-                    .map_err(HostedTerminalStartError::CurrentExecutable)?;
-                validate_editor_daemon_installation(&executable)?;
-            }
-            return Err(error);
-        }
-    }
-
-    refuse_update_launch(socket)?;
-
-    let current_exe = crate::process::current_executable()
-        .map_err(HostedTerminalStartError::CurrentExecutable)?;
-    if application == crate::notifications::Application::Ceditor {
-        validate_editor_daemon_installation(&current_exe)?;
-    }
-    let daemon_binary = crate::companion::Product::Daemon
-        .beside(&current_exe)
-        .map_err(|_| HostedTerminalStartError::HostBinaryMissing(current_exe))?;
-    if !daemon_binary.is_file() {
-        return Err(HostedTerminalStartError::HostBinaryMissing(daemon_binary));
-    }
-    #[cfg(target_os = "macos")]
-    let timeout = crate::upgrade::handoff::startup_timeout_for(&daemon_binary)
-        .map_err(HostedTerminalStartError::HostStartup)?;
-    #[cfg(not(target_os = "macos"))]
-    let timeout = crate::upgrade::handoff::startup_timeout()
-        .map_err(HostedTerminalStartError::HostStartup)?;
-
-    // User scopes execute the command locally and preserve explicitly
-    // forwarded descriptors, including both update admission and inventory.
-    // Recovery authority belongs to the verified daemon itself. A scope
-    // launcher must never receive or relay its receipt and continuous fences.
-    let recovery = crate::upgrade::recovery::has_inherited_receipt()
-        .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?;
-    let scoped = systemd_user_manager_available() && !recovery;
-    // A daemon started here would refuse to serve data that a daemon in
-    // another runtime directory already serves, and exit with its reason on
-    // a standard error nobody reads. Say why before starting it, and again if
-    // it exits for that reason after all.
-    refuse_state_served_elsewhere(socket)?;
-    start_and_verify_daemon_at(socket, timeout, &daemon_binary, scoped, |scoped| {
-        spawn_daemon(&daemon_binary, application, scoped)
-    })
-    // However the start failed, as a daemon that exited or, under a service
-    // manager, one that never became ready.
-    .or_else(|error| {
-        refuse_state_served_elsewhere(socket).inspect_err(|_| {
-            tracing::warn!(%error, "the daemon did not start; another one serves this data");
-        })?;
-        Err(error)
-    })
-}
-
-fn refuse_state_served_elsewhere(socket: &Path) -> Result<(), HostedTerminalStartError> {
-    match crate::instance::state_claim::daemon_served_elsewhere(
-        &socket.with_file_name("cagentsd.lock"),
-    ) {
-        Ok(None) => Ok(()),
-        Ok(Some(refusal)) => Err(HostedTerminalStartError::StateServedElsewhere(refusal)),
-        // The daemon decides for itself; a claim this cannot read only loses
-        // the explanation.
-        Err(error) => {
-            tracing::warn!(%error, "could not read which daemon serves this instance's data");
-            Ok(())
-        }
-    }
-}
-
-/// A bound listener may still be restoring. A full backlog and a slow hello
-/// both draw from the same restoration allowance counted from connect start.
-fn connect_existing_daemon(
-    socket: &Path,
-    started: Instant,
-) -> Result<Option<crate::control::ControlClient>, HostedTerminalStartError> {
-    // A restore may consume the checkpoint before the dial or hello completes.
-    let mut inventory = StartupInventory::capture().ok();
-    let mut dial = connect_until(socket, started + DAEMON_READY_TIMEOUT, || false);
-    let mut extended_deadline = None;
-    let extend = dial
-        .as_ref()
-        .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut);
-    #[cfg(target_os = "macos")]
-    let selected = if dial.as_ref().is_err_and(|error| {
-        matches!(
-            error.kind(),
-            io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
-        )
-    }) {
-        crate::update::selected_listener_startup(socket, None)
-    } else {
-        None
-    };
-    #[cfg(target_os = "macos")]
-    let extend = extend || selected.is_some();
-    if extend {
-        refuse_update_launch(socket)?;
-        let deadline = startup_restore_deadline(started, inventory.take());
-        #[cfg(not(target_os = "macos"))]
-        let result = connect_until(socket, deadline, || false);
-        #[cfg(target_os = "macos")]
-        let (deadline, result) = match selected {
-            Some((owner, allowance)) => {
-                let deadline = deadline + allowance;
-                (deadline, connect_until_with_owner(socket, deadline, &owner))
-            }
-            None => (deadline, connect_until(socket, deadline, || false)),
-        };
-        dial = result;
-        if dial
-            .as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
-        {
-            refuse_update_launch(socket)?;
-        }
-        extended_deadline = Some(deadline);
-    }
-    match dial {
-        Ok(stream) => {
-            #[cfg(target_os = "macos")]
-            let allowance = startup_allowance_for_stream(socket, &stream);
-            #[cfg(not(target_os = "macos"))]
-            let allowance = || Duration::ZERO;
-            verify_startup_stream(socket, stream, |stream| match extended_deadline {
-                Some(deadline) => crate::control::ControlClient::from_stream_with_startup_budget(
-                    stream,
-                    deadline.max(started + STARTUP_BASE + allowance()),
-                ),
-                None => {
-                    startup_hello_with_allowance(stream, started, started, inventory, allowance)
-                }
-            })
-            .map(Some)
-        }
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(source) => Err(HostedTerminalStartError::HostSocket {
-            path: socket.to_owned(),
-            source,
-        }),
-    }
-}
-
-fn startup_restore_deadline(started: Instant, inventory: Option<StartupInventory>) -> Instant {
-    started
-        + inventory
-            .and_then(|inventory| inventory.timeout().ok())
-            .unwrap_or(STARTUP_BASE)
-}
-
-#[cfg(target_os = "macos")]
-fn startup_allowance_for_stream<'a>(
-    socket: &'a Path,
-    stream: &UnixStream,
-) -> impl FnOnce() -> Duration + use<'a> {
-    let peer = crate::daemon::peer_credentials(stream).ok();
-    move || {
-        peer.and_then(|peer| crate::update::selected_listener_startup(socket, Some(peer)))
-            .map_or(Duration::ZERO, |(_, allowance)| allowance)
-    }
-}
-
-fn startup_hello_with_allowance(
-    stream: UnixStream,
-    started: Instant,
-    deadline_floor: Instant,
-    inventory: Option<StartupInventory>,
-    allowance: impl FnOnce() -> Duration,
-) -> Result<crate::control::ControlClient, crate::control::ControlError> {
-    crate::control::ControlClient::from_stream_with_startup_deadline(stream, || {
-        deadline_floor.max(startup_restore_deadline(started, inventory) + allowance())
-    })
-}
-
-fn validate_editor_daemon_installation(executable: &Path) -> Result<(), HostedTerminalStartError> {
-    let editor_result = (|| {
-        crate::instance::validate_editor_daemon_version(executable)?;
-        if crate::install_guard::staged_owner_bin(
-            executable,
-            false,
-            #[cfg(target_os = "macos")]
-            None,
-        )?
-        .is_some()
-        {
-            return Err(io::Error::other(
-                "Finish the staged Cagents update to connect Ceditor review alerts.",
-            ));
-        }
-        Ok(())
-    })();
-    editor_result.map_err(HostedTerminalStartError::EditorInstallation)
-}
-
-/// The daemon binds its listener before restoring retained sessions and
-/// accepts clients only once restoration finishes, so a connected socket
-/// proves the reservation, not service. The handshake therefore shares the
-/// startup allowance: an ordinary five-second reply budget turned a restore of
-/// 34 sessions that took 5.5 s into a failed `daemon start` (#2400).
-fn start_and_verify_daemon_at(
-    socket: &Path,
-    timeout: Duration,
-    daemon_binary: &Path,
-    scoped: bool,
-    launch: impl FnMut(bool) -> io::Result<Child>,
-) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    let started = Instant::now();
-    let deadline = started + timeout;
-    let connection = start_daemon_at(socket, timeout, daemon_binary, scoped, launch);
-    #[cfg(target_os = "macos")]
-    if matches!(
-        &connection,
-        Err(HostedTerminalStartError::HostReadyTimeout { .. })
-    ) {
-        refuse_update_launch(socket)?;
-        if let Some((owner, allowance)) = crate::update::selected_listener_startup(socket, None) {
-            let deadline = deadline.max(started + STARTUP_BASE + allowance);
-            return join_selected_daemon(socket, &owner, started, deadline);
-        }
-    }
-    let stream = connection?;
-    #[cfg(target_os = "macos")]
-    let allowance = startup_allowance_for_stream(socket, &stream);
-    verify_startup_stream(socket, stream, |stream| {
-        #[cfg(target_os = "macos")]
-        {
-            // The winner may be the selected recovery daemon while our own
-            // companion (for example Ceditor's) has no selected inventory.
-            startup_hello_with_allowance(
-                stream,
-                started,
-                deadline,
-                StartupInventory::capture().ok(),
-                allowance,
-            )
-        }
-        #[cfg(not(target_os = "macos"))]
-        crate::control::ControlClient::from_stream_until(stream, deadline)
-    })
-}
-
-#[cfg(any(
-    target_os = "macos",
-    all(test, not(any(feature = "host", feature = "ui")))
-))]
-fn join_selected_daemon(
-    socket: &Path,
-    owner: &crate::pinned_process::PinnedProcess,
-    started: Instant,
-    deadline: Instant,
-) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    let stream = connect_until_with_owner(socket, deadline, owner).map_err(|source| {
-        if source.kind() == io::ErrorKind::TimedOut {
-            HostedTerminalStartError::HostReadyTimeout {
-                path: socket.to_owned(),
-                timeout: deadline.duration_since(started),
-            }
-        } else {
-            HostedTerminalStartError::HostSocket {
-                path: socket.to_owned(),
-                source,
-            }
-        }
-    })?;
-    // The selected daemon can consume its recovery evidence before accepting
-    // the connection. Carry the admitted deadline into hello.
-    verify_startup_stream(socket, stream, |stream| {
-        crate::control::ControlClient::from_stream_with_startup_budget(stream, deadline)
-    })
-}
-
-fn launch_is_updating(socket: &Path) -> Result<bool, HostedTerminalStartError> {
-    crate::instance::daemon_launch_is_updating(socket)
-        .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))
-}
-
-fn refuse_update_launch(socket: &Path) -> Result<(), HostedTerminalStartError> {
-    if launch_is_updating(socket)? {
-        return Err(HostedTerminalStartError::UpdateInProgress(
-            crate::instance::UpdateInProgress,
-        ));
-    }
-    Ok(())
-}
-
-fn verify_startup_stream(
-    socket: &Path,
-    stream: UnixStream,
-    connect: impl FnOnce(
-        UnixStream,
-    ) -> Result<crate::control::ControlClient, crate::control::ControlError>,
-) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    // A serving daemon remains usable during review. An ordinary reader of
-    // an update's bound-but-unready listener gets the normal handshake budget;
-    // only an admitted/inherited launch may need checkpoint restoration time.
-    let client = if launch_is_updating(socket)? {
-        // An update's listener that doesn't answer yet is still restoring
-        // the daemon the update is installing, as one that isn't listening
-        // yet would be, so the caller hears that cagents is updating.
-        return verify_daemon_protocol(crate::control::ControlClient::from_stream(stream))
-            .map_err(updating_listener_error);
-    } else {
-        #[cfg(feature = "ui")]
-        let health_request = crate::daemon_health::begin();
-        let client = connect(stream);
-        // A serving daemon that took the connection and never answered is
-        // as unresponsive as one that ignores a request, so the window says
-        // so and offers its restart. An update's listener is left out: it
-        // may still be restoring, and is not yet the daemon to restart.
-        #[cfg(feature = "ui")]
-        crate::daemon_health::connection(socket, &client, health_request);
-        client
-    };
-    verify_daemon_protocol(client)
-}
-
-/// An update's listener that took the connection and did not answer it is
-/// the update still in progress, not a hung daemon to restart.
-fn updating_listener_error(error: HostedTerminalStartError) -> HostedTerminalStartError {
-    match error {
-        HostedTerminalStartError::HostProtocol(crate::control::ControlError::ReplyTimeout {
-            ..
-        }) => HostedTerminalStartError::UpdateInProgress(crate::instance::UpdateInProgress),
-        error => error,
-    }
-}
-
-fn verify_daemon_protocol(
-    client: Result<crate::control::ControlClient, crate::control::ControlError>,
-) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    client.map_err(|error| match error {
-        crate::control::ControlError::UnsupportedVersion { actual } => {
-            HostedTerminalStartError::HostIncompatible { actual }
-        }
-        error => HostedTerminalStartError::HostProtocol(error),
-    })
-}
-
-fn start_daemon_at(
-    socket: &Path,
-    timeout: Duration,
-    daemon_binary: &Path,
-    mut scoped: bool,
-    mut launch: impl FnMut(bool) -> io::Result<Child>,
-) -> Result<UnixStream, HostedTerminalStartError> {
-    let launch_error = |source| HostedTerminalStartError::LaunchHost {
-        path: daemon_binary.to_owned(),
-        source,
-    };
-    let mut child = match launch(scoped) {
-        Ok(child) => child,
-        Err(source) if scoped => {
-            tracing::warn!(%source, "could not launch daemon user scope; using process-group fallback");
-            scoped = false;
-            launch(false).map_err(launch_error)?
-        }
-        Err(source) => return Err(launch_error(source)),
-    };
-    let started = Instant::now();
-    let result = loop {
-        let status = match child.try_wait() {
-            Ok(status) => status,
-            Err(error) => break Err(HostedTerminalStartError::HostStartup(error.to_string())),
-        };
-        match daemon_startup_ready(socket, timeout, started.elapsed(), status) {
-            Ok(Some(stream)) => break Ok(stream),
-            Ok(None) => thread::sleep(
-                DAEMON_READY_POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())),
-            ),
-            // A user manager may disappear or reject transient units after
-            // our availability check. Fall back only after the launcher has
-            // exited and no concurrent daemon owns the lease. Never terminate
-            // an existing daemon or retry while restoration owns its lease.
-            Err(HostedTerminalStartError::HostExited { status, .. })
-                if scoped && started.elapsed() < timeout =>
-            {
-                tracing::warn!(%status, "daemon user scope exited before readiness; using process-group fallback");
-                scoped = false;
-                let _ = child.wait();
-                child = match launch(false) {
-                    Ok(child) => child,
-                    Err(source) => break Err(launch_error(source)),
-                };
-            }
-            Err(error) => break Err(error),
-        }
-    };
-    let _ = thread::Builder::new()
-        .name("cagentsd-reaper".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    result
-}
-
-fn systemd_user_manager_available() -> bool {
-    // The private manager socket exists independently of a graphical session's
-    // D-Bus environment. No shell or global systemd environment is involved.
-    cfg!(target_os = "linux")
-        && std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .is_some_and(|runtime| runtime.join("systemd/private").exists())
-}
-
-fn daemon_launch_command(
-    daemon_binary: &Path,
-    application: crate::notifications::Application,
-    scoped: bool,
-) -> Command {
-    let mut command = if scoped {
-        let mut command = Command::new("systemd-run");
-        command.args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--expand-environment=no",
-        ]);
-        // Scope names are per launch rather than per installation: detached
-        // provider/terminal holders can outlive their daemon during upgrades.
-        command.arg(format!("--unit=cagentsd-{}", uuid::Uuid::new_v4()));
-        command.arg("--").arg(daemon_binary);
-        command
-    } else {
-        Command::new(daemon_binary)
-    };
-    crate::install_guard::sanitize_child_environment(&mut command);
-    if application == crate::notifications::Application::Ceditor {
-        command.arg(crate::instance::CEDITOR_NOTIFICATION_ARGUMENT);
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        // A scope executes locally, preserving this exact sanitized environment
-        // instead of inheriting stale variables from the user service manager.
-        .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
-        .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
-        .env_remove(crate::instance::DEVELOPMENT_UI_LOG_ENV);
-    command
-}
-
-fn spawn_daemon(
-    daemon_binary: &Path,
-    application: crate::notifications::Application,
-    scoped: bool,
-) -> io::Result<Child> {
-    let mut command = daemon_launch_command(daemon_binary, application, scoped);
-    // SAFETY: the hook performs only the close_range syscall before exec.
-    unsafe {
-        command.pre_exec(crate::daemon::seal_inherited_descriptors);
-    }
-    crate::descriptor_limit::inherit(&mut command);
-    crate::instance::inherit_daemon_fence(&mut command)?;
-    crate::daemon::lease_handoff::inherit_target_daemon_lease(&mut command)?;
-    command.spawn()
-}
-
-fn daemon_startup_ready(
-    socket: &Path,
-    timeout: Duration,
-    elapsed: Duration,
-    child_status: Option<ExitStatus>,
-) -> Result<Option<UnixStream>, HostedTerminalStartError> {
-    let started = Instant::now();
-    let remaining = timeout.saturating_sub(elapsed);
-    match connect_until(
-        socket,
-        started + remaining.min(DAEMON_READY_TIMEOUT),
-        || false,
-    ) {
-        Ok(stream) => return Ok(Some(stream)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::TimedOut
-            ) => {}
-        Err(source) => {
-            return Err(HostedTerminalStartError::HostSocket {
-                path: socket.to_owned(),
-                source,
-            });
-        }
-    }
-    refuse_update_launch(socket)?;
-    if let Some(status) = child_status {
-        // A concurrent launch can win the lease while our child exits. Its
-        // listener may not be bound yet; the lease proves its ownership.
-        if crate::daemon::lease_handoff::has_inherited_lease()
-            .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?
-            || !crate::daemon::HostLease::is_held_at(socket)
-                .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?
-        {
-            return Err(HostedTerminalStartError::HostExited {
-                path: socket.to_owned(),
-                status,
-            });
-        }
-    }
-    if started.elapsed() >= remaining {
-        return Err(HostedTerminalStartError::HostReadyTimeout {
-            path: socket.to_owned(),
-            timeout,
-        });
-    }
-    Ok(None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2312,7 +1633,7 @@ fn client_loop(
             ConnectionEnd::Stop => break,
             ConnectionEnd::Retry => {
                 let started = reconnect_started.get_or_insert_with(Instant::now);
-                if started.elapsed() >= DAEMON_READY_TIMEOUT {
+                if started.elapsed() >= ATTACHMENT_TIMEOUT {
                     reject_handshake(
                         &events,
                         &published,
@@ -2455,7 +1776,7 @@ fn serve_connection(
     if stop.is_requested() {
         return ConnectionEnd::Stop;
     }
-    let handshake_deadline = connected_at + DAEMON_READY_TIMEOUT;
+    let handshake_deadline = connected_at + ATTACHMENT_TIMEOUT;
     let mut stream = match connect_until(socket, handshake_deadline, || stop.is_requested()) {
         Ok(stream) => stream,
         Err(_) if stop.is_requested() => return ConnectionEnd::Stop,
@@ -2466,7 +1787,7 @@ fn serve_connection(
         Err(_) => return ConnectionEnd::Retry,
     };
     #[cfg(feature = "ui")]
-    let health_request = crate::daemon_health::begin();
+    let health_request = cagents::daemon_health::begin();
     let connect_id = 1;
     let connect = ClientEnvelope {
         version: PROTOCOL_VERSION,
@@ -2558,8 +1879,8 @@ fn serve_connection(
             Err(HandshakeError::Remote(error)) => Some(error.clone()),
             Err(HandshakeError::InvalidReply(ReplyError::UnsupportedVersion { actual })) => {
                 #[cfg(feature = "ui")]
-                crate::daemon_health::incompatible(socket, actual, health_request);
-                crate::diagnostics::record(crate::diagnostics::Event::ProtocolMismatch);
+                cagents::daemon_health::incompatible(socket, actual, health_request);
+                cagents::diagnostics::record(cagents::diagnostics::Event::ProtocolMismatch);
                 tracing::warn!(
                     actual,
                     expected = PROTOCOL_VERSION,
@@ -2617,7 +1938,7 @@ fn serve_connection(
                     did_attach();
                 }
                 #[cfg(feature = "ui")]
-                crate::daemon_health::frame(&stream, None, health_request);
+                cagents::daemon_health::frame(&stream, None, health_request);
                 break (proof, attached);
             }
             _ => unreachable!("validated Connect reply"),
@@ -2731,7 +2052,7 @@ fn serve_connection(
                 Ok(ServerResponse::ListedPage {
                     terminals,
                     complete,
-                }) if super::ipc::page_follows(after, &terminals, complete) => {
+                }) if cagents::terminal::ipc::page_follows(after, &terminals, complete) => {
                     (terminals, complete)
                 }
                 Err(end) => return end,
@@ -2777,7 +2098,7 @@ fn serve_connection(
         }
     }
 
-    if crate::descriptor::set_write_timeout_or_hangup(&stream, Some(DAEMON_READY_TIMEOUT)).is_err()
+    if cagents::descriptor::set_write_timeout_or_hangup(&stream, Some(ATTACHMENT_TIMEOUT)).is_err()
     {
         return ConnectionEnd::Retry;
     }
@@ -3023,10 +2344,10 @@ fn serve_connection(
         };
         if envelope.version != PROTOCOL_VERSION {
             #[cfg(feature = "ui")]
-            crate::daemon_health::incompatible(
+            cagents::daemon_health::incompatible(
                 socket,
                 envelope.version,
-                crate::daemon_health::begin(),
+                cagents::daemon_health::begin(),
             );
             return ConnectionEnd::Retry;
         }
@@ -3291,19 +2612,21 @@ fn serve_connection(
                     let class = error.failure_class();
                     let refusal = match class.reason {
                         ProtocolErrorCode::QueueFull
-                            if class.retry_advice() == crate::terminal_ipc::RetryAdvice::Retry =>
+                            if class.retry_advice()
+                                == cagents::terminal_ipc::RetryAdvice::Retry =>
                         {
                             Some(InputRejectionReason::QueueFull)
                         }
                         // Completion can race its response; keep the
                         // attachment to receive the actual Completed event.
                         ProtocolErrorCode::TerminalInputWorkerClosed
-                            if class.retry_advice() == crate::terminal_ipc::RetryAdvice::Retry =>
+                            if class.retry_advice()
+                                == cagents::terminal_ipc::RetryAdvice::Retry =>
                         {
                             Some(InputRejectionReason::WorkerClosed)
                         }
                         ProtocolErrorCode::TerminalOutputCompleted
-                            if class.retry_advice() == crate::terminal_ipc::RetryAdvice::None =>
+                            if class.retry_advice() == cagents::terminal_ipc::RetryAdvice::None =>
                         {
                             Some(InputRejectionReason::WorkerClosed)
                         }
@@ -3736,9 +3059,10 @@ mod tests {
 
     use std::{os::unix::net::UnixListener, sync::atomic::AtomicUsize};
 
-    use crate::{
-        model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe},
+    use cagents::{
+        model::LaunchRecipe,
         terminal::ipc::{TerminalDescriptor, read_frame},
+        test_fixture::terminal::{accept_connection, proof},
     };
 
     use super::*;
@@ -3778,1065 +3102,6 @@ mod tests {
         use std::io::Read;
         assert_eq!((&client).read(&mut [0]).unwrap(), 0);
     }
-    #[test]
-    fn startup_waits_for_six_second_restoration_before_accepting_listener() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let timeout = Duration::from_secs(35);
-        assert!(
-            daemon_startup_ready(&socket, timeout, Duration::from_secs(6), None)
-                .unwrap()
-                .is_none()
-        );
-        let _listener = crate::descriptor::bind(&socket).unwrap();
-        assert!(
-            daemon_startup_ready(&socket, timeout, Duration::from_secs(6), None)
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn startup_backlog_pressure_uses_the_remaining_readiness_budget() {
-        use std::os::fd::AsRawFd;
-
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
-        // SAFETY: the fixture owns this listening descriptor.
-        assert_eq!(
-            unsafe { libc::listen(listener.as_raw_fd(), crate::descriptor::ONE_PENDING_BACKLOG) },
-            0
-        );
-        let _pending = UnixStream::connect(&socket).unwrap();
-        let (finished, wait) = crossbeam_channel::bounded::<()>(0);
-        let server = thread::spawn(move || {
-            // Release an accidentally blocking connect if the deadline regresses.
-            let _ = wait.recv_timeout(Duration::from_secs(3));
-            drop(listener);
-        });
-
-        let timeout = Duration::from_secs(30);
-        let started = Instant::now();
-        let result =
-            daemon_startup_ready(&socket, timeout, timeout - Duration::from_millis(50), None);
-        let elapsed = started.elapsed();
-        drop(finished);
-        server.join().unwrap();
-        assert!(matches!(
-            result,
-            Err(HostedTerminalStartError::HostReadyTimeout { .. })
-        ));
-        assert!(elapsed < Duration::from_secs(2));
-    }
-
-    #[test]
-    fn existing_daemon_can_dial_during_the_restore_allowance() {
-        use std::os::fd::AsRawFd;
-
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
-        // SAFETY: the fixture owns this listening descriptor.
-        assert_eq!(
-            unsafe { libc::listen(listener.as_raw_fd(), crate::descriptor::ONE_PENDING_BACKLOG) },
-            0
-        );
-        let _pending = UnixStream::connect(&socket).unwrap();
-        let server = thread::spawn(move || {
-            drop(accept_connection(&listener));
-            answer_ready_hello(&mut accept_connection(&listener));
-        });
-
-        // Even with the ordinary dial budget spent, the restoring daemon can
-        // drain its queue and prove readiness within the startup allowance.
-        let started = Instant::now() - DAEMON_READY_TIMEOUT;
-        let client = connect_existing_daemon(&socket, started).unwrap().unwrap();
-        assert_eq!(client.proof(), &proof("restored"));
-        server.join().unwrap();
-    }
-
-    fn hold_startup_lease(socket: &Path) -> crate::daemon::HostLease {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let paths = crate::daemon::RuntimePaths {
-            directory: socket.parent().unwrap().to_owned(),
-            socket: socket.to_owned(),
-            lock: socket.with_file_name("cagentsd.lock"),
-        };
-        std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&paths.lock)
-            .unwrap();
-        // Match the daemon's explicit unlock: a concurrent fork can still own
-        // a copy of the descriptor after this thread drops its copy.
-        crate::daemon::HostLease::acquire_for_maintenance(&paths).unwrap()
-    }
-
-    #[test]
-    fn update_fence_interrupts_ordinary_readiness_but_preserves_admission_and_serving_daemon() {
-        const CHILD: &str = "CAGENTS_TEST_UPDATE_READINESS";
-        if std::env::var_os(CHILD).is_some() {
-            use std::os::unix::process::ExitStatusExt;
-
-            let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
-            let socket = runtime
-                .join(crate::instance::runtime_subdirectory())
-                .join(crate::terminal_ipc::SOCKET_FILE_NAME);
-            std::fs::create_dir(socket.parent().unwrap()).unwrap();
-            let update = crate::instance::UiUpdateGuard::acquire().unwrap();
-            let _worker_lease = hold_startup_lease(&socket);
-            let started = Instant::now();
-            let error = ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents)
-                .unwrap_err();
-            assert!(matches!(
-                error,
-                HostedTerminalStartError::UpdateInProgress(_)
-            ));
-            assert!(crate::instance::is_update_in_progress(&error));
-            assert!(matches!(
-                connect_existing_daemon(&socket, Instant::now() - DAEMON_READY_TIMEOUT),
-                Err(HostedTerminalStartError::UpdateInProgress(_))
-            ));
-            // This is an already-dispatched launch: a failed child plus the
-            // update worker's lease must not look like a restoring daemon.
-            let result = start_daemon_at(
-                &socket,
-                Duration::from_secs(125),
-                Path::new("fixture-daemon"),
-                false,
-                |_| Command::new("false").spawn(),
-            );
-            assert!(matches!(
-                result,
-                Err(HostedTerminalStartError::UpdateInProgress(_))
-            ));
-            assert!(started.elapsed() < Duration::from_secs(2));
-
-            for compatible in [true, false] {
-                let listener = crate::descriptor::bind(&socket).unwrap();
-                let server = thread::spawn(move || {
-                    let (mut stream, _) = crate::descriptor::accept(&listener).unwrap();
-                    let request: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
-                    assert!(matches!(request.request, ClientRequest::Connect { .. }));
-                    let proof = proof("serving-during-review");
-                    write_frame(
-                        &mut stream,
-                        &ServerEnvelope {
-                            version: if compatible {
-                                PROTOCOL_VERSION
-                            } else {
-                                PROTOCOL_VERSION + 1
-                            },
-                            request_id: Some(request.request_id),
-                            proof: proof.clone(),
-                            message: ServerMessage::Response {
-                                response: ServerResponse::Connected {
-                                    proof,
-                                    resumed: vec![],
-                                },
-                            },
-                        },
-                    )
-                    .unwrap();
-                });
-                let result =
-                    ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents);
-                if compatible {
-                    result.unwrap();
-                } else {
-                    assert!(matches!(
-                        result,
-                        Err(HostedTerminalStartError::HostIncompatible { .. })
-                    ));
-                }
-                server.join().unwrap();
-                std::fs::remove_file(&socket).unwrap();
-            }
-            drop(update);
-            let _admission = crate::instance::AdmissionFence::acquire().unwrap();
-            assert!(
-                daemon_startup_ready(
-                    &socket,
-                    Duration::from_secs(125),
-                    Duration::from_secs(60),
-                    Some(ExitStatus::from_raw(1 << 8)),
-                )
-                .unwrap()
-                .is_none(),
-                "a declared concurrent admission still owns its restoration allowance"
-            );
-
-            let listener = crate::descriptor::bind(&socket).unwrap();
-            let (finished, wait) = crossbeam_channel::bounded::<()>(0);
-            let server = thread::spawn(move || {
-                let mut stream = accept_connection(&listener);
-                let _: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
-                let _ = wait.recv_timeout(Duration::from_secs(6));
-            });
-            let now = Instant::now();
-            let started = now - (crate::upgrade::handoff::STARTUP_BASE - Duration::from_secs(1));
-            let result = connect_existing_daemon(&socket, started);
-            let elapsed = now.elapsed();
-            drop(finished);
-            server.join().unwrap();
-            assert!(matches!(
-                result,
-                Err(HostedTerminalStartError::HostProtocol(
-                    crate::control::ControlError::ReplyTimeout { .. }
-                ))
-            ));
-            assert!(elapsed < Duration::from_secs(3));
-            return;
-        }
-        let root = tempfile::tempdir().unwrap();
-        let name = std::thread::current().name().unwrap().to_owned();
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args(["--exact", &name, "--nocapture"])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", root.path())
-            .env("XDG_RUNTIME_DIR", root.path())
-            .env(CHILD, "1");
-        if let Some(authority) = std::env::var_os(crate::agent_execution::AUTHORITY_ENV) {
-            command.env(crate::agent_execution::AUTHORITY_ENV, authority);
-        }
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    /// An update's listener that hasn't answered is the update in progress;
-    /// any other failure is reported as it was.
-    #[test]
-    fn an_unanswered_update_listener_reports_the_update_in_progress() {
-        let timed_out = updating_listener_error(HostedTerminalStartError::HostProtocol(
-            crate::control::ControlError::ReplyTimeout {
-                timeout: Duration::from_secs(5),
-                error: crate::terminal::ipc::FrameError::Io(io::ErrorKind::WouldBlock.into()),
-            },
-        ));
-        assert!(matches!(
-            timed_out,
-            HostedTerminalStartError::UpdateInProgress(_)
-        ));
-        assert!(crate::instance::is_update_in_progress(&timed_out));
-        assert!(matches!(
-            updating_listener_error(HostedTerminalStartError::HostProtocol(
-                crate::control::ControlError::ConnectionClosed
-            )),
-            HostedTerminalStartError::HostProtocol(crate::control::ControlError::ConnectionClosed)
-        ));
-        assert!(matches!(
-            updating_listener_error(HostedTerminalStartError::HostIncompatible { actual: 1 }),
-            HostedTerminalStartError::HostIncompatible { actual: 1 }
-        ));
-    }
-
-    /// A serving daemon that takes the connection and never answers it is
-    /// reported unresponsive, so the window offers its restart; one that
-    /// answers clears that.
-    #[cfg(feature = "ui")]
-    #[test]
-    fn an_unanswered_readiness_handshake_reports_the_daemon_unresponsive() {
-        const CHILD: &str = "CAGENTS_TEST_UNANSWERED_READINESS";
-        if std::env::var_os(CHILD).is_some() {
-            let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
-            let socket = runtime
-                .join(crate::instance::runtime_subdirectory())
-                .join(crate::terminal_ipc::SOCKET_FILE_NAME);
-            std::fs::create_dir(socket.parent().unwrap()).unwrap();
-            let listener = crate::descriptor::bind(&socket).unwrap();
-            for answer in [false, true] {
-                let server = thread::scope(|scope| {
-                    let server = scope.spawn(|| {
-                        let (mut stream, _) = crate::descriptor::accept(&listener).unwrap();
-                        let request: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
-                        if !answer {
-                            // Held, as a hung daemon holds it, until the
-                            // client gives up.
-                            let _ = read_frame::<ClientEnvelope>(&mut stream);
-                            return;
-                        }
-                        let proof = proof("answering");
-                        write_frame(
-                            &mut stream,
-                            &ServerEnvelope {
-                                version: PROTOCOL_VERSION,
-                                request_id: Some(request.request_id),
-                                proof: proof.clone(),
-                                message: ServerMessage::Response {
-                                    response: ServerResponse::Connected {
-                                        proof,
-                                        resumed: vec![],
-                                    },
-                                },
-                            },
-                        )
-                        .unwrap();
-                    });
-                    let result = verify_startup_stream(
-                        &socket,
-                        UnixStream::connect(&socket).unwrap(),
-                        crate::control::ControlClient::from_stream,
-                    );
-                    assert_eq!(result.is_ok(), answer, "{result:?}");
-                    server.join()
-                });
-                server.unwrap();
-                let health = crate::daemon_health::current();
-                if answer {
-                    assert_eq!(health, crate::daemon_health::State::Responsive);
-                } else {
-                    assert!(
-                        matches!(health, crate::daemon_health::State::Unresponsive { .. }),
-                        "{health:?}"
-                    );
-                }
-            }
-            return;
-        }
-        let root = tempfile::tempdir().unwrap();
-        let name = std::thread::current().name().unwrap().to_owned();
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args(["--exact", &name, "--nocapture"])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", root.path())
-            .env("XDG_RUNTIME_DIR", root.path())
-            .env(CHILD, "1");
-        if let Some(authority) = std::env::var_os(crate::agent_execution::AUTHORITY_ENV) {
-            command.env(crate::agent_execution::AUTHORITY_ENV, authority);
-        }
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[test]
-    fn unavailable_scope_launcher_falls_back_once() {
-        for spawn_error in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
-            let socket = directory.path().join("daemon.sock");
-            let mut attempts = Vec::new();
-            let mut listener = None;
-            start_daemon_at(
-                &socket,
-                Duration::from_secs(2),
-                Path::new("fixture-daemon"),
-                true,
-                |scoped| {
-                    attempts.push(scoped);
-                    if scoped && spawn_error {
-                        return Err(io::Error::from(io::ErrorKind::NotFound));
-                    }
-                    if !scoped {
-                        listener = Some(crate::descriptor::bind(&socket).unwrap());
-                    }
-                    Command::new("false").spawn()
-                },
-            )
-            .unwrap();
-            assert_eq!(attempts, [true, false]);
-        }
-    }
-
-    #[test]
-    fn failed_scope_and_direct_launch_stop_after_one_fallback() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let mut attempts = Vec::new();
-        let result = start_daemon_at(
-            &socket,
-            Duration::from_secs(2),
-            Path::new("fixture-daemon"),
-            true,
-            |scoped| {
-                attempts.push(scoped);
-                Command::new("false").spawn()
-            },
-        );
-        assert!(matches!(
-            result,
-            Err(HostedTerminalStartError::HostExited { .. })
-        ));
-        assert_eq!(attempts, [true, false]);
-    }
-
-    #[test]
-    fn scoped_launch_failure_does_not_replace_a_restoring_daemon() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let _lease = hold_startup_lease(&socket);
-        let mut attempts = Vec::new();
-        let result = start_daemon_at(
-            &socket,
-            Duration::from_millis(75),
-            Path::new("fixture-daemon"),
-            true,
-            |scoped| {
-                attempts.push(scoped);
-                Command::new("false").spawn()
-            },
-        );
-        assert!(matches!(
-            result,
-            Err(HostedTerminalStartError::HostReadyTimeout { .. })
-        ));
-        assert_eq!(attempts, [true]);
-    }
-
-    #[test]
-    fn existing_daemon_is_preserved_before_launch_selection() {
-        for version in [PROTOCOL_VERSION, PROTOCOL_VERSION - 1] {
-            let directory = tempfile::tempdir().unwrap();
-            let socket = directory.path().join("daemon.sock");
-            let listener = crate::descriptor::bind(&socket).unwrap();
-            let server = thread::spawn(move || {
-                let mut stream = accept_connection(&listener);
-                let request: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
-                let proof = proof("existing");
-                write_frame(
-                    &mut stream,
-                    &ServerEnvelope {
-                        version,
-                        request_id: Some(request.request_id),
-                        proof: proof.clone(),
-                        message: ServerMessage::Response {
-                            response: ServerResponse::Connected {
-                                proof,
-                                resumed: Vec::new(),
-                            },
-                        },
-                    },
-                )
-                .unwrap();
-            });
-            let result =
-                ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents);
-            if version == PROTOCOL_VERSION {
-                result.unwrap();
-            } else {
-                assert!(
-                    matches!(result, Err(HostedTerminalStartError::HostIncompatible {
-                    actual
-                }) if actual == version)
-                );
-            }
-            server.join().unwrap();
-        }
-    }
-
-    #[test]
-    fn existing_listener_handshake_waits_out_restoration_with_and_without_checkpoint() {
-        use std::io::Write;
-        const CHILD: &str = "CAGENTS_TEST_EXISTING_DAEMON_RESTORE";
-        const TEST: &str = "terminal::hosted::tests::existing_listener_handshake_waits_out_restoration_with_and_without_checkpoint";
-        let Ok(checkpoint) = std::env::var(CHILD) else {
-            for checkpoint in [
-                "absent",
-                "damaged",
-                "consumed",
-                "selected-reconnects",
-                "cold-deadline",
-            ] {
-                let root = tempfile::tempdir().unwrap();
-                std::fs::create_dir(root.path().join("tmp")).unwrap();
-                let mut command = Command::new(std::env::current_exe().unwrap());
-                command
-                    .env_clear()
-                    .env(CHILD, checkpoint)
-                    .env("HOME", root.path().join("home"))
-                    .env("XDG_DATA_HOME", root.path().join("data"))
-                    .env("XDG_CONFIG_HOME", root.path().join("config"))
-                    .env("XDG_RUNTIME_DIR", root.path().join("run"))
-                    .env("TMPDIR", root.path().join("tmp"))
-                    .env("PATH", "/usr/bin:/bin")
-                    .args(["--exact", TEST, "--nocapture"]);
-                if let Some(authority) = std::env::var_os(crate::agent_execution::AUTHORITY_ENV) {
-                    command.env(crate::agent_execution::AUTHORITY_ENV, authority);
-                }
-                assert!(
-                    command.status().unwrap().success(),
-                    "{checkpoint} checkpoint fixture failed"
-                );
-            }
-            return;
-        };
-        let upgrade = crate::instance::project_dirs()
-            .unwrap()
-            .data_local_dir()
-            .join("daemon-upgrade");
-        let checkpoint_path = upgrade.join("daemon-upgrade.json");
-        let contents: &[u8] = match checkpoint.as_str() {
-            "absent" | "selected-reconnects" | "cold-deadline" => b"",
-            "damaged" => b"damaged checkpoint",
-            "consumed" => br#"{"version":1,"terminals":[],"chats":[{}]}"#,
-            _ => unreachable!("unknown checkpoint fixture"),
-        };
-        if !contents.is_empty() {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::create_dir_all(&upgrade).unwrap();
-            std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&checkpoint_path)
-                .unwrap()
-                .write_all(contents)
-                .unwrap();
-        }
-        // The reply is split across the ordinary handshake budget, lowered
-        // here so the start of the reply has to survive the extension.
-        let _budget = crate::control::ordinary_budget::quick();
-        let restore = crate::control::ordinary_budget::QUICK + Duration::from_millis(600);
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
-        let consume = (checkpoint == "consumed").then(|| checkpoint_path.clone());
-        let server = thread::spawn(move || {
-            let mut stream = accept_connection(&listener);
-            let request: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
-            if let Some(path) = consume {
-                std::fs::remove_file(path).unwrap();
-            }
-            let proof = proof("restored-existing");
-            let mut reply = Vec::new();
-            write_frame(
-                &mut reply,
-                &ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(request.request_id),
-                    proof: proof.clone(),
-                    message: ServerMessage::Response {
-                        response: ServerResponse::Connected {
-                            proof,
-                            resumed: Vec::new(),
-                        },
-                    },
-                },
-            )
-            .unwrap();
-            stream.write_all(&reply[..6]).unwrap();
-            thread::sleep(restore);
-            let _ = stream.write_all(&reply[6..]);
-        });
-        let result = if matches!(
-            checkpoint.as_str(),
-            "consumed" | "selected-reconnects" | "cold-deadline"
-        ) {
-            // Spend the base budget before the fixture starts. After the
-            // ordinary hello times out, let the checkpoint, actual listener,
-            // or captured cold deadline supply the rest of the wait.
-            let started = Instant::now() - STARTUP_BASE;
-            let (deadline_floor, reconnects) = match checkpoint.as_str() {
-                "selected-reconnects" => (started + STARTUP_BASE, 3),
-                "cold-deadline" => (started + STARTUP_BASE + Duration::from_secs(5), 0),
-                _ => (started, 0),
-            };
-            verify_startup_stream(&socket, UnixStream::connect(&socket).unwrap(), |stream| {
-                startup_hello_with_allowance(
-                    stream,
-                    started,
-                    deadline_floor,
-                    StartupInventory::capture().ok(),
-                    || crate::upgrade::handoff::selected_reconnect_allowance(reconnects),
-                )
-            })
-        } else {
-            ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents)
-        };
-        server.join().unwrap();
-        result.unwrap();
-        match checkpoint.as_str() {
-            "absent" | "selected-reconnects" | "cold-deadline" => assert!(
-                !upgrade.exists(),
-                "budget estimation must not create upgrade storage"
-            ),
-            "damaged" => assert_eq!(std::fs::read(checkpoint_path).unwrap(), contents),
-            "consumed" => assert!(!checkpoint_path.exists()),
-            _ => unreachable!("unknown checkpoint fixture"),
-        }
-    }
-
-    /// A fixture daemon whose listener is bound at launch and serves only
-    /// after `restore`, as `listener_before_restore` does.
-    fn restoring_daemon(
-        socket: &Path,
-        restore: Duration,
-    ) -> impl FnMut(bool) -> io::Result<Child> + use<> {
-        let socket = socket.to_owned();
-        move |_scoped| {
-            let listener = crate::descriptor::bind(&socket).unwrap();
-            thread::spawn(move || {
-                thread::sleep(restore);
-                answer_ready_hello(&mut accept_connection(&listener));
-            });
-            Command::new("true").spawn()
-        }
-    }
-
-    fn answer_ready_hello(stream: &mut UnixStream) {
-        let request: ClientEnvelope = read_frame(stream).unwrap().unwrap();
-        let proof = proof("restored");
-        write_frame(
-            stream,
-            &ServerEnvelope {
-                version: PROTOCOL_VERSION,
-                request_id: Some(request.request_id),
-                proof: proof.clone(),
-                message: ServerMessage::Response {
-                    response: ServerResponse::Connected {
-                        proof,
-                        resumed: Vec::new(),
-                    },
-                },
-            },
-        )
-        .unwrap();
-    }
-
-    #[cfg(not(any(feature = "host", feature = "ui")))]
-    #[test]
-    fn selected_daemon_hello_keeps_the_admitted_deadline() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
-        let owner = crate::pinned_process::PinnedProcess::open(std::process::id()).unwrap();
-        let _budget = crate::control::ordinary_budget::quick();
-        let restore = crate::control::ordinary_budget::QUICK + Duration::from_millis(200);
-        let server = thread::spawn(move || {
-            let mut stream = accept_connection(&listener);
-            thread::sleep(restore);
-            answer_ready_hello(&mut stream);
-        });
-        let now = Instant::now();
-        let client = join_selected_daemon(
-            &socket,
-            &owner,
-            now - STARTUP_BASE,
-            now + Duration::from_secs(5),
-        )
-        .unwrap();
-        assert_eq!(client.proof(), &proof("restored"));
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn launched_daemon_handshake_waits_out_restoration_beyond_five_seconds() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        // The #2400 rehearsal restored 34 sessions in 5.48 s; the CLI's ordinary
-        // handshake gave up at 5 s while the startup allowance was far larger.
-        // This one test keeps the production budget, so it also fails a
-        // handshake bounded by any fixed five seconds, not only by the
-        // ordinary budget that the existing-listener test lowers.
-        let started = Instant::now();
-        start_and_verify_daemon_at(
-            &socket,
-            Duration::from_secs(30),
-            Path::new("fixture-daemon"),
-            false,
-            restoring_daemon(&socket, Duration::from_millis(5_600)),
-        )
-        .unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(5_600));
-    }
-
-    /// Readiness hands over the connection whose handshake proved it, so
-    /// a caller's next request reaches the daemon without a second accept
-    /// and handshake (#3127).
-    #[test]
-    fn readiness_returns_the_connection_its_handshake_proved() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let (served_tx, served_rx) = std::sync::mpsc::channel();
-        let path = socket.clone();
-        let mut client = start_and_verify_daemon_at(
-            &socket,
-            Duration::from_secs(5),
-            Path::new("fixture-daemon"),
-            false,
-            move |_scoped| {
-                let listener = crate::descriptor::bind(&path).unwrap();
-                let served_tx = served_tx.clone();
-                thread::spawn(move || {
-                    let proof = proof("ready");
-                    let mut handshakes = 0;
-                    // Readiness probes connect and close; each connection
-                    // that sends a request is served until it lists.
-                    loop {
-                        let mut stream = accept_connection(&listener);
-                        while let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut stream) {
-                            let response = match request.request {
-                                ClientRequest::Connect { .. } => {
-                                    handshakes += 1;
-                                    ServerResponse::Connected {
-                                        proof: proof.clone(),
-                                        resumed: Vec::new(),
-                                    }
-                                }
-                                ClientRequest::ListPage { after: None } => {
-                                    ServerResponse::ListedPage {
-                                        terminals: Vec::new(),
-                                        complete: true,
-                                    }
-                                }
-                                request => panic!("unexpected request {request:?}"),
-                            };
-                            let listed = matches!(response, ServerResponse::ListedPage { .. });
-                            write_frame(
-                                &mut stream,
-                                &ServerEnvelope {
-                                    version: PROTOCOL_VERSION,
-                                    request_id: Some(request.request_id),
-                                    proof: proof.clone(),
-                                    message: ServerMessage::Response { response },
-                                },
-                            )
-                            .unwrap();
-                            if listed {
-                                served_tx.send(handshakes).unwrap();
-                                return;
-                            }
-                        }
-                    }
-                });
-                Command::new("true").spawn()
-            },
-        )
-        .unwrap();
-        assert_eq!(client.proof(), &proof("ready"));
-        assert!(client.list().unwrap().is_empty());
-        assert_eq!(
-            served_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            1,
-            "the request after readiness must not need another handshake"
-        );
-    }
-
-    #[test]
-    fn launched_daemon_that_dies_while_restoring_fails_without_its_allowance() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let path = socket.clone();
-        let started = Instant::now();
-        let result = start_and_verify_daemon_at(
-            &socket,
-            Duration::from_secs(60),
-            Path::new("fixture-daemon"),
-            false,
-            move |_scoped| {
-                let listener = crate::descriptor::bind(&path).unwrap();
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(200));
-                    drop(listener);
-                });
-                Command::new("true").spawn()
-            },
-        );
-        assert!(
-            matches!(result, Err(HostedTerminalStartError::HostProtocol(_))),
-            "{result:?}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    fn scope_fixture_lease(root: &Path) -> crate::daemon::lease_handoff::LeaseHandoff {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let paths = crate::daemon::RuntimePaths {
-            directory: root.to_owned(),
-            socket: root.join("daemon.sock"),
-            lock: root.join("cagentsd.lock"),
-        };
-        let mut lock = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&paths.lock)
-            .unwrap();
-        write!(lock, "{{\"pid\":{}}}", std::process::id()).unwrap();
-        drop(lock);
-        crate::daemon::lease_handoff::LeaseHandoff::wait(&paths, std::process::id()).unwrap()
-    }
-
-    #[test]
-    fn scoped_launch_passes_reserved_lease_through_the_scope_launcher() {
-        #[cfg(target_os = "linux")]
-        if crate::retained_fixture::run_isolated() {
-            return;
-        }
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
-        let launcher = root.path().join("systemd-run");
-        // The scope launcher executes locally and preserves inherited fds.
-        // This fake checks the selected mode and reproduces that exec contract.
-        std::fs::write(&launcher, "#!/bin/sh\n[ \"$1\" = --user ] && [ \"$2\" = --scope ] || exit 7\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let lease = scope_fixture_lease(root.path());
-        let mut command = daemon_launch_command(
-            Path::new("/bin/sh"),
-            crate::notifications::Application::Cagents,
-            true,
-        );
-        command.env("PATH", root.path()).args([
-            "-c",
-            "test \"$CAGENTS_DAEMON_LEASE_FD\" = 199 && test -e /dev/fd/199",
-        ]);
-        unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
-        lease.inherit(&mut command).unwrap();
-        assert!(command.status().unwrap().success());
-    }
-
-    #[test]
-    fn systemd_scope_preserves_environment_arguments_and_isolates_cgroup() {
-        #[cfg(target_os = "linux")]
-        if crate::retained_fixture::run_isolated() {
-            return;
-        }
-        use std::io::{Read, Seek};
-
-        if !systemd_user_manager_available() {
-            return;
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let output = directory.path().join("scope-evidence");
-        let lease = scope_fixture_lease(directory.path());
-        // Regular files avoid waiting for the background holder to close a pipe.
-        let mut stdout = tempfile::tempfile().unwrap();
-        let mut stderr = tempfile::tempfile().unwrap();
-        let diagnostic = |file: &mut std::fs::File| {
-            const LIMIT: u64 = 4096;
-            let mut bytes = Vec::new();
-            if file
-                .rewind()
-                .and_then(|_| file.take(LIMIT + 1).read_to_end(&mut bytes))
-                .is_err()
-            {
-                return "[fixture output could not be read]".to_owned();
-            }
-            let truncated = bytes.len() as u64 > LIMIT;
-            bytes.truncate(LIMIT as usize);
-            format!(
-                "{}{}",
-                String::from_utf8_lossy(&bytes),
-                if truncated {
-                    "\n[truncated after 4096 bytes]"
-                } else {
-                    ""
-                }
-            )
-        };
-        let mut command = daemon_launch_command(
-            Path::new("/bin/sh"),
-            crate::notifications::Application::Cagents,
-            true,
-        );
-        // This argument and environment value must survive systemd without
-        // manager-side variable expansion or replacement by manager state.
-        command
-            .env("CAGENTS_SCOPE_TEST", "caller-value")
-            .args(["-c", "test \"$CAGENTS_DAEMON_LEASE_FD\" = 199 && test -e /proc/self/fd/199 || exit 8; sed -n 's/^0:://p' /proc/self/cgroup > \"$1\"; printf '%s\\n%s\\n' \"$2\" \"$CAGENTS_SCOPE_TEST\" >> \"$1\"; sleep 30 & echo $! >> \"$1\"", "fixture"])
-            .arg(&output)
-            .arg("$HOME");
-        command
-            .stdout(stdout.try_clone().unwrap())
-            .stderr(stderr.try_clone().unwrap());
-        unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
-        lease.inherit(&mut command).unwrap();
-        let status = command.status().unwrap();
-        assert!(
-            status.success(),
-            "scope launch failed: {status}; fixed fixture stdout prefix: {:?}; stderr prefix: {:?}",
-            diagnostic(&mut stdout),
-            diagnostic(&mut stderr)
-        );
-        let evidence = std::fs::read_to_string(output).unwrap();
-        // A detached holder must survive a daemon handoff. Scope launchers
-        // return when the main process exits and leave its children in place.
-        let holder_pid: i32 = evidence.lines().nth(3).unwrap().parse().unwrap();
-        let holder_cgroup = std::fs::read_to_string(format!("/proc/{holder_pid}/cgroup"));
-        // SAFETY: this PID belongs to the fixture's own background sleep.
-        unsafe { libc::kill(holder_pid, libc::SIGTERM) };
-        // Hybrid hosts also list v1 controllers (`1:net_cls:/`); membership
-        // is the unified hierarchy's `0::` entry, as in process_scope.
-        let unified = |cgroup: &str| {
-            cgroup
-                .lines()
-                .find_map(|line| line.strip_prefix("0::"))
-                .unwrap()
-                .to_owned()
-        };
-        let holder_cgroup = unified(&holder_cgroup.unwrap());
-        let caller = unified(&std::fs::read_to_string("/proc/self/cgroup").unwrap());
-        let mut lines = evidence.lines();
-        let scope = lines.next().unwrap();
-        assert_ne!(scope, caller);
-        assert!(
-            scope.contains("cagentsd-") && scope.ends_with(".scope"),
-            "{scope}"
-        );
-        assert_eq!(lines.next(), Some("$HOME"));
-        assert_eq!(lines.next(), Some("caller-value"));
-        assert_eq!(holder_cgroup, scope);
-    }
-
-    #[test]
-    fn exited_launcher_waits_for_winners_sequential_restoration() {
-        use std::os::unix::process::ExitStatusExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let _lease = hold_startup_lease(&socket);
-        let timeout = Duration::from_secs(65);
-        let loser = Some(ExitStatus::from_raw(1 << 8));
-        // Two providers may each consume thirty seconds. The winner owns the
-        // inventory throughout; even incomplete lease metadata is not failure.
-        assert!(
-            daemon_startup_ready(&socket, timeout, Duration::from_secs(30), loser)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            daemon_startup_ready(&socket, timeout, Duration::from_secs(60), loser)
-                .unwrap()
-                .is_none()
-        );
-        let _listener = crate::descriptor::bind(&socket).unwrap();
-        assert!(
-            daemon_startup_ready(&socket, timeout, Duration::from_secs(61), loser)
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn exited_startup_fails_without_owner_and_owner_cannot_extend_deadline() {
-        use std::os::unix::process::ExitStatusExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let timeout = Duration::from_secs(35);
-        let exited = Some(ExitStatus::from_raw(1 << 8));
-        assert!(matches!(
-            daemon_startup_ready(&socket, timeout, Duration::from_secs(1), exited),
-            Err(HostedTerminalStartError::HostExited { .. })
-        ));
-        let lease = hold_startup_lease(&socket);
-        assert!(matches!(
-            daemon_startup_ready(&socket, timeout, timeout, exited),
-            Err(HostedTerminalStartError::HostReadyTimeout { .. })
-        ));
-        drop(lease);
-        // A stale lock file must not disguise a failed restoration as a winner.
-        assert!(matches!(
-            daemon_startup_ready(&socket, timeout, Duration::from_secs(2), exited),
-            Err(HostedTerminalStartError::HostExited { .. })
-        ));
-        assert!(matches!(
-            daemon_startup_ready(&socket, DAEMON_READY_TIMEOUT, DAEMON_READY_TIMEOUT, None,),
-            Err(HostedTerminalStartError::HostReadyTimeout { .. })
-        ));
-    }
-
-    #[test]
-    fn startup_lease_release_does_not_wait_for_concurrent_pre_exec() {
-        use std::io::{Read, Write};
-        use std::os::{fd::AsRawFd, unix::process::ExitStatusExt};
-
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let lease = hold_startup_lease(&socket);
-        let (ready_write, mut ready_read) = UnixStream::pair().unwrap();
-        let (gate_read, mut gate_write) = UnixStream::pair().unwrap();
-        ready_read
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut command = Command::new("true");
-        // SAFETY: the forked child uses only async-signal-safe syscalls and
-        // initialized stack buffers until exec. Bound its wait even if the
-        // parent test fails before releasing it.
-        unsafe {
-            command.pre_exec(move || {
-                let mut byte = [1_u8];
-                loop {
-                    if libc::write(ready_write.as_raw_fd(), byte.as_ptr().cast(), 1) == 1 {
-                        break;
-                    }
-                    let error = io::Error::last_os_error();
-                    if error.kind() != io::ErrorKind::Interrupted {
-                        return Err(error);
-                    }
-                }
-                let mut gate = libc::pollfd {
-                    fd: gate_read.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // Instant uses the async-signal-safe monotonic clock on Unix.
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
-                    }
-                    match libc::poll(&mut gate, 1, remaining.as_millis().max(1) as i32) {
-                        1 => break,
-                        0 => return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)),
-                        _ => {
-                            let error = io::Error::last_os_error();
-                            if error.kind() != io::ErrorKind::Interrupted {
-                                return Err(error);
-                            }
-                        }
-                    }
-                }
-                loop {
-                    match libc::read(gate.fd, byte.as_mut_ptr().cast(), 1) {
-                        1 => break,
-                        0 => return Err(io::Error::from_raw_os_error(libc::EPIPE)),
-                        _ => {
-                            let error = io::Error::last_os_error();
-                            if error.kind() != io::ErrorKind::Interrupted {
-                                return Err(error);
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            });
-        }
-        let child = thread::spawn(move || command.status().unwrap());
-        ready_read.read_exact(&mut [0_u8]).unwrap();
-        drop(lease);
-        // The child still holds the inherited descriptor here. A bare File
-        // drop would leave the lease locked and incorrectly keep startup alive.
-        let result = daemon_startup_ready(
-            &socket,
-            Duration::from_secs(35),
-            Duration::from_secs(1),
-            Some(ExitStatus::from_raw(1 << 8)),
-        );
-        gate_write.write_all(&[1]).unwrap();
-        assert!(child.join().unwrap().success());
-        assert!(
-            matches!(result, Err(HostedTerminalStartError::HostExited { .. })),
-            "{result:?}"
-        );
-    }
 
     fn published_state(visible: bool) -> (HostedPublishedState, Arc<AtomicUsize>) {
         let wake_count = Arc::new(AtomicUsize::new(0));
@@ -4853,7 +3118,7 @@ mod tests {
 
     #[test]
     fn hidden_agent_activity_coalesces_and_clears_without_presentation_credit() {
-        use crate::agent::{Activity, ActivityState, Provider};
+        use cagents::agent::{Activity, ActivityState, Provider};
         let (published, wakes) = published_state(false);
         let (events, received) = crossbeam_channel::bounded(4);
         let working = Some(Activity {
@@ -4877,7 +3142,7 @@ mod tests {
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
         assert_eq!(
             published.snapshot_cursor(),
-            crate::terminal_ipc::SUPPRESS_GRID_REPLAY
+            cagents::terminal_ipc::SUPPRESS_GRID_REPLAY
         );
         assert_eq!(published.acknowledged_generation.load(Ordering::Acquire), 0);
         assert!(published.acknowledgement_rx.try_recv().is_err());
@@ -4885,7 +3150,7 @@ mod tests {
 
     #[test]
     fn failed_activity_delivery_retains_clear_for_state_reconciliation() {
-        use crate::agent::{Activity, ActivityState, Provider};
+        use cagents::agent::{Activity, ActivityState, Provider};
         let (published, _) = published_state(false);
         let (events, _) = crossbeam_channel::bounded(1);
         *published.agent_activity.lock().unwrap() = Some(Activity {
@@ -4898,7 +3163,7 @@ mod tests {
 
     #[test]
     fn recovery_metadata_does_not_erase_pushed_activity() {
-        use crate::agent::{Activity, ActivityState, Provider};
+        use cagents::agent::{Activity, ActivityState, Provider};
         let (published, _) = published_state(false);
         let (events, received) = crossbeam_channel::bounded(8);
         let working = Some(Activity {
@@ -4934,7 +3199,7 @@ mod tests {
     #[test]
     fn hidden_output_observation_ignores_history_and_stale_epochs_without_visual_credit() {
         let (published, wakes) = published_state(false);
-        published.observe_activity(Some(crate::model::TerminalOutputActivity {
+        published.observe_activity(Some(cagents::model::TerminalOutputActivity {
             sequence: 8,
             last_output_at_unix_ms: 100,
         }));
@@ -4974,7 +3239,7 @@ mod tests {
         assert!(published.acknowledgement_rx.try_recv().is_err());
         assert_eq!(
             published.snapshot_cursor(),
-            crate::terminal_ipc::SUPPRESS_GRID_REPLAY
+            cagents::terminal_ipc::SUPPRESS_GRID_REPLAY
         );
     }
 
@@ -4982,7 +3247,7 @@ mod tests {
     fn connection_loss_invalidates_activity_without_discarding_grid_or_high_water() {
         for visible in [false, true] {
             let (published, wakes) = published_state(visible);
-            let fact = crate::model::TerminalOutputActivity {
+            let fact = cagents::model::TerminalOutputActivity {
                 sequence: 10,
                 last_output_at_unix_ms: 1_000,
             };
@@ -4998,7 +3263,7 @@ mod tests {
             assert_eq!(published.activity(), None);
             assert!(Arc::ptr_eq(&grid, &published.snapshot.load_full()));
             assert_eq!(wakes.load(Ordering::Relaxed), before + usize::from(visible));
-            published.observe_activity(Some(crate::model::TerminalOutputActivity {
+            published.observe_activity(Some(cagents::model::TerminalOutputActivity {
                 sequence: 9,
                 ..fact
             }));
@@ -5008,7 +3273,7 @@ mod tests {
             published.observe_activity(Some(fact));
             assert_eq!(published.activity(), Some(fact));
             published.observe_activity(None);
-            published.observe_activity(Some(crate::model::TerminalOutputActivity {
+            published.observe_activity(Some(cagents::model::TerminalOutputActivity {
                 sequence: 9,
                 ..fact
             }));
@@ -5062,14 +3327,6 @@ mod tests {
         }
     }
 
-    fn proof(incarnation: &str) -> HostSessionProof {
-        HostSessionProof {
-            host_session_id: HostSessionId::new("session"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new(incarnation),
-        }
-    }
-
     fn session() -> TerminalSession {
         TerminalDescriptor::relaunchable(
             TerminalId::new(),
@@ -5085,32 +3342,12 @@ mod tests {
         .session
     }
 
-    fn accept_connection(listener: &UnixListener) -> UnixStream {
-        listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match crate::descriptor::accept(listener) {
-                Ok((stream, _)) => {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .unwrap();
-                    return stream;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "client did not connect");
-                    thread::sleep(Duration::from_millis(1));
-                }
-                Err(error) => panic!("could not accept client: {error}"),
-            }
-        }
-    }
-
     #[test]
     fn terminal_identity_is_published_only_after_attachment_acknowledgement() {
         for spawn in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let socket = directory.path().join("daemon.sock");
-            let listener = crate::descriptor::bind(&socket).unwrap();
+            let listener = cagents::descriptor::bind(&socket).unwrap();
             let session = session();
             let pinned = proof("confirmed");
             let handle = if spawn {
@@ -5205,7 +3442,7 @@ mod tests {
     fn an_older_daemon_can_refuse_terminal_attention_without_failing_the_pane() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
+        let listener = cagents::descriptor::bind(&socket).unwrap();
         let session = session();
         let terminal_id = session.id;
         let pinned = proof("legacy-read");
@@ -5303,7 +3540,7 @@ mod tests {
             ServerMessage::Event {
                 terminal_id,
                 sequence: 1,
-                event: crate::terminal_ipc::WireTerminalEvent::TitleChanged {
+                event: cagents::terminal_ipc::WireTerminalEvent::TitleChanged {
                     title: "still attached".into(),
                 },
             },
@@ -5329,7 +3566,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
+        let listener = cagents::descriptor::bind(&socket).unwrap();
         let session = session();
         let pinned = proof("split-handshake");
         let handle = HostedTerminalHandle::attach_or_spawn_at(
@@ -5397,7 +3634,7 @@ mod tests {
     fn rejected_spawn_wakes_attachment_waiter_without_consuming_failure_event() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
+        let listener = cagents::descriptor::bind(&socket).unwrap();
         let pinned = proof("rejected");
         let handle = HostedTerminalHandle::attach_or_spawn_at(
             socket,
@@ -5460,7 +3697,7 @@ mod tests {
     fn assert_handshake_stops(message: ServerMessage, correlated: bool) {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
+        let listener = cagents::descriptor::bind(&socket).unwrap();
         let pinned = proof("old");
         let (wake_tx, wake_rx) = crossbeam_channel::unbounded();
         let handle = HostedTerminalHandle::attach_or_spawn_at(
@@ -5515,7 +3752,7 @@ mod tests {
         // Not even the queued input or original spawn intent crossed the fence.
         assert_eq!(read_frame::<ClientEnvelope>(&mut stream).unwrap(), None);
         assert!(matches!(
-            crate::descriptor::accept(&listener),
+            cagents::descriptor::accept(&listener),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock
         ));
     }
@@ -5574,7 +3811,7 @@ mod tests {
         for during_attach in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let socket = directory.path().join("daemon.sock");
-            let listener = crate::descriptor::bind(&socket).unwrap();
+            let listener = cagents::descriptor::bind(&socket).unwrap();
             let pinned = proof("old");
             let session = session();
             let handle =
@@ -5712,7 +3949,7 @@ mod tests {
     fn transient_disconnect_and_retryable_handshake_preserve_same_host_reconnect() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
+        let listener = cagents::descriptor::bind(&socket).unwrap();
         let pinned = proof("same");
         let terminal_id = TerminalId::new();
         let handle =
@@ -5877,7 +4114,7 @@ mod tests {
     }
 
     fn published_grid(generation: u64, text: &str) -> RenderSnapshot {
-        use crate::terminal::{CellSnapshot, CellText, RowSnapshot};
+        use cagents::terminal::{CellSnapshot, CellText, RowSnapshot};
         RenderSnapshot {
             generation,
             columns: 1,
@@ -5943,7 +4180,7 @@ mod tests {
         let (published, announced) = recording_published_state(true);
 
         published.publish(RenderSnapshot {
-            activity: Some(crate::model::TerminalOutputActivity {
+            activity: Some(cagents::model::TerminalOutputActivity {
                 sequence: 7,
                 last_output_at_unix_ms: 1,
             }),
@@ -6150,11 +4387,11 @@ mod tests {
 
     #[test]
     fn progressive_snapshots_return_redraw_credit_without_mouse_or_keyboard_input() {
-        use crate::terminal::{CellSnapshot, CellText, RowSnapshot};
+        use cagents::terminal::{CellSnapshot, CellText, RowSnapshot};
 
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
+        let listener = cagents::descriptor::bind(&socket).unwrap();
         let session = session();
         let terminal_id = session.id;
         let pinned = proof("progressive");
@@ -6316,7 +4553,7 @@ mod tests {
             ServerMessage::Event {
                 terminal_id,
                 sequence: 1,
-                event: crate::terminal_ipc::WireTerminalEvent::Bell,
+                event: cagents::terminal_ipc::WireTerminalEvent::Bell,
             },
         );
         assert_eq!(
@@ -6381,7 +4618,7 @@ mod tests {
             ServerMessage::Event {
                 terminal_id,
                 sequence: 2,
-                event: crate::terminal_ipc::WireTerminalEvent::Bell,
+                event: cagents::terminal_ipc::WireTerminalEvent::Bell,
             },
         );
         assert_eq!(

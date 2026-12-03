@@ -240,7 +240,7 @@ pub(super) fn attach_existing(
     sender: async_channel::Sender<TerminalWakeup>,
 ) -> Result<StartedTerminal, String> {
     surface_attachment_allowed(&recovered.session)?;
-    let handle = crate::terminal::HostedTerminalHandle::connect_at(
+    let handle = cagents_terminal_client::HostedTerminalHandle::connect_at(
         socket,
         recovered.session.id,
         Some(proof),

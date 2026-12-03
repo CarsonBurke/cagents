@@ -173,6 +173,12 @@ if Path('broken-' + lane).exists():
         terminal_host = self.origin / "crates/cagents-terminal-host/Cargo.toml"
         terminal_host.parent.mkdir(parents=True)
         terminal_host.write_text('[package]\nname = "cagents-terminal-host"\n')
+        terminal_client = self.origin / "crates/cagents-terminal-client/Cargo.toml"
+        terminal_client.parent.mkdir(parents=True)
+        terminal_client.write_text('[package]\nname = "cagents-terminal-client"\n')
+        terminal_ui = self.origin / "crates/cagents-ui-terminal/Cargo.toml"
+        terminal_ui.parent.mkdir(parents=True)
+        terminal_ui.write_text('[package]\nname = "cagents-ui-terminal"\n')
         dictation = self.origin / "crates/cagents-dictate/Cargo.toml"
         dictation.parent.mkdir(parents=True)
         dictation.write_text('[package]\nname = "cagents-dictate"\n')
@@ -1351,6 +1357,14 @@ class LaneSelectionTests(unittest.TestCase):
         for lane in ("host", "daemon", "ui"):
             self.assertNotIn("cagents-cli", sentinel.present(sentinel.LANES[lane], after))
 
+    def test_terminal_clients_compile_with_the_cli_and_ui(self):
+        packages = {"cagents", "cagents-cli", "cagents-ui", "cagents-terminal-client", "cagents-ui-terminal"}
+        self.assertIn("cagents-terminal-client", sentinel.test_command("cli", packages))
+        self.assertNotIn("cagents-ui-terminal", sentinel.test_command("cli", packages))
+        for name in ("cagents-terminal-client", "cagents-ui-terminal"):
+            self.assertNotIn(name, sentinel.present(sentinel.LANES["host"], packages))
+            self.assertIn(name, sentinel.test_command("ui", packages))
+
     def test_a_commit_from_before_a_package_was_split_out_checks_without_it(self):
         lane = sentinel.LANES["browser"]
         self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui"}),
@@ -1364,7 +1378,7 @@ class LaneSelectionTests(unittest.TestCase):
                           "--features", "cagents-ui/browser-protocol-fixture"])
         self.assertNotIn("cagents-ui-settings",
                          sentinel.present(lane, before_splits | {"cagents-git-watch"}))
-        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-source-control", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace"}),
+        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-source-control", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace", "cagents-terminal-client", "cagents-ui-terminal"}),
                          lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)

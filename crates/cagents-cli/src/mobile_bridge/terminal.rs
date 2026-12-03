@@ -8,14 +8,15 @@ use std::{
 };
 
 use cagents_mobile_api as api;
+use cagents_terminal_client::HostedTerminalHandle;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, after, bounded, never, select_biased};
 use unicode_width::UnicodeWidthStr;
 
-use crate::{
+use cagents::{
     agent::Provider,
     control::ControlClient,
     model::{HostSessionProof, TerminalId},
-    terminal::{HostedTerminalHandle, RenderSnapshot, TerminalEvent},
+    terminal::{RenderSnapshot, TerminalEvent},
 };
 
 use super::{Outbox, PendingScreen, WatchSocket, translate};
@@ -331,6 +332,6 @@ fn screen(
     }
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 #[path = "terminal_tests.rs"]
 mod tests;

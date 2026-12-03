@@ -8,8 +8,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use cagents::{
         control::ControlClient,
         model::{LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession},
-        terminal::{HostedTerminalHandle, TerminalConfig, TerminalEvent, TerminalSize},
+        terminal::{TerminalConfig, TerminalEvent, TerminalSize},
     };
+    use cagents_terminal_client::HostedTerminalHandle;
     use std::{
         collections::BTreeMap,
         io::{self, BufRead, Read, Write},
@@ -477,7 +478,7 @@ fn cpu_ns() -> u64 {
 
 enum BenchTerminal {
     Local(cagents_terminal_host::terminal::TerminalHandle),
-    Hosted(cagents::terminal::HostedTerminalHandle),
+    Hosted(cagents_terminal_client::HostedTerminalHandle),
 }
 
 impl BenchTerminal {

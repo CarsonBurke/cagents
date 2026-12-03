@@ -34,7 +34,8 @@ impl State {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Request(u64);
+#[doc(hidden)]
+pub struct Request(u64);
 struct Observation {
     state: State,
     replies: u64,
@@ -124,7 +125,8 @@ fn monitor() -> &'static Monitor {
     static MONITOR: OnceLock<Monitor> = OnceLock::new();
     MONITOR.get_or_init(Monitor::new)
 }
-pub(crate) fn begin() -> Request {
+#[doc(hidden)]
+pub fn begin() -> Request {
     monitor().begin()
 }
 pub fn current() -> State {
@@ -191,7 +193,8 @@ pub(crate) fn connection<T>(path: &Path, result: &Result<T, ControlError>, reque
 }
 /// Report only an explicitly decoded version; malformed frames do not prove
 /// what protocol the peer speaks. Socket selection fences remote/other hosts.
-pub(crate) fn incompatible(path: &Path, actual: u16, request: Request) {
+#[doc(hidden)]
+pub fn incompatible(path: &Path, actual: u16, request: Request) {
     if selected_socket(path) {
         monitor().observe_request(Outcome::Incompatible(actual), SystemTime::now(), request);
     }
@@ -219,7 +222,8 @@ pub(crate) fn request<T>(stream: &UnixStream, result: &Result<T, ControlError>, 
         monitor().observe_request(outcome, SystemTime::now(), request);
     }
 }
-pub(crate) fn frame(stream: &UnixStream, error: Option<&FrameError>, request: Request) {
+#[doc(hidden)]
+pub fn frame(stream: &UnixStream, error: Option<&FrameError>, request: Request) {
     frame_with_budget(stream, error, request, None)
 }
 

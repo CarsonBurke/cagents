@@ -3158,7 +3158,7 @@ fn a_recorded_base_turns_a_redraw_edge_into_a_pushed_repaint() {
     assert!(pushed.generation > base.generation);
     // Whatever encoding was chosen must resolve against the recorded base,
     // or the saved round trip would cost a full repaint instead.
-    pushed.apply(Some(&base)).unwrap();
+    cagents_terminal_client::apply_snapshot(pushed, Some(&base)).unwrap();
     handle.shutdown().unwrap();
 }
 

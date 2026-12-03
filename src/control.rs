@@ -526,7 +526,8 @@ impl ControlClient {
 
     /// Hand over a current-protocol connection after ordinary round trips.
     /// The new owner keeps the request sequence, and must subscribe itself.
-    pub(crate) fn into_unsubscribed_stream(self) -> (UnixStream, HostSessionProof, u64) {
+    #[doc(hidden)]
+    pub fn into_unsubscribed_stream(self) -> (UnixStream, HostSessionProof, u64) {
         assert!(
             self.protocol == PROTOCOL_VERSION
                 && self.observed.is_empty()
@@ -3355,9 +3356,8 @@ pub struct RenderedSnapshot {
 
 impl RenderedSnapshot {
     /// The CLI always asks for a full repaint (`after_generation: 0`), so the
-    /// resolved snapshot never depends on prior state; `apply(None)` therefore
-    /// cannot fail for a full payload, and a delta arriving here is a protocol
-    /// violation the caller must report rather than silently render blank.
+    /// response carries all rows without an earlier snapshot. A delta is a
+    /// protocol violation the caller must report.
     fn from_snapshot(
         terminal_id: TerminalId,
         snapshot: TerminalSnapshot,
@@ -3365,11 +3365,10 @@ impl RenderedSnapshot {
         let generation = snapshot.generation;
         let columns = snapshot.columns;
         let rows = snapshot.rows;
-        let resolved = snapshot
-            .apply(None)
-            .map_err(|_| ControlError::IncrementalSnapshot)?;
-        let lines = resolved
-            .lines
+        let crate::terminal_ipc::SnapshotContent::Full { lines } = snapshot.content else {
+            return Err(ControlError::IncrementalSnapshot);
+        };
+        let lines = lines
             .iter()
             .map(|row| {
                 row.cells

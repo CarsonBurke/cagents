@@ -13,7 +13,7 @@ use std::{
 use cagents_mobile_api as api;
 
 use super::{Failure, Outbox, WatchSocket, daemon_lost, translate};
-use crate::{
+use cagents::{
     control::{ControlClient, ControlError},
     model::HostSessionProof,
     terminal::ipc::MobileWatch,
@@ -161,7 +161,7 @@ fn lost(error: &ControlError) -> String {
     format!("Lost the connection to the computer's cagents daemon: {error}")
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 mod tests {
     use std::{
         os::unix::net::{UnixListener, UnixStream},
@@ -170,7 +170,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{
+    use cagents::{
         mobile::Outgoing,
         model::{BootId, HostIncarnation, HostSessionId, TerminalId},
         notifications,
@@ -281,7 +281,7 @@ mod tests {
                             id: uuid::Uuid::new_v4(),
                             event: notifications::Event::session(
                                 TerminalId::new(),
-                                crate::agent::Provider::Claude,
+                                cagents::agent::Provider::Claude,
                                 "/fixture".into(),
                                 notifications::Evidence {
                                     key: "request".into(),

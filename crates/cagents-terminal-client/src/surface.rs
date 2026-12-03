@@ -5,12 +5,14 @@ use std::sync::{
 
 use crossbeam_channel::Receiver;
 
-use crate::model::HostSessionProof;
+use cagents::model::HostSessionProof;
 
-use super::{
-    HostedTerminalHandle, KeyInput, MouseInput, PasteOrigin, RenderSnapshot, TerminalEvent,
-    TerminalSendError, TerminalSize,
+use cagents::terminal::{
+    KeyInput, MouseInput, PasteOrigin, RenderSnapshot, TerminalEvent, TerminalSendError,
+    TerminalSize,
 };
+
+use super::HostedTerminalHandle;
 
 /// UI-side rendering and input surface backed by the daemon protocol.
 ///
@@ -37,7 +39,7 @@ impl TerminalSurface {
     }
 
     /// Semantic surfaces must reset when a card attaches a replacement terminal.
-    pub fn terminal_id(&self) -> crate::model::TerminalId {
+    pub fn terminal_id(&self) -> cagents::model::TerminalId {
         self.handle.terminal_id()
     }
 
@@ -50,17 +52,17 @@ impl TerminalSurface {
         self.handle.frame()
     }
 
-    pub fn activity(&self) -> Option<crate::model::TerminalOutputActivity> {
+    pub fn activity(&self) -> Option<cagents::model::TerminalOutputActivity> {
         self.handle.activity()
     }
 
-    pub fn agent_activity(&self) -> Option<crate::agent::Activity> {
+    pub fn agent_activity(&self) -> Option<cagents::agent::Activity> {
         self.handle.agent_activity()
     }
 
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
-    pub fn visibility(&self) -> crate::terminal_ipc::TerminalVisibility {
+    pub fn visibility(&self) -> cagents::terminal_ipc::TerminalVisibility {
         self.handle.visibility()
     }
 
@@ -175,12 +177,15 @@ impl TerminalSurface {
     pub fn copy_selection(
         &self,
         request: uuid::Uuid,
-        selection: super::SearchMatch,
+        selection: cagents::terminal::SearchMatch,
     ) -> Result<(), TerminalSendError> {
         self.handle.copy_selection(request, selection)
     }
 
-    pub fn set_theme(&self, theme: super::TerminalTheme) -> Result<(), TerminalSendError> {
+    pub fn set_theme(
+        &self,
+        theme: cagents::terminal::TerminalTheme,
+    ) -> Result<(), TerminalSendError> {
         self.handle.set_theme(theme)
     }
 

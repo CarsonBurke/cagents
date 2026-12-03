@@ -1,7 +1,11 @@
 //! Actual private framing at the explicit caller boundary; no daemon/provider.
 use super::*;
-use crate::agent_execution::{AUTHORITY_ENV, Authority};
-use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+use cagents::agent_execution::{AUTHORITY_ENV, Authority};
+use std::{
+    ffi::OsString,
+    os::unix::ffi::OsStringExt,
+    process::{Command, Stdio},
+};
 
 const ROLE: &str = "CAGENTS_TEST_HOSTED_AUTHORITY_ROLE";
 const TOKEN: &str = "fc927333-8e3f-4890-91b7-4a0c534c743f"; // inert fake peer only
@@ -176,7 +180,7 @@ fn provisional_messages(terminal_id: TerminalId) -> Vec<ServerMessage> {
         ServerMessage::Event {
             terminal_id,
             sequence: 1,
-            event: crate::terminal_ipc::WireTerminalEvent::Bell,
+            event: cagents::terminal_ipc::WireTerminalEvent::Bell,
         },
         ServerMessage::Redraw {
             terminal_id,
@@ -242,7 +246,7 @@ fn begin(
 ) {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("host.sock");
-    let listener = crate::descriptor::bind(&socket).unwrap();
+    let listener = cagents::descriptor::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let proof = proof("explicit-caller");
     let session = session();
@@ -356,7 +360,7 @@ fn explicit_authority_precedes_spawn_input_paste_and_close_without_environment_f
         );
         assert!(read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none());
         assert!(
-            matches!(crate::descriptor::accept(&listener), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            matches!(cagents::descriptor::accept(&listener), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
         stop(&handle);
         return;
@@ -576,7 +580,7 @@ fn explicit_authority_reauthenticates_on_reconnect_without_replaying_started_inp
     assert!(read_frame::<ClientEnvelope>(&mut third).unwrap().is_none());
     stop(&handle);
     assert!(
-        matches!(crate::descriptor::accept(&listener), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        matches!(cagents::descriptor::accept(&listener), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
     );
 }
 
@@ -632,7 +636,7 @@ fn explicit_authority_rejects_changed_source_and_uncorrelated_or_stale_proof_bef
                 1 => ServerMessage::Event {
                     terminal_id: session.id,
                     sequence: 1,
-                    event: crate::terminal_ipc::WireTerminalEvent::Bell,
+                    event: cagents::terminal_ipc::WireTerminalEvent::Bell,
                 },
                 _ => ServerMessage::TerminalObserved {
                     terminal_id: session.id,
@@ -880,7 +884,7 @@ fn explicit_authority_rejects_changed_source_and_uncorrelated_or_stale_proof_bef
         }
         stop(&handle);
         assert!(
-            matches!(crate::descriptor::accept(&listener), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            matches!(cagents::descriptor::accept(&listener), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
     }
 }

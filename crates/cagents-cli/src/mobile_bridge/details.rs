@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{chat, terminal::ipc::ServerResponse};
+use cagents::{chat, terminal::ipc::ServerResponse};
 
 const IMAGE_PAGE_BYTES: usize = 192 * 1024;
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -518,7 +518,7 @@ fn error(code: api::ErrorCode, message: &str) -> api::Error {
     }
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
