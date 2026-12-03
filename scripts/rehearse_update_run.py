@@ -2952,7 +2952,7 @@ class Rehearsal:
             self.stall_resume_after = args.stall_resume_after
             self.stall_under_lock = args.stall_under_lock
             if args.successor_fault:
-                from rehearse_update_fault import StandbyFault
+                from rehearse_update_standby_fault import StandbyFault
                 fault = StandbyFault(self.root,args.old_version,args.new_version,args.successor_fault)
                 fault.start()
                 try:
