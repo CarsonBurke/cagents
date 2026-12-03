@@ -111,6 +111,13 @@ pub fn before_side_questions<T>(_: &T) -> bool {
     encoding_before(SIDE_QUESTIONS)
 }
 
+/// The first protocol that carries a provider's image attachment refusal.
+pub const IMAGE_ATTACHMENT_REFUSAL: u16 = 267;
+
+pub fn before_image_attachment_refusal<T>(_: &T) -> bool {
+    encoding_before(IMAGE_ATTACHMENT_REFUSAL)
+}
+
 /// The first protocol whose chat request fields say whether an answer must be
 /// one of the field's choices. A client before it is sent the fields it knows,
 /// and a field from a source before it takes typed text as it always did.

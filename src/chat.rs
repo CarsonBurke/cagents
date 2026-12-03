@@ -4856,6 +4856,13 @@ pub struct Capabilities {
         skip_serializing_if = "crate::terminal_ipc::before_side_questions"
     )]
     pub side_questions: bool,
+    /// The provider accepts file references but declined inline images.
+    /// Before negotiation and for older peers, the usual attachment rules apply.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_image_attachment_refusal"
+    )]
+    pub refuses_image_attachments: bool,
 }
 
 /// Omit capabilities appended after the recipient's protocol version.
@@ -4869,12 +4876,15 @@ impl Serialize for Capabilities {
 impl<'de> Deserialize<'de> for Capabilities {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SEND_QUEUED_NOW) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 4));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::QUEUE_HOLDS) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 3));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SIDE_QUESTIONS) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+        }
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::IMAGE_ATTACHMENT_REFUSAL) {
             return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -5812,6 +5822,32 @@ mod tests {
             crate::terminal_ipc::encoding_for(older, || postcard::to_stdvec(&request)).unwrap();
         request.kind = super::RequestKind::Approval;
         assert_eq!(sent, postcard::to_stdvec(&request).unwrap());
+    }
+
+    #[test]
+    fn older_capabilities_keep_file_attachments_without_the_image_refusal() {
+        use crate::terminal_ipc::{IMAGE_ATTACHMENT_REFUSAL, decoding_from, encoding_for};
+
+        let current = Capabilities {
+            attachments: true,
+            refuses_image_attachments: true,
+            ..Capabilities::default()
+        };
+        let past = IMAGE_ATTACHMENT_REFUSAL - 1;
+        let bytes = encoding_for(past, || postcard::to_stdvec(&current)).unwrap();
+        let decoded = decoding_from(past, || postcard::from_bytes::<Capabilities>(&bytes)).unwrap();
+        assert_eq!(
+            decoded,
+            Capabilities {
+                refuses_image_attachments: false,
+                ..current.clone()
+            }
+        );
+        let bytes = postcard::to_stdvec(&current).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<Capabilities>(&bytes).unwrap(),
+            current
+        );
     }
 
     #[test]

@@ -127,6 +127,39 @@ fn ready(acp: &mut Acp) -> String {
     acp.session.clone().unwrap()
 }
 
+#[test]
+fn ready_capabilities_distinguish_inline_images_from_file_references() {
+    for images in [Some(true), Some(false), None] {
+        let mut acp = adapter(&[], None);
+        let initialize = acp.initialize().unwrap();
+        let mut advertised = agy_initialize();
+        let prompt_capabilities = advertised["agentCapabilities"]["promptCapabilities"]
+            .as_object_mut()
+            .unwrap();
+        match images {
+            Some(images) => {
+                prompt_capabilities.insert("image".into(), images.into());
+            }
+            None => {
+                prompt_capabilities.remove("image");
+            }
+        }
+        let opened = acp
+            .receive(reply(only_write(&initialize), advertised))
+            .unwrap();
+        let ready = acp.receive(reply(only_write(&opened), agy_new())).unwrap();
+        assert!(
+            ready.events.iter().any(|event| matches!(
+                event,
+                Event::Capabilities(caps)
+                    if caps.attachments && caps.refuses_image_attachments == (images != Some(true))
+            )),
+            "{:?}",
+            ready.events
+        );
+    }
+}
+
 fn prompt(acp: &mut Acp, text: &str) -> Value {
     let step = acp
         .command(Command::Prompt {

@@ -758,6 +758,7 @@ impl Acp {
             send_queued_now: steers,
             interrupt_stops_background: self.profile.cancel_stops_background,
             attachments: true,
+            refuses_image_attachments: !self.images,
             compact: self.compacts(),
             model_selection: self.config.model_selection(),
             reasoning_selection: self.config.reasoning_selection(),
