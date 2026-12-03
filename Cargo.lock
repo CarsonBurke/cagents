@@ -1535,6 +1535,7 @@ dependencies = [
  "cagents-dictate",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-ui-accounts",
  "cagents-ui-composer",
  "cagents-ui-kit",
  "cagents-ui-settings",
@@ -1589,6 +1590,13 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-server",
+]
+
+[[package]]
+name = "cagents-ui-accounts"
+version = "0.0.0"
+dependencies = [
+ "cagents",
 ]
 
 [[package]]

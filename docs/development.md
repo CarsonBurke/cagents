@@ -51,7 +51,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `doctor` | Report each missing prerequisite with its fix, and whether the build host answers |
 | `dev` | Run the browserless [development UI](#development-runner) |
 | `dev:browser` | Run the development UI with the embedded browser |
-| `check:cli`, `check:host`, `check:ui`, `check:composer`, `check:settings`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
+| `check:cli`, `check:host`, `check:ui`, `check:accounts`, `check:composer`, `check:settings`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
 | `check:editor` | Type-check and lint ceditor |
 | `check:macos:cli`, `check:macos:host`, `check:macos:ui` | Type-check and lint one lane for Apple Silicon macOS on the build host, without a Mac; see [macOS](#macos) |
 | `check:dictate`, `test:dictate` | Type-check and lint, or test, the [dictation helper](#feature-boundaries) |
@@ -234,14 +234,22 @@ settings. Composer completion and its tests live in `cagents-ui-composer`.
 Use `mise run check:composer` or `mise run test:lib -- ui-composer --prefix completion::`
 to work on token matching, file and skill choices, and insertion without
 checking or testing the application. The application supplies the local
-commands available in each window. The application (`crates/cagents-ui/src/app`
+commands available in each window.
+
+The account usage probe owner lives in
+`cagents-ui-accounts`. Run `mise run check:accounts` or
+`mise run test:lib -- ui-accounts --prefix probe::` to work on admission,
+retry, and usage observations without building a renderer. The application
+runs the local or device probe and delivers the reply to its account owner.
+
+The application (`crates/cagents-ui/src/app`
 and the integrated browser) and the `cagents-ui` binary are the `cagents-ui`
 package in `crates/cagents-ui`, on top of those packages. Its
 `crate::settings_widgets` and the like are re-exports
 of the kit's modules, and its `chat_ui::markdown` and the like of the transcript
 crate's. ceditor depends on the kit alone. Editing the application recompiles
-only that package. Editing the transcript or composer crate rebuilds that
-crate and the application. Each one's tests build without the application.
+only that package. Editing the transcript, composer, or Accounts crate
+rebuilds that crate and the application. Their tests build without the application.
 Editing the kit rebuilds it, the transcript, composer and Settings crates,
 the application and ceditor. Editing the shared library
 recompiles all of them. A module moves into the transcript crate once nothing it names is the
@@ -2075,7 +2083,8 @@ mise run test         # all three, in order
 together with the widgets and views. The lane already names the packages, so
 arguments narrow targets, not packages; for the application's tests alone, run
 `scripts/cargo-gate test --locked -p cagents-ui --all-targets`, for the kit's,
-`-p cagents-ui-kit`, for the composer's, `-p cagents-ui-composer`, for the Settings crate's, `-p cagents-ui-settings`, and for the
+`-p cagents-ui-kit`, for account usage, `-p cagents-ui-accounts`, for the
+composer's, `-p cagents-ui-composer`, for the Settings crate's, `-p cagents-ui-settings`, and for the
 transcript crate's, `-p cagents-ui-transcript`. `test:host` likewise tests the shared library with `host`,
 the daemon's native chat and terminal worker, and the daemon's package; for the daemon's tests alone, run
 `scripts/cargo-gate test --locked --no-default-features -p cagents-host --all-targets`.
