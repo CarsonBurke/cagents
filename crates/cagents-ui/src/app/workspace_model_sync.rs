@@ -1,12 +1,13 @@
 //! Mirrors the daemon's shared sidebar model into this window's own store.
 //!
 //! The daemon owns shared membership and descriptors; this window retains its
-//! local presentation and pending intentions. One thread watches revisioned
-//! changes and another publishes this window's mutations. Neither runs on the UI
+//! local presentation and pending intentions. One thread watches the model
+//! and hosted terminal inventory, and another publishes this window's mutations. Neither runs on the UI
 //! thread, because a redraw must not wait on a daemon that may not be running.
 
+use super::terminal_adoption::InventoryObservation;
 use super::*;
-use crate::control::{ControlClient, ControlError, ModelEdge};
+use crate::control::{ControlClient, ControlError, ModelEdge, WindowObservation, WindowWatch};
 use crate::model::{ChannelId, ProjectChannel};
 use crate::workspace_model::{
     ModelChannel, ModelEdit, ModelProject, NO_REGISTRY, PENDING_ORDINAL, WorkspaceModel,
@@ -58,6 +59,8 @@ impl PartialEq<WorkspaceModel> for WindowModel {
     }
 }
 
+#[cfg(test)]
+mod observer_tests;
 #[cfg(feature = "development")]
 mod terminal_creation_fixture;
 
@@ -401,119 +404,410 @@ fn settled_tasks(tasks: Vec<Task<Message>>) -> Task<Message> {
     }
 }
 
-/// Watches the daemon for shared-model edges.
-pub(super) fn observe_workspace_model(sender: async_channel::Sender<ModelUpdate>) {
+/// The terminal inventory can recover replaced edges with a fresh list.
+pub(super) const INVENTORY_BACKLOG: usize = 128;
+const WIRE_BACKLOG: usize = 128;
+const IDLE_CHECK: Duration = Duration::from_secs(5);
+
+/// Keep a large inventory from blocking the shared workspace observer. Slow
+/// inventories get their own connection and retain their full list deadline.
+const SHARED_INVENTORY_BUDGET: Duration = Duration::from_secs(1);
+
+/// Watches the daemon's model and terminal inventory on the same connection.
+pub(super) fn observe_workspace_model(
+    model: async_channel::Sender<ModelUpdate>,
+    inventory: Option<async_channel::Sender<InventoryObservation>>,
+) {
     let observer = std::thread::Builder::new()
-        .name("cagents-workspace-model".into())
+        .name("cagents-window-observer".into())
         .spawn(move || {
-            while !sender.is_closed() {
-                if let Err(error) = observe(&sender) {
-                    tracing::debug!(%error, "shared workspace model observation ended");
-                }
-                std::thread::sleep(RECONNECT_DELAY);
-            }
+            run_window_observers(
+                &model,
+                inventory.as_ref(),
+                &connect_observer,
+                RECONNECT_DELAY,
+                SHARED_INVENTORY_BUDGET,
+            );
         });
     if let Err(error) = observer {
-        tracing::warn!(
-            %error,
-            "could not start the shared workspace model observer; channels created elsewhere \
-             will only appear when this window is restarted"
-        );
+        tracing::warn!(%error, "could not start observing the shared workspace and terminal inventory");
     }
 }
 
-fn observe(sender: &async_channel::Sender<ModelUpdate>) -> Result<(), String> {
-    // Never start a daemon merely to watch it: with no daemon there is no shared
-    // model to mirror, and the window starts one itself as soon as it publishes.
-    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-    let mut client = ControlClient::connect(&socket).map_err(|error| error.to_string())?;
-    observe_with_client(sender, &mut client)
+fn connect_observer() -> Result<ControlClient, ControlError> {
+    // Never start a daemon just to watch it. The window can publish edits or
+    // start a terminal when it actually has work.
+    let socket = crate::terminal::ipc::daemon_socket_path().map_err(ControlError::Connect)?;
+    ControlClient::connect(&socket)
+}
+
+fn observers_closed(
+    model: Option<&async_channel::Sender<ModelUpdate>>,
+    inventory: Option<&async_channel::Sender<InventoryObservation>>,
+) -> bool {
+    model.is_none_or(async_channel::Sender::is_closed)
+        && inventory.is_none_or(async_channel::Sender::is_closed)
+}
+
+fn run_window_observers(
+    model: &async_channel::Sender<ModelUpdate>,
+    inventory: Option<&async_channel::Sender<InventoryObservation>>,
+    connect: &(impl Fn() -> Result<ControlClient, ControlError> + Sync),
+    retry_delay: Duration,
+    inventory_budget: Duration,
+) {
+    let exit = run_observer(
+        Some(model),
+        inventory,
+        connect,
+        retry_delay,
+        inventory.map(|_| inventory_budget),
+        None,
+    );
+    let (Some(inventory), ObserverExit::Split(pending_workspace)) = (inventory, exit) else {
+        return;
+    };
+    // The shared stream is already dropped. A bad response from one topic,
+    // including a partial frame, must never make the other repeatedly fail
+    // to start. Use independent transports for the rest of this window.
+    std::thread::scope(|scope| {
+        if let Err(error) = std::thread::Builder::new()
+            .name("cagents-terminal-inventory".into())
+            .spawn_scoped(scope, || {
+                run_observer(None, Some(inventory), connect, retry_delay, None, None);
+            })
+        {
+            tracing::warn!(%error, "could not start a dedicated terminal inventory observer");
+        }
+        run_observer(
+            Some(model),
+            None,
+            connect,
+            retry_delay,
+            None,
+            pending_workspace,
+        );
+    });
+}
+
+struct WorkspaceCarry {
+    proof: crate::model::HostSessionProof,
+    watch: WorkspaceObservation,
+    edges: VecDeque<ModelEdge>,
+}
+
+enum ObserverExit {
+    Closed,
+    Split(Option<Box<WorkspaceCarry>>),
+}
+
+enum ObserveFailure {
+    Connection(ControlError),
+    Request {
+        error: ControlError,
+        pending_workspace: Option<Box<WorkspaceCarry>>,
+    },
+}
+
+fn run_observer(
+    model: Option<&async_channel::Sender<ModelUpdate>>,
+    inventory: Option<&async_channel::Sender<InventoryObservation>>,
+    connect: &impl Fn() -> Result<ControlClient, ControlError>,
+    retry_delay: Duration,
+    inventory_budget: Option<Duration>,
+    mut pending_workspace: Option<Box<WorkspaceCarry>>,
+) -> ObserverExit {
+    while !observers_closed(model, inventory) {
+        let result = match connect() {
+            Ok(mut client) => observe_with_client(
+                model,
+                inventory,
+                &mut client,
+                retry_delay,
+                inventory_budget,
+                pending_workspace.take(),
+            ),
+            Err(error) => Err(ObserveFailure::Connection(error)),
+        };
+        match result {
+            Ok(()) => break,
+            Err(ObserveFailure::Request {
+                error,
+                pending_workspace,
+            }) if inventory_budget.is_some() => {
+                tracing::debug!(%error, "observing workspace and terminal inventory separately");
+                return ObserverExit::Split(pending_workspace);
+            }
+            Err(ObserveFailure::Request { error, .. } | ObserveFailure::Connection(error)) => {
+                tracing::debug!(%error, "daemon window observation ended");
+            }
+        }
+        std::thread::sleep(retry_delay);
+    }
+    ObserverExit::Closed
 }
 
 fn observe_with_client(
-    sender: &async_channel::Sender<ModelUpdate>,
+    model: Option<&async_channel::Sender<ModelUpdate>>,
+    inventory: Option<&async_channel::Sender<InventoryObservation>>,
     client: &mut ControlClient,
-) -> Result<(), String> {
-    // One request subscribes and reads, so an edit applied between the two
-    // cannot fall into a gap - the hazard `watch_terminals` then `list` has to
-    // order around with two requests.
-    let (model, closed) = match client.watch_workspace_state() {
-        Ok(state) => state,
-        Err(ControlError::Remote { message, .. })
-            if message == crate::workspace_model::REGISTRY_UNAVAILABLE =>
-        {
-            sender
-                .send_blocking(ModelUpdate::Unavailable(message.clone()))
-                .map_err(|error| error.to_string())?;
-            return Err(message);
+    retry_delay: Duration,
+    inventory_budget: Option<Duration>,
+    pending_workspace: Option<Box<WorkspaceCarry>>,
+) -> Result<(), ObserveFailure> {
+    if let Some(sender) = model
+        && let Some(mut pending) = pending_workspace
+        && client.proof() == &pending.proof
+    {
+        for edge in pending.edges {
+            if !pending
+                .watch
+                .apply(client, sender, edge)
+                .map_err(ObserveFailure::Connection)?
+            {
+                break;
+            }
         }
-        Err(error) => return Err(error.to_string()),
-    };
-    let mut mirror = Mirror::for_model(&model);
-    let identity = model.identity;
-    let mut labelled = HashSet::new();
-    read_new_agent_labels(client, sender, identity, &model.agents, &mut labelled)?;
+    }
+    let mut inventory_retry = inventory.map(|_| Instant::now());
+    let mut model_retry = model.map(|_| Instant::now());
+    let mut workspace = None;
+    while !observers_closed(model, inventory) {
+        let now = Instant::now();
+        // Establish the workspace before starting the potentially paged
+        // inventory. The window's initial layout can settle while it lists.
+        if let Some(sender) = model.filter(|sender| !sender.is_closed())
+            && model_retry.is_some_and(|retry| now >= retry)
+        {
+            workspace = WorkspaceObservation::start(client, sender)
+                .map_err(|error| observation_request_failure(client, None, error))?;
+            model_retry = workspace.is_none().then(|| Instant::now() + retry_delay);
+        }
+        if let Some(sender) = inventory.filter(|sender| !sender.is_closed())
+            && inventory_retry.is_some_and(|retry| now >= retry)
+        {
+            let inventory_ready = can_rebaseline(sender)
+                && match watch_inventory(client, sender, inventory_budget) {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        return Err(observation_request_failure(client, workspace, error));
+                    }
+                };
+            inventory_retry = (!inventory_ready).then(|| Instant::now() + retry_delay);
+        }
+
+        let until = [
+            inventory
+                .filter(|sender| !sender.is_closed())
+                .and(inventory_retry),
+            model.filter(|sender| !sender.is_closed()).and(model_retry),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(Instant::now() + IDLE_CHECK, Instant::min);
+
+        match client
+            .next_window_observation(until)
+            .map_err(ObserveFailure::Connection)?
+        {
+            Some(WindowObservation::TerminalCreated(terminal)) if inventory_retry.is_none() => {
+                if let Some(sender) = inventory
+                    && sender
+                        .try_send(InventoryObservation::Created(vec![*terminal]))
+                        .is_err()
+                {
+                    inventory_retry = Some(Instant::now() + retry_delay);
+                }
+            }
+            Some(WindowObservation::WorkspaceChanged(edge)) => {
+                if let (Some(sender), Some(watch)) = (model, workspace.as_mut()) {
+                    match watch.apply(client, sender, *edge) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            workspace = None;
+                            model_retry = Some(Instant::now() + retry_delay);
+                        }
+                        Err(error) => {
+                            return Err(observation_request_failure(client, workspace, error));
+                        }
+                    }
+                }
+            }
+            Some(WindowObservation::InventoryStale) => {
+                inventory_retry = Some(Instant::now() + retry_delay);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn observation_request_failure(
+    client: &mut ControlClient,
+    workspace: Option<WorkspaceObservation>,
+    error: ControlError,
+) -> ObserveFailure {
+    let pending_workspace = workspace.map(|watch| {
+        Box::new(WorkspaceCarry {
+            proof: client.proof().clone(),
+            watch,
+            edges: client.take_window_workspace_edges(),
+        })
+    });
+    ObserveFailure::Request {
+        error,
+        pending_workspace,
+    }
+}
+
+fn can_rebaseline(sender: &async_channel::Sender<InventoryObservation>) -> bool {
     sender
-        .send_blocking(ModelUpdate::ConnectedClosed { model, closed })
-        .map_err(|error| error.to_string())?;
-    loop {
+        .capacity()
+        .is_none_or(|capacity| sender.len() < capacity.div_ceil(2))
+}
+
+fn watch_inventory(
+    client: &mut ControlClient,
+    sender: &async_channel::Sender<InventoryObservation>,
+    budget: Option<Duration>,
+) -> Result<bool, ControlError> {
+    // A creation during the list is buffered, then follows the snapshot.
+    // A correlated refusal ends only this watch.
+    client.prepare_window_watch(WindowWatch::Inventory, WIRE_BACKLOG);
+    match client.watch_terminals().and_then(|()| {
+        // Creation edges received before the watch response precede the
+        // upcoming list. Drop them so they cannot override fresher rows.
+        client.prepare_window_watch(WindowWatch::Inventory, WIRE_BACKLOG);
+        match budget {
+            Some(budget) => client.list_for_window_watch(budget),
+            None => client.list(),
+        }
+    }) {
+        Ok(listed) => Ok(sender
+            .try_send(InventoryObservation::Snapshot(listed))
+            .is_ok()),
+        Err(error @ ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "daemon terminal inventory watch refused");
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+struct WorkspaceObservation {
+    mirror: Mirror,
+    identity: uuid::Uuid,
+    labelled: HashSet<crate::model::AgentId>,
+}
+
+impl WorkspaceObservation {
+    fn start(
+        client: &mut ControlClient,
+        sender: &async_channel::Sender<ModelUpdate>,
+    ) -> Result<Option<Self>, ControlError> {
+        // The daemon subscribes and reads in one request, leaving no gap
+        // between the snapshot and later edits.
+        client.prepare_window_watch(WindowWatch::Workspace, WIRE_BACKLOG);
+        let (model, closed) = match client.watch_workspace_state() {
+            Ok(state) => state,
+            Err(ControlError::Remote { message, .. }) => {
+                if message == crate::workspace_model::REGISTRY_UNAVAILABLE {
+                    let _ = sender.try_send(ModelUpdate::Unavailable(message.clone()));
+                }
+                tracing::debug!(%message, "daemon workspace watch refused");
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut watch = Self {
+            mirror: Mirror::for_model(&model),
+            identity: model.identity,
+            labelled: HashSet::new(),
+        };
+        if !watch.read_new_agent_labels(client, sender, &model.agents)?
+            || sender
+                .try_send(ModelUpdate::ConnectedClosed { model, closed })
+                .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(watch))
+    }
+
+    fn apply(
+        &mut self,
+        client: &mut ControlClient,
+        sender: &async_channel::Sender<ModelUpdate>,
+        edge: ModelEdge,
+    ) -> Result<bool, ControlError> {
+        if sender.is_closed() {
+            return Ok(false);
+        }
         let ModelEdge {
             sequence,
             edit,
             effects,
-        } = client
-            .next_workspace_model_edit()
-            .map_err(|error| error.to_string())?;
-        read_new_agent_labels(client, sender, identity, &effects.agents, &mut labelled)?;
-        let applied = mirror.apply(&edit, &effects);
+        } = edge;
+        if !self.read_new_agent_labels(client, sender, &effects.agents)? {
+            return Ok(false);
+        }
+        let applied = self.mirror.apply(&edit, &effects);
         let mut views = applied.changes;
         views.sequence = sequence;
         for scope in applied.unresolved {
-            let (view, read_sequence) = client
-                .read_workspace_view(scope.clone())
-                .map_err(|error| error.to_string())?;
-            let installed = mirror.install_at(scope, view, read_sequence);
+            let (view, read_sequence) = match client.read_workspace_view(scope.clone()) {
+                Ok(view) => view,
+                Err(error @ ControlError::Remote { .. }) => {
+                    tracing::debug!(%error, "daemon workspace scope read refused");
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
+            let installed = self.mirror.install_at(scope, view, read_sequence);
             views.observed.extend(installed.observed);
             views.views.extend(installed.views);
             views.removed.extend(installed.removed);
             views.absent.extend(installed.absent);
         }
-        sender
-            .send_blocking(ModelUpdate::Changed {
+        Ok(sender
+            .try_send(ModelUpdate::Changed {
                 sequence,
                 edit,
                 changes: EdgeChanges {
-                    identity: Some(identity),
+                    identity: Some(self.identity),
                     views,
                     effects,
                 },
             })
-            .map_err(|error| error.to_string())?;
+            .is_ok())
     }
-}
 
-/// Labels are immutable acceptance metadata. Read them once per new inventory,
-/// off the UI thread, rather than loading a hidden transcript or polling it.
-fn read_new_agent_labels(
-    client: &mut ControlClient,
-    sender: &async_channel::Sender<ModelUpdate>,
-    registry: uuid::Uuid,
-    agents: &[crate::agent_execution::Agent],
-    labelled: &mut HashSet<crate::model::AgentId>,
-) -> Result<(), String> {
-    if agents.iter().all(|agent| labelled.contains(&agent.id)) {
-        return Ok(());
+    /// Labels are immutable acceptance metadata. Read them once per new
+    /// inventory, without loading a hidden transcript or polling it.
+    fn read_new_agent_labels(
+        &mut self,
+        client: &mut ControlClient,
+        sender: &async_channel::Sender<ModelUpdate>,
+        agents: &[crate::agent_execution::Agent],
+    ) -> Result<bool, ControlError> {
+        if agents.iter().all(|agent| self.labelled.contains(&agent.id)) {
+            return Ok(true);
+        }
+        let (identity, labels) = match client.read_agent_labels() {
+            Ok(labels) => labels,
+            Err(error @ ControlError::Remote { .. }) => {
+                tracing::debug!(%error, "daemon workspace agent labels read refused");
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if identity != self.identity {
+            tracing::debug!("the workspace registry changed while reading agent labels");
+            return Ok(false);
+        }
+        self.labelled.extend(labels.iter().map(|(id, _)| *id));
+        Ok(sender.try_send(ModelUpdate::AgentLabels(labels)).is_ok())
     }
-    let (identity, labels) = client
-        .read_agent_labels()
-        .map_err(|error| error.to_string())?;
-    if identity != registry {
-        return Err("The workspace registry changed while reading agent labels".into());
-    }
-    labelled.extend(labels.iter().map(|(id, _)| *id));
-    sender
-        .send_blocking(ModelUpdate::AgentLabels(labels))
-        .map_err(|error| error.to_string())
 }
 
 /// Publishes this window's shared-model mutations.

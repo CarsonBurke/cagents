@@ -228,6 +228,10 @@ impl ControlClient {
             next_request_id: client.next_request_id,
             observed: VecDeque::new(),
             observed_model: VecDeque::new(),
+            #[cfg(feature = "ui")]
+            inventory_backlog: Default::default(),
+            #[cfg(feature = "ui")]
+            workspace_backlog: Default::default(),
             observed_notifications: VecDeque::new(),
             mobile_watch: None,
             mobile_changed: false,

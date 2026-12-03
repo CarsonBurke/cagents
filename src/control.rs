@@ -199,6 +199,9 @@ pub enum ControlError {
     TerminalListTimeout,
     #[error("the daemon returned a terminal list page that does not follow the previous one")]
     StalledListPage,
+    #[cfg(feature = "ui")]
+    #[error("the window could not keep up with workspace changes during a daemon request")]
+    WorkspaceObservationOverflow,
     #[error("the daemon returned mismatched terminal lineage")]
     InvalidTerminalLineage,
     #[error("the daemon returned an invalid page for the retired input queue")]
@@ -384,6 +387,50 @@ pub struct ModelEdge {
     pub effects: crate::workspace_model::delta::EditEffects,
 }
 
+#[cfg(feature = "ui")]
+#[derive(Clone, Copy)]
+pub enum WindowWatch {
+    Inventory,
+    Workspace,
+}
+
+/// One of the permanent inventory and workspace watches of a window.
+#[cfg(feature = "ui")]
+pub enum WindowObservation {
+    TerminalCreated(Box<TerminalDescriptor>),
+    WorkspaceChanged(Box<ModelEdge>),
+    InventoryStale,
+}
+
+/// Queues observations received before a correlated answer. Once overflowed,
+/// stop buffering this topic until the caller has been told to resnapshot.
+#[cfg(feature = "ui")]
+#[derive(Default)]
+struct ObservationBacklog {
+    limit: Option<usize>,
+    overflow: bool,
+}
+
+#[cfg(feature = "ui")]
+impl ObservationBacklog {
+    fn push<T>(&mut self, queue: &mut VecDeque<T>, item: T) {
+        if self.overflow {
+            return;
+        }
+        if self.limit.is_some_and(|limit| queue.len() >= limit) {
+            self.overflow = true;
+        } else {
+            queue.push_back(item);
+        }
+    }
+
+    fn reset<T>(&mut self, queue: &mut VecDeque<T>, limit: usize) {
+        queue.clear();
+        self.limit = Some(limit);
+        self.overflow = false;
+    }
+}
+
 /// The old provider's independently verified queue and the successor result.
 pub type PreparedChatResume = (
     Option<crate::chat::ExitedQueue>,
@@ -407,6 +454,10 @@ pub struct ControlClient {
     /// Shared-model edges that arrived while a correlated response was pending,
     /// buffered for the same reason `observed` buffers an inventory edge.
     observed_model: VecDeque<ModelEdge>,
+    #[cfg(feature = "ui")]
+    inventory_backlog: ObservationBacklog,
+    #[cfg(feature = "ui")]
+    workspace_backlog: ObservationBacklog,
     observed_notifications: VecDeque<crate::notifications::Update>,
     mobile_watch: Option<crate::terminal::ipc::MobileWatch>,
     mobile_changed: bool,
@@ -1244,6 +1295,96 @@ impl ControlClient {
                     });
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Take complete workspace frames already received before abandoning the
+    /// stream. The observer can apply them on its replacement with the same
+    /// daemon proof, including lifecycle effects a fresh snapshot omits.
+    #[cfg(feature = "ui")]
+    pub fn take_window_workspace_edges(&mut self) -> VecDeque<ModelEdge> {
+        std::mem::take(&mut self.observed_model)
+    }
+
+    /// Give a shared observation connection a shorter inventory budget. A
+    /// dedicated inventory connection uses the normal list budget.
+    #[cfg(feature = "ui")]
+    pub fn list_for_window_watch(
+        &mut self,
+        budget: Duration,
+    ) -> Result<Vec<TerminalDescriptor>, ControlError> {
+        self.list_until(Instant::now() + budget)
+    }
+
+    /// Bound the topic's pending edges while a correlated reply is in flight.
+    /// A new baseline replaces edges that were decoded before its request.
+    #[cfg(feature = "ui")]
+    pub fn prepare_window_watch(&mut self, topic: WindowWatch, limit: usize) {
+        match topic {
+            WindowWatch::Inventory => self.inventory_backlog.reset(&mut self.observed, limit),
+            WindowWatch::Workspace => self
+                .workspace_backlog
+                .reset(&mut self.observed_model, limit),
+        }
+    }
+
+    /// Wait for either window observation, including edges that interrupted a
+    /// correlated reply. An idle timeout happens before reading any frame, so
+    /// the caller can retry a refused watch or check whether the window closed.
+    #[cfg(feature = "ui")]
+    pub fn next_window_observation(
+        &mut self,
+        until: Instant,
+    ) -> Result<Option<WindowObservation>, ControlError> {
+        loop {
+            if std::mem::take(&mut self.inventory_backlog.overflow) {
+                self.observed.clear();
+                return Ok(Some(WindowObservation::InventoryStale));
+            }
+            if let Some(terminal) = self.observed.pop_front() {
+                return Ok(Some(WindowObservation::TerminalCreated(Box::new(terminal))));
+            }
+            if let Some(edge) = self.observed_model.pop_front() {
+                return Ok(Some(WindowObservation::WorkspaceChanged(Box::new(edge))));
+            }
+            if !crate::descriptor::wait_for_activity(self.stream.as_fd(), libc::POLLIN, Some(until))
+                .map_err(ControlError::Configure)?
+            {
+                return Ok(None);
+            }
+
+            // Once a frame starts, finish reading it under the normal I/O
+            // budget. Abandoning a partial frame means abandoning the socket.
+            let timeout = io_timeout();
+            let envelope = self.read_envelope_before(Some(Instant::now() + timeout), Some(timeout));
+            self.restore_read_timeout()?;
+            let envelope = envelope?;
+            self.validate_pinned_envelope(&envelope)?;
+            if envelope.request_id.is_some() {
+                return Err(ControlError::UnexpectedMessage {
+                    expected: "a window observation",
+                    actual: message_name(&envelope.message),
+                });
+            }
+            match self.absorb(envelope.message) {
+                None => {}
+                Some(ServerMessage::HostShuttingDown) => {
+                    return Err(ControlError::ConnectionClosed);
+                }
+                Some(ServerMessage::Error(error)) => {
+                    return Err(ControlError::ConnectionRejected {
+                        code: error.code,
+                        message: error.message,
+                        retryable: error.retryable,
+                    });
+                }
+                Some(message) => {
+                    return Err(ControlError::UnexpectedMessage {
+                        expected: "a window observation",
+                        actual: message_name(&message),
+                    });
+                }
             }
         }
     }
@@ -2897,6 +3038,12 @@ impl ControlClient {
                 }
                 Some(_) => return response_from_message(envelope.message),
                 None => match self.absorb(envelope.message) {
+                    #[cfg(feature = "ui")]
+                    None if self.workspace_backlog.overflow => {
+                        // Workspace edges carry actions a snapshot cannot
+                        // reconstruct. Take the hard connection-failure path.
+                        return Err(ControlError::WorkspaceObservationOverflow);
+                    }
                     None => {}
                     Some(message)
                         if streaming_terminal.is_some_and(|id| message_targets(&message, id)) => {}
@@ -2932,17 +3079,26 @@ impl ControlClient {
             ServerMessage::MobileChanged { topic } if Some(topic) == self.mobile_watch => {
                 self.mobile_changed = true;
             }
-            ServerMessage::TerminalCreated { terminal } => self.observed.push_back(terminal),
+            ServerMessage::TerminalCreated { terminal } => {
+                #[cfg(feature = "ui")]
+                self.inventory_backlog.push(&mut self.observed, terminal);
+                #[cfg(not(feature = "ui"))]
+                self.observed.push_back(terminal);
+            }
             ServerMessage::WorkspaceModelEdited {
                 sequence,
                 edit,
                 effects,
             } => {
-                self.observed_model.push_back(ModelEdge {
+                let edge = ModelEdge {
                     sequence,
                     edit,
                     effects,
-                });
+                };
+                #[cfg(feature = "ui")]
+                self.workspace_backlog.push(&mut self.observed_model, edge);
+                #[cfg(not(feature = "ui"))]
+                self.observed_model.push_back(edge);
             }
             ServerMessage::NotificationsChanged => {
                 if !self
