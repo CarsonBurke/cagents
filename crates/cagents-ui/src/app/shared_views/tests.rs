@@ -1655,6 +1655,9 @@ fn channel_move_rejects_other_projects_and_reports_host_refusal_without_rehoming
 #[test]
 fn refused_optimistic_transfer_restores_membership_without_erasing_other_intentions() {
     let (mut app, source, destination, pane) = channel_move_fixture();
+    drop(app.reconcile_shared_views());
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 2);
+    let views_revision = app.workspace_model.views_revision();
     let refused = uuid::Uuid::new_v4();
     let rename = uuid::Uuid::new_v4();
     let mut renamed = pane.clone();
@@ -1693,6 +1696,9 @@ fn refused_optimistic_transfer_restores_membership_without_erasing_other_intenti
             error: "destination was removed".into(),
         },
     ));
+    // The optimistic transfer and refusal reproject while the canonical
+    // rows stay warm. The pending ownership changes on each pass.
+    assert_eq!(app.workspace_model.views_revision(), views_revision);
     assert_eq!(app.shared_views.pending.len(), 1);
     assert_eq!(app.shared_views.pending[0].0, rename);
     assert!(
@@ -2388,6 +2394,95 @@ fn a_same_sequence_view_update_invalidates_settled_publication() {
         ModelEdit::ChangeView { change: Change::Update { pane: updated, .. }, .. }
             if updated.id == pane.id && updated.pending_terminal_start
     ));
+}
+
+#[test]
+fn a_peer_reorder_projects_live_until_the_next_complete_edge() {
+    use crate::app::workspace_model_sync::EdgeChanges;
+
+    let (mut app, channel, other, first) = fixture();
+    let mut second = first.clone();
+    second.id = CardId::new();
+    let CardKind::Browser(browser) = &mut second.kind else {
+        unreachable!("the fixture supplies a browser pane");
+    };
+    browser.id = BrowserId::new();
+
+    let scope = Scope::Channel(channel);
+    let mut view = View::empty(scope.clone());
+    view.panes = vec![first.clone(), second.clone()];
+    app.workspace_model.views = vec![View::empty(other), view];
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+
+    let repository = Path::new("/repo/.git");
+    drop(app.reconcile_shared_views_for_repository(repository, &HashSet::new()));
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 0);
+    drop(app.reconcile_shared_views());
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 0);
+    drop(app.reconcile_shared_views());
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 2);
+    let focus = app.workspace.focused();
+    assert!(focus.is_some());
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [first.id, second.id]
+    );
+
+    let before = app.workspace_model.clone();
+    let mut after = before.clone();
+    let change = Change::Move {
+        id: first.id,
+        before: None,
+    };
+    assert!(after.views[1].apply(&change).unwrap());
+    let affected = std::slice::from_ref(&scope);
+    advance_views(&mut after, affected);
+    let edit = ModelEdit::ChangeView {
+        scope: scope.clone(),
+        expected_revision: before.views[1].revision,
+        operation: uuid::Uuid::new_v4(),
+        change,
+    };
+    drop(app.update(Message::WorkspaceModelObserved(observe_views(
+        &before,
+        &after,
+        edit,
+        view_effects(&before, &after, affected),
+    ))));
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 0);
+    assert_eq!(app.workspace.focused(), focus);
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [second.id, first.id]
+    );
+
+    drop(app.reconcile_shared_views_for_repository(repository, &HashSet::new()));
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 0);
+
+    let mut agent = crate::agent_execution::Agent::fixture_placed_in(channel);
+    agent.spec.target.repository = repository.to_owned();
+    let identity = app.workspace_model.identity;
+    let sequence = app.workspace_model.sequence + 1;
+    drop(
+        app.update(Message::WorkspaceModelObserved(ModelUpdate::Changed {
+            sequence,
+            edit: ModelEdit::AgentsChanged,
+            changes: EdgeChanges {
+                identity: Some(identity),
+                effects: EditEffects {
+                    agents: vec![agent],
+                    ..EditEffects::default()
+                },
+                ..EdgeChanges::default()
+            },
+        })),
+    );
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 2);
+    assert_eq!(app.workspace.focused(), focus);
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [second.id, first.id]
+    );
 }
 
 #[test]
@@ -10652,9 +10747,9 @@ fn a_worktree_strip_lists_its_cards_in_workspace_order_without_walking_history()
     app.index_cards();
     let mut local_worktrees = CardWorktrees::default();
     for card in cards.iter().rev() {
-        local_worktrees.insert(card.id, path.clone());
+        local_worktrees.insert(card.id, &path);
     }
-    local_worktrees.insert(cards[7].id, PathBuf::from("/repo/other"));
+    local_worktrees.insert(cards[7].id, Path::new("/repo/other"));
 
     let walked = app
         .durable

@@ -1,6 +1,7 @@
 //! A client projection of daemon-owned scope views. Pending local intentions
 //! are layered over snapshots until acknowledged; snapshots never erase them.
 mod discovery;
+mod projection_view_facts;
 pub(super) mod seed_refusal;
 mod settled_publication;
 mod settlement;
@@ -156,9 +157,18 @@ fn projection_resource(kind: &CardKind) -> Option<ProjectionResource> {
 struct CardWorktrees {
     paths: HashMap<CardId, PathBuf>,
     cards: HashMap<PathBuf, HashSet<CardId>>,
+    /// During a warm projection, changes when a path gains its first card or loses its last.
+    occupancy_revision: Option<usize>,
 }
 
 impl CardWorktrees {
+    fn new(track_occupancy: bool) -> Self {
+        Self {
+            occupancy_revision: track_occupancy.then_some(0),
+            ..Self::default()
+        }
+    }
+
     fn holds(&self, path: &Path) -> bool {
         self.cards.contains_key(path)
     }
@@ -168,9 +178,19 @@ impl CardWorktrees {
         self.cards.get(path).into_iter().flatten().copied()
     }
 
-    fn insert(&mut self, card: CardId, path: PathBuf) {
+    fn insert(&mut self, card: CardId, path: &Path) {
+        if self.occupancy_revision.is_some()
+            && self.paths.get(&card).is_some_and(|held| held == path)
+        {
+            return;
+        }
         self.remove(card);
+        let path = path.to_owned();
+        let occupied = self.cards.len();
         self.cards.entry(path.clone()).or_default().insert(card);
+        if let Some(revision) = &mut self.occupancy_revision {
+            *revision += usize::from(self.cards.len() != occupied);
+        }
         self.paths.insert(card, path);
     }
 
@@ -182,6 +202,9 @@ impl CardWorktrees {
             cards.remove(&card);
             if cards.is_empty() {
                 self.cards.remove(&path);
+                if let Some(revision) = &mut self.occupancy_revision {
+                    *revision += 1;
+                }
             }
         }
     }
@@ -491,6 +514,7 @@ pub(super) struct State {
     discovery: discovery::ViewDiscovery,
     /// Where each scope's view is in the model, kept between publications.
     view_index: view_index::ViewIndex,
+    projection_view_facts: projection_view_facts::ProjectionViewFacts,
     settled_publication: Option<settled_publication::Inputs>,
 }
 
@@ -704,6 +728,7 @@ impl State {
             restoration_requests,
             discovery: _,
             view_index: _,
+            projection_view_facts: _,
             settled_publication: _,
         } = self;
         Self {
@@ -3717,6 +3742,14 @@ impl Cagents {
         // to startup even if the gate already reported incomplete recovery.
         // Capture before optimistic edits or alias projection add local panes.
         // A selected pass changed only its scopes; the rest were seen before.
+        // Keep the first complete pass for a changed view revision live. A
+        // later complete pass at that revision can warm the canonical rows.
+        let canonical_rows = (matches!(projection, ViewProjection::All)
+            && self
+                .shared_views
+                .projection_view_facts
+                .observe_revision(self.workspace_model.views_revision()))
+        .then(|| self.workspace_model.views.len());
         let mut views = match projection {
             ViewProjection::All | ViewProjection::Structural(_) => {
                 self.workspace_model.views.clone()
@@ -3846,7 +3879,7 @@ impl Cagents {
                 &unindexed
             }
         };
-        let mut local_worktrees = CardWorktrees::default();
+        let mut local_worktrees = CardWorktrees::new(canonical_rows.is_some());
         if !presentation {
             for card in self
                 .durable
@@ -3855,7 +3888,7 @@ impl Cagents {
                 .filter(|card| card.existence.is_open())
             {
                 if let Some(path) = self.unchanneled_card_worktree_indexed(card, roots) {
-                    local_worktrees.insert(card.id, path.to_owned());
+                    local_worktrees.insert(card.id, path);
                 }
             }
         }
@@ -3863,15 +3896,27 @@ impl Cagents {
         // Whether the registry lists a pane, read once for every pane this
         // pass projects rather than by a walk of every view for each.
         let listed = self.registry_listed_panes();
+        // A full overlay leaves existing views in canonical order. A pending
+        // transfer can append a scope, which uses the live checks.
+        let mut facts = canonical_rows.map(|count| {
+            let mut facts = std::mem::take(&mut self.shared_views.projection_view_facts);
+            facts.begin(count, &self.shared_views.initialized, &local_worktrees);
+            facts
+        });
         let mut projected_scopes = Vec::new();
-        for view in views {
+        for (view_index, view) in views.into_iter().enumerate() {
             if selected.is_some_and(|selected| !selected.contains(&view.scope)) {
                 continue;
             }
             if self.shared_views.blocked.contains(&view.scope) {
                 continue;
             }
-            if !self.shared_views.initialized.contains(&view.scope)
+            let initialized = &self.shared_views.initialized;
+            let initialized = match &mut facts {
+                Some(facts) => facts.initialized(view_index, &view.scope, initialized),
+                None => initialized.contains(&view.scope),
+            };
+            if !initialized
                 || self.shared_views.seeding.contains(&view.scope)
                 || self.shared_views.seed_failures.contains_key(&view.scope)
             {
@@ -3879,9 +3924,18 @@ impl Cagents {
             }
             let current = match &view.scope {
                 Scope::Channel(_) => self.local_view_cards(&view.scope),
-                // Most views are historical: no card resolves to them at all.
-                Scope::Worktree { path, .. } if !local_worktrees.holds(path) => Vec::new(),
-                Scope::Worktree { path, .. } => self.worktree_strip_cards(&local_worktrees, path),
+                Scope::Worktree { path, .. } => {
+                    let occupied = match &mut facts {
+                        Some(facts) => facts.occupied(view_index, path, &local_worktrees),
+                        None => local_worktrees.holds(path),
+                    };
+                    // Most views are historical: no card resolves to them.
+                    if occupied {
+                        self.worktree_strip_cards(&local_worktrees, path)
+                    } else {
+                        Vec::new()
+                    }
+                }
             };
             #[cfg(test)]
             self.shared_views
@@ -3909,13 +3963,16 @@ impl Cagents {
                         .card_state(pane.id)
                         .and_then(|card| self.unchanneled_card_worktree_indexed(card, roots))
                     {
-                        local_worktrees.insert(pane.id, path.to_owned());
+                        local_worktrees.insert(pane.id, path);
                     } else {
                         local_worktrees.remove(pane.id);
                     }
                 }
             }
             projected_scopes.push(view.scope);
+        }
+        if let Some(facts) = facts {
+            self.shared_views.projection_view_facts = facts;
         }
         if !presentation {
             phase.mark("shared_project");
