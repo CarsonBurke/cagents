@@ -1760,9 +1760,17 @@ fn notification_early_completion_buffer_is_bounded_and_replay_replaces_in_place(
     let mut full = frame("same-old-turn");
     let turn = &mut full["params"]["turn"];
     let text = "\"café\"\n";
-    turn["items"] = json!([{"id":"answer","type":"agentMessage","text":text}]);
+    // Keep each item within its own limit while filling the turn budget.
+    turn["items"] = json!([
+        {"id":"first","type":"agentMessage","text":text},
+        {"id":"second","type":"agentMessage","text":text},
+        {"id":"third","type":"agentMessage","text":text},
+    ]);
     let padding = crate::agent_execution::MAX_RESULT_BYTES - turn.to_string().len();
-    turn["items"][0]["text"] = json!(format!("{text}{}", "x".repeat(padding)));
+    for (index, item) in turn["items"].as_array_mut().unwrap().iter_mut().enumerate() {
+        let bytes = padding / 3 + usize::from(index < padding % 3);
+        item["text"] = json!(format!("{text}{}", "x".repeat(bytes)));
+    }
     adapter.receive(full.clone()).unwrap();
     let early = adapter
         .pending
