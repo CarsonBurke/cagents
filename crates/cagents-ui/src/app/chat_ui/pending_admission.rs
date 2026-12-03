@@ -804,6 +804,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restoring_native_selection_preserves_both_line_breaks_inside_it() {
+        let mut original = text_editor::Content::new();
+        for piece in ["a", "\r", "\n", "z"] {
+            original.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                Arc::new(piece.to_owned()),
+            )));
+        }
+        let cursor = text_editor::Cursor {
+            position: text_editor::Position { line: 2, column: 0 },
+            selection: Some(text_editor::Position { line: 0, column: 1 }),
+        };
+        attachment_draft::move_to(&mut original, cursor);
+        assert_eq!(original.selection().as_deref(), Some("\n\n"));
+
+        let original_text = editor_text(&original);
+        let offsets = DraftOffsets::from_editor(&original, &original_text).unwrap();
+        let mut rebuilt = text_editor::Content::with_text(original_text.text());
+        let rebuilt_text = editor_text(&rebuilt);
+        assert!(offsets.cursor(&rebuilt_text).is_some());
+        offsets.restore(&mut rebuilt, &rebuilt_text);
+        assert_eq!(rebuilt.cursor(), cursor);
+        assert_eq!(rebuilt.selection(), original.selection());
+        assert_eq!(editor_text(&rebuilt).text(), original_text.text());
+    }
+
+    #[test]
     fn restoring_one_native_line_break_keeps_both_selection_endpoints() {
         let draft = "a\n\r\nz";
         let mut composer = text_editor::Content::with_text(draft);
