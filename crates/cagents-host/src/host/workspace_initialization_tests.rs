@@ -49,6 +49,10 @@ fn initialize_workspace(first: bool) {
     let host: SharedHost = Arc::new(state::HostLock::new(HostState::new(proof)));
     let initialize =
         || initialize_serving_host(&host, &paths, first, true, false, Default::default());
+    let read_snapshot = || {
+        model::Registry::read_reopening_workspace(model::Registry::subscriber_snapshot_in_snapshot)
+            .unwrap()
+    };
     let data = crate::instance::project_dirs().unwrap();
     let ledger_path = data.data_dir().join("chat-deliveries.sqlite3");
 
@@ -85,7 +89,7 @@ fn initialize_workspace(first: bool) {
                     repository: checkout.repository.clone(),
                     path: checkout.linked.clone(),
                 },
-                panes: vec![pane],
+                panes: vec![pane.clone()],
                 closed: vec![],
             })
             .unwrap();
@@ -116,7 +120,7 @@ fn initialize_workspace(first: bool) {
             Some(current_schema)
         );
         assert!(ledger_path.is_file());
-        let model = model::Registry::read_reopening_workspace(model::Registry::model).unwrap();
+        let (model, _) = read_snapshot();
         assert_eq!(model.channels.len(), 1);
         assert_eq!(model.channels[0].checkout.as_ref(), Some(&checkout.linked));
         let view = model
@@ -124,7 +128,7 @@ fn initialize_workspace(first: bool) {
             .iter()
             .find(|view| view.scope == Scope::Channel(model.channels[0].id))
             .unwrap();
-        assert_eq!(view.panes.len(), 1);
+        assert_eq!(view.panes, [pane]);
         // Clear the fixture fault after inspecting the failed owner's writes.
         db.execute(
             "INSERT INTO mailbox_key(key, secret) VALUES (0, randomblob(32))",
@@ -134,10 +138,10 @@ fn initialize_workspace(first: bool) {
         return;
     }
 
-    let before = model::Registry::read_reopening_workspace(model::Registry::model).unwrap();
+    let before = read_snapshot();
     let (_notifications, _activity, durable) = initialize().unwrap();
     assert!(durable);
     let writer = host.lock().unwrap().workspace_registry.clone().unwrap();
-    let after = writer.lock().unwrap().model().unwrap();
+    let after = writer.lock().unwrap().subscriber_snapshot().unwrap();
     assert_eq!(after, before);
 }
