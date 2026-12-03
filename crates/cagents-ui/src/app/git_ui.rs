@@ -1076,6 +1076,9 @@ impl Cagents {
                 });
                 self.refresh_ui
                     .finished(project, availability.refresh_succeeded());
+                if matches!(availability, GitHubAvailability::Ready { .. }) {
+                    self.refresh_ui.listed(project);
+                }
                 if let GitHubAvailability::Ready {
                     repository_key,
                     pull_requests,

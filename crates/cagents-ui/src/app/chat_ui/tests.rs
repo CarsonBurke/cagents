@@ -10952,17 +10952,22 @@ fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
 
     // Once the inspector is closed nothing keeps its list current, so a
     // pull request only it named keeps its title but no longer claims a
-    // state; what a project lists is still kept current by its poll.
+    // state, unless it merged, which is final; what a project lists is still
+    // kept current by its poll.
     assert!(app.inspector_watches(conversation));
     drop(app.set_pane_inspector_open(card, false));
     app.settle_pane_inspectors();
     drop(app.update(Message::ChatUi(Action::Tick)));
     assert!(!app.inspector_watches(conversation));
-    assert_eq!(label(&app, 21).glyph, None);
-    assert!(label(&app, 21).text.len() > "#21".len(), "keeps its title");
+    assert_eq!(
+        label(&app, 21).glyph,
+        Some(crate::sidebar::WorktreePullRequestState::Merged)
+    );
+    assert_eq!(label(&app, 22).glyph, None);
+    assert!(label(&app, 22).text.len() > "#22".len(), "keeps its title");
     assert!(
-        label(&app, 21)
-            .tip("https://github.com/acme/widgets/pull/21")
+        label(&app, 22)
+            .tip("https://github.com/acme/widgets/pull/22")
             .contains("State unknown")
     );
     assert_eq!(
@@ -11183,7 +11188,7 @@ impl PullRequestSurfaces {
             self.app
                 .pull_request_inspector
                 .conversation_list(runtime.session.id)
-                .and_then(|(_, list)| list.pull_requests[0].pull_request.as_ref().map(of_row)),
+                .and_then(|list| list.pull_requests[0].pull_request.as_ref().map(of_row)),
             self.app
                 .work_ui
                 .board()
@@ -11229,6 +11234,65 @@ fn every_surface_shows_the_newest_read_of_a_pull_request_whoever_made_it() {
         window.shown(),
         [Some(Open); 4],
         "an older read arrives last"
+    );
+}
+
+#[test]
+fn a_link_drops_a_state_its_polls_stopped_confirming() {
+    use crate::sidebar::WorktreePullRequestState::{Merged, Open};
+    const HOUR: u64 = 60 * 60 * 1000;
+    for (state, shown, kept) in [("OPEN", Open, None), ("MERGED", Merged, Some(Merged))] {
+        let mut window = PullRequestSurfaces::new();
+        window.poll(state, 1, pull_request_read("me", 1_000));
+        assert_eq!(window.shown()[0], Some(shown));
+        assert!(window.app.refresh_ui.labels_lapse_at.is_some());
+        // The polls since failed or never ran, and nothing else read it.
+        let project = window.project;
+        window
+            .app
+            .refresh_ui
+            .set_listed(project, unix_ms().saturating_sub(HOUR));
+        assert_eq!(window.shown()[0], kept);
+        // A poll that answers, with nothing new, confirms it again.
+        window.poll(state, 1, pull_request_read("me", 1_000));
+        assert_eq!(window.shown()[0], Some(shown));
+    }
+}
+
+#[test]
+fn a_link_drops_a_state_only_an_old_daemon_read_gives() {
+    let mut window = PullRequestSurfaces::new();
+    let now = unix_ms();
+    window.revision += 1;
+    let mut list = pull_request_links::fixture::fixture_list();
+    list.pull_requests.retain(|row| row.number == 20);
+    list.pull_requests[0].observed_at_unix_ms = Some(now - 60 * 60 * 1000);
+    let mut deliver = |list: &crate::work::ConversationPullRequests| {
+        drop(window.app.update(Message::PullRequestUi(
+            crate::app::pull_request_ui::Action::Conversation(
+                crate::app::pull_request_ui::ConversationWatch::Listed {
+                    conversation: chat_runtime(&window.app, window.card).session.id,
+                    revision: window.revision,
+                    list: Arc::new(list.clone()),
+                    first: false,
+                },
+            ),
+        )));
+        window.revision += 1;
+        let key = crate::github_identity::PullRequestKey::from_url(
+            "https://github.com/acme/widgets/pull/20",
+        )
+        .unwrap();
+        chat_runtime(&window.app, window.card)
+            .pull_request_labels
+            .label(&key)
+            .glyph
+    };
+    assert_eq!(deliver(&list), None);
+    list.pull_requests[0].observed_at_unix_ms = Some(now);
+    assert_eq!(
+        deliver(&list),
+        Some(crate::sidebar::WorktreePullRequestState::Open)
     );
 }
 

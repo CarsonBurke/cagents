@@ -3551,6 +3551,8 @@ fn background_poll(message: &Message) -> bool {
             // Starts a background read of the Changes panel and nothing
             // else; the read's answer is projected when it lands.
             | Message::RefreshUi(refresh_ui::Action::SourceReload(_))
+            // Relabels chats' links, which every update ends by doing.
+            | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
     )
 }
 
@@ -22644,6 +22646,11 @@ fn unix_millis() -> i64 {
         .as_millis()
         .try_into()
         .unwrap_or(i64::MAX)
+}
+
+/// [`unix_millis`] as the daemon and GitHub reads date themselves.
+fn unix_ms() -> u64 {
+    u64::try_from(unix_millis()).unwrap_or(0)
 }
 
 /// Whether two absolute paths name the same file. A repository descriptor

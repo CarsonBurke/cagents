@@ -13,10 +13,14 @@
 //! polls keep current, and, for the conversation the inspector shows, the
 //! daemon's list of the pull requests it names (see
 //! [`crate::work::ConversationPullRequests`]). A link to a pull request
-//! neither holds reads as its reference alone, without a state glyph. Once
-//! the inspector stops watching a conversation nothing keeps its list
-//! current, so a pull request only that list names keeps its title but shows
-//! no state, rather than one that may since have changed.
+//! neither holds reads as its reference alone, without a state glyph.
+//!
+//! A title rarely changes, but a state does, so a link shows one only while
+//! something keeps it current: a project's poll, or the inspector's list while
+//! it watches the conversation, that read it recently enough (see
+//! [`holds_until`]). A poll or a daemon that fails, pauses or goes away stops
+//! confirming it, and the link then keeps its title without a glyph rather
+//! than show a state that may since have changed. Merged is final.
 //!
 //! An agent also names pull requests by number, as `#20` or
 //! `acme/tools#20`, the way GitHub's own text does. Such a reference, a whole
@@ -80,6 +84,26 @@ const NO_BREAK: char = '\u{a0}';
 /// `acme/tools` or a hyphen in a title, without taking any room.
 pub(crate) const WORD_JOINER: char = '\u{2060}';
 
+/// How long after it was last read an open pull request's state still shows.
+/// Longer than the slowest healthy reader waits: fifteen minutes before the
+/// daemon looks again at another author's pull request on a checked-out branch,
+/// ten for an idle project or a pull request only mentioned.
+const OPEN_HOLDS_FOR_MS: u64 = 20 * 60 * 1000;
+/// As above for a closed one, which rarely reopens and which the daemon asks
+/// about every half hour.
+const CLOSED_HOLDS_FOR_MS: u64 = 60 * 60 * 1000;
+
+/// Until when `state`, last read at `read_at`, is shown as a pull request's.
+/// A read no one dated confirms nothing.
+fn holds_until(state: WorktreePullRequestState, read_at: Option<u64>) -> u64 {
+    let holds_for = match state {
+        WorktreePullRequestState::Merged => return u64::MAX,
+        WorktreePullRequestState::Closed => CLOSED_HOLDS_FOR_MS,
+        WorktreePullRequestState::Open | WorktreePullRequestState::Draft => OPEN_HOLDS_FOR_MS,
+    };
+    read_at.map_or(0, |at| at.saturating_add(holds_for))
+}
+
 /// What a link's leading glyph says about its pull request: its state, as
 /// every list shows one, or `None` while GitHub has not said or could not be
 /// asked.
@@ -121,9 +145,8 @@ pub struct Labels {
     /// holds pull requests no project lists.
     conversation: Arc<Facts>,
     /// Whether the inspector still watches the conversation. Once it stops,
-    /// nothing keeps its list current: a title rarely changes, but a state
-    /// does, so a pull request only that list holds keeps its title and
-    /// shows its state as unknown.
+    /// nothing keeps its list current, so of what only that list says, only
+    /// a merge still shows.
     watched: bool,
     /// The repositories in which the inspector's list says the conversation
     /// named each number, as its tool calls and their output did with
@@ -435,8 +458,9 @@ struct Known<'a> {
 pub(crate) struct Facts(HashMap<Id, Fact>);
 
 impl Facts {
-    /// What a conversation's list from the daemon says of its pull requests.
-    pub(crate) fn of_conversation(list: &ConversationPullRequests) -> Self {
+    /// What a conversation's list from the daemon says of its pull requests
+    /// at `now`.
+    pub(crate) fn of_conversation(list: &ConversationPullRequests, now: u64) -> Self {
         Self(
             list.pull_requests
                 .iter()
@@ -449,7 +473,8 @@ impl Facts {
                         },
                         Fact {
                             title: displayable(&pull_request.title),
-                            glyph: Some(WorktreePullRequestState::from_work(pull_request)),
+                            glyph: listed_state(row)
+                                .and_then(|(state, until)| (until > now).then_some(state)),
                             address: Arc::from(pull_request.url.as_str()),
                         },
                     ))
@@ -458,8 +483,9 @@ impl Facts {
         )
     }
 
-    /// What a project lists, each pull request by its address.
-    fn of_project(project: &SidebarProject) -> Self {
+    /// What a project lists, each pull request by its address, with the
+    /// states that still hold.
+    fn of_project(project: &SidebarProject, holds: Holds) -> Self {
         Self(
             project
                 .display_pull_requests()
@@ -470,7 +496,7 @@ impl Facts {
                         Id::of(&key),
                         Fact {
                             title: displayable(&row.title),
-                            glyph: row.state,
+                            glyph: row.state.filter(|state| holds.shows(*state)),
                             address: Arc::from(row.url.as_str()),
                         },
                     ))
@@ -481,6 +507,42 @@ impl Facts {
 
     fn get(&self, id: &Id) -> Option<&Fact> {
         self.0.get(id)
+    }
+}
+
+/// The state a conversation's list gives a pull request, and until when.
+fn listed_state(
+    row: &crate::work::ConversationPullRequest,
+) -> Option<(WorktreePullRequestState, u64)> {
+    let pull_request = row.pull_request.as_ref()?;
+    let state = WorktreePullRequestState::from_work(pull_request);
+    // A listing GitHub says is unchanged is confirmed later than it was read.
+    let read_at = (pull_request.read.map(|read| read.at_unix_ms)).max(row.observed_at_unix_ms);
+    Some((state, holds_until(state, read_at)))
+}
+
+/// Which of a project's states still hold, all read by one poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Holds {
+    open: bool,
+    closed: bool,
+}
+
+impl Holds {
+    fn at(now: u64, polled_at: Option<u64>) -> Self {
+        let holds = |state| holds_until(state, polled_at) > now;
+        Self {
+            open: holds(WorktreePullRequestState::Open),
+            closed: holds(WorktreePullRequestState::Closed),
+        }
+    }
+
+    fn shows(self, state: WorktreePullRequestState) -> bool {
+        match state {
+            WorktreePullRequestState::Merged => true,
+            WorktreePullRequestState::Closed => self.closed,
+            WorktreePullRequestState::Open | WorktreePullRequestState::Draft => self.open,
+        }
     }
 }
 
@@ -496,6 +558,8 @@ pub struct Board {
     /// Each project's repository, in the same order, as the labels last read.
     repositories: Vec<(ProjectId, Option<Repository>)>,
     generation: u64,
+    /// When time alone next changes what the index says.
+    lapses_at: Option<u64>,
 }
 
 /// What one project lists, and what it was built from.
@@ -505,20 +569,38 @@ struct Listed {
     revision: u64,
     key: Option<GitHubRepoKey>,
     repository: Option<Repository>,
+    holds: Holds,
     facts: Arc<Facts>,
 }
 
 impl Board {
     /// Rebuilds the part of the index for each project whose pull requests or
-    /// repository changed since it was built, and reports whether anything
-    /// the index says did.
+    /// repository changed since it was built, or whose states no longer hold
+    /// at `now` given when its poll last succeeded, and reports whether
+    /// anything the index says did.
     pub fn refresh<'a>(
         &mut self,
         projects: &[SidebarProject],
         repository: impl Fn(ProjectId) -> Option<&'a GitHubRepoKey>,
+        polled_at: impl Fn(ProjectId) -> Option<u64>,
+        now: u64,
     ) -> bool {
+        let holds = |project| Holds::at(now, polled_at(project));
+        self.lapses_at = projects
+            .iter()
+            .filter_map(|project| polled_at(project.id))
+            .flat_map(|at| {
+                [
+                    WorktreePullRequestState::Open,
+                    WorktreePullRequestState::Closed,
+                ]
+                .map(|state| holds_until(state, Some(at)))
+            })
+            .filter(|&until| until > now)
+            .min();
         let current = |listed: &Listed, project: &SidebarProject| {
             listed.project == project.id
+                && listed.holds == holds(project.id)
                 && listed.revision == project.pull_requests_revision()
                 && listed.key.as_ref() == repository(project.id)
         };
@@ -543,12 +625,14 @@ impl Board {
                     old => old,
                 };
                 let key = repository(project.id).cloned();
-                let facts = Facts::of_project(project);
+                let holds = holds(project.id);
+                let facts = Facts::of_project(project, holds);
                 Listed {
                     project: project.id,
                     revision: project.pull_requests_revision(),
                     repository: key.as_ref().map(Repository::of),
                     key,
+                    holds,
                     facts: match old {
                         Some(old) if *old.facts == facts => old.facts,
                         _ => Arc::new(facts),
@@ -589,6 +673,12 @@ impl Board {
         self.generation
     }
 
+    /// When time alone next changes what the index says, as of the last
+    /// refresh.
+    pub fn lapses_at(&self) -> Option<u64> {
+        self.lapses_at
+    }
+
     /// The labels for a chat in `project`, with what the inspector listed for
     /// its conversation, whose states hold only while `watched`.
     pub fn labels(
@@ -617,18 +707,18 @@ impl Board {
     }
 }
 
-/// What the inspector last listed for one chat's conversation, kept in
-/// revision order. It stays when the inspector moves to another conversation:
+/// What the inspector last listed for one chat's conversation. It stays when the inspector moves to another conversation:
 /// it is what was last true, as the inspector keeps a list it lost.
 #[derive(Debug, Default)]
 pub struct Inspected {
     /// The conversation the list is of.
     conversation: Option<crate::model::TerminalId>,
-    revision: u64,
     /// The list taken, so taking it again costs nothing.
     list: Option<Arc<ConversationPullRequests>>,
     repository: Option<Repository>,
     facts: Arc<Facts>,
+    /// When time alone next changes `facts`.
+    lapses_at: Option<u64>,
     numbered: Arc<Numbered>,
 }
 
@@ -638,16 +728,14 @@ impl Inspected {
         self.conversation
     }
 
-    /// Takes `conversation`'s list unless it is older than the one taken, and
-    /// reports whether what it says of the links changed. A first list after
-    /// a reconnect starts the daemon's count afresh, and one of another
-    /// conversation replaces whatever was taken.
+    /// Takes the list the inspector holds for `conversation`, which keeps
+    /// their order, and reports whether what it says of the links changed.
+    /// One of another conversation replaces whatever was taken.
     pub fn accept(
         &mut self,
         conversation: crate::model::TerminalId,
-        revision: u64,
-        first: bool,
         list: &Arc<ConversationPullRequests>,
+        now: u64,
     ) -> bool {
         let another = self.conversation != Some(conversation);
         if another {
@@ -655,18 +743,17 @@ impl Inspected {
                 conversation: Some(conversation),
                 ..Self::default()
             };
-        } else if (!first && revision <= self.revision)
-            || self
-                .list
-                .as_ref()
-                .is_some_and(|taken| Arc::ptr_eq(taken, list))
+        } else if self
+            .list
+            .as_ref()
+            .is_some_and(|taken| Arc::ptr_eq(taken, list))
         {
             return false;
         }
-        self.revision = revision;
         self.list = Some(list.clone());
         let repository = list.repository.as_ref().map(Repository::of);
-        let facts = Facts::of_conversation(list);
+        let facts = Facts::of_conversation(list, now);
+        self.lapses_at = lapses_at(list, now);
         let numbered = Numbered::of_conversation(list);
         if !another
             && self.repository == repository
@@ -680,6 +767,33 @@ impl Inspected {
         self.numbered = Arc::new(numbered);
         true
     }
+
+    /// When the next state the list holds stops showing.
+    pub fn lapses_at(&self) -> Option<u64> {
+        self.lapses_at
+    }
+
+    /// Drops the states that no longer hold at `now`.
+    pub fn lapse(&mut self, now: u64) {
+        if self.lapses_at.is_none_or(|at| at > now) {
+            return;
+        }
+        let Some(list) = &self.list else {
+            return;
+        };
+        self.facts = Arc::new(Facts::of_conversation(list, now));
+        self.lapses_at = lapses_at(list, now);
+    }
+}
+
+/// When the first state `list` still shows at `now` stops showing.
+fn lapses_at(list: &ConversationPullRequests, now: u64) -> Option<u64> {
+    list.pull_requests
+        .iter()
+        .filter_map(listed_state)
+        .map(|(_, until)| until)
+        .filter(|&until| until > now && until < u64::MAX)
+        .min()
 }
 
 /// A repository as GitHub compares one: owner and name ignore case.
@@ -726,20 +840,25 @@ struct Fact {
 }
 
 impl Labels {
-    /// What is known of `id`: what a project lists, which its poll keeps
-    /// current, before what the inspector last listed.
+    /// What is known of `id`: what a project lists, before what the inspector
+    /// last listed, and the state of the first that still knows one, or
+    /// merged when any says so.
     fn fact(&self, id: &Id) -> Option<Known<'_>> {
-        if let Some(fact) = self.board.iter().find_map(|facts| facts.get(id)) {
-            return Some(Known {
-                title: &fact.title,
-                glyph: fact.glyph,
-                address: &fact.address,
-            });
-        }
-        self.conversation.get(id).map(|fact| Known {
-            title: &fact.title,
-            glyph: fact.glyph.filter(|_| self.watched),
-            address: &fact.address,
+        let listed = self.board.iter().filter_map(|facts| facts.get(id));
+        let conversation = self.conversation.get(id);
+        let first = listed.clone().chain(conversation).next()?;
+        let merged = |state: &WorktreePullRequestState| *state == WorktreePullRequestState::Merged;
+        let mut states = listed.filter_map(|fact| fact.glyph).chain(
+            conversation
+                .and_then(|fact| fact.glyph)
+                .filter(|state| self.watched || merged(state)),
+        );
+        // A merge is final, so no read that missed it outranks one that saw it.
+        let glyph = states.clone().find(merged).or_else(|| states.next());
+        Some(Known {
+            title: &first.title,
+            glyph,
+            address: &first.address,
         })
     }
 
@@ -810,7 +929,11 @@ impl Labels {
         for (index, (mine, theirs)) in sources.enumerate() {
             let watched_alike = index < self.board.len() || shared_conversation;
             if watched_alike && Arc::ptr_eq(mine, theirs) {
-                if mine.get(id).is_some() {
+                // Short of a merge, a source after can still change the state.
+                if mine
+                    .get(id)
+                    .is_some_and(|fact| fact.glyph == Some(WorktreePullRequestState::Merged))
+                {
                     return true;
                 }
             } else if mine.get(id).is_some() || theirs.get(id).is_some() {
@@ -1499,7 +1622,8 @@ pub mod fixture {
                 updated_at: String::new(),
                 read: None,
             }),
-            observed_at_unix_ms: None,
+            // Just read, whenever the test runs.
+            observed_at_unix_ms: Some(u64::MAX),
             diff: None,
             checks: Vec::new(),
         }
@@ -1510,7 +1634,7 @@ pub mod fixture {
         Labels {
             repository: list.repository.as_ref().map(Repository::of),
             board: Arc::default(),
-            conversation: Arc::new(Facts::of_conversation(list)),
+            conversation: Arc::new(Facts::of_conversation(list, 0)),
             watched: true,
             numbered: Arc::new(Numbered::of_conversation(list)),
             tooled: Arc::default(),
@@ -1713,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn an_older_inspector_list_keeps_the_labels_applied() {
+    fn an_inspector_list_replaces_the_one_before_it() {
         let list = |title: &str| ConversationPullRequests {
             generated_at_unix_ms: 0,
             repository: Some(repository("acme", "widgets")),
@@ -1735,19 +1859,17 @@ mod tests {
                 .label(&key("https://github.com/acme/widgets/pull/20"))
                 .text
         };
-        assert!(inspected.accept(CONVERSATION, 3, true, &Arc::new(list("Third"))));
-        assert!(!inspected.accept(CONVERSATION, 2, false, &Arc::new(list("Second"))));
+        assert!(inspected.accept(CONVERSATION, &Arc::new(list("Third")), 0));
         assert!(
-            !inspected.accept(CONVERSATION, 4, false, &Arc::new(list("Third"))),
+            !inspected.accept(CONVERSATION, &Arc::new(list("Third")), 0),
             "nothing changed"
         );
         assert_eq!(title(&inspected), "#20\u{a0}Third");
-        // A reconnected daemon counts revisions afresh.
-        assert!(inspected.accept(CONVERSATION, 1, true, &Arc::new(list("Again"))));
+        assert!(inspected.accept(CONVERSATION, &Arc::new(list("Again")), 0));
         assert_eq!(title(&inspected), "#20\u{a0}Again");
         // Another conversation's list replaces this one's, whatever its count.
         let other = crate::model::TerminalId::from_uuid(uuid::Uuid::from_u128(2));
-        assert!(inspected.accept(other, 1, false, &Arc::new(list("Other"))));
+        assert!(inspected.accept(other, &Arc::new(list("Other")), 0));
         assert_eq!(inspected.conversation(), Some(other));
         assert_eq!(title(&inspected), "#20\u{a0}Other");
     }
@@ -1773,7 +1895,7 @@ mod tests {
         ];
         let mut board = Board::default();
         let none = |_| None;
-        assert!(board.refresh(&projects, none));
+        assert!(board.refresh(&projects, none, just_polled, 0));
         let before = board.labels(None, &Inspected::default(), &Tooled::default(), false);
 
         // A poll of the first project that saw #21 open and nothing else.
@@ -1786,7 +1908,7 @@ mod tests {
                 (21, WorktreePullRequestState::Open),
             ],
         ));
-        assert!(board.refresh(&projects, none));
+        assert!(board.refresh(&projects, none, just_polled, 0));
         let after = board.labels(None, &Inspected::default(), &Tooled::default(), false);
         assert!(Arc::ptr_eq(&before.board[1], &after.board[1]), "tools kept");
         let widgets = |number| key(&format!("https://github.com/acme/widgets/pull/{number}"));
@@ -1807,17 +1929,21 @@ mod tests {
                 .chain(listing(
                     "widgets",
                     second,
-                    &[(20, WorktreePullRequestState::Merged)],
+                    &[(20, WorktreePullRequestState::Closed)],
                 ))
                 .collect(),
         );
-        assert!(board.refresh(&projects, none));
+        assert!(board.refresh(&projects, none, just_polled, 0));
         let shadowed = board.labels(None, &Inspected::default(), &Tooled::default(), false);
         assert!(after.reads_alike(&shadowed, &widgets(20).into()));
         assert_eq!(
             shadowed.label(&widgets(20)).glyph,
             Some(WorktreePullRequestState::Open)
         );
+    }
+
+    fn just_polled(_: ProjectId) -> Option<u64> {
+        Some(0)
     }
 
     /// What a project's poll lists of `acme/name`.
@@ -1873,21 +1999,21 @@ mod tests {
         let mut board = Board::default();
         let acme_widgets = repository("acme", "widgets");
         let widgets = |_| Some(&acme_widgets);
-        assert!(board.refresh(std::slice::from_ref(&sidebar), widgets));
+        assert!(board.refresh(std::slice::from_ref(&sidebar), widgets, just_polled, 0));
         assert!(
-            !board.refresh(std::slice::from_ref(&sidebar), widgets),
+            !board.refresh(std::slice::from_ref(&sidebar), widgets, just_polled, 0),
             "unchanged"
         );
         let generation = board.generation();
         sidebar.replace_pull_requests(vec![row.clone()]);
-        assert!(board.refresh(std::slice::from_ref(&sidebar), widgets));
+        assert!(board.refresh(std::slice::from_ref(&sidebar), widgets, just_polled, 0));
         assert_eq!(board.generation(), generation + 1);
         // The same list again is no change.
         sidebar.replace_pull_requests(vec![row]);
-        assert!(!board.refresh(std::slice::from_ref(&sidebar), widgets));
+        assert!(!board.refresh(std::slice::from_ref(&sidebar), widgets, just_polled, 0));
 
         let mut inspected = Inspected::default();
-        inspected.accept(CONVERSATION, 1, true, &Arc::new(fixture_list()));
+        inspected.accept(CONVERSATION, &Arc::new(fixture_list()), 0);
         let label = board
             .labels(Some(project), &inspected, &Tooled::default(), true)
             .label(&key(url));
@@ -1911,9 +2037,108 @@ mod tests {
     }
 
     #[test]
+    fn a_state_shows_only_while_a_recent_read_confirms_it() {
+        use WorktreePullRequestState::{Closed, Draft, Merged, Open};
+        let id = ProjectId::new();
+        let mut project = SidebarProject::new(
+            id,
+            crate::repository::RepositoryId(id.as_uuid()),
+            "widgets".into(),
+            "/w/widgets".into(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let states = [(20, Open), (21, Merged), (22, Closed), (23, Draft)];
+        project.replace_pull_requests(listing("widgets", id, &states));
+        let projects = [project];
+        let polled = |_| Some(1_000);
+        let mut board = Board::default();
+        let shown = |board: &Board, inspected: &Inspected| {
+            let labels = board.labels(None, inspected, &Tooled::default(), true);
+            [20, 21, 22, 23].map(|number| {
+                let label = labels.label(&key(&format!(
+                    "https://github.com/acme/widgets/pull/{number}"
+                )));
+                assert!(
+                    label
+                        .text
+                        .ends_with(&format!("#{number}\u{a0}Change {number}"))
+                );
+                label.glyph
+            })
+        };
+        let nothing = Inspected::default();
+        assert!(board.refresh(&projects, |_| None, polled, 2_000));
+        assert_eq!(
+            shown(&board, &nothing),
+            [Some(Open), Some(Merged), Some(Closed), Some(Draft)]
+        );
+        // Nothing new is read, and nothing says so: time alone takes the
+        // state away, when the index said it would.
+        let lapse = board.lapses_at().unwrap();
+        assert!(!board.refresh(&projects, |_| None, polled, lapse - 1));
+        assert!(board.refresh(&projects, |_| None, polled, lapse));
+        assert_eq!(
+            shown(&board, &nothing),
+            [None, Some(Merged), Some(Closed), None]
+        );
+        let lapse = board.lapses_at().unwrap();
+        assert!(board.refresh(&projects, |_| None, polled, lapse));
+        assert_eq!(shown(&board, &nothing), [None, Some(Merged), None, None]);
+        assert_eq!(board.lapses_at(), None);
+
+        // While the window's poll is behind, the daemon's fresher read of one
+        // shows, until it too is old.
+        let mut open = row(
+            "acme",
+            "widgets",
+            20,
+            Some(("Named elsewhere", PullRequestState::Open, false)),
+        );
+        open.observed_at_unix_ms = Some(lapse);
+        let list = Arc::new(ConversationPullRequests {
+            pull_requests: vec![open],
+            ..fixture_list()
+        });
+        let mut inspected = Inspected::default();
+        assert!(inspected.accept(CONVERSATION, &list, lapse));
+        let before = board.labels(None, &inspected, &Tooled::default(), true);
+        assert_eq!(shown(&board, &inspected)[0], Some(Open));
+        let lapse = inspected.lapses_at().unwrap();
+        inspected.lapse(lapse - 1);
+        assert_eq!(shown(&board, &inspected)[0], Some(Open));
+        inspected.lapse(lapse);
+        assert_eq!(shown(&board, &inspected)[0], None);
+        let after = board.labels(None, &inspected, &Tooled::default(), true);
+        let link = key("https://github.com/acme/widgets/pull/20").into();
+        assert!(!before.reads_alike(&after, &link), "drawn again");
+
+        // The poll succeeding again confirms the same rows.
+        assert!(board.refresh(&projects, |_| None, |_| Some(lapse), lapse));
+        assert_eq!(shown(&board, &inspected)[0], Some(Open));
+
+        // A merge the poll has not seen yet shows at once, and stays.
+        let polled = board.labels(None, &inspected, &Tooled::default(), true);
+        let merged = row(
+            "acme",
+            "widgets",
+            20,
+            Some(("Named elsewhere", PullRequestState::Merged, false)),
+        );
+        let list = Arc::new(ConversationPullRequests {
+            pull_requests: vec![merged],
+            ..fixture_list()
+        });
+        assert!(inspected.accept(CONVERSATION, &list, lapse));
+        assert_eq!(shown(&board, &inspected)[0], Some(Merged));
+        let seen = board.labels(None, &inspected, &Tooled::default(), true);
+        assert!(!polled.reads_alike(&seen, &link), "drawn again");
+    }
+
+    #[test]
     fn a_pull_request_only_an_unwatched_list_names_keeps_its_title_without_a_state() {
         let mut inspected = Inspected::default();
-        inspected.accept(CONVERSATION, 1, true, &Arc::new(fixture_list()));
+        inspected.accept(CONVERSATION, &Arc::new(fixture_list()), 0);
         let board = Board::default();
         let url = "https://github.com/acme/widgets/pull/20";
         let watched = board.labels(None, &inspected, &Tooled::default(), true);
