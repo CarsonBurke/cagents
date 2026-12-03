@@ -15,6 +15,7 @@ Each diagnostic ends with a line naming its byte count, which the preview
 leaves out; a copy holding that line holds the whole original. The prompt
 `retry-cannot-start` adds a worker whose retry fails before a second agent end.
 `full-child-history` fills its live buffer before sending the saved transcript.
+`hold-for-update` keeps a turn active until the client aborts it.
 `--resume ID` reopens the conversation as ID; otherwise each process starts a
 new one.
 
@@ -82,6 +83,7 @@ class Peer:
         self.clock = 100
         self.retry_status = None
         self.delay_child_history = False
+        self.held_turn = None
         self.history = [
             message("user", 1, "Start both offline workers."),
             message("assistant", 2, "Both workers failed. Their diagnostics are in their tabs."),
@@ -103,7 +105,7 @@ class Peer:
         return {
             "sessionId": self.session,
             "sessionName": "OMP diagnostic fixture",
-            "isStreaming": False,
+            "isStreaming": self.held_turn is not None,
             "isCompacting": False,
             "model": {"provider": "fixture", "id": "offline", "name": "Offline fixture"},
             "thinkingLevel": "off",
@@ -111,21 +113,43 @@ class Peer:
         }
 
     def prompt(self, request):
+        if self.held_turn is not None:
+            self.answer(request, error="A fixture turn is already active.")
+            return
         self.answer(request)
         self.clock += 2
-        user = message("user", self.clock - 1, str(request.get("message", "")))
-        reply = message("assistant", self.clock, "The offline fixture has nothing more to run.")
-        self.history += [user, reply]
+        prompt = str(request.get("message", ""))
+        user = message("user", self.clock - 1, prompt)
+        self.history.append(user)
         self.send({"type": "agent_start"})
-        for value in (user, reply):
-            self.send({"type": "message_start", "message": value})
-            self.send({"type": "message_end", "message": value})
-        prompt = user["content"][0]["text"]
-        if prompt in {"retry-cannot-start", "full-child-history"} and self.retry_status is None:
+        self.send({"type": "message_start", "message": user})
+        self.send({"type": "message_end", "message": user})
+        if prompt == "hold-for-update":
+            self.held_turn = user
+            return
+        announce_retry = prompt in {"retry-cannot-start", "full-child-history"} and self.retry_status is None
+        if announce_retry:
             self.retry_status = "running"
             self.delay_child_history = prompt == "full-child-history"
+        reply = message("assistant", self.clock, "The offline fixture has nothing more to run.")
+        self.finish(user, reply, announce_retry=announce_retry)
+
+    def finish(self, user, reply, *, announce_retry=False):
+        self.history.append(reply)
+        self.send({"type": "message_start", "message": reply})
+        self.send({"type": "message_end", "message": reply})
+        if announce_retry:
             self.send({"type": "subagent_lifecycle", "payload": self.retry_worker()})
         self.send({"type": "agent_end", "isTerminal": True, "messages": [user, reply]})
+
+    def abort(self, request):
+        self.answer(request)
+        if self.held_turn is None:
+            return
+        user, self.held_turn = self.held_turn, None
+        reply = message("assistant", self.clock, "The fixture turn was interrupted.")
+        reply["stopReason"] = "aborted"
+        self.finish(user, reply)
 
     def retry_worker(self):
         return {"id": RETRY_CHILD, "agent": "task", "description": "Retry worker",
@@ -214,6 +238,8 @@ class Peer:
             ]})
         elif kind == "prompt":
             self.prompt(request)
+        elif kind == "abort":
+            self.abort(request)
         else:
             self.answer(request)
 
