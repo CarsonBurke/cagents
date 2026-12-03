@@ -4516,6 +4516,7 @@ impl Cagents {
     /// while a throttled or unavailable first row cannot strand its neighbors.
     fn probe_queued(&mut self, provider: Provider) -> Task<Message> {
         let now = now_ms();
+        let allow_periodic = provider != Provider::Antigravity || self.antigravity_probes_needed();
         let queued = self
             .account_ui
             .of(provider)
@@ -4527,6 +4528,9 @@ impl Cagents {
                 && let Some(state) = self.account_ui.account_mut(&id)
             {
                 state.queued = None;
+            }
+            if !allow_periodic && matches!(trigger, Trigger::Focus | Trigger::Tick) {
+                continue;
             }
             if let Some(task) = self.probe_account(&id, trigger, now) {
                 tasks.push(task);
@@ -8560,6 +8564,42 @@ mod tests {
                     .all(|state| state.pending_probe.is_none() && state.queued.is_none())
             );
         }
+    }
+
+    #[test]
+    fn an_antigravity_probe_completion_drops_background_checks_after_the_surface_closes() {
+        let mut app = context_inspector_test_app(false);
+        let provider = Provider::Antigravity;
+        app.settings.show_status_bar = true;
+        app.settings.set_uses_provider(provider, true);
+        app.refresh_ui.focused = true;
+        app.account_ui.add_managed_fixture(provider, 110);
+        app.account_ui.registry_ready = true;
+        app.account_ui.set_cli_for_test(provider, true);
+
+        drop(app.probe_accounts(Trigger::Focus));
+        let (first, owner, ticket) = app
+            .account_ui
+            .of(provider)
+            .find_map(|state| Some((state.id.clone(), state.owner, state.pending_probe.clone()?)))
+            .expect("one Antigravity account starts a probe");
+        let queued = app
+            .account_ui
+            .of(provider)
+            .find(|state| state.queued == Some(Trigger::Focus))
+            .expect("the other account is queued while the provider is busy")
+            .id
+            .clone();
+
+        app.settings.show_status_bar = false;
+        drop(app.update(Message::AccountUi(Action::Probed {
+            id: first,
+            owner,
+            ticket,
+            outcome: Outcome::Busy,
+        })));
+        let state = app.account_ui.account(&queued).unwrap();
+        assert!(state.pending_probe.is_none() && state.queued.is_none());
     }
 
     #[test]
