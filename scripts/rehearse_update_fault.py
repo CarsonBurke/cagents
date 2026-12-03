@@ -225,15 +225,6 @@ class StandbyFault:
         except BaseException:
             os.close(source_fd)
             raise
-        return self
-
-    def __enter__(self):
-        return self.start()
-
-    def __exit__(self, kind, _, __):
-        self.close()
-        if kind is None:
-            self.check()
 
     def close(self):
         self._cancel.set()
