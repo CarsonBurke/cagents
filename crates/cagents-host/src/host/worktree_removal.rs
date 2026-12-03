@@ -236,18 +236,30 @@ impl Reservation {
                 registry.active_automation_directories()?,
             )
         };
+        // A run waiting for an agent slot will start here; it isn't running.
+        let (waiting, started): (Vec<_>, Vec<_>) =
+            automations.into_iter().partition(|(_, waiting)| *waiting);
         let durable = agents
             .into_iter()
             .map(|directory| ("Agent work", directory))
             .chain(
-                automations
+                started
                     .into_iter()
-                    .map(|directory| ("An automation", directory)),
+                    .map(|(directory, _)| ("An automation", directory)),
             );
         for (owner, directory) in hosted.into_iter().chain(durable) {
             if self.contains(&directory) {
                 return Err(format!("{owner} is running in this worktree"));
             }
+        }
+        if waiting
+            .iter()
+            .any(|(directory, _)| self.contains(directory))
+        {
+            return Err(
+                "An automation run waiting for an agent slot will start in this worktree; cancel it first"
+                    .into(),
+            );
         }
         super::account_lifecycle::ensure_paths(host, [self.scope.path.clone()])
             .map_err(|error| error.message)

@@ -41,7 +41,7 @@ pub(super) mod browser_owners;
 #[cfg(test)]
 mod channel_replay_tests;
 mod channel_retirement;
-pub(super) use automations::{Claimed, SlotRetry, awaits_agent_slot};
+pub(super) use automations::{Claimed, SlotRetry};
 pub(super) mod console_relaunch;
 mod execution;
 mod execution_deltas;

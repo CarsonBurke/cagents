@@ -112,11 +112,7 @@ pub(super) fn execute_with_context(
             (json!({"automation": automation}), human)
         }
         Response::Firing(firing) => {
-            let mut human = format!("{}\t{}", firing.id, state_label(firing.state));
-            if let Some(skipped) = skipped_occurrences_human(&firing, now_ms()) {
-                human.push('\n');
-                human.push_str(&skipped);
-            }
+            let human = firing_human(&firing, now_ms());
             (json!({"firing": firing}), human)
         }
         Response::History(history) => {
@@ -152,21 +148,6 @@ pub(super) fn execute_with_context(
         data,
         human,
     })
-}
-
-fn state_label(state: cagents::automations::FiringState) -> &'static str {
-    use cagents::automations::FiringState::*;
-    match state {
-        Prechecking => "Checking",
-        Accepted => "Queued",
-        Running => "Running",
-        Waiting => "Waiting for input",
-        Succeeded => "Succeeded",
-        Failed => "Failed",
-        Skipped => "Skipped",
-        Cancelled => "Cancelled",
-        Interrupted => "Outcome uncertain",
-    }
 }
 
 fn now_ms() -> u64 {
@@ -278,7 +259,7 @@ fn history_human(history: &cagents::automations::HistoryPage, now_ms: u64) -> St
                     run.id.to_string(),
                     run.automation.to_string(),
                     run.name.clone(),
-                    state_label(run.state).into(),
+                    run.state_label().into(),
                     super::format::relative_time(run.created_ms, now_ms),
                     detail,
                 ]
@@ -302,7 +283,7 @@ fn detail_human(
     result: Option<&cagents::agent_execution::ResultSummary>,
     now_ms: u64,
 ) -> String {
-    let mut lines = vec![format!("{}\t{}", firing.id, state_label(firing.state))];
+    let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
     lines.extend(firing.diagnostic.clone());
     if let Some(result) = result {
         if !result.text.is_empty() {
@@ -313,6 +294,17 @@ fn detail_human(
         {
             lines.push(diagnostic.clone());
         }
+    }
+    lines.extend(skipped_occurrences_human(firing, now_ms));
+    lines.join("\n")
+}
+
+/// A firing just requested or changed: its state, and for a run waiting for
+/// an agent slot, what holds it.
+fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
+    let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
+    if firing.awaits_agent_slot() {
+        lines.extend(firing.diagnostic.clone());
     }
     lines.extend(skipped_occurrences_human(firing, now_ms));
     lines.join("\n")
@@ -530,6 +522,44 @@ mod tests {
         assert!(human.ends_with("/repo"));
     }
 
+    /// `cagents automation run` at the agent limit says the run waits for a
+    /// slot and what holds it, rather than only "Queued".
+    #[test]
+    fn a_run_waiting_for_an_agent_slot_says_so_and_what_holds_it() {
+        use cagents::automations::{Firing, FiringState, Trigger};
+        let diagnostic = "Waiting for an agent slot: 1 of the 1 agent runs allowed at once are active or unconfirmed.";
+        let mut firing = Firing {
+            id: Uuid::from_u128(1),
+            automation: Uuid::from_u128(2),
+            name: "Nightly review".into(),
+            revision: 1,
+            trigger: Trigger::Manual {
+                request: Uuid::from_u128(3),
+            },
+            state: FiringState::Accepted,
+            release_pending: false,
+            cancel_requested: false,
+            created_ms: 60_000,
+            started_ms: None,
+            finished_ms: None,
+            agent: None,
+            run: None,
+            skip: None,
+            diagnostic: Some(diagnostic.into()),
+            skipped_occurrences: None,
+        };
+        let id = "00000000-0000-0000-0000-000000000001";
+        assert_eq!(
+            firing_human(&firing, 120_000),
+            format!("{id}\tWaiting for an agent slot\n{diagnostic}")
+        );
+        // Once it has a run, it is queued to start, and the note that it
+        // waited is the run's detail, not news.
+        firing.run = Some(cagents::model::RunId::new());
+        firing.diagnostic = Some("Waited for an agent slot before starting.".into());
+        assert_eq!(firing_human(&firing, 120_000), format!("{id}\tQueued"));
+    }
+
     #[test]
     fn run_detail_keeps_a_failed_start_diagnostic_once_and_the_result_text() {
         use cagents::agent_execution::ResultSummary;
@@ -646,8 +676,8 @@ mod tests {
             serde_json::to_value(&page).unwrap()["firings"][0]["created_ms"],
             60_000
         );
-        assert_eq!(state_label(FiringState::Interrupted), "Outcome uncertain");
-        assert_eq!(state_label(FiringState::Waiting), "Waiting for input");
+        assert_eq!(FiringState::Interrupted.label(), "Outcome uncertain");
+        assert_eq!(FiringState::Waiting.label(), "Waiting for input");
 
         // Old stored JSON has no aggregation field and keeps the old output.
         let mut old_record = serde_json::to_value(&page.firings[0]).unwrap();

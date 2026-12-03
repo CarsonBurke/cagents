@@ -168,7 +168,7 @@ impl Registry {
         if automation.active_firing != Some(firing_id) || firing.automation != automation_id {
             return Err("The run changed before cancellation; inspect its current state".into());
         }
-        if awaits_agent_slot(&firing) {
+        if firing.awaits_agent_slot() {
             firing.state = FiringState::Cancelled;
             firing.finished_ms = Some(now_ms);
             firing.diagnostic = Some("Cancelled while waiting for an agent slot".into());
@@ -385,22 +385,40 @@ impl Registry {
     }
 
     /// Target directories of automations with a firing in progress, including
-    /// one still in its precheck that has no agent yet.
-    pub(crate) fn active_automation_directories(&self) -> Result<Vec<std::path::PathBuf>, String> {
+    /// one still in its precheck that has no agent yet, each with whether
+    /// that firing only waits for an agent slot.
+    pub(crate) fn active_automation_directories(
+        &self,
+    ) -> Result<Vec<(std::path::PathBuf, bool)>, String> {
         let mut query = self
             .db
-            .prepare("SELECT record FROM automations WHERE active_firing IS NOT NULL")
+            .prepare(
+                "SELECT a.record, f.record FROM automations a
+                 LEFT JOIN automation_firings f ON f.id = a.active_firing
+                 WHERE a.active_firing IS NOT NULL",
+            )
             .map_err(|error| error.to_string())?;
         let records = query
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
         records
             .iter()
-            .map(|record| {
-                decode::<Automation>(record)
-                    .map(|automation| automation.definition.agent.target.directory)
+            .map(|(automation, firing)| {
+                let directory = decode::<Automation>(automation)?
+                    .definition
+                    .agent
+                    .target
+                    .directory;
+                let waiting = firing
+                    .as_deref()
+                    .map(decode::<Firing>)
+                    .transpose()?
+                    .is_some_and(|firing| firing.awaits_agent_slot());
+                Ok((directory, waiting))
             })
             .collect()
     }
@@ -1728,7 +1746,7 @@ impl Registry {
         check_capacity: bool,
     ) -> Result<bool, String> {
         let firing = read_firing(&self.db, firing_id)?;
-        if !awaits_agent_slot(&firing) {
+        if !firing.awaits_agent_slot() {
             return Ok(true);
         }
         let automation = read_automation(&self.db, firing.automation)?;
@@ -1755,7 +1773,7 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let mut firing = read_firing(&tx, firing_id)?;
-        if !awaits_agent_slot(&firing) {
+        if !firing.awaits_agent_slot() {
             return Ok(SlotRetry::Settled);
         }
         let mut automation = read_automation(&tx, firing.automation)?;
@@ -1783,7 +1801,7 @@ impl Registry {
             );
             None
         };
-        if awaits_agent_slot(&firing) && firing.diagnostic == waiting {
+        if firing.awaits_agent_slot() && firing.diagnostic == waiting {
             // Refused as before: leave the saved rows as they are.
             return Ok(SlotRetry::Waiting);
         }
@@ -1803,7 +1821,7 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())?;
         Ok(match accepted {
             Some(accepted) => SlotRetry::Started(Box::new(accepted)),
-            None if awaits_agent_slot(&firing) => SlotRetry::Waiting,
+            None if firing.awaits_agent_slot() => SlotRetry::Waiting,
             None => SlotRetry::Settled,
         })
     }
@@ -1826,12 +1844,6 @@ const SLOT_WAITED: &str = "Waited for an agent slot before starting.";
 /// An active firing with no run that holds a precheck slot: in its precheck
 /// or awaiting that precheck's cleanup, not waiting for an agent slot.
 const HOLDS_PRECHECK: &str = "f.run_id IS NULL AND f.state<>'\"accepted\"'";
-
-/// A firing refused for the agent concurrency limit keeps its automation and
-/// waits, queued with no run, until the scheduler's retry finds a slot.
-pub(crate) fn awaits_agent_slot(firing: &Firing) -> bool {
-    firing.state == FiringState::Accepted && firing.run.is_none()
-}
 
 /// Whether a firing claimed earlier may still start: its definition is the
 /// one it was claimed under, and a scheduled one's automation is enabled.
@@ -1866,7 +1878,7 @@ fn accept_firing(
         agent_execution::{Destination, Origin, Submit},
         automations::SessionMode,
     };
-    let waited = awaits_agent_slot(firing);
+    let waited = firing.awaits_agent_slot();
     // Someone may close the automation's agent between firings, and closing
     // a channel's last conversation removes the channel. A closed agent never
     // runs again and a removed channel cannot hold one, so this firing starts
