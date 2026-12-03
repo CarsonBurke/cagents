@@ -6,8 +6,12 @@
 //! from a previous epoch. The owner receives newly admitted lanes and decides
 //! which operations to issue on them.
 //! A fixed lane admission is all-or-none when old chunks hold receive grants.
-//! Keeping control available under bulk pressure needs per-lane admission
-//! negotiated by both peers with the shared receive budget.
+//! The fixture reconnects with a control-only lane set agreed by both peers
+//! before they switch to mux. A registered lane starts with a full send
+//! window, so delaying local registration while the peer can send can discard
+//! data or interrupt the whole connection. Adding bulk on the same socket needs
+//! an acknowledged lane open that reserves capacity at each end before data,
+//! allocates fresh IDs within the epoch, and is cancelled on disconnect.
 
 use std::{collections::BTreeMap, future::Future, io, time::Duration};
 

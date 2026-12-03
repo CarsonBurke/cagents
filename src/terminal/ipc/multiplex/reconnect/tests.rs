@@ -1,4 +1,7 @@
-use std::{collections::VecDeque, num::NonZeroU32};
+use std::{
+    collections::VecDeque,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -6,9 +9,18 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::model::{BootId, HostIncarnation, HostSessionId};
+use crate::{
+    model::{BootId, HostIncarnation, HostSessionId},
+    terminal::ipc::{ClientRequest, PROTOCOL_VERSION, ServerResponse},
+};
 
-use super::{super::driver::LaneEvent, *};
+use super::{
+    super::{
+        carrier::{BufferBudget, Carrier, CarrierError},
+        driver::LaneEvent,
+    },
+    *,
+};
 
 const CONTROL: StreamId = NonZeroU32::new(1).unwrap();
 const BULK: StreamId = NonZeroU32::new(2).unwrap();
@@ -31,15 +43,23 @@ struct Peer {
 
 impl Peer {
     fn admitted_pair(proof: HostSessionProof) -> (Admitted, Self) {
+        Self::with_agreed_lanes(proof, &STREAMS)
+    }
+
+    fn with_agreed_lanes(
+        proof: HostSessionProof,
+        streams: &[(StreamId, Traffic)],
+    ) -> (Admitted, Self) {
         // Both sides are fixture-owned and enter the driver with streams
         // already admitted. This never trusts proof text sent by a peer.
         let (socket, peer) = UnixStream::pair().unwrap();
-        let (driver, lanes) = Driver::new(peer, ReceiveBudget::default(), STREAMS).unwrap();
+        let (driver, lanes) =
+            Driver::new(peer, ReceiveBudget::default(), streams.iter().copied()).unwrap();
         (
             Admitted {
                 socket,
                 proof,
-                streams: STREAMS.to_vec(),
+                streams: streams.to_vec(),
             },
             Self {
                 lanes,
@@ -424,4 +444,149 @@ async fn a_static_admission_that_exceeds_the_budget_closes_as_a_unit() {
     })
     .await
     .expect("a fixed admission oversubscribed retained receive grants");
+}
+
+#[tokio::test]
+async fn omitting_a_lane_unilaterally_can_break_the_control_connection() {
+    timeout(DEADLINE, async {
+        let (mut admitted, peer) = Peer::admitted_pair(proof("initial"));
+        admitted
+            .streams
+            .retain(|(_, traffic)| *traffic == Traffic::Control);
+        let (driver, lanes) =
+            Driver::new(admitted.socket, ReceiveBudget::default(), admitted.streams).unwrap();
+
+        peer.lanes[&BULK].queue(b"already admitted").await.unwrap();
+        assert!(matches!(
+            driver.run().await,
+            Err(DriverError::Flow(FlowError::UnknownStream))
+        ));
+        assert!(lanes[&CONTROL].queue(b"unrelated control").await.is_err());
+        assert!(connection_ended(&peer.driver.await.unwrap().unwrap_err()));
+    })
+    .await
+    .expect("a peer with immediate credit was unable to send on its admitted lane");
+}
+
+#[tokio::test]
+async fn agreed_control_lanes_rebind_twice_while_the_first_epoch_owns_bulk_credit() {
+    const OBSERVATION: StreamId = NonZeroU32::new(3).unwrap();
+    const CONTROL_ONLY: [(StreamId, Traffic); 2] =
+        [(CONTROL, Traffic::Control), (OBSERVATION, Traffic::Control)];
+
+    timeout(DEADLINE, async {
+        let pin = proof("initial");
+        let (initial, mut old_peer) = Peer::admitted_pair(pin.clone());
+        let (bound, mut epochs) = mpsc::channel(1);
+        let (status, mut state) = watch::channel(Status::Starting);
+        let (accepted, mut peers) = mpsc::channel(1);
+        let trusted_pin = pin.clone();
+        let mut attempts = [1, 2].into_iter();
+        let supervisor = tokio::spawn(run(
+            initial,
+            DEADLINE,
+            RETRY,
+            move |expected| {
+                let epoch = attempts.next().expect("one dial after each cut");
+                let accepted = accepted.clone();
+                let trusted_pin = trusted_pin.clone();
+                async move {
+                    assert_eq!(expected, trusted_pin);
+                    let (admitted, peer) = Peer::with_agreed_lanes(trusted_pin, &CONTROL_ONLY);
+                    assert!(accepted.send((epoch, peer)).await.is_ok());
+                    Ok(admitted)
+                }
+            },
+            bound,
+            status,
+        ));
+
+        let mut first = epochs.recv().await.unwrap();
+        assert_eq!(first.epoch, 0);
+        wait_state(&mut state, Status::Ready(0)).await;
+        old_peer.lanes[&BULK].queue(b"held").await.unwrap();
+        let Some(LaneEvent::Data(held)) = first.lanes.get_mut(&BULK).unwrap().receive().await
+        else {
+            panic!("the old bulk consumer did not receive its chunk");
+        };
+
+        let client_budget = BufferBudget::default();
+        let host_budget = BufferBudget::default();
+        let bind = |lane: &Lane, budget: &BufferBudget| {
+            Carrier::bind(lane, PROTOCOL_VERSION, pin.clone(), budget.clone()).unwrap()
+        };
+        let old_client = bind(&first.lanes[&CONTROL], &client_budget);
+        let old_host = bind(&old_peer.lanes[&CONTROL], &host_budget);
+        let outgoing = old_client.call(
+            first.lanes.remove(&CONTROL).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+            ClientRequest::ListResidentTerminals,
+        );
+        let incoming = old_peer.lanes.remove(&CONTROL).unwrap();
+        let cut_before_reply = async {
+            let received = old_host.accept(incoming).await.unwrap();
+            assert_eq!(received.request(), &ClientRequest::ListResidentTerminals);
+            old_peer.cut().await;
+            drop(received);
+        };
+        let (lost, ()) = tokio::join!(outgoing, cut_before_reply);
+        assert!(matches!(lost, Err(CarrierError::Interrupted)));
+        assert!(first.lanes[&BULK].queue(b"stale").await.is_err());
+        drop(first);
+
+        let mut last_session = None;
+        for expected_epoch in [1, 2] {
+            let (dial_epoch, mut peer) = peers.recv().await.unwrap();
+            let mut rebound = epochs.recv().await.unwrap();
+            assert_eq!(rebound.epoch, expected_epoch);
+            assert_eq!(dial_epoch, expected_epoch);
+            wait_state(&mut state, Status::Ready(expected_epoch)).await;
+            assert!(!rebound.lanes.contains_key(&BULK));
+            assert!(rebound.lanes.contains_key(&OBSERVATION));
+
+            let control = rebound.lanes.remove(&CONTROL).unwrap();
+            let incoming = peer.lanes.remove(&CONTROL).unwrap();
+            let client = bind(&control, &client_budget);
+            let host = bind(&incoming, &host_budget);
+            let call = client.call(
+                control,
+                NonZeroU64::new(expected_epoch + 1).unwrap(),
+                ClientRequest::BuildInfo,
+            );
+            let serve = async {
+                let received = host.accept(incoming).await.unwrap();
+                assert_eq!(received.request(), &ClientRequest::BuildInfo);
+                received
+                    .reply(Ok(ServerResponse::BuildInfo {
+                        version: "fixture".into(),
+                    }))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(call, serve);
+            assert_eq!(
+                result.unwrap(),
+                ServerResponse::BuildInfo {
+                    version: "fixture".into()
+                }
+            );
+            assert_eq!(held.bytes(), b"held");
+
+            // The observation lane keeps the physical connection owned after
+            // the unary control lane has closed.
+            if expected_epoch == 1 {
+                peer.cut().await;
+            } else {
+                last_session = Some((peer, rebound));
+            }
+        }
+
+        let (peer, _binding) = last_session.unwrap();
+        drop(epochs);
+        supervisor.await.unwrap().unwrap();
+        assert!(connection_ended(&peer.driver.await.unwrap().unwrap_err()));
+        assert_eq!(held.bytes(), b"held");
+    })
+    .await
+    .expect("retained bulk credit prevented explicit control requests after a socket cut");
 }
