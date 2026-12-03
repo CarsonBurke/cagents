@@ -162,6 +162,11 @@ class BuildHostFixture(unittest.TestCase):
                 self.fail(f"timed out waiting for {label}")
             time.sleep(0.01)
 
+    def assert_waiting_for_share(self, build):
+        ready, _, _ = select.select([build.stderr], [], [], HANG_GUARD)
+        self.assertTrue(ready, "timed out waiting for the build to queue")
+        self.assertIn(f"waiting for 1 of the {self.slots} build memory shares", build.stderr.readline())
+
     def start(self, kind, *arguments, env=None):
         return self.scope.popen([str(self.build_host), kind, *arguments], env=env or self.env,
                                 cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -379,19 +384,18 @@ class ReadOnlyLocks(BuildHostFixture):
         self.assertEqual(status, 0, stderr)
         self.hold_read_only(self.share(1))
         waiting = self.held_build("waiting", 1)
-        time.sleep(0.4)
+        self.assert_waiting_for_share(waiting)
         self.assertFalse(self.started("waiting"), "both shares were held read-only")
         self.holders.pop().close()
         self.wait_for(lambda: self.started("waiting"), "the build after its share freed")
         status, _stdout, stderr = self.finish(waiting, "waiting")
         self.assertEqual(status, 0, stderr)
-        self.assertIn("waiting for 1 of the 2 build memory shares", stderr)
 
     def test_a_share_whose_lock_cannot_be_created_is_passed_over(self):
         self.read_only(self.share(0), f"{self.lock}.queue")
         self.hold_read_only(self.share(0))
         build = self.held_build("build", 1)
-        time.sleep(0.4)
+        self.assert_waiting_for_share(build)
         self.assertFalse(self.started("build"), "the share that exists was held")
         self.holders.pop().close()
         self.wait_for(lambda: self.started("build"), "the build after its share freed")
@@ -806,9 +810,7 @@ class Probing(BuildHostFixture):
 
     def queued(self, build):
         """Waits for the blocking admission after any probe has finished."""
-        ready, _, _ = select.select([build.stderr], [], [], HANG_GUARD)
-        self.assertTrue(ready, "timed out waiting for the build to queue")
-        self.assertIn(f"waiting for 1 of the {self.slots} build memory shares", build.stderr.readline())
+        self.assert_waiting_for_share(build)
         self.assertTrue(self.is_locked(f"{self.lock}.queue") and build.poll() is None, "the build left the queue")
 
     def free_shares(self):
