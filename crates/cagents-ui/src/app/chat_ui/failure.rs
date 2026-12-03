@@ -1,5 +1,6 @@
 //! Presentation-only incidents. Sources remain in the original snapshot/history.
 use super::*;
+use cagents_ui_composer::history::message_key;
 use chat::failure::{DeliveryOutcome, Failure, FailureKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -384,7 +385,7 @@ pub(super) fn prompt_anchor(provider: Provider, items: &[Arc<chat::Item>]) -> Op
             item.role == chat::Role::User && !matches!(item.content, ItemContent::Delivery { .. })
         })
         .map(|item| item.id.as_str())?;
-    let Some(carrier) = attachment_draft::message_key(provider, last) else {
+    let Some(carrier) = message_key(provider, last) else {
         return Some(last);
     };
     items
@@ -392,20 +393,19 @@ pub(super) fn prompt_anchor(provider: Provider, items: &[Arc<chat::Item>]) -> Op
         .find(|item| {
             item.role == chat::Role::User
                 && !matches!(item.content, ItemContent::Delivery { .. })
-                && attachment_draft::message_key(provider, &item.id) == Some(carrier)
+                && message_key(provider, &item.id) == Some(carrier)
         })
         .map(|item| item.id.as_str())
 }
 
 pub(super) fn same_prompt(provider: Provider, left: Option<&str>, right: Option<&str>) -> bool {
     match (left, right) {
-        (Some(left), Some(right)) => match (
-            attachment_draft::message_key(provider, left),
-            attachment_draft::message_key(provider, right),
-        ) {
-            (Some(left), Some(right)) => left == right,
-            _ => left == right,
-        },
+        (Some(left), Some(right)) => {
+            match (message_key(provider, left), message_key(provider, right)) {
+                (Some(left), Some(right)) => left == right,
+                _ => left == right,
+            }
+        }
         _ => left == right,
     }
 }
@@ -467,7 +467,7 @@ pub(super) fn closing_item<'a>(snapshot: &'a Snapshot, turns: &[turn::Turn]) -> 
 /// that text and images sent together are one scope. An opaque ID is its
 /// own scope, which cannot collide with a message of the same spelling.
 fn prompt_scope(provider: Provider, id: &str) -> String {
-    match attachment_draft::message_key(provider, id) {
+    match message_key(provider, id) {
         Some(carrier) => format!("message\0{carrier}"),
         None => format!("item\0{id}"),
     }
@@ -493,14 +493,12 @@ fn note_destination<'a>(
     }
     let anchor = note.message.as_deref()?;
     let provider = runtime.session.launch.provider;
-    let carrier = attachment_draft::message_key(provider, anchor)
-        .filter(|carrier| user_carriers.contains_key(carrier));
+    let carrier =
+        message_key(provider, anchor).filter(|carrier| user_carriers.contains_key(carrier));
     let start = runtime.turns.iter().position(|turn| {
         typed_prompt(runtime, turn).any(|id| {
             id == anchor
-                || carrier.is_some_and(|carrier| {
-                    attachment_draft::message_key(provider, id) == Some(carrier)
-                })
+                || carrier.is_some_and(|carrier| message_key(provider, id) == Some(carrier))
         })
     })?;
     let replies = runtime.turns[start + 1..]
@@ -783,7 +781,7 @@ impl State {
                 // One decoder message can contain text and several images.
                 // Keep its exact carrier, rather than making every part a
                 // different failure scope or merging adjacent submissions.
-                if let Some(carrier) = attachment_draft::message_key(provider, &item.id) {
+                if let Some(carrier) = message_key(provider, &item.id) {
                     let scope = user_carriers
                         .entry(carrier)
                         .or_insert_with(|| prompt_scope(provider, &item.id));

@@ -1,164 +1,18 @@
 use super::*;
+use cagents_ui_composer::history::{Draft, History, Step};
 
-/// Sent prompts and the unsent draft set aside while the composer recalls them.
-#[derive(Default)]
-pub(super) struct PromptHistory {
-    entries: Vec<PromptRecord>,
-    browse: Option<HistoryBrowse>,
-}
+pub(super) type PromptHistory = History<EditorDraft>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PromptRecord {
-    pub(super) text: String,
-    pub(super) attachments: Vec<Attachment>,
-}
-
-struct HistoryBrowse {
-    index: usize,
-    draft: HistoryDraft,
-}
-
-/// The editor, attachments, and undo state restored together after a walk.
-struct HistoryDraft {
+/// Native state which the history owner puts aside and restores intact.
+pub(super) struct EditorDraft {
     composer: text_editor::Content<cosmic::Renderer>,
-    attachments: Vec<Attachment>,
     undo: draft_images::History,
     detached: Vec<draft_images::Detached>,
 }
 
-impl PromptHistory {
-    pub(super) fn is_browsing(&self) -> bool {
-        self.browse.is_some()
-    }
-
-    pub(super) fn release_if_idle(&mut self) {
-        if !self.is_browsing() {
-            self.entries = Vec::new();
-        }
-    }
-
-    fn draft(&self) -> Option<&HistoryDraft> {
-        self.browse.as_ref().map(|browse| &browse.draft)
-    }
-
-    pub(super) fn take_draft_attachments(&mut self) -> Option<Vec<Attachment>> {
-        self.browse.take().map(|browse| browse.draft.attachments)
-    }
-
-    #[cfg(test)]
-    pub(super) fn entries(&self) -> &[PromptRecord] {
-        &self.entries
-    }
-
-    #[cfg(test)]
-    pub(super) fn texts(&self) -> Vec<&str> {
-        self.entries
-            .iter()
-            .map(|record| record.text.as_str())
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(super) fn seed_texts(&mut self, texts: &[&str]) {
-        self.entries = texts
-            .iter()
-            .map(|&text| PromptRecord {
-                text: text.to_owned(),
-                attachments: Vec::new(),
-            })
-            .collect();
-    }
-
-    #[cfg(test)]
-    pub(super) fn index(&self) -> Option<usize> {
-        self.browse.as_ref().map(|browse| browse.index)
-    }
-
-    /// Reuse existing prompt storage when a refresh keeps the same text.
-    fn reuse_entry(&mut self, index: usize, text: &str) {
-        if let Some(record) = self.entries.get_mut(index) {
-            if record.text != text {
-                record.text.clear();
-                record.text.push_str(text);
-            }
-            record.attachments.clear();
-        } else {
-            self.entries.push(PromptRecord {
-                text: text.to_owned(),
-                attachments: Vec::new(),
-            });
-        }
-    }
-
-    /// Restored and paged conversations carry their own prompt history.
-    /// Preserve a recalled index while the reader is walking it.
-    pub(super) fn refresh(&mut self, provider: Provider, items: &[Arc<chat::Item>]) {
-        if self.is_browsing() {
-            return;
-        }
-        let mut prompt_count = 0;
-        let mut prompt = None;
-        for item in items {
-            match (&item.role, &item.content) {
-                (chat::Role::User, ItemContent::Text { text, .. }) => {
-                    // A blank original user block still starts a fresh
-                    // image-only prompt instead of borrowing older prose.
-                    let index = prompt_count;
-                    prompt_count += 1;
-                    self.reuse_entry(index, text);
-                    let key = attachment_draft::message_key(provider, &item.id).unwrap_or(&item.id);
-                    prompt = Some((key, index, text.trim().is_empty()));
-                }
-                (
-                    chat::Role::User,
-                    ItemContent::Image {
-                        path,
-                        reference: Some(reference),
-                        ..
-                    },
-                ) if reference.validate().is_ok() => {
-                    let key = attachment_draft::message_key(provider, &item.id).unwrap_or(&item.id);
-                    let (index, image_only) = match prompt {
-                        Some((current, index, image_only)) if current == key => (index, image_only),
-                        _ => {
-                            let index = prompt_count;
-                            prompt_count += 1;
-                            self.reuse_entry(index, "");
-                            prompt = Some((key, index, true));
-                            (index, true)
-                        }
-                    };
-                    let record = &mut self.entries[index];
-                    if image_only {
-                        if !record.text.is_empty() {
-                            record.text.push(' ');
-                        }
-                        record.text.push_str(&reference.token());
-                    }
-                    // Snapshot paths belong to the producing backend. Replay
-                    // resolves the immutable receipt on that backend.
-                    record.attachments.push(Attachment {
-                        path: path.into(),
-                        reference: Some(reference.clone()),
-                    });
-                }
-                (chat::Role::User, _) => {}
-                _ => prompt = None,
-            }
-        }
-        self.entries.truncate(prompt_count);
-        self.entries
-            .retain(|record| !record.text.trim().is_empty() || !record.attachments.is_empty());
-    }
-}
-
 impl Runtime {
-    /// Consecutive sends of the same text and files form one history entry.
     pub(super) fn remember_with_attachments(&mut self, text: String, attachments: Vec<Attachment>) {
-        let record = PromptRecord { text, attachments };
-        if self.history.entries.last() != Some(&record) {
-            self.history.entries.push(record);
-        }
+        self.history.remember(text, attachments);
     }
 
     #[cfg(test)]
@@ -166,25 +20,31 @@ impl Runtime {
         self.remember_with_attachments(text, Vec::new());
     }
 
-    fn restore_history_draft(&mut self, draft: HistoryDraft) {
-        self.replace_attachments(draft.attachments);
-        self.replace_draft(draft.composer);
-        self.composer_undo = draft.undo;
-        self.detached_attachments = draft.detached;
+    fn restore_history_draft(
+        &mut self,
+        Draft {
+            editor,
+            attachments,
+        }: Draft<EditorDraft>,
+    ) {
+        self.replace_attachments(attachments);
+        self.replace_draft(editor.composer);
+        self.composer_undo = editor.undo;
+        self.detached_attachments = editor.detached;
         self.refresh_reference_counts();
     }
 
     /// Restores the draft so incoming content replaces it rather than the
     /// sent prompt temporarily shown in the editor.
     pub(in crate::app) fn restore_unsent_after_recall(&mut self) {
-        if let Some(browse) = self.history.browse.take() {
-            self.restore_history_draft(browse.draft);
+        if let Some(draft) = self.history.take_draft() {
+            self.restore_history_draft(draft);
         }
     }
 
     /// Makes the prompt now shown the unsent draft.
     pub(super) fn end_history_walk(&mut self) {
-        self.history.browse = None;
+        drop(self.history.take_draft());
     }
 
     /// Replaces the unsent draft, including any draft set aside during recall.
@@ -196,16 +56,8 @@ impl Runtime {
         self.end_history_walk();
     }
 
-    /// The walk carries the draft's chosen files in each recalled prompt.
-    /// Files sent with it do not come back again when the draft is restored.
     pub(super) fn finish_history_walk_after_send(&mut self, sent: &[Attachment]) {
-        if let Some(HistoryBrowse { mut draft, .. }) = self.history.browse.take() {
-            draft.attachments.retain(|attachment| {
-                attachment.reference.is_some()
-                    || !sent
-                        .iter()
-                        .any(|gone| gone.reference.is_none() && gone.path == attachment.path)
-            });
+        if let Some(draft) = self.history.finish_send(sent) {
             self.restore_history_draft(draft);
         } else {
             self.replace_draft(text_editor::Content::new());
@@ -214,63 +66,35 @@ impl Runtime {
 
     /// Moves to the next sent prompt, or restores the unsent draft after the newest.
     pub(super) fn recall(&mut self, older: bool) {
-        match (&mut self.history.browse, older) {
-            (None, true) => {
-                let Some(index) = self.history.entries.len().checked_sub(1) else {
-                    return;
-                };
-                self.history.browse = Some(HistoryBrowse {
-                    index,
-                    draft: HistoryDraft {
-                        composer: std::mem::take(&mut self.composer),
-                        attachments: self.attachments.clone(),
-                        undo: std::mem::replace(
-                            &mut self.composer_undo,
-                            draft_images::History::new(),
-                        ),
-                        detached: std::mem::take(&mut self.detached_attachments),
-                    },
-                });
+        match self.history.step(older, || Draft {
+            editor: EditorDraft {
+                composer: std::mem::take(&mut self.composer),
+                undo: std::mem::replace(&mut self.composer_undo, draft_images::History::new()),
+                detached: std::mem::take(&mut self.detached_attachments),
+            },
+            attachments: self.attachments.clone(),
+        }) {
+            Step::Unchanged => {}
+            Step::Recall { text, attachments } => {
+                let composer = text_editor::Content::with_text(text);
+                self.replace_attachments(attachments);
+                self.replace_draft(composer);
             }
-            (None, false) => return,
-            (Some(browse), true) if browse.index > 0 => browse.index -= 1,
-            (Some(_), true) => return,
-            (Some(browse), false) if browse.index + 1 < self.history.entries.len() => {
-                browse.index += 1;
-            }
-            (Some(_), false) => {
-                self.restore_unsent_after_recall();
-                return;
-            }
+            Step::Restore(draft) => self.restore_history_draft(draft),
         }
-        let browse = self.history.browse.as_ref().expect("active history walk");
-        let record = &self.history.entries[browse.index];
-        let composer = text_editor::Content::with_text(record.text.trim_end_matches('\n'));
-        let attachments = browse
-            .draft
-            .attachments
-            .iter()
-            .filter(|attachment| attachment.reference.is_none())
-            .chain(&record.attachments)
-            .cloned()
-            .collect();
-        self.replace_attachments(attachments);
-        self.replace_draft(composer);
     }
 
     /// Logical line zero is only a candidate for recall. The native editor
     /// resolves its wrapped rows when handling ComposerUp.
     pub(super) fn history_navigation(&self) -> (bool, bool) {
-        let browsing = self.history.is_browsing();
-        let older = !self.history.entries.is_empty()
-            && (browsing || self.composer.cursor().position.line == 0);
-        (older, browsing)
+        self.history
+            .navigation(self.composer.cursor().position.line == 0)
     }
 
     pub(super) fn unsent_composer(&self) -> &text_editor::Content<cosmic::Renderer> {
         self.history
             .draft()
-            .map_or(&self.composer, |draft| &draft.composer)
+            .map_or(&self.composer, |draft| &draft.editor.composer)
     }
 
     /// Browsing sent prompts does not replace the unsent draft on disk.

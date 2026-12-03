@@ -12,7 +12,7 @@ use crate::model::{
 use crate::performance::chat_stage::{self, Stage};
 use crate::update::in_flight::ResumePoint;
 use base64::Engine as _;
-use cagents_ui_composer::admission as draft_input;
+use cagents_ui_composer::{admission as draft_input, history::message_key};
 use cosmic::widget::text_editor;
 use std::sync::{
     Mutex, Weak,
@@ -3744,17 +3744,14 @@ fn complete_user_block(snapshot: &Snapshot, index: usize, text: &str) -> bool {
 /// The provider may split a user prompt into consecutive text and image
 /// blocks. A matching block of a larger prompt is not an echo of this text.
 fn standalone_user_block(provider: Provider, items: &[Arc<chat::Item>], index: usize) -> bool {
-    let Some(key) = attachment_draft::message_key(provider, &items[index].id) else {
+    let Some(key) = message_key(provider, &items[index].id) else {
         return true;
     };
     let previous = index.checked_sub(1).and_then(|index| items.get(index));
     [previous, items.get(index + 1)]
         .into_iter()
         .flatten()
-        .all(|item| {
-            item.role != chat::Role::User
-                || attachment_draft::message_key(provider, &item.id) != Some(key)
-        })
+        .all(|item| item.role != chat::Role::User || message_key(provider, &item.id) != Some(key))
 }
 
 /// What follows `message` in `text`, where `text` begins with it as a
