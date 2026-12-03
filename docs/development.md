@@ -1023,8 +1023,14 @@ the one main is held to. Its logs hold Cargo's rendered diagnostics, and
 compiled, the issue shows those rather than the log's tail.
 
 Once the newest checked commit compiles, the sentinel starts its release
-prebuild and runs every lane's tests on that commit in the ordinary test
-profile on the sentinel's warm build directory:
+prebuild. The watcher starts another automatic test run at least an hour
+after its last reported run finished. During that hour it still checks the
+newest tips, reports failures, and bisects breakages. When the window opens,
+it uses the newest checked commit. A release can request an exact commit's
+tests without waiting for the window.
+
+Each pass runs every lane's tests in the ordinary test profile on the
+sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
 the shared library with `host` and the daemon, the shared library and application with `ui`,
 the application, UI kit and Settings with the integrated browser

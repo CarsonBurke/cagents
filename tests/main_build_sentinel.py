@@ -700,19 +700,33 @@ if Path('warning-' + lane).exists():
         path = self.root / "tests"
         return [json.loads(line)[:2] for line in path.read_text().splitlines()] if path.exists() else []
 
-    def test_the_newest_compiling_commit_is_tested_once_in_every_lane_and_its_verdict_kept(self):
+    def test_checks_continue_between_full_passes_and_tests_start_on_the_newest_tip(self):
+        first_finished = self.now
         self.tick()
-        self.commit("merge one")
+        earlier = self.commit("merge one")
+        self.now += 120
+        self.tick()
+        state_file = self.state / "state.json"
+        self.assertEqual(json.loads(state_file.read_text())["checked"], earlier)
+
         tip = self.commit("merge two")
+        self.now = first_finished + sentinel.TEST_PASS_COOLDOWN - 120
+        self.tick()
+        self.assertEqual(json.loads(state_file.read_text())["checked"], tip)
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+        verdicts = self.state / "verdicts"
+        self.assertFalse((verdicts / f"{earlier}.json").exists())
+        self.assertFalse((verdicts / f"{tip}.json").exists())
+
         self.now += 120
         self.tick()
         self.now += 120
         self.tick()
         self.assertEqual(self.recorded_tests(), [[sha, lane] for sha in (self.first, tip) for lane in sentinel.TEST_LANES])
-        verdict = json.loads((self.state / "verdicts" / f"{tip}.json").read_text())
+        verdict = json.loads((verdicts / f"{tip}.json").read_text())
         self.assertTrue(verdict["passed"])
         self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
-        self.assertEqual(json.loads((self.state / "state.json").read_text())["tested"], tip)
+        self.assertEqual(json.loads(state_file.read_text())["tested"], tip)
         self.assertFalse(any(entry[:2] == ["issue", "create"] for entry in self.recorded()))
 
     def test_the_prebuild_starts_before_the_tests_without_waiting_and_on_every_tick(self):
@@ -723,6 +737,24 @@ if Path('warning-' + lane).exists():
         start = ["--user", "start", "--no-block", sentinel.PREBUILD_SERVICE]
         # Before the first lane's tests, after them, and on a tick with nothing to do.
         self.assertEqual(calls, [[start, 0], [start, len(self.recorded_tests())], [start, len(self.recorded_tests())]])
+
+    def test_an_invalid_previous_verdict_does_not_delay_current_tests(self):
+        self.now = float(self.now)
+        self.tick()
+        verdicts = self.state / "verdicts"
+        previous = self.first
+        for name, change in (("unreadable", None), ("wrong commit", {"sha": "0" * 40}),
+                             ("large integer", {"finished": 10**400}), ("boolean", {"finished": True})):
+            with self.subTest(name=name):
+                path = verdicts / f"{previous}.json"
+                path.write_text("{" if change is None else json.dumps(json.loads(path.read_text()) | change))
+                tip = self.commit(f"merge after {name} verdict")
+                self.now += 120
+                self.tick()
+                result = verdicts / f"{tip}.json"
+                self.assertTrue(result.is_file(), "the invalid verdict delayed the new test run")
+                self.assertTrue(json.loads(result.read_text())["passed"])
+                previous = tip
 
     def prunes_started(self):
         return [json.loads(line) for line in self.prunes.read_text().splitlines()] \
@@ -755,7 +787,7 @@ if Path('warning-' + lane).exists():
     def test_a_commit_that_does_not_compile_is_not_tested(self):
         self.tick()
         broken = self.commit("incompatible merge", broken="host")
-        self.now += 120
+        self.now += sentinel.TEST_PASS_COOLDOWN
         self.tick()
         self.assertNotIn(broken, [sha for sha, _ in self.recorded_tests()])
         self.assertFalse((self.state / "verdicts" / f"{broken}.json").exists())
@@ -764,7 +796,7 @@ if Path('warning-' + lane).exists():
         self.tick()
         (self.origin / "failing-host").touch()
         failing = self.commit("break a test")
-        self.now += 120
+        self.now += sentinel.TEST_PASS_COOLDOWN
         self.tick()
         verdict = json.loads((self.state / "verdicts" / f"{failing}.json").read_text())
         self.assertFalse(verdict["passed"])
@@ -779,7 +811,7 @@ if Path('warning-' + lane).exists():
         self.assertEqual(json.loads((self.state / "state.json").read_text())["tests_last_good"], self.first)
         (self.origin / "failing-host").unlink()
         fixed = self.commit("fix the test")
-        self.now += 120
+        self.now += sentinel.TEST_PASS_COOLDOWN
         self.tick()
         self.assertTrue(any(entry[:3] == ["issue", "comment", "42"] and fixed in str(entry)
                             for entry in self.recorded()))
@@ -790,7 +822,7 @@ if Path('warning-' + lane).exists():
         warned = self.commit("break a check", warning="host")
         (self.origin / "failing-cli").touch()
         tip = self.commit("break a test too")
-        self.now += 120
+        self.now += sentinel.TEST_PASS_COOLDOWN
         with patch.object(sentinel, "report_tests", side_effect=RuntimeError("API rate limit exceeded")):
             with self.assertRaisesRegex(RuntimeError, "rate limit"):
                 self.tick()
@@ -813,7 +845,7 @@ if Path('warning-' + lane).exists():
         (self.origin / "failing-host").touch()
         (self.origin / "busy-evidence").touch()
         tip = self.commit("a failed test while all evidence build slots are busy")
-        self.now += 120
+        self.now += sentinel.TEST_PASS_COOLDOWN
         with patch.dict(os.environ):
             os.environ.pop("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", None)
             self.tick()
@@ -831,8 +863,11 @@ if Path('warning-' + lane).exists():
     def test_a_required_commit_is_tested_once_and_its_verdict_returned(self):
         self.tick()
         untested = self.commit("version bump")
-        self.command("git", "-C", str(self.repo), "fetch", "-q", "origin", "main")
-        verdict = sentinel.require_tests(self.repo, self.state, untested)
+        self.now += 120
+        self.tick()
+        self.assertFalse((self.state / "verdicts" / f"{untested}.json").exists())
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            verdict = sentinel.require_tests(self.repo, self.state, untested)
         self.assertTrue(verdict["passed"])
         before = self.recorded_tests()
         self.assertEqual(sentinel.require_tests(self.repo, self.state, untested), verdict)
@@ -846,11 +881,28 @@ if Path('warning-' + lane).exists():
         self.tick()
         self.assertEqual(sum(sha == failing for sha, _ in self.recorded_tests()), len(sentinel.TEST_LANES))
 
+    def test_an_exact_verdict_is_reported_during_infrastructure_backoff(self):
+        self.tick()
+        state_file = self.state / "state.json"
+        state = json.loads(state_file.read_text())
+        state["tests_retry_after"] = self.now + 1800
+        state_file.write_text(json.dumps(state))
+        tip = self.commit("version bump during retry backoff")
+        self.now += 120
+        self.tick()
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, tip)["passed"])
+        recorded = self.recorded_tests()
+        self.now += 120
+        self.tick()
+        self.assertEqual(json.loads(state_file.read_text())["tested"], tip)
+        self.assertEqual(self.recorded_tests(), recorded)
+
     def test_the_issue_shows_each_failure_and_the_lane_command_without_passing_tests(self):
         self.tick()
         (self.origin / "failing-ui").touch()
         self.commit("break a UI test")
-        self.now += 120
+        self.now += sentinel.TEST_PASS_COOLDOWN
         self.tick()
         body = (self.state / "test-issue.md").read_text()
         self.assertIn("test lane_breaks ... FAILED", body)
@@ -885,7 +937,7 @@ if Path('warning-' + lane).exists():
         self.tick()
         (self.origin / "refused-host").touch()
         refused = self.commit("merge while the build host is full")
-        self.now += 120
+        self.now += sentinel.TEST_PASS_COOLDOWN
         self.tick()
         self.assertFalse((self.state / "verdicts" / f"{refused}.json").exists())
         self.assertFalse(any(entry[:2] == ["issue", "create"] for entry in self.recorded()))
@@ -1021,10 +1073,11 @@ if Path('warning-' + lane).exists():
 
             failure.unlink()
             recovered = self.commit("fix the UI test while the marker persists")
+            self.now += sentinel.TEST_PASS_COOLDOWN
             for _ in range(3):
-                self.now += 1800
                 self.tick()
                 self.assertFalse((verdicts / f"{recovered}.json").exists())
+                self.now += 1800
             self.assertEqual(self.recorded_tests().count([recovered, "host"]), 3)
 
     def test_replacing_a_marker_at_the_same_path_restarts_deferrals(self):
@@ -1148,7 +1201,11 @@ print('check-lane-isolation: 6 lanes resolve only their own graphs')
         body = (self.state / "issue.md").read_text()
         self.assertIn("- isolation: exit 1", body)
         self.assertIn("the ui lane resolves Ghostty", body)
-        # It compiled, so its tests still run.
+        self.assertNotIn([leaky, "cli"], self.recorded_tests())
+        # Isolation failure is reported during the cooldown. The commit
+        # still compiled, so its tests run once eligible.
+        self.now += sentinel.TEST_PASS_COOLDOWN - 120
+        self.tick()
         self.assertIn([leaky, "cli"], self.recorded_tests())
         (self.origin / "leaky").unlink()
         fixed = self.commit("ghostty back in the host")
