@@ -463,6 +463,16 @@ impl Cagents {
         if !self.shared_views.removals.contains_key(&card) && !self.capture_shared_removal(card) {
             return false;
         }
+        self.require_captured_shared_removal(card)
+    }
+
+    pub(in crate::app) fn require_captured_shared_removal(&mut self, card: CardId) -> bool {
+        if self.shared_views.quarantined.contains(&card)
+            || self.shared_views.detached_closes.contains_key(&card)
+        {
+            self.shared_removal_refused();
+            return false;
+        }
         let valid = self.shared_views.removals.get(&card).is_some_and(|source| {
             let Some(source) = source else {
                 return !self

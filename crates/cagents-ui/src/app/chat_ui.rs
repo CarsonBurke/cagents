@@ -18230,12 +18230,40 @@ impl Cagents {
                     return Task::none();
                 };
                 let card = target.card;
-                if !self.card_state(card).is_some_and(|state| {
-                    state.existence.is_open()
-                        && matches!(&state.kind, CardKind::Chat(saved)
-                            if saved == &session || background_close::only_confirms(saved, &session))
-                }) {
+                let Some(CardKind::Chat(saved)) = self
+                    .card_state(card)
+                    .filter(|state| state.existence.is_open())
+                    .map(|state| &state.kind)
+                else {
                     return Task::none();
+                };
+                if saved != &session && !background_close::only_confirms(saved, &session) {
+                    if !session.is_unstarted() || !saved.is_unstarted() || saved.id != session.id {
+                        return Task::none();
+                    }
+                    // Projection saved the peer's draft options while the
+                    // return still owned the old launch. Its receipt releases
+                    // that hold, so the composer can use the saved options.
+                    let saved = saved.clone();
+                    let adopted = self.adopt_shared_draft_session(card, &saved);
+                    let settled = if close {
+                        // The queued Close owns only the source the window had
+                        // captured before the return. Do not capture it again.
+                        if self.require_captured_shared_removal(card) {
+                            self.reserve_chat_removal(card)
+                                .and_then(|_| self.commit_card_removal(card, None))
+                                .unwrap_or_else(Task::none)
+                        } else {
+                            Task::none()
+                        }
+                    } else {
+                        self.report_return_failed(
+                            card,
+                            "The draft's settings changed. Try opening it in a terminal again."
+                                .into(),
+                        )
+                    };
+                    return Task::batch([adopted, settled]);
                 }
                 // The chat stays whenever its conversation is still running
                 // somewhere a new terminal must not compete with: in the CLI
