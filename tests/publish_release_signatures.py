@@ -227,7 +227,7 @@ class PublisherSignatures(unittest.TestCase):
         scripts = self.checkout / "scripts"
         scripts.mkdir(parents=True)
         for name in ("publish-release", "release-github-tags.sh", "release-metadata", "package-android",
-                     "check-update-sources"):
+                     "check-update-sources", "protocol_contract_source.py"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
         # Artifact smoke has its own suite; here it only must be reached.
         (scripts / "smoke-release-artifacts").write_text("#!/bin/sh\nexit 0\n")

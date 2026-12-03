@@ -221,7 +221,7 @@ JOBS = (
                       ("bash", "scripts/build-release-linux"))),
         Suite("release signatures", "tests/publish_release_signatures.py",
               sources=("scripts/publish-release", "scripts/release-github-tags.sh", "scripts/release-metadata",
-                       "scripts/package-android"),
+                       "scripts/package-android", "scripts/check-update-sources", "scripts/protocol_contract_source.py"),
               syntax=(("bash", "scripts/release-github-tags.sh"),)),
         Suite("release archive layouts", "tests/release_editor_archive.py",
               sources=("scripts/publish-release",)),

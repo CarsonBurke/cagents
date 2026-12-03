@@ -21,6 +21,10 @@ import re
 import sys
 from pathlib import Path
 
+# The contract also runs under python -I, which omits the script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from protocol_contract_source import SourceError, rust_tokens
+
 IPC = Path("src/terminal/ipc.rs")
 SOURCES = Path("src/update/source.rs")
 RECORDINGS = Path("tests/fixtures/wire-formats")
@@ -32,23 +36,35 @@ FIRST_DECISION_PROTOCOL = 156
 PROOF_RECORDINGS = {128}
 
 
-def block(text: str, name: str) -> str | None:
-    found = re.search(
-        rf"^pub\(crate\) const {name}: &\[[^\]]*\] =\s*&\[(.*?)^\];$",
-        text,
-        re.MULTILINE | re.DOTALL,
-    )
-    return None if found is None else found.group(1)
+def array_tokens(tokens: list[str], name: str) -> list[str] | None:
+    starts = [index for index in range(len(tokens)) if tokens[index:index + 3] == ["const", name, ":"]]
+    if len(starts) != 1:
+        return None
+    try:
+        equals = tokens.index("=", starts[0])
+        end = tokens.index("]", equals + 3)
+    except ValueError:
+        return None
+    if tokens[equals + 1:equals + 3] != ["&", "["] or tokens[end + 1:end + 2] != [";"]:
+        return None
+    return tokens[equals + 3:end]
 
 
 def source_decisions(text: str) -> tuple[list[int], set[int]] | None:
-    released_block = block(text, "RELEASED_SOURCES")
-    retired_block = block(text, "RETIRED_SOURCES")
-    if released_block is None or retired_block is None:
+    try:
+        tokens = rust_tokens(text)
+    except SourceError:
         return None
-    released = [int(value) for value in re.findall(r"\bprotocol: (\d+),", released_block)]
-    retired = {int(value) for value in re.findall(r"\(\s*(\d+),", retired_block)}
-    return released, retired
+    released = array_tokens(tokens, "RELEASED_SOURCES")
+    retired = array_tokens(tokens, "RETIRED_SOURCES")
+    if released is None or retired is None:
+        return None
+    return (
+        [int(value) for field, colon, value, comma in zip(released, released[1:], released[2:], released[3:])
+         if (field, colon, comma) == ("protocol", ":", ",") and value.isdecimal()],
+        {int(value) for opening, value, comma in zip(retired, retired[1:], retired[2:])
+         if (opening, comma) == ("(", ",") and value.isdecimal()},
+    )
 
 
 def published_problems(
@@ -102,7 +118,7 @@ def problems(root: Path) -> list[str]:
             found.append(f"{SOURCES}: pinned source protocol {value} has no {RECORDINGS}/{value}.json")
         if value in retired:
             found.append(f"{SOURCES}: protocol {value} is both pinned and retired")
-    undecided = served - set(released) - set(retired)
+    undecided = served - set(released) - retired
     for value in sorted(undecided):
         if FIRST_DECISION_PROTOCOL <= value < protocol:
             found.append(
