@@ -977,15 +977,62 @@ impl Registry {
         successor: &HostedSession,
         replacement: Option<&super::console_relaunch::ConsoleRelaunch>,
     ) -> Result<bool, String> {
-        if retained.is_empty() || retained.iter().any(|source| source.id() != successor.id()) {
-            return Err("Agent adoption requires exact same-session holder lineage".into());
-        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let changed =
+            Self::adopt_authenticated_agent_session_in(&tx, retained, successor, replacement)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(changed)
+    }
+
+    /// Commit the learned ACP identity and its previously unsent first
+    /// prompt together, before the daemon publishes the replacement actor.
+    pub(in crate::host) fn adopt_acp_login_with_prompt(
+        &mut self,
+        stopped: &crate::chat::Session,
+        started: &crate::chat::Session,
+        origin: &Origin,
+        request: &Submit,
+        now: u64,
+    ) -> Result<Accepted, crate::agent_execution::AcceptanceError> {
+        if !stopped.launch.provider.speaks_acp()
+            || !crate::chat::is_first_stable_identity_update(stopped, started)
+        {
+            return Err("The reopened ACP conversation does not match the stopped agent".into());
+        }
+        let limits = self.concurrency();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !Self::adopt_authenticated_agent_session_in(
+            &tx,
+            &[HostedSession::Chat(stopped.clone())],
+            &HostedSession::Chat(started.clone()),
+            None,
+        )? {
+            return Err(
+                "The stopped agent's durable binding changed before its prompt was accepted".into(),
+            );
+        }
+        let accepted = Self::submit_agent_in(&tx, origin, request, now, limits)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(accepted)
+    }
+
+    fn adopt_authenticated_agent_session_in(
+        tx: &Transaction<'_>,
+        retained: &[HostedSession],
+        successor: &HostedSession,
+        replacement: Option<&super::console_relaunch::ConsoleRelaunch>,
+    ) -> Result<bool, String> {
+        if retained.is_empty() || retained.iter().any(|source| source.id() != successor.id()) {
+            return Err("Agent adoption requires exact same-session holder lineage".into());
+        }
         if let Some(intent) = replacement {
-            super::console_relaunch::require_current(&tx, intent)?;
+            super::console_relaunch::require_current(tx, intent)?;
             if !matches!(successor, HostedSession::Chat(next) if
                 next.id == intent.source.id
                 && next.terminal.as_ref().is_some_and(|terminal| intent.recognizes_target(terminal)))
@@ -1047,16 +1094,14 @@ impl Registry {
                 agent.session = Some(successor.clone());
                 changed |= if let Some(intent) = replacement {
                     super::views::adopt_authenticated_agent_pane_with_console(
-                        &tx,
+                        tx,
                         agent.id,
                         retained,
                         successor,
                         Some(&intent.console),
                     )?
                 } else {
-                    super::views::adopt_authenticated_agent_pane(
-                        &tx, agent.id, retained, successor,
-                    )?
+                    super::views::adopt_authenticated_agent_pane(tx, agent.id, retained, successor)?
                 };
                 tx.execute(
                     "UPDATE agents SET record = ?2 WHERE id = ?1",
@@ -1102,7 +1147,6 @@ impl Registry {
             )
             .map_err(|error| error.to_string())?;
         }
-        tx.commit().map_err(|error| error.to_string())?;
         Ok(changed)
     }
 

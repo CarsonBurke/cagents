@@ -680,8 +680,28 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
                 .id,
             followup.run.id
         );
-        let installed = host.lock().unwrap().chats[&stopped.id].handle.clone();
-        assert!(installed.is_ready() && !installed.same_actor(&old));
+        assert!(
+            host.lock().unwrap().chats[&stopped.id]
+                .handle
+                .same_actor(&old)
+        );
+        assert_eq!(
+            registry.lock().unwrap().agent(agent.id).unwrap().session,
+            Some(HostedSession::Chat(stopped.clone())),
+            "a refused prompt must not change the agent's saved provider identity"
+        );
+        let other_window = crate::host::chat::process(
+            &host,
+            18,
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(other_window,
+            ServerResponse::ChatAttached { session, snapshot }
+                if session == source && snapshot.exited && !snapshot.ready
+        ));
         assert!(matches!(
             crate::host::chat::process(
                 &host,
@@ -707,11 +727,8 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
         let ServerResponse::ChatAttached { session, snapshot } = resume_pane().unwrap() else {
             panic!("the pane did not reopen");
         };
-        assert!(
-            host.lock().unwrap().chats[&stopped.id]
-                .handle
-                .same_actor(&installed)
-        );
+        let installed = host.lock().unwrap().chats[&stopped.id].handle.clone();
+        assert!(!installed.same_actor(&old));
         assert_eq!(session.id, stopped.id);
         assert!(snapshot.ready && session.launch.session_id.is_some());
         assert_eq!(
@@ -723,6 +740,11 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
             resume_pane().unwrap(),
             ServerResponse::ChatAttached { .. }
         ));
+        assert!(
+            host.lock().unwrap().chats[&stopped.id]
+                .handle
+                .same_actor(&installed)
+        );
     } else {
         let resumed = resume_cli().unwrap();
         assert!(!resumed.already_running);

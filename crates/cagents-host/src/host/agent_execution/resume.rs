@@ -14,7 +14,8 @@
 use super::{EXECUTION_CLIENT, SharedHost, caller, directory, mailbox, registry, start_gate};
 use crate::{
     agent_execution::{
-        Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement, State, Submit,
+        Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement, State,
+        Submit,
         directory::{Member, Scope as Sessions, Surface},
         resume::{Resumed, Scope, Stopped, StoppedSessions},
     },
@@ -38,10 +39,10 @@ const SETTLE: Duration = Duration::from_secs(5);
 /// Who asks for a conversation to reopen, which decides what proves its
 /// earlier process can no longer write it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Basis {
+pub(super) enum Basis<'a> {
     /// The person, or the session that owns it, asked by name, as a pane's
     /// Resume does. Starting it in place is the pane's own restore.
-    Explicit,
+    Explicit(&'a Origin),
     /// An agent's next prompt. Without an explicit request it reopens in place
     /// only when this daemon saw its provider exit, or an earlier boot ran it.
     Prompt,
@@ -553,7 +554,7 @@ pub(super) fn resume(
     // This request already holds the shared control admission; taking it
     // again could wait behind a queued exclusive request that waits on it.
     open_for_work(host)?;
-    let reopened = reopen(host, &source, Basis::Explicit)?;
+    let reopened = reopen(host, &source, Basis::Explicit(&origin))?;
     drop(starting_gate);
     let starting = match reopened.starting {
         Some(starting) => starting,
@@ -618,6 +619,28 @@ pub(super) fn retry_refused_initial_prompt(
         let _ = decision.map_err(|failure| super::unstarted(host, &accepted, failure))?;
     }
     Ok(())
+}
+
+/// The caller holds the registry and checked the stopped actor under the
+/// host lock. Accept the exact original input together with the new binding.
+pub(in crate::host) fn stage_stopped_login_prompt(
+    store: &mut crate::host::model::Registry,
+    stopped: &Session,
+    started: &Session,
+    origin: &Origin,
+    limit: Option<&crate::agent_execution::directory::UsageLimit>,
+) -> Result<Option<Accepted>, String> {
+    let Some(agent) = bound_agent(store, stopped, origin)? else {
+        return Ok(None);
+    };
+    let Some((_, request)) = refused_initial_prompt(store, &agent)? else {
+        return Ok(None);
+    };
+    super::refuse_limited(limit)?;
+    store
+        .adopt_acp_login_with_prompt(stopped, started, origin, &request, super::now())
+        .map(Some)
+        .map_err(|failure| failure.to_string())
 }
 
 pub(super) struct InitialLoginRetry {
@@ -826,7 +849,7 @@ struct BootStart {
 pub(super) fn reopen(
     host: &SharedHost,
     source: &Session,
-    basis: Basis,
+    basis: Basis<'_>,
 ) -> Result<Reopened, String> {
     let registry = registry(host)?;
     // An agent's record keeps the descriptor it launched; the window showing
@@ -892,6 +915,10 @@ pub(super) fn reopen(
             EXECUTION_CLIENT,
             source.clone(),
             Default::default(),
+            match basis {
+                Basis::Explicit(origin) => Some(origin),
+                _ => None,
+            },
         )
         .map_err(|error| error.message)?;
         let ServerResponse::ChatAttached { session, .. } = response else {

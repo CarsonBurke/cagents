@@ -63,7 +63,7 @@ pub(super) mod upgrade_resolution;
 use super::delivery::{Outbound, publish};
 use crate::{
     agent::Provider,
-    agent_execution::HostedSession,
+    agent_execution::{HostedSession, Origin},
     chat::{
         self, Session,
         runtime::{Handle, Update, UpgradeRestoreQueueBudget},
@@ -2617,13 +2617,13 @@ fn start_publishing(
     upgrade_restart: Option<UpgradeRestart<'_>>,
     pane: Option<crate::terminal_ipc::PaneChatStart>,
     reconnect: Option<&codex_reconnect::Managed>,
-    direct_resume: Option<(&CloseTarget, &DirectResume)>,
+    direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
 ) -> Result<StartPublication, ProtocolError> {
     let restart_launch = upgrade_restart.map(|restart| restart.launch);
-    let login_resume = direct_resume.is_some_and(|(_, resume)| resume.login_refusal);
+    let login_resume = direct_resume.is_some_and(|(_, resume, _)| resume.login_refusal);
     let replacing_login =
-        direct_resume.and_then(|(owner, resume)| resume.login_refusal.then_some(owner));
-    if let Some((original, _)) = direct_resume {
+        direct_resume.and_then(|(owner, resume, _)| resume.login_refusal.then_some(owner));
+    if let Some((original, _, _)) = direct_resume {
         original.require_current(host)?;
         direct_resume_account(&original.handle)?;
     }
@@ -2643,7 +2643,7 @@ fn start_publishing(
         return Err(retryable_unavailable(super::agent_execution::NEW_WORK_HELD));
     }
     let login_registry = direct_resume
-        .filter(|(_, resume)| resume.login_refusal && resume.source.launch.session_id.is_none())
+        .filter(|(_, resume, _)| resume.login_refusal && resume.source.launch.session_id.is_none())
         .map(|_| super::agent_execution::registry(host).map_err(retryable_unavailable))
         .transpose()?;
     // A helper may have committed installation before host publication failed.
@@ -2983,7 +2983,7 @@ fn start_publishing(
     let empty_execution_environment = BTreeMap::new();
     let mut resume_launch = None;
     let mut resume_environment = None;
-    if let Some((original, resume)) = direct_resume
+    if let Some((original, resume, _)) = direct_resume
         && (resume.permission_mode.is_some() || resume.login_refusal)
     {
         let mut launch = recorded_process_launch.clone();
@@ -3399,7 +3399,7 @@ fn start_publishing(
     };
     let mut managed_startup = None;
     let result = (|| {
-        if let Some((original, _)) = direct_resume {
+        if let Some((original, _, _)) = direct_resume {
             original.require_current(host)?;
             require_same_account_for_direct_resume(original, &spec, session.launch.provider)?;
         }
@@ -3781,7 +3781,7 @@ fn start_publishing(
             }
         }
         if !remote {
-            if let Some((original, resume)) = direct_resume {
+            if let Some((original, resume, _)) = direct_resume {
                 let confirmation = direct_resume_account(&original.handle)
                     .and_then(|captured| {
                         require_same_resume_account(captured, direct_resume_account(&handle)?)
@@ -3912,6 +3912,14 @@ fn start_publishing(
                 .map(Some)
                 .map_err(retryable_unavailable)
         };
+        let login_limit = direct_resume
+            .filter(|(_, _, origin)| login_registry.is_some() && origin.is_some())
+            .and_then(|_| {
+                super::agent_execution::current_chat_limit(
+                    record.session.launch.provider,
+                    &record.handle,
+                )
+            });
 
         // Agent and pane must follow the new provider before it becomes
         // attachable. The registry lock precedes the host lock.
@@ -3971,7 +3979,8 @@ fn start_publishing(
         }
         let installed_handle = record.handle.clone();
         let mut learned_login_identity = false;
-        if let Some((original, requested)) = direct_resume {
+        let mut accepted_login_prompt = None;
+        if let Some((original, requested, retry_origin)) = direct_resume {
             if requested.login_refusal {
                 let Some(ServerResponse::ChatAttached { snapshot, .. }) = &response else {
                     unreachable!("direct login recovery requires a confirmed snapshot");
@@ -4022,8 +4031,26 @@ fn start_publishing(
                 let Some(ServerResponse::ChatAttached { session, .. }) = &response else {
                     unreachable!("direct login recovery requires a confirmed snapshot");
                 };
-                match stopped_login::persist_identity(store, &requested.source, session) {
-                    Ok(learned) => learned_login_identity = learned,
+                let mut persist = || {
+                    if let Some(origin) = retry_origin
+                        && let Some(accepted) = super::agent_execution::stage_stopped_login_prompt(
+                            store,
+                            &requested.source,
+                            session,
+                            origin,
+                            login_limit.as_ref(),
+                        )?
+                    {
+                        return Ok((true, Some(accepted)));
+                    }
+                    stopped_login::persist_identity(store, &requested.source, session)
+                        .map(|changed| (changed, None))
+                };
+                match persist() {
+                    Ok((learned, accepted)) => {
+                        learned_login_identity = learned;
+                        accepted_login_prompt = accepted;
+                    }
                     Err(failure) => {
                         drop(state);
                         drop(publication_store);
@@ -4076,6 +4103,15 @@ fn start_publishing(
         }
         if learned_login_identity && let Some(registry) = &login_registry {
             super::agent_execution::announce(host, registry);
+        }
+        if let Some(accepted) = accepted_login_prompt
+            && !super::agent_execution::mailbox::defers_for_update(host)
+        {
+            // The transaction admitted this as the next run. Its claim still
+            // serializes with the courier, which can also start it if deferred.
+            if let Err(error) = super::agent_execution::dispatch_accepted(host, accepted) {
+                tracing::warn!(%id, %error, "Could not start the recovered ACP prompt");
+            }
         }
         // The agent's provider now runs in the directory judged for it.
         if let Some((registry, opened)) = &agent_directory
@@ -5069,6 +5105,7 @@ pub(in crate::host) fn resume_direct(
     client: ClientId,
     source: Session,
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    retry_origin: Option<&Origin>,
 ) -> Result<ServerResponse, ProtocolError> {
     let (current, ended, resume) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -5159,7 +5196,7 @@ pub(in crate::host) fn resume_direct(
         None,
         None,
         None,
-        Some((&ended, &resume)),
+        Some((&ended, &resume, retry_origin)),
     )?
     .into_response(host)?;
     if let ServerResponse::ChatAttached { session, .. } = &response {
@@ -6140,23 +6177,13 @@ fn process_inner(
         ClientRequest::ChatResumeDirect {
             source,
             execution_environment,
-        } => {
-            let unnamed = source.launch.session_id.is_none();
-            let response = resume_direct(host, client, source, execution_environment)?;
-            if unnamed
-                && client != super::agent_execution::EXECUTION_CLIENT
-                && let ServerResponse::ChatAttached { session, .. } = &response
-            {
-                super::agent_execution::retry_user_stopped_login_prompt(host, session.id).map_err(
-                    |failure| {
-                        retryable_unavailable(format!(
-                            "The original prompt could not be submitted. {failure}"
-                        ))
-                    },
-                )?;
-            }
-            Ok(response)
-        }
+        } => resume_direct(
+            host,
+            client,
+            source,
+            execution_environment,
+            (client != super::agent_execution::EXECUTION_CLIENT).then_some(&Origin::User),
+        ),
         ClientRequest::ChatPreview { session, source } => preview(host, session, source),
         ClientRequest::ChatCandidates { session, source } => candidates(host, session, source),
         ClientRequest::ChatStartSelected {

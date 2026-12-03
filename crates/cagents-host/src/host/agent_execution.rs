@@ -27,7 +27,7 @@ pub(super) mod mailbox;
 mod ownership;
 pub(super) mod prompt_cache;
 mod resume;
-pub(super) use resume::resume_after_boot;
+pub(super) use resume::{resume_after_boot, stage_stopped_login_prompt};
 pub(super) mod terminals;
 mod transcript;
 pub(super) use transcript::Rollouts;
@@ -55,21 +55,6 @@ pub(super) fn registry(host: &SharedHost) -> Result<SharedRegistry, String> {
 
 pub(super) fn origin(host: &SharedHost, authority: &Authority) -> Result<Origin, String> {
     caller(host, authority).map(|(origin, _)| origin)
-}
-
-/// The authenticated native request already reopened the exact conversation.
-/// Retry only a prompt the person previously authorized for their own agent.
-pub(super) fn retry_user_stopped_login_prompt(
-    host: &SharedHost,
-    chat: TerminalId,
-) -> Result<(), String> {
-    resume::retry_refused_initial_prompt(
-        host,
-        &registry(host)?,
-        &Authority::default(),
-        &Origin::User,
-        chat,
-    )
 }
 
 /// The caller's origin, keyed by its lineage, and the exact live session its
@@ -904,13 +889,20 @@ fn usage_limit(
     else {
         return Ok(None);
     };
+    Ok(current_chat_limit(provider, &handle))
+}
+
+pub(super) fn current_chat_limit(
+    provider: crate::agent::Provider,
+    handle: &chat::runtime::Handle,
+) -> Option<crate::agent_execution::directory::UsageLimit> {
     let now = now();
-    Ok(directory::chat_limit(
+    directory::chat_limit(
         provider,
-        &handle,
-        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, &handle)),
+        handle,
+        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
         now,
-    ))
+    )
 }
 
 /// Refuses a follow-up run for an agent whose conversation a usage limit stops
