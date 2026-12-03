@@ -719,13 +719,10 @@ fn launched_mode(
         }
         Provider::Antigravity | Provider::Muse => {
             // Antigravity's sandbox and settings can restrict any mode,
-            // including its bypass switch. Only the generated request-review
-            // override has known semantics here.
-            let restricted_antigravity = provider == Provider::Antigravity
-                && (switch(&["--sandbox"])
-                    || last(&["--settings"]).is_some_and(|value| {
-                        value != Some(crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS)
-                    }));
+            // including its bypass switch. The terminal worker can strengthen
+            // the generated review switch to strict when it starts the process.
+            let restricted_antigravity =
+                provider == Provider::Antigravity && switch(&["--sandbox", "--settings"]);
             match provider {
                 Provider::Antigravity if switch(&["--dangerously-skip-permissions"]) => {
                     return (!restricted_antigravity)
@@ -2057,6 +2054,12 @@ mod tests {
         };
         for restriction in [
             &["--mode", "auto", "--sandbox"][..],
+            &[
+                "--mode",
+                "auto",
+                "--settings",
+                crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS,
+            ],
             &[
                 "--mode",
                 "auto",

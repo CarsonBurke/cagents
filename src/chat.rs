@@ -961,9 +961,10 @@ impl Launch {
                 mode != "default"
                     && self.provider.permission_modes().contains(&mode)
                     && self.terminal_recipe().is_some_and(|mut legacy| {
+                        if legacy != *recipe {
+                            apply_acp_permission_mode(&mut legacy, self.provider, mode);
+                        }
                         legacy == *recipe
-                            || (apply_acp_permission_mode(&mut legacy, self.provider, mode)
-                                && legacy == *recipe)
                     })
             });
         }
