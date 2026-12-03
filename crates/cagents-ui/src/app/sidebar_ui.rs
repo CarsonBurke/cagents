@@ -109,19 +109,17 @@ impl Cagents {
         }
     }
 
-    fn activate_sidebar_row(&mut self, activation: Activation) -> (bool, Task<Message>) {
-        let Some(current) = self.current_sidebar_activation(&activation) else {
-            return (false, Task::none());
-        };
+    fn activate_sidebar_row(&mut self, activation: Activation) -> Option<(bool, Task<Message>)> {
+        let current = self.current_sidebar_activation(&activation)?;
         if activation.opens_workspace() {
-            return self.open_sidebar_row(OpenRow::current(current));
+            return Some(self.open_sidebar_row(OpenRow::current(current)));
         }
         let action = activation
             .heading_action(&current)
             .expect("a project heading action");
         let task = self.dispatch(Message::Sidebar(action));
         self.select_sidebar_rows(activation.row(), SelectionIntent::Navigate);
-        (true, task)
+        Some((true, task))
     }
 
     fn open_sidebar_row(&mut self, target: OpenRow) -> (bool, Task<Message>) {
@@ -318,27 +316,33 @@ impl Cagents {
         } else {
             action
         };
+        // Even a refused checkout can have refreshed path ownership. Once
+        // the route is checked, let the ordinary update project its effects.
         let action = match action {
             SidebarAction::ActivateRow(activation) => {
-                return ControlFlow::Break(self.activate_sidebar_row(activation).1);
+                return match self.activate_sidebar_row(activation) {
+                    Some((_, task)) => ControlFlow::Continue(task),
+                    None => ControlFlow::Break(Task::none()),
+                };
             }
             SidebarAction::ActivatePaletteWorkspace(activation) => {
                 let row = activation.row();
-                let (accepted, task) = self.activate_sidebar_row(activation);
-                return ControlFlow::Break(
+                let (accepted, task) = self
+                    .activate_sidebar_row(activation)
+                    .unwrap_or_else(|| (false, Task::none()));
+                return ControlFlow::Continue(
                     self.finish_palette_workspace_activation(row, accepted, task),
                 );
             }
             action
             @ (SidebarAction::OpenRepository { .. } | SidebarAction::OpenWorktree { .. }) => {
-                let target =
-                    Current::for_action(&self.sidebar_model, &action).map(OpenRow::current);
-                return ControlFlow::Break(
-                    target.map_or_else(Task::none, |target| self.open_sidebar_row(target).1),
-                );
+                let Some(current) = Current::for_action(&self.sidebar_model, &action) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                return ControlFlow::Continue(self.open_sidebar_row(OpenRow::current(current)).1);
             }
             SidebarAction::OpenChannel { channel_id } => {
-                return ControlFlow::Break(
+                return ControlFlow::Continue(
                     self.open_sidebar_row(OpenRow::Channel {
                         id: channel_id,
                         linked: None,
@@ -347,7 +351,7 @@ impl Cagents {
                 );
             }
             SidebarAction::OpenCard { card } => {
-                return ControlFlow::Break(self.open_sidebar_row(OpenRow::Card(card)).1);
+                return ControlFlow::Continue(self.open_sidebar_row(OpenRow::Card(card)).1);
             }
             action => action,
         };

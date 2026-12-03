@@ -1345,7 +1345,10 @@ mod tests {
                 branch: Some("feature".into()),
                 existence: Existence::Open,
             }];
-            std::fs::remove_dir(&linked).unwrap();
+            git(
+                fixture.main.path(),
+                &["worktree", "remove", linked.to_str().unwrap()],
+            );
             super::super::super::worktree_ui::retire_missing_worktrees(&mut worktrees);
             fixture.app.channel_ui = super::super::State::with_saved_worktrees(&worktrees);
             fixture.app.sidebar_model.projects[0]
