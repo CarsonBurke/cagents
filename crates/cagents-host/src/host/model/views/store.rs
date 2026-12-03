@@ -332,11 +332,63 @@ impl Derived {
     }
 }
 
-/// A scope tombstone means the pane is closed only if it has no live owner.
+/// Preserve closure before foreign-key cascades erase the scope's evidence.
+/// A tombstone for a pane still open in another scope is only a transfer.
+pub(in crate::host::model) fn migrate_scope_retirements(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE scope_retired_panes(pane TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+         CREATE TRIGGER preserve_scope_retirements BEFORE DELETE ON view_scopes
+         BEGIN
+             INSERT INTO scope_retired_panes(pane)
+             SELECT id FROM panes WHERE scope = OLD.id
+             UNION ALL
+             SELECT r.pane FROM retired_panes r WHERE r.scope = OLD.id
+                 AND NOT EXISTS (SELECT 1 FROM panes p WHERE p.id = r.pane)
+             ON CONFLICT(pane) DO NOTHING;
+         END;",
+    )
+    .map_err(sql)
+}
+
+pub(in crate::host::model) fn downgrade_scope_retirements(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(), String> {
+    let retained = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM scope_retired_panes)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if retained {
+        return Err(
+            "Retired pane identities outlive deleted workspace scopes. The older daemon cannot preserve them; keep the current installation."
+                .into(),
+        );
+    }
+    tx.execute_batch("DROP TRIGGER preserve_scope_retirements; DROP TABLE scope_retired_panes;")
+        .map_err(sql)
+}
+
+/// An old update may restore a pane into its original scope while that scope
+/// still owns the temporary close. A deleted scope ends that authority.
+pub(in crate::host::model) fn retired_by_scope_removal(
+    db: &Connection,
+    id: CardId,
+) -> Result<bool, String> {
+    db.prepare_cached("SELECT EXISTS(SELECT 1 FROM scope_retired_panes WHERE pane = ?1)")
+        .and_then(|mut statement| statement.query_row([id.to_string()], |row| row.get(0)))
+        .map_err(sql)
+}
+
+/// A retirement means the pane is closed only if it has no live owner.
 /// Transfers leave tombstones in the scopes they leave.
 pub(in crate::host::model) fn is_retired(db: &Connection, id: CardId) -> Result<bool, String> {
     db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM retired_panes WHERE pane = ?1)
+        "SELECT (EXISTS(SELECT 1 FROM retired_panes WHERE pane = ?1)
+             OR EXISTS(SELECT 1 FROM scope_retired_panes WHERE pane = ?1))
            AND NOT EXISTS(SELECT 1 FROM panes WHERE id = ?1)",
     )
     .and_then(|mut statement| statement.query_row([id.to_string()], |row| row.get(0)))
@@ -346,8 +398,10 @@ pub(in crate::host::model) fn is_retired(db: &Connection, id: CardId) -> Result<
 /// Enumerate the closed identities in the same snapshot as the subscriber baseline.
 pub(in crate::host::model) fn closed_pane_ids(db: &Connection) -> Result<Vec<CardId>, String> {
     db.prepare_cached(
-        "SELECT DISTINCT pane FROM retired_panes
-         WHERE pane NOT IN (SELECT id FROM panes) ORDER BY pane",
+        "SELECT pane FROM retired_panes WHERE pane NOT IN (SELECT id FROM panes)
+         UNION
+         SELECT pane FROM scope_retired_panes WHERE pane NOT IN (SELECT id FROM panes)
+         ORDER BY pane",
     )
     .map_err(sql)?
     .query_map([], |row| row.get::<_, String>(0))
