@@ -895,7 +895,21 @@ fn assert_no_detached_close_publication(requests: &TestModelRequests, card: Card
 
 #[test]
 fn a_detached_close_waiting_for_seed_distinguishes_transfer_from_retirement() {
-    for restart in [false, true] {
+    use crate::workspace_model::delta::ViewChanges;
+
+    #[derive(Debug)]
+    enum Delivery {
+        Watcher,
+        SourceRead,
+        OlderSnapshot,
+        Restart,
+    }
+    for delivery in [
+        Delivery::Watcher,
+        Delivery::SourceRead,
+        Delivery::OlderSnapshot,
+        Delivery::Restart,
+    ] {
         for moved in [false, true] {
             let (mut app, source, destination, pane, requests) = detached_close_waiting_for_seed();
             let before = app.workspace_model.clone();
@@ -922,7 +936,46 @@ fn a_detached_close_waiting_for_seed_distinguishes_transfer_from_retirement() {
                 (change, vec![source.clone()])
             };
             advance_views(&mut after, &scopes);
-            let update = if restart {
+            if matches!(delivery, Delivery::SourceRead | Delivery::OlderSnapshot) {
+                let saved = app.durable.pending_pane_closes[&pane.id].clone();
+                let attempt = app.shared_views.seed_attempts[&source];
+                let request = seed_request(&app, &source, attempt);
+                // A no-op seed is acknowledged at the old sequence. Its
+                // follow-up read sees the peer's newer edit in the source
+                // scope alone, before the watcher supplies the whole edge.
+                drop(
+                    app.apply_workspace_model_update(ModelUpdate::SeedCommitted {
+                        attempt,
+                        receipt: EditReceipt {
+                            identity: before.identity,
+                            sequence: before.sequence,
+                            effects: EditEffects::default(),
+                        },
+                        edit: request.edit,
+                        views: ViewChanges {
+                            sequence: before.sequence,
+                            observed: HashMap::from([(source.clone(), after.sequence)]),
+                            views: vec![view_in(&after, &source).unwrap().clone()],
+                            ..ViewChanges::default()
+                        },
+                    }),
+                );
+                assert!(app.shared_views.initialized.contains(&source));
+                assert!(!app.listed_in_registry(pane.id));
+                assert_eq!(app.durable.pending_pane_closes.get(&pane.id), Some(&saved));
+                assert!(notices(&app).is_empty());
+                assert_no_detached_close_publication(&requests, pane.id);
+                if matches!(delivery, Delivery::OlderSnapshot) {
+                    // Overlaying the newer source on a complete read taken
+                    // before the peer's edit still leaves a partial model.
+                    drop(app.apply_workspace_model_update(ModelUpdate::Read(before.clone())));
+                    assert!(!app.shared_views.closed.contains(&pane.id));
+                    assert_eq!(app.durable.pending_pane_closes.get(&pane.id), Some(&saved));
+                    assert!(notices(&app).is_empty());
+                    assert_no_detached_close_publication(&requests, pane.id);
+                }
+            }
+            let update = if matches!(delivery, Delivery::Restart) {
                 app.shared_views = State::for_workspace(&app.durable);
                 app.workspace_model = WorkspaceModel::default().into();
                 app.publish_view_changes();
@@ -941,7 +994,11 @@ fn a_detached_close_waiting_for_seed_distinguishes_transfer_from_retirement() {
                 .then(|| closed_here_notice(&app, pane.id))
                 .into_iter()
                 .collect();
-            assert_eq!(notices(&app), expected, "restart={restart} moved={moved}");
+            assert_eq!(
+                notices(&app),
+                expected,
+                "delivery={delivery:?} moved={moved}"
+            );
             assert!(app.durable.pending_pane_closes.is_empty());
             assert!(app.shared_views.detached_closes.is_empty());
             assert!(!app.card_state(pane.id).unwrap().existence.is_open());

@@ -398,16 +398,31 @@ impl Cagents {
             if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
                 return true;
             }
-            if close.registry != self.workspace_model.identity {
-                self.settle_detached_close(&close.scope, close.operation.as_uuid());
+            let operation = close.operation.as_uuid();
+            if close.registry != self.workspace_model.identity
+                || self.shared_views.closed.contains(card)
+            {
+                self.settle_detached_close(&close.scope, operation);
                 return false;
             }
             let still_at_source = self.workspace_model.views.iter().any(|view| {
                 view.scope == close.scope && view.panes.iter().any(|pane| pane.id == *card)
             });
             let refusal = if !still_at_source {
-                // The source's absence alone cannot distinguish a retirement
-                // from a transfer. The close may only affect its old scope.
+                if !self.listed_in_registry(*card) {
+                    // A scoped read can lose the source before the watcher
+                    // delivers its replacement. Until the registry proves a
+                    // close or shows a new placement, only a whole snapshot
+                    // can establish absence. Both maps retain only view
+                    // evidence newer than that snapshot.
+                    if !self.shared_views.view_sequences.is_empty()
+                        || !self.shared_views.scope_absences.is_empty()
+                    {
+                        return true;
+                    }
+                    self.settle_detached_close(&close.scope, operation);
+                    return false;
+                }
                 Some(views::REMOVAL_SOURCE_CONFLICT.to_owned())
             } else if self.shared_views.seeding.contains(&close.scope) {
                 // An explicit retry can retain the last refusal's reason
@@ -417,7 +432,6 @@ impl Cagents {
                 self.shared_views.seed_failures.get(&close.scope).cloned()
             };
             if let Some(error) = refusal {
-                let operation = close.operation.as_uuid();
                 self.settle_detached_close(&close.scope, operation);
                 self.report_refused_close(&close.scope, operation, *card, &error);
                 return false;
@@ -428,11 +442,9 @@ impl Cagents {
             if !self.publish_pending_pane_close(close, closed_at) {
                 return true;
             }
-            self.shared_views.pending.push((
-                close.operation.as_uuid(),
-                close.scope.clone(),
-                close.change.clone(),
-            ));
+            self.shared_views
+                .pending
+                .push((operation, close.scope.clone(), close.change.clone()));
             // Only the publisher retries this operation while the window is
             // open. A restart can resume the original ID from the snapshot.
             false
