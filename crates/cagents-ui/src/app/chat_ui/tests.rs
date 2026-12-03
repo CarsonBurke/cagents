@@ -268,6 +268,23 @@ fn native_permissions_opens_locally_even_while_busy_and_preserves_attachments() 
     );
 }
 
+#[test]
+fn codex_permission_shortcut_can_open_during_a_turn() {
+    let (mut app, card, _) = live_app(Some("permissions"));
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime.session.launch.provider = Provider::Codex;
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.permission_mode = Some("readOnly".into());
+    snapshot.capabilities.permission_modes = vec!["readOnly".into(), "yolo".into()];
+
+    drop(app.open_chat_control(crate::workspace_widget::GlobalShortcut::ChatPermissions));
+
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.permission_picker);
+    assert!(runtime.picker_keyboard);
+}
+
 /// Something tried at the composer that didn't happen is said there, as
 /// a note about that try. The conversation did nothing wrong, so it reports
 /// no error, and its turn keeps its own outcome.

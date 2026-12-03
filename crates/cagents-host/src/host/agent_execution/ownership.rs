@@ -128,11 +128,14 @@ pub(in crate::host) fn interactive(
 }
 
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
-    // A side question reads the conversation without joining it, so asking
-    // one takes no agent over from its owner.
+    // A side question does not join the conversation. A permission mode
+    // change is a decision only the person can make on the owner's behalf.
     !matches!(
         command,
-        Command::Refresh | Command::LoadEarlier | Command::SideQuestion(_)
+        Command::Refresh
+            | Command::LoadEarlier
+            | Command::SideQuestion(_)
+            | Command::SetPermissionMode { .. }
     ) && !stops_for_update(host, command)
 }
 

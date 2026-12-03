@@ -492,6 +492,7 @@ fn create_inner(
         spec.arguments.push("app-server".into());
         spec.stdout_noise = Some(embedded_protocol_frame);
     }
+    let permissions = Permissions::for_transport(&spec.transport);
     Ok((
         spec,
         Box::new(Codex {
@@ -535,6 +536,7 @@ fn create_inner(
             held_stop: HeldStop::None,
             notification_turn: None,
             observed_turn_start: None,
+            permissions,
             notification_revision: 0,
             busy: false,
             compaction_starting: false,
@@ -716,6 +718,7 @@ enum Pending {
     },
     Models,
     Skills,
+    PermissionMode,
     History {
         earlier: bool,
         source_order: u64,
@@ -792,6 +795,93 @@ fn permission_mode(approval: &Value, sandbox: &Value) -> Option<&'static str> {
         _ => None,
     }
 }
+#[derive(Default)]
+struct Permissions {
+    /// The provider's confirmed settings for turns yet to start.
+    configured: Option<String>,
+    delegation: DelegationCeiling,
+    /// After an accepted write, wait for the matching settings notification.
+    pending: Option<String>,
+}
+
+/// An actor-wide authority cannot tell which policy a tool inherited:
+/// settings can overtake queued turns, turn/start can steer an existing
+/// turn, and earlier work can outlive the turn that issued it. Only lower
+/// this ceiling over an actor's lifetime.
+#[derive(Default)]
+enum DelegationCeiling {
+    #[default]
+    Unobserved,
+    Confirmed(String),
+    Unconfirmed,
+}
+
+impl Permissions {
+    fn for_transport(transport: &TransportSpec) -> Self {
+        // A shared or adopted server can still be running work issued
+        // before this attachment, even if the thread itself reports idle.
+        let delegation = if matches!(transport, TransportSpec::UnixWebSocket { .. }) {
+            DelegationCeiling::Unconfirmed
+        } else {
+            DelegationCeiling::Unobserved
+        };
+        Self {
+            delegation,
+            ..Self::default()
+        }
+    }
+
+    fn configure(&mut self, approval: &Value, sandbox: &Value, step: &mut Step) {
+        let configured = match (approval.as_str(), sandbox["type"].as_str()) {
+            (
+                Some(approval @ ("untrusted" | "on-request" | "on-failure" | "never")),
+                Some(sandbox @ ("readOnly" | "workspaceWrite" | "dangerFullAccess")),
+            ) => {
+                let sandbox = match sandbox {
+                    "readOnly" => "read-only",
+                    "workspaceWrite" => "workspace-write",
+                    _ => "danger-full-access",
+                };
+                Some(format!("{approval}/{sandbox}"))
+            }
+            _ => None,
+        };
+        if matches!(self.delegation, DelegationCeiling::Unobserved) {
+            self.delegation = configured
+                .clone()
+                .map_or(DelegationCeiling::Unconfirmed, DelegationCeiling::Confirmed);
+        } else {
+            self.restrict_delegation(configured.as_deref());
+        }
+        self.configured = configured;
+        if self.configured == self.pending {
+            self.pending = None;
+        }
+        step.events.push(Event::PermissionMode(
+            permission_mode(approval, sandbox).map(str::to_owned),
+        ));
+    }
+
+    fn allows_busy_change(&self, requested: &str) -> bool {
+        self.configured.as_deref().is_some_and(|configured| {
+            crate::agent_execution::permission::common_codex_ceiling(configured, requested)
+                .as_deref()
+                == Some(configured)
+        })
+    }
+
+    fn restrict_delegation(&mut self, mode: Option<&str>) {
+        let ceiling = match (&self.delegation, mode) {
+            (DelegationCeiling::Confirmed(previous), Some(mode)) => {
+                crate::agent_execution::permission::common_codex_ceiling(previous, mode)
+            }
+            _ => None,
+        };
+        self.delegation =
+            ceiling.map_or(DelegationCeiling::Unconfirmed, DelegationCeiling::Confirmed);
+    }
+}
+
 struct PendingRequest {
     frame: Value,
     actions: BTreeMap<String, Value>,
@@ -932,6 +1022,7 @@ struct Codex {
     /// replace it; they can arrive after a newer turn's start.
     notification_turn: Option<String>,
     observed_turn_start: Option<String>,
+    permissions: Permissions,
     notification_revision: u64,
     busy: bool,
     /// The server acknowledges submission before its turn starts. Keep
@@ -2793,6 +2884,15 @@ impl Codex {
 }
 
 impl Adapter for Codex {
+    fn delegation_mode(&self) -> Option<Result<&str, &'static str>> {
+        Some(match &self.permissions.delegation {
+            DelegationCeiling::Confirmed(mode) if self.attached => Ok(mode.as_str()),
+            _ => Err(
+                "Codex has not confirmed a permission mode this conversation can delegate. Ask the person to grant the permission in cagents.",
+            ),
+        })
+    }
+
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         // Only interrupt a named turn. The ordinary stop can wait for a
         // provider turn ID, which could name the next queued prompt.
@@ -3078,20 +3178,35 @@ impl Adapter for Codex {
                 })?;
             }
             Command::SetPermissionMode { mode } => {
-                if !self.direct_input || self.busy {
-                    return Err("Codex permissions can be changed only on an idle, writable thread".into());
+                if !self.direct_input {
+                    return Err("Codex permissions can be changed only on a writable thread".into());
                 }
-                let (approval, sandbox) = match mode.as_str() {
-                    "yolo" => ("never", "dangerFullAccess"),
-                    "workspaceWrite" => ("on-request", "workspaceWrite"),
-                    "readOnly" => ("on-request", "readOnly"),
+                if self.permissions.pending.is_some()
+                    || self.pending.values().any(|pending| matches!(pending, Pending::PermissionMode))
+                {
+                    return Err("A Codex permission change is waiting for confirmation".into());
+                }
+                let (approval, sandbox, confirmed) = match mode.as_str() {
+                    "yolo" => ("never", "dangerFullAccess", "never/danger-full-access"),
+                    "workspaceWrite" => ("on-request", "workspaceWrite", "on-request/workspace-write"),
+                    "readOnly" => ("on-request", "readOnly", "on-request/read-only"),
                     _ => return Err("Unsupported Codex permission mode".into()),
                 };
+                if (self.busy || self.starting_turn()) && !self.permissions.allows_busy_change(confirmed) {
+                    return Err("Wait for this Codex turn to finish before choosing a stricter or unconfirmed permission mode".into());
+                }
+                if self.permissions.configured.as_deref() == Some(confirmed) {
+                    return Ok(step);
+                }
                 self.call(&mut step, "thread/settings/update", json!({
                     "threadId": self.thread,
                     "approvalPolicy": approval,
                     "sandboxPolicy": {"type": sandbox},
-                }), Pending::Other)?;
+                }), Pending::PermissionMode)?;
+                // A queued turn can start under the changed setting before
+                // its lifecycle reaches us. Publish this cap before the write.
+                self.permissions.restrict_delegation(Some(confirmed));
+                self.permissions.pending = Some(confirmed.into());
             }
             Command::Compact => {
                 if !self.capabilities().compact || self.busy || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
@@ -3277,6 +3392,9 @@ impl Codex {
                 self.history_loading = false;
             }
             if let Some(error) = frame.get("error") {
+                if matches!(pending, Pending::PermissionMode) {
+                    self.permissions.pending = None;
+                }
                 // The courier delivers it after the turn instead; the
                 // conversation has nothing to show for it.
                 if let Pending::CourierSteer { turn } = pending {
@@ -3571,10 +3689,16 @@ impl Codex {
                     self.running_model = self.effective_model.clone();
                     self.running_reasoning = self.effective_reasoning.clone();
                     self.busy = thread["status"]["type"] == "active";
-                    step.events.push(Event::PermissionMode(
-                        permission_mode(&result["approvalPolicy"], &result["sandbox"])
-                            .map(str::to_owned),
-                    ));
+                    // A busy attachment can already have other settings
+                    // waiting for its next turn. It proves no running mode.
+                    if self.busy {
+                        self.permissions.delegation = DelegationCeiling::Unconfirmed;
+                    }
+                    self.permissions.configure(
+                        &result["approvalPolicy"],
+                        &result["sandbox"],
+                        &mut step,
+                    );
                     step.events
                         .push(Event::Waiting(waiting_on_user(&thread["status"])));
                     let cleared = matches!(renamed, Some(None));
@@ -4316,6 +4440,7 @@ impl Codex {
                         self.thread_state(&result["thread"], true, &mut step)?;
                     }
                 }
+                Pending::PermissionMode => {}
                 Pending::CourierSteer { .. } => self.courier_steer = Some(Ok(())),
             }
             return Ok(step);
@@ -4505,12 +4630,16 @@ impl Codex {
                     self.fast_mode_event(&mut step);
                     step.events.push(Event::Capabilities(self.capabilities()));
                 }
-                let mode = permission_mode(
-                    &params["threadSettings"]["approvalPolicy"],
-                    &params["threadSettings"]["sandboxPolicy"],
-                );
-                step.events
-                    .push(Event::PermissionMode(mode.map(str::to_owned)));
+                if thread.is_some()
+                    && (settings.get("approvalPolicy").is_some()
+                        || settings.get("sandboxPolicy").is_some())
+                {
+                    self.permissions.configure(
+                        &settings["approvalPolicy"],
+                        &settings["sandboxPolicy"],
+                        &mut step,
+                    );
+                }
                 if !self.selection_dirty {
                     self.selected = params["threadSettings"]["model"]
                         .as_str()

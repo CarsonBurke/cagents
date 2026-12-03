@@ -160,7 +160,7 @@ def scenario_class(peer, storage, listener):
                     or not {"thread", "child", "latest"} <= set(state)
                     or set(state) - {"thread", "child", "grandchild", "second", "latest",
                                      "child_latest", "second_latest", "interrupting", "model",
-                                     "reasoning"}):
+                                     "reasoning", "approval", "sandbox"}):
                 raise ValueError("invalid persisted rehearsal app-server state")
             model = state.get("model", "fixture-mini")
             reasoning = state.get("reasoning")
@@ -168,6 +168,10 @@ def scenario_class(peer, storage, listener):
                 raise ValueError("invalid persisted rehearsal model")
             if reasoning is not None and (not isinstance(reasoning, str) or not reasoning):
                 raise ValueError("invalid persisted rehearsal reasoning effort")
+            if state.get("approval", "on-request") not in ("untrusted", "on-request", "on-failure", "never"):
+                raise ValueError("invalid persisted rehearsal approval policy")
+            if state.get("sandbox", "readOnly") not in ("readOnly", "workspaceWrite", "dangerFullAccess"):
+                raise ValueError("invalid persisted rehearsal sandbox")
             thread_path(state["thread"])
             thread_path(state["child"])
             for thread in ("grandchild", "second"):

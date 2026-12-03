@@ -2272,6 +2272,28 @@ fn opening_a_console_repairs_a_legacy_ended_pane_and_close_retires_it() {
     let terminal = host.lock().unwrap().terminals[&session.id].handle.clone();
     assert!(!terminal.is_completed());
 
+    let refusal = super::console(
+        &host,
+        &agent_authority(&host, agent.id),
+        agent.id,
+        crate::agent_execution::ConsoleCommand::Control(Command::SetPermissionMode {
+            mode: "bypassPermissions".into(),
+        }),
+    );
+    assert!(
+        refusal
+            .unwrap_err()
+            .to_string()
+            .contains("from the chat pane")
+    );
+    assert!(
+        !store
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent.id)
+            .unwrap()
+    );
+
     close(&host, &Authority::default(), agent.id).unwrap();
     assert_eq!(
         saved(&store),
@@ -4955,6 +4977,91 @@ fn a_person_approving_a_limited_agent_s_child_leaves_the_child_with_it() {
     assert_eq!(
         std::fs::read_to_string(root.join("decisions")).unwrap(),
         "allow\ndeny\n"
+    );
+}
+
+#[test]
+fn a_person_changes_a_childs_permission_mode_without_taking_it_over() {
+    if isolated("a_person_changes_a_childs_permission_mode_without_taking_it_over").is_some() {
+        return;
+    }
+    let (host, mut request, _) = fixture();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("default".into());
+    let lead = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, lead.run.id).state, State::Succeeded);
+    let lead_authority = agent_authority(&host, lead.agent.id);
+    request.idempotency_key = "child".into();
+    let child = submit(&host, &lead_authority, request).unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let HostedSession::Chat(session) = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(child.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    super::super::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatAttach {
+            session: session.clone(),
+        },
+    )
+    .unwrap();
+    let change = ClientRequest::ChatCommand {
+        chat_id: session.id,
+        command: Command::SetPermissionMode {
+            mode: "acceptEdits".into(),
+        },
+    };
+
+    terminals::authenticate(&host, 18, &lead_authority).unwrap();
+    assert!(terminals::admit(&host, 18, &change).is_err());
+    assert!(matches!(
+        super::super::chat::process(&host, 17, change),
+        Ok(ServerResponse::Accepted)
+    ));
+    assert!(
+        !registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_is_interactive(child.agent.id)
+            .unwrap()
+    );
+    let followup = submit(
+        &host,
+        &lead_authority,
+        Submit {
+            name: None,
+            destination: Destination::Existing(child.agent.id),
+            prompt: "another task".into(),
+            idempotency_key: "still-owned".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, followup.run.id).state, State::Succeeded);
+    let child_authority = agent_authority(&host, child.agent.id);
+    assert_eq!(
+        caller_ceiling(&host, &child_authority)
+            .unwrap()
+            .unwrap()
+            .tier(),
+        crate::agent_execution::permission::Tier::AutoEdit
+    );
+    assert_eq!(
+        caller_ceiling(&host, &lead_authority)
+            .unwrap()
+            .unwrap()
+            .tier(),
+        crate::agent_execution::permission::Tier::Ask
     );
 }
 

@@ -588,10 +588,13 @@ struct CompactionReceipts {
     outcomes: VecDeque<(uuid::Uuid, crate::agent_execution::CompactionOutcome)>,
 }
 
+struct DelegationMode(Mutex<Result<String, &'static str>>);
+
 struct Inner {
     commands: crossbeam_channel::Sender<CommandRequest>,
     wake: Mutex<UnixStream>,
     state: Arc<Mutex<Snapshot>>,
+    delegation_mode: Option<Arc<DelegationMode>>,
     confirmed_session: Arc<Mutex<Option<String>>>,
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
@@ -993,6 +996,9 @@ impl LocalHandle {
             .filter(|scope| scope.provider == crate::agent::Provider::Antigravity)
             .and_then(|scope| login_probe::Probe::new(&spec, scope, &wake).ok());
         let (commands, incoming) = crossbeam_channel::bounded(64);
+        let delegation_mode = adapter
+            .delegation_mode()
+            .map(|mode| Arc::new(DelegationMode(Mutex::new(mode.map(str::to_owned)))));
         let state = Arc::new(Mutex::new(Snapshot {
             session_id,
             ..Snapshot::default()
@@ -1026,6 +1032,7 @@ impl LocalHandle {
             commands,
             wake: Mutex::new(wake),
             state: state.clone(),
+            delegation_mode: delegation_mode.clone(),
             confirmed_session: confirmed_session.clone(),
             agent_addresses: agent_addresses.clone(),
             prompt_cache: prompt_cache.clone(),
@@ -1098,6 +1105,7 @@ impl LocalHandle {
                     native_installed: native_installed.clone(),
                     adapter,
                     state,
+                    delegation_mode,
                     confirmed_session,
                     agent_addresses,
                     prompt_cache,
@@ -1992,7 +2000,18 @@ impl LocalHandle {
             .usage
             .clone()
     }
-    /// The provider-confirmed permission mode, without publishing a snapshot.
+    pub(crate) fn delegation_mode(&self) -> Result<Option<String>, &'static str> {
+        if let Some(mode) = &self.0.delegation_mode {
+            return mode
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .map(Some);
+        }
+        Ok(self.permission_mode())
+    }
+
     pub(crate) fn permission_mode(&self) -> Option<String> {
         self.0
             .state
@@ -3378,6 +3397,7 @@ struct Actor {
     native_installed: Arc<AtomicBool>,
     adapter: Box<dyn Adapter>,
     state: Arc<Mutex<Snapshot>>,
+    delegation_mode: Option<Arc<DelegationMode>>,
     confirmed_session: Arc<Mutex<Option<String>>>,
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
@@ -5141,6 +5161,16 @@ impl Actor {
         mut step: Step,
         confirmed: Option<Option<String>>,
     ) -> Result<(), String> {
+        // Publish the execution policy before writing a request or exposing
+        // the step's display metadata. Neither can authorize delegation.
+        if let Some(mode) = &self.delegation_mode
+            && let Some(next) = self.adapter.delegation_mode()
+        {
+            let mut mode = mode.0.lock().unwrap_or_else(|p| p.into_inner());
+            if mode.as_ref().map(String::as_str).map_err(|error| *error) != next {
+                *mode = next.map(str::to_owned);
+            }
+        }
         // Everything that names a turn by what began it, from the live
         // preview to the notifications this frame sends, reads it as the
         // transcript shows it: a prompt cagents or another agent sent is
