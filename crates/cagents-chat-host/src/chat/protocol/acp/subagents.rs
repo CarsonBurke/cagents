@@ -4,9 +4,9 @@
 //! names its `Role` and gives its `Prompt`, and which reports `completed` as
 //! soon as the subagent has started. The subagent's own steps then arrive in
 //! the parent session under the tool call ID `<child session ID>:<call ID>`,
-//! but only those that need approval: its reads, its messages and its report
-//! to the parent are not streamed. The turn ends once its subagents have
-//! reported, and a stopped turn fails their commands.
+//! including the steps that need approval. The stream may omit its reads,
+//! messages and report to the parent. An observed live child tool can
+//! outlast a parent prompt, and a stopped session fails those commands.
 //!
 //! Agy's saved invocation result can identify the child that it started.
 //! Without it, a child can be matched by the tool evidence it reports or
@@ -15,7 +15,7 @@
 //! evidence is available.
 use super::subagent_records::Records;
 use super::tool_item;
-use super::tools::{self, Calls};
+use super::tools::{self, CallEnd, Calls};
 use crate::chat::{Event, ToolStatus};
 use crate::notifications::Kind;
 use serde_json::Value;
@@ -94,7 +94,8 @@ pub(super) struct Subagents {
     next_invocation: usize,
     /// The retention limit has hidden a potential match or competing child.
     incomplete: bool,
-    /// The subagents of this turn, which end with it.
+    /// The subagents attached to this turn. Detached work is observed
+    /// independently through each child's calls.
     live: Vec<String>,
     /// This turn's calls still pending, such as one awaiting the reader's
     /// approval, whose subagents have not started.
@@ -231,6 +232,7 @@ impl Subagents {
     /// is one of the parent's own.
     pub fn step(
         &mut self,
+        observe_start: bool,
         update: &Value,
         live: bool,
         session: Option<&str>,
@@ -239,6 +241,7 @@ impl Subagents {
         let id = update["toolCallId"].as_str()?;
         let child = child_of(id)?.to_owned();
         let mut events = Vec::new();
+        let mut new_row = false;
         if !self.children.contains_key(&child) {
             let known = self
                 .evicted
@@ -266,20 +269,7 @@ impl Subagents {
                 .or_else(|| self.match_child(recorded, update, live))
                 .unwrap_or_else(|| child.clone());
             if new && subagent == child {
-                events.push(Event::Subagent {
-                    id: child.clone(),
-                    kind: String::new(),
-                    description: String::new(),
-                    status: Some(if live {
-                        ToolStatus::Running
-                    } else {
-                        ToolStatus::Ended
-                    }),
-                    background: Some(false),
-                    model: None,
-                    waiting: Some(false),
-                    detail: None,
-                });
+                new_row = true;
                 if live {
                     self.keep_live(child.clone());
                     if self.provisional.len() == MAX_CHILDREN {
@@ -293,15 +283,26 @@ impl Subagents {
                 }
             }
             while self.order.len() >= MAX_CHILDREN {
-                let Some(index) = self.order.iter().position(|id| {
-                    self.children
-                        .get(id)
-                        .is_some_and(|child| !child.calls.has_requests())
-                }) else {
+                let mut candidates = self
+                    .order
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, id)| !self.children[*id].calls.has_requests());
+                let Some((index, _)) = candidates
+                    .clone()
+                    .find(|(_, id)| !self.children[*id].calls.has_confirmed_work())
+                    .or_else(|| candidates.next())
+                else {
                     break;
                 };
                 let oldest = self.order.remove(index).unwrap();
-                let gone = self.children.remove(&oldest).unwrap();
+                let mut gone = self.children.remove(&oldest).unwrap();
+                if !self.is_live(&gone.subagent) && gone.calls.has_confirmed_work() {
+                    // The old row may outlive our correlation cache. End
+                    // its observed activity when we forget its tool IDs.
+                    events.extend(gone.settle_steps(CallEnd::Forgotten));
+                    events.push(detached(gone.subagent.clone(), ToolStatus::Ended, false));
+                }
                 self.incomplete |= self.provisional.iter().any(|child| child.id == oldest);
                 if self.evicted.len() == MAX_INVOCATIONS {
                     self.evicted.pop_front();
@@ -317,12 +318,43 @@ impl Subagents {
                 },
             );
         }
+        let attached = self.is_live(&self.children.get(&child)?.subagent);
         let known = self.children.get_mut(&child)?;
-        if let Some((item, content)) = known.calls.merge(update, questions) {
+        let was_working = !attached && known.calls.has_confirmed_work();
+        let item = known.calls.merge(observe_start, update, questions);
+        let working = !attached && known.calls.has_confirmed_work();
+        if new_row {
+            events.push(Event::Subagent {
+                id: known.subagent.clone(),
+                kind: String::new(),
+                description: String::new(),
+                status: Some(if attached || working {
+                    ToolStatus::Running
+                } else {
+                    ToolStatus::Ended
+                }),
+                background: Some(working),
+                model: None,
+                waiting: Some(false),
+                detail: None,
+            });
+        }
+        if let Some((item, content)) = item {
             events.push(Event::SubagentItem {
                 id: known.subagent.clone(),
                 item: tool_item(item, content),
             });
+        }
+        if !new_row && working != was_working && !known.calls.has_requests() {
+            events.push(detached(
+                known.subagent.clone(),
+                if working {
+                    ToolStatus::Running
+                } else {
+                    ToolStatus::Ended
+                },
+                false,
+            ));
         }
         Some(events)
     }
@@ -528,6 +560,18 @@ impl Subagents {
         }
     }
 
+    pub fn request_released(&self, id: String, background: bool) -> Event {
+        if background
+            && self
+                .children
+                .values()
+                .any(|child| child.subagent == id && child.calls.has_confirmed_work())
+        {
+            return detached(id, ToolStatus::Running, false);
+        }
+        waiting(id, false, background)
+    }
+
     pub fn reopen_request(&mut self, id: &str) -> Option<Event> {
         let child = self.children.get_mut(child_of(id)?)?;
         let (item, content) = child.calls.reopen_request(id)?;
@@ -583,8 +627,8 @@ impl Subagents {
             .unwrap_or("Subagent")
     }
 
-    /// Ends the turn's subagents with it. A session Stop can also stop
-    /// the calls of children that were already running in the background.
+    /// Settles attached work when the parent replies. A child with a live
+    /// tool becomes detached, and a session Stop stops detached calls too.
     pub fn settle(
         &mut self,
         outcome: Kind,
@@ -593,16 +637,31 @@ impl Subagents {
     ) -> Vec<Event> {
         let mut events = Vec::new();
         self.reconcile(session, &mut events);
-        for child in self
-            .children
-            .values_mut()
-            .filter(|child| stop_background || self.live.contains(&child.subagent))
-        {
-            for (item, content) in child.calls.stop_running() {
-                events.push(Event::SubagentItem {
-                    id: child.subagent.clone(),
-                    item: tool_item(item, content),
-                });
+        let stopped = stop_background || outcome == Kind::Cancelled;
+        for child in self.children.values_mut() {
+            let attached = self.live.contains(&child.subagent);
+            if !attached && !stop_background {
+                continue;
+            }
+            let working = child.calls.has_confirmed_work();
+            let waiting = child.calls.has_requests();
+            if attached && (working || waiting) && !stopped {
+                self.live.retain(|id| id != &child.subagent);
+                events.push(detached(
+                    child.subagent.clone(),
+                    ToolStatus::Running,
+                    waiting,
+                ));
+            } else {
+                let end = if stopped {
+                    CallEnd::Stopped
+                } else {
+                    CallEnd::ParentReplied
+                };
+                events.extend(child.settle_steps(end));
+                if stop_background && !attached && working {
+                    events.push(detached(child.subagent.clone(), ToolStatus::Stopped, false));
+                }
             }
         }
         let status = match outcome {
@@ -663,6 +722,18 @@ impl Subagents {
     }
 }
 
+impl Child {
+    fn settle_steps(&mut self, end: CallEnd) -> impl Iterator<Item = Event> {
+        self.calls
+            .settle_running(end)
+            .into_iter()
+            .map(|(item, content)| Event::SubagentItem {
+                id: self.subagent.clone(),
+                item: tool_item(item, content),
+            })
+    }
+}
+
 fn names(prompt: &str, text: &str) -> bool {
     text.len() >= MIN_EVIDENCE && prompt.contains(text)
 }
@@ -679,14 +750,27 @@ pub(super) fn waiting(id: String, waiting: bool, background: bool) -> Event {
         id,
         kind: String::new(),
         description: String::new(),
-        // A request proves the child is active while it needs an answer.
-        // After that the parent stream supplies no child lifecycle signal.
+        // A request can be the only evidence of activity in a detached
+        // child. With no observed work after it is cleared, end the row.
         status: background.then_some(if waiting {
             ToolStatus::Running
         } else {
             ToolStatus::Ended
         }),
         background: background.then_some(true),
+        model: None,
+        waiting: Some(waiting),
+        detail: None,
+    }
+}
+
+fn detached(id: String, status: ToolStatus, waiting: bool) -> Event {
+    Event::Subagent {
+        id,
+        kind: String::new(),
+        description: String::new(),
+        status: Some(status),
+        background: Some(true),
         model: None,
         waiting: Some(waiting),
         detail: None,

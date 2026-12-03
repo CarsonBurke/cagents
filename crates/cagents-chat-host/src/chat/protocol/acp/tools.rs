@@ -18,13 +18,41 @@ pub(super) const MAX_CALLS: usize = 128;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_DIFFS: usize = 64;
 
+/// Why the adapter is ending a group of calls.
+#[derive(Clone, Copy)]
+pub(super) enum CallEnd {
+    ParentReplied,
+    Stopped,
+    Forgotten,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum CallState {
+    #[default]
+    Unreported,
+    Known(ToolStatus),
+    /// No live work was observed when the parent replied. A later live
+    /// provider update can still identify a child tool from that turn.
+    ParentReplied,
+}
+
+impl CallState {
+    fn status(self) -> ToolStatus {
+        match self {
+            Self::Unreported => ToolStatus::Running,
+            Self::Known(status) => status,
+            Self::ParentReplied => ToolStatus::Stopped,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Call {
     title: String,
     /// The tool's own name, which Antigravity sends beside its title.
     name: String,
     kind: String,
-    status: Option<ToolStatus>,
+    state: CallState,
     /// Text the call produced, from its `content` blocks.
     output: Option<String>,
     /// A form answer recorded by the client, independent of provider content.
@@ -49,6 +77,8 @@ pub(super) struct Calls {
     order: VecDeque<String>,
     /// Calls the reader can still answer, which must retain their transcript.
     requests: HashSet<String>,
+    /// Calls with a live start observation and no later stop or approval.
+    confirmed_work: usize,
     evicted: bool,
 }
 
@@ -66,6 +96,12 @@ impl Calls {
     pub fn waiting(&mut self, id: &str, open: bool) {
         if open {
             self.requests.insert(id.to_owned());
+            // This call needs a new start observation after the request.
+            // An earlier run of it cannot prove execution after release.
+            if let Some(call) = self.calls.get_mut(id) {
+                self.confirmed_work -= usize::from(call.working());
+                call.started = false;
+            }
         } else {
             self.requests.remove(id);
         }
@@ -77,21 +113,19 @@ impl Calls {
 
     /// Merges a `tool_call`, a `tool_call_update` or a permission request's
     /// `toolCall` into what is known of the call, and returns the step to
-    /// show for it.
+    /// show for it. Historic child frames and approval cards supply content
+    /// without establishing that a tool is executing now.
     pub fn merge(
         &mut self,
+        observe_start: bool,
         update: &Value,
         questions: Option<(&super::question_records::Records, &str)>,
     ) -> Option<(String, ItemContent)> {
         let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
         let new = !self.contains(id);
         if new {
-            if self.order.len() >= MAX_CALLS
-                && let Some(index) = self.order.iter().position(|id| !self.requests.contains(id))
-                && let Some(oldest) = self.order.remove(index)
-            {
-                self.calls.remove(&oldest);
-                self.evicted = true;
+            if self.order.len() >= MAX_CALLS {
+                self.evict_one();
             }
             self.order.push_back(id.to_owned());
         }
@@ -106,14 +140,21 @@ impl Calls {
             call.kind = kind.to_owned();
         }
         if let Some(reported) = update["status"].as_str() {
-            call.started |= reported == "in_progress";
-            // A finished call stays finished: a revision delivered out of
-            // order, or a late copy of the original call, says less.
+            let before = usize::from(call.working());
+            let correct_parent_reply = observe_start
+                && !call.declined
+                && reported != "pending"
+                && matches!(call.state, CallState::ParentReplied);
+            // Keep provider outcomes and explicit stops terminal. A live
+            // start or result can replace an inferred stop at parent reply.
             if let Some(status) = status(reported)
-                && call.status.is_none_or(ToolStatus::is_live)
+                && (call.state.status().is_live() || correct_parent_reply)
             {
-                call.status = Some(status);
+                call.state = CallState::Known(status);
+                call.started |=
+                    observe_start && reported == "in_progress" && !self.requests.contains(id);
             }
+            self.confirmed_work = self.confirmed_work - before + usize::from(call.working());
         }
         if let Some(content) = update["content"].as_array() {
             let (output, diffs) = contents(content);
@@ -151,6 +192,25 @@ impl Calls {
             call.looked_up_question = true;
         }
         Some((format!("tool:{id}"), call.content()))
+    }
+
+    fn evict_one(&mut self) {
+        let mut candidates = self
+            .order
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| !self.requests.contains(*id));
+        let Some((index, _)) = candidates
+            .clone()
+            .find(|(_, id)| !self.calls[*id].working())
+            .or_else(|| candidates.next())
+        else {
+            return;
+        };
+        let oldest = self.order.remove(index).unwrap();
+        let call = self.calls.remove(&oldest).unwrap();
+        self.confirmed_work -= usize::from(call.working());
+        self.evicted = true;
     }
 
     /// Keeps what the reader answered to the call `id`'s question as its
@@ -197,7 +257,7 @@ impl Calls {
             if call.kind == "execute"
                 && call.started
                 && !call.background
-                && call.status == Some(ToolStatus::Running)
+                && call.state.status() == ToolStatus::Running
             {
                 call.background = true;
             }
@@ -207,8 +267,15 @@ impl Calls {
     /// Notes that the reader refused `id`.
     pub fn declined(&mut self, id: &str) {
         if let Some(call) = self.calls.get_mut(id) {
+            self.confirmed_work -= usize::from(call.working());
             call.declined = true;
         }
+    }
+
+    /// A live start notification, neither a pending tool nor the card that
+    /// asks permission to run it, establishes current work.
+    pub fn has_confirmed_work(&self) -> bool {
+        self.confirmed_work > 0
     }
 
     /// Whether something is still running and all of it runs in the
@@ -218,7 +285,7 @@ impl Calls {
         let mut live = self
             .calls
             .values()
-            .filter(|call| !call.declined && call.status.is_none_or(ToolStatus::is_live))
+            .filter(|call| !call.declined && call.state.status().is_live())
             .peekable();
         live.peek().is_some() && live.all(|call| call.background)
     }
@@ -227,10 +294,11 @@ impl Calls {
     /// is still active. A provider result or a reader's refusal stands.
     pub fn reopen_request(&mut self, id: &str) -> Option<(String, ItemContent)> {
         let call = self.calls.get_mut(id)?;
-        if call.status != Some(ToolStatus::Stopped) || call.declined {
+        if !matches!(call.state, CallState::ParentReplied) || call.declined {
             return None;
         }
-        call.status = Some(ToolStatus::Running);
+        call.started = false;
+        call.state = CallState::Known(ToolStatus::Running);
         Some((format!("tool:{id}"), call.content()))
     }
 
@@ -239,21 +307,34 @@ impl Calls {
         id: &str,
         status: ToolStatus,
     ) -> Option<(String, ItemContent)> {
-        self.calls
-            .get_mut(id)?
-            .settle(status)
-            .map(|content| (format!("tool:{id}"), content))
+        let call = self.calls.get_mut(id)?;
+        let before = usize::from(call.working());
+        let content = call.settle(CallState::Known(status))?;
+        self.confirmed_work = self.confirmed_work - before + usize::from(call.working());
+        Some((format!("tool:{id}"), content))
     }
 
     /// Ends every call still running, as a turn's end does: whatever it was
     /// doing stopped with the turn.
     pub fn stop_running(&mut self) -> Vec<(String, ItemContent)> {
+        self.settle_running(CallEnd::Stopped)
+    }
+
+    /// Settle retained steps when the adapter can no longer observe them.
+    pub fn settle_running(&mut self, end: CallEnd) -> Vec<(String, ItemContent)> {
+        let state = match end {
+            CallEnd::ParentReplied => CallState::ParentReplied,
+            CallEnd::Stopped => CallState::Known(ToolStatus::Stopped),
+            CallEnd::Forgotten => CallState::Known(ToolStatus::Ended),
+        };
         let mut stopped = Vec::new();
         for id in &self.order {
             let Some(call) = self.calls.get_mut(id) else {
                 continue;
             };
-            if let Some(content) = call.settle(ToolStatus::Stopped) {
+            let before = usize::from(call.working());
+            if let Some(content) = call.settle(state) {
+                self.confirmed_work = self.confirmed_work - before + usize::from(call.working());
                 stopped.push((format!("tool:{id}"), content));
             }
         }
@@ -305,12 +386,17 @@ impl Calls {
 }
 
 impl Call {
-    fn settle(&mut self, status: ToolStatus) -> Option<ItemContent> {
-        if !self.status.is_none_or(ToolStatus::is_live) {
+    fn working(&self) -> bool {
+        self.started && self.state.status() == ToolStatus::Running && !self.declined
+    }
+
+    fn settle(&mut self, state: CallState) -> Option<ItemContent> {
+        if !self.state.status().is_live() && !matches!(self.state, CallState::ParentReplied) {
             return None;
         }
-        self.status = Some(status);
-        Some(self.content())
+        let changed = self.state.status().is_live() || self.state.status() != state.status();
+        self.state = state;
+        changed.then(|| self.content())
     }
 
     fn is_question(&self) -> bool {
@@ -318,7 +404,7 @@ impl Call {
     }
 
     fn content(&self) -> ItemContent {
-        let status = self.status.unwrap_or(ToolStatus::Running);
+        let status = self.state.status();
         if let Some(diffs) = &self.diffs {
             return ItemContent::Changes {
                 changes: diffs.clone(),

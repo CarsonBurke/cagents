@@ -1308,12 +1308,34 @@ impl Acp {
         for (id, content) in self.calls.stop_running() {
             step.events.push(Event::Item(tool_item(id, content)));
         }
+        let stop_background = turn.cancelling && self.profile.cancel_stops_background;
+        // A child can retain its request after a successful parent reply,
+        // or if the provider has shown that another of its tools is running.
+        if !turn.cancelling && kind != Kind::Cancelled {
+            for permission in self.permissions.values_mut() {
+                if permission.subagent.as_deref().is_some_and(|child| {
+                    (kind == Kind::Succeeded && self.subagents.is_live(child))
+                        || self
+                            .subagents
+                            .calls(&permission.call)
+                            .is_some_and(tools::Calls::has_confirmed_work)
+                }) {
+                    permission.background = true;
+                }
+            }
+        }
         self.cancel_requests("The turn ended before it was answered", false, step);
-        step.events.extend(self.subagents.settle(
-            kind,
-            self.session.as_deref(),
-            turn.cancelling && self.profile.cancel_stops_background,
-        ));
+        step.events.extend(
+            self.subagents
+                .settle(kind, self.session.as_deref(), stop_background),
+        );
+        // Settlement can resolve a provisional child's identity. Keep
+        // its surviving requests bound to the row where its tools now go.
+        for permission in self.permissions.values_mut() {
+            if let Some(owner) = self.subagents.owner(&permission.call) {
+                permission.subagent = Some(owner.to_owned());
+            }
+        }
         if let Some(message) = notice {
             step.events.push(Event::Error {
                 message,
@@ -1567,7 +1589,7 @@ impl Acp {
         let live = self.turn.is_some() && self.replay.is_none();
         let session = self.session.as_deref().filter(|_| self.replay.is_none());
         let child = if self.profile.subagents {
-            self.subagents.step(call, live, session, None)
+            self.subagents.step(false, call, live, session, None)
         } else {
             None
         };
@@ -1587,7 +1609,7 @@ impl Acp {
                 if self.profile.subagents {
                     step.events.extend(self.subagents.invoked(call, live));
                 }
-                if let Some((id, content)) = self.calls.merge(call, None) {
+                if let Some((id, content)) = self.calls.merge(true, call, None) {
                     self.segment = None;
                     step.events.push(Event::Item(tool_item(id, content)));
                 }
@@ -1738,6 +1760,7 @@ impl Acp {
             step.events.extend(
                 self.subagents
                     .step(
+                        false,
                         &update,
                         self.turn.is_some(),
                         self.session.as_deref(),
@@ -1924,7 +1947,7 @@ impl Acp {
                 .values()
                 .any(|open| open.subagent.as_ref() == Some(&subagent))
             {
-                events.push(subagents::waiting(subagent, false, background));
+                events.push(self.subagents.request_released(subagent, background));
             }
         }
     }
@@ -2038,7 +2061,11 @@ impl Acp {
                 // turn is at work on it.
                 let child = if self.profile.subagents {
                     let session = self.session.as_deref().filter(|_| self.replay.is_none());
-                    self.subagents.step(update, live, session, questions)
+                    let observe_start = session.is_some()
+                        && self.stage == Stage::Ready
+                        && !self.turn.as_ref().is_some_and(|turn| turn.cancelling);
+                    self.subagents
+                        .step(observe_start, update, live, session, questions)
                 } else {
                     None
                 };
@@ -2067,7 +2094,7 @@ impl Acp {
                     if self.profile.subagents {
                         events.extend(self.subagents.invoked(update, live));
                     }
-                    if let Some((id, content)) = self.calls.merge(update, questions) {
+                    if let Some((id, content)) = self.calls.merge(true, update, questions) {
                         self.segment = None;
                         events.push(Event::Item(tool_item(id, content)));
                     }

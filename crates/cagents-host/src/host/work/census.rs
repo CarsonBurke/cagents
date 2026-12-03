@@ -2,11 +2,20 @@
 //! branch tip in one process, ahead/behind counts only for the refs a caller
 //! asks about, and a worktree status that never descends into an untracked or
 //! ignored tree such as `node_modules`.
-use super::*;
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+};
+
+use crate::repository::{
+    CancellationToken, GitParseError, Oid, ProcessExecutor, RepositoryError, RepositoryService,
+    StatusSnapshot, nul_terminated_lines, parse_numstat, parse_status,
+};
 
 /// One ref as `for-each-ref` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefTip {
+pub(super) struct RefTip {
     /// The full ref name, such as `refs/heads/fix/login`.
     pub refname: OsString,
     pub oid: String,
@@ -17,7 +26,7 @@ pub struct RefTip {
 
 /// Ahead/behind counts of one ref against a base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Divergence {
+pub(super) struct Divergence {
     pub ahead: u32,
     pub behind: u32,
 }
@@ -25,28 +34,10 @@ pub struct Divergence {
 const TIP_FORMAT: &str = "%(refname)%00%(objectname)%00%(committerdate:unix)%00%(worktreepath)%00";
 const TIP_FIELDS: usize = 4;
 
-/// `for-each-ref` ends every record with a newline that its fields cannot
-/// separate from a newline inside a worktree path, so each format ends in a
-/// NUL and records are split on the NUL-newline pair, which no path contains.
-fn records(output: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut rest = output;
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        let (record, remainder) = match rest.windows(2).position(|pair| pair == b"\0\n") {
-            Some(end) => (&rest[..end], &rest[end + 2..]),
-            None => (rest, &[][..]),
-        };
-        rest = remainder;
-        Some(record)
-    })
-}
-
-pub fn parse_ref_tips(output: &[u8]) -> Result<Vec<RefTip>, GitParseError> {
+fn parse_ref_tips(output: &[u8]) -> Result<Vec<RefTip>, GitParseError> {
     const FORMAT: &str = "git for-each-ref";
     let mut tips = Vec::new();
-    for (index, record) in records(output).enumerate() {
+    for (index, record) in nul_terminated_lines(output).enumerate() {
         let fields = record.split(|byte| *byte == 0).collect::<Vec<_>>();
         let [refname, oid, committed, worktree] = fields[..] else {
             return Err(malformed(
@@ -76,10 +67,10 @@ pub fn parse_ref_tips(output: &[u8]) -> Result<Vec<RefTip>, GitParseError> {
 }
 
 /// Parses `%(refname)%00%(ahead-behind:BASE)%00` records.
-pub fn parse_divergence(output: &[u8]) -> Result<BTreeMap<OsString, Divergence>, GitParseError> {
+fn parse_divergence(output: &[u8]) -> Result<BTreeMap<OsString, Divergence>, GitParseError> {
     const FORMAT: &str = "git for-each-ref ahead-behind";
     let mut counts = BTreeMap::new();
-    for (index, record) in records(output).enumerate() {
+    for (index, record) in nul_terminated_lines(output).enumerate() {
         let Some((refname, counts_field)) = record
             .iter()
             .position(|byte| *byte == 0)
@@ -139,90 +130,38 @@ fn ref_batches(refs: &[OsString]) -> impl Iterator<Item = &[OsString]> {
     })
 }
 
-impl<E: ProcessExecutor> RepositoryService<E> {
-    /// The remote-tracking default branch, such as `refs/remotes/origin/main`:
-    /// what `refs/remotes/<remote>/HEAD` points at, preferring `upstream`
-    /// (a fork's parent, as `gh repo fork` names it) and then `origin`, then a
-    /// remote `main` or `master`, then a local one. Reads refs only; it never
-    /// contacts a remote.
-    pub fn default_branch_ref(
-        &self,
-        repository: &Path,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<String>, RepositoryError> {
-        let command = self.git_read(
-            repository,
-            [
-                "for-each-ref",
-                "--format=%(refname)%00%(symref)%00",
-                "refs/remotes/*/HEAD",
-                "refs/remotes/origin/main",
-                "refs/remotes/origin/master",
-                "refs/heads/main",
-                "refs/heads/master",
-            ],
-        );
-        let output = self.run_checked(&command, cancellation)?;
-        let refs = records(&output.stdout)
-            .filter_map(|record| {
-                let mut fields = record.split(|byte| *byte == 0);
-                let refname = std::str::from_utf8(fields.next()?).ok()?;
-                let target = std::str::from_utf8(fields.next().unwrap_or_default()).ok()?;
-                Some((refname.to_owned(), target.to_owned()))
-            })
-            .collect::<Vec<_>>();
-        let symbolic = |remote: Option<&str>| {
-            refs.iter()
-                .filter(|(refname, target)| {
-                    refname.ends_with("/HEAD")
-                        && target.starts_with("refs/")
-                        && remote.is_none_or(|remote| {
-                            refname.as_str() == format!("refs/remotes/{remote}/HEAD")
-                        })
-                })
-                .map(|(_, target)| target.clone())
-                .next()
-        };
-        let exists = |name: &str| refs.iter().any(|(refname, _)| refname == name);
-        Ok(symbolic(Some("upstream"))
-            .or_else(|| symbolic(Some("origin")))
-            .or_else(|| symbolic(None))
-            .or_else(|| {
-                [
-                    "refs/remotes/origin/main",
-                    "refs/remotes/origin/master",
-                    "refs/heads/main",
-                    "refs/heads/master",
-                ]
-                .into_iter()
-                .find(|name| exists(name))
-                .map(str::to_owned)
-            }))
+pub(super) struct Census<'a, E> {
+    git: &'a RepositoryService<E>,
+}
+
+impl<'a, E: ProcessExecutor> Census<'a, E> {
+    pub(super) fn new(git: &'a RepositoryService<E>) -> Self {
+        Self { git }
     }
 
     /// Every ref matching `patterns` in one process, with its commit time,
     /// committer and checked-out worktree.
-    pub fn ref_tips(
+    pub(super) fn ref_tips(
         &self,
         repository: &Path,
         patterns: &[&str],
         cancellation: &CancellationToken,
     ) -> Result<Vec<RefTip>, RepositoryError> {
-        let command = self.git_read(
-            repository,
-            ["for-each-ref", &format!("--format={TIP_FORMAT}")]
-                .into_iter()
-                .chain(patterns.iter().copied())
-                .map(OsString::from),
-        );
-        let output = self.run_checked(&command, cancellation)?;
-        invalid_output(parse_ref_tips(&output.stdout), output)
+        self.git
+            .query(
+                repository,
+                ["for-each-ref", &format!("--format={TIP_FORMAT}")]
+                    .into_iter()
+                    .chain(patterns.iter().copied())
+                    .map(OsString::from),
+            )
+            .parse(cancellation, parse_ref_tips)
     }
 
     /// Ahead/behind of each of `refs` (full ref names) against `base`, in as
     /// few processes as the argument budget allows. Refs that do not exist are
     /// absent from the result.
-    pub fn divergence(
+    pub(super) fn divergence(
         &self,
         repository: &Path,
         base: &str,
@@ -232,16 +171,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let mut counts = BTreeMap::new();
         let format = format!("--format=%(refname)%00%(ahead-behind:{base})%00");
         for batch in ref_batches(refs) {
-            let command = self.git_read(
-                repository,
-                ["for-each-ref".into(), OsString::from(&format)]
-                    .into_iter()
-                    .chain(batch.iter().cloned()),
-            );
-            let output = self.run_checked(&command, cancellation)?;
+            let parsed = self
+                .git
+                .query(
+                    repository,
+                    ["for-each-ref".into(), OsString::from(&format)]
+                        .into_iter()
+                        .chain(batch.iter().cloned()),
+                )
+                .parse(cancellation, parse_divergence)?;
             // A pattern also matches refs below it (`refs/heads/fix` matches
             // `refs/heads/fix/a`); keep exactly the refs asked about.
-            let parsed = invalid_output(parse_divergence(&output.stdout), output)?;
             counts.extend(
                 parsed
                     .into_iter()
@@ -252,7 +192,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// Ahead/behind of a single revision, such as a detached worktree's head.
-    pub fn revision_divergence(
+    pub(super) fn revision_divergence(
         &self,
         repository: &Path,
         base: &str,
@@ -261,8 +201,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<Divergence, RepositoryError> {
         let mut range = OsString::from(format!("{base}..."));
         range.push(revision);
-        let command = self
-            .git_read(
+        let counts = self
+            .git
+            .query(
                 repository,
                 [
                     "rev-list".into(),
@@ -272,15 +213,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--".into(),
                 ],
             )
-            .env("GIT_NO_LAZY_FETCH", "1");
-        let output = self.run_checked(&command, cancellation)?;
+            .local_objects()
+            .parse(cancellation, |output| {
+                parse_counts(output.trim_ascii())
+                    .ok_or_else(|| malformed("git rev-list --count", 0, "expected two counts"))
+            })?;
         // rev-list prints the base side first: BEHIND AHEAD.
-        let counts = parse_counts(output.stdout.trim_ascii()).ok_or_else(|| {
-            RepositoryError::InvalidGitOutput {
-                error: malformed("git rev-list --count", 0, "expected two counts"),
-                process: Box::new(output.clone()),
-            }
-        })?;
         Ok(Divergence {
             ahead: counts.behind,
             behind: counts.ahead,
@@ -289,15 +227,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Whether `ancestor` is reachable from `descendant`. A commit that is not
     /// present locally is an error, never an answer.
-    pub fn is_ancestor(
+    pub(super) fn is_ancestor(
         &self,
         repository: &Path,
         ancestor: &str,
         descendant: &str,
         cancellation: &CancellationToken,
     ) -> Result<bool, RepositoryError> {
-        let command = self
-            .git_read(
+        let matching = self
+            .git
+            .query(
                 repository,
                 [
                     "merge-base",
@@ -307,84 +246,79 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     descendant,
                 ],
             )
-            .env("GIT_NO_LAZY_FETCH", "1");
-        let output = self.run(&command, cancellation)?;
-        match output.exit_code {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(git_failure(&command, output).into()),
-        }
+            .local_objects()
+            .matching(cancellation)?;
+        Ok(matching.is_some())
     }
 
     /// The current branch's exact bytes, including an unborn branch. A
     /// detached head has no branch; unlike status, this read never decodes
     /// the ref name for display.
-    pub fn symbolic_branch(
+    pub(super) fn symbolic_branch(
         &self,
         worktree: &Path,
         cancellation: &CancellationToken,
     ) -> Result<Option<OsString>, RepositoryError> {
-        let command = self.git_read(worktree, ["symbolic-ref", "--quiet", "HEAD"]);
-        let output = self.run(&command, cancellation)?;
-        match output.exit_code {
-            Some(0) => {
-                let refname = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
-                let branch = refname.strip_prefix(b"refs/heads/").unwrap_or(refname);
-                Ok(Some(bytes_path(branch).into_os_string()))
-            }
-            Some(1) => Ok(None),
-            _ => Err(git_failure(&command, output).into()),
-        }
+        let matching = self
+            .git
+            .query(worktree, ["symbolic-ref", "--quiet", "HEAD"])
+            .matching(cancellation)?;
+        Ok(matching.map(|output| {
+            let refname = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+            let branch = refname.strip_prefix(b"refs/heads/").unwrap_or(refname);
+            bytes_path(branch).into_os_string()
+        }))
     }
 
     /// One worktree's head and changed paths, as cheaply as Git can say: no
     /// rename detection, no upstream walk, and an untracked directory is
     /// reported once rather than file by file. Ignored trees are never read.
-    pub fn activity_status(
+    pub(super) fn activity_status(
         &self,
         worktree: &Path,
         cancellation: &CancellationToken,
     ) -> Result<StatusSnapshot, RepositoryError> {
-        let command = self.git_read(
-            worktree,
-            [
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--no-ahead-behind",
-                "--untracked-files=normal",
-                "--no-renames",
-                "--ignore-submodules=dirty",
-                "-z",
-            ],
-        );
-        let output = self.run_checked(&command, cancellation)?;
-        invalid_output(parse_status(&output.stdout), output)
+        self.git
+            .query(
+                worktree,
+                [
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--no-ahead-behind",
+                    "--untracked-files=normal",
+                    "--no-renames",
+                    "--ignore-submodules=dirty",
+                    "-z",
+                ],
+            )
+            .parse(cancellation, parse_status)
     }
 
     /// Lines the worktree's uncommitted changes to tracked files add and
     /// remove against `HEAD`, staged and unstaged together. Binary files
     /// count no lines. An unborn branch has nothing to compare against.
-    pub fn uncommitted_line_totals(
+    pub(super) fn uncommitted_line_totals(
         &self,
         worktree: &Path,
         cancellation: &CancellationToken,
     ) -> Result<(u64, u64), RepositoryError> {
-        let command = self.git_read(
-            worktree,
-            [
-                "diff",
-                "HEAD",
-                "--numstat",
-                "-z",
-                "--no-renames",
-                "--no-color",
-                "--no-ext-diff",
-                "--ignore-submodules=dirty",
-            ],
-        );
-        let output = self.run_checked(&command, cancellation)?;
-        let records = invalid_output(parse_numstat(&output.stdout), output)?;
+        let records = self
+            .git
+            .query(
+                worktree,
+                [
+                    "diff",
+                    "HEAD",
+                    "--numstat",
+                    "-z",
+                    "--no-renames",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--ignore-submodules=dirty",
+                ],
+            )
+            .parse(cancellation, parse_numstat)?;
         Ok(records.iter().fold((0, 0), |(added, removed), record| {
             (
                 added + record.added.unwrap_or(0),
@@ -395,7 +329,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// The committer time of each of `oids`, such as detached worktree heads,
     /// in one process. Commits that are not present locally fail the read.
-    pub fn commit_times(
+    pub(super) fn commit_times(
         &self,
         repository: &Path,
         oids: &[String],
@@ -404,8 +338,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if oids.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let command = self
-            .git_read(
+        let output = self
+            .git
+            .query(
                 repository,
                 ["log", "--no-walk=unsorted", "--format=%H%x00%ct"]
                     .into_iter()
@@ -413,8 +348,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     .chain(oids.iter().map(OsString::from))
                     .chain(["--".into()]),
             )
-            .env("GIT_NO_LAZY_FETCH", "1");
-        let output = self.run_checked(&command, cancellation)?;
+            .local_objects()
+            .run(cancellation)?;
         Ok(output
             .stdout
             .split(|byte| *byte == b'\n')
@@ -427,10 +362,18 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 }
 
+fn malformed(format: &'static str, record: usize, reason: impl Into<String>) -> GitParseError {
+    GitParseError::Malformed {
+        format,
+        record,
+        reason: reason.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, fs};
 
     const A: &str = "0123456789012345678901234567890123456789";
     const B: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -601,11 +544,12 @@ mod tests {
         git(&["update-ref".into(), literal_ref.into(), "HEAD".into()]);
 
         let service = RepositoryService::system("git");
+        let census = Census::new(&service);
         let cancellation = CancellationToken::new();
         // This is also the board's per-ref compare fallback. Distinct
         // counts prove the Git revision argument retained the invalid byte.
         assert_eq!(
-            service
+            census
                 .revision_divergence(root, &base, &raw_ref, &cancellation)
                 .unwrap(),
             Divergence {
@@ -614,7 +558,7 @@ mod tests {
             }
         );
         assert_eq!(
-            service
+            census
                 .revision_divergence(root, &base, literal_ref, &cancellation)
                 .unwrap(),
             Divergence {
@@ -692,16 +636,17 @@ mod tests {
         git(&["add", "staged"]);
 
         let service = RepositoryService::system("git");
+        let census = Census::new(&service);
         let cancellation = CancellationToken::new();
         // Staged and unstaged lines count together; untracked files do not.
         assert_eq!(
-            service
+            census
                 .uncommitted_line_totals(&root, &cancellation)
                 .unwrap(),
             (3, 1)
         );
         assert_eq!(
-            service
+            census
                 .uncommitted_line_totals(&linked, &cancellation)
                 .unwrap(),
             (0, 0)
@@ -713,7 +658,7 @@ mod tests {
                 .as_deref(),
             Some("refs/remotes/origin/main")
         );
-        let tips = service
+        let tips = census
             .ref_tips(&root, &["refs/heads"], &cancellation)
             .unwrap();
         let main = tips
@@ -744,7 +689,7 @@ mod tests {
             Some(fs::canonicalize(&linked).unwrap())
         );
 
-        let counts = service
+        let counts = census
             .divergence(
                 &root,
                 "refs/remotes/origin/main",
@@ -762,7 +707,7 @@ mod tests {
         assert!(!counts.contains_key(OsStr::new("refs/heads/missing")));
         // The per-ref fallback for Git older than 2.41 agrees.
         assert_eq!(
-            service
+            census
                 .revision_divergence(
                     &root,
                     "refs/remotes/origin/main",
@@ -773,7 +718,7 @@ mod tests {
             counts[OsStr::new("refs/heads/main")]
         );
         assert_eq!(
-            service
+            census
                 .revision_divergence(&root, "refs/remotes/origin/main", &main.oid, &cancellation)
                 .unwrap(),
             Divergence {
@@ -782,23 +727,21 @@ mod tests {
             }
         );
         assert!(
-            service
+            census
                 .is_ancestor(&root, "refs/remotes/origin/main", "HEAD", &cancellation)
                 .unwrap()
         );
         assert!(
-            !service
+            !census
                 .is_ancestor(&root, "HEAD", "refs/remotes/origin/main", &cancellation)
                 .unwrap()
         );
         assert!(
-            service
-                .is_ancestor(&root, B, "HEAD", &cancellation)
-                .is_err(),
+            census.is_ancestor(&root, B, "HEAD", &cancellation).is_err(),
             "a missing commit is not an answer"
         );
         assert_eq!(
-            service
+            census
                 .commit_times(
                     &root,
                     &[main.oid.clone(), feature.oid.clone()],
@@ -811,7 +754,7 @@ mod tests {
             ])
         );
 
-        let status = service.activity_status(&root, &cancellation).unwrap();
+        let status = census.activity_status(&root, &cancellation).unwrap();
         let paths = status
             .entries
             .iter()

@@ -2,7 +2,7 @@
 
 #[cfg(not(feature = "std"))]
 use alloc::{string::String, vec::Vec};
-use core::mem;
+use core::{mem, ops::Range};
 
 use crate::{
     Align, Attrs, AttrsList, Cached, Ellipsize, FontSystem, Hinting, LayoutLine, LayoutRunIter,
@@ -84,8 +84,7 @@ impl BufferLine {
         self.ending = ending;
         self.attrs_list = attrs_list;
         self.align = None;
-        self.shape_opt.set_unused();
-        self.layout_opt.set_unused();
+        self.reset_shaping();
         self.shaping = shaping;
         self.metadata = None;
     }
@@ -145,6 +144,22 @@ impl BufferLine {
     /// Get attributes list
     pub const fn attrs_list(&self) -> &AttrsList {
         &self.attrs_list
+    }
+
+    pub(crate) fn has_uniform_attrs(&self) -> bool {
+        self.attrs_list.spans.is_empty()
+    }
+
+    /// Edits an unchanged set of character attributes within one physical line.
+    pub(crate) fn replace_uniform_range(&mut self, range: Range<usize>, replacement: &str) {
+        debug_assert!(self.has_uniform_attrs());
+        if let Cached::Used(shape) | Cached::Unused(shape) = &mut self.shape_opt {
+            shape.record_uniform_edit(self.text.len(), &range);
+        }
+        self.text.replace_range(range, replacement);
+        self.metadata = None;
+        self.shape_opt.set_unused();
+        self.reset_layout();
     }
 
     /// Set attributes list
@@ -227,6 +242,9 @@ impl BufferLine {
 
     /// Reset shaping and layout caches
     pub fn reset_shaping(&mut self) {
+        if let Cached::Used(shape) | Cached::Unused(shape) = &mut self.shape_opt {
+            shape.discard_word_reuse();
+        }
         self.shape_opt.set_unused();
         self.reset_layout();
     }
@@ -244,7 +262,7 @@ impl BufferLine {
                 .shape_opt
                 .take_unused()
                 .unwrap_or_else(ShapeLine::empty);
-            line.build(
+            line.build_in_buffer_line(
                 font_system,
                 &self.text,
                 &self.attrs_list,

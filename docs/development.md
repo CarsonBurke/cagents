@@ -1026,9 +1026,9 @@ Once the newest checked commit compiles, the sentinel starts its release
 prebuild and runs every lane's tests on that commit in the ordinary test
 profile on the sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
-the shared library with `host` and the daemon, the shared library and application with `ui`, the same
-with the integrated browser (`cagents-ui/browser-protocol-fixture`, which
-gives the shared library its `full` identity and browser paths), `-p ceditor`
+the shared library with `host` and the daemon, the shared library and application with `ui`,
+the application, UI kit and Settings with the integrated browser
+(`cagents-ui/browser-protocol-fixture`), `-p ceditor`
 and the dictation helper: at least what each `mise run test:*` lane runs. The
 UI and browser lanes run two test threads (#2058), the others one per CPU, and
 a caller's `CAGENTS_TEST_*`, `RUST_TEST_*` and compiler-flag variables are
@@ -1036,7 +1036,9 @@ not passed on. These are the test targets a release once ran itself, now in
 the test profile, with debug assertions on and workspace crates unoptimized
 (Cargo.toml optimizes the few dependencies tests spend their time in); the
 release smoke checks the packaged
-artifacts' production identity.
+artifacts' production identity. The integrated application exercises the
+browser engine's thread guard through its integration contracts. The shared
+library, transcript and Git watcher test targets run in the browserless lane.
 `verdicts/SHA.json` in the state directory records each lane's exit status and
 time, and `logs/SHA-test-LANE.log` its output. Main moves faster than the tests
 run, so only the newest checked commit is tested, when it compiled; while main
@@ -2224,7 +2226,7 @@ ignored cases, after satisfying their fixture and authority requirements.
 The tests run where the gate runs any other test: on the build host, from the
 copy of the checkout that built them, or here after a local build. Tests that
 reach repository files through `env!("CARGO_MANIFEST_DIR")`, such as the
-`fixture_workspace::` tests that run `scripts/fixture-workspace`, therefore find
+`cagents-fixture-workspace` tests that run `scripts/fixture-workspace`, therefore find
 them, and each test starts in its package's root, as under `cargo test`. To do
 this, `test-lib` makes itself Cargo's runner for the harness
 (`target.'cfg(all())'.runner`, which keeps the gate from adding its own). Cargo
@@ -2436,17 +2438,14 @@ built only with the host's `qualification` feature ([qualifying a Codex
 version](daemon.md#native-provider-continuity)); `check:host` enables it so
 the target keeps compiling.
 
-The 40,000-path mutation regression lives in `repository_scale_contract`, so a
-library-suite run does not also create and mutate that filesystem fixture.
-`--all-targets` still runs it in both HOST and UI lanes. When changing repository
-mutations or pathspec handling, include its explicit target:
+The browserless UI lane runs `repository_scale_contract` on Linux. It stages,
+unstages and discards 40,000 paths through the local Git implementation shared
+with the host lane. When changing repository mutations or pathspec handling,
+run the contract directly.
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features -p cagents --features host --test shared_contracts repository_scale_contract::
+scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test shared_contracts repository_scale_contract::
 ```
-
-The fixture retains its disk-backed private namespace, subprocess deadline and
-process-family cleanup checks. Its test count and workload are unchanged.
 
 Run `mise run fmt:check` (`scripts/check-format`) after Rust edits, or
 `mise run fmt` to rewrite the same files. The check runs `cargo fmt --check` for

@@ -2114,6 +2114,22 @@ impl Default for State {
 }
 
 impl operation::Scrollable for State {
+    fn absolute_offset(
+        &self,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) -> Option<AbsoluteOffset> {
+        Some(
+            Viewport {
+                offset_x: self.offset_x,
+                offset_y: self.offset_y,
+                bounds,
+                content_bounds,
+            }
+            .absolute_offset(),
+        )
+    }
+
     fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>) {
         State::snap_to(self, offset);
     }
