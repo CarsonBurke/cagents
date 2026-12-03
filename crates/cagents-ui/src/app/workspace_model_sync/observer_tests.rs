@@ -772,12 +772,9 @@ async fn check_live_projection_split(overflow: bool) {
                         );
                         return;
                     }
-                    let model = WorkspaceModel {
-                        sequence: if overflow && attempt == 1 {
-                            4
-                        } else {
-                            baseline
-                        },
+                    let mut model = WorkspaceModel {
+                        sequence: 3,
+                        channels: channels.clone(),
                         views: [source, destination]
                             .into_iter()
                             .map(|scope| {
