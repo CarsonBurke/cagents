@@ -297,6 +297,103 @@ fn only_an_unknown_flag_means_the_device_has_no_multiplexing() {
     ));
 }
 
+#[test]
+fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    for (file, executable, no_start) in [
+        (DEFAULT_EXECUTABLE, DEFAULT_EXECUTABLE, false),
+        ("custom bridge's cagents", "~/custom bridge's cagents", true),
+        ("-custom", "-custom", true),
+    ] {
+        let path = directory.path().join(file);
+        // Record the exact invocation, then wait on stdin without sending Hello.
+        fs::write(
+            &path,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >&2\nexec /bin/cat >/dev/null\n",
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut transport = transport(directory.path());
+        let config = Arc::get_mut(&mut transport).unwrap();
+        config.device.executable = executable.into();
+        config.no_start = no_start;
+        let mut session = Session::start(&transport, &|transport| {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", &remote_command(transport)])
+                .env("HOME", &transport.directory)
+                .env("PATH", &transport.directory);
+            spawn_link(command)
+        })
+        .unwrap();
+        let (socket, _client) = UnixStream::pair().unwrap();
+        let status = Arc::new(StreamStatus::new(None, false));
+        session.open(
+            1,
+            Waiting {
+                socket,
+                status: status.clone(),
+                retried: false,
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while status.reached().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let before_hello = silence(&status, &status.failure());
+        let mut ending = session.end();
+        assert!(ending.child.as_mut().unwrap().wait().unwrap().success());
+        let diagnostics = ending.diagnostics.take().unwrap().join().unwrap();
+
+        assert_eq!(
+            before_hello,
+            Some(Silence::Slow(Reached::LoggedIn)),
+            "{executable}"
+        );
+        let arguments = if no_start {
+            "--no-start daemon bridge --multiplex"
+        } else {
+            "daemon bridge --multiplex"
+        };
+        assert_eq!(diagnostics.text, arguments);
+        assert_eq!(diagnostics.tail, diagnostics.text);
+    }
+}
+
+#[test]
+fn ssh_that_exits_before_login_is_unreachable() {
+    let directory = tempfile::tempdir().unwrap();
+    let transport = transport(directory.path());
+    let mut session = Session::start(&transport, &|_| {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'ssh: connect to host fixture port 22: Connection refused\\n' >&2; exit 255",
+        ]);
+        spawn_link(command)
+    })
+    .unwrap();
+    let (socket, _client) = UnixStream::pair().unwrap();
+    let status = Arc::new(StreamStatus::new(None, false));
+    session.open(
+        1,
+        Waiting {
+            socket,
+            status: status.clone(),
+            retried: false,
+        },
+    );
+    let mut ending = session.end();
+    let exit = ending.child.as_mut().unwrap().wait().unwrap();
+    ending.finish(&transport, Some(exit));
+    assert_eq!(status.reached(), None);
+    assert!(
+        matches!(silence(&status, &status.failure()), Some(Silence::Unreachable(reason)) if reason.contains("Connection refused"))
+    );
+}
+
 /// Connections opened at once on a cold session wait for it together, and
 /// none is lost while the device starts.
 #[test]
