@@ -417,6 +417,7 @@ fn is_critical(event: &BrowserEvent) -> bool {
         BrowserEvent::Ready { .. }
             | BrowserEvent::Crashed { .. }
             | BrowserEvent::ClosedByContent
+            | BrowserEvent::ActiveDocumentChanged
             | BrowserEvent::LifecycleChanged(_)
     )
 }

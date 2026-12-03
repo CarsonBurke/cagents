@@ -18,6 +18,8 @@
 
 use url::Url;
 
+use super::InitialCookieSite;
+
 /// How to carry out a traversal that [`NavigationState::traverse`] accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum HistoryStep {
@@ -56,6 +58,7 @@ pub(super) struct NavigationState {
 #[derive(Debug)]
 struct PendingLoad {
     url: Url,
+    cookie_site: InitialCookieSite,
     /// Set when the load continues from the current entry of Servo's window,
     /// which Servo then keeps in front of the new entry. Without it, Servo's
     /// report starts a new window at the committed entry.
@@ -87,6 +90,7 @@ impl NavigationState {
             window_start: 0,
             pending: Some(PendingLoad {
                 url: url.clone(),
+                cookie_site: InitialCookieSite::Opaque,
                 window_start: None,
                 from: 0,
                 waiting: false,
@@ -102,6 +106,13 @@ impl NavigationState {
 
     pub(super) fn set_url(&mut self, url: Url) {
         self.url = url;
+    }
+
+    pub(super) fn unsent_cookie_site(&self, url: &Url) -> InitialCookieSite {
+        self.pending
+            .as_ref()
+            .filter(|pending| pending.waiting && &pending.url == url)
+            .map_or(InitialCookieSite::Opaque, |pending| pending.cookie_site)
     }
 
     /// Every entry the card shows, and the index of the current one, bounded as
@@ -142,6 +153,7 @@ impl NavigationState {
         self.url = entries[target].clone();
         if let Some(pending) = &mut self.pending {
             pending.url = self.url.clone();
+            pending.cookie_site = InitialCookieSite::Opaque;
             pending.window_start = None;
             pending.waiting = true;
             self.back = entries[..target].to_vec();
@@ -162,6 +174,7 @@ impl NavigationState {
         self.forward = entries[target + 1..].to_vec();
         self.pending = Some(PendingLoad {
             url: self.url.clone(),
+            cookie_site: InitialCookieSite::Opaque,
             window_start: None,
             from: self.servo_index,
             waiting: false,
@@ -178,6 +191,7 @@ impl NavigationState {
         self.url = url.clone();
         if let Some(pending) = &mut self.pending {
             pending.url = url;
+            pending.cookie_site = InitialCookieSite::Destination;
             pending.window_start = None;
             pending.waiting = true;
             return false;
@@ -187,6 +201,7 @@ impl NavigationState {
         self.back = entries;
         self.pending = Some(PendingLoad {
             url,
+            cookie_site: InitialCookieSite::Destination,
             window_start: Some(self.window_start),
             from: self.servo_index,
             waiting: false,
@@ -201,7 +216,7 @@ impl NavigationState {
         &mut self,
         entries: Vec<Url>,
         current: usize,
-    ) -> Option<Url> {
+    ) -> Option<(Url, InitialCookieSite)> {
         let last = entries.len().checked_sub(1)?;
         let current = current.min(last);
         // A traversal leaves Servo's list as it was, and a redirect or
@@ -241,11 +256,12 @@ impl NavigationState {
                 self.window_start = current;
                 self.pending = Some(PendingLoad {
                     url: pending.url.clone(),
+                    cookie_site: pending.cookie_site,
                     window_start: None,
                     from: current,
                     waiting: false,
                 });
-                return Some(pending.url);
+                return Some((pending.url, pending.cookie_site));
             }
             Some(pending) => {
                 // What Servo holds in front of the committed page is the
@@ -492,11 +508,23 @@ mod tests {
         assert!(!state.navigate(url("y")));
         assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
         assert_eq!(state.url(), &url("y"));
+        assert_eq!(
+            state.unsent_cookie_site(&url("y")),
+            InitialCookieSite::Destination
+        );
+        assert_eq!(
+            state.unsent_cookie_site(&url("x")),
+            InitialCookieSite::Opaque
+        );
 
         // Servo commits the first page, and the waiting one is loaded next.
         assert_eq!(
             state.servo_history_changed(urls(&["a", "x"]), 1),
-            Some(url("y"))
+            Some((url("y"), InitialCookieSite::Destination))
+        );
+        assert_eq!(
+            state.unsent_cookie_site(&url("y")),
+            InitialCookieSite::Opaque
         );
         assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
         report(&mut state, &["a", "x", "y"], 2);
@@ -515,7 +543,7 @@ mod tests {
 
         assert_eq!(
             state.servo_history_changed(urls(&["c", "b"]), 1),
-            Some(url("a"))
+            Some((url("a"), InitialCookieSite::Opaque))
         );
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 0));
         report(&mut state, &["c", "b", "a"], 2);
@@ -528,7 +556,10 @@ mod tests {
     fn back_during_a_restored_card_s_first_load_waits_for_it() {
         let mut state = restored(&urls(&["a", "b", "c"]), 2);
         assert_eq!(state.traverse(-1), Some(HistoryStep::Wait));
-        assert_eq!(state.servo_history_changed(urls(&["c"]), 0), Some(url("b")));
+        assert_eq!(
+            state.servo_history_changed(urls(&["c"]), 0),
+            Some((url("b"), InitialCookieSite::Opaque))
+        );
         report(&mut state, &["c", "b"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
         assert_eq!(state.url(), &url("b"));

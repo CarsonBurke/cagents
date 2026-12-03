@@ -410,6 +410,7 @@ async fn document_cookies(
     lookup
         .try_send(CookieRequest {
             url: url.clone(),
+            navigation: document.navigation.clone(),
             reply,
         })
         .map_err(|_| unavailable())?;
@@ -1025,6 +1026,7 @@ pub(super) mod tests {
             url,
             content_type: "application/pdf".into(),
             user_agent: "TestAgent/1".into(),
+            navigation: None,
             cookies: Some(cookies),
             only_pdf: false,
         }
