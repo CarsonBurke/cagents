@@ -121,17 +121,20 @@ impl Host {
         self.send(None, ServerMessage::TerminalCreated { terminal });
     }
 
-    fn workspace_edge(&mut self, sequence: u64) {
+    fn workspace_edge(&mut self, sequence: u64) -> ChannelId {
+        let id = ChannelId::new();
         self.send(
             None,
             ServerMessage::WorkspaceModelEdited {
                 sequence,
-                edit: ModelEdit::DeleteChannel {
-                    id: ChannelId::new(),
+                edit: ModelEdit::DeleteChannel { id },
+                effects: EditEffects {
+                    removed_channels: vec![id],
+                    ..EditEffects::default()
                 },
-                effects: EditEffects::default(),
             },
         );
+        id
     }
 
     fn shutdown(&mut self) {
@@ -166,7 +169,7 @@ fn observer(
                 Some(&inventory),
                 &mut client,
                 RETRY,
-                Some(SHARED_INVENTORY_BUDGET),
+                Some(SHARED_OBSERVATION_BUDGET),
                 None
             ),
             Err(ObserveFailure::Connection(ControlError::ConnectionClosed))
@@ -184,7 +187,7 @@ async fn recv<T>(receiver: &async_channel::Receiver<T>) -> T {
 #[tokio::test]
 async fn both_watches_share_one_handshake_and_rebaseline_on_a_replacement_connection() {
     let (model, updates) = async_channel::unbounded();
-    let (inventory, inventory_updates) = async_channel::bounded(INVENTORY_BACKLOG);
+    let (inventory, inventory_updates) = async_channel::unbounded();
     for _ in 0..2 {
         let (mut host, socket) = Host::pair();
         let reader = observer(socket, model.clone(), inventory.clone());
@@ -196,8 +199,10 @@ async fn both_watches_share_one_handshake_and_rebaseline_on_a_replacement_connec
 
         let terminal = descriptor();
         let id = terminal.session.id;
-        let list = host.list_request();
+        let watch = host.request(ClientRequest::WatchTerminals);
         host.terminal_created(terminal);
+        host.respond(watch, ServerResponse::Accepted);
+        let list = host.request(ClientRequest::ListPage { after: None });
         host.list(list, Vec::new());
 
         assert!(matches!(
@@ -224,7 +229,7 @@ async fn both_watches_share_one_handshake_and_rebaseline_on_a_replacement_connec
 #[tokio::test]
 async fn a_workspace_watch_refusal_leaves_terminal_inventory_live() {
     let (model, updates) = async_channel::unbounded();
-    let (inventory, inventory_updates) = async_channel::bounded(INVENTORY_BACKLOG);
+    let (inventory, inventory_updates) = async_channel::unbounded();
     let (mut host, socket) = Host::pair();
     let reader = observer(socket, model, inventory);
     host.handshake();
@@ -268,9 +273,9 @@ async fn a_workspace_watch_refusal_leaves_terminal_inventory_live() {
 }
 
 #[tokio::test]
-async fn a_slow_terminal_consumer_recovers_without_dropping_workspace_edges() {
+async fn a_slow_terminal_consumer_keeps_creations_and_does_not_block_workspace_edges() {
     let (model, updates) = async_channel::unbounded();
-    let (inventory, inventory_updates) = async_channel::bounded(1);
+    let (inventory, inventory_updates) = async_channel::unbounded();
     let (mut host, socket) = Host::pair();
     let reader = observer(socket, model, inventory);
     host.handshake();
@@ -286,7 +291,7 @@ async fn a_slow_terminal_consumer_recovers_without_dropping_workspace_edges() {
 
     let terminal = descriptor();
     let id = terminal.session.id;
-    host.terminal_created(terminal.clone());
+    host.terminal_created(terminal);
     host.workspace_edge(2);
     assert!(matches!(
         recv(&updates).await,
@@ -299,86 +304,106 @@ async fn a_slow_terminal_consumer_recovers_without_dropping_workspace_edges() {
         InventoryObservation::Snapshot(listed) if listed.is_empty()
     ));
 
-    let list = host.list_request();
-    host.workspace_edge(3);
-    host.list(list, vec![terminal]);
     assert!(matches!(
         recv(&inventory_updates).await,
-        InventoryObservation::Snapshot(listed) if listed[0].session.id == id
-    ));
-    assert!(matches!(
-        recv(&updates).await,
-        ModelUpdate::Changed { sequence: 3, .. }
+        InventoryObservation::Created(created) if created[0].session.id == id
     ));
     host.shutdown();
     reader.join().unwrap();
 }
 
 #[test]
-fn overflow_during_a_response_rebaselines_only_inventory() {
+fn terminal_overflow_retains_exact_creations_and_workspace_edges() {
     let (mut host, socket) = Host::pair();
+    let terminals = [descriptor(), descriptor()];
+    let terminal_ids = terminals.each_ref().map(|terminal| terminal.session.id);
     let fixture = thread::spawn(move || {
         host.handshake();
         let inventory = host.request(ClientRequest::WatchTerminals);
         host.respond(inventory, ServerResponse::Accepted);
-        let watch = host.request(ClientRequest::WatchWorkspaceModel);
-        host.terminal_created(descriptor());
-        host.workspace_edge(2);
-        host.terminal_created(descriptor());
-        host.workspace_snapshot(watch);
+        host.request(ClientRequest::WatchWorkspaceModel);
+        let [one, two] = terminals;
+        host.terminal_created(one);
+        let removed = host.workspace_edge(2);
+        host.terminal_created(two);
+        removed
     });
     let mut client = ControlClient::from_stream(socket).unwrap();
     client.prepare_window_watch(WindowWatch::Inventory, 1);
     client.prepare_window_watch(WindowWatch::Workspace, 1);
     client.watch_terminals().unwrap();
-    client.watch_workspace_state().unwrap();
-    assert!(matches!(
-        client.next_window_observation(Instant::now() + WAIT),
-        Ok(Some(WindowObservation::InventoryStale))
-    ));
-    assert!(matches!(
-        client.next_window_observation(Instant::now() + WAIT),
-        Ok(Some(WindowObservation::WorkspaceChanged(edge))) if edge.sequence == 2
-    ));
-    fixture.join().unwrap();
-}
-
-#[test]
-fn workspace_overflow_during_a_response_fails_the_connection() {
-    let (mut host, socket) = Host::pair();
-    let fixture = thread::spawn(move || {
-        host.handshake();
-        host.request(ClientRequest::WatchWorkspaceModel);
-        host.workspace_edge(2);
-        host.workspace_edge(3);
-    });
-    let mut client = ControlClient::from_stream(socket).unwrap();
-    client.prepare_window_watch(WindowWatch::Workspace, 1);
     assert!(matches!(
         client.watch_workspace_state(),
-        Err(ControlError::WorkspaceObservationOverflow)
+        Err(ControlError::TerminalObservationOverflow)
     ));
-    fixture.join().unwrap();
+    assert_eq!(
+        client
+            .take_window_terminal_creations()
+            .into_iter()
+            .map(|terminal| terminal.session.id)
+            .collect::<Vec<_>>(),
+        terminal_ids
+    );
+    let removed = fixture.join().unwrap();
+    assert!(matches!(
+        client.take_window_workspace_edges().pop_front(),
+        Some(edge) if edge.effects.removed_channels == [removed]
+    ));
+}
+
+#[derive(Clone, Copy)]
+enum SplitCause {
+    InventoryPage,
+    InventoryWatch,
+    WorkspacePartial,
+    WorkspaceSlow,
+    WorkspaceOverflow,
 }
 
 #[tokio::test]
 async fn a_withheld_inventory_page_preserves_workspace_effects_on_dedicated_fallback() {
-    check_dedicated_fallback(true).await;
+    check_dedicated_fallback(SplitCause::InventoryPage, false).await;
+}
+
+#[tokio::test]
+async fn a_withheld_inventory_watch_recovers_on_a_dedicated_connection() {
+    check_dedicated_fallback(SplitCause::InventoryWatch, false).await;
 }
 
 #[tokio::test]
 async fn a_partial_workspace_snapshot_still_allows_the_dedicated_inventory() {
-    check_dedicated_fallback(false).await;
+    check_dedicated_fallback(SplitCause::WorkspacePartial, false).await;
 }
 
-async fn check_dedicated_fallback(stall_inventory: bool) {
+#[tokio::test]
+async fn a_workspace_snapshot_slower_than_the_shared_budget_works_on_dedicated_fallback() {
+    check_dedicated_fallback(SplitCause::WorkspaceSlow, false).await;
+}
+
+#[tokio::test]
+async fn the_edge_that_overflows_the_workspace_staging_queue_survives_fallback() {
+    check_dedicated_fallback(SplitCause::WorkspaceOverflow, false).await;
+}
+
+#[tokio::test]
+async fn a_changed_daemon_incarnation_does_not_receive_the_previous_connection_edges() {
+    check_dedicated_fallback(SplitCause::InventoryPage, true).await;
+}
+
+async fn check_dedicated_fallback(cause: SplitCause, replace_daemon: bool) {
     use std::{io::Write, net::Shutdown};
 
+    const BUDGET: Duration = Duration::from_millis(400);
     let (model, updates) = async_channel::unbounded();
-    let (inventory, inventory_updates) = async_channel::bounded(INVENTORY_BACKLOG);
+    let (inventory, inventory_updates) = async_channel::unbounded();
     let (mut shared, original) = Host::pair();
-    let (first, one) = Host::pair_for(shared.registry, shared.proof.clone());
-    let (second, two) = Host::pair_for(shared.registry, shared.proof.clone());
+    let mut replacement_proof = shared.proof.clone();
+    if replace_daemon {
+        // The registry, session ID and boot ID all stay the same.
+        replacement_proof.host_incarnation = HostIncarnation::new("replacement-daemon");
+    }
+    let (first, one) = Host::pair_for(shared.registry, replacement_proof.clone());
+    let (second, two) = Host::pair_for(shared.registry, replacement_proof);
     let reader = thread::spawn(move || {
         let clients = Mutex::new(VecDeque::from([original, one, two]));
         let connect = || {
@@ -389,39 +414,52 @@ async fn check_dedicated_fallback(stall_inventory: bool) {
                 .ok_or(ControlError::ConnectionClosed)?;
             ControlClient::from_stream(socket)
         };
-        run_window_observers(
-            &model,
-            Some(&inventory),
-            &connect,
-            RETRY,
-            Duration::from_millis(250),
-        );
+        run_window_observers(&model, Some(&inventory), &connect, RETRY, BUDGET);
     });
 
     shared.handshake();
     let watch = shared.request(ClientRequest::WatchWorkspaceModel);
-    if stall_inventory {
-        shared.workspace_snapshot(watch);
-        let terminals = shared.request(ClientRequest::WatchTerminals);
-        shared.workspace_edge(2);
-        shared.respond(terminals, ServerResponse::Accepted);
-        shared.request(ClientRequest::ListPage { after: None });
-        assert!(matches!(
-            recv(&updates).await,
-            ModelUpdate::ConnectedClosed { .. }
-        ));
-    } else {
-        shared.socket.write_all(&[0, 0]).unwrap();
-        shared.socket.shutdown(Shutdown::Write).unwrap();
+    let mut buffered = Vec::new();
+    match cause {
+        SplitCause::InventoryPage | SplitCause::InventoryWatch | SplitCause::WorkspaceOverflow => {
+            shared.workspace_snapshot(watch);
+            let terminals = shared.request(ClientRequest::WatchTerminals);
+            let count = if matches!(cause, SplitCause::WorkspaceOverflow) {
+                WIRE_BACKLOG as u64 + 1
+            } else {
+                1
+            };
+            for sequence in 2..=count + 1 {
+                buffered.push((sequence, shared.workspace_edge(sequence)));
+            }
+            if matches!(cause, SplitCause::InventoryPage) {
+                shared.respond(terminals, ServerResponse::Accepted);
+                shared.request(ClientRequest::ListPage { after: None });
+            }
+            assert!(matches!(
+                recv(&updates).await,
+                ModelUpdate::ConnectedClosed { .. }
+            ));
+        }
+        SplitCause::WorkspacePartial => {
+            shared.socket.write_all(&[0, 0]).unwrap();
+            shared.socket.shutdown(Shutdown::Write).unwrap();
+        }
+        SplitCause::WorkspaceSlow => {}
     }
-    // No peer was handed a second watch on the failed stream.
+    // The old transport closes under the shared budget, before either
+    // dedicated watch is admitted. The ordinary timeout is five seconds.
+    shared
+        .socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     assert!(
         read_frame::<ClientEnvelope>(&mut shared.socket)
             .unwrap()
             .is_none()
     );
 
-    let next_sequence = if stall_inventory { 3 } else { 2 };
+    let baseline = buffered.last().map_or(1, |(sequence, _)| *sequence);
     let peers: Vec<_> = [first, second]
         .into_iter()
         .map(|mut host| {
@@ -430,8 +468,13 @@ async fn check_dedicated_fallback(stall_inventory: bool) {
                 let watch = host.read_request();
                 match watch.request {
                     ClientRequest::WatchWorkspaceModel => {
-                        host.workspace_baseline(watch.request_id, next_sequence - 1);
-                        host.workspace_edge(next_sequence);
+                        if matches!(cause, SplitCause::WorkspaceSlow) {
+                            // A valid but slower answer still works on the
+                            // dedicated connection's ordinary deadline.
+                            thread::sleep(BUDGET + RETRY);
+                        }
+                        host.workspace_baseline(watch.request_id, baseline);
+                        host.workspace_edge(baseline + 1);
                     }
                     ClientRequest::WatchTerminals => {
                         host.respond(watch.request_id, ServerResponse::Accepted);
@@ -445,15 +488,14 @@ async fn check_dedicated_fallback(stall_inventory: bool) {
         })
         .collect();
 
-    if stall_inventory {
-        assert!(matches!(
-            recv(&updates).await,
-            ModelUpdate::Changed {
-                sequence: 2,
-                edit: ModelEdit::DeleteChannel { .. },
-                ..
-            }
-        ));
+    if !replace_daemon {
+        for (expected, removed) in buffered {
+            assert!(matches!(
+                recv(&updates).await,
+                ModelUpdate::Changed { sequence, edit: ModelEdit::DeleteChannel { id }, changes }
+                    if sequence == expected && id == removed && changes.effects.removed_channels == [removed]
+            ));
+        }
     }
     assert!(matches!(
         recv(&updates).await,
@@ -461,7 +503,7 @@ async fn check_dedicated_fallback(stall_inventory: bool) {
     ));
     assert!(matches!(
         recv(&updates).await,
-        ModelUpdate::Changed { sequence, .. } if sequence == next_sequence
+        ModelUpdate::Changed { sequence, .. } if sequence == baseline + 1
     ));
     assert!(matches!(
         recv(&inventory_updates).await,

@@ -16587,8 +16587,7 @@ impl Application for Cagents {
         let (terminal_wake_tx, terminal_wake_rx) = async_channel::unbounded();
         // The daemon owns both inventories, so one connection observes them
         // for the window's lifetime, independently of any attached panes.
-        let (hosted_terminals_tx, hosted_terminals_rx) =
-            async_channel::bounded(workspace_model_sync::INVENTORY_BACKLOG);
+        let (hosted_terminals_tx, hosted_terminals_rx) = async_channel::unbounded();
         let (workspace_model_updates, workspace_model_rx) = async_channel::unbounded();
         let (workspace_model_tx, workspace_model_requests) = async_channel::unbounded();
         if !startup.first_frame_probe {
