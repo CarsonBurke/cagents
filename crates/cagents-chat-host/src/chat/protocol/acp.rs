@@ -1309,16 +1309,17 @@ impl Acp {
             step.events.push(Event::Item(tool_item(id, content)));
         }
         let stop_background = turn.cancelling && self.profile.cancel_stops_background;
-        // An attached child can still own work when the parent replies. A
-        // request for another tool of that child can stay answerable after
-        // the turn, just like a request it makes after the turn.
-        if !stop_background && kind != Kind::Cancelled {
+        // A child can retain its request after a successful parent reply,
+        // or if the provider has shown that another of its tools is running.
+        if !turn.cancelling && kind != Kind::Cancelled {
             for permission in self.permissions.values_mut() {
-                if self
-                    .subagents
-                    .calls(&permission.call)
-                    .is_some_and(tools::Calls::has_confirmed_work)
-                {
+                if permission.subagent.as_deref().is_some_and(|child| {
+                    (kind == Kind::Succeeded && self.subagents.is_live(child))
+                        || self
+                            .subagents
+                            .calls(&permission.call)
+                            .is_some_and(tools::Calls::has_confirmed_work)
+                }) {
                     permission.background = true;
                 }
             }

@@ -178,6 +178,7 @@ fn a_child_starting_between_parent_prompts_is_live_until_a_session_stop() {
     };
     assert!(listed(&acp.receive(progress("pending")).unwrap()).is_empty());
     let running = acp.receive(progress("in_progress")).unwrap();
+    assert_eq!(child_steps(&running)[0].2, ToolStatus::Running);
     assert_eq!(
         listed(&running),
         [("tool:call_1", "", Some(ToolStatus::Running), Some(false))]
@@ -196,6 +197,78 @@ fn a_child_starting_between_parent_prompts_is_live_until_a_session_stop() {
         [("tool:call_1", "", Some(ToolStatus::Stopped), Some(false))]
     );
     let late = acp.receive(progress("in_progress")).unwrap();
+    assert_eq!(child_steps(&late)[0].2, ToolStatus::Stopped);
+    assert!(listed(&late).is_empty());
+}
+
+#[test]
+fn live_child_updates_correct_an_inferred_stop_at_parent_reply() {
+    for report_start in [false, true] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let parent = prompt(&mut acp, "Have a subagent check the build.");
+        acp.receive(update(
+            &session,
+            invoke("builder", "Builder", "Make the checks.", "completed"),
+        ))
+        .unwrap();
+        acp.receive(update(
+            &session,
+            child_command(CHILD, "check", "make check", "pending"),
+        ))
+        .unwrap();
+        let reply = acp
+            .receive(reply(&parent, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert_eq!(child_steps(&reply)[0].2, ToolStatus::Stopped);
+
+        let progress = |status| {
+            update(
+                &session,
+                json!({"sessionUpdate":"tool_call_update",
+                    "toolCallId":format!("{CHILD}:check"), "status": status}),
+            )
+        };
+        let duplicate = acp.receive(progress("pending")).unwrap();
+        assert_eq!(child_steps(&duplicate)[0].2, ToolStatus::Stopped);
+        assert!(listed(&duplicate).is_empty());
+        if report_start {
+            let running = acp.receive(progress("in_progress")).unwrap();
+            assert_eq!(child_steps(&running)[0].2, ToolStatus::Running);
+            assert_eq!(
+                listed(&running),
+                [("tool:builder", "", Some(ToolStatus::Running), Some(false))]
+            );
+        }
+        let finished = acp.receive(progress("completed")).unwrap();
+        assert_eq!(child_steps(&finished)[0].2, ToolStatus::Succeeded);
+        if report_start {
+            assert_eq!(
+                listed(&finished),
+                [("tool:builder", "", Some(ToolStatus::Ended), Some(false))]
+            );
+        }
+        let stale = acp.receive(progress("in_progress")).unwrap();
+        assert_eq!(child_steps(&stale)[0].2, ToolStatus::Succeeded);
+        assert!(listed(&stale).is_empty());
+    }
+}
+
+#[test]
+fn a_session_stop_finalizes_an_earlier_inferred_stop() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    settle_parent_with_child(&mut acp, &session);
+    let parent = prompt(&mut acp, "Summarize the build.");
+    acp.command(Command::Interrupt).unwrap();
+    acp.receive(reply(&parent, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    let late = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "call_2", "make install", "in_progress"),
+        ))
+        .unwrap();
     assert_eq!(child_steps(&late)[0].2, ToolStatus::Stopped);
     assert!(listed(&late).is_empty());
 }
@@ -263,4 +336,34 @@ fn forgetting_a_detached_child_ends_its_observed_work() {
             ..
         }
     ));
+}
+
+#[test]
+fn a_child_retains_an_observed_tool_across_inactive_call_eviction() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "long", "make check", "in_progress"),
+    ))
+    .unwrap();
+    for n in 0..=tools::MAX_CALLS {
+        let step = acp
+            .receive(update(
+                &session,
+                child_command(CHILD, &format!("read-{n}"), "pwd", "completed"),
+            ))
+            .unwrap();
+        assert!(listed(&step).is_empty(), "forget an inactive call first");
+    }
+    let finished = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "long", "make check", "completed"),
+        ))
+        .unwrap();
+    assert_eq!(
+        listed(&finished),
+        [(CHILD, "", Some(ToolStatus::Ended), Some(false))]
+    );
 }

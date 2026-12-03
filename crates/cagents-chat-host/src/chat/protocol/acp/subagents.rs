@@ -15,7 +15,7 @@
 //! evidence is available.
 use super::subagent_records::Records;
 use super::tool_item;
-use super::tools::{self, Calls};
+use super::tools::{self, CallEnd, Calls};
 use crate::chat::{Event, ToolStatus};
 use crate::notifications::Kind;
 use serde_json::Value;
@@ -300,7 +300,7 @@ impl Subagents {
                 if !self.is_live(&gone.subagent) && gone.calls.has_confirmed_work() {
                     // The old row may outlive our correlation cache. End
                     // its observed activity when we forget its tool IDs.
-                    events.extend(gone.settle_steps(ToolStatus::Ended));
+                    events.extend(gone.settle_steps(CallEnd::Forgotten));
                     events.push(detached(gone.subagent.clone(), ToolStatus::Ended, false));
                 }
                 self.incomplete |= self.provisional.iter().any(|child| child.id == oldest);
@@ -637,21 +637,28 @@ impl Subagents {
     ) -> Vec<Event> {
         let mut events = Vec::new();
         self.reconcile(session, &mut events);
+        let stopped = stop_background || outcome == Kind::Cancelled;
         for child in self.children.values_mut() {
             let attached = self.live.contains(&child.subagent);
             if !attached && !stop_background {
                 continue;
             }
             let working = child.calls.has_confirmed_work();
-            if attached && working && !stop_background && outcome != Kind::Cancelled {
+            let waiting = child.calls.has_requests();
+            if attached && (working || waiting) && !stopped {
                 self.live.retain(|id| id != &child.subagent);
                 events.push(detached(
                     child.subagent.clone(),
                     ToolStatus::Running,
-                    child.calls.has_requests(),
+                    waiting,
                 ));
             } else {
-                events.extend(child.settle_steps(ToolStatus::Stopped));
+                let end = if stopped {
+                    CallEnd::Stopped
+                } else {
+                    CallEnd::ParentReplied
+                };
+                events.extend(child.settle_steps(end));
                 if stop_background && !attached && working {
                     events.push(detached(child.subagent.clone(), ToolStatus::Stopped, false));
                 }
@@ -716,9 +723,9 @@ impl Subagents {
 }
 
 impl Child {
-    fn settle_steps(&mut self, status: ToolStatus) -> impl Iterator<Item = Event> {
+    fn settle_steps(&mut self, end: CallEnd) -> impl Iterator<Item = Event> {
         self.calls
-            .settle_running(status)
+            .settle_running(end)
             .into_iter()
             .map(|(item, content)| Event::SubagentItem {
                 id: self.subagent.clone(),
