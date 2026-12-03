@@ -1535,6 +1535,7 @@ dependencies = [
  "cagents-dictate",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-ui-composer",
  "cagents-ui-kit",
  "cagents-ui-settings",
  "cagents-ui-transcript",
@@ -1588,6 +1589,15 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-server",
+]
+
+[[package]]
+name = "cagents-ui-composer"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-ui-kit",
+ "libcosmic",
 ]
 
 [[package]]
