@@ -987,26 +987,21 @@ each lane the tip fails, checking only that lane, and comments on the issue
 the earliest commit at which each fails. It does not fetch again until it has,
 so a bisection that cannot finish, such as on a dirty checkout or a comment
 GitHub keeps refusing, holds the sentinel until it is fixed. Each tip it checks
-gets separate
-`scripts/cargo-gate clippy --locked --no-default-features --all-targets` commands:
-CLI, `-p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host` (on a commit from
-before the daemon's package, the shared library alone with that feature, and
-before the native chat's or the terminal worker's, without them),
-`--features ui`, `-p cagents-ui -p cagents-ui-kit -p cagents-ui-settings -p cagents-ui-transcript`,
-the same three packages with `--features cagents-ui/browser-protocol-fixture`, the integrated-browser
-graph with its Wayland registry test server, the dictation helper with its
-engine, the CEF browser host with its engine, and `-p ceditor`, which also lints the kit as it ships: the
-application's tests enable the kit's `test-support` feature, so the two
-application lanes lint the kit with it. A `daemon` lane does the same for the
-daemon, the host lane's packages with `--lib --bins` instead of `--all-targets`:
-the daemon's tests enable the shared library's `test-support`, so the host lane
-lints the library's production paths only with it; `mise run check:host -- --lib --bins`
-runs the same lane before review. A `transcript` lane checks
-`-p cagents-ui-transcript --lib`, the chat pane's rendering leaves without the
-`test-support` feature the application's tests enable, as the application
-links them; `scripts/test-lib ui-transcript --clippy` ends with the same check, of
-mise.toml's `transcript` lane, rather than of the whole `ui` lane, so an edit
-there is not followed by a check of the application.
+gets separate `scripts/cargo-gate clippy --locked --no-default-features`
+commands. See `LANES` in `scripts/main-build-sentinel` for the package selections.
+The host and application lanes include the Git watcher, and both application
+lanes also check the Settings package. The integrated browser lane enables the
+Wayland registry fixture. The dictation and CEF lanes select their engines.
+The editor lane lints the kit with its production features. The application
+tests enable the kit's `test-support` feature in the two application lanes.
+
+The `daemon` lane checks `--lib --bins` for the host packages. The host lane's
+test targets enable the shared library's `test-support` feature.
+`mise run check:host -- --lib --bins` runs the same production check locally.
+The `transcript` lane checks the chat pane's rendering leaves with
+`-p cagents-ui-transcript --lib`. `scripts/test-lib ui-transcript --clippy`
+uses that same narrow check after running the selected tests.
+
 The sentinel also runs the
 `check:macos:cli`, `check:macos:host` and `check:macos:ui` mise tasks with
 `--lib --bins`. These cross-check the Apple Silicon libraries and executables
@@ -2026,7 +2021,7 @@ Cover the boundaries a change touches:
 ```sh
 mise run test:cli     # scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-cli --all-targets
 mise run test:host    # ... -p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host --all-targets
-mise run test:ui      # ... --features cagents/ui, with both packages, --all-targets
+mise run test:ui      # ... --features cagents/ui, --all-targets
 mise run test         # all three, in order
 ```
 
@@ -2034,7 +2029,8 @@ mise run test         # all three, in order
 together with the widgets and views. The lane already names the packages, so
 arguments narrow targets, not packages; for the application's tests alone, run
 `scripts/cargo-gate test --locked -p cagents-ui --all-targets`, for the kit's,
-`-p cagents-ui-kit`, and for the transcript crate's, `-p cagents-ui-transcript`. `test:host` likewise tests the shared library with `host`,
+`-p cagents-ui-kit`, for the Settings crate's, `-p cagents-ui-settings`, and for the
+transcript crate's, `-p cagents-ui-transcript`. `test:host` likewise tests the shared library with `host`,
 the daemon's native chat and terminal worker, and the daemon's package; for the daemon's tests alone, run
 `scripts/cargo-gate test --locked --no-default-features -p cagents-host --all-targets`.
 
