@@ -185,6 +185,9 @@ if Path('broken-' + lane).exists():
         git_watch = self.origin / "crates/cagents-git-watch/Cargo.toml"
         git_watch.parent.mkdir(parents=True)
         git_watch.write_text('[package]\nname = "cagents-git-watch"\n')
+        fixture_workspace = self.origin / "crates/cagents-fixture-workspace/Cargo.toml"
+        fixture_workspace.parent.mkdir(parents=True)
+        fixture_workspace.write_text('[package]\nname = "cagents-fixture-workspace"\n')
         self.first = self.commit("baseline")
         self.command("git", "clone", "-q", str(self.origin), str(self.repo))
         gh = self.bin / "gh"
