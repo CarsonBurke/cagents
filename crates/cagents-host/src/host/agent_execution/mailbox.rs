@@ -359,9 +359,12 @@ pub(in crate::host) fn hand(
             .clone()
             .ok_or("The mailbox key is unavailable")?;
         let message = &delivery.sent.message;
-        let (handoff, _) = to_agent(host, &registry, &seal, message, limited)?;
-        if handoff.is_some() {
-            return Ok(handoff);
+        let route = to_agent(host, &registry, &seal, message, limited)?;
+        if !matches!(
+            &route,
+            AgentDelivery::Conversation(None) | AgentDelivery::Managed(None)
+        ) {
+            return Ok(route);
         }
         // The courier may have handed it over first.
         let Some(agent) = message
@@ -376,17 +379,22 @@ pub(in crate::host) fn hand(
             .transpose()?
             .flatten()
         else {
-            return Ok(None);
+            return Ok(route);
         };
         let Some(accepted) = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .previous_agent_acceptance(&agent.origin, &message_run(agent.id, message, &seal))?
         else {
-            return Ok(None);
+            return Ok(route);
         };
-        Ok::<_, String>(Some(started(host, &registry, &accepted, message.id)))
+        Ok::<_, String>(started(host, &registry, &accepted, message.id))
     })();
+    let plain = matches!(
+        &handoff,
+        Ok(AgentDelivery::Conversation(_) | AgentDelivery::Returned(_))
+    );
+    let handoff = handoff.map(AgentDelivery::into_receipt);
     if matches!(handoff, Ok(Some(Handoff::Unknown { .. })))
         && let Ok(registry) = registry(host)
     {
@@ -400,7 +408,7 @@ pub(in crate::host) fn hand(
     // waits.
     if delivery.sent.reach == Reach::Conversation
         && !limited
-        && matches!(handoff, Ok(None | Some(Handoff::Held { .. })))
+        && plain
         && let Some(courier) = courier_handle(host)
     {
         match courier.hand_now(host, &delivery.sent.message) {
@@ -481,49 +489,73 @@ fn message_run(
     }
 }
 
-/// Has the agent cagents hosts for `message`'s recipient take it as its next
-/// run, when it can now. `None` when the recipient is no such agent, or the
-/// message already became a run once: it then reaches the recipient as a
-/// message to any other session does.
-///
-/// Only an agent a session or the user's CLI owns qualifies, and only until
-/// a person takes it over: an automation's agent runs only what its schedule
-/// gives it, and a person's conversation is theirs to prompt.
-///
-/// The flag says the handoff failed rather than being held for a reason that
-/// reports its own end, so the courier must try again.
+/// The destination of a message is independent of the sender's receipt.
+enum AgentDelivery {
+    /// A live conversation can take the message directly.
+    Conversation(Option<Handoff>),
+    /// A run proved unsent and gave back its message. Plain delivery may
+    /// need another attempt if the conversation does not take it now.
+    Returned(Handoff),
+    /// The run took the message, or it still waits for managed delivery.
+    Managed(Option<Handoff>),
+    /// A managed attempt failed before the courier could decide its outcome.
+    Retry(Handoff),
+}
+
+impl AgentDelivery {
+    fn into_receipt(self) -> Option<Handoff> {
+        match self {
+            Self::Conversation(receipt) | Self::Managed(receipt) => receipt,
+            Self::Returned(receipt) | Self::Retry(receipt) => Some(receipt),
+        }
+    }
+}
+
+/// Has an agent cagents hosts take this message as its next run. Only an
+/// agent a session or the user's CLI owns qualifies, and only until a
+/// person takes it over.
 fn to_agent(
     host: &SharedHost,
     registry: &SharedRegistry,
     seal: &Seal,
     message: &Message,
     limited: bool,
-) -> Result<(Option<Handoff>, bool), String> {
+) -> Result<AgentDelivery, String> {
     let Some(lineage) = message.to.lineage else {
-        return Ok((None, false));
+        return Ok(AgentDelivery::Conversation(None));
     };
-    let (agent, request, previous, eligible, unverified, ahead) = {
+    let (agent, request, ahead) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let Some(agent) = store.lineage_agent(lineage)? else {
-            return Ok((None, false));
+            return Ok(AgentDelivery::Conversation(None));
         };
-        let request = message_run(agent.id, message, seal);
-        let previous = store.previous_agent_acceptance(&agent.origin, &request)?;
         // The same judgement that orders a follow-up behind this message.
-        let eligible = store.takes_messages_as_runs(&agent)?;
-        let unverified = store.agent_has_unverified_run(agent.id)?;
+        if !store.takes_messages_as_runs(&agent)? {
+            return Ok(AgentDelivery::Conversation(None));
+        }
+        if store.agent_has_unverified_run(agent.id)? {
+            return Ok(AgentDelivery::Managed(Some(Handoff::Held {
+                agent: agent.id,
+                reason: "A run was interrupted without proof of its outcome. Only the agent's owner can acknowledge it and continue".into(),
+            })));
+        }
+        let request = message_run(agent.id, message, seal);
+        if store
+            .previous_agent_acceptance(&agent.origin, &request)?
+            .is_some()
+        {
+            // A pending message with an earlier run here was returned unsent.
+            return Ok(AgentDelivery::Conversation(None));
+        }
         let ahead = store
             .unfinished_agent_runs(agent.id)?
             .first()
             .map(|run| run.id);
-        (agent, request, previous, eligible, unverified, ahead)
+        (agent, request, ahead)
     };
     let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
-        return Ok((None, false));
+        return Ok(AgentDelivery::Conversation(None));
     };
-    if !eligible || previous.is_some() {
-        return Ok((None, false));
-    }
     // What the person wrote for its conversation goes first, and the message
     // after it, together with any other waiting, as a person's conversation
     // takes messages. Writing does not take the agent over; sending does.
@@ -533,27 +565,19 @@ fn to_agent(
         .held_followups
         .contains_key(&session.id)
     {
-        return Ok((
-            Some(Handoff::Held {
-                agent: agent.id,
-                reason:
-                    "A person wrote its conversation a prompt; it receives the message after that"
-                        .into(),
-            }),
-            false,
-        ));
-    }
-    if unverified {
-        return Ok((Some(Handoff::Held {
+        return Ok(AgentDelivery::Conversation(Some(Handoff::Held {
             agent: agent.id,
-            reason: "A run was interrupted without proof of its outcome. Only the agent's owner can acknowledge it and continue".into(),
-        }), false));
+            reason: "A person wrote its conversation a prompt; it receives the message after that"
+                .into(),
+        })));
     }
     if limited {
-        return Ok((Some(Handoff::Held {
+        // The courier may still find another conversation in the lineage
+        // that can take it. The limited one itself is ineligible.
+        return Ok(AgentDelivery::Conversation(Some(Handoff::Held {
             agent: agent.id,
             reason: "A usage limit stops its conversation; it receives the message once the limit resets".into(),
-        }), false));
+        })));
     }
     // A busy agent takes it too, as a run that waits behind its current work:
     // the order of its runs is then the order they were accepted in.
@@ -569,36 +593,34 @@ fn to_agent(
         );
     let accepted = match handoff {
         Ok(MessageHandoff::Accepted(accepted)) => *accepted,
-        Ok(MessageHandoff::Unavailable) => return Ok((None, false)),
+        // This can be a reply reserved for an asker until its deadline.
+        // Let the courier reconsider managed delivery once the hold ends.
+        Ok(MessageHandoff::Unavailable) => return Ok(AgentDelivery::Managed(None)),
         Ok(MessageHandoff::Behind) => {
-            return Ok((Some(Handoff::Behind { agent: agent.id }), false));
+            return Ok(AgentDelivery::Managed(Some(Handoff::Behind {
+                agent: agent.id,
+            })));
         }
         Ok(MessageHandoff::NoSlot) => {
-            return Ok((Some(Handoff::NoSlot { agent: agent.id }), false));
+            return Ok(AgentDelivery::Managed(Some(Handoff::NoSlot {
+                agent: agent.id,
+            })));
         }
         Ok(MessageHandoff::QueueFull) => {
-            return Ok((
-                Some(Handoff::Waiting {
-                    agent: agent.id,
-                    behind: ahead,
-                }),
-                false,
-            ));
+            return Ok(AgentDelivery::Managed(Some(Handoff::Waiting {
+                agent: agent.id,
+                behind: ahead,
+            })));
         }
         Err(reason) => {
-            return Ok((
-                Some(Handoff::Held {
-                    agent: agent.id,
-                    reason,
-                }),
-                true,
-            ));
+            return Ok(AgentDelivery::Retry(Handoff::Held {
+                agent: agent.id,
+                reason,
+            }));
         }
     };
     super::announce(host, registry);
-    let handoff = started(host, registry, &accepted, message.id);
-    let failed = matches!(handoff, Handoff::Held { .. });
-    Ok((Some(handoff), failed))
+    Ok(started(host, registry, &accepted, message.id))
 }
 
 /// Has every message to `agent` that waits to become one of its runs take
@@ -630,7 +652,7 @@ pub(super) fn hand_earlier(
         else {
             return Ok(());
         };
-        let why = match to_agent(host, registry, &seal, &message, limited)?.0 {
+        let why = match to_agent(host, registry, &seal, &message, limited)?.into_receipt() {
             Some(Handoff::Run { .. } | Handoff::Ended { .. } | Handoff::Unknown { .. }) => continue,
             // Settled meanwhile, or not the agent's to take as a run, which
             // the follow-up's own acceptance then decides.
@@ -666,11 +688,11 @@ fn started(
     registry: &SharedRegistry,
     accepted: &Accepted,
     message: MessageId,
-) -> Handoff {
+) -> AgentDelivery {
     use crate::agent_execution::State as Run;
     let (agent, run) = (accepted.agent.id, accepted.run.id);
     let reason = match super::start(host, accepted) {
-        Ok(start) => return Handoff::Run { agent, run, start },
+        Ok(start) => return AgentDelivery::Managed(Some(Handoff::Run { agent, run, start })),
         Err(reason) => reason,
     };
     let ended = {
@@ -685,14 +707,16 @@ fn started(
     match ended {
         // Only a run proved never to have reached the provider gives its
         // message back, which then reaches the conversation as a message.
-        Ok((_, false, true)) => Handoff::Held { agent, reason },
+        Ok((_, false, true)) => AgentDelivery::Returned(Handoff::Held { agent, reason }),
         // The provider acknowledged the turn, so the agent took the message
         // as this run, which has since ended without finishing.
-        Ok((Run::Failed | Run::Cancelled, true, _)) => Handoff::Ended { agent, run, reason },
+        Ok((Run::Failed | Run::Cancelled, true, _)) => {
+            AgentDelivery::Managed(Some(Handoff::Ended { agent, run, reason }))
+        }
         // Interrupted, or ended with its prompt perhaps written but not
         // acknowledged: the provider may have the message, so it stays given.
-        Ok(_) => Handoff::Unknown { agent, run, reason },
-        Err(_) => Handoff::Held { agent, reason },
+        Ok(_) => AgentDelivery::Managed(Some(Handoff::Unknown { agent, run, reason })),
+        Err(_) => AgentDelivery::Retry(Handoff::Held { agent, reason }),
     }
 }
 
@@ -1924,33 +1948,22 @@ impl Handle {
         lineages: &BTreeMap<TerminalId, crate::agent_execution::Lineage>,
         limits: &BTreeMap<TerminalId, UsageLimit>,
     ) -> Result<Delivered, String> {
-        let failed = match to_agent(host, &self.0.registry, &self.0.seal, message, limited) {
-            // Its run has it, or it waits its turn to become one.
-            Ok((
-                Some(
-                    Handoff::Run { .. }
-                    | Handoff::Waiting { .. }
-                    | Handoff::Behind { .. }
-                    | Handoff::NoSlot { .. },
-                ),
-                _,
-            )) => return Ok(Delivered::Elsewhere),
-            Ok((Some(Handoff::Ended { reason, run, .. }), _)) => {
-                tracing::info!(%reason, %run, message = %message.id, "a message's run ended");
+        let returned = match to_agent(host, &self.0.registry, &self.0.seal, message, limited) {
+            Ok(AgentDelivery::Conversation(_)) => false,
+            Ok(AgentDelivery::Returned(_)) => true,
+            Ok(AgentDelivery::Managed(receipt)) => {
+                match receipt {
+                    Some(Handoff::Ended { reason, run, .. }) => {
+                        tracing::info!(%reason, %run, message = %message.id, "a message's run ended");
+                    }
+                    Some(Handoff::Unknown { reason, run, .. }) => {
+                        tracing::warn!(%reason, %run, message = %message.id, "a message's run ended without proof of delivery");
+                    }
+                    _ => {}
+                }
                 return Ok(Delivered::Elsewhere);
             }
-            // Its run has it, perhaps already with the provider.
-            Ok((Some(Handoff::Unknown { reason, run, .. }), _)) => {
-                tracing::warn!(%reason, %run, message = %message.id, "a message's run ended without proof of delivery");
-                return Ok(Delivered::Elsewhere);
-            }
-            // Not as a run, but as a message, as a person's conversation
-            // takes one.
-            Ok((Some(Handoff::Held { reason, .. }), failed)) => {
-                tracing::debug!(%reason, message = %message.id, "an agent takes a message as a message");
-                failed
-            }
-            Ok((None, _)) => false,
+            Ok(AgentDelivery::Retry(_)) => return Ok(Delivered::Failed),
             Err(error) => {
                 tracing::warn!(%error, message = %message.id, "cannot hand a message to its agent");
                 return Ok(Delivered::Failed);
@@ -1958,7 +1971,7 @@ impl Handle {
         };
         Ok(
             match self.to_conversation(message, recipient, chats, lineages, limits, Waits::PASS)? {
-                Delivered::Elsewhere if failed => Delivered::Failed,
+                Delivered::Elsewhere if returned => Delivered::Failed,
                 delivered => delivered,
             },
         )
@@ -2117,10 +2130,20 @@ impl Handle {
         let registry = &self.0.registry;
         let now = super::now();
         let ids: Vec<MessageId> = messages.iter().map(|message| message.id).collect();
-        let claimed = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .deliver_messages(&ids, session, now)?;
+        let claimed = {
+            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            // Routing and actor selection happened before this claim. An
+            // interruption recorded meanwhile also holds returned mail and
+            // mail that was waiting for a window's follow-ups.
+            if let Some(lineage) = messages.first().and_then(|message| message.to.lineage)
+                && let Some(agent) = registry.lineage_agent(lineage)?
+                && registry.agent_has_unverified_run(agent.id)?
+                && registry.takes_messages_as_runs(&agent)?
+            {
+                return Ok((HandOver::Waits, false));
+            }
+            registry.deliver_messages(&ids, session, now)?
+        };
         // Another pass, or a sender's own hand-over, claimed them first.
         if claimed.is_empty() {
             return Ok((HandOver::Taken, false));
@@ -2363,6 +2386,8 @@ enum Delivered {
 
 #[cfg(test)]
 mod tests {
+    mod interruption;
+
     use super::*;
     use crate::control::transcript_output::{Arrival, arrival_phrase};
 
