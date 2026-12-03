@@ -3149,6 +3149,13 @@ impl Cagents {
             // One primary-branch lookup and placeholder per project refresh,
             // regardless of how many unnamed channels it contains.
             let unnamed = default_channel_title(Some(project));
+            // A folder has no checkout to call its main one.
+            let main_checkout_title = (project.kind == crate::model::ProjectKind::Git).then(|| {
+                checkout::main_checkout_channel_title(project, &channel_ui.known_branches)
+            });
+            // Only the oldest such channel is the checkout's, as the host
+            // decides; this loop meets channels oldest first.
+            let mut main_checkout_found = false;
             // Only a channel with an explicit checkout needs the index.
             // Share it among the project's channels, so status refreshes
             // never walk all worktrees once per channel.
@@ -3272,6 +3279,11 @@ impl Cagents {
                         .map(|(_, row)| *row)
                 });
                 let checkout_listed = linked.is_some();
+                let main_checkout = !main_checkout_found
+                    && channel.checkout.is_none()
+                    && channel.title_source == crate::model::ChannelTitleSource::Manual
+                    && main_checkout_title.as_deref() == Some(channel.title.as_str());
+                main_checkout_found |= main_checkout;
                 let checkout_birth = linked.and_then(SidebarWorktree::checkout_birth_time);
                 let incarnation = crate::workspace_model::ChannelIncarnation {
                     registry,
@@ -3288,6 +3300,7 @@ impl Cagents {
                         && row.chats == chats
                         && row.has_panes == has_panes
                         && row.members == members
+                        && row.main_checkout == main_checkout
                         && row.navigation_binding().is_some_and(|binding| {
                             binding.incarnation == incarnation
                                 && binding.checkout == channel.checkout
@@ -3309,6 +3322,7 @@ impl Cagents {
                         channel.ordinal,
                     )
                     .with_members(members)
+                    .with_main_checkout(main_checkout)
                     .with_attention(attention)
                     .with_navigation_binding(
                         sidebar::navigation::ChannelBinding {
