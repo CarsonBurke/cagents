@@ -2032,7 +2032,7 @@ impl Claude {
         if !busy {
             // Claude Code compacts only within a turn, so one that has
             // ended has stopped compacting, whatever it last said.
-            self.compacting = false;
+            self.set_compacting(false, step);
             step.events.push(Event::Waiting(false));
             // A Stop pressed while no turn ran stops nothing that is left,
             // and must not stop the next turn.
@@ -2110,7 +2110,7 @@ impl Claude {
                 if !self.busy {
                     self.status(true, WORKING, step);
                 }
-                self.compacting = true;
+                self.set_compacting(true, step);
                 step.events.push(self.turn_status());
             }
             // Claude Code 2.1.325 names `requesting` too, which starts each
@@ -2144,11 +2144,20 @@ impl Claude {
     /// what the turn was doing, or says that it failed until the turn goes
     /// on to something else.
     fn end_compaction(&mut self, failed: bool, step: &mut Step) {
-        if !std::mem::take(&mut self.compacting) {
+        if !self.compacting {
             return;
         }
+        self.set_compacting(false, step);
         self.compaction_failed = failed;
         step.events.push(self.turn_status());
+    }
+    /// Whether Claude Code is compacting the conversation, which the
+    /// snapshot carries as a fact beside the status's words.
+    fn set_compacting(&mut self, compacting: bool, step: &mut Step) {
+        if self.compacting != compacting {
+            self.compacting = compacting;
+            step.events.push(Event::Compacting(compacting));
+        }
     }
     fn retire(&mut self, id: String, step: &mut Step) {
         self.pending.remove(&id);
@@ -6126,7 +6135,7 @@ impl Claude {
                 self.send_now = None;
                 self.send_now_request = None;
                 self.hand_over = None;
-                self.compacting = false;
+                self.set_compacting(false, &mut step);
                 self.stream_events.clear();
                 self.carrier_items.clear();
                 self.carrier_order.clear();
@@ -6781,7 +6790,7 @@ impl Claude {
                 self.ended_interrupted = stopped;
                 // A compaction is over with its turn, even one that hands
                 // over to the queued messages.
-                self.compacting = false;
+                self.set_compacting(false, &mut step);
                 // The turn is over: its stop shows now, whatever the answer
                 // to the Stop says later.
                 self.show_held_stop_notice(&mut step);
