@@ -2,13 +2,17 @@
 //! window slots separately from daemon recovery.
 use super::*;
 #[cfg(target_os = "linux")]
-use crate::instance::{WindowDisplay, WindowDisplays};
+use crate::instance::{UiUpdateGuard, WindowDisplay, WindowDisplays, WindowRestorePolicy};
 use crate::model::HostSessionProof;
 use std::os::unix::fs::PermissionsExt;
 
 pub const PROBE_ARGUMENT: &str = "--internal-first-frame-probe";
 pub const PROBE_RECEIPT: &str = "first-frame-v1\n";
 const PROBE_LIMIT: u64 = 512 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+pub(super) fn recovery_window_fence_timeout() -> Duration {
+    crate::install_guard::daemon_start_timeout().unwrap_or(Duration::from_secs(60))
+}
 
 pub(super) const PRIVATE_PATHS: &[(&str, &str)] = &[
     ("HOME", "home"),
@@ -331,15 +335,22 @@ pub(super) fn reopen_failure(
         saved.restore_failed = true;
         match write_state_file(state, &artifact(&job.id), &saved) {
             Ok(()) => {
-                let start = if recovery::Census::load(&recovery::census_path(state, &job.id))
-                    .is_ok_and(|census| census.verify_absence().is_ok())
-                {
-                    "cagents daemon start && "
-                } else {
-                    ""
-                };
+                let (when, start) =
+                    if recovery::Census::load(&recovery::census_path(state, &job.id))
+                        .is_ok_and(|census| census.verify_absence().is_ok())
+                    {
+                        (
+                            "Once the installation is unlocked",
+                            "cagents daemon start && ",
+                        )
+                    } else {
+                        (
+                            "Once the installation is unlocked and the terminal service is ready",
+                            "",
+                        )
+                    };
                 return invalid(format!(
-                    "Some saved windows did not reopen: {error}. Run `{start}cagents daemon reopen-update-windows --job {}` from a system terminal to retry those windows with the selected version.",
+                    "Some saved windows did not reopen: {error}. {when}, run `{start}cagents daemon reopen-update-windows --job {}` from a system terminal to retry those windows with the selected version.",
                     job.id
                 ));
             }
@@ -353,8 +364,170 @@ pub(super) fn reopen_failure(
 
 pub(super) fn unrecorded_reopen_failure(error: impl std::fmt::Display) -> UpdateError {
     invalid(format!(
-        "Some saved windows did not reopen: {error}. Run `cagents ui` to reopen the saved workspace."
+        "Some saved windows did not reopen: {error}. Once the installation is unlocked, run `cagents ui` to reopen the saved workspace."
     ))
+}
+
+/// A launcher can time out before its child records its lease owner. The
+/// selected candidate and a requested start are enough to wait for its fence.
+#[cfg(target_os = "linux")]
+pub(super) fn successor_may_hold_launch_fence(
+    prefix: &Path,
+    target: &Path,
+    start_dispatched: bool,
+    owner: Option<&Path>,
+) -> bool {
+    match owner {
+        Some(executable) => executable == target.join("bin/cagentsd"),
+        None => start_dispatched && installed::selected_candidate(prefix, target).is_ok(),
+    }
+}
+
+/// A live target is not necessarily ready to admit windows. Leave its exact
+/// inherited lock alone and check what is serving once the launch fence can
+/// be taken independently. This also works across target wire versions.
+#[cfg(target_os = "linux")]
+pub(super) fn reopen_failed_successor(
+    state: &Path,
+    job: &mut UpdateJob,
+    target: &Path,
+    census: Option<&recovery::Census>,
+    mut guard: UiUpdateGuard,
+    error: UpdateError,
+    pid: Option<u32>,
+) -> Result<Completion, UpdateError> {
+    if !guard.has_closed_windows() {
+        guard.leave_launch_fence_with_successor();
+        return Err(error);
+    }
+    let ui = target.join("bin/cagents-ui");
+    let mut trusted_ui = None;
+    let reopened = (|| {
+        let (mut guard, slots) = guard.wait_after_successor(recovery_window_fence_timeout())?;
+        if slots.is_empty() {
+            return Ok(None);
+        }
+        let prefix = state.parent().ok_or_else(unsupported_install)?;
+        installed::selected_candidate(prefix, target)?;
+        let build = installed::core_stamp(target)?;
+        let census = census.ok_or_else(|| invalid("No original window recovery census exists"))?;
+        let verified = census.verify_with_target_transient(target)?;
+        let (proof, policy) = restore_policy(&verified)?;
+        if matches!(&error, UpdateError::RecoveryUnrecorded { serving, .. } if proof != serving.as_ref())
+        {
+            return Err(invalid("The successor changed after recovery was verified"));
+        }
+        let socket = crate::terminal_ipc::daemon_socket_path()?;
+        let daemon = target.join("bin/cagentsd");
+        source::Peer::confirm_serving(&socket, &daemon, proof)?;
+        if let Some(expected) = pid
+            && crate::daemon::lease_owner(&socket.with_file_name("cagentsd.lock"), proof)
+                .map_err(|error| invalid(error.to_string()))?
+                != expected
+        {
+            return Err(invalid("The update's expected successor changed"));
+        }
+        installed::selected_candidate(prefix, target)?;
+        if installed::core_stamp(target)? != build {
+            return Err(invalid("The successor's installed executables changed"));
+        }
+        guard.set_restore_policy(policy);
+        trusted_ui = Some((prefix, build));
+        reopen_verified_windows(guard, &slots, &ui).map(|(_guard, notes)| notes)
+    })();
+    // Keep the original recovery failure in the status. Finishing the job
+    // never reports completion just because windows successfully reappeared.
+    let message = error.record_message();
+    if job.phase != UpdatePhase::Failed {
+        job.message.clear();
+    }
+    if !job.message.contains(&message) {
+        if !job.message.is_empty() {
+            job.message.push(' ');
+        }
+        job.message.push_str(&message);
+    }
+    job.phase = UpdatePhase::Failed;
+    match reopened {
+        Ok(Some(notes)) => {
+            job.message.push_str("\n\n");
+            job.message.push_str(&notes);
+        }
+        Ok(None) => (),
+        Err(reopen) => {
+            let reopen = reopen_failure(state, job, reopen);
+            job.message.push(' ');
+            job.message.push_str(&reopen.to_string());
+            if let Some((prefix, build)) = trusted_ui
+                && installed::selected_candidate(prefix, target).is_ok()
+                && installed::core_stamp(target).is_ok_and(|current| current == build)
+            {
+                show_reopen_failure(state, job, &ui, &reopen);
+            } else {
+                eprintln!("{reopen}");
+            }
+        }
+    }
+    Err(error)
+}
+
+#[cfg(target_os = "linux")]
+fn restore_policy(
+    verified: &recovery::Receipt,
+) -> Result<(&HostSessionProof, crate::instance::WindowRestorePolicy), UpdateError> {
+    use crate::terminal_ipc::StartupState;
+    match &verified.outcome {
+        recovery::Outcome::Usable { serving, .. } => Ok((serving, WindowRestorePolicy::Ordinary)),
+        recovery::Outcome::Unverified {
+            serving: Some(serving),
+            readiness: Some(StartupState::Ready | StartupState::Retained { .. }),
+            ..
+        } => Ok((serving, WindowRestorePolicy::ExistingOnly)),
+        _ => Err(verified.failure()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn reopen_verified_windows(
+    guard: UiUpdateGuard,
+    slots: &[String],
+    ui: &Path,
+) -> Result<(UiUpdateGuard, Option<String>), UpdateError> {
+    let policy = guard.restore_policy();
+    let launched = guard.relaunch_missing_window_outcomes(slots, ui);
+    let (guard, verified) = UiUpdateGuard::verify_reopened_window_outcomes(slots, ui, None, policy);
+    let notes = crate::instance::verified_window_restore_notes(slots, launched, verified)?;
+    Ok((
+        guard.ok_or_else(|| invalid("The window launch fence was lost"))?,
+        notes,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn show_reopen_failure(state: &Path, job: &UpdateJob, ui: &Path, error: &UpdateError) {
+    eprintln!("{error}");
+    let message = error.to_string().replace('\0', "");
+    let mut command = Command::new(ui);
+    if let Ok(saved) = load(state, &job.id)
+        && saved.version == job.version
+        && let Some(displays) = saved.displays
+        && crate::model::current_boot_id().is_ok_and(|boot| displays.boot == boot)
+        && let Some(display) = displays.slots.values().next()
+    {
+        display.for_relaunch(&mut command);
+    }
+    command
+        .arg(crate::instance::STARTUP_ERROR_MODE)
+        .arg(message.chars().take(4096).collect::<String>())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    crate::install_guard::sanitize_child_environment(&mut command);
+    unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
+    if let Err(error) = command.spawn() {
+        eprintln!("Could not show the window reopening error: {error}");
+    }
 }
 
 pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
@@ -404,6 +577,7 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
         &saved.slots,
         &ui,
         Some(id),
+        crate::instance::WindowRestorePolicy::ExistingOnly,
     );
     let notes = crate::instance::verified_window_restore_notes(&saved.slots, launched, verified)?;
     if confirm_owner()? != serving {
@@ -739,5 +913,94 @@ printf 'first-frame-v1\n'
         assert!(job.message.contains("workspace initialization failed"));
         assert!(job.message.contains("daemon inspection was busy"));
         assert!(job.message.contains("daemon reopen-update-windows"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn a_dispatched_selected_successor_can_hold_the_fence_before_publishing_its_lease() {
+        let directory = tempfile::tempdir().unwrap();
+        let prefix = directory.path();
+        let target = prefix.join("versions/new");
+        let previous = prefix.join("versions/old");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&previous).unwrap();
+        std::os::unix::fs::symlink(&target, prefix.join("current")).unwrap();
+
+        assert!(successor_may_hold_launch_fence(prefix, &target, true, None));
+        assert!(!successor_may_hold_launch_fence(
+            prefix, &target, false, None
+        ));
+        assert!(!successor_may_hold_launch_fence(
+            prefix,
+            &target,
+            true,
+            Some(&previous.join("bin/cagentsd"))
+        ));
+        fs::remove_file(prefix.join("current")).unwrap();
+        std::os::unix::fs::symlink(&previous, prefix.join("current")).unwrap();
+        assert!(!successor_may_hold_launch_fence(
+            prefix, &target, true, None
+        ));
+        assert!(successor_may_hold_launch_fence(
+            prefix,
+            &target,
+            false,
+            Some(&target.join("bin/cagentsd"))
+        ));
+    }
+
+    #[test]
+    fn only_verified_inventory_allows_ordinary_window_restoration() {
+        use crate::{instance::WindowRestorePolicy, terminal_ipc::StartupState};
+        let serving = HostSessionProof {
+            boot_id: crate::model::BootId::new("fixture-boot"),
+            host_session_id: crate::model::HostSessionId::new("fixture-service"),
+            host_incarnation: crate::model::HostIncarnation::new("fixture-incarnation"),
+        };
+        let outcome = |readiness| recovery::Outcome::Unverified {
+            serving: Some(serving.clone()),
+            readiness: Some(readiness),
+            surviving_terminals: 0,
+            expected_terminals: 0,
+            missing: Vec::new(),
+            unexpected: Vec::new(),
+            changed: Vec::new(),
+            detail: "the workspace writer is unavailable".into(),
+        };
+        let mut receipt = recovery::Receipt {
+            version: 1,
+            transaction: uuid::Uuid::new_v4().to_string(),
+            census_digest: String::new(),
+            outcome: outcome(StartupState::Ready),
+            checkpoint_before: None,
+        };
+        assert_eq!(
+            restore_policy(&receipt).unwrap(),
+            (&serving, WindowRestorePolicy::ExistingOnly)
+        );
+        receipt.outcome = recovery::Outcome::Usable {
+            serving: serving.clone(),
+            terminals: 0,
+            chats: 0,
+            paused_terminals: Vec::new(),
+            paused_chats: Vec::new(),
+        };
+        assert_eq!(
+            restore_policy(&receipt).unwrap(),
+            (&serving, WindowRestorePolicy::Ordinary)
+        );
+        receipt.outcome = outcome(StartupState::Retained {
+            detail: "original custody unresolved".into(),
+        });
+        assert_eq!(
+            restore_policy(&receipt).unwrap(),
+            (&serving, WindowRestorePolicy::ExistingOnly)
+        );
+        receipt.outcome = outcome(StartupState::Restoring { awaiting: 1 });
+        assert!(restore_policy(&receipt).is_err());
     }
 }

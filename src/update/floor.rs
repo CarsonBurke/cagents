@@ -2270,6 +2270,19 @@ impl Survivors {
         }
     }
 
+    /// An unsuccessful worker has finished transferring authority and only
+    /// needs to reopen its windows. Close its remaining handoff descriptions
+    /// before waiting on the successor's launch fence.
+    #[cfg(target_os = "linux")]
+    pub(super) fn finish_failed_window_handoff(
+        &mut self,
+        handoff: &mut Option<crate::daemon::lease_handoff::LeaseHandoff>,
+    ) {
+        self.captured_preparation.take();
+        self.receipt.take();
+        handoff.take();
+    }
+
     pub(super) fn record_verified_pauses(
         &mut self,
         outcome: &recovery::Outcome,

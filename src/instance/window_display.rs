@@ -48,7 +48,7 @@ impl WindowDisplay {
         apply(command, "XDG_SESSION_TYPE", self.session_type.as_deref());
     }
 
-    pub(super) fn for_relaunch(&self, command: &mut Command) {
+    pub(crate) fn for_relaunch(&self, command: &mut Command) {
         self.for_probe(command);
         // Never let a descriptor from the updater override the checked display.
         command.env_remove("WAYLAND_SOCKET");

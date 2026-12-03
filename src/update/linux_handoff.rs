@@ -6,7 +6,7 @@ use super::{
 use crate::{
     daemon::holder_registry::Process,
     descriptor_frame::{FrameByteOrder, receive_json_with_fds_until, send_json_with_fds_until},
-    instance::{UiUpdateGuard, WindowRestorePolicy, verified_window_restore_notes},
+    instance::{UiUpdateGuard, WindowRestorePolicy},
     model::HostSessionProof,
     pinned_process::PinnedProcess,
     upgrade::handoff::Phase,
@@ -492,6 +492,9 @@ pub fn run_finisher() -> Result<(), UpdateError> {
     }
     approved.verify_target(&layout, &state)?;
     approved.census(&state)?;
+    // Capture before acknowledging. The successor may consume its checkpoint
+    // while it still holds the launch fence for startup.
+    let fence_timeout = windows::recovery_window_fence_timeout();
     // Close the proof copy before acknowledging. The finisher waits on a
     // fresh description and must never keep the worker's flock alive itself.
     drop(worker);
@@ -507,7 +510,7 @@ pub fn run_finisher() -> Result<(), UpdateError> {
     });
     drop(channel);
     let _worker = crate::instance::owned_file_lock(open_worker_lock(&state)?, libc::LOCK_EX)?;
-    finish_under_lease(&layout, &state, &approved, &work)
+    finish_under_lease(&layout, &state, &approved, &work, fence_timeout)
 }
 
 fn finish_under_lease(
@@ -515,8 +518,9 @@ fn finish_under_lease(
     state: &Path,
     approved: &Handoff,
     work: &[RecordedWork],
+    fence_timeout: Duration,
 ) -> Result<(), UpdateError> {
-    let Some(job) = read_job(state)? else {
+    let Some(mut job) = read_job(state)? else {
         return Ok(());
     };
     if job.phase != UpdatePhase::Installing
@@ -529,7 +533,17 @@ fn finish_under_lease(
     }
     // The signed installer and parked daemon can outlive the worker while
     // holding the same launch description. Neither may race a reopen.
-    let guard = UiUpdateGuard::acquire_after_updater()?;
+    let guard = match UiUpdateGuard::acquire_after_updater(fence_timeout) {
+        Ok(guard) => guard,
+        Err(error) => {
+            let error = if approved.windows.is_empty() {
+                error.into()
+            } else {
+                windows::reopen_failure(state, &job, error)
+            };
+            return report_recovery_failure(state, &mut job, error);
+        }
+    };
     let Some(retained) = Handoff::read(state, &job)? else {
         return Ok(());
     };
@@ -629,12 +643,40 @@ fn finish_windows(
         Ok(())
     };
     let census = handoff.census(state)?;
-    installed::confirm_daemon_ready(
+    let (confirmed, startup) = installed::confirm_successor_startup(
         &handoff.target,
-        Some(accepted.process.pid as u32),
+        accepted.process.pid as u32,
         crate::install_guard::daemon_start_timeout()?,
     )?;
+    if confirmed != *serving {
+        return Err(invalid(
+            "The serving process changed while waiting for startup",
+        ));
+    }
     verify_target()?;
+    let ui = layout.version_root.join("bin/cagents-ui");
+    let reopen = |mut guard, job: &UpdateJob| {
+        verify_target()
+            .and_then(|()| windows::restore_displays(&mut guard, state, job, &handoff.windows))
+            .and_then(|()| windows::reopen_verified_windows(guard, &handoff.windows, &ui))
+            .map_err(|error| {
+                let error = windows::reopen_failure(state, job, error);
+                if !handoff.windows.is_empty() && verify_target().is_ok() {
+                    windows::show_reopen_failure(state, job, &ui, &error);
+                } else {
+                    eprintln!("{error}");
+                }
+                error
+            })
+    };
+    if let crate::terminal_ipc::StartupState::Retained { detail } = startup {
+        guard.set_recovery_restore_only();
+        let error = installed::retained_startup_error(&detail);
+        return match reopen(guard, job) {
+            Ok((_guard, notes)) => complete_after_reopening(job, notes, Err(error)),
+            Err(reopen) => Err(invalid(format!("{error} {reopen}"))),
+        };
+    }
     let prepared = if handoff.checkpoint_phase == Phase::Prepared {
         let store = crate::upgrade::handoff::Store::existing()
             .map_err(invalid)?
@@ -703,24 +745,28 @@ fn finish_windows(
             },
         );
     }
-    receipt?;
-
-    guard.set_restore_policy(handoff.restore_policy);
-    windows::restore_displays(&mut guard, state, job, &handoff.windows)?;
-    let ui = layout.version_root.join("bin/cagents-ui");
-    let launched = guard.relaunch_missing_window_outcomes(&handoff.windows, &ui);
-    // The previous worker or an ordinary launch may already have taken
-    // a slot. Its authenticated startup reply also carries recovery notes.
-    let (_guard, verified) =
-        UiUpdateGuard::verify_reopened_window_outcomes(&handoff.windows, &ui, None);
-    let pane_notes = verified_window_restore_notes(&handoff.windows, launched, verified)
-        .map_err(|error| windows::reopen_failure(state, job, error))?;
+    guard.set_restore_policy(if receipt.is_ok() {
+        handoff.restore_policy
+    } else {
+        WindowRestorePolicy::ExistingOnly
+    });
+    let (_reopened_guard, pane_notes) = match (reopen(guard, job), receipt) {
+        (Ok(reopened), Ok(_)) => reopened,
+        (Ok((_guard, notes)), Err(error)) => {
+            return complete_after_reopening(job, notes, Err(error));
+        }
+        (Err(reopen), Ok(_)) => return Err(reopen),
+        (Err(reopen), Err(error)) => return Err(invalid(format!("{error} {reopen}"))),
+    };
 
     let verify_reopened_service = || {
         recovery::retire_current_service(source::BusyPatience::for_one_run())?;
         let receipt = verify_inventory()?;
         verify_target()?;
-        receipt.save(&recovery::outcome_path(state, &handoff.job))
+        match receipt.save(&recovery::outcome_path(state, &handoff.job)) {
+            Ok(()) => Ok(()),
+            Err(error) => finish_recording_recovery(&receipt, vec![error.to_string()]).map(drop),
+        }
     };
     complete_after_reopening(job, pane_notes, verify_reopened_service())
 }

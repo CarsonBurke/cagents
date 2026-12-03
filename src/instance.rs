@@ -2014,6 +2014,8 @@ fn end_saved_windows(
 #[derive(Debug)]
 enum RestoredWindow {
     Ready(Option<String>),
+    #[cfg(target_os = "linux")]
+    AvailableWithRecoveryNotice(String),
     // macOS activation can prove the window opened. Only its launch reply
     // carries pane notes.
     #[cfg(target_os = "macos")]
@@ -2046,6 +2048,10 @@ impl WindowRestoreOutcomes {
         for slot in slots {
             match by_slot.remove(slot) {
                 Some(Ok(RestoredWindow::Ready(Some(note)))) => notes.push((slot.clone(), note)),
+                #[cfg(target_os = "linux")]
+                Some(Ok(RestoredWindow::AvailableWithRecoveryNotice(note))) => {
+                    notes.push((slot.clone(), note));
+                }
                 Some(Ok(RestoredWindow::Reconnecting { device, note })) => {
                     let (count, ordinal) = device_windows.entry(device.clone()).or_default();
                     *ordinal += 1;
@@ -2319,11 +2325,71 @@ impl UiUpdateGuard {
         Self::acquire_with_operation(libc::LOCK_EX | libc::LOCK_NB)
     }
 
-    /// Wait for the updater's installer or successor to release its
-    /// inherited fence, including during slow restoration.
+    /// Wait on a fresh description for the installer or successor to release
+    /// its inherited launch fence. A timed-out waiter owns no queued flock.
     #[cfg(target_os = "linux")]
-    pub(crate) fn acquire_after_updater() -> io::Result<Self> {
-        Self::acquire_with_operation(libc::LOCK_EX)
+    pub(crate) fn acquire_after_updater(timeout: Duration) -> io::Result<Self> {
+        let runtime = runtime_directory()?;
+        let lock = Self::wait_for_launch_fence(&runtime, timeout)?;
+        let mut guard = Self::acquire_legacy(runtime)?;
+        guard.lock = Some(lock);
+        Ok(guard)
+    }
+
+    /// Leave the successor's inherited description locked, then wait under
+    /// the ordinary window admission contract. The caller reports errors
+    /// explicitly, so an early return must never launch windows from Drop.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wait_after_successor(
+        mut self,
+        timeout: Duration,
+    ) -> io::Result<(Self, Vec<String>)> {
+        self.leave_launch_fence_with_successor();
+        let mut slots = std::mem::take(&mut self.closed);
+        self.lock = Some(Self::wait_for_launch_fence(&self.runtime, timeout)?);
+        for slot in self.prepared.drain(..) {
+            if update_window(
+                &self.runtime,
+                &slot,
+                "update-cancel",
+                Duration::from_secs(2),
+            )
+            .is_ok()
+            {
+                slots.retain(|closed| closed != &slot);
+            }
+        }
+        Ok((self, slots))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_launch_fence(runtime: &Path, timeout: Duration) -> io::Result<OwnedLock> {
+        let deadline = Instant::now() + timeout;
+        let path = daemon_admission::fence_path_in(runtime);
+        let lock = open_owned_lock(&path)?;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => {
+                    let opened = lock.metadata()?;
+                    let current = fs::symlink_metadata(&path)?;
+                    if opened.dev() != current.dev() || opened.ino() != current.ino() {
+                        return Err(io::Error::other("the update launch fence changed"));
+                    }
+                    return Ok(OwnedLock(Some(lock)));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the update did not release its window launch fence",
+                        ));
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
     }
 
     /// Let a window that is already taking its slot reach the fence naturally.
@@ -2354,6 +2420,12 @@ impl UiUpdateGuard {
             &runtime.join(format!("{APPLICATION_LOCK_FILE}.update")),
             operation,
         )?;
+        let mut guard = Self::acquire_legacy(runtime)?;
+        guard.lock = Some(lock);
+        Ok(guard)
+    }
+
+    fn acquire_legacy(runtime: PathBuf) -> io::Result<Self> {
         let legacy = owned_lock(
             &runtime.join(APPLICATION_LOCK_FILE),
             libc::LOCK_SH | libc::LOCK_NB,
@@ -2365,7 +2437,7 @@ impl UiUpdateGuard {
             )
         })?;
         Ok(Self {
-            lock: Some(lock),
+            lock: None,
             _legacy_fence: legacy,
             runtime,
             prepared: Vec::new(),
@@ -2750,6 +2822,11 @@ impl UiUpdateGuard {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_closed_windows(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
     /// Finish a staged update without reopening windows that never closed.
     /// On a partial close, Drop cancels the remaining prepared windows and waits
     /// for committed windows to exit before reopening only those slots.
@@ -2850,9 +2927,11 @@ impl UiUpdateGuard {
         slots: &[String],
         image: &Path,
         recheck_job: Option<&str>,
+        policy: WindowRestorePolicy,
     ) -> (Option<Self>, io::Result<WindowRestoreOutcomes>) {
         match Self::acquire_for_cutover() {
-            Ok(guard) => {
+            Ok(mut guard) => {
+                guard.restore_policy = policy;
                 let verified = guard.verify_cutover_window_outcomes(slots, image, recheck_job);
                 (Some(guard), verified)
             }
@@ -2938,6 +3017,22 @@ impl UiUpdateGuard {
         }
         #[cfg(target_os = "linux")]
         {
+            // An attach-only window can already be available and showing its
+            // recovery notice. The authenticated reply keeps the update
+            // unresolved while proving this window reached its usable state.
+            if let Err(error) = &ready
+                && recheck_job.is_none()
+                && self.restore_policy == WindowRestorePolicy::ExistingOnly
+                && error.kind() == io::ErrorKind::Other
+                && error
+                    .to_string()
+                    .starts_with(UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX)
+                && owner.still_owns_lease()?
+            {
+                return Ok(RestoredWindow::AvailableWithRecoveryNotice(
+                    error.to_string(),
+                ));
+            }
             ready.map(RestoredWindow::Ready)
         }
         #[cfg(target_os = "macos")]
@@ -5361,6 +5456,26 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_live_attach_only_window_can_show_the_retained_recovery_notice() {
+        let runtime = LingeringWindow::runtime();
+        let mut guard = guard_in(runtime.path());
+        let mut window = LingeringWindow::spawn_answering(runtime.path(), "second");
+        let executable = env::current_exe().unwrap().canonicalize().unwrap();
+        let slots = ["second".to_owned()];
+
+        assert!(guard.verify_cutover_windows(&slots, &executable).is_err());
+        guard.set_recovery_restore_only();
+        let outcomes = guard
+            .verify_cutover_window_outcomes(&slots, &executable, None)
+            .unwrap();
+        let notes = outcomes.notes(&slots, true).unwrap().unwrap();
+        assert_eq!(notes, "Shared workspace unavailable");
+        assert!(window.0.try_wait().unwrap().is_none());
+        assert_eq!(guard.verified_windows().unwrap()[0].pid(), window.0.id());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn verification_retry_asks_the_same_live_window_for_a_current_verdict() {
         let runtime = LingeringWindow::runtime();
         let guard = guard_in(runtime.path());
@@ -5857,6 +5972,44 @@ mod tests {
         assert!(owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB).is_ok());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_successor_reopen_waits_on_a_fresh_launch_fence() {
+        let runtime = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = daemon_admission::fence_path_in(runtime.path());
+        let mut guard = guard_in(runtime.path());
+        guard.closed.push(PRIMARY_WINDOW.into());
+        let inherited = guard.lock.as_ref().unwrap().try_clone().unwrap();
+        assert!(matches!(
+            guard.wait_after_successor(Duration::ZERO),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut
+        ));
+        // Giving up must not unlock the shared inherited description or queue
+        // a delayed takeover that can race a user's next launch.
+        assert!(private_lock_is_held(&path).unwrap());
+        drop(inherited);
+        assert!(!private_lock_is_held(&path).unwrap());
+        let mut guard = guard_in(runtime.path());
+        guard.closed.push(PRIMARY_WINDOW.into());
+        let inherited = guard.lock.as_ref().unwrap().try_clone().unwrap();
+        let (guard, slots) = std::thread::scope(|scope| {
+            let (started, waiting) = std::sync::mpsc::sync_channel(0);
+            let waiter = scope.spawn(move || {
+                started.send(()).unwrap();
+                guard.wait_after_successor(Duration::from_secs(2))
+            });
+            waiting.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiter.is_finished(), "reopen raced the inherited fence");
+            drop(inherited);
+            waiter.join().unwrap().unwrap()
+        });
+        assert_eq!(slots, [PRIMARY_WINDOW]);
+        assert!(private_lock_is_held(&path).unwrap());
+        drop(guard);
+        assert!(!private_lock_is_held(&path).unwrap());
+    }
+
     #[test]
     fn recovery_guard_relaunch_and_drop_keep_attachment_policy_out_of_ordinary_launches() {
         const CHILD: &str = "CAGENTS_TEST_RECOVERY_WINDOW_POLICY";
@@ -5864,6 +6017,25 @@ mod tests {
             initialize_window_restore_policy(WindowRestorePolicy::ExistingOnly).unwrap();
             let executable = PathBuf::from(env::var_os("CAGENTS_TEST_WINDOW_EXECUTABLE").unwrap());
             let arguments = PathBuf::from(env::var_os("CAGENTS_TEST_WINDOW_ARGUMENTS").unwrap());
+            #[cfg(target_os = "linux")]
+            {
+                let mut guard = UiUpdateGuard::acquire().unwrap();
+                guard.set_fallback_executable(executable.clone());
+                guard.set_recovery_restore_only();
+                guard.closed.push(PRIMARY_WINDOW.into());
+                let inherited = guard.lock.as_ref().unwrap().try_clone().unwrap();
+                let fence = daemon_admission::fence_path_in(&guard.runtime);
+                assert!(matches!(
+                    guard.wait_after_successor(Duration::ZERO),
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut
+                ));
+                assert!(private_lock_is_held(&fence).unwrap());
+                assert!(
+                    !arguments.exists(),
+                    "a saved window launched while the successor still held the fence"
+                );
+                drop(inherited);
+            }
             let mut guard = UiUpdateGuard::acquire().unwrap();
             guard.set_recovery_restore_only();
             guard.set_fallback_executable(executable.clone());
