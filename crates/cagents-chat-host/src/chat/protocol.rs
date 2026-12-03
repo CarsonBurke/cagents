@@ -632,6 +632,17 @@ pub trait Adapter: Send {
         None
     }
 
+    /// The private permission configuration pinned when the actor was prepared.
+    fn antigravity_startup_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
+        None
+    }
+
+    /// Private Antigravity permission evidence when the local actor stops.
+    /// The adapter can preserve a policy even if sign-in failed before open.
+    fn stopped_antigravity_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
+        None
+    }
+
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.
     fn prepared_launch_identity(&self) -> Option<claude::PreparedIdentity> {
@@ -750,6 +761,19 @@ pub trait Adapter: Send {
         Err("This provider transport does not support correlated agent runs".into())
     }
     fn receive(&mut self, frame: Value) -> Result<Step, String>;
+    /// The decoded frame settled its parent and reserved a queued successor.
+    /// The actor applies all of that frame's events before preparing the next
+    /// prompt. The adapter keeps the exact input recoverable until the actor
+    /// stages the writes and applies the successor's events.
+    fn queued_turn_pending(&self) -> bool {
+        false
+    }
+    fn prepare_queued_turn(&mut self) -> Result<Step, String> {
+        Err("Provider has no queued turn to prepare".into())
+    }
+    /// The actor has staged all successor writes and applied its events.
+    /// This acknowledges local custody, independent of provider consumption.
+    fn queued_turn_staged(&mut self) {}
     /// Optional provider work that may start when a conversation is shown.
     fn refresh_visible_context(&mut self, _observed: &dyn Fn() -> bool) -> Option<Step> {
         None
@@ -877,6 +901,15 @@ pub fn create_for_antigravity_restart(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     acp::create_antigravity_for_start(launch, true)
+        .map(|created| pinned(launch, created))
+        .map_err(SetupError::Invalid)
+}
+
+pub fn create_for_antigravity_login_resume(
+    launch: &Launch,
+    policy: &acp::antigravity::StartupPermissionPolicy,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    acp::create_antigravity_with_policy(launch, false, Some(policy))
         .map(|created| pinned(launch, created))
         .map_err(SetupError::Invalid)
 }

@@ -14,11 +14,11 @@
 //! options; only then does it take prompts. Each prompt is one
 //! `session/prompt` request whose reply ends the turn.
 //!
-//! A message queued while a turn runs waits in this adapter, and the next
-//! turn starts with everything queued as soon as the running one ends, in
-//! the same step, so nothing else can start a turn in between. A turn the
-//! reader stopped, or one the agent refused to work on at all, leaves the
-//! queue for the reader to start: their next message goes after it. An agent
+//! A message queued while a turn runs waits in this adapter. After applying
+//! that turn's settlement, the actor stages the queued inputs as the next
+//! prompt without admitting other work in between. A turn the reader stopped,
+//! or one the agent refused to work on at all, leaves the queue for the reader
+//! to start: their next message goes after it. An agent
 //! whose profile [steers](Profile::steers) also takes a message mid-turn:
 //! Antigravity 1.5.17 answers the running `session/prompt` at once, as
 //! `end_turn`, and carries on with its work, background commands included,
@@ -225,15 +225,46 @@ pub(super) fn create_antigravity_for_start(
     launch: &Launch,
     restore_confirmed: bool,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    create_antigravity_with_policy(launch, restore_confirmed, None)
+}
+
+pub(super) fn create_antigravity_with_policy(
+    launch: &Launch,
+    restore_confirmed: bool,
+    previous: Option<&antigravity::StartupPermissionPolicy>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     let records = antigravity_records::Records::for_launch(&launch.recipe);
     let startup = antigravity::startup_for_chat(launch, records.as_ref(), restore_confirmed)?;
+    let mode = if startup.bypass {
+        BYPASS
+    } else {
+        let own =
+            startup.settings.mode.as_deref().ok_or(
+                "Antigravity did not prepare a permission mode for this native conversation",
+            )?;
+        antigravity::PROFILE.mode_meaning(own)
+    }
+    .to_owned();
+    if previous.is_some_and(|previous| previous.mode() != mode) {
+        return Err(
+            "Antigravity's prepared mode differs from the stopped conversation's policy".into(),
+        );
+    }
     let (mut spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
     if !adapter.bypass {
         adapter.permission_settings = Some(antigravity::pin_permission_settings(
             launch,
             &mut spec.arguments,
+            previous.and_then(|policy| policy.pinned.as_deref()),
         )?);
     }
+    adapter.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
+        mode,
+        pinned: adapter
+            .permission_settings
+            .as_ref()
+            .map(|settings| settings.document.clone()),
+    });
     Ok((spec, Box::new(adapter)))
 }
 
@@ -404,6 +435,11 @@ struct Queued {
     bytes: usize,
 }
 
+enum QueuedTurn {
+    AfterSettlement,
+    Staging(Vec<QueuedInput>),
+}
+
 /// A text stream being written into one item.
 struct Segment {
     role: Role,
@@ -520,6 +556,9 @@ struct Acp {
     antigravity_records: Option<antigravity_records::Records>,
     last_saved_antigravity_mode: Option<String>,
     permission_settings: Option<antigravity::PermissionSettings>,
+    antigravity_startup_policy: Option<antigravity::StartupPermissionPolicy>,
+    /// Set once ready, then advanced only by an acknowledged mode request.
+    antigravity_authorized_mode: Option<String>,
     /// Whether the agent approves every tool request itself, which it shows
     /// no sign of: its mode stays the one it started in.
     bypass: bool,
@@ -536,6 +575,7 @@ struct Acp {
     next_permission: u64,
     usage: chat::Usage,
     queued: Vec<Queued>,
+    queued_turn: Option<QueuedTurn>,
     next_queued: u64,
     /// Names this adapter's queued messages apart from those of the one
     /// before it, whose queue went with its process: removing one of those
@@ -571,6 +611,8 @@ impl Acp {
             antigravity_records: None,
             last_saved_antigravity_mode: None,
             permission_settings: None,
+            antigravity_startup_policy: None,
+            antigravity_authorized_mode: None,
             bypass: false,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
@@ -583,6 +625,7 @@ impl Acp {
             next_permission: 0,
             usage: chat::Usage::default(),
             queued: Vec::new(),
+            queued_turn: None,
             next_queued: 0,
             queue_tag: uuid::Uuid::new_v4().simple().to_string()[..8].to_owned(),
         }
@@ -1130,6 +1173,12 @@ impl Acp {
                 };
                 let confirmed = replied && self.config.confirms_mode(&setter, mode);
                 if confirmed
+                    && self.stage == Stage::Ready
+                    && self.antigravity_authorized_mode.is_some()
+                {
+                    self.antigravity_authorized_mode = Some(self.shown_mode(mode));
+                }
+                if confirmed
                     && (self.stage == Stage::Configuring
                         || (std::ptr::eq(self.profile, &antigravity::PROFILE)
                             && !self.first_prompt_started))
@@ -1164,6 +1213,10 @@ impl Acp {
         if self.stage == Stage::Failed {
             return;
         }
+        self.antigravity_authorized_mode = self
+            .antigravity_startup_policy
+            .as_ref()
+            .map(|policy| policy.mode().to_owned());
         step.events.push(self.capabilities());
         step.events.push(Event::Ready(true));
         step.events.push(Event::Status {
@@ -1550,20 +1603,16 @@ impl Acp {
             });
         }
         step.events.push(Event::TurnSettled);
-        // What was queued starts the next turn in this same step, so the
-        // conversation never looks idle to whatever would start one of its
-        // own in between, such as a message from another session. After a
-        // refusal to work at all, or the reader's Stop, it waits for the
-        // reader instead: their next message, Send now or starting one
-        // queued message.
+        // Keep the busy projection while a queued turn waits behind this
+        // settlement. The actor cannot admit other work in that gap.
+        // A refusal to work or a cancelled turn leaves the queue for the
+        // reader's next message or an explicit queue action.
         let refused = outcome
             .is_err_and(|error| (self.profile.sign_in_required)(error) || no_allowance(error));
-        let next = if refused || kind == Kind::Cancelled {
-            None
+        let follows = !refused && kind != Kind::Cancelled && !self.queued.is_empty();
+        if follows {
+            self.queued_turn = Some(QueuedTurn::AfterSettlement);
         } else {
-            self.take_queued(step)
-        };
-        if next.is_none() {
             step.events.push(Event::Status {
                 busy: false,
                 detail: if kind == Kind::Cancelled {
@@ -1591,10 +1640,9 @@ impl Acp {
             key: Some(turn.key),
             outcome: kind,
         });
-        if let Some((blocks, items)) = next {
-            self.begin_turn(blocks, items, step);
+        if !follows {
+            self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, step);
         }
-        self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, step);
     }
 
     fn respond(&mut self, id: u64, outcome: Result<&Value, &Value>, step: &mut Step) {
@@ -2615,6 +2663,36 @@ fn tool_item(id: String, content: ItemContent) -> Item {
 }
 
 impl Adapter for Acp {
+    fn expendable_write(&self, frame: &Value) -> bool {
+        frame["method"] == "session/list"
+            && frame["id"]
+                .as_u64()
+                .and_then(|id| self.pending.get(&id))
+                .is_some_and(|request| matches!(request, Pending::ListTitle { .. }))
+    }
+
+    fn antigravity_startup_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
+        self.antigravity_startup_policy.clone()
+    }
+
+    fn stopped_antigravity_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
+        let mut policy = self.antigravity_startup_policy.clone()?;
+        if let Some(mode) = self.antigravity_authorized_mode.as_ref() {
+            if !self.bypass
+                && self
+                    .config
+                    .current_mode()
+                    .map(|mode| self.shown_mode(mode))
+                    .as_ref()
+                    != Some(mode)
+            {
+                return None;
+            }
+            policy.mode.clone_from(mode);
+        }
+        Some(policy)
+    }
+
     fn delegation_restriction(&self) -> Option<&'static str> {
         self.permission_settings
             .as_ref()
@@ -2627,11 +2705,46 @@ impl Adapter for Acp {
         self.command(Command::Interrupt)
     }
 
+    fn queued_turn_pending(&self) -> bool {
+        matches!(self.queued_turn, Some(QueuedTurn::AfterSettlement))
+    }
+
+    fn prepare_queued_turn(&mut self) -> Result<Step, String> {
+        if !self.queued_turn_pending() || self.queued.is_empty() {
+            return Err("ACP has no reserved queued turn to prepare".into());
+        }
+        self.accepts_turn()?;
+        let (mut blocks, mut items) = (Vec::new(), Vec::new());
+        let mut staged = Vec::with_capacity(self.queued.len());
+        for queued in std::mem::take(&mut self.queued) {
+            blocks.extend(queued.blocks);
+            items.extend(queued.items);
+            staged.push(queued.input);
+        }
+        self.queued_turn = Some(QueuedTurn::Staging(staged));
+
+        let mut step = Step::default();
+        self.queue_changed(&mut step);
+        self.begin_turn(blocks, items, &mut step);
+        self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, &mut step);
+        Ok(step)
+    }
+
+    fn queued_turn_staged(&mut self) {
+        debug_assert!(matches!(self.queued_turn, Some(QueuedTurn::Staging(_))));
+        self.queued_turn = None;
+    }
+
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
+        let staged = match &self.queued_turn {
+            Some(QueuedTurn::Staging(inputs)) => inputs.as_slice(),
+            _ => &[],
+        };
         Some(
-            self.queued
+            staged
                 .iter()
-                .map(|queued| queued.input.recovery())
+                .chain(self.queued.iter().map(|queued| &queued.input))
+                .map(QueuedInput::recovery)
                 .collect(),
         )
     }

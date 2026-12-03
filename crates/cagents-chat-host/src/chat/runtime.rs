@@ -633,6 +633,9 @@ struct Inner {
     history_only: bool,
     provider_process: Arc<Mutex<Option<crate::daemon::holder_registry::Process>>>,
     delegation_restriction: Option<&'static str>,
+    antigravity_startup_policy: Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
+    stopped_antigravity_policy:
+        Arc<Mutex<Option<super::protocol::acp::antigravity::StartupPermissionPolicy>>>,
     /// Milliseconds a launched server spent blocked behind another process's
     /// file lock before accepting. See [`Handle::startup_lock_wait`].
     startup_lock_wait: Arc<AtomicU64>,
@@ -1002,6 +1005,7 @@ impl LocalHandle {
         let exited_recovery_queue = Arc::new(Mutex::new(None));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
+        let stopped_antigravity_policy = Arc::new(Mutex::new(None));
         let cache_reader = store.reader();
         let store = Arc::new(Mutex::new(store));
         let agent_addresses = AgentAddresses::default();
@@ -1060,6 +1064,8 @@ impl LocalHandle {
             history_only: matches!(spec.transport, TransportSpec::History),
             provider_process: provider_process.clone(),
             delegation_restriction: adapter.delegation_restriction(),
+            antigravity_startup_policy: adapter.antigravity_startup_policy(),
+            stopped_antigravity_policy: stopped_antigravity_policy.clone(),
             startup_lock_wait: startup_lock_wait.clone(),
             launch_account_scope: captured_scope,
             #[cfg(any(test, feature = "test-support"))]
@@ -1436,6 +1442,8 @@ impl LocalHandle {
                     (actor.notify)(Update::Execution { run, update });
                 }
                 actor.publish_activity();
+                *stopped_antigravity_policy.lock().unwrap_or_else(|p| p.into_inner()) =
+                    actor.adapter.stopped_antigravity_policy();
                 completed.store(native_closed && direct_closed, Ordering::Release);
                 if native_closed && direct_closed {
                     // Completion can leave a detached daemon with no other
@@ -4942,7 +4950,7 @@ impl Actor {
         self.output_read = ended && applied;
     }
 
-    fn provider_step(&mut self, step: Step) -> Result<(), String> {
+    fn provider_step(&mut self, mut step: Step) -> Result<(), String> {
         // An account report is not output of this conversation, so it does
         // not mark an offscreen pane as having something new to read.
         let observed = step.events.iter().any(|event| {
@@ -5016,7 +5024,17 @@ impl Actor {
             };
             self.dirty = true;
         }
-        self.apply_step(step, identity)?;
+        if self.adapter.queued_turn_pending() {
+            // Save the complete predecessor evidence before attempting its
+            // control writes or preparing the next prompt. The busy
+            // projection and exact queued input stay in place here.
+            let writes = std::mem::take(&mut step.writes);
+            self.apply_step(step, identity)?;
+            self.stage_writes(writes)?;
+            self.stage_queued_turn()?;
+        } else {
+            self.apply_step(step, identity)?;
+        }
         if observed {
             self.observe_update();
         }
@@ -5044,6 +5062,76 @@ impl Actor {
             }
             receipts.outcomes.push_back((request, outcome));
         }
+    }
+
+    fn stage_queued_turn(&mut self) -> Result<(), String> {
+        if let Some(scope) = &self.launch_account_scope {
+            scope.revalidate()?;
+        }
+        let mut next = self.adapter.prepare_queued_turn()?;
+        let pending_len = self.pending.len();
+        let queued = self.queued;
+        let write_started = self.write_started;
+        let writes = std::mem::take(&mut next.writes);
+        let applied = self
+            .stage_writes(writes)
+            .and_then(|()| self.apply_step(next, None));
+        if let Err(error) = applied {
+            // The actor has not reached the transport. Drop the entire
+            // successor suffix and retain its exact input for recovery, even
+            // if the store already projected some of the successor events.
+            self.pending.truncate(pending_len);
+            self.queued = queued;
+            self.write_started = write_started;
+            return Err(error);
+        }
+        // Later recovery needs a receipt for the exact queued write. From
+        // here the adapter can no longer offer this input for replay.
+        self.adapter.queued_turn_staged();
+        Ok(())
+    }
+
+    fn stage_writes(&mut self, writes: Vec<serde_json::Value>) -> Result<(), String> {
+        // Provider startup and queued turns can issue these requests after
+        // the command that led to them has returned. Recheck at the wire
+        // boundary while leaving interrupts and cleanup usable.
+        if let Some(context) = &self.launch_context
+            && writes.iter().any(|frame| {
+                matches!(
+                    frame["method"].as_str(),
+                    Some(
+                        "thread/start"
+                            | "thread/resume"
+                            | "session/new"
+                            | "session/load"
+                            | "turn/start"
+                            | "session/prompt"
+                    )
+                )
+            })
+        {
+            context.verify_directory(&self.working_directory)?;
+        }
+        for value in writes {
+            let expendable = self.adapter.expendable_write(&value);
+            let mut frame = BoundedFrame(Vec::new());
+            serde_json::to_writer(&mut frame, &value)
+                .map_err(|error| format!("Provider JSON request: {error}"))?;
+            let mut bytes = frame.0;
+            if self.child.is_some() {
+                reserve_frame(&mut bytes, 1)?;
+                bytes.push(b'\n');
+            }
+            if self.queued + bytes.len() > QUEUE_LIMIT {
+                return Err("Provider stdin queue exceeds 64 MiB; no frames discarded".into());
+            }
+            self.queued += bytes.len();
+            self.pending.push_back(QueuedWrite { bytes, expendable });
+            if self.write_started.is_none() {
+                self.write_started = Some(Instant::now());
+            }
+        }
+        Ok(())
     }
 
     /// Applies one frame. `confirmed` is the conversation identity the
@@ -5084,45 +5172,7 @@ impl Actor {
                 .unwrap_or_else(|p| p.into_inner())
                 .notification_preview = Arc::new(preview);
         }
-        // Provider startup and queued turns can issue these requests after
-        // the command that led to them has returned. Recheck at the wire
-        // boundary while leaving interrupts and cleanup usable.
-        if let Some(context) = &self.launch_context
-            && step.writes.iter().any(|frame| {
-                matches!(
-                    frame["method"].as_str(),
-                    Some(
-                        "thread/start"
-                            | "thread/resume"
-                            | "session/new"
-                            | "session/load"
-                            | "turn/start"
-                            | "session/prompt"
-                    )
-                )
-            })
-        {
-            context.verify_directory(&self.working_directory)?;
-        }
-        for value in step.writes {
-            let expendable = self.adapter.expendable_write(&value);
-            let mut frame = BoundedFrame(Vec::new());
-            serde_json::to_writer(&mut frame, &value)
-                .map_err(|error| format!("Provider JSON request: {error}"))?;
-            let mut bytes = frame.0;
-            if self.child.is_some() {
-                reserve_frame(&mut bytes, 1)?;
-                bytes.push(b'\n');
-            }
-            if self.queued + bytes.len() > QUEUE_LIMIT {
-                return Err("Provider stdin queue exceeds 64 MiB; no frames discarded".into());
-            }
-            self.queued += bytes.len();
-            self.pending.push_back(QueuedWrite { bytes, expendable });
-            if self.write_started.is_none() {
-                self.write_started = Some(Instant::now());
-            }
-        }
+        self.stage_writes(step.writes)?;
         let execution_scope = step.events.iter().find_map(|event| match event {
             Event::Execution {
                 run,

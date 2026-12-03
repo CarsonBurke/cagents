@@ -1678,10 +1678,26 @@ fn sending_a_local_followup_preserves_the_later_composer_draft() {
 }
 fn parsed_codes(cached: &super::CachedItem) -> Vec<String> {
     let mut codes = Vec::new();
-    super::for_each_fence(cached.markdown.items(), &mut |_, code| {
+    syntax_fences::for_each_fence(cached.markdown.items(), &mut |_, code| {
         codes.push(code.to_owned())
     });
     codes
+}
+fn assert_matching_fences(actual: &CachedItem, expected: &CachedItem) {
+    assert_eq!(actual.fences.len(), expected.fences.len());
+    syntax_fences::for_each_fence(expected.markdown.items(), &mut |language, code| {
+        for dark in [false, true] {
+            assert_eq!(
+                actual
+                    .block(language, code)
+                    .map(|block| block.highlight(dark)),
+                expected
+                    .block(language, code)
+                    .map(|block| block.highlight(dark)),
+                "fence {language:?}, dark: {dark}",
+            );
+        }
+    });
 }
 use super::*;
 
@@ -2666,8 +2682,8 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     assert!(
         chat_runtime(&app, card).child_cache["finished"]
-            .open
-            .is_none()
+            .fences
+            .is_settled()
     );
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("running-child".into()))));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
@@ -2680,7 +2696,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
         .preparation
         .growing_canonical_for_test(runtime.active_item("child-first").unwrap())
         .unwrap();
-    assert!(runtime.cache["parent"].open.is_none());
+    assert!(runtime.cache["parent"].fences.is_settled());
     assert!(!runtime.child_cache.contains_key("finished"));
     // An unchanged snapshot must also preserve the child's continuation.
     snapshot.generation += 1;
@@ -2701,11 +2717,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     let expected = CachedItem::new(&text(&longer), runtime.syntax_theme);
     let cached = &chat_runtime(&app, card).child_cache["child-first"];
     assert_eq!(parsed_codes(cached), parsed_codes(&expected));
-    for (key, block) in &expected.blocks {
-        for dark in [false, true] {
-            assert_eq!(cached.blocks[key].highlight(dark), block.highlight(dark));
-        }
-    }
+    assert_matching_fences(cached, &expected);
     // A new child item ends the previous item's continuation, even while
     // both the child and its parent are running.
     snapshot.busy = true;
@@ -2716,10 +2728,10 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     snapshot.generation += 1;
     publish(&mut app, &snapshot);
     let runtime = chat_runtime(&app, card);
-    assert!(runtime.child_cache["child-first"].open.is_none());
+    assert!(runtime.child_cache["child-first"].fences.is_settled());
     assert!(!runtime.preparation.contains("child-first"));
     assert!(live(runtime, "child-new"));
-    assert!(runtime.cache["parent"].open.is_none());
+    assert!(runtime.cache["parent"].fences.is_settled());
     drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     assert!(live(chat_runtime(&app, card), "parent-new"));
@@ -2747,7 +2759,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
         snapshot.generation += 1;
         publish(&mut app, &snapshot);
         let runtime = chat_runtime(&app, card);
-        assert!(runtime.child_cache[&id].open.is_none());
+        assert!(runtime.child_cache[&id].fences.is_settled());
         assert!(!runtime.preparation.contains(&id));
         assert!(
             !runtime.preparation.contains("parent-new"),
@@ -2762,11 +2774,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
         let cached = &chat_runtime(&app, card).child_cache[&id];
         assert!(live(chat_runtime(&app, card), &id));
         assert_eq!(parsed_codes(cached), parsed_codes(&expected));
-        for (key, block) in &expected.blocks {
-            for dark in [false, true] {
-                assert_eq!(cached.blocks[key].highlight(dark), block.highlight(dark));
-            }
-        }
+        assert_matching_fences(cached, &expected);
     }
     // A tool can become newest while its preceding answer's fence is
     // still open. Being in a running child does not keep old text live.
@@ -2783,7 +2791,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     snapshot.generation += 1;
     publish(&mut app, &snapshot);
     let runtime = chat_runtime(&app, card);
-    assert!(runtime.child_cache["child-ending-2"].open.is_none());
+    assert!(runtime.child_cache["child-ending-2"].fences.is_settled());
     assert!(!runtime.preparation.contains("child-ending-2"));
 }
 
@@ -13588,13 +13596,17 @@ fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
     session.launch.session_id = Some(KNOWN_THREAD.into());
     session.launch.recipe.working_directory = missing.path().join("removed");
     assert!(session.launch.needs_read_only_history());
+    const CODE: &str = "let archived = true;\n";
     let snapshot = || Snapshot {
         generation: 17,
         session_id: Some(KNOWN_THREAD.into()),
         ready: true,
         exited: true,
         read_only_reason: Some("Working directory no longer exists".into()),
-        items: vec![presentation_text("archived-answer", "Archived answer")],
+        items: vec![presentation_text(
+            "archived-answer",
+            &format!("Archived answer\n\n```rust\n{CODE}```"),
+        )],
         ..Snapshot::default()
     };
     let first = snapshot();
@@ -13610,6 +13622,13 @@ fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
     runtime.refresh();
     preparation::drain_fixture(&mut runtime);
     assert!(!runtime.cache["archived-answer"].placeholder);
+    let old_highlight = runtime.cache["archived-answer"]
+        .fences
+        .palette(true)
+        .get(Some("rust"), CODE)
+        .unwrap()
+        .watch();
+    assert!(old_highlight());
     assert!(runtime.snapshot.exited);
     assert!(runtime.snapshot.read_only_reason.is_some());
     assert!(
@@ -13619,6 +13638,7 @@ fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
     runtime.set_visible(false).unwrap();
     runtime.cool();
     preparation::retirement_barrier();
+    assert!(!old_highlight());
     assert_eq!(runtime.snapshot.transcript_bytes(), 0);
     assert_eq!(handle.snapshot().transcript_bytes(), 0);
     // The fixture's initial client publication retires on a different
@@ -13645,6 +13665,16 @@ fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
     preparation::drain_fixture(&mut runtime);
     assert!(!runtime.cache["archived-answer"].placeholder);
     assert!(shown(&runtime.cache["archived-answer"]).contains("Archived answer"));
+    let fresh = runtime.cache["archived-answer"].fences.palette(true);
+    let drawn = fresh.get(Some("rust"), CODE).unwrap().all(CODE);
+    assert_eq!(
+        drawn
+            .iter()
+            .map(|span| span.text.as_ref())
+            .collect::<String>(),
+        CODE
+    );
+    assert!(drawn.iter().any(|span| span.color.is_some()));
     assert!(runtime.error.is_none());
 }
 
@@ -23894,7 +23924,6 @@ fn retheme_preserves_completed_and_hidden_continuation_release() {
     let theme = crate::settings::EditorSyntaxTheme::Auto;
     let next = crate::settings::EditorSyntaxTheme::Ocean;
     let body = "```rust\nlet value = 1;\n```";
-    let code = "let value = 1;\n";
     let mut finished = CachedItem::new(&text(body), theme);
     let mut hidden = CachedItem::updated(&text(body), theme, None, false, true, None);
     hidden.suspend_continuations();
@@ -23920,26 +23949,21 @@ fn retheme_preserves_completed_and_hidden_continuation_release() {
         Some(coordination::Prepared::new(coordinated)),
     );
     for cached in [&mut finished, &mut hidden, &mut coordinated] {
-        assert!(!cached.blocks.is_empty());
-        assert!(cached.open.is_none());
+        assert!(!cached.fences.is_empty());
+        assert!(cached.fences.is_settled());
         cached.rehighlight(next);
-        assert!(cached.open.is_none());
-        for block in cached.blocks.values_mut() {
-            assert!(!block.extend(Some("rust"), code));
-        }
+        assert!(cached.fences.is_settled());
     }
     // A palette change does not finish a stream that is still visible.
-    let mut live = CachedItem::updated(&text(body), theme, None, false, true, None);
-    assert!(live.open.is_some());
+    let open = "```rust\n/* an open comment\n";
+    let mut live = CachedItem::updated(&text(open), theme, None, false, true, None);
+    assert!(!live.fences.is_settled());
     live.rehighlight(next);
-    assert!(live.open.is_some());
-    assert!(
-        live.blocks
-            .values_mut()
-            .next()
-            .unwrap()
-            .extend(Some("rust"), code)
-    );
+    assert!(!live.fences.is_settled());
+    let grown = format!("{open}continues */ let value = 2;\n");
+    live.extend(&grown, true, next);
+    let expected = CachedItem::updated(&text(&grown), next, None, false, true, None);
+    assert_matching_fences(&live, &expected);
 }
 
 #[test]
@@ -24066,24 +24090,16 @@ fn suspended_prose_resumes_to_the_same_full_rendering_and_fences() {
     let mut cached = CachedItem::updated(&text(start), theme, None, false, true, None);
     let displayed = shown(&cached);
     let revision = cached.revision;
-    let spans: Vec<_> = cached
-        .blocks
-        .iter()
-        .map(|(key, block)| {
-            (
-                *key,
-                block.highlight(false).clone(),
-                block.highlight(true).clone(),
-            )
-        })
-        .collect();
+    let code = "let value = 1;\n";
+    let block = cached.block(Some("rust"), code).unwrap();
+    let light = block.highlight(false).clone();
+    let dark = block.highlight(true).clone();
     cached.suspend_continuations();
     assert_eq!(cached.revision, revision);
     assert_eq!(shown(&cached), displayed);
-    for (key, light, dark) in spans {
-        assert!(light.ptr_eq(cached.blocks[&key].highlight(false)));
-        assert!(dark.ptr_eq(cached.blocks[&key].highlight(true)));
-    }
+    let block = cached.block(Some("rust"), code).unwrap();
+    assert!(light.ptr_eq(block.highlight(false)));
+    assert!(dark.ptr_eq(block.highlight(true)));
     cached.extend(&body, false, theme);
     let fresh = CachedItem::new(&text(&body), theme);
     assert_eq!(shown(&cached), shown(&fresh));
@@ -24196,11 +24212,7 @@ fn streamed_body_finds_the_same_code_blocks_as_a_whole_one() {
     streamed.settle(&text(BODY), THEME);
     assert_eq!(parsed_codes(&streamed), parsed_codes(&whole));
     assert_eq!(streamed.token, whole.token);
-    assert_eq!(
-        streamed.blocks.keys().collect::<HashSet<_>>(),
-        whole.blocks.keys().collect::<HashSet<_>>(),
-        "the streamed fences are highlighted under the same identities"
-    );
+    assert_matching_fences(&streamed, &whole);
 }
 
 /// The fence a stream is still writing is continued from its last whole
@@ -24217,7 +24229,7 @@ fn streamed_fences_draw_what_a_whole_message_does() {
              ```rust\nfn main() {}\n```\n\n```rust\nfn main() {}\n```\n\n~~~\nplain\n";
     let whole = CachedItem::new(&text(BODY), THEME);
     assert_eq!(parsed_codes(&whole).len(), 6);
-    assert_eq!(whole.blocks.len(), 5, "two of the fences are the same");
+    assert_eq!(whole.fences.len(), 5, "two of the fences are the same");
     let boundaries: Vec<usize> = (1..=BODY.len())
         .filter(|end| BODY.is_char_boundary(*end))
         .collect();
@@ -24238,17 +24250,7 @@ fn streamed_fences_draw_what_a_whole_message_does() {
         }
         streamed.settle(&text(BODY), THEME);
         assert_eq!(parsed_codes(&streamed), parsed_codes(&whole));
-        assert_eq!(streamed.blocks.len(), whole.blocks.len());
-        for (key, block) in &whole.blocks {
-            let streamed = streamed.blocks.get(key).expect("the same fence");
-            for dark in [false, true] {
-                assert_eq!(
-                    streamed.highlight(dark),
-                    block.highlight(dark),
-                    "in pieces of {step}"
-                );
-            }
-        }
+        assert_matching_fences(&streamed, &whole);
     }
 }
 
@@ -24521,10 +24523,7 @@ fn a_streamed_answer_parses_as_the_whole_one_does() {
                 outline(whole.markdown.items()),
                 "{body:?}"
             );
-            assert_eq!(
-                streamed.blocks.keys().collect::<HashSet<_>>(),
-                whole.blocks.keys().collect::<HashSet<_>>()
-            );
+            assert_matching_fences(&streamed, &whole);
         }
     }
 }
@@ -24542,7 +24541,7 @@ fn a_fence_is_highlighted_by_the_first_word_of_its_info_string() {
         (",", None),
         ("", None),
     ] {
-        assert_eq!(prose::fence_language(info), language, "{info:?}");
+        assert_eq!(syntax_fences::fence_language(info), language, "{info:?}");
     }
     let cached = CachedItem::new(&text("```rust,ignore\nfn main() {}\n```\n"), THEME);
     let block = cached

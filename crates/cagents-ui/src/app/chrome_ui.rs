@@ -100,6 +100,43 @@ pub(super) struct State {
 
 #[cfg(test)]
 mod tests {
+    fn pane_menu_labels(app: &crate::app::Cagents, card: CardId) -> Vec<String> {
+        app.pane_menu_entries(card)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                widget::menu::Item::Button(label, _, _) => Some(label),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An application page's tab menu closes it like any pane, and offers
+    /// nothing that has no meaning for a page: no copy of it, no folder path,
+    /// no place in Projects and no channel to move it to (#5551).
+    #[test]
+    fn an_application_pages_tab_menu_offers_only_what_applies_to_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let terminal = app.workspace.focused().unwrap();
+        assert!(pane_menu_labels(&app, terminal).contains(&"Clone pane".to_owned()));
+        for kind in [
+            CardKind::Settings,
+            CardKind::Accounts,
+            CardKind::Automations,
+            CardKind::Work,
+        ] {
+            drop(app.open_utility_card(kind.clone()));
+            let page = app.utility_card(&kind).unwrap();
+            let labels = pane_menu_labels(&app, page);
+            for absent in ["Clone pane", "Copy path", "Reveal in Projects", "Move to"] {
+                assert!(
+                    !labels.iter().any(|label| label.starts_with(absent)),
+                    "{kind:?} offers {absent}: {labels:?}"
+                );
+            }
+            assert_eq!(labels.last().map(String::as_str), Some("Close pane"));
+        }
+    }
+
     /// A close that starts under a rename would have its message dropped, so the
     /// pane stays queued until the rename ends.
     #[test]
@@ -4796,12 +4833,28 @@ impl Cagents {
             .on_enter(Message::ChromeUi(Action::HoverTab(Some(id))))
             .on_exit(Message::ChromeUi(Action::UnhoverTab(id)));
         crate::interaction::context_menu_lazy(tab, move || {
-            let mut entries: Vec<widget::menu::Item<PaneMenu, String>> = vec![
-                widget::menu::Item::Button(
-                    "Rename…".into(),
-                    Some(Icon::Rename.handle()),
-                    PaneMenu(id, PaneMenuCommand::Rename),
-                ),
+            widget::menu::items(
+                &pane_menu_bindings(id, focused, &self.settings.keyboard_shortcuts),
+                self.pane_menu_entries(id),
+            )
+        })
+    }
+
+    /// The tab menu of pane `id`.
+    fn pane_menu_entries(&self, id: CardId) -> Vec<widget::menu::Item<PaneMenu, String>> {
+        // An application page, such as Settings, is one per window and
+        // belongs to no folder, so it has no copy to make and no path.
+        let page = self
+            .card_state(id)
+            .is_some_and(|card| card.kind.is_utility());
+        let mut entries: Vec<widget::menu::Item<PaneMenu, String>> =
+            vec![widget::menu::Item::Button(
+                "Rename…".into(),
+                Some(Icon::Rename.handle()),
+                PaneMenu(id, PaneMenuCommand::Rename),
+            )];
+        if !page {
+            entries.extend([
                 widget::menu::Item::Button(
                     "Clone pane".into(),
                     Some(Icon::Copy.handle()),
@@ -4818,70 +4871,67 @@ impl Cagents {
                     Some(Icon::OpenFolder.handle()),
                     PaneMenu(id, PaneMenuCommand::Reveal),
                 ),
-            ];
-            if self.chat_switch_available(id) && self.chat_switch_ready(id) {
-                entries.push(widget::menu::Item::Button(
-                    self.chat_switch_label(id).into(),
-                    None,
-                    PaneMenu(id, PaneMenuCommand::Switch),
-                ));
-            }
-            if let Some(target) = self.chat_fork_target(id) {
-                entries.push(widget::menu::Item::Button(
-                    "Fork conversation…".into(),
-                    None,
-                    PaneMenu(id, PaneMenuCommand::Fork(target)),
-                ));
-            }
-            if let Some(target) = self.chat_changes_target(id) {
-                entries.push(widget::menu::Item::Button(
-                    "Review file changes".into(),
-                    None,
-                    PaneMenu(id, PaneMenuCommand::ReviewChanges(target)),
-                ));
-            }
-            let destinations = self.pane_move_destinations(id);
-            if !destinations.is_empty() {
-                entries.push(widget::menu::Item::Divider);
-            }
-            if destinations.len() <= 5 {
-                entries.extend(destinations.into_iter().map(|channel| {
-                    widget::menu::Item::Button(
-                        format!("Move to {}", self.pane_move_destination_label(channel)),
-                        None,
-                        PaneMenu(id, PaneMenuCommand::MoveTo(channel.id)),
-                    )
-                }));
-            } else {
-                entries.push(widget::menu::Item::Button(
-                    "Move to channel…".into(),
-                    None,
-                    PaneMenu(id, PaneMenuCommand::MoveToChannel),
-                ));
-            }
-            entries.push(widget::menu::Item::Divider);
-            entries.extend([
-                widget::menu::Item::Button(
-                    "Close other panes".into(),
-                    Some(Icon::Close.handle()),
-                    PaneMenu(id, PaneMenuCommand::CloseOthers),
-                ),
-                widget::menu::Item::Button(
-                    "Close panes to the right".into(),
-                    Some(Icon::Close.handle()),
-                    PaneMenu(id, PaneMenuCommand::CloseToRight),
-                ),
-                widget::menu::Item::Button(
-                    "Close pane".into(),
-                    Some(Icon::Close.handle()),
-                    PaneMenu(id, PaneMenuCommand::Close),
-                ),
             ]);
-            widget::menu::items(
-                &pane_menu_bindings(id, focused, &self.settings.keyboard_shortcuts),
-                entries,
-            )
-        })
+        }
+        if self.chat_switch_available(id) && self.chat_switch_ready(id) {
+            entries.push(widget::menu::Item::Button(
+                self.chat_switch_label(id).into(),
+                None,
+                PaneMenu(id, PaneMenuCommand::Switch),
+            ));
+        }
+        if let Some(target) = self.chat_fork_target(id) {
+            entries.push(widget::menu::Item::Button(
+                "Fork conversation…".into(),
+                None,
+                PaneMenu(id, PaneMenuCommand::Fork(target)),
+            ));
+        }
+        if let Some(target) = self.chat_changes_target(id) {
+            entries.push(widget::menu::Item::Button(
+                "Review file changes".into(),
+                None,
+                PaneMenu(id, PaneMenuCommand::ReviewChanges(target)),
+            ));
+        }
+        let destinations = self.pane_move_destinations(id);
+        if !destinations.is_empty() {
+            entries.push(widget::menu::Item::Divider);
+        }
+        if destinations.len() <= 5 {
+            entries.extend(destinations.into_iter().map(|channel| {
+                widget::menu::Item::Button(
+                    format!("Move to {}", self.pane_move_destination_label(channel)),
+                    None,
+                    PaneMenu(id, PaneMenuCommand::MoveTo(channel.id)),
+                )
+            }));
+        } else {
+            entries.push(widget::menu::Item::Button(
+                "Move to channel…".into(),
+                None,
+                PaneMenu(id, PaneMenuCommand::MoveToChannel),
+            ));
+        }
+        entries.push(widget::menu::Item::Divider);
+        entries.extend([
+            widget::menu::Item::Button(
+                "Close other panes".into(),
+                Some(Icon::Close.handle()),
+                PaneMenu(id, PaneMenuCommand::CloseOthers),
+            ),
+            widget::menu::Item::Button(
+                "Close panes to the right".into(),
+                Some(Icon::Close.handle()),
+                PaneMenu(id, PaneMenuCommand::CloseToRight),
+            ),
+            widget::menu::Item::Button(
+                "Close pane".into(),
+                Some(Icon::Close.handle()),
+                PaneMenu(id, PaneMenuCommand::Close),
+            ),
+        ]);
+        entries
     }
 
     /// The navigation row the context rail speaks for: the active worktree's
