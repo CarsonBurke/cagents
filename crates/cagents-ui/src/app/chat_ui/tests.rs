@@ -4804,6 +4804,115 @@ fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins
 }
 
 #[test]
+fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
+    for (provider, mode, bindable) in [
+        (Provider::Antigravity, "plan", true),
+        (Provider::Claude, "plan", true),
+        (Provider::Codex, "readOnly", true),
+        (Provider::Antigravity, "plan", false),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
+        if !bindable {
+            // Account settings can have been saved by another client. AGY
+            // cannot use a relative home in a launch, even if usage is cached.
+            app.account_ui
+                .use_homes(account::home::Homes::at("relative-accounts"));
+        }
+        let alternate = app.account_ui.add_managed_fixture(provider, 105);
+        let card = draft_chat_for_provider(&mut app, provider);
+        let target = chat_runtime(&app, card).target;
+        let now = crate::chat::now_ms().unwrap();
+        for (id, status) in [
+            (
+                Account::system(provider).id(),
+                account::UsageStatus::NeedsLogin,
+            ),
+            (alternate.clone(), account::UsageStatus::Ok),
+        ] {
+            let (owner, ticket) = app.account_ui.begin_probe_for_test(
+                &id,
+                crate::account::schedule::Trigger::Focus,
+                now,
+            );
+            let mut snapshot = account::UsageSnapshot::state(status, "", now);
+            snapshot.ordinary_usage_allowed = Some(status == account::UsageStatus::Ok);
+            drop(app.update(Message::AccountUi(account_ui::Action::Probed {
+                id,
+                owner,
+                ticket,
+                outcome: account::probe::Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(snapshot),
+                },
+            })));
+        }
+        let draft = "Keep the message and its launch settings";
+        let attachment = Attachment::file("retained.png");
+        let model = (Some("chosen-model".to_owned()), Some("high".to_owned()));
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.replace_draft(text_editor::Content::with_text(draft));
+        runtime.attachments.push(attachment.clone());
+        draft_choice::set(&mut runtime.session, &model);
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.selected_model.clone_from(&model.0);
+        snapshot.reasoning.clone_from(&model.1);
+        let recipe = &mut runtime.session.launch.recipe;
+        set_draft_permission_mode(recipe, provider, mode);
+        let setting = format!("{} fixture", provider.label());
+        recipe
+            .environment
+            .insert("FIXTURE_CHOICE".into(), setting.clone());
+        let source = runtime.session.clone();
+        app.replace_chat_conversation(card, source.clone());
+
+        assert_eq!(
+            app.automatic_chat_account(target, PromptMode::Send)
+                .map(|route| route.0.id()),
+            Some(alternate.clone()),
+        );
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim(), draft);
+        assert_eq!(
+            runtime.attachments.as_slice(),
+            std::slice::from_ref(&attachment)
+        );
+        if bindable {
+            let checkpoint = app.chat_ui.draft_checkpoints.get(&card).unwrap();
+            assert_eq!(
+                app.chat_account(provider, &checkpoint.candidate.launch.recipe),
+                Some(alternate),
+            );
+            assert_eq!(
+                draft_permission_mode(&checkpoint.candidate.launch.recipe, provider).as_deref(),
+                Some(mode),
+            );
+            assert_eq!(
+                checkpoint.candidate.launch.recipe.environment["FIXTURE_CHOICE"],
+                setting
+            );
+            assert_eq!(
+                checkpoint.model,
+                Some(("chosen-model".into(), Some("high".into())))
+            );
+            assert_eq!(draft_choice::get(&runtime.session), Some(model));
+        } else {
+            assert_eq!(runtime.session, source);
+            assert!(!app.chat_start_pending(card));
+            assert!(
+                runtime
+                    .composer_note
+                    .as_deref()
+                    .is_some_and(|note| { note.contains("Your message wasn’t sent") })
+            );
+        }
+    }
+}
+
+#[test]
 fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
     let provider = Provider::Antigravity;
     let original = Account::system(provider).id();
@@ -4850,6 +4959,8 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
     chat_runtime_mut(&mut app, card)
         .attachments
         .push(attachment.clone());
+    Arc::make_mut(&mut chat_runtime_mut(&mut app, card).snapshot).permission_mode =
+        Some("plan".into());
     let source = chat_runtime(&app, card).session.clone();
     assert_eq!(
         app.automatic_chat_account(draft_target, PromptMode::Send)
@@ -4889,6 +5000,10 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
     );
     assert_eq!(new_chat.composer.text().trim(), text);
     assert_eq!(new_chat.attachments, [attachment.clone()]);
+    assert_eq!(
+        draft_permission_mode(&new_chat.session.launch.recipe, provider).as_deref(),
+        Some("plan")
+    );
     assert!(new_chat.queued.is_none());
     let original_chat = chat_runtime(&app, card);
     assert_eq!(original_chat.session, source);
