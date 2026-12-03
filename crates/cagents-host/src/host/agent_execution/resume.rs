@@ -472,7 +472,7 @@ pub(super) fn resume(
         Resolved::Running(member) => {
             let repaired = retry_codex_pair(host, &registry, &origin, &agents, member)?;
             let id = member.session.id;
-            return Ok(Resumed {
+            let mut resumed = Resumed {
                 stopped: repaired.as_ref().map_or(id, |(stopped, _)| *stopped),
                 session: id,
                 provider: member
@@ -495,7 +495,9 @@ pub(super) fn resume(
                         .note
                         .or_else(|| Some("Reopened its paired terminal.".into()))
                 }),
-            });
+            };
+            retry_refused_initial_prompt(host, &registry, authority, &origin, &mut resumed)?;
+            return Ok(resumed);
         }
         Resolved::Stopped(id, title) => (id, title),
     };
@@ -521,16 +523,21 @@ pub(super) fn resume(
             .get(&id)
             .map(|record| record.session.launch.provider);
         return match session {
-            Some(provider) => Ok(Resumed {
-                stopped: id,
-                session: id,
-                provider,
-                title,
-                agent: agent.map(|agent| agent.id),
-                already_running: true,
-                starting: false,
-                note: None,
-            }),
+            Some(provider) => {
+                drop(starting_gate);
+                let mut resumed = Resumed {
+                    stopped: id,
+                    session: id,
+                    provider,
+                    title,
+                    agent: agent.map(|agent| agent.id),
+                    already_running: true,
+                    starting: false,
+                    note: None,
+                };
+                retry_refused_initial_prompt(host, &registry, authority, &origin, &mut resumed)?;
+                Ok(resumed)
+            }
             None => Err(format!(
                 "Session {id} has no saved conversation to resume; it may have been closed"
             )),
@@ -539,15 +546,6 @@ pub(super) fn resume(
     // This request already holds the shared control admission; taking it
     // again could wait behind a queued exclusive request that waits on it.
     open_for_work(host)?;
-    let initial_prompt = if source.launch.session_id.is_none()
-        && super::super::chat::can_resume_stopped_login(host, &source)
-        && let Some(agent) = &agent
-    {
-        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        refused_initial_prompt(&store, agent)?
-    } else {
-        None
-    };
     let reopened = reopen(host, &source, Basis::Explicit)?;
     drop(starting_gate);
     let starting = match reopened.starting {
@@ -569,19 +567,41 @@ pub(super) fn resume(
         &mut resumed,
         agent.as_ref().map(|agent| agent.id),
     )?;
-    if let Some(prompt) = initial_prompt {
-        let Destination::Existing(expected) = &prompt.destination else {
-            unreachable!("recovered input is a follow-up");
-        };
-        if resumed.agent != Some(*expected)
-            || super::prompt(host, authority, prompt, false).is_err()
-        {
-            resumed.note = Some(
-                "The conversation reopened, but its original prompt could not be submitted.".into(),
-            );
-        }
-    }
+    retry_refused_initial_prompt(host, &registry, authority, &origin, &mut resumed)?;
     Ok(resumed)
+}
+
+fn retry_refused_initial_prompt(
+    host: &SharedHost,
+    registry: &super::SharedRegistry,
+    authority: &Authority,
+    origin: &Origin,
+    resumed: &mut Resumed,
+) -> Result<(), String> {
+    let Some(id) = resumed.agent else {
+        return Ok(());
+    };
+    if !super::super::chat::reopened_unnamed_login(host, resumed.session) {
+        return Ok(());
+    }
+    let prompt = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let agent = store.agent(id)?;
+        // The original caller owns this idempotency key. A user may reopen
+        // another caller's agent without submitting work on its behalf.
+        if agent.closed || &agent.origin != origin {
+            return Ok(());
+        }
+        refused_initial_prompt(&store, &agent)?
+    };
+    if let Some(prompt) = prompt
+        && super::prompt(host, authority, prompt, false).is_err()
+    {
+        resumed.note = Some(
+            "The conversation reopened, but its original prompt could not be submitted.".into(),
+        );
+    }
+    Ok(())
 }
 
 /// An unnamed ACP actor that refused sign-in never became ready to receive
@@ -592,7 +612,15 @@ fn refused_initial_prompt(
     agent: &Agent,
 ) -> Result<Option<Submit>, String> {
     let run = store.latest_agent_run(agent.id)?;
-    if run.state != State::Failed || run.started_ms.is_some() || run.provider_key.is_some() {
+    if run.state != State::Failed
+        || run.started_ms.is_some()
+        || run.provider_key.is_some()
+        || !run
+            .result
+            .diagnostic
+            .as_deref()
+            .is_some_and(|failure| chat::requires_sign_in(agent.spec.provider, failure))
+    {
         return Ok(None);
     }
     let original = store.agent_request(run.id)?;

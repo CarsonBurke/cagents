@@ -3908,9 +3908,13 @@ fn start_publishing(
 
         // Agent and pane must follow the new provider before it becomes
         // attachable. The registry lock precedes the host lock.
+        let login_registry = direct_resume
+            .filter(|(_, resume)| resume.login_refusal && resume.source.launch.session_id.is_none())
+            .and_then(|_| super::agent_execution::registry(host).ok());
         let mut publication_store = reconnect
             .map(|reconnect| &reconnect.registry)
             .or_else(|| managed_handoff.as_ref().map(|(registry, _)| registry))
+            .or(login_registry.as_ref())
             .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(refusal) = publication_refusal(
@@ -3962,6 +3966,7 @@ fn start_publishing(
             }
         }
         let installed_handle = record.handle.clone();
+        let mut learned_login_identity = false;
         if let Some((original, requested)) = direct_resume {
             if !requested.login_refusal
                 && requested.permission_mode.is_some()
@@ -3992,6 +3997,23 @@ fn start_publishing(
                     "The stopped conversation changed before its replacement was installed",
                 ));
             };
+            if let Some(store) = publication_store
+                .as_mut()
+                .filter(|_| login_registry.is_some())
+            {
+                let Some(ServerResponse::ChatAttached { session, .. }) = &response else {
+                    unreachable!("direct login recovery requires a confirmed snapshot");
+                };
+                match stopped_login::persist_identity(store, &requested.source, session) {
+                    Ok(learned) => learned_login_identity = learned,
+                    Err(failure) => {
+                        drop(state);
+                        drop(publication_store);
+                        let _ = record.handle.close();
+                        return Err(retryable_unavailable(failure));
+                    }
+                }
+            }
             resume.execution = ResumeExecution::Reopened(execution_instance);
         } else {
             state.direct_chat_resumes.remove(&id);
@@ -4033,6 +4055,9 @@ fn start_publishing(
         }
         if let Some(reconnect) = reconnect {
             super::agent_execution::announce(host, &reconnect.registry);
+        }
+        if learned_login_identity && let Some(registry) = &login_registry {
+            super::agent_execution::announce(host, registry);
         }
         // The agent's provider now runs in the directory judged for it.
         if let Some((registry, opened)) = &agent_directory
@@ -5170,6 +5195,10 @@ fn confirm_direct_resume(
 /// An explicit CLI resume can use the same in-place direct recovery as a pane.
 pub(in crate::host) fn can_resume_stopped_login(host: &SharedHost, source: &Session) -> bool {
     stopped_login::candidate(&host.lock().unwrap_or_else(|p| p.into_inner()), source).is_some()
+}
+
+pub(in crate::host) fn reopened_unnamed_login(host: &SharedHost, id: TerminalId) -> bool {
+    stopped_login::reopened_unnamed(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
 }
 
 fn require_same_account_for_direct_resume(

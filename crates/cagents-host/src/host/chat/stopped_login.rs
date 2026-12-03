@@ -1,6 +1,7 @@
 //! Exact recovery admission for a stopped direct ACP writer whose login failed.
 
-use super::{DirectResume, HostState, ResumeExecution, Session, chat};
+use super::{DirectResume, HostState, ResumeExecution, Session, TerminalId, chat};
+use crate::host::{agent_execution, model::Registry};
 
 pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectResume> {
     let record = state.chats.get(&source.id)?;
@@ -36,4 +37,37 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
         permission_mode: handle.permission_mode(),
         login_refusal: true,
     })
+}
+
+pub(super) fn reopened_unnamed(state: &HostState, id: TerminalId) -> bool {
+    state.chats.get(&id).is_some_and(|record| {
+        record.provider_running()
+            && state.direct_chat_resumes.get(&id).is_some_and(|resume| {
+                resume.login_refusal
+                    && resume.source.launch.session_id.is_none()
+                    && resume.execution == ResumeExecution::Reopened(record.execution_instance)
+            })
+    })
+}
+
+/// Save the identity learned by the exact restart before making it attachable.
+/// An agent binding updates its pane in the same transaction; an independent
+/// pane can still save the new identity without an agent.
+pub(super) fn persist_identity(
+    store: &mut Registry,
+    source: &Session,
+    attached: &Session,
+) -> Result<bool, String> {
+    if !chat::is_confirmed_identity_update(source, attached) {
+        return Err("The provider did not confirm the reopened conversation’s identity".into());
+    }
+    if agent_execution::persist_confirmed_identity(
+        store,
+        source,
+        attached.launch.session_id.clone(),
+        attached.native_continuity.clone(),
+    )? {
+        return Ok(true);
+    }
+    store.adopt_resumed_chat_pane(source, attached)
 }

@@ -592,7 +592,27 @@ fn cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
     let id = agent.id.to_string();
     assert!(super::resume::resume(&host, &person, &id).is_err());
     std::fs::remove_file(marker).unwrap();
+    let source = host.lock().unwrap().chats[&stopped.id].current_session();
+    let reply = crate::host::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatResumeDirect {
+            source,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap();
+    let ServerResponse::ChatAttached { session, snapshot } = reply else {
+        panic!("the pane did not reopen");
+    };
+    assert!(snapshot.ready && session.launch.session_id.is_some());
+    assert_eq!(
+        registry.lock().unwrap().agent(agent.id).unwrap().session,
+        Some(HostedSession::Chat(session)),
+        "the learned provider identity was not saved with the existing agent"
+    );
     let resumed = super::resume::resume(&host, &person, &id).unwrap();
+    assert!(resumed.already_running);
     assert_eq!(resumed.session, stopped.id);
     assert_eq!(resumed.agent, Some(agent.id));
     let replay = registry.lock().unwrap().latest_agent_run(agent.id).unwrap();
