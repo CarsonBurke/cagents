@@ -1405,7 +1405,10 @@ impl Adapter for Omp {
                         self.usage.context_tokens = usage["tokens"].as_u64().unwrap_or(0);
                         self.usage.context_limit = usage["contextWindow"].as_u64().unwrap_or(0);
                         step.events.push(Event::Usage(self.usage.clone()));
+                        // OMP added isSettled and prompt_result together. A modern
+                        // idle snapshot can precede the exact prompt outcome.
                         if idle
+                            && data.get("isSettled").is_none()
                             && let Some((request, outcome)) =
                                 self.execution.as_ref().and_then(|execution| {
                                     let (probe, outcome) = execution.completion_probe.as_ref()?;
@@ -3323,6 +3326,88 @@ mod tests {
                 }
             )));
         }
+    }
+
+    #[test]
+    fn modern_idle_probe_waits_for_the_correlated_cost_cap_result() {
+        use crate::{agent_execution::ProviderEvent, notifications::Kind};
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        let run = crate::model::RunId::new();
+        let prompt = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "/run-with-image-steer".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let request = &prompt.writes[0]["id"];
+        adapter
+            .receive(json!({"type":"response","id":request,"command":"prompt","success":true}))
+            .unwrap();
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+        // OMP can run a tool after a stop, then refuse the next model request
+        // at the cost cap without emitting another assistant message.
+        let message = json!({"role":"assistant","timestamp":1,"stopReason":"stop","content":[
+            {"type":"text","text":"I'll check."},
+            {"type":"toolCall","id":"read-1","name":"read","arguments":{"path":"README.md"}}
+        ]});
+        adapter
+            .receive(json!({"type":"message_end","messageId":"assistant-1","message":message}))
+            .unwrap();
+        let end = adapter
+            .receive(
+                json!({"type":"agent_end","isTerminal":true,"yielded":true,"messages":[message]}),
+            )
+            .unwrap();
+        let probe = end
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap();
+        // An extension's image steer can still be preparing outside the session
+        // queue while RPC waits for it before writing the prompt's result.
+        let mut state = state_reply(probe, "session");
+        state["data"]["isSettled"] = true.into();
+        let idle = adapter.receive(state).unwrap();
+        let finished = |step: &Step| {
+            step.events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Execution {
+                        run,
+                        event: ProviderEvent::Finished { outcome },
+                    } => Some((*run, *outcome)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(finished(&idle).is_empty());
+        assert_eq!(
+            adapter.execution.as_ref().map(|execution| execution.run),
+            Some(run)
+        );
+
+        let reason = "Cost cap reached: the next model request was not sent.";
+        let receipt = json!({"type":"prompt_result","id":request,"status":"error","agentInvoked":true,
+            "sessionSettled":false,"error":{"code":"cost_cap","message":reason,"retryable":false}});
+        let result = adapter.receive(receipt.clone()).unwrap();
+        assert_eq!(finished(&result), [(run, Kind::Failed)]);
+        assert!(
+            result
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Error { message, .. } if message == reason))
+        );
+        assert!(adapter.execution.is_none());
+        assert!(finished(&adapter.receive(receipt).unwrap()).is_empty());
     }
 
     #[test]
