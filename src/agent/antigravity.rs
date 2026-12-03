@@ -345,10 +345,46 @@ pub fn tool_permission(settings: &[u8]) -> Option<ToolPermission> {
 /// does not exist sets nothing; one that cannot be read keeps asking.
 #[cfg(any(feature = "ui", feature = "host", test))]
 pub fn settings_proceed_without_asking(path: &std::path::Path) -> bool {
-    match std::fs::read(path) {
-        Ok(bytes) => tool_permission(&bytes).is_some_and(ToolPermission::proceeds_without_asking),
-        Err(_) => false,
+    settings_permission(path).is_some_and(ToolPermission::proceeds_without_asking)
+}
+
+#[cfg(any(feature = "ui", feature = "host", test))]
+pub fn settings_permission(path: &Path) -> Option<ToolPermission> {
+    // SAFETY: geteuid has no preconditions.
+    settings_permission_for_user(path, unsafe { libc::geteuid() })
+}
+
+#[cfg(any(feature = "ui", feature = "host", test))]
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+
+#[cfg(any(feature = "ui", feature = "host", test))]
+fn settings_permission_for_user(path: &Path, uid: libc::uid_t) -> Option<ToolPermission> {
+    use std::{
+        fs::OpenOptions,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+
+    // Follow dotfile symlinks and check the opened target. O_NONBLOCK lets us
+    // reject a FIFO without waiting for a writer.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.uid() != uid || metadata.len() > MAX_SETTINGS_BYTES {
+        return None;
     }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_SETTINGS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+        return None;
+    }
+    tool_permission(&bytes)
 }
 
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
@@ -638,6 +674,44 @@ mod tests {
         std::fs::write(&path, r#"{"toolPermission":"always-proceed"}"#).unwrap();
         assert!(settings_proceed_without_asking(&path));
         std::fs::write(&path, r#"{"toolPermission":"strict"}"#).unwrap();
+        assert!(!settings_proceed_without_asking(&path));
+    }
+
+    #[test]
+    fn settings_follow_symlinks_to_owned_regular_files_only() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let home = tempfile::tempdir().unwrap();
+        let target = home.path().join("dotfile.json");
+        let link = home.path().join("settings.json");
+        std::fs::write(&target, br#"{"toolPermission":"always-proceed"}"#).unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(settings_proceed_without_asking(&link));
+        let uid = std::fs::metadata(&target).unwrap().uid();
+        assert_eq!(
+            settings_permission_for_user(&link, uid.wrapping_add(1)),
+            None
+        );
+
+        let fifo = home.path().join("fifo");
+        let fifo_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: The path is a valid C string pointing inside the test directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+        std::fs::remove_file(&link).unwrap();
+        symlink(&fifo, &link).unwrap();
+        assert!(!settings_proceed_without_asking(&link));
+    }
+
+    #[test]
+    fn settings_above_the_byte_limit_ask() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("settings.json");
+        let mut settings = br#"{"toolPermission":"always-proceed"}"#.to_vec();
+        settings.resize(MAX_SETTINGS_BYTES as usize, b' ');
+        std::fs::write(&path, &settings).unwrap();
+        assert!(settings_proceed_without_asking(&path));
+        settings.push(b' ');
+        std::fs::write(&path, &settings).unwrap();
         assert!(!settings_proceed_without_asking(&path));
     }
 }
