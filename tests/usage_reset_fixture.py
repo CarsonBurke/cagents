@@ -251,7 +251,7 @@ class UsageResetFixture(unittest.TestCase):
         params = {"idempotencyKey": "codex-key"}
         first = FIXTURE.consume_codex(self.codex, params)
         self.assertEqual(first, ({"outcome": "reset"}, False))
-        self.assertEqual(FIXTURE.consume_codex(self.codex, params), first)
+        self.assertEqual(FIXTURE.consume_codex(self.codex, params), ({"outcome": "alreadyRedeemed"}, False))
         state = self.read(self.codex)
         self.assertEqual(state["consume_count"], 1)
         self.assertEqual(state["limits"]["rateLimitResetCredits"]["availableCount"], 1)
@@ -359,7 +359,7 @@ class UsageResetFixture(unittest.TestCase):
                                 input=json.dumps(claim) + "\n", text=True, env=environment,
                                 capture_output=True, timeout=HANG_GUARD)
         self.assertEqual(replay.returncode, 0, replay.stderr)
-        self.assertEqual(json.loads(replay.stdout)["result"], {"outcome": "reset"})
+        self.assertEqual(json.loads(replay.stdout)["result"], {"outcome": "alreadyRedeemed"})
         self.assertEqual(self.read(self.codex)["consume_count"], 1)
 
     def test_seed_tightens_native_provider_homes_inside_the_private_root(self):
