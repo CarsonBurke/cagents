@@ -164,7 +164,7 @@ fn a_reopening_workspace_reads_a_published_schema_38_under_a_writer_lock() {
             .panes,
         [pane]
     );
-    assert_eq!(expected.agents, [agent.clone()]);
+    assert_eq!(expected.agents, std::slice::from_ref(&agent));
     drop(registry);
 
     assert_eq!(schema::downgrade(&path, 38).unwrap(), Some(SCHEMA_VERSION));
