@@ -3049,9 +3049,11 @@ fn muse_reads_the_saved_title_and_prefers_later_title_notifications() {
         [titled("Saved conversation")]
     );
     let sent = prompt(&mut acp, "Continue the investigation");
+    assert!(!acp.expendable_write(&sent));
     let ended = acp
         .receive(reply(&sent, json!({"stopReason": "end_turn"})))
         .unwrap();
+    assert!(acp.expendable_write(only_write(&ended)));
     let notification = |session: &str, title: &str| {
         update(
             session,

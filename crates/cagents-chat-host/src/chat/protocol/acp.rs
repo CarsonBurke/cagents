@@ -2661,6 +2661,14 @@ fn tool_item(id: String, content: ItemContent) -> Item {
 }
 
 impl Adapter for Acp {
+    fn expendable_write(&self, frame: &Value) -> bool {
+        frame["method"] == "session/list"
+            && frame["id"]
+                .as_u64()
+                .and_then(|id| self.pending.get(&id))
+                .is_some_and(|request| matches!(request, Pending::ListTitle { .. }))
+    }
+
     fn antigravity_startup_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
         self.antigravity_startup_policy.clone()
     }
