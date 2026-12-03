@@ -610,7 +610,7 @@ async fn check_live_projection_split(overflow: bool) {
     let label_request = ClientRequest::ReadWorkspaceMetadata {
         query: crate::workspace_model::metadata::Query::AgentLabels,
     };
-    let channels: Vec<_> = (1..=2)
+    let channels: Vec<_> = (1..=3)
         .map(|ordinal| ModelChannel {
             id: ChannelId::new(),
             repository: "/fixture/project".into(),
@@ -635,7 +635,7 @@ async fn check_live_projection_split(overflow: bool) {
     let (mut shared, original) = Host::pair();
     let mut dedicated = Vec::new();
     let mut clients = VecDeque::from([original]);
-    for _ in 0..if overflow { 5 } else { 2 } {
+    for _ in 0..if overflow { 6 } else { 2 } {
         let (host, client) = Host::pair_for(shared.registry, shared.proof.clone());
         dedicated.push(host);
         clients.push_back(client);
@@ -744,8 +744,10 @@ async fn check_live_projection_split(overflow: bool) {
     let mut peers = Vec::new();
     let (stop_inventory, stop) = crossbeam_channel::bounded::<()>(0);
     let (observed_after, after) = crossbeam_channel::bounded(1);
-    let baseline = if overflow { 5 } else { 4 };
+    let baseline = if overflow { 6 } else { 4 };
+    let read_sequence = if overflow { 5 } else { baseline };
     let earlier_delete = channels[0].id;
+    let catchup_delete = channels[2].id;
     for mut host in dedicated {
         let attempts = attempts.clone();
         let source = source.clone();
@@ -811,9 +813,25 @@ async fn check_live_projection_split(overflow: bool) {
                     return;
                 }
 
-                assert_eq!(request.request, ClientRequest::ReadWorkspaceSnapshot);
-                if attempt == 2 {
-                    host.refuse(request.request_id);
+                model.fold(5, &ModelEdit::DeleteChannel { id: later_delete });
+                if attempt < 4 {
+                    assert_eq!(request.request, ClientRequest::ReadWorkspaceSnapshot);
+                    if attempt == 2 {
+                        host.refuse(request.request_id);
+                        assert!(
+                            read_frame::<ClientEnvelope>(&mut host.socket)
+                                .unwrap()
+                                .is_none()
+                        );
+                        return;
+                    }
+
+                    // Catch up without subscribing while two batches are
+                    // held, then keep the proved basis for the next Watch.
+                    host.workspace_state(request.request_id, model);
+                    let watch = host.request(ClientRequest::WatchWorkspaceModel);
+                    host.delete_channel_edge(6, catchup_delete);
+                    host.refuse(watch);
                     assert!(
                         read_frame::<ClientEnvelope>(&mut host.socket)
                             .unwrap()
@@ -822,11 +840,8 @@ async fn check_live_projection_split(overflow: bool) {
                     return;
                 }
 
-                // A failed Watch already contributed its decoded edge. Reads
-                // without a subscription cannot extend that old carry again.
-                model.fold(5, &ModelEdit::DeleteChannel { id: later_delete });
-                host.workspace_state(request.request_id, model.clone());
-                request = host.read_request();
+                // The drained carry has room for a fresh atomic Watch.
+                model.fold(6, &ModelEdit::DeleteChannel { id: catchup_delete });
             }
             assert_eq!(request.request, ClientRequest::WatchWorkspaceModel);
             if !overflow {
@@ -862,8 +877,8 @@ async fn check_live_projection_split(overflow: bool) {
         recv(&updates).await,
         ModelUpdate::Changed { sequence: 2, edit: ModelEdit::ChangeView { operation: applied, .. }, changes }
             if applied == operation
-                && changes.views.observed.get(&source) == Some(&baseline)
-                && changes.views.observed.get(&destination) == Some(&baseline)
+                && changes.views.observed.get(&source) == Some(&read_sequence)
+                && changes.views.observed.get(&destination) == Some(&read_sequence)
     ));
     assert!(matches!(
         recv(&updates).await,
@@ -872,11 +887,12 @@ async fn check_live_projection_split(overflow: bool) {
     ));
     if overflow {
         assert_delete(&updates, 4, earlier_delete).await;
+        assert_delete(&updates, 6, catchup_delete).await;
     }
     assert!(matches!(
         recv(&updates).await,
         ModelUpdate::ConnectedClosed { model, .. }
-            if model.sequence == baseline && model.channels.len() == if overflow { 0 } else { 1 }
+            if model.sequence == baseline && model.channels.len() == if overflow { 0 } else { 2 }
     ));
     if !overflow {
         assert_delete(&updates, 4, earlier_delete).await;
@@ -889,7 +905,7 @@ async fn check_live_projection_split(overflow: bool) {
     ));
     assert_eq!(
         attempts.load(Ordering::Acquire),
-        if overflow { 4 } else { 1 }
+        if overflow { 5 } else { 1 }
     );
 
     stop_inventory.send_timeout((), WAIT).unwrap();

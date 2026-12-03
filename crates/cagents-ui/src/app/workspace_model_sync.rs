@@ -514,7 +514,7 @@ impl WorkspaceCarry {
         client: &mut ControlClient,
         sender: &async_channel::Sender<ModelUpdate>,
         deadline: Option<Instant>,
-    ) -> Result<(), ControlError> {
+    ) -> Result<bool, ControlError> {
         let unlabelled = self
             .edges
             .iter()
@@ -525,17 +525,21 @@ impl WorkspaceCarry {
                 .watch
                 .read_new_agent_labels(client, sender, agents, deadline)?
         {
-            self.edges.clear();
-            return Ok(());
+            return Ok(false);
         }
 
         if self.watch_failed_with_edges {
             // A failed subscription already contributed one extra backlog.
             // Retry without subscribing until that bounded carry is replayed.
             let (snapshot, _) = client.read_workspace_state_before(deadline)?;
+            if snapshot.identity != self.watch.identity {
+                return Ok(false);
+            }
             self.replay(&snapshot, sender)?;
+            self.watch.mirror = Mirror::for_model(&snapshot);
+            self.watch_failed_with_edges = false;
         }
-        Ok(())
+        Ok(!sender.is_closed())
     }
 
     fn replay(
@@ -545,6 +549,9 @@ impl WorkspaceCarry {
     ) -> Result<(), ControlError> {
         if snapshot.identity != self.watch.identity {
             self.edges.clear();
+            return Ok(());
+        }
+        if self.edges.is_empty() {
             return Ok(());
         }
         if self
@@ -670,14 +677,19 @@ fn observe_with_client(
     });
     if let (Some(sender), Some(pending)) = (model, pending_workspace.as_mut()) {
         let deadline = shared_budget.map(|budget| Instant::now() + budget);
-        if let Err(error) = pending.prepare_before_watch(client, sender, deadline) {
-            return Err(ObserveFailure::Request {
-                error,
-                pending_workspace,
-            });
+        match pending.prepare_before_watch(client, sender, deadline) {
+            Ok(true) => {}
+            Ok(false) => pending_workspace = None,
+            Err(error) => {
+                return Err(ObserveFailure::Request {
+                    error,
+                    pending_workspace,
+                });
+            }
         }
     }
-    pending_workspace = pending_workspace.filter(|pending| !pending.edges.is_empty());
+    // Even an empty, proved carry supplies the basis for new edges decoded
+    // if the next Watch fails before supplying its own snapshot.
     let mut inventory_retry = inventory.map(|_| Instant::now());
     let mut model_retry = model.map(|_| Instant::now());
     let mut workspace = None;
