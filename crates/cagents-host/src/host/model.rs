@@ -80,6 +80,7 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 
 const SCHEMA_VERSION: u32 = 42;
+const BROWSER_OWNERS_SCHEMA: u32 = 39;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -280,7 +281,15 @@ impl Registry {
         let dirs = crate::instance::project_dirs()
             .ok_or_else(|| "the data directory is unavailable".to_owned())?;
         let path = dirs.data_dir().join("workspace-model.sqlite3");
-        let registry = Self::with_connection(&path, schema::open_readonly(&path)?);
+        Self::read_reopening_workspace_at(&path, read)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_reopening_workspace_at<T>(
+        path: &Path,
+        read: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let registry = Self::with_connection(path, schema::open_readonly(path)?);
         registry
             .db
             .busy_timeout(Duration::from_millis(250))
@@ -383,7 +392,7 @@ impl Registry {
         read: impl FnOnce(WorkspaceModel) -> Result<T, String>,
     ) -> Result<T, String> {
         let snapshot = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let result = read(self.model_snapshot()?)?;
+        let result = read(self.model_snapshot(SCHEMA_VERSION)?)?;
         snapshot.commit().map_err(|e| e.to_string())?;
         Ok(result)
     }
@@ -548,20 +557,34 @@ impl Registry {
             .db
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
-        let result = self.subscriber_snapshot_in_snapshot()?;
+        let result = self.subscriber_snapshot_for_schema(SCHEMA_VERSION)?;
         snapshot.commit().map_err(|error| error.to_string())?;
         Ok(result)
     }
 
+    /// Reads the version of the published layout already checked by
+    /// `read_reopening_workspace`, in the same transaction as its rows.
+    #[cfg(target_os = "linux")]
     pub(super) fn subscriber_snapshot_in_snapshot(
         &self,
     ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), String> {
-        let model = self.model_snapshot()?;
+        let version = self
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        self.subscriber_snapshot_for_schema(version)
+    }
+
+    fn subscriber_snapshot_for_schema(
+        &self,
+        version: u32,
+    ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), String> {
+        let model = self.model_snapshot(version)?;
         let closed = views::store::closed_pane_ids(&self.db)?;
         Ok((model, closed))
     }
 
-    fn model_snapshot(&self) -> Result<WorkspaceModel, String> {
+    fn model_snapshot(&self, version: u32) -> Result<WorkspaceModel, String> {
         let (identity, sequence) = self
             .db
             .query_row(
@@ -618,7 +641,13 @@ impl Registry {
         Ok(WorkspaceModel {
             navigation_orders,
             project_order: project_order::read(&self.db)?,
-            browser_agents: browser_owners::list(&self.db)?,
+            // A published predecessor before schema 39 has only person-owned
+            // browser panes. A missing table in a newer schema is an error.
+            browser_agents: if version >= BROWSER_OWNERS_SCHEMA {
+                browser_owners::list(&self.db)?
+            } else {
+                Vec::new()
+            },
             views: views::store::all_with_chat_successions(&self.db)?,
             agents: self.agents(None)?,
             identity,
