@@ -353,6 +353,8 @@ class TestLib(unittest.TestCase):
                            str(self.root / "Cargo.toml"), "--package", package, "--lib"]
                 options += {"shared-host": ["--features", "host"],
                             "shared-ui": ["--features", "ui"],
+                            "ui-kit": ["--features", "default,test-support,tokio/signal"],
+                            "ui-transcript": ["--features", "default,test-support"],
                             "browser": ["--features", "browser-protocol-fixture"]}.get(lane, [])
                 options += ["--config", "target.'cfg(all())'.runner="
                             + json.dumps(self.runner(lane)), *extra]
