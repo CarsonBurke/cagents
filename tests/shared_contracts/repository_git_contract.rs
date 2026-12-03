@@ -31,6 +31,7 @@ use cagents::repository::{
     SnapshotOptions, SnapshotRead, StageRequest, SystemProcessExecutor, TrackingState,
     UnstageRequest, ValidatedBranchName, ValidatedRefName,
 };
+use cagents_source_control::Index;
 
 /// Applies configuration isolation and a fixed identity to every command,
 /// including the ones the service builds itself.
@@ -334,7 +335,7 @@ fn symlinked_worktree_supports_snapshot_diff_and_discard() {
     assert_eq!(old.text(), Some("index\n"));
     assert_eq!(new.text(), Some("worktree\n"));
 
-    let outcome = service
+    let outcome = Index::new(&service)
         .discard(
             &DiscardRequest {
                 worktree,
@@ -772,8 +773,7 @@ fn history_of_an_unborn_branch_is_empty() {
     // to restore from a HEAD that does not exist.
     fixture.write("first.txt", b"first\n");
     fixture.git_in_work(&["add", "-A"]);
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .unstage(
             &UnstageRequest {
                 worktree: fixture.work(),
@@ -804,7 +804,7 @@ fn the_first_commit_on_an_unborn_branch_is_created() {
     };
     fixture.write("first.txt", b"first\n");
     let service = fixture.service();
-    let outcome = service
+    let outcome = Index::new(&service)
         .stage(
             &StageRequest {
                 worktree: fixture.work(),
@@ -864,7 +864,7 @@ fn a_complete_rename_can_be_staged_unstaged_and_discarded() {
     let selection = vec![PathSelection::from_changed_path(rename)];
 
     // Unstaging must undo both halves, not just the destination.
-    let outcome = service
+    let outcome = Index::new(&service)
         .unstage(
             &UnstageRequest {
                 worktree: fixture.work(),
@@ -877,7 +877,7 @@ fn a_complete_rename_can_be_staged_unstaged_and_discarded() {
     assert_eq!(fixture.porcelain(), " D old-name.txt\n?? new-name.txt");
 
     // Staging it again restores the recognised rename.
-    let outcome = service
+    let outcome = Index::new(&service)
         .stage(
             &StageRequest {
                 worktree: fixture.work(),
@@ -891,7 +891,7 @@ fn a_complete_rename_can_be_staged_unstaged_and_discarded() {
 
     // Discarding the rename: the tracked source comes back from the index and
     // the untracked destination is deleted.
-    let outcome = service
+    let outcome = Index::new(&service)
         .unstage(
             &UnstageRequest {
                 worktree: fixture.work(),
@@ -901,7 +901,7 @@ fn a_complete_rename_can_be_staged_unstaged_and_discarded() {
         )
         .expect("unstage again");
     assert!(matches!(outcome, MutationOutcome::Applied { .. }));
-    let outcome = service
+    let outcome = Index::new(&service)
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -947,8 +947,7 @@ fn unstaging_a_copy_keeps_the_sources_own_staged_version() {
     assert_eq!(copy.old_path, Some(path("source.txt")));
     let selection = vec![PathSelection::from_changed_path(copy)];
 
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .unstage(
             &UnstageRequest {
                 worktree: fixture.work(),
@@ -1001,8 +1000,7 @@ fn staging_a_copy_leaves_the_sources_working_edits_unstaged() {
         return;
     };
     let selection = unstaged_copy_selection(&fixture);
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .stage(
             &StageRequest {
                 worktree: fixture.work(),
@@ -1035,8 +1033,7 @@ fn discarding_a_copy_keeps_the_sources_working_edits() {
         return;
     };
     let selection = unstaged_copy_selection(&fixture);
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -1188,8 +1185,7 @@ fn discard_refuses_a_path_that_became_tracked_after_it_was_selected() {
     // Another client stages it while the dialog is open.
     fixture.git_in_work(&["add", "late.txt"]);
 
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .discard(&request, &CancellationToken::new())
         .expect("discard");
     match &outcome {
@@ -1204,8 +1200,7 @@ fn discard_refuses_a_path_that_became_tracked_after_it_was_selected() {
     // Unstaging it restores the classification the request was built against,
     // and the same request then applies.
     fixture.git_in_work(&["restore", "--staged", "late.txt"]);
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .discard(&request, &CancellationToken::new())
         .expect("discard");
     assert_eq!(
@@ -1258,8 +1253,7 @@ fn index_entries(fixture: &Fixture) -> String {
 }
 
 fn stage(fixture: &Fixture, paths: &[&str]) -> MutationOutcome {
-    fixture
-        .service()
+    Index::new(&fixture.service())
         .stage(
             &StageRequest {
                 worktree: fixture.work(),
@@ -1274,8 +1268,7 @@ fn stage(fixture: &Fixture, paths: &[&str]) -> MutationOutcome {
 }
 
 fn unstage(fixture: &Fixture, paths: &[&str]) -> MutationOutcome {
-    fixture
-        .service()
+    Index::new(&fixture.service())
         .unstage(
             &UnstageRequest {
                 worktree: fixture.work(),
@@ -1560,7 +1553,7 @@ fn staging_and_unstaging_keep_newline_and_non_utf8_names_exact() {
         .collect();
     let service = fixture.service();
     assert!(matches!(
-        service
+        Index::new(&service)
             .stage(
                 &StageRequest {
                     worktree: fixture.work(),
@@ -1576,7 +1569,7 @@ fn staging_and_unstaging_keep_newline_and_non_utf8_names_exact() {
         b"-leading space\0line\nbreak\0non-utf8-\xff\0"
     );
     assert!(matches!(
-        service
+        Index::new(&service)
             .unstage(
                 &UnstageRequest {
                     worktree: fixture.work(),
@@ -1615,7 +1608,7 @@ fn an_index_patch_changes_only_its_own_index_entry() {
     fixture.commit_all("initial");
     let service = fixture.service();
     let apply = |name: &[u8]| {
-        service
+        Index::new(&service)
             .apply_index_patch(
                 &IndexPatchRequest {
                     worktree: fixture.work(),
@@ -1682,7 +1675,7 @@ fn staging_a_hunk_of_a_converted_file_is_refused() {
     let service = fixture.service();
     let stage = |name: &str, hunks: &str| {
         let shown = fs::read_to_string(fixture.work().join(name)).expect("read");
-        service
+        Index::new(&service)
             .apply_index_patch(
                 &IndexPatchRequest {
                     worktree: fixture.work(),
@@ -1732,7 +1725,7 @@ fn an_index_patch_applies_only_to_what_it_was_cut_from() {
     fixture.commit_all("initial");
     let service = fixture.service();
     let apply = |name: &str, index: &str, hunks: &str| {
-        let outcome = service
+        let outcome = Index::new(&service)
             .apply_index_patch(
                 &IndexPatchRequest {
                     worktree: fixture.work(),
@@ -1812,8 +1805,7 @@ fn literal_pathspecs_stage_only_the_named_file() {
     fixture.write(":colon.txt", b"colon\n");
     fixture.write("other.txt", b"other\n");
 
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .stage(
             &StageRequest {
                 worktree: fixture.work(),
@@ -2246,7 +2238,7 @@ fn a_refused_restore_or_stage_changed_nothing() {
     assert_eq!(fixture.porcelain(), " M a.txt");
 
     let service = fixture.service();
-    let outcome = service
+    let outcome = Index::new(&service)
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -2289,7 +2281,7 @@ fn a_refused_restore_or_stage_changed_nothing() {
         stderr.contains("unmerged"),
         "git's reason changed: {stderr}"
     );
-    let outcome = service
+    let outcome = Index::new(&service)
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -2310,7 +2302,7 @@ fn a_refused_restore_or_stage_changed_nothing() {
     // became ignored after status listed it; this refuses the whole request.
     fixture.write("ignored.txt", b"ignored\n");
     fixture.write("good.txt", b"good\n");
-    let outcome = service
+    let outcome = Index::new(&service)
         .stage(
             &StageRequest {
                 worktree: fixture.work(),
@@ -2361,8 +2353,7 @@ fn a_discard_attempts_every_path_and_names_what_it_refused() {
         vec!["?? 000-before.txt", "?? nested/", "?? zzz-after.txt"]
     );
 
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -2549,7 +2540,7 @@ fn a_staged_rename_sends_each_operation_only_the_halves_it_can_match() {
     let selection = vec![PathSelection::from_changed_path(rename)];
 
     // Staging an already-staged rename is a no-op that must still succeed.
-    let outcome = service
+    let outcome = Index::new(&service)
         .stage(
             &StageRequest {
                 worktree: fixture.work(),
@@ -2569,7 +2560,7 @@ fn a_staged_rename_sends_each_operation_only_the_halves_it_can_match() {
 
     // Discarding the worktree half likewise restores what it can.
     fixture.write("moved.txt", b"edited after the rename\n");
-    let outcome = service
+    let outcome = Index::new(&service)
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -2593,7 +2584,7 @@ fn a_staged_rename_sends_each_operation_only_the_halves_it_can_match() {
     );
 
     // `restore --staged` wants both halves and correctly reverts both.
-    let outcome = service
+    let outcome = Index::new(&service)
         .unstage(
             &UnstageRequest {
                 worktree: fixture.work(),
@@ -3600,8 +3591,7 @@ fn a_restore_that_failed_inside_its_write_loop_never_says_nothing_happened() {
     // And the same through the service, with the pathspecs the other way
     // round, because the loop follows index order and not the request's.
     fixture.write("zzz/f", b"work that exists nowhere else\n");
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -3662,8 +3652,7 @@ fn a_refused_unstage_wrote_no_part_of_the_index() {
         "the premise: the index was not written at all"
     );
 
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .unstage(
             &UnstageRequest {
                 worktree: fixture.work(),
@@ -4368,7 +4357,7 @@ fn discard_reports_restored_paths_when_untracked_classification_fails() {
             failure,
         });
         let service = RepositoryService::new(&fixture.git, Arc::clone(&executor));
-        let outcome = service
+        let outcome = Index::new(&service)
             .discard(
                 &DiscardRequest {
                     worktree: fixture.work(),
@@ -4470,7 +4459,7 @@ fn tracked_discard_uses_the_linked_checkout_and_its_own_index_after_relocation()
         }),
     );
 
-    let outcome = service
+    let outcome = Index::new(&service)
         .discard(
             &DiscardRequest {
                 worktree: linked.clone(),
@@ -4544,7 +4533,7 @@ fn tracked_discard_requires_the_selected_checkout_after_git_changes_directory() 
         Arc::new(EnterReplacement(replacement.clone())),
     );
 
-    let outcome = service
+    let outcome = Index::new(&service)
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -4607,7 +4596,7 @@ fn discard_keeps_files_when_the_admin_directory_is_replaced_under_its_lock() {
             relocated: relocated.clone(),
         }),
     );
-    let outcome = service
+    let outcome = Index::new(&service)
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -4930,7 +4919,7 @@ exec /usr/bin/git "$@"
                 cross_volume: source_volume.is_some(),
             }),
         );
-        let result = service
+        let result = Index::new(&service)
             .discard(
                 &DiscardRequest {
                     worktree: checkout.clone(),
@@ -4987,8 +4976,7 @@ fn discard_captures_attributes_from_the_index_and_an_explicit_tree() {
     let target = path("nested/sdir");
     let discard = || {
         fixture.write("nested/sdir", b"working edits\n");
-        let outcome = fixture
-            .service()
+        let outcome = Index::new(&fixture.service())
             .discard(
                 &DiscardRequest {
                     worktree: fixture.work(),
@@ -5041,8 +5029,7 @@ fn discard_captures_the_object_chosen_by_gits_replacement_setting() {
         fixture.git_in_work(&["config", "core.useReplaceRefs", enabled]);
         fixture.write("selected", b"working edits\n");
         let target = path("selected");
-        let outcome = fixture
-            .service()
+        let outcome = Index::new(&fixture.service())
             .discard(
                 &DiscardRequest {
                     worktree: fixture.work(),
@@ -5102,7 +5089,7 @@ fn discard_preserves_symbolic_git_refs() {
             path("tracked"),
         ),
     ] {
-        let outcome = service
+        let outcome = Index::new(&service)
             .discard(
                 &DiscardRequest {
                     worktree: fixture.work(),
@@ -5160,8 +5147,7 @@ fn discard_reads_sparse_index_trees_even_after_the_patterns_are_removed() {
     fixture.write("outside/tracked", b"working edits");
 
     let target = path("outside/tracked");
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -5184,8 +5170,7 @@ fn discard_reads_sparse_index_trees_even_after_the_patterns_are_removed() {
     );
     fixture.write("inside/selected", b"visible worktree edits");
     let inside = path("inside/selected");
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -5243,8 +5228,7 @@ fn discard_restores_tracked_content_with_linked_git_locator_files() {
     let before = fs::read(&index).unwrap();
     fs::write(worktree.join("tracked.txt"), b"discard this\n").unwrap();
 
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .discard(
             &DiscardRequest {
                 worktree: worktree.clone(),
@@ -5272,7 +5256,7 @@ fn discard_restores_tracked_content_with_linked_git_locator_files() {
     for target in ["missing/", "missing/.", "missing/.."] {
         fs::remove_file(admin.join("index")).unwrap();
         symlink(target, admin.join("index")).unwrap();
-        let refused = fixture.service().discard(
+        let refused = Index::new(&fixture.service()).discard(
             &DiscardRequest {
                 worktree: worktree.clone(),
                 tracked: Vec::new(),
@@ -5365,7 +5349,7 @@ fn discard_refuses_retargeted_linked_worktree_metadata() {
                 indirect,
             }),
         );
-        let outcome = service
+        let outcome = Index::new(&service)
             .discard(
                 &DiscardRequest {
                     worktree: linked.clone(),
@@ -5409,7 +5393,7 @@ fn discard_preserves_gits_repository_ownership_check() {
     };
     fixture.write("draft.txt", b"keep this draft");
     let service = RepositoryService::new(&fixture.git, Arc::new(DifferentOwner));
-    let result = service.discard(
+    let result = Index::new(&service).discard(
         &DiscardRequest {
             worktree: fixture.work(),
             tracked: Vec::new(),
@@ -5535,7 +5519,7 @@ fn discard_blocks_external_staging_under_the_correct_worktree_index_lock() {
             retarget: retarget_to,
         });
         let service = RepositoryService::new(&fixture.git, Arc::clone(&executor));
-        let outcome = service
+        let outcome = Index::new(&service)
             .discard(
                 &DiscardRequest {
                     worktree: worktree.clone(),
@@ -5633,7 +5617,7 @@ fn symlinked_worktree_discard_keeps_using_the_original_index_after_retargeting()
         }),
     );
 
-    let outcome = service
+    let outcome = Index::new(&service)
         .discard(
             &DiscardRequest {
                 worktree: alias.clone(),
@@ -5673,8 +5657,7 @@ fn discard_refuses_foreign_index_lock_and_releases_its_lock_after_path_refusal()
         untracked: vec![path("selected.txt")],
         confirmed: true,
     };
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .discard(&request, &CancellationToken::new())
         .unwrap();
     assert!(
@@ -5691,8 +5674,7 @@ fn discard_refuses_foreign_index_lock_and_releases_its_lock_after_path_refusal()
     fs::create_dir(fixture.work().join("directory")).unwrap();
     let mut refused = request;
     refused.untracked = vec![path("directory")];
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .discard(&refused, &CancellationToken::new())
         .unwrap();
     assert!(matches!(outcome, MutationOutcome::NotApplied { .. }));
@@ -5732,7 +5714,7 @@ fn discard_cancelled_after_classification_keeps_files_and_releases_the_index_loc
     fixture.write("second.txt", b"second untracked\n");
     let service = RepositoryService::new(&fixture.git, Arc::new(CancelAfterClassification));
     let cancellation = CancellationToken::new();
-    let outcome = service
+    let outcome = Index::new(&service)
         .discard(
             &DiscardRequest {
                 worktree: fixture.work(),
@@ -5812,7 +5794,7 @@ fn mixed_discard_retains_accounting_and_foreign_lock_evidence() {
                 intervention,
             }),
         );
-        let outcome = service
+        let outcome = Index::new(&service)
             .discard(
                 &DiscardRequest {
                     worktree: fixture.work(),
@@ -6772,8 +6754,7 @@ fn symlinked_worktree_staging_conflict_markers_needs_confirmation() {
         ],
     };
 
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .stage(&request, &CancellationToken::new())
         .expect("stage");
     assert_eq!(
@@ -6793,8 +6774,7 @@ fn symlinked_worktree_staging_conflict_markers_needs_confirmation() {
         "nothing in the refused selection was staged"
     );
 
-    let outcome = fixture
-        .service()
+    let outcome = Index::new(&fixture.service())
         .stage_with_conflict_markers(&request, &CancellationToken::new())
         .expect("stage");
     assert!(

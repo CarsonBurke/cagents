@@ -63,6 +63,7 @@ bench = false
 required-features = ["hot-reload"]
 
 [dependencies]
+cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 cagents-fixture-workspace = { path = "../cagents-fixture-workspace" }
 cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }

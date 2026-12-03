@@ -12,6 +12,7 @@ use cagents::{
     settings::{self, AppSettings, AppTheme},
     splitter::{self, Splitter},
 };
+use cagents_source_control::Index;
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
     editor::language::DocumentLanguage,
@@ -3040,7 +3041,7 @@ impl Editor {
         }
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                RepositoryService::system("git")
+                Index::new(&RepositoryService::system("git"))
                     .apply_index_patch(&request, &CancellationToken::default())
             })
             .await
@@ -3133,7 +3134,7 @@ impl Editor {
                 let service = RepositoryService::system("git");
                 let token = CancellationToken::default();
                 if stage {
-                    service.stage(
+                    Index::new(&service).stage(
                         &StageRequest {
                             worktree: root,
                             selection,
@@ -3141,7 +3142,7 @@ impl Editor {
                         &token,
                     )
                 } else {
-                    service.unstage(
+                    Index::new(&service).unstage(
                         &UnstageRequest {
                             worktree: root,
                             selection,
@@ -4319,7 +4320,7 @@ impl Application for Editor {
                         SidebarAction::ConfirmStageConflictMarkers { key, selection } => {
                             let worktree = key.canonical_path;
                             self.git_command(id, MutationKind::Stage, move |service, _| {
-                                service.stage_with_conflict_markers(
+                                Index::new(service).stage_with_conflict_markers(
                                     &StageRequest {
                                         worktree,
                                         selection,
@@ -4368,7 +4369,7 @@ impl Application for Editor {
                                     cagents::repository::selection_pathspecs(&request.tracked);
                                 paths.extend(request.untracked.iter().cloned());
                                 let result = tokio::task::spawn_blocking(move || {
-                                    RepositoryService::system("git")
+                                    Index::new(&RepositoryService::system("git"))
                                         .discard(&request, &CancellationToken::default())
                                 })
                                 .await
