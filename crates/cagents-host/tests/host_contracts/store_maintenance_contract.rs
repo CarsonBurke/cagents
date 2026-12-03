@@ -508,6 +508,7 @@ fn wait_for_reply(chat: &ClientHandle, marker: &str) {
 }
 
 fn begin_chat(chat: &ClientHandle) {
+    wait_for_chat(chat, "ready provider", |snapshot| snapshot.ready);
     chat.send(prompt("Begin the original conversation"))
         .unwrap();
     wait_for_chat(chat, "fixture approval", |snapshot| {
