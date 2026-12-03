@@ -268,9 +268,28 @@ mod acp_permission_tests {
 
     #[cfg(any(feature = "host", feature = "ui"))]
     fn save_settings(home: &std::path::Path, settings: &str) {
-        let path = crate::agent::antigravity::settings_path(home);
+        let path = crate::agent::antigravity::settings_path(None, home);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, settings).unwrap();
+    }
+
+    #[test]
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn an_account_home_replaces_the_users_for_antigravity_settings() {
+        let user = tempfile::tempdir().unwrap();
+        let account = tempfile::tempdir().unwrap();
+        save_settings(user.path(), r#"{"toolPermission":"always-proceed"}"#);
+        let account_arguments = ["--gemini_dir", account.path().to_str().unwrap()];
+        // The user's own settings are not the account's.
+        let launch = recipe_at(user.path(), &account_arguments);
+        assert!(!antigravity_configured_bypass(&launch));
+        let path = crate::agent::antigravity::settings_path(Some(account.path()), user.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        assert!(antigravity_configured_bypass(&launch));
+        // An account home that cannot be read keeps asking.
+        let relative = recipe_at(user.path(), &["--gemini_dir", "relative"]);
+        assert!(!antigravity_configured_bypass(&relative));
     }
 
     #[test]
@@ -6474,14 +6493,20 @@ pub fn antigravity_configured_bypass(recipe: &LaunchRecipe) -> bool {
     if antigravity_names_permissions(recipe) {
         return false;
     }
-    launch_variable(recipe, "HOME")
+    // An account's home, when the launch selects one, replaces the user's;
+    // one that cannot be read asks.
+    let Ok(selected) = crate::agent::antigravity::selected_home(&recipe.arguments) else {
+        return false;
+    };
+    let home = launch_variable(recipe, "HOME")
         .map(std::path::PathBuf::from)
-        .filter(|home| home.is_absolute())
-        .is_some_and(|home| {
-            crate::agent::antigravity::settings_proceed_without_asking(
-                &crate::agent::antigravity::settings_path(&home),
-            )
-        })
+        .filter(|home| home.is_absolute());
+    let Some(home) = home.as_deref().or(selected) else {
+        return false;
+    };
+    crate::agent::antigravity::settings_proceed_without_asking(
+        &crate::agent::antigravity::settings_path(selected, home),
+    )
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]

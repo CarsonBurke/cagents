@@ -259,13 +259,21 @@ pub const MODES: &[(&str, &str)] = &[
 /// and the only way its ACP server's documentation gives to skip prompts.
 pub const BYPASS_SWITCH: &str = "--dangerously-skip-permissions";
 
-/// Where Antigravity reads the settings it starts from, under `home`: the
-/// home of the user the agent runs as. Everything here that reads them asks
-/// this, so that a home chosen another way, such as an account's, changes it
-/// in one place.
+/// Where Antigravity reads the settings it starts from: under an account's
+/// own home when the launch selects one with `--gemini_dir`, which replaces
+/// `~/.gemini`, and otherwise under `home`, the home of the user the agent
+/// runs as. Everything that reads them asks this.
 #[cfg(any(feature = "ui", feature = "host", test))]
-pub fn settings_path(home: &std::path::Path) -> std::path::PathBuf {
-    home.join(CLI_DIRECTORY).join("settings.json")
+pub fn settings_path(
+    selected_home: Option<&std::path::Path>,
+    home: &std::path::Path,
+) -> std::path::PathBuf {
+    selected_home
+        .map_or_else(
+            || home.join(CLI_DIRECTORY),
+            |selected| selected.join("antigravity-cli"),
+        )
+        .join("settings.json")
 }
 
 /// Where `agy` keeps its own files, relative to the home it runs in.
@@ -619,7 +627,7 @@ mod tests {
     #[test]
     fn settings_that_are_missing_or_unreadable_ask() {
         let home = tempfile::tempdir().unwrap();
-        let path = settings_path(home.path());
+        let path = settings_path(None, home.path());
         assert!(path.ends_with(".gemini/antigravity-cli/settings.json"));
         assert!(!settings_proceed_without_asking(&path), "missing");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

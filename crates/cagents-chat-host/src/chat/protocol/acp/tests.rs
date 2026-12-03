@@ -5911,7 +5911,7 @@ fn antigravity_launch(home: &std::path::Path, arguments: &[&str]) -> Launch {
 }
 
 fn save_antigravity_settings(home: &std::path::Path, settings: &str) {
-    let path = crate::agent::antigravity::settings_path(home);
+    let path = crate::agent::antigravity::settings_path(None, home);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, settings).unwrap();
 }
@@ -5995,7 +5995,7 @@ fn an_antigravity_that_approves_everything_is_shown_in_that_mode() {
         Some("{"),
         None,
     ] {
-        let path = crate::agent::antigravity::settings_path(home.path());
+        let path = crate::agent::antigravity::settings_path(None, home.path());
         match settings {
             Some(settings) => save_antigravity_settings(home.path(), settings),
             None => std::fs::remove_file(path).unwrap(),

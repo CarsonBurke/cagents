@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn a_conversation_that_names_no_permission_follows_the_settings_of_the_home_it_runs_in() {
         let home = tempfile::tempdir().unwrap();
-        let path = crate::agent::antigravity::settings_path(home.path());
+        let path = crate::agent::antigravity::settings_path(None, home.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, r#"{"toolPermission":"always-proceed"}"#).unwrap();
         let at = |arguments: &[&str]| {
