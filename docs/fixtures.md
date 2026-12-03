@@ -1013,7 +1013,7 @@ use `mode claude limited` or `mode codex limited`. This updates the relevant
 usage windows without changing reset counts, prior claims or consume counts.
 `mode claude fable-unused` sets Fable usage to 0% and clears the Fable wall
 without changing grants, so the Fable reset has nothing to refill and is shown
-as not usable while the account reset stays available.
+as nothing to refill yet while the account reset stays available.
 Codex then fails a turn only while ordinary usage is blocked; after a fake
 reset it emits an ordinary completed assistant reply, so the native flow can
 verify that work continues. Mode changes share the service's state lock.
