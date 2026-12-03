@@ -14454,8 +14454,9 @@ fn an_application_page_closes_back_to_the_pane_it_was_opened_from() {
 
 /// A page the user left and came back to from another pane closes back to
 /// that pane, the one they were on before they came to it, even when it is
-/// along the strip out of view. Once that pane is gone the page closes to its
-/// neighbour as any pane does.
+/// along the strip out of view. Once that pane is gone the page steps further
+/// back, to the pane they were on before that one; with no such pane left it
+/// closes to its neighbour as any pane does.
 #[test]
 fn an_application_page_closes_back_to_where_the_user_last_came_from() {
     let (mut app, ids) = four_terminals();
@@ -14481,14 +14482,24 @@ fn an_application_page_closes_back_to_where_the_user_last_came_from() {
     drop(app.update(Message::CloseCard(ids[0])));
     drop(app.update(Message::CommitClose(ids[0])));
     drop(app.update(Message::FocusCard(page)));
-    let order: Vec<_> = app.workspace.order().collect();
-    let at = order.iter().position(|card| *card == page).unwrap();
-    let neighbour = order
-        .get(at + 1)
-        .or(at.checked_sub(1).map(|left| &order[left]));
     drop(app.update(Message::CloseCard(page)));
     drop(app.update(Message::CommitClose(page)));
-    assert_eq!(app.workspace.focused(), neighbour.copied());
+    assert_eq!(app.workspace.focused(), Some(ids[3]));
+
+    // From panes that have all since closed.
+    drop(app.update(Message::FocusCard(ids[1])));
+    drop(app.open_utility_card(CardKind::Accounts));
+    let page = app.utility_card(&CardKind::Accounts).unwrap();
+    for closed in [ids[1], ids[3]] {
+        drop(app.update(Message::CloseCard(closed)));
+        drop(app.update(Message::CommitClose(closed)));
+    }
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [page, ids[2]]);
+    drop(app.update(Message::RunCommand(
+        workspace_widget::GlobalShortcut::CloseFocusedCard,
+    )));
+    drop(app.update(Message::CommitClose(page)));
+    assert_eq!(app.workspace.focused(), Some(ids[2]));
 }
 
 /// With focus following the mouse, the pointer crosses other panes on its
@@ -14509,6 +14520,35 @@ fn an_application_page_closes_back_past_panes_the_pointer_crossed() {
     )));
     drop(app.update(Message::CommitClose(page)));
     assert_eq!(app.workspace.focused(), Some(ids[1]));
+}
+
+/// Settings opened from the sidebar, then Accounts opened from Settings:
+/// closing each in turn steps back through them to the pane where it began.
+/// The palette's Settings command opens it the same way.
+#[test]
+fn closing_a_chain_of_pages_steps_back_to_where_it_began() {
+    for open_settings in [
+        Message::Sidebar(SidebarAction::OpenSettings),
+        Message::RunCommand(workspace_widget::GlobalShortcut::OpenSettings),
+    ] {
+        let (mut app, ids) = four_terminals();
+        drop(app.update(Message::FocusCard(ids[1])));
+        drop(app.update(open_settings));
+        let settings = app.utility_card(&CardKind::Settings).unwrap();
+        assert_eq!(app.workspace.focused(), Some(settings));
+        drop(app.update(Message::AccountUi(account_ui::Action::OpenPane)));
+        let accounts = app.utility_card(&CardKind::Accounts).unwrap();
+        assert_eq!(app.workspace.focused(), Some(accounts));
+        for (page, back) in [(accounts, settings), (settings, ids[1])] {
+            drop(app.update(Message::RunCommand(
+                workspace_widget::GlobalShortcut::CloseFocusedCard,
+            )));
+            drop(app.update(Message::CommitClose(page)));
+            assert!(!app.card_state(page).unwrap().existence.is_open());
+            assert_eq!(app.workspace.focused(), Some(back));
+        }
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), ids);
+    }
 }
 
 fn viewport(app: &mut Cagents, event: WorkspaceViewportEvent) {

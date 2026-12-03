@@ -827,16 +827,20 @@ fn next_geometry_revision() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many panes the user chose that the workspace remembers, for
+/// [`Workspace::arrived_from`]: enough to step back through a few closes.
+const CHOSEN_PANES: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct Workspace {
     cards: Vec<WorkspaceCard>,
     card_indices: Arc<HashMap<CardId, usize>>,
     focused: Option<CardId>,
-    /// The pane the user last chose, by asking for it rather than passing
-    /// the pointer over it, and the one they had chosen before it; see
+    /// The panes the user chose, by asking for them rather than passing the
+    /// pointer over them, or by closing the pane they were on, most recent
+    /// last and each once. A closed pane leaves it. See
     /// [`Workspace::arrived_from`].
-    chosen: Option<CardId>,
-    chosen_before: Option<CardId>,
+    chosen: Vec<CardId>,
     viewport_width: f32,
     geometry: StripGeometry,
     geometry_revision: u64,
@@ -872,8 +876,7 @@ impl Workspace {
             cards: Vec::new(),
             card_indices: Arc::default(),
             focused: None,
-            chosen: None,
-            chosen_before: None,
+            chosen: Vec::new(),
             viewport_width: 0.0,
             geometry: StripGeometry::build(&[], 0.0, config),
             geometry_revision: next_geometry_revision(),
@@ -1399,6 +1402,9 @@ impl Workspace {
                 self.held_fill = None;
             }
         }
+        if !removed.is_empty() {
+            self.chosen.retain(|chosen| kept.contains(chosen));
+        }
         self.cards = cards;
         self.rebuild_card_indices();
         if let Some(target) = handoff {
@@ -1539,23 +1545,26 @@ impl Workspace {
     }
 
     fn choose(&mut self, id: CardId) {
-        if self.chosen != Some(id) {
-            self.chosen_before = self.chosen.replace(id);
+        if self.chosen.last() == Some(&id) {
+            return;
         }
+        self.chosen.retain(|chosen| *chosen != id);
+        if self.chosen.len() == CHOSEN_PANES {
+            self.chosen.remove(0);
+        }
+        self.chosen.push(id);
     }
 
     /// Where the user was before they came to `id`, while `id` has the
-    /// keyboard: the pane they chose before it, or the pane they chose last
-    /// when the pointer only rests on `id`.
+    /// keyboard: the pane they chose most recently before it that is still
+    /// shown, or the one they chose last when the pointer only rests on `id`.
     pub fn arrived_from(&self, id: CardId) -> Option<CardId> {
         if self.focused != Some(id) {
             return None;
         }
-        if self.chosen == Some(id) {
-            self.chosen_before
-        } else {
-            self.chosen
-        }
+        self.chosen.iter().rev().copied().find(|chosen| {
+            *chosen != id && self.index_of(*chosen).is_some() && !self.is_hidden(*chosen)
+        })
     }
 
     pub fn request_close(&mut self, id: CardId) -> Result<FocusHandoff, WorkspaceError> {
@@ -1625,6 +1634,7 @@ impl Workspace {
         self.pending_close = None;
         self.hidden.remove(&id);
         self.visibility.remove(&id);
+        self.chosen.retain(|chosen| *chosen != id);
         if self.pending_widget_focus == Some(id) {
             self.pending_widget_focus = None;
         }
@@ -1647,6 +1657,11 @@ impl Workspace {
             };
             if !matches!(pending.handoff.target, FocusTarget::Card(_)) {
                 self.pending_widget_focus = self.focused;
+            }
+            // Closing the pane they were on puts the user on the next one,
+            // as much their choice as asking for it.
+            if let Some(next) = self.focused {
+                self.choose(next);
             }
         }
         if self.cards.is_empty() {
@@ -5138,6 +5153,37 @@ mod tests {
         // A pane the pointer rests on came from the pane last chosen.
         workspace.focus_without_scrolling(ids[2]).unwrap();
         assert_eq!(workspace.arrived_from(ids[2]), Some(added));
+        workspace.check_invariants().unwrap();
+    }
+
+    /// Closing a page opened from a page opened from a pane steps back
+    /// through them: each close returns to the one before.
+    #[test]
+    fn closing_a_chain_of_panes_steps_back_through_them() {
+        let mut workspace = workspace_with_widths(&[CardWidth::Fixed(300.0); 3], 1600.0);
+        let ids: Vec<_> = workspace.order().collect();
+        workspace.focus(ids[0]).unwrap();
+        let open = |workspace: &mut Workspace, index| {
+            let id = CardId::new();
+            workspace
+                .add_card(
+                    WorkspaceCard::new(id, "Page", CardWidth::Fixed(300.0)).unwrap(),
+                    index,
+                    true,
+                )
+                .unwrap();
+            id
+        };
+        let settings = open(&mut workspace, 1);
+        let accounts = open(&mut workspace, 2);
+        for (closing, back) in [(accounts, settings), (settings, ids[0])] {
+            let from = workspace.arrived_from(closing);
+            assert_eq!(from, Some(back));
+            let handoff = workspace.request_close_returning_to(closing, from).unwrap();
+            assert_eq!(handoff.target, FocusTarget::Card(back));
+            workspace.commit_close(closing).unwrap();
+            assert_eq!(workspace.focused(), Some(back));
+        }
         workspace.check_invariants().unwrap();
     }
 

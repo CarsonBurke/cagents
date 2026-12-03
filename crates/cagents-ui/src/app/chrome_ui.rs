@@ -111,8 +111,8 @@ mod tests {
     }
 
     /// An application page's tab menu closes it like any pane, and offers
-    /// nothing that has no meaning for a page: no copy of it, no folder path
-    /// and no place in Projects (#5551).
+    /// nothing that has no meaning for a page: no copy of it, no folder path,
+    /// no place in Projects and no channel to move it to (#5551).
     #[test]
     fn an_application_pages_tab_menu_offers_only_what_applies_to_it() {
         let mut app = crate::app::tests::context_inspector_test_app(true);
@@ -127,9 +127,9 @@ mod tests {
             drop(app.open_utility_card(kind.clone()));
             let page = app.utility_card(&kind).unwrap();
             let labels = pane_menu_labels(&app, page);
-            for absent in ["Clone pane", "Copy path", "Reveal in Projects"] {
+            for absent in ["Clone pane", "Copy path", "Reveal in Projects", "Move to"] {
                 assert!(
-                    !labels.iter().any(|label| label == absent),
+                    !labels.iter().any(|label| label.starts_with(absent)),
                     "{kind:?} offers {absent}: {labels:?}"
                 );
             }
