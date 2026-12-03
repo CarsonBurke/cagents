@@ -1576,37 +1576,48 @@ fn labelled(
         copies: Vec::new(),
         tips: Vec::new(),
     };
-    // Where a second naming of `key` straight after `at` ends.
-    let echoed = |at: usize, key: &crate::github_identity::PullRequestKey| {
+    // Where a second naming of `key`, styled as the label ending at `at`,
+    // ends when it is in brackets straight after.
+    let echoed = |at: usize, key: &crate::github_identity::PullRequestKey, style: Attributes| {
         let run_at = |at: usize| {
             let index = runs.partition_point(|run| run.end <= at);
             let start = index.checked_sub(1).map_or(0, |before| runs[before].end);
             runs.get(index).map(|run| (start, run))
         };
+        // The brackets are the sentence's own plain text.
+        let apart = |from: usize, to: usize| {
+            run_at(from)
+                .is_some_and(|(_, run)| plain(run) && run.attributes == style && run.end >= to)
+        };
         let target = |target: usize| {
             let target = at + target;
             let (start, run) = run_at(target)?;
-            if plain(run) {
-                let (range, reference) = pull_request_links::references(&text, start..run.end)
-                    .find(|(range, _)| range.start == target)?;
-                let (other, _) = labels.resolve(&reference, scope)?;
-                return pull_request_links::same(key, &other).then_some(range.len());
+            if run.attributes != style {
+                return None;
             }
-            let destination = run.link.as_deref()?;
-            let other = pull_request_links::pull_request(destination)?;
-            let shown = &text[start..run.end];
-            (start == target
-                && !run.attributes.code
-                && pull_request_links::same(key, &other)
-                && shown.trim_end_matches('/') == destination.trim_end_matches('/'))
-            .then_some(shown.len())
+            let (other, length) = if plain(run) {
+                // The first reference from here is this one or none is: the
+                // rest of a long run is not read again for each reference.
+                let (range, reference) =
+                    pull_request_links::references(&text, target..run.end).next()?;
+                if range.start != target {
+                    return None;
+                }
+                (labels.resolve(&reference, scope)?.0, range.len())
+            } else {
+                let destination = run.link.as_deref()?;
+                let shown = &text[start..run.end];
+                if start != target
+                    || shown.trim_end_matches('/') != destination.trim_end_matches('/')
+                {
+                    return None;
+                }
+                (pull_request_links::pull_request(destination)?, shown.len())
+            };
+            pull_request_links::same(key, &other).then_some(length)
         };
-        let (named, length) = pull_request_links::echo(&text[at..], target)?;
-        // What sets it apart is the sentence's own plain text.
-        let apart = |from: usize, to: usize| {
-            from == to || run_at(from).is_some_and(|(_, run)| plain(run) && run.end >= to)
-        };
-        (apart(at, at + named.start) && apart(at + named.end, at + length)).then_some(at + length)
+        let (target, end) = pull_request_links::echo(&text[at..], &[' '], target)?;
+        (apart(at, at + target) && apart(at + end - 1, at + end)).then_some(at + end)
     };
     let mut start = 0;
     let mut index = 0;
@@ -1629,7 +1640,7 @@ fn labelled(
                 if from < range.start {
                     shown.push(&text[from..range.start], run);
                 }
-                let end = echoed(range.end, &key).unwrap_or(range.end);
+                let end = echoed(range.end, &key, run.attributes).unwrap_or(range.end);
                 let copy = Uri::from(&text[range.start..end]);
                 let label = labels.reference_label(&key, &text[end..]);
                 shown.label(&label, address, run.attributes, copy);
@@ -1664,7 +1675,7 @@ fn labelled(
         let destination = run.link.clone().expect("a pull request link");
         let label = labels.label(&key);
         if text[start..end].trim_end_matches('/') == destination.trim_end_matches('/') {
-            let copy = match echoed(end, &key) {
+            let copy = match echoed(end, &key, run.attributes) {
                 Some(echo) => {
                     let copy = format!("{destination}{}", &text[end..echo]);
                     end = echo;

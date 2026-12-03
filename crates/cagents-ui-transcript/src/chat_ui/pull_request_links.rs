@@ -1079,49 +1079,26 @@ pub(crate) fn same(key: &PullRequestKey, other: &PullRequestKey) -> bool {
 }
 
 /// Where `following`, the text straight after a pull request's label, names
-/// it again: the range naming it, and where the whole aside ends. `(…)`,
-/// `[…]`, `: …`, `— …` and `…` after a space all do. `named` is given where a
-/// naming would start and answers its length, when one does.
+/// it again in brackets, as in `#20 (https://…/pull/20)`: where that name
+/// starts and where the closing bracket ends. `space` is what may part the two.
+/// `named` is given where a name
+/// would start and answers its length, when one does.
 ///
 /// The author wrote both so that either would work as a link; as two labels
-/// they read as the same title twice.
+/// they read as the same title twice. Only brackets on the same line say so:
+/// after a colon or a space, the address can be what the sentence is about.
 pub(crate) fn echo(
     following: &str,
+    space: &[char],
     named: impl Fn(usize) -> Option<usize>,
-) -> Option<(Range<usize>, usize)> {
-    let blank = |at: usize| {
-        let rest = &following[at..];
-        at + rest.len() - rest.trim_start().len()
-    };
-    let mut at = blank(0);
-    let close = match following[at..].chars().next()? {
-        '(' => Some(')'),
-        '[' => Some(']'),
-        mark @ (':' | '-' | '–' | '—') => {
-            at = blank(at + mark.len_utf8());
-            None
-        }
-        _ => None,
-    };
-    if close.is_some() {
-        at += 1;
-    }
-    // Words run together are one token, not a label and its echo.
-    if at == 0 {
-        return None;
-    }
-    let target = at..at + named(at)?;
-    match close {
-        Some(close) if following[target.end..].starts_with(close) => {
-            let end = target.end + 1;
-            Some((target, end))
-        }
-        Some(_) => None,
-        None => {
-            let end = target.end;
-            Some((target, end))
-        }
-    }
+) -> Option<(usize, usize)> {
+    let at = following.len() - following.strip_prefix(space).unwrap_or(following).len();
+    following[at..].strip_prefix('(')?;
+    let target = at + 1;
+    let end = target + named(target)?;
+    following[end..]
+        .starts_with(')')
+        .then_some((target, end + 1))
 }
 
 /// [`echo`] over markdown source, as Find reads it: where `key` named again
@@ -1134,7 +1111,8 @@ fn source_echo(
     scope: &Scope,
 ) -> Option<usize> {
     let following = &text[at..];
-    let (_, length) = echo(following, |target| {
+    // A line wrapped in the source is shown as a space.
+    let (_, length) = echo(following, &[' ', '\n'], |target| {
         let rest = &following[target..];
         let bare = rest.strip_prefix('<').unwrap_or(rest);
         if bare.starts_with("https://") {
@@ -2923,10 +2901,8 @@ mod tests {
         let label = fixture().label(&key(OPEN)).text;
         for (before, twice, after) in [
             ("I opened PR ", format!("#20 ({OPEN})"), " for review."),
-            ("", format!("#20: {OPEN}"), ""),
-            ("See ", format!("#20 — {OPEN}"), ", landed."),
             ("See ", format!("{OPEN} (#20)"), "."),
-            ("See ", format!("acme/widgets#20 [{OPEN}]"), "."),
+            ("See ", format!("acme/widgets#20 ({OPEN})"), "."),
         ] {
             let source = format!("{before}{twice}{after}");
             let text = paragraph(&source);
@@ -2948,11 +2924,36 @@ mod tests {
             format!("#20 (see {OPEN})"),
             format!("#20 ({OPEN} and more)"),
             format!("#20, and {OPEN}"),
+            // So are other punctuation, lines and styles.
+            format!("#20: {OPEN}"),
+            format!("#20 {OPEN}"),
+            format!("#20  \n({OPEN})"),
+            format!("~~#20~~ ({OPEN})"),
+            format!("**#20** ({OPEN})"),
         ] {
             let text = paragraph(&source);
             assert_eq!(text.inlines().unwrap().glyphs.len(), 2, "{source}");
-            assert_eq!(copied(&text, 0..text.plain().len()), source);
+            // Copying leaves out markup that is not shown.
+            let written = source
+                .replace("  \n", "\n")
+                .replace("~~", "")
+                .replace("**", "");
+            assert_eq!(copied(&text, 0..text.plain().len()), written);
         }
+    }
+
+    #[test]
+    fn a_pull_request_named_again_past_a_wrapped_line_reads_once() {
+        let source = format!("See #20\n({OPEN}).");
+        let label = fixture().label(&key(OPEN)).text;
+        assert_eq!(
+            &*paragraph(&source).plain(),
+            format!("See {GLYPH_SPACE}{label}.")
+        );
+        assert_eq!(
+            rendition(&source, &fixture()),
+            Some(format!("See {label}."))
+        );
     }
 
     #[test]
