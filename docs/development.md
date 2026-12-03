@@ -907,7 +907,10 @@ more tokens than they have, each gets an equal share; a build alone in
 wanting more gets everything the others leave. When a build ends, cancelled
 or killed included, every token taken for it returns to the pool. If
 `build-host` itself is killed outright, another build gives back what it had
-taken, from the record each keeps under `builds/`. No service runs the pool:
+taken, from the record each keeps under `builds/`. The sweep also replenishes
+a persistent shortage in the pool after checking every live record under the
+join lock. A pool started by an older gate gets this accounting after its last
+holder exits and a new build initializes the pool. No service runs the pool:
 the first build to find nobody using it fills it. A build that another
 `build-host` started, such as Cargo under `cargo-gate exec`, runs in that
 build's scope with its tokens.
@@ -1023,8 +1026,14 @@ the one main is held to. Its logs hold Cargo's rendered diagnostics, and
 compiled, the issue shows those rather than the log's tail.
 
 Once the newest checked commit compiles, the sentinel starts its release
-prebuild and runs every lane's tests on that commit in the ordinary test
-profile on the sentinel's warm build directory:
+prebuild. The watcher starts another automatic test run at least an hour
+after its last reported run finished. During that hour it still checks the
+newest tips, reports failures, and bisects breakages. When the window opens,
+it uses the newest checked commit. A release can request an exact commit's
+tests without waiting for the window.
+
+Each pass runs every lane's tests in the ordinary test profile on the
+sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
 the shared library with `host` and the daemon, the shared library and application with `ui`,
 the application, UI kit and Settings with the integrated browser

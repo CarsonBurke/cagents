@@ -1,14 +1,42 @@
-use super::*;
-use crate::process::{
-    CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
+//! Inspect and snapshot a worktree before the daemon removes it.
+
+use crate::{
+    process::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
+    },
+    worktree_content::{Blocker, IgnoredEntry, Inspection, Operation, Request, Snapshot, Verdict},
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+#[cfg(test)]
+mod tests;
+
+/// Where snapshots live. Shared by every worktree, unlike `refs/worktree/`.
+pub(super) const SNAPSHOT_REFS: &str = "refs/cagents/snapshots/";
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ContentError {
+    #[error("{0} is not a canonical absolute path")]
+    Path(PathBuf),
+    #[error("{0} is not the top level of a worktree")]
+    NotTopLevel(PathBuf),
+    #[error("{0}")]
+    Git(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("removal is refused: {0}")]
+    Blocked(Blocker),
+    #[error("the worktree changed since it was inspected")]
+    Changed,
+    #[error("the inspection was cancelled")]
+    Cancelled,
+}
 
 /// `merge-tree --merge-base` arrived in 2.40.
 const MINIMUM_GIT: (u32, u32) = (2, 40);
@@ -63,7 +91,7 @@ const IDENTITY: [(&str, &str); 4] = [
 /// Judges what removing the worktree at `request.path` would lose. Writes no
 /// object, ref or index of the repository. A clean filter such as Git LFS
 /// may still fill its own cache while `add` runs.
-pub fn inspect(
+pub(super) fn inspect(
     request: &Request,
     cancellation: &CancellationToken,
 ) -> Result<Inspection, ContentError> {
@@ -72,7 +100,7 @@ pub fn inspect(
 
 /// Stores the worktree's uncommitted content as a [`Snapshot`], provided it
 /// still matches the inspection that issued `token`.
-pub fn snapshot(
+pub(super) fn snapshot(
     request: &Request,
     token: &str,
     cancellation: &CancellationToken,

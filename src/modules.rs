@@ -143,7 +143,6 @@ pub mod unified_diff;
 pub mod update;
 pub mod upgrade;
 pub mod work;
-pub mod worktree_branch;
 pub mod worktree_cleanup;
 pub mod worktree_content;
 #[cfg(any(feature = "ui", feature = "host"))]
