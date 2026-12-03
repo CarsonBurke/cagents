@@ -14,7 +14,7 @@ use cagents::{
     terminal_ipc::{
         CANDIDATE_LINE_PROTOCOL, ClientEnvelope, ClientRequest, PROTOCOL_VERSION,
         ProtocolErrorCode, SHUTDOWN_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
-        ShutdownOperation, decoding_from, read_frame, write_frame,
+        ShutdownOperation, decoding_from, multiplex::negotiation, read_frame, write_frame,
     },
 };
 use std::{
@@ -426,6 +426,40 @@ fn a_candidate_line_cli_is_answered_in_its_own_protocol() {
     let unserved = RawClient::connect(&socket, CANDIDATE_LINE_PROTOCOL - 1).refused_handshake();
     assert_eq!(unserved.version, PROTOCOL_VERSION);
     unsupported_version(&unserved.message);
+
+    let mut attempts = 0;
+    let selected = negotiation::connect(
+        PROTOCOL_VERSION + 1,
+        PROTOCOL_VERSION,
+        current.proof.as_ref().unwrap(),
+        Instant::now() + Duration::from_secs(10),
+        |deadline| {
+            attempts += 1;
+            cagents::control::connect_control_socket(
+                &socket,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(selected.protocol, PROTOCOL_VERSION);
+    let mut fallback = RawClient {
+        stream: selected.stream,
+        protocol: selected.protocol,
+        next_request_id: selected.next_request_id,
+        proof: Some(selected.proof),
+    };
+    fallback
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    assert!(matches!(
+        fallback.request(ClientRequest::ChatList),
+        ServerMessage::Response {
+            response: ServerResponse::ChatListed { .. }
+        }
+    ));
 
     // The current client was undisturbed throughout.
     assert!(matches!(
