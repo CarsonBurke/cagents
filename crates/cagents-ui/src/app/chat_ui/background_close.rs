@@ -17,9 +17,12 @@ use crate::model::StoppingChat;
 use crate::persistence::SavedConversation;
 use crate::{
     control::{ControlClient, ControlError},
-    terminal::ipc::ChatCloseOutcome,
+    terminal::{ReadyDaemon, connect_ready_daemon, ipc::ChatCloseOutcome},
 };
 use uuid::Uuid;
+
+#[cfg(test)]
+mod receipt_connection_tests;
 
 /// A conversation stopping in the background after its pane closed.
 #[derive(Debug)]
@@ -29,6 +32,7 @@ pub(in crate::app) struct Closing {
     /// The conversation as its pane closed.
     session: chat::Session,
     receipt: Option<Uuid>,
+    reader: ReceiptReader,
     pub(super) awaiting_acceptance: bool,
     /// Panes that hold it again while it stops: reopens of it, and the
     /// closed pane itself when a shared view kept it. Each waits in its
@@ -64,6 +68,34 @@ pub(super) struct HeldBackgroundReopen {
 enum BackgroundReopen {
     Receipt(BackgroundCloseReceipt),
     SavedRefusal(chat::Session),
+}
+
+impl Closing {
+    fn read_receipt(
+        &self,
+        target: Target,
+        receipt: Uuid,
+        ensure_ready: bool,
+        delay: Duration,
+    ) -> Task<Message> {
+        let reader = self.reader.clone();
+        cosmic::task::future(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let outcome = close_observer(move || {
+                let daemon = if ensure_ready {
+                    drop(reader.take());
+                    connect_ready_daemon().map_err(|error| error.to_string())?
+                } else {
+                    reader.connect_existing(crate::terminal::ipc::daemon_socket_path())?
+                };
+                reader.read(daemon, receipt)
+            })
+            .await;
+            Message::ChatUi(Action::ChatCloseOutcome(target, receipt, outcome))
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +198,7 @@ impl Cagents {
                 card,
                 session: session.clone(),
                 receipt: Some(receipt),
+                reader: ReceiptReader::default(),
                 awaiting_acceptance: true,
                 reopens: Vec::new(),
             },
@@ -359,6 +392,7 @@ impl Cagents {
                     card: stopping.card,
                     session: stopping.session.clone(),
                     receipt,
+                    reader: ReceiptReader::default(),
                     awaiting_acceptance: submit,
                     reopens,
                 },
@@ -367,7 +401,12 @@ impl Cagents {
                 Some(receipt) if submit => {
                     self.hand_off_close(target, receipt, stopping.session, true)
                 }
-                Some(receipt) => read_close(target, receipt, true, Duration::ZERO),
+                Some(receipt) => self.chat_ui.background_closes[&target].read_receipt(
+                    target,
+                    receipt,
+                    true,
+                    Duration::ZERO,
+                ),
                 None => self.background_close_finished(target, Ok(())),
             });
         }
@@ -426,7 +465,7 @@ impl Cagents {
         if self.exit.is_some() {
             return self.finish_close_handoffs_for_exit();
         }
-        read_close(target, receipt, false, Duration::ZERO)
+        closing.read_receipt(target, receipt, false, Duration::ZERO)
     }
 
     fn finish_close_handoffs_for_exit(&mut self) -> Task<Message> {
@@ -442,14 +481,14 @@ impl Cagents {
         receipt: Uuid,
         outcome: Result<ChatCloseOutcome, String>,
     ) -> Task<Message> {
-        if !self
+        let Some(closing) = self
             .chat_ui
             .background_closes
             .get(&target)
-            .is_some_and(|closing| closing.receipt == Some(receipt))
-        {
+            .filter(|closing| closing.receipt == Some(receipt))
+        else {
             return Task::none();
-        }
+        };
 
         let result = match outcome {
             Ok(ChatCloseOutcome::Finished(result)) => result,
@@ -461,15 +500,16 @@ impl Cagents {
             }
             Ok(ChatCloseOutcome::Pending) => {
                 return if self.exit.is_none() {
-                    read_close(target, receipt, false, Duration::ZERO)
+                    closing.read_receipt(target, receipt, false, Duration::ZERO)
                 } else {
+                    drop(closing.reader.take());
                     Task::none()
                 };
             }
             Err(error) => {
                 tracing::warn!(%error, "could not read the outcome of a closed chat");
                 return if self.exit.is_none() {
-                    read_close(target, receipt, true, Duration::from_secs(5))
+                    closing.read_receipt(target, receipt, true, Duration::from_secs(5))
                 } else {
                     Task::none()
                 };
@@ -521,7 +561,10 @@ impl Cagents {
                     return Ok((Vec::new(), false));
                 }
                 let count = releasable.len();
-                let mut client = connect_close_daemon(false)?;
+                let socket = crate::terminal::ipc::daemon_socket_path()
+                    .map_err(|error| error.to_string())?;
+                let mut client =
+                    ControlClient::connect(&socket).map_err(|error| error.to_string())?;
                 let mut acknowledged = Vec::new();
                 for receipt in releasable {
                     match client.acknowledge_chat_close(receipt) {
@@ -1664,27 +1707,38 @@ impl Cagents {
     }
 }
 
-fn connect_close_daemon(ensure_ready: bool) -> Result<ControlClient, String> {
-    if ensure_ready {
-        crate::terminal::ensure_daemon_ready().map_err(|error| error.to_string())?;
-    }
-    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-    ControlClient::connect(&socket).map_err(|error| error.to_string())
-}
+/// One close receipt's reader. A pending answer permits another read on its
+/// connection if the window still wants the outcome from the same endpoint.
+#[derive(Debug, Clone, Default)]
+struct ReceiptReader(Arc<Mutex<Option<ReadyDaemon>>>);
 
-fn read_close(target: Target, receipt: Uuid, ensure_ready: bool, delay: Duration) -> Task<Message> {
-    cosmic::task::future(async move {
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+impl ReceiptReader {
+    fn take(&self) -> Option<ReadyDaemon> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    fn connect_existing(&self, socket: std::io::Result<PathBuf>) -> Result<ReadyDaemon, String> {
+        let kept = self.take();
+        let socket = socket.map_err(|error| error.to_string())?;
+        if let Some(daemon) =
+            kept.filter(|daemon| daemon.socket == socket && daemon.client.is_quiet())
+        {
+            return Ok(daemon);
         }
-        let outcome = close_observer(move || {
-            connect_close_daemon(ensure_ready)?
-                .read_chat_close(receipt)
-                .map_err(|error| error.reason())
-        })
-        .await;
-        Message::ChatUi(Action::ChatCloseOutcome(target, receipt, outcome))
-    })
+        let client = ControlClient::connect(&socket).map_err(|error| error.to_string())?;
+        Ok(ReadyDaemon { socket, client })
+    }
+
+    fn read(&self, mut daemon: ReadyDaemon, receipt: Uuid) -> Result<ChatCloseOutcome, String> {
+        let outcome = daemon
+            .client
+            .read_chat_close(receipt)
+            .map_err(ControlError::reason)?;
+        if matches!(outcome, ChatCloseOutcome::Pending) {
+            *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(daemon);
+        }
+        Ok(outcome)
+    }
 }
 
 /// A pending read or flush must never keep the window's async runtime alive.
