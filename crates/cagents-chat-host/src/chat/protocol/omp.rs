@@ -1,5 +1,5 @@
 use super::{Adapter, EmbeddedFrame, ProcessSpec, Step};
-use crate::agent_execution::CompactionOutcome;
+use crate::agent_execution::{CompactionOutcome, MAX_DIAGNOSTIC_BYTES};
 use crate::chat::activity::{ActivityStamp, ParentActivity};
 use crate::chat::{
     self, Answer, ChangeKind, Choice, Command, CommandAction, Event, Field, FileChange, Item,
@@ -1148,7 +1148,7 @@ impl Adapter for Omp {
             }
         };
         let mut step = Step::default();
-        let execution_scope = self
+        let mut execution_scope = self
             .execution
             .as_ref()
             .filter(|execution| execution.observing && !execution.settled)
@@ -1240,16 +1240,30 @@ impl Adapter for Omp {
                         message: error.into(),
                         fatal,
                     });
-                    // A refused prompt started no turn, so the conversation is
-                    // idle again rather than waiting for one.
-                    if command == "prompt" && !self.activity.is_busy() {
-                        step.events.push(self.activity_status());
+                    if command == "prompt" {
+                        // Only the exact refused prompt's error belongs to its
+                        // run. A refusal can arrive before any stream scope.
+                        let request = text(&frame, "id");
+                        if let Some(execution) = self
+                            .execution
+                            .as_ref()
+                            .filter(|execution| execution.request == request)
+                            && has_diagnostic(error)
+                        {
+                            step.events.push(Event::Execution {
+                                run: execution.run,
+                                event: crate::agent_execution::ProviderEvent::Scope,
+                            });
+                        }
+                        if !self.activity.is_busy() {
+                            step.events.push(self.activity_status());
+                        }
+                        self.finish_execution(
+                            request,
+                            crate::notifications::Kind::Failed,
+                            &mut step,
+                        );
                     }
-                    self.finish_execution(
-                        text(&frame, "id"),
-                        crate::notifications::Kind::Failed,
-                        &mut step,
-                    );
                     return Ok(step);
                 }
                 let data = &frame["data"];
@@ -1870,6 +1884,16 @@ impl Adapter for Omp {
                                 event: ProviderEvent::Scope,
                             });
                         }
+                    } else if outcome == Kind::Failed && !execution.observing {
+                        // Before any observed start, the exact receipt supplies
+                        // the reason for this run rather than the live turn error.
+                        if let Some(message) = reason {
+                            execution_scope = has_diagnostic(message).then_some(execution.run);
+                            step.events.push(Event::Error {
+                                message: message.into(),
+                                fatal: false,
+                            });
+                        }
                     } else {
                         self.turn_error.report(outcome, reason, &mut step);
                     }
@@ -1897,6 +1921,13 @@ impl Adapter for Omp {
         Ok(step)
     }
 }
+
+fn has_diagnostic(reason: &str) -> bool {
+    !reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)]
+        .trim()
+        .is_empty()
+}
+
 fn terminal_run_usage(before: &chat::Usage, messages: &Value) -> Option<chat::Usage> {
     let mut usage = before.clone();
     let mut observed = false;
@@ -2327,6 +2358,10 @@ fn answer_value(answers: &[Answer]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        agent_execution::{ResultSummary, State},
+        model::RunId,
+    };
 
     #[test]
     fn managed_mapping_limit_refuses_before_any_sentinel_path_lookup_or_payload_read() {
@@ -4036,12 +4071,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn late_prompt_failure_reaches_the_frozen_run_without_changing_the_newer_turn() {
+    fn replay_managed_frames(
+        adapter: &mut Omp,
+        prompt: Step,
+        frames: impl IntoIterator<Item = Value>,
+    ) -> (chat::Snapshot, Vec<(RunId, State, ResultSummary)>) {
         use crate::{
-            agent_execution::{State, Update as RunUpdate},
+            agent_execution::Update as RunUpdate,
             chat::runtime::{Handle, Update, preflight},
-            model::{LaunchRecipe, RunId},
+            model::LaunchRecipe,
         };
 
         struct Replay(VecDeque<Step>);
@@ -4072,45 +4110,6 @@ mod tests {
             }
         }
 
-        let mut adapter = Omp {
-            ready: true,
-            started: true,
-            ..Omp::default()
-        };
-        let run = RunId::new();
-        let prompt = adapter
-            .command_for_run(
-                run,
-                Command::Prompt {
-                    text: "Check the old work".into(),
-                    attachments: vec![],
-                    mode: PromptMode::Send,
-                },
-            )
-            .unwrap();
-        let request = prompt.writes[0]["id"].clone();
-        let old_message = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
-            "content":[{"type":"text","text":"Old answer."}],"usage":{"input":11,"output":3}});
-        let newer_message = json!({"role":"assistant","timestamp":2,"stopReason":"stop",
-            "content":[{"type":"text","text":"Newer answer."}],"usage":{"input":97,"output":61}});
-        let reason = format!(
-            "Cost cap reached at the next model request. {}",
-            "雪".repeat(6000)
-        );
-        let receipt = json!({"type":"prompt_result","id":request,"status":"error",
-            "agentInvoked":true,"error":{"code":"cost_cap","message":reason}});
-        let frames = [
-            json!({"type":"response","id":request,"command":"prompt","success":true}),
-            json!({"type":"agent_start"}),
-            json!({"type":"message_end","message":old_message}),
-            json!({"type":"agent_end","isTerminal":true,"messages":[old_message]}),
-            json!({"type":"agent_start"}),
-            json!({"type":"message_end","message":newer_message}),
-            json!({"type":"prompt_result","id":"different","status":"error",
-                "error":{"message":"Foreign failure"}}),
-            receipt.clone(),
-            receipt,
-        ];
         let mut steps = VecDeque::from([prompt]);
         steps.extend(
             frames
@@ -4156,7 +4155,51 @@ mod tests {
         let snapshot = handle.snapshot(None).unwrap();
         handle.close().unwrap();
 
-        let updates: Vec<_> = receive.try_iter().collect();
+        (snapshot, receive.try_iter().collect())
+    }
+
+    #[test]
+    fn late_prompt_failure_reaches_the_frozen_run_without_changing_the_newer_turn() {
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            ..Omp::default()
+        };
+        let run = RunId::new();
+        let prompt = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Check the old work".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let request = prompt.writes[0]["id"].clone();
+        let old_message = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
+            "content":[{"type":"text","text":"Old answer."}],"usage":{"input":11,"output":3}});
+        let newer_message = json!({"role":"assistant","timestamp":2,"stopReason":"stop",
+            "content":[{"type":"text","text":"Newer answer."}],"usage":{"input":97,"output":61}});
+        let reason = format!(
+            "Cost cap reached at the next model request. {}",
+            "雪".repeat(6000)
+        );
+        let receipt = json!({"type":"prompt_result","id":request,"status":"error",
+            "agentInvoked":true,"error":{"code":"cost_cap","message":reason}});
+        let frames = [
+            json!({"type":"response","id":request,"command":"prompt","success":true}),
+            json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":old_message}),
+            json!({"type":"agent_end","isTerminal":true,"messages":[old_message]}),
+            json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":newer_message}),
+            json!({"type":"prompt_result","id":"different","status":"error",
+                "error":{"message":"Foreign failure"}}),
+            receipt.clone(),
+            receipt,
+        ];
+        let (snapshot, updates) = replay_managed_frames(&mut adapter, prompt, frames);
         let [(finished_run, state, result)] = updates.as_slice() else {
             panic!("expected one finished run, got {updates:?}");
         };
@@ -4175,6 +4218,60 @@ mod tests {
         assert!(snapshot.items.iter().any(|item| matches!(&item.content,
             ItemContent::Text { text, .. } if text == "Newer answer."
         )));
+    }
+
+    #[test]
+    fn prompt_failures_before_agent_start_keep_the_exact_bounded_reason() {
+        for from_receipt in [false, true] {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                ..Omp::default()
+            };
+            let run = RunId::new();
+            let prompt = adapter
+                .command_for_run(
+                    run,
+                    Command::Prompt {
+                        text: "Check the release checklist".into(),
+                        attachments: vec![],
+                        mode: PromptMode::Send,
+                    },
+                )
+                .unwrap();
+            let request = prompt.writes[0]["id"].clone();
+            let reason = format!("Prompt could not start. {}", "雪".repeat(6000));
+            let mut frames = vec![
+                json!({"type":"response","id":"different","command":"prompt","success":false,
+                    "error":"Unrelated command failure"}),
+                json!({"type":"prompt_result","id":"different","status":"error","agentInvoked":true,
+                    "sessionSettled":true,"error":{"message":"Unrelated receipt failure"}}),
+            ];
+            let failure = if from_receipt {
+                frames.push(
+                    json!({"type":"response","id":request,"command":"prompt","success":true}),
+                );
+                json!({"type":"prompt_result","id":request,"status":"error","agentInvoked":true,
+                    "sessionSettled":true,"error":{"code":"cost_cap","message":reason,"retryable":false}})
+            } else {
+                json!({"type":"response","id":request,"command":"prompt","success":false,"error":reason})
+            };
+            frames.extend([failure.clone(), failure]);
+            let (snapshot, updates) = replay_managed_frames(&mut adapter, prompt, frames);
+            let [(finished_run, state, result)] = updates.as_slice() else {
+                panic!("expected one finished run, got {updates:?}");
+            };
+            assert_eq!(*finished_run, run);
+            assert_eq!(*state, State::Failed);
+            assert!(result.text.is_empty());
+            assert_eq!(result.usage, chat::Usage::default());
+            assert_eq!(
+                result.diagnostic.as_deref(),
+                Some(&reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)])
+            );
+            assert_eq!(snapshot.error.as_deref(), Some(reason.as_str()));
+            assert!(!snapshot.parent_turn_active);
+        }
     }
 
     #[test]
