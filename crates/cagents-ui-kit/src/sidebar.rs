@@ -3600,6 +3600,12 @@ struct AttentionProjection {
     folders: BTreeSet<ProjectId>,
     projects: BTreeMap<ProjectId, AttentionSummary>,
     worktrees: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
+    /// Each channel's part of its project's attention: the conversations in
+    /// it that [`Self::projects`] counts for that project, with what each
+    /// counts. A conversation whose cards are also open in another project
+    /// counts for neither, yet still shows on the channel's row; one open in
+    /// two of the project's channels shows on both, yet counts once.
+    channels: BTreeMap<ChannelId, Vec<(attention_inputs::Conversation, AttentionSummary)>>,
 }
 impl PartialEq for AttentionProjection {
     fn eq(&self, other: &Self) -> bool {
@@ -3611,6 +3617,7 @@ impl PartialEq for AttentionProjection {
             && self.folders == other.folders
             && self.projects == other.projects
             && self.worktrees == other.worktrees
+            && self.channels == other.channels
     }
 }
 impl Eq for AttentionProjection {}
@@ -4696,6 +4703,36 @@ impl SidebarState {
             .unwrap_or_default()
     }
 
+    /// How much of their project's attention the rows of `channels` speak
+    /// for: what [`Self::project_attention`] counts of the conversations in
+    /// them, each once however many of them show it. Before attention has
+    /// been folded, all of the channels' own.
+    fn channels_share_of_project<'a>(
+        &self,
+        channels: impl Iterator<Item = &'a SidebarChannel>,
+    ) -> AttentionSummary {
+        let mut share = AttentionSummary::default();
+        match self
+            .attention_projection
+            .as_ref()
+            .filter(|projection| !projection.dirty)
+        {
+            Some(projection) => {
+                let mut counted = BTreeSet::new();
+                for (conversation, summary) in channels
+                    .filter_map(|channel| projection.channels.get(&channel.id))
+                    .flatten()
+                {
+                    if counted.insert(*conversation) {
+                        share.add(*summary);
+                    }
+                }
+            }
+            None => channels.for_each(|channel| share.add(channel.attention)),
+        }
+        share
+    }
+
     /// Fold open conversation metadata when attention or filing changes.
     /// Drawing reads counters; it never scans transcripts or saved history.
     ///
@@ -4819,6 +4856,8 @@ impl SidebarState {
         let mut panes: Vec<(usize, _, CardId, bool)> = Vec::new();
         let mut seen = BTreeSet::new();
         let mut channeled = BTreeSet::new();
+        // Which conversation each channel holds, with the channel's project.
+        let mut channel_conversations = BTreeSet::new();
         // Cards with nothing to show, which still lead to their
         // conversation's row when it has one: focusing one draws that row
         // as current.
@@ -4875,6 +4914,9 @@ impl SidebarState {
             .filter(|owner| loaded_worktrees.contains(owner))
             .map(|(_, worktree)| worktree);
             card_resources.insert(card.id, resource);
+            if let Some(&Some((project, channel))) = channels.get(&card.id) {
+                channel_conversations.insert((channel, resource, project));
+            }
             if channels.contains_key(&card.id) {
                 channeled.insert(resource);
             } else if card.pane.is_pane() && seen.insert(resource) {
@@ -4975,6 +5017,17 @@ impl SidebarState {
                 (card, owner)
             })
             .collect();
+        let mut channel_shares: BTreeMap<ChannelId, Vec<_>> = BTreeMap::new();
+        for (channel, resource, project) in channel_conversations {
+            if let Some(Some((owner, _, summary))) = conversations.get(&resource)
+                && *owner == project
+            {
+                channel_shares
+                    .entry(channel)
+                    .or_default()
+                    .push((resource, *summary));
+            }
+        }
         let mut summaries: BTreeMap<ProjectId, AttentionSummary> = BTreeMap::new();
         let mut worktrees: BTreeMap<(ProjectId, WorktreeId), AttentionSummary> = BTreeMap::new();
         for (owner, worktree, summary) in conversations.into_values().flatten() {
@@ -4998,6 +5051,7 @@ impl SidebarState {
                 .collect(),
             projects: summaries,
             worktrees,
+            channels: channel_shares,
         });
         self.follow_projected_card();
     }
@@ -8301,10 +8355,11 @@ fn undrawn_attention<'a>(
     channels: impl Iterator<Item = &'a SidebarChannel>,
     cards: impl Iterator<Item = &'a SidebarCard>,
 ) -> AttentionSummary {
-    let mut drawn = AttentionSummary::default();
-    for channel in channels {
-        drawn.add(channel.attention);
-    }
+    // Only what the project's own count holds of the channels comes off it,
+    // once: a channel can show a conversation the project does not count,
+    // and two channels the same one, and taking that off again would hide
+    // news of the project's own (#3558).
+    let mut drawn = state.channels_share_of_project(channels);
     for card in cards {
         drawn.add(card.attention);
     }
