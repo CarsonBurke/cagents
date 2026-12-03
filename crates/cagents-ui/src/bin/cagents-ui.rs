@@ -80,7 +80,7 @@ pub(crate) fn main_with_before_start(
     }
 
     // A fixture seed writes this window's store and exits; it opens no window.
-    if arguments.first().map(String::as_str) == Some(cagents::fixture_workspace::SEED_FLAG) {
+    if arguments.first().map(String::as_str) == Some(cagents_fixture_workspace::SEED_FLAG) {
         return match seed_fixture_window(&arguments[1..]) {
             Ok(summary) => {
                 println!("{summary}");

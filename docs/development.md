@@ -2224,7 +2224,7 @@ ignored cases, after satisfying their fixture and authority requirements.
 The tests run where the gate runs any other test: on the build host, from the
 copy of the checkout that built them, or here after a local build. Tests that
 reach repository files through `env!("CARGO_MANIFEST_DIR")`, such as the
-`fixture_workspace::` tests that run `scripts/fixture-workspace`, therefore find
+`cagents-fixture-workspace` tests that run `scripts/fixture-workspace`, therefore find
 them, and each test starts in its package's root, as under `cargo test`. To do
 this, `test-lib` makes itself Cargo's runner for the harness
 (`target.'cfg(all())'.runner`, which keeps the gate from adding its own). Cargo

@@ -255,8 +255,10 @@ class RepositoryManifest(unittest.TestCase):
             jobs, _ = contracts.select(contracts.JOBS, list(changed))
             return {suite.name for job in jobs for suite in job.suites}
 
-        self.assertTrue({"provider credential guard", "cli-only library tests", "fixture workspace generator"}
-                        <= selected("src/fixture_workspace.rs"))
+        fixture = selected("crates/cagents-fixture-workspace/src/lib.rs")
+        self.assertTrue({"provider credential guard", "fixture workspace generator"} <= fixture)
+        self.assertNotIn("cli-only library tests", fixture)
+        self.assertIn("cli-only library tests", selected("src/modules.rs"))
         crates = selected("crates/cagents-ui/src/app.rs")
         self.assertIn("provider credential guard", crates)
         self.assertNotIn("cli-only library tests", crates)
