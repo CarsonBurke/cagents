@@ -1,5 +1,4 @@
 use super::*;
-use crate::chat::{ItemContent, Role};
 use serde_json::json;
 
 fn reply(request: &Value, data: Value) -> Value {
@@ -111,7 +110,7 @@ fn legacy_omp_tracked_turn_and_paged_history_match_after_exact_idle_proof() {
     assert_eq!(second_page["cursor"], "tail");
     assert!(saved.receive(page(second_page, &[answer], None)).is_empty());
     assert!(saved.stored.ready);
-    live.assert_success(run, key, &mut saved);
+    live.assert_plain_success(run, &key, &mut saved);
     assert!(matches!(
         live.stored.completions.as_slice(),
         [
@@ -122,8 +121,4 @@ fn legacy_omp_tracked_turn_and_paged_history_match_after_exact_idle_proof() {
             },
         ]
     ));
-    let items = live.stored.items();
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0].role, Role::User);
-    assert!(matches!(&items[1].content, ItemContent::Text { text, .. } if text == FIRST_ANSWER));
 }

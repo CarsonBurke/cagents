@@ -75,6 +75,5 @@ fn tracked_codex_turn_matches_saved_page_after_the_bound_turn_completes() {
 
     let mut saved = Replay::new(Provider::Codex, directory.path(), Some(SESSION));
     open(&mut saved, directory.path(), "thread/resume", &[turn]);
-    live.assert_success(run, key, &mut saved);
-    assert_eq!(live.stored.items().len(), 2);
+    live.assert_plain_success(run, &key, &mut saved);
 }

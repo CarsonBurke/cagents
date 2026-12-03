@@ -85,6 +85,5 @@ fn tracked_claude_turn_matches_saved_jsonl_after_the_parent_result() {
     write_transcript(directory.path(), session, [user.clone(), answer]);
     let mut saved = Replay::new(Provider::Claude, directory.path(), Some(session));
     assert!(saved.initialize().is_empty());
-    live.assert_success(run, key, &mut saved);
-    assert_eq!(live.stored.items().len(), 2);
+    live.assert_plain_success(run, &key, &mut saved);
 }

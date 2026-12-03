@@ -114,8 +114,8 @@ impl Replay {
         );
     }
 
-    fn assert_success(&mut self, run: RunId, key: String, saved: &mut Self) {
-        self.assert_execution_finished(run, &key);
+    fn assert_success(&mut self, run: RunId, key: &str, saved: &mut Self) {
+        self.assert_execution_finished(run, key);
         assert!(
             saved.execution.is_empty(),
             "saved playback cannot own a tracked run"
@@ -123,25 +123,30 @@ impl Replay {
         assert!(!self.stored.busy);
         assert!(!saved.stored.busy);
         self.stored.assert_matches(&mut saved.stored);
+    }
 
-        // The first question and answer are the same across providers.
-        // Provider-specific tool, thought and follow-up rows still match
-        // their own saved history under the full Store comparison above.
-        let items = self.stored.items();
-        let conversation = items.iter().filter_map(|item| match &item.content {
-            ItemContent::Text {
-                text,
-                thinking: false,
-                phase: Phase::Final,
-            } if matches!(item.role, Role::User | Role::Assistant) => {
-                Some((item.role, text.as_str()))
-            }
-            _ => None,
-        });
-        assert_eq!(
-            conversation.take(2).collect::<Vec<_>>(),
-            [(Role::User, FIRST_PROMPT), (Role::Assistant, FIRST_ANSWER)]
-        );
+    fn assert_plain_success(&mut self, run: RunId, key: &str, saved: &mut Self) {
+        self.assert_success(run, key, saved);
+        // Across providers the IDs and timestamps differ. Compare the role
+        // and complete content of every row in the plain conversation.
+        let actual: Vec<_> = self
+            .stored
+            .items()
+            .into_iter()
+            .map(|item| (item.role, item.content))
+            .collect();
+        let expected =
+            [(Role::User, FIRST_PROMPT), (Role::Assistant, FIRST_ANSWER)].map(|(role, text)| {
+                (
+                    role,
+                    ItemContent::Text {
+                        text: text.into(),
+                        thinking: false,
+                        phase: Phase::Final,
+                    },
+                )
+            });
+        assert_eq!(actual, expected);
     }
 }
 
