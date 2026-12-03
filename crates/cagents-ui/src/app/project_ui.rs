@@ -5803,6 +5803,8 @@ pub(in crate::app) mod tests {
         );
         let sidebar_view = serde_json::to_value(app.sidebar_state.saved_view()).unwrap();
         let panel_worktree = app.sidebar_state.active_worktree().cloned();
+        let warning = TransientNotice::warning("That worktree is being deleted.");
+        assert!(!app.notices.recent().any(|entry| entry.notice == warning));
         let _ = app.update(Message::Sidebar(open));
         assert_eq!(app.active_workspace.as_ref(), Some(&repository));
         assert_eq!(
@@ -5818,10 +5820,7 @@ pub(in crate::app) mod tests {
             sidebar_view,
         );
         assert!(!app.sidebar_state.has_row_selection());
-        assert_eq!(
-            app.status.as_ref().map(|notice| notice.message.as_str()),
-            Some("That worktree is being deleted.")
-        );
+        assert!(app.notices.recent().any(|entry| entry.notice == warning));
 
         let channel = crate::model::ChannelId::new();
         Arc::make_mut(&mut app.durable)
