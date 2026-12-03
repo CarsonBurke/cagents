@@ -113,7 +113,9 @@ fn affected_account(
                 homes.path(*provider, *key),
             )))
         }
-        Operation::Create { provider, .. } => Ok(Some(Account::system(*provider))),
+        Operation::Create { provider, .. } => {
+            Ok((*provider != Provider::Antigravity).then(|| Account::system(*provider)))
+        }
         Operation::Remove { id } => registry
             .accounts(Some(homes))
             .into_iter()
@@ -136,8 +138,8 @@ pub fn affected_accounts(operation: &Operation) -> Result<Vec<super::Account>, L
         | Operation::Restore { provider, .. } => Some(provider),
         _ => None,
     };
-    if provider.is_some_and(|provider| !super::Account::PROVIDERS.contains(provider)) {
-        return Err("Omp manages its own logins".into());
+    if provider.is_some_and(|provider| !super::Account::ISOLATED_PROVIDERS.contains(provider)) {
+        return Err("Only Claude, Codex and Antigravity support additional account homes".into());
     }
     use super::{
         home::Homes,
@@ -158,6 +160,7 @@ pub fn affected_accounts(operation: &Operation) -> Result<Vec<super::Account>, L
     // identity. Reserve both before either probe; an idempotent completed
     // registration has no probe and therefore needs no System reservation.
     if let Operation::Register { provider, .. } = operation
+        && *provider != Provider::Antigravity
         && !accounts.is_empty()
     {
         accounts.push(super::Account::system(*provider));
@@ -357,6 +360,19 @@ pub fn execute_at(
     homes: super::home::Homes,
     store: super::registry::Store,
 ) -> Result<serde_json::Value, LifecycleError> {
+    let changes_antigravity = matches!(
+        &operation,
+        Operation::Create {
+            provider: Provider::Antigravity,
+            ..
+        } | Operation::Link {
+            provider: Provider::Antigravity,
+            ..
+        }
+    );
+    let _launch = changes_antigravity
+        .then(crate::instance::try_shared_launch_fence)
+        .transpose()?;
     match operation {
         Operation::Create {
             provider,
@@ -388,13 +404,25 @@ fn create(
         .build()
         .map_err(|error| Failed(error.to_string()))?;
     reservation.verify()?;
-    if !Account::PROVIDERS.contains(&provider) {
-        return Err(Failed("Omp manages its own logins".into()));
+    if !Account::ISOLATED_PROVIDERS.contains(&provider) {
+        return Err(Failed(
+            "Only Claude, Codex and Antigravity support additional account homes".into(),
+        ));
     }
     let search = runtime.block_on(probe::search_path());
     let program = probe::find_executable(provider.executable(), search.as_deref())
         .ok_or_else(|| Failed("The provider CLI is not installed on this device".into()))?;
-    let system = Account::system(provider).resolved_home();
+    let system = (provider != Provider::Antigravity)
+        .then(|| Account::system(provider).resolved_home())
+        .flatten();
+    if provider == Provider::Antigravity {
+        runtime
+            .block_on(probe::require_antigravity_account_home(
+                &program,
+                search.as_deref(),
+            ))
+            .map_err(Failed)?;
+    }
     let (key, home) = reservation
         .create_pending_home(
             store,
@@ -448,8 +476,10 @@ fn change(
             key,
             path,
         } => {
-            if !Account::PROVIDERS.contains(&provider) {
-                return Err("Omp manages its own logins".into());
+            if !Account::ISOLATED_PROVIDERS.contains(&provider) {
+                return Err(
+                    "Only Claude, Codex and Antigravity support additional account homes".into(),
+                );
             }
             let chosen =
                 super::expand_linked_home(path.trim(), std::env::var_os("HOME").as_deref())?;
@@ -521,15 +551,19 @@ fn change(
             // token fences daemon ingress, but an external rename/replacement
             // must not redirect this second provider read to a different home.
             reservation.verify()?;
-            let system_identity = match runtime.block_on(probe::login(
-                Account::system(provider),
-                super::cache::Cache::installation(),
-            )) {
-                Outcome::Answered {
-                    identity: Some(identity),
-                    ..
-                } => vec![(provider, identity)],
-                _ => Vec::new(),
+            let system_identity = if provider == Provider::Antigravity {
+                Vec::new()
+            } else {
+                match runtime.block_on(probe::login(
+                    Account::system(provider),
+                    super::cache::Cache::installation(),
+                )) {
+                    Outcome::Answered {
+                        identity: Some(identity),
+                        ..
+                    } => vec![(provider, identity)],
+                    _ => Vec::new(),
+                }
             };
             let managed = Registered {
                 key,
@@ -748,9 +782,15 @@ fn restore_reserved(
         probe::{self, Outcome},
         registry::{Registered, RestoreProbe, Restored},
     };
-    if !Account::PROVIDERS.contains(&provider) {
-        return Err(RestoreFailure::settled("Omp manages its own logins"));
+    if !Account::ISOLATED_PROVIDERS.contains(&provider) {
+        return Err(RestoreFailure::settled(
+            "Only Claude, Codex and Antigravity support restoring account homes",
+        ));
     }
+    let _launch = (provider == Provider::Antigravity)
+        .then(crate::instance::try_shared_launch_fence)
+        .transpose()
+        .map_err(|error| RestoreFailure::from(error.to_string()))?;
     let registry = reservation.patiently(|| store.try_load())?;
     if registry.is_newer() {
         return Err(RestoreFailure::settled(
@@ -798,21 +838,25 @@ fn restore_reserved(
         )));
     }
     reservation.verify()?;
-    let system = match runtime.block_on(probe::login(
-        Account::system(provider),
-        Cache::installation(),
-    )) {
-        Outcome::Answered {
-            identity: Some(identity),
-            ..
-        } => vec![(provider, identity)],
-        Outcome::Answered { identity: None, .. } => Vec::new(),
-        // Without the system login, a duplicate of it would be listed twice.
-        Outcome::Failed(_) | Outcome::Busy => {
-            return Err(format!(
-                "{cli} could not report the system account's login to compare with; try again"
-            )
-            .into());
+    let system = if provider == Provider::Antigravity {
+        Vec::new()
+    } else {
+        match runtime.block_on(probe::login(
+            Account::system(provider),
+            Cache::installation(),
+        )) {
+            Outcome::Answered {
+                identity: Some(identity),
+                ..
+            } => vec![(provider, identity)],
+            Outcome::Answered { identity: None, .. } => Vec::new(),
+            // Without the system login, a duplicate of it would be listed twice.
+            Outcome::Failed(_) | Outcome::Busy => {
+                return Err(format!(
+                    "{cli} could not report the system account's login to compare with; try again"
+                )
+                .into());
+            }
         }
     };
     let added_at = std::fs::metadata(homes.path(provider, key))

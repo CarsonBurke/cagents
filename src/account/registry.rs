@@ -336,11 +336,11 @@ impl Registry {
     pub fn contains_managed_home(&self, homes: &Homes, provider: Provider, key: Uuid) -> bool {
         let path = homes.path(provider, key);
         self.records.accounts.iter().any(|account| {
-            (account.provider == provider && account.key == key && account.linked_home.is_none())
-                || account
-                    .linked_home
-                    .as_ref()
-                    .is_some_and(|linked| linked == &path)
+            account.provider == provider
+                && match account.linked_home.as_deref() {
+                    Some(linked) => linked == path,
+                    None => account.key == key,
+                }
         }) || self
             .records
             .pending
@@ -1119,6 +1119,9 @@ impl std::fmt::Display for LaunchAccountError {
                 "This {} account isn't in the account list, but its files and history are still on this device. It can be restored while its provider still reports a sign-in to it.",
                 provider.label()
             ),
+            Self::Removed { provider: Provider::Antigravity, .. } => formatter.write_str(
+                "This Antigravity account was removed. Link its original home again to resume the conversation.",
+            ),
             Self::Removed { provider, .. } => write!(
                 formatter,
                 "This {} account was removed. Choose another account before continuing.",
@@ -1331,6 +1334,13 @@ fn authorize_installation<'a>(
     }
 }
 
+/// The probe needs this short lease before it creates its scratch data.
+pub(super) fn authorize_antigravity_probe(
+    home: &Path,
+) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
+    authorize_installation(|_| None, Some(Provider::Antigravity), None, Some(home))
+}
+
 fn sign_out_not_pending() -> LaunchAccountError {
     LaunchAccountError::Unreadable(io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -1402,9 +1412,11 @@ impl Store {
             )));
         }
         if let Some(path) = agy_home {
-            crate::secure_file::reject_symlink_components(path)
-                .and_then(|()| crate::secure_file::validate_owned_directory(path))
-                .map_err(LaunchAccountError::Unreadable)?;
+            crate::secure_file::reject_symlink_components(&crate::agent::antigravity::oauth_token(
+                path,
+            ))
+            .and_then(|()| crate::secure_file::validate_owned_directory(path))
+            .map_err(LaunchAccountError::Unreadable)?;
             if let Some(identity @ (Provider::Antigravity, _)) = homes.managed_identity(path) {
                 selected.push(identity);
             } else if !registry.registered().iter().any(|entry| {
@@ -2072,6 +2084,20 @@ mod tests {
             .update(|registry| {
                 registry.unregister(linked_key);
                 registry.release(key, &homes);
+            })
+            .unwrap();
+        store
+            .update(|registry| {
+                registry
+                    .link(
+                        Provider::Claude,
+                        Uuid::new_v4(),
+                        managed.clone(),
+                        None,
+                        Some(&homes),
+                        3,
+                    )
+                    .unwrap();
             })
             .unwrap();
         assert!(authorize(Some(&managed)).is_err());

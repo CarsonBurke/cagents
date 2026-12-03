@@ -1274,9 +1274,9 @@ protection keeps its environment until it restarts.
 
 #### Antigravity's sign-in
 
-Every Antigravity process that cagents starts keeps its sign-in in a file,
-`~/.gemini/antigravity-cli/antigravity-oauth-token`, rather than in the desktop
-keyring. That covers conversations, resumed and upgraded conversations, account
+Every Antigravity process that cagents starts keeps its sign-in in
+`antigravity-cli/antigravity-oauth-token` under its account home. The system
+account uses `~/.gemini`. That covers conversations, resumed and upgraded conversations, account
 checks, sign-ins and every cagents terminal. Agents then keep working after a
 boot with no graphical login, which leaves the keyring locked. Cagents does
 this by setting `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, which overrides whatever
@@ -1290,6 +1290,17 @@ unlocked keyring, which signs agents out, so set it wherever you run `agy`
 yourself. See
 [Antigravity's sign-in](account-configuration.md#antigravitys-sign-in) for
 details and the security tradeoff.
+
+Antigravity 1.5.22 and later support separate account homes. Link an existing
+home with `cagents account link agy /absolute/antigravity-home`. On a remote
+device, use `--device NAME` and a path on that device. Sign-in uses a Google
+authorization code that you paste into the sign-in terminal. Resuming a chat
+uses its saved account home.
+
+To change Google's use of interaction data, open `/config` in Antigravity for
+the intended Google account and turn off **Enable Telemetry**. See the
+[Antigravity sign-in guide](account-configuration.md#telemetry-and-interaction-data)
+for opening settings in a separate home.
 
 The Accounts pane flags a row whose home is not a login of its own: **Login
 changed** when a managed or linked home reports a different login than the one

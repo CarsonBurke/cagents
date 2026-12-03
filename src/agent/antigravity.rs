@@ -96,10 +96,14 @@ pub fn bind_home(arguments: &mut Vec<String>, home: Option<&Path>) -> Result<(),
         })
         .transpose()?;
     let mut rewritten = Vec::with_capacity(arguments.len() + 2);
+    let mut offset = 0;
     if let Some(home) = home {
+        if arguments.first().is_some_and(|arg| arg == "acp") {
+            rewritten.push(arguments[0].clone());
+            offset = 1;
+        }
         rewritten.extend([HOME_OPTION.into(), home.into()]);
     }
-    let mut offset = 0;
     for (range, value) in home_options(arguments) {
         validate_home(value)?;
         rewritten.extend_from_slice(&arguments[offset..range.start]);
@@ -111,6 +115,49 @@ pub fn bind_home(arguments: &mut Vec<String>, home: Option<&Path>) -> Result<(),
 }
 
 pub const ACCOUNT_HOME_UNSUPPORTED: &str = "This Antigravity CLI cannot open a separate account home. Update Antigravity to 1.5.22 or later and retry.";
+
+pub fn supports_account_home(version: &str) -> bool {
+    semver::Version::parse(version.trim().trim_start_matches('v'))
+        .is_ok_and(|version| version >= semver::Version::new(1, 5, 22))
+}
+
+/// Query the terminal's CLI before it can start a scoped interactive process.
+#[cfg(feature = "host")]
+pub fn check_terminal_version(
+    program: &str,
+    directory: &Path,
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<(), &'static str> {
+    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
+
+    let mut command = CommandSpec::new(program)
+        .cwd(directory)
+        .arg("--version")
+        .env(FILE_TOKEN_STORAGE, FILE_TOKEN_STORAGE_ON)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .timeout(std::time::Duration::from_secs(3))
+        .output_limits(4096, 4096);
+    for (name, value) in [("PATH", path), ("HOME", home)] {
+        command = match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let output = SystemProcessExecutor
+        .execute(&command, &CancellationToken::new())
+        .map_err(|_| ACCOUNT_HOME_UNSUPPORTED)?;
+    let version = std::str::from_utf8(&output.stdout).map_err(|_| ACCOUNT_HOME_UNSUPPORTED)?;
+    if output.success && version.split_ascii_whitespace().any(supports_account_home) {
+        Ok(())
+    } else {
+        Err(ACCOUNT_HOME_UNSUPPORTED)
+    }
+}
+
+pub fn oauth_token(home: &Path) -> std::path::PathBuf {
+    home.join("antigravity-cli/antigravity-oauth-token")
+}
 
 pub fn rejects_home_option(message: &str) -> bool {
     (message.contains("gemini_dir") || message.contains("gemini-dir"))
@@ -297,6 +344,20 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_homes_require_a_supported_cli() {
+        for version in ["1.5.21", "1.5.22-rc.1", "dev"] {
+            assert!(!supports_account_home(version));
+        }
+        for version in ["1.5.22", "v1.6.4"] {
+            assert!(supports_account_home(version));
+        }
+        assert!(rejects_home_option(
+            "flags provided but not defined: --gemini_dir"
+        ));
+        assert!(!rejects_home_option("Authentication required"));
+    }
 
     #[test]
     fn an_account_home_is_argv_and_never_a_positional_operand() {

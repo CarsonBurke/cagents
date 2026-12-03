@@ -79,7 +79,7 @@ Environment switches:
                             writes them
   FAKE_ACP_LOGIN_SECONDS=N  how long `login` waits before signing in
   FAKE_ACP_VERSION=V        the version `initialize` reports (default
-                            `1.5.18` for Antigravity, `fixture` for Muse)
+                            `1.5.22` for Antigravity, `fixture` for Muse)
   FAKE_ACP_CANCEL_SECONDS=N how long a stopped turn takes to end after
                             `session/cancel`, as an agent that winds down
                             its work first (default 0)
@@ -159,29 +159,33 @@ from fixture_home import (
 SHAPE = os.environ.get("FAKE_ACP_SHAPE") or (
     "muse" if os.path.basename(sys.argv[0]).startswith("muse") else "agy"
 )
-STATE = os.environ.get("FAKE_ACP_STATE", "")
-# The account states below, which hold for every process of the agent,
-# whatever data directory it keeps.
+ARGS = sys.argv[1:]
+AGY_HOME = None
+if SHAPE == "agy":
+    for index, argument in enumerate(ARGS):
+        flag, separator, value = argument.partition("=")
+        if flag in ("--gemini_dir", "--gemini-dir"):
+            AGY_HOME = value if separator else ARGS[index + 1]
+            del ARGS[index:index + (1 if separator else 2)]
+            break
+STATE = os.path.join(AGY_HOME, "fixture") if AGY_HOME else os.environ.get("FAKE_ACP_STATE", "")
+# Sign-in and switches are shared by this account's ACP and usage processes.
 MARKS = STATE
-# Antigravity's own data directory, relative to ~/.gemini, for the
-# conversations a process started with `--app-data-dir` keeps apart.
 APP_DATA = "antigravity-cli"
-for _index, _argument in enumerate(sys.argv[1:]):
-    if SHAPE != "agy":
-        break
-    if _argument == "--app-data-dir" and _index + 2 < len(sys.argv):
-        APP_DATA = sys.argv[_index + 2]
-    elif _argument.startswith("--app-data-dir="):
-        APP_DATA = _argument.split("=", 1)[1]
+if SHAPE == "agy":
+    for index, argument in enumerate(ARGS):
+        if argument == "--app-data-dir" and index + 1 < len(ARGS):
+            APP_DATA = ARGS[index + 1]
+        elif argument.startswith("--app-data-dir="):
+            APP_DATA = argument.split("=", 1)[1]
 if APP_DATA != "antigravity-cli":
     STATE = os.path.join(STATE, "app-data", APP_DATA.replace("/", "_"))
 AUTH = os.environ.get("FAKE_ACP_AUTH", "")
 LOG = os.environ.get("FAKE_ACP_LOG")
 WORK = os.environ.get("FAKE_ACP_WORK")
-# Where a process started with `--app-data-dir` keeps what it saves of each
-# session, as agy does under ~/.gemini; None for agy's own directory.
-PROBE_DATA = (os.path.join(os.path.expanduser("~/.gemini"), APP_DATA)
-              if APP_DATA != "antigravity-cli" else None)
+AGY_DATA = (Path(AGY_HOME) if AGY_HOME else Path.home() / ".gemini") / APP_DATA
+# A probe adds mock session files to the directory it uses for scratch data.
+PROBE_DATA = AGY_DATA if APP_DATA != "antigravity-cli" else None
 # The tokens Antigravity reports in each prompt's reply.
 USAGE = {"totalTokens": 30, "inputTokens": 20, "outputTokens": 10}
 
@@ -262,13 +266,15 @@ def signed_out(id):
 def logged_out():
     """Signed out until `login`: the state's marker, written by `logout`, or,
     for Antigravity, a sign-in kept in a desktop keyring that is locked."""
+    if AGY_HOME and not (Path(AGY_HOME) / APP_DATA / "antigravity-oauth-token").is_file():
+        return True
     return marked("signed-out") or keyring_locked() or keyring_only()
 
 
 def version():
     """The version `initialize` reports: Antigravity's `version` state file,
     else FAKE_ACP_VERSION, else a current version for the fixture's shape."""
-    current = "1.5.18" if SHAPE == "agy" else "fixture"
+    current = "1.5.22" if SHAPE == "agy" else "fixture"
     if SHAPE == "agy" and marked("version"):
         with open(os.path.join(MARKS, "version")) as recorded:
             return recorded.read().strip() or current
@@ -345,7 +351,7 @@ class Session:
             path = os.path.join(data, "muse", "sessions", time.strftime("%Y/%m/%d"),
                                 self.id, ".session.lock")
         else:
-            path = os.path.join(home, ".gemini", APP_DATA, "presence", self.id + ".lock")
+            path = AGY_DATA / "presence" / (self.id + ".lock")
         self.lock = open_fixture_write("presence lock", path, "a")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
 
@@ -1242,7 +1248,7 @@ class Agent:
         def field(number, value):
             return varint((number << 3) | 2) + varint(len(value)) + value
 
-        root = require_fixture_home("Antigravity data", Path.home() / ".gemini" / APP_DATA)
+        root = require_fixture_home("Antigravity data", AGY_DATA)
         # Use a separate step each time the fixture runs in this session.
         conversations = root / "conversations"
         conversations.mkdir(parents=True, exist_ok=True)
@@ -1404,6 +1410,15 @@ def antigravity_usage():
 def command_line(arguments):
     """Answer the agent's account commands; anything else serves ACP."""
     if SHAPE == "agy":
+        if arguments == ["--version"]:
+            print(version())
+            return 0
+        if AGY_HOME and arguments[:1] == ["acp"] and "--login" in arguments:
+            unlink_fixture_file("FAKE_ACP_STATE", Path(MARKS) / "signed-out")
+            with open_fixture_write("FAKE_ACP_STATE", Path(AGY_HOME) / "antigravity-cli/antigravity-oauth-token", "w") as token:
+                token.write("{}")
+            print("Signed in to Antigravity (fixture).")
+            return 0
         if arguments[:2] in (["--print", "/usage"], ["-p", "/usage"]):
             if arguments[2:4] != ["--output-format", "json"]:
                 print("Pass --output-format json to read the quota fixture.", file=sys.stderr)
@@ -1470,7 +1485,7 @@ if __name__ == "__main__":
         require_fixture_home("FAKE_ACP_AUTH_FILE", auth_file)
     if LOG:
         require_fixture_home("FAKE_ACP_LOG", LOG)
-    status = command_line(sys.argv[1:])
+    status = command_line(ARGS)
     if status is not None:
         sys.exit(status)
     try:

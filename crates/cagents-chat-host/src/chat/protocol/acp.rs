@@ -265,6 +265,8 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
             resume: launch.session_id.clone(),
             question_records,
             subagents: subagents::Subagents::new(subagent_records),
+            separate_antigravity_home: launch.provider == crate::agent::Provider::Antigravity
+                && crate::agent::antigravity::selected_home(&launch.recipe.arguments)?.is_some(),
             settings: [selection, mode.map(Setting::Mode)]
                 .into_iter()
                 .flatten()
@@ -449,6 +451,7 @@ impl Permission {
 }
 
 struct Acp {
+    separate_antigravity_home: bool,
     profile: &'static Profile,
     cwd: String,
     resume: Option<String>,
@@ -499,6 +502,7 @@ struct Acp {
 impl Acp {
     fn new(profile: &'static Profile) -> Self {
         Self {
+            separate_antigravity_home: false,
             profile,
             cwd: String::new(),
             resume: None,
@@ -1465,6 +1469,17 @@ impl Acp {
             .as_str()
             .filter(|version| version.len() <= 64)
             .map(str::to_owned);
+        if self.separate_antigravity_home
+            && !self
+                .agent_version
+                .as_deref()
+                .is_some_and(crate::agent::antigravity::supports_account_home)
+        {
+            return self.fail(
+                crate::agent::antigravity::ACCOUNT_HOME_UNSUPPORTED.into(),
+                step,
+            );
+        }
         let capabilities = &result["agentCapabilities"];
         self.images = capabilities["promptCapabilities"]["image"].as_bool() == Some(true);
         self.list_titles = capabilities["sessionCapabilities"]["list"].is_object();

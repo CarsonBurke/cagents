@@ -3392,6 +3392,12 @@ fn account_login(account: crate::account::Account) -> Result<Reply, String> {
                 account.provider.label()
             )
         })?;
+    if account.provider == Provider::Antigravity && !account.is_system() {
+        runtime.block_on(probe::require_antigravity_account_home(
+            &program,
+            search_path.as_deref(),
+        ))?;
+    }
     // The sign-in this device's own Accounts pane runs, so one made from
     // another device, such as Antigravity's on a headless machine, is the
     // same.
