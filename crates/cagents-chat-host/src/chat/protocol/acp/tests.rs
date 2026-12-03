@@ -2298,6 +2298,124 @@ fn an_agent_that_does_not_steer_queues_but_never_takes_a_message_mid_turn() {
     assert_eq!(prompt_texts(next), ["next"]);
 }
 
+fn open_muse_with_settings(adapter: &mut dyn Adapter, settings: Value) -> Step {
+    let initialize = adapter.initialize().unwrap();
+    let opening = adapter
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    adapter
+        .receive(reply(only_write(&opening), settings))
+        .unwrap()
+}
+
+#[test]
+fn a_saved_muse_chat_keeps_its_loaded_model_and_effort_and_enforces_its_launch_mode() {
+    let mut loaded = muse_new();
+    let session = loaded["sessionId"].as_str().unwrap().to_owned();
+    loaded["configOptions"][0]["options"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"Ask before unmatched actions","value":"promptUnmatched"}));
+    loaded["configOptions"][1]["currentValue"] = json!("muse-spark-1.2");
+    loaded["configOptions"].as_array_mut().unwrap().push(json!({
+        "category":"thought_level", "type":"select", "id":"effort", "currentValue":"low",
+        "options":[{"name":"Low","value":"low"},{"name":"Extra high","value":"xhigh"}]
+    }));
+
+    let mut launch = launch(
+        &[
+            "--model",
+            "muse-wonder-full-1.0",
+            "--reasoning-effort",
+            "xhigh",
+            "--approval-mode",
+            "untrusted",
+        ],
+        Some(&session),
+    );
+    launch.provider = crate::agent::Provider::Muse;
+    let (_, mut adapter) = crate::chat::protocol::create_for_start(&launch).unwrap();
+    let opened = open_muse_with_settings(adapter.as_mut(), loaded.clone());
+    assert!(opened.events.iter().any(|event| matches!(
+        event,
+        Event::Models { selected: Some(model), reasoning: Some(effort), .. }
+            if model == "muse-spark-1.2" && effort == "low"
+    )));
+    let changes: Vec<_> = opened
+        .writes
+        .iter()
+        .filter(|frame| frame["method"] == "session/set_config_option")
+        .collect();
+    let [mode] = changes.as_slice() else {
+        panic!("{changes:?}")
+    };
+    assert_eq!(
+        mode["params"],
+        json!({"sessionId":session,"configId":"mode","value":"promptUnmatched"})
+    );
+    assert!(
+        adapter
+            .command(send("Follow up", PromptMode::Send))
+            .is_err()
+    );
+
+    loaded["configOptions"][0]["currentValue"] = json!("promptUnmatched");
+    let confirmed = adapter
+        .receive(reply(
+            mode,
+            json!({"configOptions":loaded["configOptions"]}),
+        ))
+        .unwrap();
+    assert!(confirmed.events.contains(&Event::Ready(true)));
+    assert!(
+        confirmed
+            .events
+            .contains(&Event::PermissionMode(Some("manual".into())))
+    );
+    assert!(confirmed.writes.is_empty(), "{:?}", confirmed.writes);
+    let first = adapter
+        .command(send("Follow up", PromptMode::Send))
+        .unwrap();
+    assert_eq!(only_write(&first)["params"]["sessionId"], session);
+}
+
+#[test]
+fn a_muse_launch_applies_its_model_for_fresh_chats_handoffs_and_unreported_saved_models() {
+    for (named, terminal_handoff) in [(false, false), (true, true), (true, false)] {
+        let mut loaded = muse_new();
+        let session = loaded["sessionId"].as_str().unwrap().to_owned();
+        // Fresh chats and live terminals carry an explicit model choice.
+        // A saved chat falls back to that choice if Muse cannot confirm one.
+        loaded["configOptions"][1]["currentValue"] = if named && !terminal_handoff {
+            json!("not-offered")
+        } else {
+            json!("muse-spark-1.2")
+        };
+        let mut launch = launch(
+            &["--model", "muse-wonder-full-1.0"],
+            named.then_some(session.as_str()),
+        );
+        launch.provider = crate::agent::Provider::Muse;
+        launch.recipe.program = "/opt/fixture/muse-upstream".into();
+        let (_, mut adapter) = if terminal_handoff {
+            crate::chat::protocol::create_for_terminal_handoff(&launch)
+        } else {
+            crate::chat::protocol::create_for_start(&launch)
+        }
+        .unwrap();
+        let opened = open_muse_with_settings(adapter.as_mut(), loaded);
+        let choice = opened
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "session/set_config_option")
+            .expect("the launch choice reaches Muse");
+        assert_eq!(
+            choice["params"],
+            json!({"sessionId":session,"configId":"model","value":"muse-wonder-full-1.0"})
+        );
+    }
+}
+
 #[test]
 fn paired_live_and_saved_history_preserves_command_and_answer_through_store() {
     use crate::chat::runtime::history_test::HistoryHarness;
