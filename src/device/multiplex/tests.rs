@@ -302,8 +302,12 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
     use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
-    for executable in ["cagents", "custom bridge's cagents"] {
-        let path = directory.path().join(executable);
+    for (file, executable, no_start) in [
+        (DEFAULT_EXECUTABLE, DEFAULT_EXECUTABLE, false),
+        ("custom bridge's cagents", "~/custom bridge's cagents", true),
+        ("-custom", "-custom", true),
+    ] {
+        let path = directory.path().join(file);
         // Record the exact invocation, then wait on stdin without sending Hello.
         fs::write(
             &path,
@@ -311,13 +315,10 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
         )
         .unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    for executable in [DEFAULT_EXECUTABLE, "~/custom bridge's cagents"] {
         let mut transport = transport(directory.path());
         let config = Arc::get_mut(&mut transport).unwrap();
         config.device.executable = executable.into();
-        config.no_start = true;
+        config.no_start = no_start;
         let mut session = Session::start(&transport, &|transport| {
             let mut command = Command::new("/bin/sh");
             command
@@ -351,7 +352,12 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
             Some(Silence::Slow(Reached::LoggedIn)),
             "{executable}"
         );
-        assert_eq!(diagnostics.text, "--no-start daemon bridge --multiplex");
+        let arguments = if no_start {
+            "--no-start daemon bridge --multiplex"
+        } else {
+            "daemon bridge --multiplex"
+        };
+        assert_eq!(diagnostics.text, arguments);
         assert_eq!(diagnostics.tail, diagnostics.text);
     }
 }

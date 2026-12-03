@@ -767,12 +767,12 @@ fn remote_command(transport: &Transport) -> String {
     };
     // This session has no private control socket to report a successful login.
     // Send a receipt before executable lookup, leaving stdout for frames.
-    let command = remote_cli_command(&transport.device.executable, arguments);
     let script = format!(
-        "printf '\\n%s\\n' {} >&2; exec {command}",
+        "printf '\\n%s\\n' {} >&2; exec -- \"$@\"",
         quote(BRIDGE_LOGIN_MARKER)
     );
-    format!("/bin/sh -c {}", quote(&script))
+    let command = remote_cli_command(&transport.device.executable, arguments);
+    format!("/bin/sh -c {} cagents {command}", quote(&script))
 }
 
 fn spawn_link(mut command: Command) -> io::Result<Link> {
