@@ -32,8 +32,8 @@
 //! the reference can mean. One the window does not know stays as written,
 //! with no glyph and no link: it may be an issue. A reference in code, or in
 //! a link's own words, is the author's literal text, and so is a count: a
-//! bare `#1`, and the `#2`, `#3` … that follow it, number the message's own
-//! points (see [`Scope::counts`]). Copy gives back the reference as written.
+//! bare `#1` and `#2`, and the `#3` … that follow them, number the message's
+//! own points (see [`Scope::counts`]). Copy gives back the reference as written.
 //!
 //! A bare `#20` means the chat's repository's only while nothing the agent
 //! wrote points elsewhere. Providers say nothing about which repository a
@@ -42,8 +42,8 @@
 //! calls and their output named. Where that points to one other repository,
 //! the reference reads as that repository's pull request, named in full; where
 //! it points to several, or to one whose pull request the window does not
-//! know, it stays as written. Another pull request's title would be worse
-//! than none. A message with no such evidence still reads its numbers in the
+//! know, it stays as written. No link is better than another pull
+//! request's. A message with no such evidence still reads its numbers in the
 //! chat's repository, even when the agent meant another.
 //!
 //! The labels are an input to a chat's Markdown, like the syntax theme. Each
@@ -3116,7 +3116,7 @@ mod tests {
         // paragraphs put them, name none of the repository's first pull
         // requests; a number past the count, or one in a repository, still does.
         let source = "**Root cause #2 (calibration):** mixing drops it.\n\n\
-            **Root cause #1 (coverage bias):** see #20 and acme/widgets#3.\n\n\
+            **Root cause #1 (coverage bias):** see #20 and acme/widgets#21.\n\n\
             **Root cause #3 (swap guard):** fine.";
         let content = super::super::markdown::Content::parse_labelled(source, Arc::new(labels()));
         let paragraphs = content
@@ -3131,27 +3131,40 @@ mod tests {
             paragraphs,
             [
                 "Root cause #2 (calibration): mixing drops it.",
-                "Root cause #1 (coverage bias): see \u{2007}\u{2007}#20 and \u{2007}\u{2007}#3.",
+                "Root cause #1 (coverage bias): see \u{2007}\u{2007}#20 and \u{2007}\u{2007}#21.",
                 "Root cause #3 (swap guard): fine.",
             ]
         );
         assert_eq!(
             rendition(source, &labels()).as_deref(),
-            Some(source.replace("acme/widgets#3", "#3").as_str())
+            Some(source.replace("acme/widgets#21", "#21").as_str())
         );
         // A `#2` with no `#1` before it in the count is a pull request.
         assert_eq!(
             &*shown("Fixed by #2 and #3.", labels()),
             "Fixed by \u{2007}\u{2007}#2 and \u{2007}\u{2007}#3."
         );
-        // A `#1` alone is a rank.
+        // A rank is a count's start.
         assert_eq!(
             &*shown("The #1 risk is #2.", labels()),
             "The #1 risk is #2."
         );
-        // While a reply streams, a `#1` that may yet grow counts already.
-        assert_eq!(Scope::of("Root cause #1", true).counted, 1);
-        assert_eq!(Scope::of("Root cause #12", true).counted, 0);
+        // A `#1` alone may be the first pull request.
+        assert_eq!(
+            &*shown("Merged #1, then #3.", labels()),
+            "Merged \u{2007}\u{2007}#1, then \u{2007}\u{2007}#3."
+        );
+        // A number the message names with its address is that pull request.
+        assert_eq!(
+            &*shown(
+                "Root cause #1 and #2 (https://github.com/acme/widgets/pull/2).",
+                labels()
+            ),
+            "Root cause #1 and \u{2007}\u{2007}#2."
+        );
+        // While a reply streams, a `#2` that may yet grow counts already.
+        assert_eq!(Scope::of("Root cause #1, then #2", true).counted, 2);
+        assert_eq!(Scope::of("Root cause #1, then #23", true).counted, 0);
     }
 
     #[test]

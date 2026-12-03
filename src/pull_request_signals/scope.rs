@@ -75,7 +75,12 @@ impl Scope {
                 None => {}
             }
         }
-        scope.counted = bare.trailing_ones().into();
+        // One `#1` alone may be a young repository's first pull request; a
+        // count runs on to `#2`.
+        scope.counted = match bare.trailing_ones() {
+            1 => 0,
+            run => run.into(),
+        };
         for (at, _) in text.match_indices("github.com/") {
             let host_start = text[..at]
                 .char_indices()
@@ -159,15 +164,16 @@ impl Scope {
     }
 
     /// Whether a bare `#number` counts the message's own points rather than
-    /// naming a pull request: it is `#1`, or one of the `#2`, `#3` … that
-    /// follow it without a gap. Writers number points, causes, options and
-    /// steps from `#1`, and "the #1 problem" is a rank, while a pull request
-    /// that low is in a repository's first days, so a bare `#1` is read as
-    /// a count; `owner/repo#1` or the pull request's address still names it.
-    /// The whole message is read, so a list's later numbers count even in a
-    /// paragraph before its `#1`.
+    /// naming a pull request: the message has a bare `#1` and `#2`, and this
+    /// is one of them or of the `#3` … that follow without a gap. Writers
+    /// number points, causes, options and steps from `#1`, while pull
+    /// requests that low are in a repository's first days. A number the
+    /// message also names in a repository, as `owner/repo#2` or the pull
+    /// request's address, is that one; so is any number past the count.
+    /// The whole message is read, so a list's later numbers count even in
+    /// a paragraph before its `#1`.
     pub fn counts(&self, number: u64) -> bool {
-        (1..=self.counted).contains(&number)
+        (1..=self.counted).contains(&number) && self.numbering(number).next().is_none()
     }
 
     /// Each repository the message names pull request or issue `number` in.
