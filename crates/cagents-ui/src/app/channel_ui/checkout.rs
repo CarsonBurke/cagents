@@ -384,22 +384,52 @@ impl Cagents {
     /// A new channel's name for the checkout at `root`: its branch, or the
     /// directory's name for a detached checkout or a folder.
     fn checkout_title(&self, project_id: ProjectId, root: &Path) -> String {
-        self.sidebar_model
-            .project(project_id)
-            .and_then(|project| {
-                project
-                    .worktrees
-                    .iter()
-                    .find(|worktree| worktree.path == root)
-            })
-            .and_then(|worktree| worktree.branch.clone())
-            .or_else(|| self.channel_ui.known_branches.get(root).cloned())
-            .or_else(|| {
-                root.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| root.display().to_string())
+        checkout_title(
+            self.sidebar_model.project(project_id),
+            &self.channel_ui.known_branches,
+            root,
+        )
     }
+}
+
+/// The name a checkout's own channel is given, for the checkout at `root` of
+/// `project`: its branch, or the directory's name for a detached checkout or
+/// a folder.
+pub(super) fn checkout_title(
+    project: Option<&SidebarProject>,
+    known_branches: &HashMap<PathBuf, String>,
+    root: &Path,
+) -> String {
+    project
+        .and_then(|project| {
+            project
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.path == root)
+        })
+        .and_then(|worktree| worktree.branch.clone())
+        .or_else(|| known_branches.get(root).cloned())
+        .or_else(|| {
+            root.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| root.display().to_string())
+}
+
+/// The name the main checkout's own channel of `project` carries, as the
+/// registry records it: the channel opening the checkout enters, and the one
+/// its startup repair moves the checkout's panes into, is the oldest of no
+/// linked checkout named this by hand.
+pub(super) fn main_checkout_channel_title(
+    project: &SidebarProject,
+    known_branches: &HashMap<PathBuf, String>,
+) -> String {
+    let title = checkout_title(
+        Some(project),
+        known_branches,
+        &super::super::worktree_ui::project_main_checkout(project),
+    );
+    crate::workspace_model::channel_title(&title).unwrap_or(title)
 }
 
 #[cfg(test)]
@@ -1098,6 +1128,103 @@ mod tests {
         fixture.open_worktree();
         assert_eq!(fixture.app.durable.active_channel, Some(created));
         assert_eq!(fixture.app.durable.channels.len(), 2);
+    }
+
+    /// The main checkout's own channel carries only its branch's name, which
+    /// read as an unlabelled channel (#5542). Its row says which checkout it
+    /// is; a channel that merely works there, a linked worktree's channel and
+    /// one the user renamed stay plain channels.
+    #[test]
+    fn the_main_checkouts_channel_row_says_it_is_the_main_checkout() {
+        let mut fixture = fixture();
+        fixture.open_worktree();
+        fixture.open_project();
+        let task = fixture.channel(3, None);
+        let checkout_channel = |fixture: &Fixture, title: &str| {
+            fixture
+                .app
+                .durable
+                .channels
+                .iter()
+                .find(|channel| channel.title == title)
+                .unwrap()
+                .id
+        };
+        let main = checkout_channel(&fixture, "main");
+        let feature = checkout_channel(&fixture, "feature");
+        let row = |fixture: &Fixture, id: ChannelId| {
+            fixture
+                .app
+                .sidebar_model
+                .project(fixture.project)
+                .unwrap()
+                .channels
+                .iter()
+                .find(|row| row.id == id)
+                .unwrap()
+                .clone()
+        };
+
+        let main_row = row(&fixture, main);
+        assert!(main_row.main_checkout);
+        assert!(
+            main_row
+                .tooltip_for_test()
+                .starts_with("main · main checkout · "),
+            "{}",
+            main_row.tooltip_for_test()
+        );
+        assert!(
+            main_row
+                .accessible_name_for_test()
+                .starts_with("Open channel main, main checkout, "),
+            "{}",
+            main_row.accessible_name_for_test()
+        );
+        for id in [task, feature] {
+            let other = row(&fixture, id);
+            assert!(!other.main_checkout, "{}", other.title);
+            assert!(!other.tooltip_for_test().contains("main checkout"));
+        }
+
+        // A later channel the user titled the same is not the checkout's:
+        // opening the checkout still enters the oldest.
+        let namesake = fixture.channel(4, None);
+        Arc::make_mut(&mut fixture.app.durable)
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == namesake)
+            .unwrap()
+            .title = "main".into();
+        fixture.app.refresh_sidebar_channels();
+        assert!(row(&fixture, main).main_checkout);
+        assert!(!row(&fixture, namesake).main_checkout);
+
+        // Renamed, it is the user's channel and no longer the checkout's.
+        Arc::make_mut(&mut fixture.app.durable)
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == main)
+            .unwrap()
+            .title = "Release prep".into();
+        fixture.app.refresh_sidebar_channels();
+        assert!(!row(&fixture, main).main_checkout);
+
+        // A folder has no checkout to call its main one.
+        Arc::make_mut(&mut fixture.app.durable)
+            .channels
+            .retain(|channel| channel.id != namesake);
+        Arc::make_mut(&mut fixture.app.durable)
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == main)
+            .unwrap()
+            .title = "main".into();
+        fixture.app.refresh_sidebar_channels();
+        assert!(row(&fixture, main).main_checkout);
+        fixture.app.sidebar_model.projects[0].kind = crate::model::ProjectKind::Folder;
+        fixture.app.refresh_sidebar_channels();
+        assert!(!row(&fixture, main).main_checkout);
     }
 
     #[test]
