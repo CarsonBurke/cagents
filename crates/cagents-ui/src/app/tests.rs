@@ -12158,6 +12158,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         #[cfg(feature = "integrated-browser")]
         browser_factory: None,
         #[cfg(feature = "integrated-browser")]
+        pending_browser_addresses: Default::default(),
+        #[cfg(feature = "integrated-browser")]
         browser_backend: browser_backend::State::default(),
         #[cfg(feature = "integrated-browser")]
         browser_parent_lifetime: None,
