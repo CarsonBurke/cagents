@@ -2,14 +2,16 @@
 //!
 //! The endpoint uses a private marker on the existing Authenticate exchange.
 //! A legacy parser can read the ordinary request. The client switches only
-//! after a correlated, proof-bound acceptance that echoes the exact marker.
+//! after a correlated, proof-bound acceptance that names a reserved layout.
 //! No mux bytes are sent to a peer that returns an ordinary acceptance.
 //!
 //! Production wiring still needs the daemon's operation authorization for
 //! each dispatch and its ordinary legacy handler. A device connection must
 //! finish its peer challenge on the same physical client before cutover.
-//! This proof admits a fixed layout. Dynamic lanes will need explicit
-//! admission, budget reservation at each end and an ordered acknowledgement.
+//! The client can offer the full layout or just its control lanes. The server
+//! reserves an offered layout after authorization and sends the selection before
+//! starting mux. A client offering both layouts already holds every grant the
+//! selection can require. Dynamic lanes would need a separate acknowledgement.
 
 use std::{
     collections::BTreeMap,
@@ -41,19 +43,46 @@ use super::{
     negotiation::{self, ConnectError, Connected},
 };
 
-// The marker identifies this exact sorted initial layout. Existing wire
-// numbers remain under the normal daemon protocol versioning rules.
-const MARKER: &[u8] = b"cagents-mux/1";
+// The original marker still selects the exact full layout. Flexible offers
+// use a distinct marker and can only receive one of the two exact selections.
+const FULL_MARKER: &[u8] = b"cagents-mux/1";
+const CONTROL_MARKER: &[u8] = b"cagents-mux/1/control-only";
+const FLEXIBLE_MARKER: &[u8] = b"cagents-mux/1/full-or-control";
 const MAX_AUTH_FRAME_BYTES: usize = 64 * 1024;
 
 pub const CONTROL: StreamId = StreamId::new(1).unwrap();
 pub const BULK: StreamId = StreamId::new(2).unwrap();
 pub const UPDATES: StreamId = StreamId::new(3).unwrap();
-const LANES: [(StreamId, Traffic); 3] = [
+const FULL_LANES: [(StreamId, Traffic); 3] = [
     (CONTROL, Traffic::Control),
     (BULK, Traffic::Bulk),
     (UPDATES, Traffic::Control),
 ];
+const CONTROL_LANES: [(StreamId, Traffic); 2] =
+    [(CONTROL, Traffic::Control), (UPDATES, Traffic::Control)];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LanePlan {
+    Full,
+    ControlOnly,
+}
+
+impl LanePlan {
+    fn lanes(self) -> &'static [(StreamId, Traffic)] {
+        match self {
+            Self::Full => &FULL_LANES,
+            Self::ControlOnly => &CONTROL_LANES,
+        }
+    }
+
+    #[cfg(feature = "host")]
+    fn marker(self) -> &'static [u8] {
+        match self {
+            Self::Full => FULL_MARKER,
+            Self::ControlOnly => CONTROL_MARKER,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum EndpointError {
@@ -151,9 +180,14 @@ pub fn connect(
     dial: impl FnMut(Instant) -> io::Result<UnixStream>,
 ) -> Result<ClientEndpoint, EndpointError> {
     let selected = negotiation::connect(offered, legacy, proof, deadline, dial)?;
-    let flow = (selected.protocol != legacy)
-        .then(|| prepare_flow(receive_budget))
+    let reserved = (selected.protocol != legacy)
+        .then(|| prepare_preferred_flow(receive_budget))
         .transpose()?;
+    let trailer = match &reserved {
+        Some((LanePlan::Full, _)) => FLEXIBLE_MARKER,
+        Some((LanePlan::ControlOnly, _)) => CONTROL_MARKER,
+        None => &[],
+    };
     let Connected {
         mut stream,
         protocol,
@@ -171,7 +205,7 @@ pub fn connect(
             proof: Some(proof.clone()),
             request: ClientRequest::Authenticate { authority },
         },
-        flow.is_some(),
+        trailer,
     )?;
     let (reply, suffix): (ServerEnvelope, _) =
         receive(&mut stream, deadline, protocol, MAX_AUTH_FRAME_BYTES)?;
@@ -180,20 +214,29 @@ pub fn connect(
     if reply.proof != proof {
         return Err(EndpointError::InvalidEnvelope);
     }
-    match (reply.message, suffix, flow) {
+    match (reply.message, suffix, reserved) {
         (
             ServerMessage::Response {
                 response: ServerResponse::Accepted,
             },
-            Suffix::Mux,
-            Some(flow),
-        ) => Ok(ClientEndpoint::Mux(AdmittedSocket {
-            stream,
-            protocol,
-            proof,
-            flow,
-            scope: (),
-        })),
+            Suffix::Exact(selected),
+            Some((offered, mut flow)),
+        ) => {
+            match (offered, selected) {
+                (LanePlan::ControlOnly, LanePlan::Full) => return Err(EndpointError::Capability),
+                // These lanes are still private. Release the grant without
+                // sending a Cancel for a lane the peer never admitted.
+                (LanePlan::Full, LanePlan::ControlOnly) => flow.retire(BULK),
+                _ => {}
+            }
+            Ok(ClientEndpoint::Mux(AdmittedSocket {
+                stream,
+                protocol,
+                proof,
+                flow,
+                scope: (),
+            }))
+        }
         (
             ServerMessage::Response {
                 response: ServerResponse::Accepted,
@@ -262,7 +305,7 @@ pub fn accept<C>(
             proof,
             first.request_id,
             ServerMessage::Error(error.clone()),
-            false,
+            &[],
         )?;
         return Err(EndpointError::Refused(error));
     }
@@ -307,7 +350,7 @@ pub fn accept<C>(
                 resumed: Vec::new(),
             },
         },
-        false,
+        &[],
     )?;
 
     let (auth, suffix): (ClientEnvelope, _) =
@@ -319,9 +362,11 @@ pub fn accept<C>(
     let ClientRequest::Authenticate { authority } = auth.request else {
         return Err(EndpointError::InvalidEnvelope);
     };
-    if suffix != Suffix::Mux {
-        return Err(EndpointError::Capability);
-    }
+    let exact_plan = match suffix {
+        Suffix::Exact(plan) => Some(plan),
+        Suffix::Flexible => None,
+        _ => return Err(EndpointError::Capability),
+    };
     let scope = match authorize(peer, authority, deadline) {
         Ok(scope) => scope,
         Err(error) => {
@@ -332,13 +377,17 @@ pub fn accept<C>(
                 proof,
                 auth_id,
                 ServerMessage::Error(error.clone()),
-                false,
+                &[],
             )?;
             return Err(EndpointError::Refused(error));
         }
     };
-    let flow = match prepare_flow(receive_budget) {
-        Ok(flow) => flow,
+    let reservation = match exact_plan {
+        Some(plan) => prepare_flow(receive_budget, plan).map(|flow| (plan, flow)),
+        None => prepare_preferred_flow(receive_budget),
+    };
+    let (selected, flow) = match reservation {
+        Ok(reservation) => reservation,
         Err(error) => {
             send_reply(
                 &mut stream,
@@ -351,7 +400,7 @@ pub fn accept<C>(
                     error.to_string(),
                     true,
                 )),
-                false,
+                &[],
             )?;
             return Err(error.into());
         }
@@ -365,7 +414,7 @@ pub fn accept<C>(
         ServerMessage::Response {
             response: ServerResponse::Accepted,
         },
-        true,
+        selected.marker(),
     )?;
     Ok(ServerEndpoint::Mux(AdmittedSocket {
         stream,
@@ -376,9 +425,19 @@ pub fn accept<C>(
     }))
 }
 
-fn prepare_flow(budget: ReceiveBudget) -> Result<Flow, FlowError> {
+fn prepare_preferred_flow(budget: ReceiveBudget) -> Result<(LanePlan, Flow), FlowError> {
+    match prepare_flow(budget.clone(), LanePlan::Full) {
+        Ok(flow) => Ok((LanePlan::Full, flow)),
+        Err(FlowError::ReceiveLimit) => {
+            prepare_flow(budget, LanePlan::ControlOnly).map(|flow| (LanePlan::ControlOnly, flow))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn prepare_flow(budget: ReceiveBudget, plan: LanePlan) -> Result<Flow, FlowError> {
     let mut flow = Flow::with_receive_budget(budget);
-    for (id, traffic) in LANES {
+    for &(id, traffic) in plan.lanes() {
         flow.register(id, traffic)?;
     }
     Ok(flow)
@@ -387,7 +446,8 @@ fn prepare_flow(budget: ReceiveBudget) -> Result<Flow, FlowError> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Suffix {
     Ordinary,
-    Mux,
+    Exact(LanePlan),
+    Flexible,
     Unknown,
 }
 
@@ -412,7 +472,9 @@ fn receive<T: DeserializeOwned>(
         .map_err(FrameError::from)?;
     let suffix = match suffix {
         [] => Suffix::Ordinary,
-        bytes if bytes == MARKER => Suffix::Mux,
+        bytes if bytes == FULL_MARKER => Suffix::Exact(LanePlan::Full),
+        bytes if bytes == CONTROL_MARKER => Suffix::Exact(LanePlan::ControlOnly),
+        bytes if bytes == FLEXIBLE_MARKER => Suffix::Flexible,
         _ => Suffix::Unknown,
     };
     Ok((packet, suffix))
@@ -426,7 +488,7 @@ fn send_reply(
     proof: &HostSessionProof,
     request_id: u64,
     message: ServerMessage,
-    mux: bool,
+    trailer: &[u8],
 ) -> Result<(), EndpointError> {
     send(
         stream,
@@ -439,7 +501,7 @@ fn send_reply(
             proof: proof.clone(),
             message,
         },
-        mux,
+        trailer,
     )
 }
 
@@ -449,19 +511,18 @@ fn send(
     protocol: u16,
     maximum: usize,
     packet: &impl Serialize,
-    mux: bool,
+    trailer: &[u8],
 ) -> Result<(), EndpointError> {
-    let suffix = if mux { MARKER } else { &[] };
     let mut wire = Vec::new();
     let length = encoding_for(protocol, || {
-        encode_frame(&mut wire, maximum - suffix.len(), packet)
+        encode_frame(&mut wire, maximum.saturating_sub(trailer.len()), packet)
     })?;
-    let framed_length = length + suffix.len();
-    wire.try_reserve_exact(suffix.len())
+    let framed_length = length + trailer.len();
+    wire.try_reserve_exact(trailer.len())
         .map_err(|_| FrameError::Allocation {
             requested: framed_length,
         })?;
-    wire.extend_from_slice(suffix);
+    wire.extend_from_slice(trailer);
     wire[..LENGTH_PREFIX_BYTES].copy_from_slice(&(framed_length as u32).to_be_bytes());
     DeadlineWriter::new(stream, deadline).write_all(&wire)?;
     Ok(())
