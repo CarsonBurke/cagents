@@ -4859,34 +4859,296 @@ fn a_pending_subagent_call_is_listed_once_it_starts() {
     );
 }
 
-/// A subagent's request after its turn has ended does not show it waiting
-/// again.
-#[test]
-fn an_ended_subagent_asking_is_not_shown_waiting() {
-    let mut acp = adapter(&[], None);
-    let session = ready(&mut acp);
-    let turn = prompt(&mut acp, "Have a subagent build it.");
+fn settle_parent_with_child(acp: &mut Acp, session: &str) {
+    let turn = prompt(acp, "Have a subagent build it.");
     acp.receive(update(
-        &session,
-        invoke("call_1", "Builder", "Run make.", "in_progress"),
+        session,
+        invoke("call_1", "Builder", "Run make.", "completed"),
     ))
     .unwrap();
     acp.receive(update(
-        &session,
-        child_command(CHILD, "call_2", "make all", "in_progress"),
+        session,
+        child_command(CHILD, "call_2", "make install", "pending"),
     ))
     .unwrap();
     acp.receive(reply(&turn, json!({"stopReason": "end_turn"})))
         .unwrap();
+}
+
+#[test]
+fn a_saved_invocation_names_an_earlier_child_without_starting_a_pending_invocation() {
+    let home = tempfile::tempdir().unwrap();
+    let mut launch = launch(&[], None);
+    launch.provider = crate::agent::Provider::Antigravity;
+    launch
+        .recipe
+        .environment
+        .insert("HOME".into(), home.path().to_str().unwrap().into());
+    let (_, mut acp) = prepare(&TEST_PROFILE, &launch).unwrap();
+    let session = ready(&mut acp);
+    let turn = prompt(&mut acp, "Have a subagent build it.");
+    acp.receive(update(
+        &session,
+        invoke("call_1", "Builder", "Build the project.", "completed"),
+    ))
+    .unwrap();
+    let _record = write_subagent_record(home.path(), &session, "call_1", CHILD);
+    acp.receive(reply(&turn, json!({"stopReason": "end_turn"})))
+        .unwrap();
+
+    prompt(&mut acp, "Start another check.");
+    let pending = acp
+        .receive(update(
+            &session,
+            invoke("call_held", "Linter", "Run lints.", "pending"),
+        ))
+        .unwrap();
+    assert!(listed(&pending).is_empty());
     let step = acp
         .receive(asks(
             &session,
-            "1",
-            child_command(CHILD, "call_3", "make install", "pending"),
+            "child-approval",
+            child_command(CHILD, "call_2", "make install", "pending"),
         ))
         .unwrap();
     assert_eq!(request(&step).title, "Builder: make install");
+    assert_eq!(child_steps(&step)[0].0, "tool:call_1");
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Running), Some(true))]
+    );
+}
+
+#[test]
+fn an_out_of_turn_child_approval_stays_answerable_across_a_parent_prompt() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    settle_parent_with_child(&mut acp, &session);
+    let parent = prompt(&mut acp, "Summarize the build.");
+    let step = acp
+        .receive(asks(
+            &session,
+            "child-approval",
+            child_command(CHILD, "call_2", "make install", "pending"),
+        ))
+        .unwrap();
+    let approval = request(&step);
+    assert_eq!(approval.title, "Builder: make install");
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Running), Some(true))]
+    );
+    assert!(step.writes.is_empty());
+    assert_eq!(child_steps(&step).last().unwrap().2, ToolStatus::Running);
+    let step = acp
+        .receive(reply(&parent, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(
+        step.writes
+            .iter()
+            .all(|write| write["method"] == "session/list"),
+        "{:?}",
+        step.writes
+    );
+    assert!(child_steps(&step).is_empty());
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Waiting(false) | Event::RequestResolved { .. }))
+    );
+
+    let step = acp
+        .command(Command::Answer {
+            request_id: approval.id,
+            action: "allow".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(only_write(&step)["id"], "child-approval");
+    assert_eq!(only_write(&step)["result"]["outcome"]["optionId"], "allow");
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Ended), Some(false))]
+    );
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Waiting(false)))
+    );
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "call_2", "make install", "completed"),
+        ))
+        .unwrap();
+    assert_eq!(child_steps(&step)[0].2, ToolStatus::Succeeded);
+    assert_eq!(prompt(&mut acp, "Continue.")["method"], "session/prompt");
+}
+
+#[test]
+fn stopping_antigravity_cancels_a_pending_background_child_approval() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    settle_parent_with_child(&mut acp, &session);
+    let approval = asks(
+        &session,
+        "child-approval",
+        child_command(CHILD, "call_2", "make install", "pending"),
+    );
+    acp.receive(approval).unwrap();
+    let parent = prompt(&mut acp, "Summarize the build.");
+
+    let step = acp.command(Command::Interrupt).unwrap();
+    assert_eq!(step.writes[0]["method"], "session/cancel");
+    assert_eq!(step.writes[1]["id"], "child-approval");
+    assert_eq!(step.writes[1]["result"]["outcome"]["outcome"], "cancelled");
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Ended), Some(false))]
+    );
+    assert_eq!(child_steps(&step)[0].2, ToolStatus::Stopped);
+    acp.receive(reply(&parent, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    assert_eq!(prompt(&mut acp, "Continue.")["method"], "session/prompt");
+}
+
+#[test]
+fn an_out_of_turn_child_question_reaches_its_row_before_the_tool_update() {
+    for known_child in [false, true] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        if known_child {
+            settle_parent_with_child(&mut acp, &session);
+        }
+        let call = format!("{CHILD}:call_ask");
+        if known_child {
+            acp.receive(update(
+                &session,
+                json!({"sessionUpdate": "tool_call_update",
+                "toolCallId": call, "status": "pending"}),
+            ))
+            .unwrap();
+        }
+        let mut form = agy_questions(&session);
+        form["params"]["toolCallId"] = json!(call);
+        let step = acp.receive(form).unwrap();
+        let question = request(&step);
+        let (id, who) = if known_child {
+            ("tool:call_1", "Builder")
+        } else {
+            (CHILD, "Subagent")
+        };
+        assert_eq!(question.title, format!("{who} asks"));
+        assert_eq!(child_steps(&step)[0].0, id);
+        assert!(items(&step).is_empty());
+        assert!(listed(&step).contains(&(id, "", Some(ToolStatus::Running), Some(true))));
+        assert!(step.writes.is_empty());
+        assert!(acp.turn.is_none());
+
+        let step = acp
+            .command(Command::Answer {
+                request_id: question.id,
+                action: "accept".into(),
+                answers: vec![chat::Answer {
+                    field: "q1".into(),
+                    values: vec!["red".into()],
+                }],
+            })
+            .unwrap();
+        assert_eq!(only_write(&step)["result"]["action"], "accept");
+        assert_eq!(only_write(&step)["result"]["content"]["q1"], "2");
+        assert!(step.events.iter().any(|event| matches!(event,
+            Event::SubagentItem { id: child, item }
+                if child == id && item.id == format!("tool:{call}")
+                && matches!(&item.content, ItemContent::Tool { output, .. } if output.contains("Answered: red")))));
+        assert_eq!(
+            listed(&step),
+            [(id, "", Some(ToolStatus::Ended), Some(false))]
+        );
+        assert_eq!(prompt(&mut acp, "Continue.")["method"], "session/prompt");
+    }
+}
+
+#[test]
+fn an_open_background_question_keeps_its_child_and_call_through_retention() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut acp = adapter(&[], None);
+    acp.question_records = Some(question_records(data.path(), home.path()));
+    let session = ready(&mut acp);
+    let call = format!("{CHILD}:call_ask");
+    let mut form = agy_questions(&session);
+    form["params"]["toolCallId"] = json!(call);
+    // agy can send a sparse update before the form names the call.
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call_update",
+        "toolCallId": call, "status": "pending"}),
+    ))
+    .unwrap();
+    let question = request(&acp.receive(form).unwrap());
+
+    for id in 1..=subagents::MAX_CHILDREN {
+        let child = uuid::Uuid::from_u128(id as u128).to_string();
+        acp.receive(update(
+            &session,
+            child_command(&child, "read", "ls", "completed"),
+        ))
+        .unwrap();
+    }
+    for id in 0..tools::MAX_CALLS {
+        acp.receive(update(
+            &session,
+            child_command(CHILD, &format!("read_{id}"), "ls", "completed"),
+        ))
+        .unwrap();
+    }
+    let step = acp
+        .command(Command::Answer {
+            request_id: question.id,
+            action: "accept".into(),
+            answers: vec![chat::Answer {
+                field: "q1".into(),
+                values: vec!["blue".into()],
+            }],
+        })
+        .unwrap();
+    assert_eq!(only_write(&step)["result"]["content"]["q1"], "3");
+    assert_eq!(child_steps(&step)[0].0, CHILD);
+    assert!(
+        acp.question_records
+            .as_ref()
+            .unwrap()
+            .load(&session, &call)
+            .unwrap()
+            .contains("Answered: blue")
+    );
+}
+
+#[test]
+fn withdrawing_one_of_two_background_requests_keeps_the_child_waiting() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    settle_parent_with_child(&mut acp, &session);
+    for (rpc, call) in [("ask-1", "call_3"), ("ask-2", "call_4")] {
+        acp.receive(asks(
+            &session,
+            rpc,
+            child_command(CHILD, call, "make check", "pending"),
+        ))
+        .unwrap();
+    }
+    let withdraw = |id: &str| rpc::notification("$/cancel_request", json!({"requestId": id}));
+    let step = acp.receive(withdraw("ask-1")).unwrap();
     assert!(listed(&step).is_empty());
+    assert_eq!(child_steps(&step)[0].2, ToolStatus::Stopped);
+    let step = acp.receive(withdraw("ask-2")).unwrap();
+    assert_eq!(child_steps(&step)[0].2, ToolStatus::Stopped);
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Ended), Some(false))]
+    );
 }
 
 /// Stopping a turn while a subagent asks cancels the request, ends the

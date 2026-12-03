@@ -34,7 +34,9 @@ word:
               the turn fails the command
   subagent    starts a subagent, which asks to run `make check`; refusing
               it leaves the checks unrun, stopping the turn fails it. Add
-              "recorded" for two invocations whose child link is on disk
+              "recorded" for two invocations whose child link is on disk,
+              or "idle approval"/"idle question" for a child request after
+              the parent prompt has replied
   garbage     prints a line that is not JSON in the middle of its answer
   files       asks the client to read a file and reports what it was told
   mode        switches its own mode and reports its new config options
@@ -542,7 +544,7 @@ class Agent:
         handler = getattr(self, "on_" + method.replace("/", "_"), None)
         if handler is None:
             return fail(id, -32601, f"Method not found: {method}")
-        if method == "session/prompt" and in_turn:
+        if method == "session/prompt" and in_turn and params.get("sessionId") in self.owed:
             return self.steer(id, params)
         handler(id, params)
 
@@ -745,10 +747,12 @@ class Agent:
         self.cancelled.discard(session.id)
         self.owed[session.id] = id
         try:
-            self.turn(session, params)
+            after = self.turn(session, params)
         finally:
             self.owed.pop(session.id, None)
             self.steered.pop(session.id, None)
+        if after is not None:
+            after()
 
     def turn(self, session, params):
         id = self.owed[session.id]
@@ -761,6 +765,7 @@ class Agent:
         self.remember(session)
         words = set(re.findall(r"[a-z]+", text.lower()))
         stop = "end_turn"
+        after = None
         if "auth" in words:
             return signed_out(id)
         if "allowance" in words:
@@ -783,6 +788,14 @@ class Agent:
             stop = self.long(session)
         elif "background" in words:
             stop = self.background(session)
+        elif SHAPE == "agy" and {"subagent", "idle"} <= words:
+            child = self.start_idle_child(session)
+            if "question" in words:
+                after = lambda: self.question(session, child=child)
+            else:
+                after = lambda: self.subagent_command(
+                    session, "make check", "All checks passed.\n", child=child,
+                )
         elif "subagent" in words:
             stop = self.subagent(session, parallel="parallel" in words,
                                  late_identity="late" in words,
@@ -837,6 +850,7 @@ class Agent:
         if SHAPE == "agy":
             result["usage"] = USAGE
         reply(self.owed[session.id], result)
+        return after if stop == "end_turn" else None
 
     def say(self, session, text, message=None):
         message = message or str(uuid.uuid4())
@@ -1026,7 +1040,7 @@ class Agent:
         self.say(session, "Left config.toml unchanged.")
         return "end_turn"
 
-    def question(self, session, both=False, late=False):
+    def question(self, session, both=False, late=False, child=None):
         """Antigravity 1.5.20's `ask_question`, as recorded with
         gemini-3.8-flash: the call, then a form to a client that offers
         forms, otherwise the questions as numbered prose and the end of the
@@ -1038,7 +1052,7 @@ class Agent:
                                   "Copy them from the build host over SSH",
                                   "They're on a backup disk; I'll mount it",
                                   "Use the 1-minute bars and resample them"]}]
-        if late:
+        if late or child:
             questions = [{"question": "Which color should the logo use?",
                           "is_multi_select": False,
                           "options": ["Green", "Red", "Blue"]}]
@@ -1047,12 +1061,14 @@ class Agent:
                               "is_multi_select": True,
                               "options": ["SPY", "QQQ", "IWM"]})
         call = "call_" + uuid.uuid4().hex[:16]
+        if child:
+            call = f"{child}:{call}"
         args = {"questions": questions}
         for status in ("in_progress", "pending"):
             session.update({"sessionUpdate": "tool_call" if status == "in_progress" else "tool_call_update",
                             "toolCallId": call, "name": "ask_question", "args": args,
                             "status": status, "kind": "other", "title": "Run ask_question",
-                            "rawInput": args})
+                            "rawInput": args}, record=child is None)
         if late and not self.pause(60, session):
             session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
                             "status": "failed"})
@@ -1081,10 +1097,10 @@ class Agent:
         result = answer.get("result") or {}
         if session.id in self.cancelled or result.get("action") == "cancel":
             session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
-                            "status": "failed"})
+                            "status": "failed"}, record=child is None)
             return "cancelled"
         session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
-                        "status": "completed"})
+                        "status": "completed"}, record=child is None)
         if result.get("action") != "accept":
             self.say(session, "You skipped the question, so I'll stop here.")
             return "end_turn"
@@ -1196,6 +1212,16 @@ class Agent:
                         "rawOutput": {"output": "built\n", "exit_code": 0}})
         self.say(session, "The build finished.")
         return "end_turn"
+
+    def start_idle_child(self, session):
+        """Establish the child session before the parent returns end_turn."""
+        child = str(uuid.uuid4())
+        self.invoke_subagent(session, "Release Checker", "Check the release configuration.")
+        session.update({"sessionUpdate": "tool_call", "toolCallId": f"{child}:call_prepare",
+                        "kind": "execute", "title": "git diff --stat", "status": "completed"},
+                       record=False)
+        self.say(session, "Release Checker is handling the release checks.")
+        return child
 
     def subagent(self, session, parallel, late_identity, recorded_identity):
         """Antigravity 1.5.17 completes the invocation when the child starts.
