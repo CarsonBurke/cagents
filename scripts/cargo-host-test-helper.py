@@ -104,9 +104,9 @@ def selected_host(metadata, parsed):
     """The daemon, shared library and optional CLI whose binaries HOST tests need.
 
     Only the daemon package's tests run the CLI. The shared library's HOST
-    tests, and those of the daemon's own path dependencies such as its native
-    chat, need just the retained daemon. Before its split, the shared library
-    itself owned cagentsd as a binary requiring the host feature."""
+    tests and the native chat package's tests need just the retained daemon.
+    Before its split, the shared library owned cagentsd as a binary requiring
+    the host feature."""
     packages = metadata.get("packages", [])
     daemon = next((package for package in packages if has_bin(package, "cagentsd")), None)
     library = next((package for package in packages if package["name"] == "cagents"), None)
@@ -115,8 +115,9 @@ def selected_host(metadata, parsed):
     if daemon["name"] != "cagents" and is_selected(metadata, daemon, parsed):
         cli = next((package for package in packages if has_bin(package, "cagents")), None)
         return daemon, library, cli, True
-    parts = {dependency["name"] for dependency in daemon.get("dependencies", []) if dependency.get("path")}
-    if any(package["name"] in parts and package is not library and is_selected(metadata, package, parsed)
+    # The daemon also depends on shared crates such as the Git watcher, whose
+    # tests run in the UI lanes and never start a retained actor.
+    if any(package["name"] == "cagents-chat-host" and is_selected(metadata, package, parsed)
            for package in packages):
         return daemon, library, None, False
     if library and is_selected(metadata, library, parsed) and enables_host(library, parsed):
