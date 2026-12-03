@@ -1495,6 +1495,16 @@ impl HandshakeError {
             Self::Unanswered(message) | Self::Transport(message) => message,
         }
     }
+
+    fn into_start_failure(self) -> StartFailure {
+        match self {
+            Self::Protocol(error) => start_failure(error),
+            Self::ProofChanged(error) => StartFailure::retry(
+                error.map_or_else(|| "Daemon proof changed".into(), |error| error.message),
+            ),
+            Self::Unanswered(message) | Self::Transport(message) => StartFailure::retry(message),
+        }
+    }
 }
 fn receive_start(
     stream: &mut UnixStream,
@@ -1512,14 +1522,29 @@ fn receive_start_with_timeout(
     proof: Option<&HostSessionProof>,
     timeout: Duration,
 ) -> Result<ServerResponse, StartFailure> {
-    receive_handshake(stream, codec, request_id, proof, timeout).map_err(|error| match error {
-        HandshakeError::Protocol(error) => start_failure(error),
-        HandshakeError::ProofChanged(error) => StartFailure::retry(
-            error.map_or_else(|| "Daemon proof changed".into(), |error| error.message),
-        ),
-        HandshakeError::Unanswered(message) | HandshakeError::Transport(message) => {
-            StartFailure::retry(message)
+    receive_handshake(stream, codec, request_id, proof, timeout)
+        .map_err(HandshakeError::into_start_failure)
+}
+
+/// Read the answer to ResolveUpgradeChat. For this lookup a missing owner
+/// means the daemon verified a saved chat that needs an explicit reopen.
+fn receive_upgrade_chat(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    request_id: u64,
+    proof: &HostSessionProof,
+) -> Result<ServerResponse, StartFailure> {
+    let response = receive_handshake(stream, codec, request_id, Some(proof), CHAT_ATTACH_TIMEOUT);
+    response.map_err(|error| match error {
+        HandshakeError::Protocol(error)
+            if error.code == ipc::ProtocolErrorCode::TerminalNotFound && error.retryable =>
+        {
+            StartFailure {
+                message: error.message,
+                recovery: super::Recovery::DaemonLost,
+            }
         }
+        error => error.into_start_failure(),
     })
 }
 #[cfg(test)]
@@ -1981,7 +2006,7 @@ fn restore(
                 },
             )
             .map_err(|error| error.to_string())?;
-        match receive_start(stream, codec, request_id, Some(proof)) {
+        match receive_upgrade_chat(stream, codec, request_id, proof) {
             Ok(ServerResponse::UpgradeChatResolved { session: restored })
                 if restored.id == session.id
                     && restored.proof.as_ref() == Some(proof)
@@ -2014,6 +2039,11 @@ fn restore(
                     message: "The daemon answered this chat's upgrade lineage with a different conversation.".into(),
                     recovery: super::Recovery::Blocked,
                 });
+            }
+            Err(failure)
+                if failure.recovery == super::Recovery::DaemonLost && !retry_explicit_start =>
+            {
+                return Err(failure);
             }
             // A daemon an installer stopped and restarted never wrote an
             // upgrade checkpoint, which is the ordinary case after an
@@ -3090,7 +3120,7 @@ impl ClientHandle {
                     },
                 )
                 .map_err(|error| error.to_string())?;
-            match receive_start(&mut stream, &mut codec, request_id, Some(&proof))? {
+            match receive_upgrade_chat(&mut stream, &mut codec, request_id, &proof)? {
                 ServerResponse::UpgradeChatResolved { session: resolved }
                     if resolved == expected => {}
                 _ => return Err("The daemon did not authenticate the exact canonical chat".into()),

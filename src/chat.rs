@@ -1425,6 +1425,9 @@ pub enum Recovery {
     /// restore does, only meets the same refusal; an explicit start of the
     /// saved conversation reopens it, and the reader has to ask for that.
     UpdateStopped,
+    /// The daemon that hosted the saved conversation is gone. The reader can
+    /// ask to reopen it after checking for an exact current owner.
+    DaemonLost,
 }
 
 impl Recovery {
@@ -1433,7 +1436,11 @@ impl Recovery {
     pub fn is_blocked(self) -> bool {
         matches!(
             self,
-            Self::Blocked | Self::AfterRestart | Self::UpdateRecovery | Self::UpdateStopped
+            Self::Blocked
+                | Self::AfterRestart
+                | Self::UpdateRecovery
+                | Self::UpdateStopped
+                | Self::DaemonLost
         )
     }
 }

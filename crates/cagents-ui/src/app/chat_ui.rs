@@ -13777,7 +13777,7 @@ impl Cagents {
             .startup_gate
             .initial_panes
             .chat_intent(card, initial_session, intent);
-        if intent == chat::Intent::Start
+        if matches!(intent, chat::Intent::Start | chat::Intent::RetryStart)
             && source.is_none()
             && !terminate_source
             && upgrade_admission.is_none()

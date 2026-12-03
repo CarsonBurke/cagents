@@ -1236,6 +1236,42 @@ mod tests {
         assert!(runtime.disconnected && !runtime.reattaching);
     }
 
+    #[test]
+    fn a_managed_chat_its_daemon_left_reopens_only_when_the_reader_asks() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        super::super::tests::write(&mut app, card, "Keep this unsent note.");
+        let source = chat_runtime(&app, card).session.clone();
+        app.workspace_model
+            .agents
+            .push(crate::app::channel_ui::close_tests::agent(&source));
+        lose(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        assert_eq!(
+            app.chat_ui.attempt(card).map(|attempt| attempt.intent),
+            Some(chat::Intent::RestoreExisting)
+        );
+        refuse(&mut app, card, chat::Recovery::DaemonLost);
+        assert!(app.chat_ui.reattach.gave_up(card));
+        assert!(attempt(&app, card).is_none());
+        assert_eq!(
+            chat_runtime(&app, card).stopped(false, false).primary,
+            Some((
+                super::blocked_recovery::REOPEN_LABEL,
+                stopped::Press::Reopen,
+                true
+            ))
+        );
+        drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+        let reopened = app.chat_ui.attempt(card).expect("the reader's reopen");
+        assert_eq!(reopened.intent, chat::Intent::RetryStart);
+        assert_eq!(reopened.session, source);
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim_end(),
+            "Keep this unsent note."
+        );
+    }
+
     /// Reconnect now on an agent's pane makes the attempt the window was
     /// waiting to make, not the reader's own kind, which starts a provider.
     #[test]

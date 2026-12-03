@@ -2883,6 +2883,24 @@ fn negotiate_with_restore_policy(
     ClientRequest,
     Option<(Session, Session)>,
 ) {
+    let intent = if existing_only {
+        Intent::RestoreExisting
+    } else {
+        Intent::Restore
+    };
+    negotiate_with_restore_intent(live, session, answer, intent)
+}
+
+fn negotiate_with_restore_intent(
+    live: &HostSessionProof,
+    session: Session,
+    answer: ServerMessage,
+    intent: Intent,
+) -> (
+    Result<ClientRequest, StartFailure>,
+    ClientRequest,
+    Option<(Session, Session)>,
+) {
     let (mut client, mut server) = UnixStream::pair().unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -2890,6 +2908,23 @@ fn negotiate_with_restore_policy(
     let proof = live.clone();
     let worker = thread::spawn(move || {
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        if intent == Intent::RetryStart {
+            let inventory: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            assert!(matches!(inventory.request, ClientRequest::ChatList));
+            codec
+                .write(
+                    &mut server,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(inventory.request_id),
+                        proof: proof.clone(),
+                        message: ServerMessage::Response {
+                            response: ServerResponse::ChatListed { sessions: vec![] },
+                        },
+                    },
+                )
+                .unwrap();
+        }
         let envelope: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
         codec
             .write(
@@ -2915,14 +2950,51 @@ fn negotiate_with_restore_policy(
         session,
         &mut recovery,
         &mut None,
-        if existing_only {
-            Intent::RestoreExisting
-        } else {
-            Intent::Restore
-        },
+        intent,
         &|_| {},
     );
     (outcome, worker.join().unwrap(), recovery)
+}
+
+#[test]
+fn a_missing_daemon_owned_chat_reopens_only_on_an_explicit_retry() {
+    use ipc::ProtocolErrorCode::TerminalNotFound;
+    let live = host_proof("successor");
+    let saved = omp_card(Some(CONVERSATION), Some(host_proof("missing")));
+    let missing = ipc::ProtocolError::new(TerminalNotFound, "Saved chat owner is gone", true);
+    // The same established error outside Resolve still has the generic
+    // retry behavior that older clients use.
+    assert_eq!(
+        start_failure(missing.clone()).recovery,
+        super::super::Recovery::Retry
+    );
+    for intent in [Intent::RestoreExisting, Intent::Restore, Intent::RetryStart] {
+        let (outcome, request, _) = negotiate_with_restore_intent(
+            &live,
+            saved.clone(),
+            ServerMessage::Error(missing.clone()),
+            intent,
+        );
+        assert!(matches!(
+            request,
+            ClientRequest::ResolveUpgradeChat { source } if source == saved
+        ));
+        if intent == Intent::RetryStart {
+            let mut expected = saved.clone();
+            expected.proof = Some(live.clone());
+            assert!(matches!(
+                outcome,
+                Ok(ClientRequest::ChatStart {
+                    session, source: None, terminate_source: false, ..
+                }) if session == expected
+            ));
+        } else {
+            assert_eq!(
+                outcome.unwrap_err().recovery,
+                super::super::Recovery::DaemonLost
+            );
+        }
+    }
 }
 
 #[test]
