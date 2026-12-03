@@ -24,22 +24,9 @@ pub enum Sort {
 
 impl Sort {
     const ALL: [Self; 3] = [Self::Headroom, Self::Reset, Self::Name];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Headroom => "Headroom",
-            Self::Reset => "Reset",
-            Self::Name => "Name",
-        }
-    }
-
-    fn description(self) -> &'static str {
-        match self {
-            Self::Headroom => "Most left first",
-            Self::Reset => "Soonest reset first",
-            Self::Name => "By name",
-        }
-    }
+    /// What the sort picker says for each order in [`Self::ALL`]: the order
+    /// itself, so the closed picker reads as the order the rows are in.
+    const LABELS: [&'static str; 3] = ["Most usage left first", "Soonest reset first", "By name"];
 }
 
 /// The pane's own interface state.
@@ -218,12 +205,12 @@ struct Layout {
     /// Too narrow for a row of columns: each account's figures go on a
     /// line of their own under its name, each titled.
     stacked: bool,
-    /// Too narrow for the pane's description beside its controls.
+    /// Too narrow for the pane's title beside its controls.
     compact_toolbar: bool,
 }
 
-/// Below this the toolbar's description goes above its controls.
-const TOOLBAR_MIN_WIDTH: f32 = 600.0;
+/// Below this the pane's title goes above its controls.
+const TOOLBAR_MIN_WIDTH: f32 = 520.0;
 
 #[cfg(test)]
 fn layout(width: f32) -> Layout {
@@ -554,17 +541,14 @@ fn table_layout(state: &State, width: f32) -> (Vec<Provider>, Layout) {
 fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     let state = &app.account_ui;
     let (providers, layout) = table_layout(state, width);
-    let mut sections: Vec<Element<'_, Message>> =
-        vec![toolbar(state, &layout, app.codex_browser_busy())];
     let project = app.accounts_project();
-    if let Some((_, name, _)) = project {
-        sections.push(
-            design::caption(format!(
-                "Project: {name} · Choose ‘Use for this project’ from an account’s menu to use it for new conversations in every worktree."
-            ))
-            .into(),
-        );
-    }
+    let mut sections: Vec<Element<'_, Message>> = vec![toolbar(
+        state,
+        &layout,
+        app.codex_browser_busy(),
+        &providers,
+        project,
+    )];
     if let Some((provider, path)) = &state.table.link {
         sections.push(link_form(state, *provider, path));
     }
@@ -591,28 +575,23 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     .into()
 }
 
-fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element<'a, Message> {
+/// The pane's title with its sort order and Add account, and under it what
+/// the reader needs to know about where these accounts apply.
+fn toolbar<'a>(
+    state: &'a State,
+    layout: &Layout,
+    browser_busy: bool,
+    providers: &[Provider],
+    project: Option<(crate::model::ProjectId, &str, &Path)>,
+) -> Element<'a, Message> {
     let action = |action| Message::AccountUi(action);
-    let sort = crate::ui_controls::segmented_controls(
-        Sort::ALL
-            .into_iter()
-            .map(|sort| {
-                let selected = state.table.sort == sort;
-                crate::interaction::tooltip(
-                    widget::button::custom(
-                        design::caption(sort.label())
-                            .class(cosmic::theme::Text::Default)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
-                    )
-                    .name(sort.description())
-                    .selected(selected)
-                    .class(crate::ui_controls::control_style(selected, None))
-                    .padding([space::XXS, space::S])
-                    .on_press(action(Action::Sort(sort))),
-                    sort.description(),
-                )
-            })
-            .collect(),
+    let sort = crate::interaction::tooltip(
+        crate::ui_controls::field::select(
+            &Sort::LABELS[..],
+            Sort::ALL.iter().position(|sort| *sort == state.table.sort),
+            |index| Message::AccountUi(Action::Sort(Sort::ALL[index])),
+        ),
+        "Sort accounts",
     );
     let mut add_content: Vec<Element<'a, Message>> = vec![
         widget::icon(Icon::Plus.handle())
@@ -660,49 +639,83 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
                 ),
             )
         });
-    let (title, caption) = match crate::device::selected() {
-        Some(device) => (
-            format!("Accounts on {}", device.name).into(),
-            "Showing or hiding providers applies to this computer.",
-        ),
-        None => (
-            Cow::Borrowed("Accounts"),
-            "Compare usage limits and available resets across your accounts.",
-        ),
-    };
-    let description = widget::column::with_children(vec![
-        design::heading(title).into(),
-        design::caption(caption)
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .into(),
-    ])
-    .spacing(space::XS)
+    // The page title is the size of Settings' and says only which accounts
+    // these are; what the pane is for needs no sentence of its own.
+    let device = crate::device::selected();
+    let title = design::display(match device {
+        Some(device) => Cow::Owned(format!("Accounts on {}", device.name)),
+        None => Cow::Borrowed("Accounts"),
+    })
     .width(Length::Fill);
-    if layout.compact_toolbar {
-        return widget::column::with_children(vec![
-            description.into(),
-            widget::row::with_children(
-                [sort, iced::widget::Space::new().width(Length::Fill).into()]
-                    .into_iter()
-                    .chain(add)
-                    .collect::<Vec<_>>(),
-            )
+    let controls = |leading: Element<'a, Message>| -> Element<'a, Message> {
+        widget::row::with_children([leading, sort].into_iter().chain(add))
             .spacing(space::M)
             .align_y(Alignment::Center)
-            .into(),
-        ])
-        .spacing(space::M)
-        .into();
+            .into()
+    };
+    // A narrow pane gives the title its own line and puts the controls, at
+    // the same right edge, under what it says.
+    let (title_row, below) = if layout.compact_toolbar {
+        (
+            title.into(),
+            Some(controls(
+                iced::widget::Space::new().width(Length::Fill).into(),
+            )),
+        )
+    } else {
+        (controls(title.into()), None)
+    };
+    let mut header = vec![title_row];
+    // Under the title, as in Settings: where these choices apply, and the
+    // accounts this project uses.
+    let descriptions = device
+        .map(|_| Cow::Borrowed("Showing or hiding providers applies to this computer."))
+        .into_iter()
+        .chain(project.and_then(|project| project_accounts(state, providers, project)));
+    for description in descriptions {
+        header.push(
+            iced::widget::Space::new()
+                .height(design::rhythm::TITLE_TO_DESCRIPTION)
+                .into(),
+        );
+        header.push(design::description(description).into());
     }
-    widget::row::with_children(
-        [description.into(), sort]
-            .into_iter()
-            .chain(add)
-            .collect::<Vec<_>>(),
-    )
-    .spacing(space::M)
-    .align_y(Alignment::Center)
-    .into()
+    if let Some(controls) = below {
+        header.push(iced::widget::Space::new().height(space::M).into());
+        header.push(controls);
+    }
+    widget::column::with_children(header).into()
+}
+
+/// Which account the selected project uses for each provider it chose one
+/// for, such as "atlas uses Work for Claude Code.", or `None` while it
+/// uses the defaults. Choosing one is left to an account's menu.
+fn project_accounts(
+    state: &State,
+    providers: &[Provider],
+    (_, name, repository): (crate::model::ProjectId, &str, &Path),
+) -> Option<Cow<'static, str>> {
+    let chosen: Vec<String> = providers
+        .iter()
+        .filter_map(|provider| {
+            state
+                .of(*provider)
+                .filter(|account| listed(state, account))
+                .find(|account| {
+                    state
+                        .registry
+                        .is_project_default(repository, &account.account)
+                })
+                .map(|account| format!("{} for {}", state.display_name(account), provider.label()))
+        })
+        .collect();
+    let (last, rest) = chosen.split_last()?;
+    let accounts = if rest.is_empty() {
+        last.clone()
+    } else {
+        format!("{} and {last}", rest.join(", "))
+    };
+    Some(Cow::Owned(format!("{name} uses {accounts}.")))
 }
 
 /// The providers turned off in the settings, each with the way to turn it
@@ -2843,6 +2856,54 @@ pub(in crate::app) mod tests {
         ])
         .into();
         rendered_texts(element, width.min(MAX_WIDTH) - 2.0 * GUTTER)
+    }
+
+    /// The pane's header reads as Settings' does: a page title, then only
+    /// what the reader needs to know. A project that chose an account says
+    /// which; how to choose one is left to the account's menu (#5551).
+    #[test]
+    fn the_header_names_the_accounts_a_project_uses_and_nothing_else() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let id = app.account_ui.add_managed_fixture(Provider::Claude, 201);
+        let project = (
+            crate::model::ProjectId::new(),
+            "Fixture",
+            Path::new("/fixture"),
+        );
+        let header = |app: &Cagents| {
+            let state = &app.account_ui;
+            let (providers, layout) = table_layout(state, 900.0);
+            rendered_texts(
+                toolbar(state, &layout, false, &providers, Some(project)),
+                900.0 - 2.0 * GUTTER,
+            )
+        };
+        let texts = header(&app);
+        assert_eq!(
+            texts.first().map(String::as_str),
+            Some("Accounts"),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("Fixture")
+                || text.contains("Compare usage")
+                || text.contains("Use for this project")),
+            "{texts:?}"
+        );
+
+        let account = app.account_ui.account(&id).unwrap();
+        let name = app.account_ui.display_name(account);
+        let mut registry = app.account_ui.registry.clone();
+        registry.set_project_default(Path::new("/fixture"), &account.account);
+        app.account_ui.set_registry(registry);
+        let texts = header(&app);
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text
+                    == format!("Fixture uses {name} for {}.", Provider::Claude.label())),
+            "{texts:?}"
+        );
     }
 
     #[test]
