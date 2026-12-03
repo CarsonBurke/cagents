@@ -64,6 +64,7 @@ required-features = ["hot-reload"]
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }
 cagents-git-watch = { path = "../cagents-git-watch" }
 # The widgets and views the application composes; see crates/cagents-ui-kit.
@@ -156,6 +157,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSGeometry", "NSString"] }
 
 [dev-dependencies]
+cagents-window-store = { path = "../cagents-window-store", features = ["ui", "test-support"] }
 # The shared library's test fixtures, which the UI's tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }

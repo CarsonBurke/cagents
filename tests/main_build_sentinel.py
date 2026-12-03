@@ -185,6 +185,9 @@ if Path('broken-' + lane).exists():
         git_watch = self.origin / "crates/cagents-git-watch/Cargo.toml"
         git_watch.parent.mkdir(parents=True)
         git_watch.write_text('[package]\nname = "cagents-git-watch"\n')
+        window_store = self.origin / "crates/cagents-window-store/Cargo.toml"
+        window_store.parent.mkdir(parents=True)
+        window_store.write_text('[package]\nname = "cagents-window-store"\n')
         self.first = self.commit("baseline")
         self.command("git", "clone", "-q", str(self.origin), str(self.repo))
         gh = self.bin / "gh"

@@ -1,18 +1,15 @@
 //! The standalone shell uses the same durable worktree journal as the ADE.
 //! UI state owns cancellation; dropping a review never erases an accepted job.
 
-use crate::{
-    persistence::StateStore,
-    repository::{
-        CancellationToken, CreateWorktreeRequest, PrWorktreeCreationConsent, RepositoryService,
-        WorktreeOperationReport,
-    },
+use crate::repository::{
+    CancellationToken, CreateWorktreeRequest, PrWorktreeCreationConsent, RepositoryService,
+    WorktreeOperationReport, WorktreeOperationStore,
 };
 
 /// Executes an already confirmed immutable request. The journal records every
 /// effect before Git starts and reconciles an interrupted checkout on reopen.
 pub fn create(
-    store: &StateStore,
+    store: &impl WorktreeOperationStore,
     request: &CreateWorktreeRequest,
     consent: Option<&PrWorktreeCreationConsent>,
     cancellation: &CancellationToken,

@@ -610,11 +610,11 @@ class TestLib(unittest.TestCase):
         # build check, of every target, says otherwise.
         lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-cli"],
                  "host": ["--locked", "--no-default-features", "--package", "cagents",
-                          "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-git-watch", "--package", "cagents-host", "--package", "ghostty-vt",
+                          "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-git-watch", "--package", "cagents-host", "--package", "ghostty-vt", "--package", "cagents-window-store",
                           "--features", "cagents/host"],
                  "shared-ui": ["--locked", "--no-default-features", "--package", "cagents",
                                "--package", "cagents-ui", "--package", "cagents-ui-kit",
-                               "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--features", "cagents/ui"]}
+                               "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-window-store", "--features", "cagents/ui"]}
         lanes["shared-cli"] = lanes["cli"]
         lanes["shared-host"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
         lanes["ui"] = lanes["ui-kit"] = lanes["shared-ui"]

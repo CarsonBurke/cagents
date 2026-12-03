@@ -101,7 +101,13 @@ pub mod notifications;
 #[doc(hidden)]
 pub mod path_watch;
 pub mod performance;
-#[cfg(any(feature = "ui", feature = "host"))]
+// The repository and recovery fixture suites exercise the real window
+// store through private test helpers. Production clients link its crate directly.
+#[cfg(all(
+    any(test, feature = "test-support"),
+    any(feature = "ui", feature = "host")
+))]
+#[path = "persistence_fixture.rs"]
 pub mod persistence;
 pub mod pinned_process;
 pub mod process;

@@ -1428,6 +1428,7 @@ dependencies = [
  "cagents-chat-host",
  "cagents-git-watch",
  "cagents-terminal-host",
+ "cagents-window-store",
  "clap",
  "crossbeam-channel",
  "diesel",
@@ -1487,6 +1488,7 @@ dependencies = [
  "arc-swap",
  "base64 0.22.1",
  "cagents",
+ "cagents-window-store",
  "crossbeam-channel",
  "directories",
  "ghostty-vt",
@@ -1521,6 +1523,7 @@ dependencies = [
  "cagents-ui-kit",
  "cagents-ui-settings",
  "cagents-ui-transcript",
+ "cagents-window-store",
  "cookie 0.18.2",
  "crossbeam-channel",
  "directories",
@@ -1583,6 +1586,7 @@ dependencies = [
  "blake3",
  "cagents",
  "cagents-dictate",
+ "cagents-window-store",
  "directories",
  "foldhash 0.2.0",
  "glob",
@@ -1602,7 +1606,6 @@ dependencies = [
  "regex",
  "resvg",
  "roxmltree",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -1652,6 +1655,25 @@ dependencies = [
  "unicode-casefold",
  "unicode-linebreak",
  "unicode-segmentation",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "cagents-window-store"
+version = "0.0.0"
+dependencies = [
+ "async-channel",
+ "cagents",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
 ]
@@ -1730,6 +1752,7 @@ version = "0.2.7"
 dependencies = [
  "cagents",
  "cagents-ui-kit",
+ "cagents-window-store",
  "clap",
  "directories",
  "libcosmic",

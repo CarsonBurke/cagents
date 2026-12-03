@@ -226,7 +226,8 @@ impl SourceInspection {
 }
 
 #[cfg(any(feature = "host", test))]
-pub(crate) fn is_untitled(title: &str, chat: bool) -> bool {
+#[doc(hidden)]
+pub fn is_untitled(title: &str, chat: bool) -> bool {
     title.is_empty()
         || matches!(title, "Claude Code" | "Codex" | "OMP")
         || (chat
@@ -239,7 +240,8 @@ pub(crate) fn is_untitled(title: &str, chat: bool) -> bool {
 /// Match the sidebar's persisted pane/channel/project names without parsing
 /// punctuation inside a user title. Old stores may lack a session start time.
 #[cfg(any(feature = "host", test))]
-pub(crate) fn pane_label(
+#[doc(hidden)]
+pub fn pane_label(
     title: &str,
     channel: Option<&str>,
     project: &str,
@@ -269,12 +271,14 @@ pub(crate) fn pane_label(
 /// Read bounded provider metadata, never a transcript's tail or filesystem
 /// modification time. A missing timestamp remains explicitly unavailable.
 #[cfg(feature = "host")]
-pub(crate) fn conversation_started(source: &crate::chat::Session) -> Option<i64> {
+#[doc(hidden)]
+pub fn conversation_started(source: &crate::chat::Session) -> Option<i64> {
     launch_started(&source.launch)
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn terminal_started(source: &crate::model::TerminalSession) -> Option<i64> {
+#[doc(hidden)]
+pub fn terminal_started(source: &crate::model::TerminalSession) -> Option<i64> {
     let recipe = source.agent_resume_recipe()?;
     let provider = crate::agent::Provider::from_program(&recipe.program)?;
     let session_id = provider.resume_id(&recipe.arguments)?.to_owned();

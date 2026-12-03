@@ -39,6 +39,7 @@ required-features = ["qualification"]
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["host"] }
+cagents-window-store = { path = "../cagents-window-store", features = ["host"] }
 cagents-chat-host = { path = "../cagents-chat-host", default-features = false }
 cagents-git-watch = { path = "../cagents-git-watch" }
 cagents-terminal-host = { path = "../cagents-terminal-host", default-features = false }

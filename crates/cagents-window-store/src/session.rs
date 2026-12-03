@@ -8,6 +8,7 @@ use std::{
 
 use thiserror::Error;
 
+use crate::invalid_state;
 use crate::{
     instance,
     model::{
@@ -20,8 +21,6 @@ use crate::{
         TranscriptRetention,
     },
 };
-// Exported at the shared library's root so its expansion names that crate.
-use cagents::invalid_state;
 
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 // A busy window must keep saving even when changes never leave a debounce gap.

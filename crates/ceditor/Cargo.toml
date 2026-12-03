@@ -15,6 +15,7 @@ development = ["cagents/development"]
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 clap = { version = "4.5", features = ["derive"] }
 directories = "6.0"
