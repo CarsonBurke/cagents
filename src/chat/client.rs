@@ -2026,18 +2026,26 @@ fn require_antigravity_resume_policy(
         device_service::{Operation, Reply},
     };
 
-    let session = match request {
+    let (session, from_terminal) = match request {
         ClientRequest::ChatStart {
-            session,
-            source: None,
-            ..
-        }
-        | ClientRequest::ChatStartInPane { session, .. } => session,
+            session, source, ..
+        } => (session, source.is_some()),
+        ClientRequest::ChatStartInPane { session, .. } => (session, false),
         _ => return Ok(()),
     };
-    if session.launch.provider != Provider::Antigravity
-        || session.launch.session_id.is_none()
-        || super::antigravity_names_permissions(&session.launch.recipe)
+    if session.launch.provider != Provider::Antigravity {
+        return Ok(());
+    }
+    // A terminal handoff replaces the client's recipe with the live worker's.
+    // The old adapter rejects the review marker before a source-free start. A
+    // bare --mode leaves tool approval at the account policy, and a saved
+    // bypass recipe can have a newer, narrower permission record.
+    if !from_terminal
+        && (session.launch.session_id.is_none()
+            || crate::agent::antigravity::terminal_permission_override(
+                &session.launch.recipe.arguments,
+            )
+            .is_some())
     {
         return Ok(());
     }
@@ -2058,7 +2066,7 @@ fn require_antigravity_resume_policy(
         return Ok(());
     }
     Err(StartFailure::retry(
-        "This device cannot preserve the saved Antigravity permission mode. Update cagents on the device and try again.",
+        "This device cannot preserve the Antigravity permission mode. Update cagents on the device and try again.",
     ))
 }
 
