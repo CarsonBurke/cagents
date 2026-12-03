@@ -1,4 +1,8 @@
 use super::*;
+use sidebar::{
+    SelectionRow,
+    navigation::{Activation, Current},
+};
 use workspace_widget::GlobalShortcut as Command;
 
 mod row;
@@ -131,9 +135,7 @@ pub struct MessageBox(pub Box<Message>);
 enum EntryIdentity {
     Command(Command),
     Pane(CardId),
-    Worktree(ProjectId, crate::model::WorktreeId, PathBuf),
-    Channel(crate::model::ChannelId),
-    Repository(ProjectId, PathBuf),
+    Workspace(Activation),
     ResumeConversation,
     Workboard,
     MovePane(CardId, crate::model::ChannelId),
@@ -149,18 +151,9 @@ impl EntryIdentity {
         Some(match message {
             Message::RunCommand(command) => Self::Command(*command),
             Message::Palette(Action::FocusPane(card)) => Self::Pane(*card),
-            Message::Sidebar(SidebarAction::OpenWorktree {
-                project_id,
-                worktree_id,
-                path,
-            }) => Self::Worktree(*project_id, *worktree_id, path.clone()),
-            Message::Sidebar(SidebarAction::OpenChannel { channel_id }) => {
-                Self::Channel(*channel_id)
+            Message::Sidebar(SidebarAction::ActivateRow(activation)) => {
+                Self::Workspace(activation.clone())
             }
-            Message::Sidebar(SidebarAction::OpenRepository {
-                project_id,
-                repository,
-            }) => Self::Repository(*project_id, repository.clone()),
             Message::ResumeConversation(resume_ui::Action::Open) => Self::ResumeConversation,
             Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
@@ -178,25 +171,9 @@ impl EntryIdentity {
             (Self::Pane(expected), Message::Palette(Action::FocusPane(actual))) => {
                 expected == actual
             }
-            (
-                Self::Worktree(project, worktree, path),
-                Message::Sidebar(SidebarAction::OpenWorktree {
-                    project_id,
-                    worktree_id,
-                    path: actual,
-                }),
-            ) => project == project_id && worktree == worktree_id && path == actual,
-            (
-                Self::Channel(expected),
-                Message::Sidebar(SidebarAction::OpenChannel { channel_id }),
-            ) => expected == channel_id,
-            (
-                Self::Repository(project, path),
-                Message::Sidebar(SidebarAction::OpenRepository {
-                    project_id,
-                    repository,
-                }),
-            ) => project == project_id && path == repository,
+            (Self::Workspace(expected), Message::Sidebar(SidebarAction::ActivateRow(actual))) => {
+                expected == actual
+            }
             (Self::Workboard, Message::Sidebar(SidebarAction::OpenWork)) => true,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
@@ -255,11 +232,7 @@ fn search_label(label: &str, moving: bool) -> &str {
 fn entry_category(message: &Message) -> char {
     match message {
         Message::Palette(Action::FocusPane(_)) => '@',
-        Message::Sidebar(
-            SidebarAction::OpenWorktree { .. }
-            | SidebarAction::OpenChannel { .. }
-            | SidebarAction::OpenRepository { .. },
-        ) => '#',
+        Message::Sidebar(SidebarAction::ActivateRow(_)) => '#',
         _ => '>',
     }
 }
@@ -272,15 +245,12 @@ fn entry_key(message: &Message) -> Option<String> {
             .and_then(|index| KeyboardShortcuts::action_names().get(index))
             .map(|name| format!("command:{name}")),
         Message::Palette(Action::FocusPane(id)) => Some(format!("pane:{id}")),
-        Message::Sidebar(SidebarAction::OpenWorktree { worktree_id, .. }) => {
-            Some(format!("worktree:{worktree_id}"))
-        }
-        Message::Sidebar(SidebarAction::OpenChannel { channel_id }) => {
-            Some(format!("channel:{channel_id}"))
-        }
-        Message::Sidebar(SidebarAction::OpenRepository { project_id, .. }) => {
-            Some(format!("folder:{project_id}"))
-        }
+        Message::Sidebar(SidebarAction::ActivateRow(activation)) => match activation.row() {
+            SelectionRow::Worktree(_, id) => Some(format!("worktree:{id}")),
+            SelectionRow::Channel(id) => Some(format!("channel:{id}")),
+            SelectionRow::Project(id) => Some(format!("folder:{id}")),
+            SelectionRow::Card(_) => None,
+        },
         Message::ResumeConversation(resume_ui::Action::Open) => {
             Some("command:resume_conversation".into())
         }
@@ -559,24 +529,36 @@ impl Cagents {
                 let Some(selected) = self.palette.selected.as_ref() else {
                     return self.update_palette(Action::Close);
                 };
+                if let EntryIdentity::Workspace(activation) = selected {
+                    return self.run_palette_command(Message::Sidebar(SidebarAction::ActivateRow(
+                        activation.clone(),
+                    )));
+                }
                 let entry = self
                     .palette_entries()
                     .into_iter()
                     .find(|(_, _, message)| selected.matches(message));
                 match entry {
                     Some((_, _, message)) => self.run_palette_command(message),
-                    None => {
-                        self.status = Some(TransientNotice::warning(
-                            "That palette result is no longer available. Choose another result.",
-                        ));
-                        Task::none()
-                    }
+                    None => self.unavailable_palette_result(),
                 }
             }
         }
     }
 
+    fn unavailable_palette_result(&mut self) -> Task<Message> {
+        self.status = Some(TransientNotice::warning(
+            "That palette result is no longer available. Choose another result.",
+        ));
+        Task::none()
+    }
+
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
+        if let Message::Sidebar(SidebarAction::ActivateRow(activation)) = &message
+            && self.current_sidebar_activation(activation).is_none()
+        {
+            return self.unavailable_palette_result();
+        }
         if let Some(key) = entry_key(&message) {
             self.settings
                 .palette_recents
@@ -1209,35 +1191,28 @@ impl Cagents {
         if let Some(card) = self.workspace.focused() {
             entries.extend(self.pane_move_palette_entries(card));
         }
+        let open =
+            |current| Message::Sidebar(SidebarAction::ActivateRow(Activation::open(current)));
         for project in &self.sidebar_model.projects {
             if project.kind == ProjectKind::Folder {
                 entries.push((
                     format!("Open workspace: {}", project.name),
                     String::new().into(),
-                    Message::Sidebar(SidebarAction::OpenRepository {
-                        project_id: project.id,
-                        repository: project.repository.clone(),
-                    }),
+                    open(Current::Project(project)),
                 ));
             }
             for channel in &project.channels {
                 entries.push((
                     format!("Open channel: {} · {}", channel.title, project.name),
                     String::new().into(),
-                    Message::Sidebar(SidebarAction::OpenChannel {
-                        channel_id: channel.id,
-                    }),
+                    open(Current::Channel(project, channel)),
                 ));
             }
             for worktree in &project.worktrees {
                 entries.push((
                     format!("Open workspace: {} · {}", worktree.label(), project.name),
                     String::new().into(),
-                    Message::Sidebar(SidebarAction::OpenWorktree {
-                        project_id: project.id,
-                        worktree_id: worktree.id,
-                        path: worktree.path.clone(),
-                    }),
+                    open(Current::Worktree(project, worktree)),
                 ));
             }
         }
@@ -2228,6 +2203,20 @@ mod tests {
         let channel = crate::model::ChannelId::new();
         let other_channel = crate::model::ChannelId::new();
         let entry = |label: &str, message| (label.to_owned(), String::new().into(), message);
+        let project = SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "Fixture".into(),
+            "/fixture".into(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let channel_message = |id| {
+            let entry = SidebarChannel::new(id, "release".into(), false, None, false, 0, false, 1);
+            Message::Sidebar(SidebarAction::ActivateRow(Activation::open(
+                Current::Channel(&project, &entry),
+            )))
+        };
         let entries = vec![
             entry("Settings", Message::RunCommand(Command::OpenSettings)),
             entry("Settings", Message::RunCommand(Command::ToggleInspector)),
@@ -2242,18 +2231,8 @@ mod tests {
                 "Focus pane: Settings",
                 Message::Palette(Action::FocusPane(other)),
             ),
-            entry(
-                "Open channel: release",
-                Message::Sidebar(SidebarAction::OpenChannel {
-                    channel_id: channel,
-                }),
-            ),
-            entry(
-                "Open channel: release",
-                Message::Sidebar(SidebarAction::OpenChannel {
-                    channel_id: other_channel,
-                }),
-            ),
+            entry("Open channel: release", channel_message(channel)),
+            entry("Open channel: release", channel_message(other_channel)),
             entry(
                 "Move pane to channel: #release",
                 Message::MovePaneToChannel { card, channel },
@@ -3085,31 +3064,50 @@ mod tests {
     }
 
     #[test]
-    fn worktree_selection_keeps_project_worktree_and_exact_path() {
-        let project_id = ProjectId::new();
-        let worktree_id = crate::model::WorktreeId::new();
-        let original = Message::Sidebar(SidebarAction::OpenWorktree {
-            project_id,
-            worktree_id,
-            path: PathBuf::from("/original-worktree"),
-        });
-        let selected = EntryIdentity::capture(&original).unwrap();
-        assert!(selected.matches(&original));
-        for (project_id, worktree_id, path) in [
-            (ProjectId::new(), worktree_id, "/original-worktree"),
-            (
-                project_id,
-                crate::model::WorktreeId::new(),
-                "/original-worktree",
-            ),
-            (project_id, worktree_id, "/replacement-worktree"),
-        ] {
-            assert!(
-                !selected.matches(&Message::Sidebar(SidebarAction::OpenWorktree {
-                    project_id,
-                    worktree_id,
-                    path: PathBuf::from(path),
-                }))
+    fn a_queued_palette_workspace_result_refuses_a_retargeted_channel() {
+        for keyboard in [false, true] {
+            let (mut app, _, ids) = super::super::sidebar_selection_ui::tests::fixture();
+            let choice = Message::Palette(Action::Query("#Channel 0".into()));
+            drop(app.update(choice.clone()));
+            let run = |app: &Cagents| {
+                let entry = app.palette.results().find(|entry| {
+                    matches!(&entry.message, Message::Sidebar(SidebarAction::ActivateRow(activation))
+                        if activation.row() == SelectionRow::Channel(ids[0]))
+                }).expect("the channel is a palette result");
+                Message::Palette(Action::Run(MessageBox(Box::new(entry.message.clone()))))
+            };
+            let activate = |app| {
+                if keyboard {
+                    Message::Palette(Action::Submit)
+                } else {
+                    run(app)
+                }
+            };
+            let held = activate(&app);
+            let before = app.settings.palette_recents.clone();
+            Arc::make_mut(&mut app.durable).channels[0].checkout =
+                Some("/selection-project/new-checkout".into());
+            app.refresh_sidebar_channels();
+            app.refresh_palette();
+
+            drop(app.update(held));
+
+            assert_eq!(app.durable.active_channel, Some(ids[2]));
+            assert_eq!(app.settings.palette_recents, before);
+            assert!(app.palette.is_open());
+            assert!(app.notices.recent().any(|notice| {
+                notice.notice.message
+                    == "That palette result is no longer available. Choose another result."
+            }));
+
+            // A new selection can still open the workspace shown now.
+            drop(app.update(choice));
+            let current = activate(&app);
+            drop(app.update(current));
+            assert_eq!(app.durable.active_channel, Some(ids[0]));
+            assert_eq!(
+                app.settings.palette_recents.first(),
+                Some(&format!("channel:{}", ids[0]))
             );
         }
     }

@@ -187,10 +187,14 @@ impl KnownWorktreeRoots {
     /// Whether `root` is known to be the directory whose canonical form is
     /// `form`, as resolved by the last [`Cagents::refresh_worktree_owners`].
     pub(super) fn is_alias(&self, form: &Path, root: &Path) -> bool {
+        self.aliases(form).iter().any(|alias| alias == root)
+    }
+
+    pub(super) fn aliases(&self, canonical: &Path) -> &[PathBuf] {
         self.canonical
             .roots
-            .get(form)
-            .is_some_and(|aliases| aliases.iter().any(|alias| alias == root))
+            .get(canonical)
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn iter(&self) -> std::collections::hash_set::Iter<'_, PathBuf> {
@@ -1431,26 +1435,6 @@ impl Cagents {
         }
         let directory = card_directory(card)?;
         Some(roots.resolve(directory).unwrap_or(directory))
-    }
-
-    /// The directory a sidebar open of a project or worktree enters.
-    pub(super) fn sidebar_entered_directory(&self, action: &SidebarAction) -> Option<PathBuf> {
-        match action {
-            SidebarAction::OpenRepository {
-                project_id,
-                repository,
-            } => Some(self.project_entry_directory(*project_id, repository)),
-            SidebarAction::OpenWorktree { path, .. } => Some(path.clone()),
-            _ => None,
-        }
-    }
-
-    /// A project opens in its main checkout, where its channels work by
-    /// default.
-    pub(super) fn project_entry_directory(&self, project: ProjectId, repository: &Path) -> PathBuf {
-        self.sidebar_model
-            .project(project)
-            .map_or_else(|| repository.to_path_buf(), project_main_checkout)
     }
 
     pub(super) fn select_worktree(

@@ -84,12 +84,35 @@ impl Cagents {
         default_pane: bool,
         change: DurableChange,
     ) -> (bool, Task<Message>) {
+        self.open_checkout_in(path, default_pane, change, None)
+    }
+
+    /// A row already established who owns the checkout. If path resolution
+    /// finds a different project, leave the window where it is.
+    pub(in crate::app) fn open_sidebar_checkout(
+        &mut self,
+        project: ProjectId,
+        path: PathBuf,
+    ) -> (bool, Task<Message>) {
+        self.open_checkout_in(path, true, DurableChange::Navigation, Some(project))
+    }
+
+    fn open_checkout_in(
+        &mut self,
+        path: PathBuf,
+        default_pane: bool,
+        change: DurableChange,
+        expected_project: Option<ProjectId>,
+    ) -> (bool, Task<Message>) {
         let root = self
             .refresh_worktree_owners(Some(&path))
             .expect("a selected directory resolves to a root");
         let Some((project_id, checkout)) = self.checkout_at(&root) else {
             return self.show_worktree(path, default_pane, change);
         };
+        if expected_project.is_some_and(|expected| project_id != expected) {
+            return (false, Task::none());
+        }
         if self.legacy_strip_holds_panes(&root) {
             return self.show_worktree(path, default_pane, change);
         }
@@ -414,6 +437,100 @@ mod tests {
                 .map(|channel| (channel.title.clone(), channel.checkout.clone()))
                 .collect()
         }
+    }
+
+    #[test]
+    fn a_queued_worktree_open_cannot_navigate_to_a_reused_path() {
+        use crate::sidebar::navigation::{Activation, Current};
+        let mut fixture = fixture();
+        let linked = fixture.linked.path().to_path_buf();
+        let project = fixture.app.sidebar_model.project(fixture.project).unwrap();
+        let row = project
+            .worktrees
+            .iter()
+            .find(|row| row.id == fixture.linked_id)
+            .unwrap();
+        let new_click =
+            SidebarAction::ActivateRow(Activation::open(Current::Worktree(project, row)));
+        let old_click = SidebarAction::OpenWorktree {
+            project_id: fixture.project,
+            worktree_id: fixture.linked_id,
+            path: linked.clone(),
+        };
+        let old_project = &mut fixture.app.sidebar_model.projects[0];
+        let position = old_project
+            .worktrees
+            .iter()
+            .position(|row| row.id == fixture.linked_id)
+            .unwrap();
+        let reused = old_project.worktrees.remove(position);
+        fixture.app.sidebar_model.projects.push(SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "another project".into(),
+            linked.join(".git"),
+            vec![reused],
+            Vec::new(),
+        ));
+        for click in [old_click, new_click] {
+            drop(fixture.app.update(Message::Sidebar(click)));
+            assert!(fixture.app.durable.active_channel.is_none());
+            assert_ne!(
+                fixture.app.active_workspace.as_deref(),
+                Some(linked.as_path())
+            );
+            assert!(fixture.app.durable.cards.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_queued_channel_open_cannot_fall_back_when_its_worktree_disappears() {
+        use crate::sidebar::{
+            SelectionRow,
+            navigation::{Activation, Current},
+        };
+        let mut fixture = fixture();
+        let linked = fixture.linked.path().to_path_buf();
+        let channel = fixture.channel(1, Some(&linked));
+        let activation = |app: &Cagents| {
+            SidebarAction::ActivateRow(Activation::open(
+                Current::find(&app.sidebar_model, SelectionRow::Channel(channel)).unwrap(),
+            ))
+        };
+        let before_removal = activation(&fixture.app);
+        fixture.app.sidebar_model.projects[0]
+            .worktrees
+            .retain(|row| row.id != fixture.linked_id);
+
+        drop(fixture.app.update(Message::Sidebar(before_removal)));
+        assert!(fixture.app.durable.active_channel.is_none());
+
+        fixture.app.refresh_sidebar_channels();
+        let fresh = activation(&fixture.app);
+        drop(fixture.app.update(Message::Sidebar(fresh)));
+        assert_eq!(fixture.app.durable.active_channel, Some(channel));
+        assert_eq!(
+            fixture.app.active_workspace.as_deref(),
+            Some(fixture.main.path())
+        );
+    }
+
+    #[test]
+    fn a_queued_project_open_cannot_fall_back_to_a_removed_directory() {
+        let mut fixture = fixture();
+        let click = SidebarAction::OpenRepository {
+            project_id: fixture.project,
+            repository: fixture.main.path().into(),
+        };
+        fixture.app.sidebar_model.projects.clear();
+
+        drop(fixture.app.update(Message::Sidebar(click)));
+
+        assert_ne!(
+            fixture.app.active_workspace.as_deref(),
+            Some(fixture.main.path())
+        );
+        assert!(fixture.app.durable.cards.is_empty());
     }
 
     #[test]

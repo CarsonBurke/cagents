@@ -117,38 +117,27 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
-    fn project_keyboard_activation_matches_folder_and_retry_actions() {
+    fn project_keyboard_activation_folds_or_retries_the_current_heading() {
         let (mut app, project, _) = fixture();
-        let row = SelectionRow::Project(project);
-        assert_eq!(
-            app.sidebar_navigation_action(row),
-            Some(SidebarAction::ToggleProject(project))
-        );
-        // A folder folds as a repository does; its root opens from its row
-        // in the Worktrees pane.
-        app.sidebar_model.projects[0].kind = ProjectKind::Folder;
-        assert_eq!(
-            app.sidebar_navigation_action(row),
-            Some(SidebarAction::ToggleProject(project))
-        );
-        app.sidebar_model.projects[0].kind = ProjectKind::Git;
-        // A GitHub project's pull requests open from its Worktrees pane
-        // header; its sidebar header still only folds.
-        app.sidebar_model.projects[0].github_ready = true;
-        assert_eq!(
-            app.sidebar_navigation_action(row),
-            Some(SidebarAction::ToggleProject(project))
-        );
-        app.sidebar_model.projects[0].unreachable = Some("Missing folder".into());
-        assert_eq!(
-            app.sidebar_navigation_action(row),
-            Some(SidebarAction::RefreshProject {
-                project_id: project,
-                repository: "/selection-project".into(),
+        let enter = || {
+            Message::Sidebar(SidebarAction::NavigateRow {
+                row: SelectionRow::Project(project),
+                key: keyboard::key::Named::Enter,
             })
-        );
-        app.sidebar_model.projects[0].reloading = true;
-        assert_eq!(app.sidebar_navigation_action(row), None);
+        };
+        for kind in [ProjectKind::Folder, ProjectKind::Git] {
+            app.sidebar_model.projects[0].kind = kind;
+            let expanded = app.sidebar_state.project_expanded(project);
+            drop(app.update(enter()));
+            assert_eq!(app.sidebar_state.project_expanded(project), !expanded);
+        }
+        app.sidebar_model.projects[0].unreachable = Some("Missing folder".into());
+        let expanded = app.sidebar_state.project_expanded(project);
+        drop(app.update(enter()));
+        assert_eq!(app.sidebar_state.project_expanded(project), expanded);
+        assert!(app.sidebar_model.projects[0].reloading);
+        drop(app.update(enter()));
+        assert_eq!(app.sidebar_state.project_expanded(project), expanded);
     }
 
     /// Enter on a search that finds only an empty folder goes into the
@@ -276,23 +265,63 @@ pub(in crate::app) mod tests {
         );
     }
 
+    fn channel_activation(app: &Cagents, channel: ChannelId) -> SidebarAction {
+        use sidebar::navigation::{Activation, Current};
+        let current = Current::find(&app.sidebar_model, SelectionRow::Channel(channel)).unwrap();
+        SidebarAction::ActivateRow(Activation::open(current))
+    }
+
     #[test]
-    fn opening_a_row_is_navigation_and_never_mounts_a_selection() {
+    fn an_approved_click_and_legacy_enter_clear_selection_and_anchor_the_range() {
+        for keyboard in [false, true] {
+            let (mut app, _, ids) = fixture();
+            select(&mut app, &ids[1..]);
+            let action = if keyboard {
+                SidebarAction::NavigateRow {
+                    row: SelectionRow::Channel(ids[0]),
+                    key: keyboard::key::Named::Enter,
+                }
+            } else {
+                channel_activation(&app, ids[0])
+            };
+            drop(app.update(Message::Sidebar(action)));
+            assert_eq!(app.durable.active_channel, Some(ids[0]));
+            assert!(!app.sidebar_state.has_row_selection());
+            drop(app.update(Message::Sidebar(SidebarAction::SelectRows {
+                row: SelectionRow::Channel(ids[1]),
+                intent: SelectionIntent::Range { extend: false },
+            })));
+            assert_eq!(selected(&app), [ids[0], ids[1]]);
+        }
+    }
+
+    #[test]
+    fn a_queued_channel_click_requires_the_same_checkout_after_projection() {
+        for project_refreshed in [false, true] {
+            let (mut app, _, ids) = fixture();
+            let old_click = channel_activation(&app, ids[0]);
+            select(&mut app, &ids[1..]);
+            let channel = &mut Arc::make_mut(&mut app.durable).channels[0];
+            channel.checkout = Some("/selection-project/new-checkout".into());
+            if project_refreshed {
+                app.refresh_sidebar_channels();
+            }
+            drop(app.update(Message::Sidebar(old_click)));
+            assert_eq!(app.durable.active_channel, Some(ids[2]));
+            assert_eq!(selected(&app), ids[1..]);
+        }
+    }
+
+    #[test]
+    fn a_queued_channel_click_opens_the_same_checkout_after_a_title_refresh() {
         let (mut app, _, ids) = fixture();
-        drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
-            channel_id: ids[0],
-        })));
-        assert!(!app.sidebar_state.has_row_selection());
-        // A Shift-click afterwards ranges from the row that was opened.
-        drop(app.update(Message::Sidebar(SidebarAction::SelectRows {
-            row: SelectionRow::Channel(ids[0]),
-            intent: SelectionIntent::Navigate,
-        })));
-        drop(app.update(Message::Sidebar(SidebarAction::SelectRows {
-            row: SelectionRow::Channel(ids[1]),
-            intent: SelectionIntent::Range { extend: false },
-        })));
-        assert_eq!(selected(&app), [ids[0], ids[1]]);
+        let click = channel_activation(&app, ids[0]);
+        Arc::make_mut(&mut app.durable).channels[0].title = "New title".into();
+        app.refresh_sidebar_channels();
+
+        drop(app.update(Message::Sidebar(click)));
+
+        assert_eq!(app.durable.active_channel, Some(ids[0]));
     }
 
     #[test]

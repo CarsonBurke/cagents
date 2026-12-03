@@ -2745,6 +2745,7 @@ fn rail_cells_keep_one_size_and_their_badges_inside_it() {
         .with_attention(summary);
         let case = format!("{summary:?}");
         let mut element = channel_view(
+            &project(),
             &channel,
             Listing::Live,
             channel.attention,
@@ -2789,6 +2790,7 @@ fn channel_hover_delete_targets_its_row_and_the_rail_cell_opens_it() {
     for (compact, modal) in [(false, false), (true, false), (false, true), (true, true)] {
         let renderer = headless_renderer();
         let mut element = channel_view(
+            &project(),
             &channel,
             Listing::Live,
             channel.attention,
@@ -2842,9 +2844,7 @@ fn channel_hover_delete_targets_its_row_and_the_rail_cell_opens_it() {
             if modal {
                 Vec::new()
             } else if compact {
-                vec![SidebarAction::OpenChannel {
-                    channel_id: channel.id,
-                }]
+                vec![row_open(navigation::Current::Channel(&project(), &channel))]
             } else {
                 vec![SidebarAction::DeleteChannel {
                     channel_id: channel.id,
@@ -3023,6 +3023,7 @@ fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> Ch
         }
     }
     let mut element = channel_view(
+        &project(),
         channel,
         Listing::Live,
         channel.attention,
@@ -3255,6 +3256,7 @@ fn a_channels_tooltip_and_name_list_every_member() {
     let names = accessible_names(
         &headless_renderer(),
         channel_view(
+            &project(),
             &channel,
             Listing::Live,
             channel.attention,
@@ -3445,6 +3447,7 @@ fn row_quick_delete_centers_its_glyph_in_the_whole_hit_area() {
     let hover = cosmic::iced::Point::new(width - 8.0, WORKTREE_ROW_HEIGHT / 2.0);
     let (control, glyphs) = icon_glyphs_in_control(
         channel_view(
+            &project(),
             &channel,
             Listing::Live,
             channel.attention,
@@ -3469,7 +3472,7 @@ fn row_quick_delete_centers_its_glyph_in_the_whole_hit_area() {
     worktree.set_pull_request(pr);
     let (control, glyphs) = icon_glyphs_in_control(
         worktree_view(
-            project_id(1),
+            &project(),
             &worktree,
             false,
             None,
@@ -3505,7 +3508,7 @@ fn worktree_changes_icons_can_be_hidden_without_hiding_activity() {
         let compact = false;
         let row = |show| {
             worktree_view(
-                project_id(1),
+                &project(),
                 &worktree,
                 false,
                 None,
@@ -3566,7 +3569,7 @@ fn only_merged_nonprimary_worktree_rows_expose_delete_quick_action() {
         pr.state = Some(state);
         worktree.set_pull_request(pr.clone());
         let mut element = worktree_view(
-            project_id(1),
+            &project(),
             &worktree,
             primary,
             None,
@@ -3639,34 +3642,38 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
             repeat: false,
         })
     };
-    let dispatch = |element: &mut Element<'_, SidebarAction>, tree: &mut Tree, event: Event| {
-        let mut messages = Vec::new();
-        element.as_widget_mut().update(
-            tree,
-            &event,
-            Layout::new(&node),
-            mouse::Cursor::Available(Point::new(30.0, 16.0)),
-            &renderer,
-            &mut clipboard::Null,
-            &mut Shell::new(&mut messages),
-            &viewport,
-        );
-        messages
-    };
+    let dispatch =
+        |element: &mut Element<'_, SidebarAction>, tree: &mut Tree, event: Event, point: Point| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(point),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+        };
+    let target = Point::new(30.0, 16.0);
     assert!(
-        dispatch(&mut element, &mut tree, key()).is_empty(),
+        dispatch(&mut element, &mut tree, key(), target).is_empty(),
         "editor focus must not delete rows"
     );
     dispatch(
         &mut element,
         &mut tree,
         Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL)),
+        target,
     );
     assert_eq!(
         dispatch(
             &mut element,
             &mut tree,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            target,
         ),
         vec![SidebarAction::SelectRows {
             row,
@@ -3677,7 +3684,8 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
         dispatch(
             &mut element,
             &mut tree,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            target,
         )
         .is_empty()
     );
@@ -3688,7 +3696,7 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
         &mut operation::focusable::focus::<()>(selection_row_focus_id(row)),
     );
     assert_eq!(
-        dispatch(&mut element, &mut tree, key()),
+        dispatch(&mut element, &mut tree, key(), target),
         vec![SidebarAction::DeleteRow(row)],
         "a focused row outside the selection is its own target"
     );
@@ -3704,7 +3712,8 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
                 modifiers: keyboard::Modifiers::empty(),
                 text: None,
                 repeat: false,
-            })
+            }),
+            target,
         )
         .is_empty(),
         "Escape with nothing selected is left for the rest of the window"
@@ -3715,18 +3724,24 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
         Event::Keyboard(keyboard::Event::ModifiersChanged(
             keyboard::Modifiers::empty(),
         )),
+        target,
     );
+    let down = || Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let up = || Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    assert!(
+        dispatch(&mut element, &mut tree, down(), target).is_empty(),
+        "press leaves selection alone"
+    );
+    let outside = Point::new(target.x, viewport.height + 5.0);
+    assert!(
+        dispatch(&mut element, &mut tree, up(), outside).is_empty(),
+        "releasing outside the row leaves selection alone"
+    );
+    assert!(dispatch(&mut element, &mut tree, down(), target).is_empty());
     assert_eq!(
-        dispatch(
-            &mut element,
-            &mut tree,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-        ),
-        vec![SidebarAction::SelectRows {
-            row,
-            intent: SelectionIntent::Navigate
-        }],
-        "a plain click navigates and selects nothing"
+        dispatch(&mut element, &mut tree, up(), target),
+        vec![SidebarAction::OpenRepositoryPicker],
+        "one activation is delivered on a completed ordinary click"
     );
 
     // The same focused row, now a member of the selection, deletes the
@@ -3752,7 +3767,7 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
         &mut operation::focusable::focus::<()>(selection_row_focus_id(row)),
     );
     assert_eq!(
-        dispatch(&mut element, &mut tree, key()),
+        dispatch(&mut element, &mut tree, key(), target),
         vec![SidebarAction::DeleteSelectedRows]
     );
 }
@@ -4122,7 +4137,7 @@ fn long_worktree_labels_cannot_paint_over_status_or_badges() {
     let frame = |worktree: &SidebarWorktree, query: &str, width: f32| {
         let mut renderer = headless_renderer();
         let mut element = worktree_view(
-            project_id(1),
+            &project(),
             worktree,
             true,
             None,
@@ -4577,6 +4592,7 @@ fn row_indicators_end_the_label_without_moving_it() {
     };
     let label_slot = |channel: &SidebarChannel| {
         let mut element = channel_view(
+            &project(),
             channel,
             Listing::Live,
             channel.attention,
@@ -4752,7 +4768,7 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
     for width in (200..=360).step_by(40) {
         let width = width as f32;
         let mut element = worktree_view(
-            project_id(1),
+            &project(),
             &worktree,
             false,
             None,
@@ -6046,13 +6062,15 @@ fn a_row_menu_in_a_scrolled_list_runs_the_entry_for_its_row() {
         let mut sidebar = Sidebar::scrolling();
         sidebar.scroll(scroll, MENU_ROW);
         let activated = sidebar.click(mouse::Button::Left, MENU_ROW);
-        let Some(SidebarAction::OpenWorktree { worktree_id, .. }) = activated
-            .iter()
-            .find(|action| matches!(action, SidebarAction::OpenWorktree { .. }))
-        else {
+        let Some(under_pointer) = activated.iter().find_map(|action| match action {
+            SidebarAction::ActivateRow(activation) => match activation.row() {
+                SelectionRow::Worktree(_, id) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        }) else {
             panic!("a worktree row sits under the pointer (scroll={scroll}): {activated:?}");
         };
-        let under_pointer = *worktree_id;
         sidebar.click(mouse::Button::Right, MENU_ROW);
         sidebar.feed(
             &[cosmic::iced::Event::Window(
@@ -6134,7 +6152,10 @@ fn a_channel_row_offers_deleting_the_channel_it_shows() {
             sidebar
                 .click(mouse::Button::Left, *point)
                 .iter()
-                .any(|action| matches!(action, SidebarAction::OpenChannel { .. }))
+                .any(|action| {
+                    matches!(action, SidebarAction::ActivateRow(activation)
+                    if activation.row() == SelectionRow::Channel(channel_id))
+                })
         })
         .expect("the rail draws the project's channel row");
 
@@ -6319,7 +6340,10 @@ fn full_sidebar_hover_reveals_project_commands_without_moving_disclosure() {
             }),
             "the revealed command responds without opening the project: {actions:?}",
         );
-        assert!(!actions.contains(&SidebarAction::ToggleProject(project)));
+        assert!(!actions.iter().any(
+            |action| matches!(action, SidebarAction::ActivateRow(activation)
+            if activation.row() == SelectionRow::Project(project))
+        ));
     }
 }
 
@@ -10510,12 +10534,8 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
     let mut folder = project().with_kind(ProjectKind::Folder);
     folder.worktrees.clear();
     // Nothing is under this folder's heading, so pressing it opens the folder.
-    let expected = SidebarAction::OpenRepository {
-        project_id: folder.id,
-        repository: folder.repository.clone(),
-    };
+    let expected = project_heading_action(&folder).unwrap();
     let id = folder.chrome.open_id.clone();
-    let project_id = folder.id;
     let name = format!("Open project {}", folder.name);
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![folder]);
     let state = SidebarState::default();
@@ -10604,16 +10624,9 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
         &mut Shell::new(&mut messages),
         &viewport,
     );
-    // Row selection is published on press; navigation remains the
-    // original native button's release action after the cache hit.
-    assert_eq!(
-        messages,
-        vec![SidebarAction::SelectRows {
-            row: SelectionRow::Project(project_id),
-            intent: SelectionIntent::Navigate,
-        }]
-    );
-    messages.clear();
+    // The original native button still owns the complete click after a
+    // cache hit. Pressing alone leaves selection alone.
+    assert!(messages.is_empty());
     let mut after_press_focus = Focus::default();
     element.as_widget_mut().operate(
         &mut tree,
@@ -10858,7 +10871,11 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
                     ((bounds[1] + bounds[3]) / 2.0) as f32,
                 )
             )
-            .contains(&SidebarAction::OpenCard { card: root.id })
+            .iter()
+            .any(
+                |action| matches!(action, SidebarAction::ActivateRow(activation)
+                if activation.row() == SelectionRow::Card(root.id))
+            )
     );
 
     // Reading the root pane dims its own row only.
@@ -11029,7 +11046,6 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     folder.worktrees.clear();
     let key = folder.folder_key().unwrap();
     let plain = format!("Open project {}", folder.name);
-    let toggle = SidebarAction::ToggleProject(folder.id);
     let terminal = compact_attention_terminal(CardId::new());
     let card = terminal.id;
     let durable = Arc::new(crate::model::WorkspaceState {
@@ -11183,7 +11199,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         ),
     );
     assert!(
-        actions.contains(&toggle),
+        actions.contains(&project_heading_action(&sidebar.model.projects[0]).unwrap()),
         "the unchanged actual Folder control folds it, as a repository's does"
     );
 }
@@ -11481,11 +11497,7 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
     entry.revoke_github();
     // A folder with nothing under its heading has nothing to fold, so its
     // heading opens it; once it holds a channel, its heading folds it.
-    let open = SidebarAction::OpenRepository {
-        project_id: entry.id,
-        repository: entry.repository.clone(),
-    };
-    let toggle = SidebarAction::ToggleProject(entry.id);
+    let open = project_heading_action(&entry).unwrap();
     let empty = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
     entry.channels.push(SidebarChannel::new(
         ChannelId::from_uuid(Uuid::from_u128(21)),
@@ -11497,6 +11509,7 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
         true,
         1,
     ));
+    let toggle = project_heading_action(&entry).unwrap();
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let state = SidebarState::default();
     for compact in [false, true] {
@@ -11531,10 +11544,7 @@ fn an_unreadable_project_keeps_its_row_and_offers_only_a_reload() {
         1,
     ));
     entry.unreachable = Some("fatal: not a git repository".into());
-    let reload = SidebarAction::RefreshProject {
-        project_id: entry.id,
-        repository: entry.repository.clone(),
-    };
+    let reload = project_heading_action(&entry).unwrap();
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let state = SidebarState::default();
     for compact in [false, true] {
@@ -11651,7 +11661,8 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
     )];
     let opens = |actions: &[SidebarAction], id: WorktreeId| {
         actions.iter().any(|action| {
-            matches!(action, SidebarAction::OpenWorktree { worktree_id, .. } if *worktree_id == id)
+            matches!(action, SidebarAction::ActivateRow(activation)
+                if activation.row() == SelectionRow::Worktree(project_id, id))
         })
     };
 
@@ -11668,9 +11679,10 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
             "compact {compact}: a worktree being deleted can still be opened"
         );
         assert!(
-            !actions.contains(&SidebarAction::OpenChannel {
-                channel_id: channel
-            }),
+            !actions.iter().any(
+                |action| matches!(action, SidebarAction::ActivateRow(activation)
+                if activation.row() == SelectionRow::Channel(channel))
+            ),
             "compact {compact}: a channel being deleted can still be opened"
         );
         let names = accessible_names(&renderer, body(&model, &state, compact, false));
@@ -11998,7 +12010,7 @@ fn terminal_pull_request_rows_hide_retained_review_and_check_badges() {
     let frame = |row: &SidebarWorktree, compact: bool| {
         let mut renderer = headless_renderer();
         let mut element = worktree_view(
-            project_id(1),
+            &project(),
             row,
             false,
             None,
@@ -12143,12 +12155,16 @@ fn live_and_reopened_pull_request_rows_keep_review_and_check_status() {
 fn worktree_rows_open_their_worktree_with_or_without_a_pull_request() {
     let project = project();
     let mut worktree = project.worktrees[0].clone();
+    let row = SelectionRow::Worktree(project.id, worktree.id);
+    let opens = |worktree: &SidebarWorktree| {
+        let action = row_open(navigation::Current::Worktree(&project, worktree));
+        assert!(matches!(action, SidebarAction::ActivateRow(activation)
+            if activation.opens_workspace() && activation.row() == row));
+    };
     worktree.set_pull_request(project.pull_requests[0].clone());
-    assert!(matches!(worktree_primary_action(project.id, &worktree),
-        SidebarAction::OpenWorktree { worktree_id, .. } if worktree_id == worktree.id));
+    opens(&worktree);
     worktree.clear_pull_request();
-    assert!(matches!(worktree_primary_action(project.id, &worktree),
-        SidebarAction::OpenWorktree { worktree_id, .. } if worktree_id == worktree.id));
+    opens(&worktree);
 }
 
 #[test]
