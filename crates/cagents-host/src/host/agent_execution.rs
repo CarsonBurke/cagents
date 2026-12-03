@@ -59,19 +59,17 @@ pub(super) fn origin(host: &SharedHost, authority: &Authority) -> Result<Origin,
 
 /// The authenticated native request already reopened the exact conversation.
 /// Retry only a prompt the person previously authorized for their own agent.
-pub(super) fn retry_user_stopped_login_prompt(host: &SharedHost, chat: TerminalId) {
-    let retry = registry(host).and_then(|registry| {
-        resume::retry_refused_initial_prompt(
-            host,
-            &registry,
-            &Authority::default(),
-            &Origin::User,
-            chat,
-        )
-    });
-    if let Err(error) = retry {
-        tracing::warn!(%error, %chat, "The reopened agent's initial prompt could not be submitted");
-    }
+pub(super) fn retry_user_stopped_login_prompt(
+    host: &SharedHost,
+    chat: TerminalId,
+) -> Result<(), String> {
+    resume::retry_refused_initial_prompt(
+        host,
+        &registry(host)?,
+        &Authority::default(),
+        &Origin::User,
+        chat,
+    )
 }
 
 /// The caller's origin, keyed by its lineage, and the exact live session its

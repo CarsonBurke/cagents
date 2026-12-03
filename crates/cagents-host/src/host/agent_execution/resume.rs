@@ -596,9 +596,25 @@ pub(super) fn retry_refused_initial_prompt(
     };
     if let Some((original, prompt)) = retry {
         let retry = InitialLoginRetry { original, session };
-        let (accepted, decision) =
-            super::accept_with_acknowledgment(host, authority, prompt, false, None, Some(&retry))
-                .map_err(|failure| failure.to_string())?;
+        let (accepted, decision) = match super::accept_with_acknowledgment(
+            host,
+            authority,
+            prompt,
+            false,
+            None,
+            Some(&retry),
+        ) {
+            Ok(accepted) => accepted,
+            Err(failure) => {
+                let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                // A concurrent resume or later accepted work supersedes this
+                // retry. Only a still-pending original needs the refusal.
+                return match retry.still_needed(host, &store, origin) {
+                    Ok(false) => Ok(()),
+                    _ => Err(failure.to_string()),
+                };
+            }
+        };
         let _ = decision.map_err(|failure| super::unstarted(host, &accepted, failure))?;
     }
     Ok(())
@@ -618,17 +634,31 @@ impl InitialLoginRetry {
         store: &crate::host::model::Registry,
         origin: &Origin,
     ) -> Result<(), String> {
-        if super::super::chat::reopened_unnamed_login(host, self.session.id).as_ref()
-            == Some(&self.session)
-            && let Some(agent) = bound_agent(store, &self.session, origin)?
-            && store
-                .initial_run_before_dispatch_of_later_work(agent.id, origin)?
-                .is_some_and(|(initial, _)| initial.id == self.original)
-        {
+        if self.still_needed(host, store, origin)? {
             return Ok(());
         }
-        Err("The reopened conversation or its runs changed before the original prompt could be submitted"
-            .into())
+        Err("The original prompt was superseded before it could be submitted".into())
+    }
+
+    fn still_needed(
+        &self,
+        host: &SharedHost,
+        store: &crate::host::model::Registry,
+        origin: &Origin,
+    ) -> Result<bool, String> {
+        if super::super::chat::reopened_unnamed_login(host, self.session.id).as_ref()
+            != Some(&self.session)
+        {
+            return Err(
+                "The reopened conversation changed before its original prompt was submitted".into(),
+            );
+        }
+        let Some(agent) = bound_agent(store, &self.session, origin)? else {
+            return Ok(false);
+        };
+        Ok(store
+            .initial_run_before_dispatch_of_later_work(agent.id, origin)?
+            .is_some_and(|(initial, _)| initial.id == self.original))
     }
 }
 

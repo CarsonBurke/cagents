@@ -648,9 +648,70 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
     );
     std::fs::remove_file(marker).unwrap();
     if native {
+        // Accept but do not dispatch other work so the reply has to preserve
+        // the initial prompt until the person's next attempt can take a slot.
+        let held = {
+            let mut store = registry.lock().unwrap();
+            let mut other = request.clone();
+            (0..crate::agent_execution::concurrency::DEFAULT_PER_CALLER)
+                .map(|index| {
+                    other.idempotency_key = format!("held-slot-{index}");
+                    store.submit_agent(&Origin::User, &other, now()).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let failure = resume_pane().unwrap_err();
+        assert_eq!(
+            failure.code,
+            crate::terminal_ipc::ProtocolErrorCode::TerminalUnavailable
+        );
+        assert!(failure.retryable);
+        assert!(
+            failure
+                .message
+                .contains(crate::agent_execution::concurrency::REFUSAL)
+        );
+        assert_eq!(
+            registry
+                .lock()
+                .unwrap()
+                .latest_agent_run(agent.id)
+                .unwrap()
+                .id,
+            followup.run.id
+        );
+        let installed = host.lock().unwrap().chats[&stopped.id].handle.clone();
+        assert!(installed.is_ready() && !installed.same_actor(&old));
+        assert!(matches!(
+            crate::host::chat::process(
+                &host,
+                17,
+                ClientRequest::ChatReadExitedQueue { source: source.clone(), execution: None },
+            ),
+            Ok(ServerResponse::ChatExitedQueue { source: id, .. }) if id == stopped.id
+        ));
+        let released = &held[0].run;
+        registry
+            .lock()
+            .unwrap()
+            .update_agent_run(
+                released.id,
+                released.revision,
+                Update::Finished {
+                    state: State::Cancelled,
+                    result: Default::default(),
+                },
+                now(),
+            )
+            .unwrap();
         let ServerResponse::ChatAttached { session, snapshot } = resume_pane().unwrap() else {
             panic!("the pane did not reopen");
         };
+        assert!(
+            host.lock().unwrap().chats[&stopped.id]
+                .handle
+                .same_actor(&installed)
+        );
         assert_eq!(session.id, stopped.id);
         assert!(snapshot.ready && session.launch.session_id.is_some());
         assert_eq!(

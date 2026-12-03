@@ -2644,7 +2644,7 @@ fn start_publishing(
     }
     let login_registry = direct_resume
         .filter(|(_, resume)| resume.login_refusal && resume.source.launch.session_id.is_none())
-        .map(|_| super::agent_execution::registry(host).map_err(setup_error))
+        .map(|_| super::agent_execution::registry(host).map_err(retryable_unavailable))
         .transpose()?;
     // A helper may have committed installation before host publication failed.
     // Recover its durable outbox through authenticated adoption before asking
@@ -6147,7 +6147,13 @@ fn process_inner(
                 && client != super::agent_execution::EXECUTION_CLIENT
                 && let ServerResponse::ChatAttached { session, .. } = &response
             {
-                super::agent_execution::retry_user_stopped_login_prompt(host, session.id);
+                super::agent_execution::retry_user_stopped_login_prompt(host, session.id).map_err(
+                    |failure| {
+                        retryable_unavailable(format!(
+                            "The original prompt could not be submitted. {failure}"
+                        ))
+                    },
+                )?;
             }
             Ok(response)
         }
