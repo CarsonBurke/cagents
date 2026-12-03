@@ -5788,6 +5788,10 @@ fn archive_completed_queue(
     if handle.actor_identity().is_some() || handle.is_read_only_history() {
         return Ok(());
     }
+    // The actor's final run and its undelivered input both need an owner
+    // before this completed attachment can be removed or replaced.
+    super::agent_execution::flush_before_retirement(host, original.id, execution)
+        .map_err(retryable_unavailable)?;
     let archive = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         Arc::clone(&state.exited_queue_archive)

@@ -355,6 +355,7 @@ pub(crate) struct HostState {
     /// its conversation. Kept apart from `execution_gates`: reopening adopts
     /// the successor under that gate.
     pub(super) execution_starts: BTreeMap<crate::model::AgentId, Weak<Mutex<()>>>,
+    pub(super) execution_observations: Arc<Mutex<super::agent_execution::Observations>>,
     /// The latest runs that went out once their agent's conversation was
     /// reopened for them, so a retry or a racing delivery still reports the
     /// reopening. Bounded, and lost with the daemon.
@@ -619,6 +620,7 @@ impl HostState {
             delivered_frames: None,
             execution_gates: BTreeMap::new(),
             execution_starts: BTreeMap::new(),
+            execution_observations: Arc::default(),
             reopened_runs: std::collections::VecDeque::new(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
