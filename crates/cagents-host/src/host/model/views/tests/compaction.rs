@@ -153,6 +153,16 @@ fn sweep_keeps_every_guard_including_disabled_automation_targets() {
     assert!(!registry.apply_delta(&no_op).unwrap().changed);
     assert!(registry.view_operation_seen(operation_id).unwrap());
 
+    // A detached operation still deduplicates, but must not hold other scopes.
+    let detached_operation = Uuid::new_v4();
+    registry
+        .db
+        .execute(
+            "INSERT INTO view_operations(operation, scope, applied_at_unix_ms) VALUES (?1, NULL, ?2)",
+            params![detached_operation.to_string(), store::now_unix_ms()],
+        )
+        .unwrap();
+
     let open_agent = open_placed_agent(&registry, &repository, &agent);
     let identity = DirectoryIdentity {
         device: 1,

@@ -406,6 +406,17 @@ mod tests {
             "old history must not retain an empty channel"
         );
         assert_eq!(registry.subscriber_snapshot().unwrap().1, closed_panes);
+        // The old daemon can replace this store after the detached edits age
+        // out. The much larger history of surviving scopes must survive.
+        let aged = registry
+            .db
+            .execute(
+                "UPDATE view_operations SET applied_at_unix_ms = 0 WHERE scope IS NULL",
+                [],
+            )
+            .unwrap();
+        assert!(aged > 0);
+        assert_eq!(registry.collect_view_operations().unwrap(), aged);
         registry.db.execute("UPDATE native_actor_retirements SET receipt='receipt written after upgrade' WHERE actor='actor'",[]).unwrap();
         let current = rows_without_checkouts(&registry.db);
         let views = sorted(views::all(&registry.db).unwrap());

@@ -55,6 +55,16 @@ fn scope_removal_preserves_closed_pane_ids_across_restart() {
     expected.sort_unstable();
     let before = registry.subscriber_snapshot().unwrap();
     assert_eq!(before.1, expected);
+    // Let the operation-ledger conversion proceed. Scope retirement still
+    // refuses the downgrade, which must roll back the preceding conversion.
+    let detached = registry
+        .db
+        .execute(
+            "UPDATE view_operations SET applied_at_unix_ms = 0 WHERE scope IS NULL",
+            [],
+        )
+        .unwrap();
+    assert_eq!(detached, 2);
     drop(registry);
     let error = schema::downgrade(&path, 41).unwrap_err();
     assert!(
@@ -64,6 +74,17 @@ fn scope_removal_preserves_closed_pane_ids_across_restart() {
     assert_eq!(schema::stored_version(&path).unwrap(), Some(SCHEMA_VERSION));
     let mut registry = Registry::at(&path).unwrap();
     assert_eq!(registry.subscriber_snapshot().unwrap(), before);
+    assert_eq!(
+        registry
+            .db
+            .query_row(
+                "SELECT count(*) FROM view_operations WHERE scope IS NULL",
+                [],
+                |row| row.get::<_, usize>(0)
+            )
+            .unwrap(),
+        detached
+    );
     for pane in &retired {
         let start = registry.pane_chat_start_view(pane.id).unwrap();
         assert!(start.retired && start.view.is_none());
@@ -131,6 +152,16 @@ fn a_retired_transfer_source_allows_downgrading_without_losing_the_pane() {
     registry
         .apply(&ModelEdit::DeleteChannel { id: source })
         .unwrap();
+    assert_eq!(
+        registry
+            .db
+            .execute(
+                "UPDATE view_operations SET applied_at_unix_ms = 0 WHERE scope IS NULL",
+                [],
+            )
+            .unwrap(),
+        1
+    );
     let before = registry.subscriber_snapshot().unwrap();
     assert!(before.1.is_empty());
     drop(registry);
@@ -146,6 +177,110 @@ fn a_retired_transfer_source_allows_downgrading_without_losing_the_pane() {
             .panes,
         vec![pane]
     );
+}
+
+#[test]
+fn retry_of_a_committed_transfer_leaves_the_recreated_source_unchanged() {
+    let (mut registry, directory, source, destination) = setup();
+    let source_scope = Scope::Channel(source);
+    let destination_scope = Scope::Channel(destination);
+    let pane = pane();
+    seed(&mut registry, source, vec![pane.clone()]);
+    let change = Change::Transfer {
+        id: pane.id,
+        destination: destination_scope.clone(),
+        before: None,
+    };
+    let mut transfer = edit(&mut registry, source, change);
+    let ModelEdit::ChangeView { operation, .. } = transfer else {
+        unreachable!();
+    };
+    assert!(registry.apply(&transfer).unwrap().changed);
+    let recorded_operation = |registry: &Registry| {
+        registry
+            .db
+            .query_row(
+                "SELECT scope, applied_at_unix_ms FROM view_operations WHERE operation = ?1",
+                [operation.to_string()],
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+    };
+    let (stored_scope, applied_at) = recorded_operation(&registry);
+    assert!(stored_scope.is_some());
+
+    let model = registry.model().unwrap();
+    let retirement = ModelEdit::RetireEmptyChannel {
+        home: crate::workspace_model::ChannelIncarnation {
+            registry: model.identity,
+            channel: source,
+            creation_ordinal: model.channel(source).unwrap().ordinal,
+        },
+        expected_view_revision: registry.view_revision(&source_scope).unwrap(),
+    };
+    assert!(registry.apply(&retirement).unwrap().changed);
+    assert!(registry.model().unwrap().channel(source).is_none());
+    assert_eq!(registry.collect_view_operations().unwrap(), 0);
+    let after_retirement = registry.model().unwrap();
+    drop(registry);
+
+    let path = directory.path().join("model.sqlite3");
+    let error = schema::downgrade(&path, 42).unwrap_err();
+    assert!(error.contains("outlive deleted scopes"), "{error}");
+    assert_eq!(schema::stored_version(&path).unwrap(), Some(SCHEMA_VERSION));
+    let mut registry = Registry::at(&path).unwrap();
+    assert_eq!(registry.model().unwrap(), after_retirement);
+    assert_eq!(recorded_operation(&registry), (None, applied_at));
+    assert_eq!(
+        registry.apply(&transfer).err().as_deref(),
+        Some("The source view is no longer open")
+    );
+
+    assert!(
+        registry
+            .apply(&ModelEdit::CreateChannel {
+                id: source,
+                repository: "/repo".into(),
+                title: String::new(),
+                title_source: Default::default(),
+                checkout: None,
+            })
+            .unwrap()
+            .changed
+    );
+    let (view, sequence) = registry.view_snapshot(&source_scope).unwrap();
+    assert!(view.is_none());
+    let replay = registry.apply_delta(&transfer).unwrap();
+    assert!(!replay.changed);
+    assert!(replay.receipt.effects.is_empty());
+    assert_eq!(replay.receipt.sequence, sequence);
+    assert_eq!(
+        registry.view_snapshot(&source_scope).unwrap(),
+        (None, sequence)
+    );
+    let move_back = edit(
+        &mut registry,
+        destination,
+        Change::Transfer {
+            id: pane.id,
+            destination: source_scope.clone(),
+            before: None,
+        },
+    );
+    assert!(registry.apply(&move_back).unwrap().changed);
+    let ModelEdit::ChangeView {
+        expected_revision, ..
+    } = &mut transfer
+    else {
+        unreachable!();
+    };
+    *expected_revision = registry.view_revision(&source_scope).unwrap();
+    let before_retry = registry.model().unwrap();
+    let replay = registry.apply_delta(&transfer).unwrap();
+    assert!(!replay.changed);
+    assert!(replay.receipt.effects.is_empty());
+    assert_eq!(registry.model().unwrap(), before_retry);
+    assert_eq!(owner(&registry.db, pane.id).unwrap(), Some(source_scope));
 }
 
 #[test]
