@@ -153,6 +153,11 @@ impl Host {
 
     fn workspace_edge(&mut self, sequence: u64) -> ChannelId {
         let id = ChannelId::new();
+        self.delete_channel_edge(sequence, id);
+        id
+    }
+
+    fn delete_channel_edge(&mut self, sequence: u64, id: ChannelId) {
         self.send(
             None,
             ServerMessage::WorkspaceModelEdited {
@@ -164,7 +169,6 @@ impl Host {
                 },
             },
         );
-        id
     }
 
     fn shutdown(&mut self) {
@@ -495,12 +499,7 @@ async fn check_dedicated_fallback(cause: SplitCause, replace_daemon: bool) {
         .map(|mut host| {
             thread::spawn(move || {
                 host.handshake();
-                let mut watch = host.read_request();
-                if matches!(watch.request, ClientRequest::ReadWorkspaceSnapshot) {
-                    assert!(baseline > 1 && !replace_daemon);
-                    host.workspace_baseline(watch.request_id, baseline);
-                    watch = host.read_request();
-                }
+                let watch = host.read_request();
                 match watch.request {
                     ClientRequest::WatchWorkspaceModel => {
                         if matches!(cause, SplitCause::WorkspaceSlow) {
@@ -636,7 +635,7 @@ async fn check_live_projection_split(overflow: bool) {
     let (mut shared, original) = Host::pair();
     let mut dedicated = Vec::new();
     let mut clients = VecDeque::from([original]);
-    for _ in 0..if overflow { 4 } else { 2 } {
+    for _ in 0..if overflow { 5 } else { 2 } {
         let (host, client) = Host::pair_for(shared.registry, shared.proof.clone());
         dedicated.push(host);
         clients.push_back(client);
@@ -745,10 +744,8 @@ async fn check_live_projection_split(overflow: bool) {
     let mut peers = Vec::new();
     let (stop_inventory, stop) = crossbeam_channel::bounded::<()>(0);
     let (observed_after, after) = crossbeam_channel::bounded(1);
-    // The registry commits two more deletions during the failed, unsubscribed
-    // recovery reads. Their resulting absence belongs to the newer snapshot.
-    let baseline = if overflow { 5 } else { 3 };
-    let read_sequence = baseline;
+    let baseline = if overflow { 5 } else { 4 };
+    let earlier_delete = channels[0].id;
     for mut host in dedicated {
         let attempts = attempts.clone();
         let source = source.clone();
@@ -759,73 +756,89 @@ async fn check_live_projection_split(overflow: bool) {
         let observed_after = observed_after.clone();
         peers.push(thread::spawn(move || {
             host.handshake();
-            let request = host.read_request();
-            match request.request {
-                ClientRequest::ReadWorkspaceSnapshot => {
-                    let attempt = attempts.fetch_add(1, Ordering::AcqRel);
-                    if overflow && attempt == 0 {
-                        host.refuse(request.request_id);
-                        assert!(
-                            read_frame::<ClientEnvelope>(&mut host.socket)
-                                .unwrap()
-                                .is_none()
-                        );
-                        return;
-                    }
-                    let mut model = WorkspaceModel {
-                        sequence: 3,
-                        channels: channels.clone(),
-                        views: [source, destination]
-                            .into_iter()
-                            .map(|scope| {
-                                let mut view = View::empty(scope);
-                                view.revision = 6;
-                                view
-                            })
-                            .collect(),
-                        ..WorkspaceModel::default()
-                    };
-                    if overflow {
-                        for (index, channel) in channels.into_iter().take(attempt).enumerate() {
-                            model.fold(
-                                4 + index as u64,
-                                &ModelEdit::DeleteChannel { id: channel.id },
-                            );
-                        }
-                    }
-                    host.workspace_state(request.request_id, model.clone());
-                    if let Some(id) = agent_id {
-                        let labels = host.request(label_request);
-                        if attempt == 1 {
-                            host.refuse(labels);
-                            assert!(
-                                read_frame::<ClientEnvelope>(&mut host.socket)
-                                    .unwrap()
-                                    .is_none()
-                            );
-                            return;
-                        }
-                        host.agent_labels(labels, vec![(id, "fixture worker".into())]);
-                    }
-                    // Replay takes its view sequences from the coherent read.
-                    // No per-scope RPC or subscription existed during retries.
-                    let watch = host.request(ClientRequest::WatchWorkspaceModel);
-                    host.workspace_state(watch, model);
-                    observed_after
-                        .send(host.workspace_edge(baseline + 1))
-                        .unwrap();
-                    host.shutdown();
-                }
-                ClientRequest::WatchTerminals => {
-                    host.respond(request.request_id, ServerResponse::Accepted);
-                    let page = host.request(ClientRequest::ListPage { after: None });
-                    host.list(page, vec![descriptor()]);
-                    // Keep this watch alive while the workspace watch retries.
-                    stop.recv_timeout(WAIT).unwrap();
-                    host.shutdown();
-                }
-                request => panic!("unexpected dedicated observer request: {request:?}"),
+            let mut request = host.read_request();
+            if matches!(request.request, ClientRequest::WatchTerminals) {
+                host.respond(request.request_id, ServerResponse::Accepted);
+                let page = host.request(ClientRequest::ListPage { after: None });
+                host.list(page, vec![descriptor()]);
+                // Keep this watch alive while the workspace watch retries.
+                stop.recv_timeout(WAIT).unwrap();
+                host.shutdown();
+                return;
             }
+
+            let attempt = attempts.fetch_add(1, Ordering::AcqRel);
+            if let Some(id) = agent_id.filter(|_| attempt < 2) {
+                assert_eq!(request.request, label_request);
+                if attempt == 0 {
+                    host.refuse(request.request_id);
+                    assert!(
+                        read_frame::<ClientEnvelope>(&mut host.socket)
+                            .unwrap()
+                            .is_none()
+                    );
+                    return;
+                }
+                host.agent_labels(request.request_id, vec![(id, "fixture worker".into())]);
+                request = host.read_request();
+            }
+
+            let mut model = WorkspaceModel {
+                sequence: 3,
+                channels,
+                views: [source, destination]
+                    .into_iter()
+                    .map(|scope| {
+                        let mut view = View::empty(scope);
+                        view.revision = 6;
+                        view
+                    })
+                    .collect(),
+                ..WorkspaceModel::default()
+            };
+            let later_delete = model.channels[1].id;
+            model.fold(4, &ModelEdit::DeleteChannel { id: earlier_delete });
+            if overflow {
+                if attempt == 1 {
+                    assert_eq!(request.request, ClientRequest::WatchWorkspaceModel);
+                    host.delete_channel_edge(4, earlier_delete);
+                    host.refuse(request.request_id);
+                    assert!(
+                        read_frame::<ClientEnvelope>(&mut host.socket)
+                            .unwrap()
+                            .is_none()
+                    );
+                    return;
+                }
+
+                assert_eq!(request.request, ClientRequest::ReadWorkspaceSnapshot);
+                if attempt == 2 {
+                    host.refuse(request.request_id);
+                    assert!(
+                        read_frame::<ClientEnvelope>(&mut host.socket)
+                            .unwrap()
+                            .is_none()
+                    );
+                    return;
+                }
+
+                // A failed Watch already contributed its decoded edge. Reads
+                // without a subscription cannot extend that old carry again.
+                model.fold(5, &ModelEdit::DeleteChannel { id: later_delete });
+                host.workspace_state(request.request_id, model.clone());
+                request = host.read_request();
+            }
+            assert_eq!(request.request, ClientRequest::WatchWorkspaceModel);
+            if !overflow {
+                // This real deletion commits after the healthy replacement
+                // subscribes, before its first snapshot reaches the window.
+                host.delete_channel_edge(4, earlier_delete);
+            }
+            host.workspace_state(request.request_id, model);
+            observed_after
+                .send(host.workspace_edge(baseline + 1))
+                .unwrap();
+            host.shutdown();
         }));
     }
 
@@ -849,19 +862,25 @@ async fn check_live_projection_split(overflow: bool) {
         recv(&updates).await,
         ModelUpdate::Changed { sequence: 2, edit: ModelEdit::ChangeView { operation: applied, .. }, changes }
             if applied == operation
-                && changes.views.observed.get(&source) == Some(&read_sequence)
-                && changes.views.observed.get(&destination) == Some(&read_sequence)
+                && changes.views.observed.get(&source) == Some(&baseline)
+                && changes.views.observed.get(&destination) == Some(&baseline)
     ));
     assert!(matches!(
         recv(&updates).await,
         ModelUpdate::Changed { sequence: 3, edit: ModelEdit::DeleteChannel { id }, changes }
             if id == removed && changes.effects.removed_channels == [removed]
     ));
+    if overflow {
+        assert_delete(&updates, 4, earlier_delete).await;
+    }
     assert!(matches!(
         recv(&updates).await,
         ModelUpdate::ConnectedClosed { model, .. }
-            if model.sequence == baseline && model.channels.len() == if overflow { 0 } else { 2 }
+            if model.sequence == baseline && model.channels.len() == if overflow { 0 } else { 1 }
     ));
+    if !overflow {
+        assert_delete(&updates, 4, earlier_delete).await;
+    }
     let removed = after.recv_timeout(WAIT).unwrap();
     assert!(matches!(
         recv(&updates).await,
@@ -870,7 +889,7 @@ async fn check_live_projection_split(overflow: bool) {
     ));
     assert_eq!(
         attempts.load(Ordering::Acquire),
-        if overflow { 3 } else { 1 }
+        if overflow { 4 } else { 1 }
     );
 
     stop_inventory.send_timeout((), WAIT).unwrap();
@@ -880,6 +899,18 @@ async fn check_live_projection_split(overflow: bool) {
     drop(updates);
     drop(inventory_updates);
     reader.join().unwrap();
+}
+
+async fn assert_delete(
+    updates: &async_channel::Receiver<ModelUpdate>,
+    expected: u64,
+    removed: ChannelId,
+) {
+    assert!(matches!(
+        recv(updates).await,
+        ModelUpdate::Changed { sequence, edit: ModelEdit::DeleteChannel { id }, changes }
+            if sequence == expected && id == removed && changes.effects.removed_channels == [removed]
+    ));
 }
 
 #[tokio::test]

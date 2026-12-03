@@ -492,6 +492,7 @@ struct WorkspaceCarry {
     proof: crate::model::HostSessionProof,
     watch: WorkspaceObservation,
     edges: VecDeque<ModelEdge>,
+    watch_failed_with_edges: bool,
 }
 
 impl WorkspaceCarry {
@@ -504,20 +505,46 @@ impl WorkspaceCarry {
             proof: client.proof().clone(),
             watch,
             edges: first.into_iter().collect(),
+            watch_failed_with_edges: false,
         })
     }
 
-    fn replay_before_subscribing(
+    fn prepare_before_watch(
         &mut self,
         client: &mut ControlClient,
         sender: &async_channel::Sender<ModelUpdate>,
         deadline: Option<Instant>,
     ) -> Result<(), ControlError> {
-        // An unsubscribed connection cannot acquire a second backlog while
-        // reading the basis for the first. A coherent snapshot supplies the
-        // same scope facts and sequence as the individual reads it replaces.
-        let (snapshot, _) = client.read_workspace_state_before(deadline)?;
+        let unlabelled = self
+            .edges
+            .iter()
+            .map(|edge| edge.effects.agents.as_slice())
+            .find(|agents| self.watch.needs_agent_labels(agents));
+        if let Some(agents) = unlabelled
+            && !self
+                .watch
+                .read_new_agent_labels(client, sender, agents, deadline)?
+        {
+            self.edges.clear();
+            return Ok(());
+        }
+
+        if self.watch_failed_with_edges {
+            // A failed subscription already contributed one extra backlog.
+            // Retry without subscribing until that bounded carry is replayed.
+            let (snapshot, _) = client.read_workspace_state_before(deadline)?;
+            self.replay(&snapshot, sender)?;
+        }
+        Ok(())
+    }
+
+    fn replay(
+        &mut self,
+        snapshot: &WorkspaceModel,
+        sender: &async_channel::Sender<ModelUpdate>,
+    ) -> Result<(), ControlError> {
         if snapshot.identity != self.watch.identity {
+            self.edges.clear();
             return Ok(());
         }
         if self
@@ -530,20 +557,6 @@ impl WorkspaceCarry {
                 actual: "an older workspace snapshot",
             });
         }
-
-        let unlabelled = self
-            .edges
-            .iter()
-            .map(|edge| edge.effects.agents.as_slice())
-            .find(|agents| self.watch.needs_agent_labels(agents));
-        if let Some(agents) = unlabelled
-            && !self
-                .watch
-                .read_new_agent_labels(client, sender, agents, deadline)?
-        {
-            return Ok(());
-        }
-
         let views: HashMap<_, _> = snapshot
             .views
             .iter()
@@ -652,21 +665,19 @@ fn observe_with_client(
     shared_budget: Option<Duration>,
     mut pending_workspace: Option<Box<WorkspaceCarry>>,
 ) -> Result<(), ObserveFailure> {
-    if let (Some(sender), Some(pending)) = (model, pending_workspace.as_mut())
-        && !sender.is_closed()
-        && client.proof() == &pending.proof
-    {
+    pending_workspace = pending_workspace.filter(|pending| {
+        model.is_some_and(|sender| !sender.is_closed()) && client.proof() == &pending.proof
+    });
+    if let (Some(sender), Some(pending)) = (model, pending_workspace.as_mut()) {
         let deadline = shared_budget.map(|budget| Instant::now() + budget);
-        if let Err(error) = pending.replay_before_subscribing(client, sender, deadline) {
-            // This socket has never subscribed. Preserve only the original
-            // bounded carry and retry with another coherent snapshot.
+        if let Err(error) = pending.prepare_before_watch(client, sender, deadline) {
             return Err(ObserveFailure::Request {
                 error,
-                pending_workspace: pending_workspace.take(),
+                pending_workspace,
             });
         }
     }
-    drop(pending_workspace);
+    pending_workspace = pending_workspace.filter(|pending| !pending.edges.is_empty());
     let mut inventory_retry = inventory.map(|_| Instant::now());
     let mut model_retry = model.map(|_| Instant::now());
     let mut workspace = None;
@@ -678,14 +689,22 @@ fn observe_with_client(
             && model_retry.is_some_and(|retry| now >= retry)
         {
             let deadline = shared_budget.map(|budget| Instant::now() + budget);
-            workspace = WorkspaceObservation::start(client, sender, deadline).map_err(|error| {
-                observation_request_failure(
-                    client,
-                    inventory.filter(|_| inventory_retry.is_none()),
-                    None,
-                    error,
-                )
-            })?;
+            workspace =
+                WorkspaceObservation::start(client, sender, deadline, &mut pending_workspace)
+                    .map_err(|error| {
+                        if let Some(pending) = &mut pending_workspace {
+                            let edges = client.take_window_workspace_edges();
+                            pending.watch_failed_with_edges =
+                                !pending.edges.is_empty() && !edges.is_empty();
+                            pending.edges.extend(edges);
+                        }
+                        observation_request_failure(
+                            client,
+                            inventory.filter(|_| inventory_retry.is_none()),
+                            pending_workspace.take(),
+                            error,
+                        )
+                    })?;
             model_retry = workspace.is_none().then(|| Instant::now() + retry_delay);
         }
         if let Some(sender) = inventory.filter(|sender| !sender.is_closed())
@@ -825,30 +844,57 @@ impl WorkspaceObservation {
         client: &mut ControlClient,
         sender: &async_channel::Sender<ModelUpdate>,
         deadline: Option<Instant>,
+        pending_workspace: &mut Option<Box<WorkspaceCarry>>,
     ) -> Result<Option<Self>, ControlError> {
         // The daemon subscribes and reads in one request, leaving no gap
         // between the snapshot and later edits.
         client.prepare_window_watch(WindowWatch::Workspace, WIRE_BACKLOG);
         let (model, closed) = match client.watch_workspace_state_before(deadline) {
             Ok(state) => state,
-            Err(ControlError::Remote { message, .. }) => {
-                if message == crate::workspace_model::REGISTRY_UNAVAILABLE {
-                    let _ = sender.try_send(ModelUpdate::Unavailable(message.clone()));
+            Err(error) => {
+                if let ControlError::Remote { message, .. } = &error {
+                    if message == crate::workspace_model::REGISTRY_UNAVAILABLE {
+                        let _ = sender.try_send(ModelUpdate::Unavailable(message.clone()));
+                    }
+                    tracing::debug!(%message, "daemon workspace watch refused");
+                    if pending_workspace.is_none() {
+                        return Ok(None);
+                    }
                 }
-                tracing::debug!(%message, "daemon workspace watch refused");
-                return Ok(None);
+                return Err(error);
             }
-            Err(error) => return Err(error),
         };
+        // The watch is already registered. Replay old actions from this
+        // snapshot before publishing it, without issuing per-scope reads.
+        if let Some(pending) = pending_workspace.as_mut() {
+            pending.replay(&model, sender)?;
+        }
+        let replayed = pending_workspace
+            .take()
+            .filter(|pending| pending.watch.identity == model.identity);
+        let continuing = replayed.is_some();
         let mut watch = Self {
             mirror: Mirror::for_model(&model),
             identity: model.identity,
-            labelled: HashSet::new(),
+            labelled: replayed
+                .map(|pending| pending.watch.labelled)
+                .unwrap_or_default(),
         };
-        if !watch.read_new_agent_labels(client, sender, &model.agents, deadline)?
-            || sender
-                .try_send(ModelUpdate::ConnectedClosed { model, closed })
-                .is_err()
+        match watch.read_new_agent_labels(client, sender, &model.agents, deadline) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error) => {
+                if continuing {
+                    // Old actions are already delivered. Only this watch's
+                    // new, bounded backlog can carry past a label failure.
+                    *pending_workspace = Some(WorkspaceCarry::from_watch(client, watch, None));
+                }
+                return Err(error);
+            }
+        }
+        if sender
+            .try_send(ModelUpdate::ConnectedClosed { model, closed })
+            .is_err()
         {
             return Ok(None);
         }
