@@ -4024,8 +4024,12 @@ impl Codex {
                             // than sampling whatever the actor currently shows.
                             self.turn = Some(id.to_owned());
                             self.notification_turn = Some(id.to_owned());
-                            let completion = self.receive(json!({"method":"turn/completed",
-                            "params":{"threadId":self.thread,"turn":completed.turn}}))?;
+                            let mut replay = json!({
+                                "method":"turn/completed",
+                                "params":{"threadId":self.thread},
+                            });
+                            replay["params"]["turn"] = completed.turn;
+                            let completion = self.receive(replay)?;
                             step.events.extend(completion.events);
                             step.writes.extend(completion.writes);
                         }
@@ -4400,8 +4404,9 @@ impl Codex {
                         self.child_step(id, content, &mut step)?;
                     }
                 }
-                let content = self.children.get_mut(id).unwrap().receive(frame.clone())?;
-                self.child_step(id, content, &mut step)?;
+                let id = id.to_owned();
+                let content = self.children.get_mut(&id).unwrap().receive(frame)?;
+                self.child_step(&id, content, &mut step)?;
             }
             return Ok(step);
         }
