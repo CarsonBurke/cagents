@@ -314,7 +314,7 @@ pub(crate) struct HostState {
     ordinary_exit_registration_closed: bool,
     /// An admitted checked Close owns its correlated reply through queueing.
     /// Its terminal may be the final startup owner blocking ordinary exit.
-    checked_close_replies: BTreeSet<ClientId>,
+    custody_replies: BTreeSet<ClientId>,
     pub(super) inventory_generation: u64,
     terminal_list_cursors: BTreeMap<ClientId, TerminalListCursor>,
 
@@ -542,7 +542,7 @@ impl HostState {
             ordinary_exit_control_pending: false,
             ordinary_exit_cleanup_pending: false,
             ordinary_exit_registration_closed: false,
-            checked_close_replies: BTreeSet::new(),
+            custody_replies: BTreeSet::new(),
             inventory_generation: 0,
             terminal_list_cursors: BTreeMap::new(),
             tally_updates: Arc::new(tokio::sync::Notify::new()),
@@ -2866,36 +2866,33 @@ impl HostState {
         self.clients.values().cloned().collect()
     }
 
-    pub(super) fn begin_checked_close_reply(
-        &mut self,
-        client: ClientId,
-    ) -> Result<(), ProtocolError> {
+    pub(super) fn begin_custody_reply(&mut self, client: ClientId) -> Result<(), ProtocolError> {
         if self.ordinary_exit_registration_closed {
             return Err(ProtocolError::new(
                 ProtocolErrorCode::TerminalUnavailable,
-                "Ordinary daemon exit has sealed terminal cleanup and client delivery",
+                "Ordinary daemon exit has sealed child cleanup and client delivery",
                 false,
             ));
         }
-        if !self.checked_close_replies.insert(client) {
+        if !self.custody_replies.insert(client) {
             return Err(ProtocolError::new(
                 ProtocolErrorCode::Internal,
-                "This connection already owns a checked Close reply",
+                "This connection already holds a start or Close reply",
                 false,
             ));
         }
         Ok(())
     }
 
-    pub(super) fn finish_checked_close_reply(&mut self, client: ClientId) {
-        if self.checked_close_replies.remove(&client) && self.ordinary_exit_cleanup_pending {
+    pub(super) fn finish_custody_reply(&mut self, client: ClientId) {
+        if self.custody_replies.remove(&client) && self.ordinary_exit_cleanup_pending {
             crate::daemon::wake();
         }
     }
 
     pub(super) fn ordinary_exit_cleanup_blocked(&self) -> bool {
         self.startup_blocks_shutdown()
-            || !self.checked_close_replies.is_empty()
+            || !self.custody_replies.is_empty()
             || !self.terminal_retirements.is_empty()
     }
 

@@ -53,6 +53,8 @@ pub use retained_actor::journal::ContinuityLoss;
 pub use retained_actor::journal::OutboxEntry;
 #[cfg(any(test, feature = "test-support"))]
 pub use retained_actor::transport::scripted_helper::{Script, ScriptedHelper};
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub use retained_actor::transport::startup_observation;
 pub use retained_actor::transport::{ActorIdentity, RetirementInspection, VerifiedRetirement};
 mod retained_actor;
 /// Synthetic retained-actor receipts for the daemon's collection tests.
@@ -6686,6 +6688,6 @@ pub(crate) fn notification_frames_with_probe_for_test<R>(
 mod tests;
 
 /// Explicit retained-helper dispatch after Rust runtime initialization.
-pub fn run_retained_helper_if_requested() -> Option<Result<(), String>> {
+pub fn run_retained_helper_if_requested() -> Option<Result<std::process::ExitCode, String>> {
     retained_actor::transport::run_helper_if_requested()
 }

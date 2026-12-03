@@ -108,30 +108,30 @@ impl Drop for Registration {
     }
 }
 
-/// Keep an actual terminal or native chat Close's result queueable until its handler has
-/// removed custody and serve_with has enqueued the correlated reply. This is
-/// not a remote ACK: existing close_after_drain settles the actual writer.
-struct CheckedCloseReply {
+/// Keep a startup or checked Close reply queueable until its handler
+/// returns and the connection enqueues the result. The normal delivery drain
+/// finishes the writer before the daemon exits.
+struct CustodyReply {
     host: SharedHost,
     client_id: ClientId,
 }
-impl CheckedCloseReply {
+impl CustodyReply {
     fn new(host: &SharedHost, client_id: ClientId) -> Result<Self, ProtocolError> {
         host.lock()
             .unwrap_or_else(|p| p.into_inner())
-            .begin_checked_close_reply(client_id)?;
+            .begin_custody_reply(client_id)?;
         Ok(Self {
             host: Arc::clone(host),
             client_id,
         })
     }
 }
-impl Drop for CheckedCloseReply {
+impl Drop for CustodyReply {
     fn drop(&mut self) {
         self.host
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .finish_checked_close_reply(self.client_id);
+            .finish_custody_reply(self.client_id);
     }
 }
 
@@ -499,9 +499,13 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
         // Register even before ordinary exit starts: its writer can enter
         // after process_request releases control, before this reply is queued.
         // The final HostMutex seal closes acquisition before any handler effect.
-        let _close_reply = if matches!(
+        let _custody_reply = if matches!(
             &request,
-            ClientRequest::CloseTerminalChecked { .. }
+            ClientRequest::ChatStart { .. }
+                | ClientRequest::ChatStartInPane { .. }
+                | ClientRequest::ChatStartSelected { .. }
+                | ClientRequest::ChatResumeDirect { .. }
+                | ClientRequest::CloseTerminalChecked { .. }
                 | ClientRequest::CloseTerminalSource { .. }
                 | ClientRequest::ReleaseCompletedTerminal { .. }
                 | ClientRequest::ShutdownTerminal { .. }
@@ -525,7 +529,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             &request,
             ClientRequest::ChatLostProcesses { end, .. } if !end.is_empty()
         ) {
-            match CheckedCloseReply::new(&host, client_id) {
+            match CustodyReply::new(&host, client_id) {
                 Ok(reply) => Some(reply),
                 Err(error) => {
                     let _ = push_error(&delivery, &host, envelope.request_id, error);

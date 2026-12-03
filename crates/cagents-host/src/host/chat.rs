@@ -3620,6 +3620,11 @@ fn start_publishing(
                 .clone()
                 .ok_or_else(|| unavailable("Retained startup lost its pinned execution context"))?;
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.shutting_down {
+                return Err(retryable_unavailable(
+                    "Daemon shutdown cancelled chat start",
+                ));
+            }
             require_unreserved_terminals(&state, &session)?;
             if state.native_actor_startups.contains_key(&id) {
                 return Err(retryable_unavailable(
@@ -3820,8 +3825,11 @@ fn start_publishing(
         let _ = owner_instance.set(execution_instance);
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down || require_unreserved_terminals(&state, &session).is_err() {
+            let retain = state.shutting_down && remote && !state.has_committed_upgrade();
             drop(state);
-            let _ = handle.close();
+            if !retain {
+                let _ = handle.close();
+            }
             return Err(retryable_unavailable(
                 "Daemon shutdown cancelled chat start",
             ));
@@ -3867,9 +3875,11 @@ fn start_publishing(
         // A fast named SDK failure may already prevent a snapshot. Install
         // its exact cleanup owner before observing confirmation or that error.
         let response = if expected_saved.is_some() {
-            None
+            Ok(None)
         } else {
-            Some(session_snapshot(&record.session, &record.handle).map_err(retryable_unavailable)?)
+            session_snapshot(&record.session, &record.handle)
+                .map(Some)
+                .map_err(retryable_unavailable)
         };
 
         // Agent and pane must follow the new provider before it becomes
@@ -3886,11 +3896,22 @@ fn start_publishing(
             reservation_id,
             &reservation,
         ) {
+            let retain = state.shutting_down && remote && !state.has_committed_upgrade();
             drop(state);
             drop(publication_store);
-            let _ = record.handle.close();
+            if !retain {
+                let _ = record.handle.close();
+            }
             return Err(refusal);
         }
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                drop(state);
+                drop(publication_store);
+                return Err(error);
+            }
+        };
         if let Some((previous, _)) = &replacing
             && state
                 .chats
