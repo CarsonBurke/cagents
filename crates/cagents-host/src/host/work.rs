@@ -15,6 +15,7 @@
 //! that watch the board each changed board as soon as a scan, poll, pin or
 //! session changes it.
 mod board;
+mod census;
 mod conversations;
 mod forge;
 mod items;
