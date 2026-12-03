@@ -1999,11 +1999,8 @@ impl LocalHandle {
         &self,
         kind: crate::notifications::Kind,
     ) -> crate::notifications::Content {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notification_content(kind)
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        super::notification::notification_content(&state, kind)
     }
     /// The items changed since the last call, whole, for a reader that
     /// follows the conversation without presenting it; `again` names items
@@ -5390,11 +5387,10 @@ impl Actor {
         }
     }
     fn publish_current_attention(&self, evidence: crate::notifications::Evidence) {
-        let content = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notification_content(evidence.kind);
+        let content = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            super::notification::notification_content(&state, evidence.kind)
+        };
         (self.notify)(Update::AttentionContext {
             evidence,
             content: Some(content),
@@ -5594,7 +5590,7 @@ impl Actor {
         let activity = state.activity();
         let generation = state.generation;
         let waiting_fingerprint = if activity.waits_on_user() {
-            state.waiting_fingerprint()
+            super::notification::waiting_fingerprint(&state.requests)
         } else {
             None
         };

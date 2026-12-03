@@ -3953,7 +3953,7 @@ impl Server {
             Kind::MessageReceived,
         ]
         .into_iter()
-        .map(|kind| (kind, state.notification_content(kind)))
+        .map(|kind| (kind, chat::notification::notification_content(&state, kind)))
         .collect();
         drop(state);
         after_copy();
