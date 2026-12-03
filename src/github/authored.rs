@@ -1,6 +1,8 @@
-//! The Work board's listing of the user's own pull requests: one GraphQL
-//! document holding both searches and the viewer, where `gh pr list` needed a
-//! process and a request for each.
+//! The Work board's listing of the user's own pull requests. The initial
+//! request reads the viewer and both searches, then the open search pages
+//! through the remaining review and check state.
+use std::collections::HashSet;
+
 use super::*;
 
 const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName updatedAt mergedAt closedAt url";
@@ -87,65 +89,81 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .filter(|login| !login.is_empty())
             .ok_or_else(|| GitHubError::Inspection("GitHub did not say who is signed in".into()))?
             .to_owned();
-        self.read_more_open(repository, &open_query, open, &mut data, cancellation)?;
-        for node in data
-            .pointer_mut("/open/nodes")
+        let all = data
+            .pointer_mut("/all/nodes")
             .and_then(serde_json::Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
+            .map(std::mem::take)
+            .ok_or_else(|| {
+                GitHubError::Inspection("GitHub returned no all-state pull request search".into())
+            })?;
+        let mut open = self.read_open_pages(repository, &open_query, open, data, cancellation)?;
+        for node in &mut open {
             self.read_more_checks(repository, node, cancellation);
         }
         Ok(AuthoredPullRequests {
             viewer,
-            open: decode_authored(&data, "open", repository)?,
-            all: decode_authored(&data, "all", repository)?,
+            open: decode_authored(open, true, repository)?,
+            all: decode_authored(all, false, repository)?,
         })
     }
 
-    /// Appends the open pull requests past the first page to `data`'s, up to
-    /// `limit` of them. GitHub may reorder the search between pages, as a
-    /// pull request is updated; one read twice is kept once, and one that
-    /// moved onto a page already read waits for the next listing, which the
-    /// change that moved it makes due.
-    fn read_more_open(
+    fn read_open_pages(
         &self,
         repository: &GitHubRepoKey,
         search: &str,
         limit: usize,
-        data: &mut serde_json::Value,
+        mut data: serde_json::Value,
         cancellation: &CancellationToken,
-    ) -> Result<(), GitHubError> {
-        let Some(open) = data.get_mut("open") else {
-            return Ok(());
-        };
-        let mut page_info = open
-            .as_object_mut()
-            .and_then(|open| open.remove("pageInfo"));
-        let Some(nodes) = open
-            .get_mut("nodes")
-            .and_then(serde_json::Value::as_array_mut)
-        else {
-            return Ok(());
-        };
-        let number =
-            |node: &serde_json::Value| node.get("number").and_then(serde_json::Value::as_u64);
-        while nodes.len() < limit {
-            let Some(cursor) = page_info
-                .as_ref()
-                .filter(|info| info["hasNextPage"] == true)
-                .and_then(|info| info["endCursor"].as_str())
-                .filter(|cursor| !cursor.is_empty())
-                .map(str::to_owned)
-            else {
+    ) -> Result<Vec<serde_json::Value>, GitHubError> {
+        let query = format!(
+            "query CagentsAuthoredOpenPullRequests($open:String!,$openLimit:Int!,$openCursor:String){{{}}}",
+            open_search()
+        );
+        let mut nodes = Vec::with_capacity(limit);
+        let mut numbers = HashSet::new();
+        let mut cursors = HashSet::new();
+        // The search can move while paging. Allow one extra page for overlap
+        // while bounding the requests even if subsequent pages add no rows.
+        for pages_left in (1..=limit.div_ceil(OPEN_PAGE) + 1).rev() {
+            let page: Connection<serde_json::Value> = serde_json::from_value(
+                data.get_mut("open")
+                    .map(serde_json::Value::take)
+                    .unwrap_or_default(),
+            )
+            .map_err(|error| {
+                GitHubError::Inspection(format!(
+                    "GitHub returned an invalid open pull request page: {error}"
+                ))
+            })?;
+            for node in page.nodes {
+                let Some(number) = node.get("number") else {
+                    continue;
+                };
+                let number = number.as_u64().ok_or_else(|| {
+                    GitHubError::Inspection("GitHub returned an invalid pull request number".into())
+                })?;
+                if numbers.insert(number) {
+                    nodes.push(node);
+                    if nodes.len() == limit {
+                        return Ok(nodes);
+                    }
+                }
+            }
+            if !page.page_info.has_next_page {
+                return Ok(nodes);
+            }
+            let cursor = next_cursor(&page.page_info, None)?;
+            if !cursors.insert(cursor.clone()) {
+                return Err(GitHubError::Inspection(
+                    "GitHub pagination did not advance.".into(),
+                ));
+            }
+            if pages_left == 1 {
                 break;
-            };
-            let mut page = self.graphql(
+            }
+            data = self.graphql(
                 repository,
-                &format!(
-                    "query CagentsAuthoredOpenPullRequests($open:String!,$openLimit:Int!,$openCursor:String){{{}}}",
-                    open_search()
-                ),
+                &query,
                 vec![
                     ("open", search.into()),
                     (
@@ -156,26 +174,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 ],
                 cancellation,
             )?;
-            page_info = page
-                .pointer_mut("/open/pageInfo")
-                .map(serde_json::Value::take);
-            let more = page
-                .pointer_mut("/open/nodes")
-                .and_then(serde_json::Value::as_array_mut)
-                .map(std::mem::take)
-                .unwrap_or_default();
-            if more.is_empty() {
-                break;
-            }
-            for node in more {
-                let known = number(&node)
-                    .is_some_and(|found| nodes.iter().any(|known| number(known) == Some(found)));
-                if !known && nodes.len() < limit {
-                    nodes.push(node);
-                }
-            }
         }
-        Ok(())
+        Err(GitHubError::Inspection(
+            "GitHub did not complete the open pull request search within its page limit".into(),
+        ))
     }
 }
 
@@ -252,20 +254,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
 }
 
 fn decode_authored(
-    data: &serde_json::Value,
-    search: &str,
+    nodes: Vec<serde_json::Value>,
+    review: bool,
     repository: &GitHubRepoKey,
 ) -> Result<Vec<PullRequest>, GitHubError> {
-    let review = search == "open";
-    data.pointer(&format!("/{search}/nodes"))
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            GitHubError::Inspection(format!("GitHub returned no {search} pull request search"))
-        })?
-        .iter()
+    nodes
+        .into_iter()
         // A search result that is not a pull request selects no fields.
         .filter(|node| node.get("number").is_some())
-        .cloned()
         .map(|mut node| {
             if review {
                 // gh's shape: a pull request with no checks has an empty
@@ -374,7 +370,7 @@ mod tests {
         merged["closedAt"] = "2026-11-12T00:00:00Z".into();
         let response = serde_json::json!({"data": {
             "viewer": {"login": "me"},
-            "open": {"nodes": [checked, unchecked]},
+            "open": open_page_with_nodes(vec![checked, unchecked], None),
             "all": {"nodes": [node(2, "OPEN"), merged, {}]},
         }});
         let executor = Arc::new(Answer(Mutex::default(), response.to_string()));
@@ -499,7 +495,7 @@ mod tests {
         }}}]});
         serde_json::json!({"data": {
             "viewer": {"login": "me"},
-            "open": {"nodes": [long]},
+            "open": open_page_with_nodes(vec![long], None),
             "all": {"nodes": [node(5, "OPEN")]},
         }})
     }
@@ -512,6 +508,14 @@ mod tests {
         responses: Vec<serde_json::Value>,
         cancel_after_first: bool,
     ) -> (AuthoredPullRequests, Vec<CommandSpec>) {
+        let (listing, commands) = read_result(responses, cancel_after_first);
+        (listing.unwrap(), commands)
+    }
+
+    fn read_result(
+        responses: Vec<serde_json::Value>,
+        cancel_after_first: bool,
+    ) -> (Result<AuthoredPullRequests, GitHubError>, Vec<CommandSpec>) {
         let executor = Arc::new(Pages {
             commands: Mutex::default(),
             responses: Mutex::new(responses),
@@ -519,9 +523,8 @@ mod tests {
         });
         let service = GitHubService::new("gh", executor.clone());
         let repository = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
-        let listing = service
-            .authored_pull_requests(&repository, 50, 100, &CancellationToken::new())
-            .unwrap();
+        let listing =
+            service.authored_pull_requests(&repository, 50, 100, &CancellationToken::new());
         let commands = executor.commands.lock().unwrap().clone();
         (listing, commands)
     }
@@ -606,10 +609,59 @@ mod tests {
     }
 
     fn open_page(numbers: std::ops::Range<u64>, next: Option<&str>) -> serde_json::Value {
+        open_page_with_nodes(numbers.map(|number| node(number, "OPEN")).collect(), next)
+    }
+
+    fn open_page_with_nodes(
+        nodes: Vec<serde_json::Value>,
+        next: Option<&str>,
+    ) -> serde_json::Value {
         serde_json::json!({
             "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
-            "nodes": numbers.map(|number| node(number, "OPEN")).collect::<Vec<_>>(),
+            "nodes": nodes,
         })
+    }
+
+    fn first_open_page() -> serde_json::Value {
+        serde_json::json!({"data": {
+            "viewer": {"login": "me"},
+            "open": open_page(1..11, Some("open-1")),
+            "all": {"nodes": []},
+        }})
+    }
+
+    #[test]
+    fn invalid_open_pages_cannot_replace_a_complete_listing() {
+        for page in [
+            serde_json::json!({"nodes": []}),
+            serde_json::json!({"pageInfo": {"hasNextPage": false}}),
+            open_page_with_nodes(vec![serde_json::json!({"number": "invalid"})], None),
+            serde_json::json!({"pageInfo": {"hasNextPage": true}, "nodes": []}),
+            open_page(1..11, Some("open-1")),
+        ] {
+            let (read, commands) = read_result(
+                vec![
+                    first_open_page(),
+                    serde_json::json!({"data": {"open": page}}),
+                ],
+                false,
+            );
+            assert!(matches!(read, Err(GitHubError::Inspection(_))));
+            assert_eq!(commands.len(), 2);
+        }
+    }
+
+    #[test]
+    fn distinct_cursors_do_not_extend_the_request_budget() {
+        let mut responses = vec![first_open_page()];
+        responses.extend((2..=6).map(|number| {
+            serde_json::json!({"data": {"open": open_page(1..11, Some(&format!("open-{number}")))}})
+        }));
+        let (read, commands) = read_result(responses, false);
+        assert!(
+            matches!(read, Err(GitHubError::Inspection(message)) if message.contains("page limit"))
+        );
+        assert_eq!(commands.len(), 6);
     }
 
     #[test]
@@ -680,7 +732,7 @@ mod tests {
         stray["url"] = "https://github.com/someone/else/pull/4".into();
         let response = serde_json::json!({"data": {
             "viewer": {"login": "me"},
-            "open": {"nodes": []},
+            "open": open_page(0..0, None),
             "all": {"nodes": [stray]},
         }});
         let service = GitHubService::new(

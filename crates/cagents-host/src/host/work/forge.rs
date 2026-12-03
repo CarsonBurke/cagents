@@ -1055,7 +1055,7 @@ mod tests {
                 ]});
                 let body = serde_json::json!({"data": {
                     "viewer": {"login": "me"},
-                    "open": {"nodes": [open]},
+                    "open": {"nodes": [open], "pageInfo": {"hasNextPage": false, "endCursor": null}},
                     "all": {"nodes": []},
                 }});
                 return output(true, format!("HTTP/2.0 200 OK\r\n\r\n{body}"));
