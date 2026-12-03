@@ -29,6 +29,8 @@ use super::{FrameCodec, FrameError};
 pub mod carrier;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod driver;
+#[cfg(any(feature = "host", feature = "ui"))]
+pub mod endpoint;
 pub mod negotiation;
 
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
