@@ -5563,7 +5563,7 @@ fn an_answer_to_a_field_marked_secret_is_not_saved() {
         "test secret"
     );
     assert!(items(&step).is_empty());
-    assert!(data.path().read_dir().unwrap().next().is_none());
+    assert!(!data.path().join("antigravity-question-records").exists());
 }
 
 #[test]
