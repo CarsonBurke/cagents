@@ -226,11 +226,26 @@ mod acp_permission_tests {
             ["--model", "m", "--mode", "plan", "--conversation", "c"]
         );
         assert_eq!(provider.resume_id(&resume.arguments), Some("c"));
-        // A mode the agent does not have changes nothing.
-        assert!(!apply_acp_permission_mode(
+        // Approving everything is a switch, not a mode, and replaces any mode.
+        assert!(apply_acp_permission_mode(
             &mut launch,
             provider,
             "bypassPermissions"
+        ));
+        assert_eq!(
+            launch.arguments,
+            ["--model", "m", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            acp_permission_mode(&launch, provider).as_deref(),
+            Some("bypassPermissions")
+        );
+        // A mode the agent does not have changes nothing.
+        launch.arguments = ["--model", "m"].map(String::from).to_vec();
+        assert!(!apply_acp_permission_mode(
+            &mut launch,
+            provider,
+            "nonsense"
         ));
         assert_eq!(launch.arguments, ["--model", "m"]);
         assert!(!apply_acp_permission_mode(
@@ -241,27 +256,295 @@ mod acp_permission_tests {
         assert_eq!(acp_permission_mode(&launch, Provider::Codex), None);
     }
 
+    /// A recipe that runs as the person whose home is `home`.
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn recipe_at(home: &std::path::Path, arguments: &[&str]) -> LaunchRecipe {
+        let mut launch = recipe(arguments);
+        launch
+            .environment
+            .insert("HOME".into(), home.to_string_lossy().into_owned());
+        launch
+    }
+
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn save_settings(home: &std::path::Path, settings: &str) {
+        let path = crate::agent::antigravity::settings_path(None, home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, settings).unwrap();
+    }
+
+    #[test]
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn an_account_home_replaces_the_users_for_antigravity_settings() {
+        let user = tempfile::tempdir().unwrap();
+        let account = tempfile::tempdir().unwrap();
+        save_settings(user.path(), r#"{"toolPermission":"always-proceed"}"#);
+        let account_arguments = ["--gemini_dir", account.path().to_str().unwrap()];
+        // The user's own settings are not the account's.
+        let launch = recipe_at(user.path(), &account_arguments);
+        assert!(!antigravity_configured_bypass(&launch));
+        let path = crate::agent::antigravity::settings_path(Some(account.path()), user.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        assert!(antigravity_configured_bypass(&launch));
+        // An account home that cannot be read keeps asking.
+        let relative = recipe_at(user.path(), &["--gemini_dir", "relative"]);
+        assert!(!antigravity_configured_bypass(&relative));
+    }
+
+    #[test]
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn a_launch_that_names_nothing_follows_the_persons_antigravity_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let unnamed = recipe_at(home.path(), &["--model", "m"]);
+        // No settings file asks.
+        assert!(!antigravity_configured_bypass(&unnamed));
+        for (settings, bypass) in [
+            (r#"{"toolPermission":"always-proceed"}"#, true),
+            (r#"{"toolPermission":"request-review"}"#, false),
+            (r#"{"toolPermission":"strict"}"#, false),
+            (r#"{"toolPermission":"proceed-in-sandbox"}"#, false),
+            (r#"{"toolPermission":"someday"}"#, false),
+            (r#"{"toolPermission":"always-proceed""#, false),
+            (r#"{"agentMode":"accept-edits"}"#, false),
+        ] {
+            save_settings(home.path(), settings);
+            assert_eq!(
+                antigravity_configured_bypass(&unnamed),
+                bypass,
+                "{settings}"
+            );
+        }
+        save_settings(home.path(), r#"{"toolPermission":"always-proceed"}"#);
+        // What the launch names wins: a mode, whichever it is, or the switch.
+        for explicit in [
+            &["--mode", "default"][..],
+            &["--mode=plan"],
+            &["--mode", "accept-edits", "--model", "m"],
+        ] {
+            let named = recipe_at(home.path(), explicit);
+            assert!(antigravity_names_permissions(&named), "{explicit:?}");
+            assert!(!antigravity_configured_bypass(&named), "{explicit:?}");
+        }
+        let switched = recipe_at(home.path(), &["--dangerously-skip-permissions"]);
+        assert!(antigravity_bypasses(&switched));
+        assert!(antigravity_names_permissions(&switched));
+        // Another account's home is that account's settings, and a home that
+        // is not an absolute path is none.
+        let mut elsewhere = unnamed.clone();
+        elsewhere
+            .environment
+            .insert("HOME".into(), "relative".into());
+        assert!(!antigravity_configured_bypass(&elsewhere));
+        let other = tempfile::tempdir().unwrap();
+        elsewhere
+            .environment
+            .insert("HOME".into(), other.path().to_string_lossy().into_owned());
+        assert!(!antigravity_configured_bypass(&elsewhere));
+    }
+
+    #[test]
+    fn a_native_launch_names_the_default_the_terminal_leaves_out() {
+        let provider = Provider::Antigravity;
+        let mut launch = recipe(&["--model", "m", "--conversation", "c"]);
+        // Choosing to ask, over settings that would not.
+        assert!(apply_native_permission_mode(
+            &mut launch,
+            provider,
+            "default"
+        ));
+        assert_eq!(
+            launch.arguments,
+            ["--model", "m", "--mode", "default", "--conversation", "c"]
+        );
+        assert_eq!(
+            acp_permission_mode(&launch, provider).as_deref(),
+            Some("default")
+        );
+        // Choosing to ask nothing names the switch and no mode.
+        assert!(apply_native_permission_mode(
+            &mut launch,
+            provider,
+            "bypassPermissions"
+        ));
+        assert_eq!(
+            launch.arguments,
+            [
+                "--model",
+                "m",
+                "--dangerously-skip-permissions",
+                "--conversation",
+                "c"
+            ]
+        );
+        assert!(antigravity_bypasses(&launch));
+        // Asking is again explicit, and the switch is gone.
+        assert!(apply_native_permission_mode(
+            &mut launch,
+            provider,
+            "default"
+        ));
+        assert!(!antigravity_bypasses(&launch));
+        assert_eq!(
+            launch.arguments,
+            ["--model", "m", "--mode", "default", "--conversation", "c"]
+        );
+        // A mode that is not the default is its own explicit choice.
+        assert!(apply_native_permission_mode(&mut launch, provider, "plan"));
+        assert_eq!(
+            launch.arguments,
+            ["--model", "m", "--mode", "plan", "--conversation", "c"]
+        );
+        // The TUI takes the default mode through a settings override.
+        let mut asking = recipe(&["--model", "m"]);
+        assert!(apply_native_permission_mode(
+            &mut asking,
+            provider,
+            "default"
+        ));
+        let native = Launch {
+            provider,
+            recipe: asking,
+            session_id: Some("98608bab-5eb6-4cf5-8f9b-46019bf29df7".into()),
+            draft_model: None,
+        };
+        let terminal = native.terminal_recipe_with_permission_mode(None).unwrap();
+        assert!(
+            !terminal
+                .arguments
+                .iter()
+                .any(|argument| argument == "--mode")
+        );
+        let mut bypassing = recipe(&["--model", "m"]);
+        assert!(apply_native_permission_mode(
+            &mut bypassing,
+            provider,
+            "bypassPermissions"
+        ));
+        let native = Launch {
+            recipe: bypassing,
+            ..native
+        };
+        let terminal = native
+            .terminal_recipe_with_permission_mode(Some("bypassPermissions"))
+            .unwrap();
+        assert!(antigravity_bypasses(&terminal), "{terminal:?}");
+        assert!(native.resumes_in_terminal(&terminal));
+        // Other agents have no such switch.
+        assert!(!apply_native_permission_mode(
+            &mut launch,
+            Provider::Codex,
+            "bypassPermissions"
+        ));
+    }
+
+    #[test]
+    fn antigravity_permission_rewrites_preserve_option_values_and_the_prompt() {
+        use crate::agent::antigravity::BYPASS_SWITCH;
+        let provider = Provider::Antigravity;
+        let mut launch = recipe(&[
+            "--log-file",
+            BYPASS_SWITCH,
+            "--agent",
+            "--mode",
+            "--",
+            BYPASS_SWITCH,
+        ]);
+        assert!(!antigravity_bypasses(&launch));
+        assert_eq!(
+            acp_permission_mode(&launch, provider).as_deref(),
+            Some("default")
+        );
+        assert!(apply_native_permission_mode(
+            &mut launch,
+            provider,
+            ANTIGRAVITY_BYPASS
+        ));
+        assert_eq!(
+            launch.arguments,
+            [
+                "--log-file",
+                BYPASS_SWITCH,
+                "--agent",
+                "--mode",
+                BYPASS_SWITCH,
+                "--",
+                BYPASS_SWITCH
+            ]
+        );
+        assert!(antigravity_bypasses(&launch));
+        assert!(apply_native_permission_mode(&mut launch, provider, "plan"));
+        assert_eq!(
+            launch.arguments,
+            [
+                "--log-file",
+                BYPASS_SWITCH,
+                "--agent",
+                "--mode",
+                "--mode",
+                "plan",
+                "--",
+                BYPASS_SWITCH
+            ]
+        );
+        assert!(!antigravity_bypasses(&launch));
+        assert_eq!(
+            acp_permission_mode(&launch, provider).as_deref(),
+            Some("plan")
+        );
+    }
+
     #[test]
     fn a_conversation_returned_to_its_terminal_in_any_mode_is_recognized() {
+        use crate::agent::antigravity::{
+            TERMINAL_REVIEW_SETTINGS, TERMINAL_STRICT_SETTINGS, terminal_permission_override,
+        };
+
         let launch = Launch {
             provider: Provider::Antigravity,
             recipe: recipe(&["--mode", "plan", "--model", "m"]),
             session_id: Some("98608bab-5eb6-4cf5-8f9b-46019bf29df7".into()),
             draft_model: None,
         };
-        for mode in [None, Some("default"), Some("acceptEdits"), Some("plan")] {
+        for (mode, expected) in [
+            (None, "plan"),
+            (Some("default"), "default"),
+            (Some("acceptEdits"), "acceptEdits"),
+            (Some("plan"), "plan"),
+            (Some("auto"), "auto"),
+        ] {
             let terminal = launch.terminal_recipe_with_permission_mode(mode).unwrap();
             assert_eq!(
                 Provider::Antigravity.resume_id(&terminal.arguments),
                 launch.session_id.as_deref(),
                 "{mode:?}"
             );
+            assert_eq!(
+                acp_permission_mode(&terminal, Provider::Antigravity).as_deref(),
+                Some(expected),
+            );
             assert!(launch.resumes_in_terminal(&terminal), "{mode:?}");
+            let range = terminal_permission_override(&terminal.arguments).unwrap();
+            assert_eq!(
+                terminal.arguments[range.clone()],
+                ["--settings", TERMINAL_REVIEW_SETTINGS]
+            );
+            let mut strict = terminal.clone();
+            strict.arguments[range.end - 1] = TERMINAL_STRICT_SETTINGS.into();
+            assert!(launch.resumes_in_terminal(&strict), "{mode:?}");
+
+            if expected != "default" {
+                let mut legacy = terminal;
+                legacy.arguments.drain(range);
+                assert!(launch.resumes_in_terminal(&legacy), "{mode:?}");
+            }
         }
         assert!(!launch.resumes_in_terminal(&recipe(&["--model", "m"])));
     }
     #[test]
-    fn a_terminal_resume_strips_the_native_antigravity_default_mode() {
+    fn an_antigravity_terminal_resume_keeps_ask_over_the_account_settings() {
+        use crate::agent::antigravity::{TERMINAL_REVIEW_SETTINGS, TERMINAL_STRICT_SETTINGS};
+
         let launch = Launch {
             provider: Provider::Antigravity,
             recipe: recipe(&["--mode", "default", "--model", "m"]),
@@ -275,12 +558,49 @@ mod acp_permission_tests {
                 [
                     "--model",
                     "m",
+                    "--settings",
+                    TERMINAL_REVIEW_SETTINGS,
                     "--conversation",
                     launch.session_id.as_deref().unwrap()
                 ]
             );
             assert!(launch.resumes_in_terminal(&terminal));
+            let mut strict = terminal.clone();
+            strict.arguments[3] = TERMINAL_STRICT_SETTINGS.into();
+            assert!(launch.resumes_in_terminal(&strict));
+            let mut permissive = terminal;
+            permissive.arguments[3] =
+                r#"{"agentMode":"","toolPermission":"always-proceed"}"#.into();
+            assert!(!launch.resumes_in_terminal(&permissive));
         }
+
+        let mut before_ask = launch.clone();
+        before_ask.recipe.arguments = recipe(&["--dangerously-skip-permissions"]).arguments;
+        let asking = before_ask
+            .terminal_recipe_with_permission_mode(Some("default"))
+            .unwrap();
+        assert!(!antigravity_bypasses(&asking));
+        assert!(before_ask.resumes_in_terminal(&asking));
+    }
+
+    #[test]
+    fn changing_a_returned_antigravity_chats_mode_replaces_only_the_ask_override() {
+        use crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS;
+
+        let mut returned = recipe(&["--settings", TERMINAL_REVIEW_SETTINGS, "--model", "m"]);
+        assert!(apply_native_permission_mode(
+            &mut returned,
+            Provider::Antigravity,
+            "plan"
+        ));
+        assert_eq!(returned.arguments, ["--model", "m", "--mode", "plan"]);
+
+        let mut custom = recipe(&["--settings", "/custom.json"]);
+        assert!(
+            apply_terminal_permission_mode(&mut custom, Provider::Antigravity, Some("default"))
+                .is_err()
+        );
+        assert_eq!(custom.arguments, ["--settings", "/custom.json"]);
     }
 
     #[test]
@@ -618,6 +938,36 @@ impl Launch {
         if confirmed.as_ref() == Ok(recipe) {
             return true;
         }
+        if self.provider == Provider::Antigravity {
+            if let Some(range) =
+                crate::agent::antigravity::terminal_permission_override(&recipe.arguments)
+            {
+                // The terminal worker keeps a strict home strict. Recognize the
+                // observed process without reading mutable account settings here.
+                let mut observed = recipe.clone();
+                observed.arguments.splice(
+                    range,
+                    [
+                        "--settings".into(),
+                        crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS.into(),
+                    ],
+                );
+                return confirmed.as_ref() == Ok(&observed);
+            }
+            // Older daemons issued exact receipts with only the non-default
+            // mode option. Recognize those relationships in saved workspaces
+            // while preparing the protected recipe for new handoffs.
+            return mode.as_deref().is_some_and(|mode| {
+                mode != "default"
+                    && self.provider.permission_modes().contains(&mode)
+                    && self.terminal_recipe().is_some_and(|mut legacy| {
+                        if legacy != *recipe {
+                            apply_acp_permission_mode(&mut legacy, self.provider, mode);
+                        }
+                        legacy == *recipe
+                    })
+            });
+        }
         if self.provider != Provider::Muse {
             return false;
         }
@@ -738,15 +1088,63 @@ pub fn apply_terminal_permission_mode(
         if let Some(mode) = mode {
             apply_claude_permission_mode(recipe, mode);
         }
-    } else if let Some(acp) = provider.acp() {
-        if mode.is_some_and(|mode| apply_acp_permission_mode(recipe, provider, mode)) {
-            return Ok(());
+    } else if provider == Provider::Antigravity {
+        apply_antigravity_terminal_permission_mode(recipe, mode)?;
+    }
+    Ok(())
+}
+
+fn apply_antigravity_terminal_permission_mode(
+    recipe: &mut LaunchRecipe,
+    mode: Option<&str>,
+) -> Result<(), &'static str> {
+    use crate::agent::antigravity::{
+        TERMINAL_REVIEW_SETTINGS, is_terminal_permission_override, permission_insertion_index,
+        remove_bypass_options, terminal_permission_override, terminal_settings_options,
+    };
+
+    let provider = Provider::Antigravity;
+    let acp = provider.acp().expect("Antigravity has an ACP adapter");
+    let chosen = mode
+        .filter(|mode| *mode == ANTIGRAVITY_BYPASS || provider.permission_modes().contains(mode))
+        .map(|mode| acp.own_mode(mode));
+    let recorded = || {
+        if antigravity_bypasses(recipe) {
+            Some(ANTIGRAVITY_BYPASS)
+        } else {
+            let named = antigravity_mode(recipe)?;
+            acp.modes
+                .iter()
+                .find_map(|(own, _)| (*own == named).then_some(*own))
         }
-        if named_acp_permission_modes(recipe, acp).last() == Some(acp.default_mode) {
-            // The native launch can name Antigravity's default for ACP. Its
-            // terminal CLI only accepts non-default mode values.
-            write_acp_permission_mode(recipe, provider, acp, None);
-        }
+    };
+    let Some(mode) = chosen.or_else(recorded) else {
+        return Ok(());
+    };
+    if mode == ANTIGRAVITY_BYPASS {
+        apply_native_permission_mode(recipe, provider, ANTIGRAVITY_BYPASS);
+        return Ok(());
+    }
+
+    // Arbitrary session settings can override permissions and may refer to
+    // an external file. Unlike the exact cagents setting, they cannot be
+    // converted or silently replaced.
+    if terminal_settings_options(&recipe.arguments)
+        .any(|(_, value)| !value.is_some_and(is_terminal_permission_override))
+    {
+        return Err(
+            "Antigravity's custom session settings cannot keep the chat's permission mode in a terminal. Remove the custom settings before switching.",
+        );
+    }
+    let terminal_mode = (mode != acp.default_mode).then_some(mode);
+    write_acp_permission_mode(recipe, provider, acp, terminal_mode);
+    remove_bypass_options(&mut recipe.arguments);
+    if terminal_permission_override(&recipe.arguments).is_none() {
+        let position = permission_insertion_index(&recipe.arguments);
+        recipe.arguments.splice(
+            position..position,
+            ["--settings".into(), TERMINAL_REVIEW_SETTINGS.into()],
+        );
     }
     Ok(())
 }
@@ -762,6 +1160,18 @@ pub fn apply_acp_permission_mode(
     let Some(acp) = provider.acp() else {
         return false;
     };
+    // Antigravity approves everything with a switch beside its modes, which
+    // then name nothing the conversation does differently.
+    if provider == Provider::Antigravity && meaning == ANTIGRAVITY_BYPASS {
+        write_acp_permission_mode(recipe, provider, acp, None);
+        if !antigravity_bypasses(recipe) {
+            let at = crate::agent::antigravity::permission_insertion_index(&recipe.arguments);
+            recipe
+                .arguments
+                .insert(at, crate::agent::antigravity::BYPASS_SWITCH.into());
+        }
+        return true;
+    }
     let own = if provider == Provider::Muse {
         let Some(meaning) = crate::agent::muse::approval_meaning(meaning) else {
             return false;
@@ -781,12 +1191,60 @@ pub fn apply_acp_permission_mode(
     true
 }
 
+/// The cagents mode of Antigravity's `--dangerously-skip-permissions`.
+pub const ANTIGRAVITY_BYPASS: &str = "bypassPermissions";
+
+/// Apply the mode a person chose for a native conversation, or one it last
+/// confirmed, so that nothing else decides it. This is
+/// [`apply_acp_permission_mode`], except that Antigravity's default is named
+/// (`--mode default`, which only its ACP server takes) rather than left out:
+/// a launch that names nothing follows the person's Antigravity settings, as
+/// its terminal does, which could say to ask nothing. A mode other than
+/// bypass also drops the switch, which a mode does not override.
+pub fn apply_native_permission_mode(
+    recipe: &mut LaunchRecipe,
+    provider: Provider,
+    meaning: &str,
+) -> bool {
+    if !apply_acp_permission_mode(recipe, provider, meaning) {
+        return false;
+    }
+    if provider == Provider::Antigravity {
+        crate::agent::antigravity::remove_terminal_permission_overrides(&mut recipe.arguments);
+    }
+    if provider == Provider::Antigravity && meaning != ANTIGRAVITY_BYPASS {
+        crate::agent::antigravity::remove_bypass_options(&mut recipe.arguments);
+        if let Some(acp) = provider.acp()
+            && antigravity_mode(recipe).is_none()
+        {
+            write_acp_permission_mode(recipe, provider, acp, Some(acp.default_mode));
+        }
+    }
+    true
+}
+
 fn write_acp_permission_mode(
     recipe: &mut LaunchRecipe,
     provider: Provider,
     acp: crate::agent::Acp,
     mode: Option<&str>,
 ) {
+    if provider == Provider::Antigravity {
+        use crate::agent::antigravity::{mode_options, permission_insertion_index};
+        let ranges = mode_options(&recipe.arguments)
+            .map(|(range, _)| range)
+            .collect::<Vec<_>>();
+        for range in ranges.into_iter().rev() {
+            recipe.arguments.drain(range);
+        }
+        if let Some(mode) = mode {
+            let at = permission_insertion_index(&recipe.arguments);
+            recipe
+                .arguments
+                .splice(at..at, [acp.mode_option.into(), mode.into()]);
+        }
+        return;
+    }
     let mut arguments = Vec::with_capacity(recipe.arguments.len() + 2);
     let mut original = std::mem::take(&mut recipe.arguments).into_iter();
     let inline = format!("{}=", acp.mode_option);
@@ -817,10 +1275,22 @@ fn write_acp_permission_mode(
 /// it in, for a provider that serves ACP.
 pub fn acp_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
     let acp = provider.acp()?;
-    let mode = named_acp_permission_modes(recipe, acp)
-        .last()
-        .unwrap_or(acp.default_mode);
+    let mode = if provider == Provider::Antigravity {
+        if antigravity_bypasses(recipe) {
+            return Some(ANTIGRAVITY_BYPASS.to_owned());
+        }
+        antigravity_mode(recipe)
+    } else {
+        named_acp_permission_modes(recipe, acp).last()
+    }
+    .unwrap_or(acp.default_mode);
     Some(acp.mode_meaning(mode).to_owned())
+}
+
+fn antigravity_mode(recipe: &LaunchRecipe) -> Option<&str> {
+    crate::agent::antigravity::mode_options(&recipe.arguments)
+        .filter_map(|(_, value)| value)
+        .last()
 }
 
 fn named_acp_permission_modes(
@@ -6187,6 +6657,8 @@ pub fn fresh_session(
             }
         }
         // An ACP agent opens a new session with no option of its own.
+        // Antigravity's conversation follows the person's own settings when
+        // its daemon starts it, on the machine that runs the agent.
         Provider::Antigravity | Provider::Muse => {
             if !provider.has_native_chat() {
                 return Err(provider.native_chat_refusal());
@@ -6206,6 +6678,53 @@ pub fn fresh_session(
         proof: None,
         terminal: None,
     })
+}
+
+/// Whether an Antigravity launch's command line names the mode it runs in, or
+/// the switch that has it ask nothing: its own choice, which its settings do
+/// not override. Antigravity's terminal has no spelling for its default, so a
+/// native launch names that one as `--mode default` (see
+/// [`apply_native_permission_mode`]).
+#[cfg(any(feature = "host", feature = "ui"))]
+pub fn antigravity_names_permissions(recipe: &LaunchRecipe) -> bool {
+    antigravity_bypasses(recipe)
+        || antigravity_mode(recipe).is_some()
+        || crate::agent::antigravity::terminal_permission_override(&recipe.arguments).is_some()
+}
+
+/// Whether an Antigravity launch's command line has it approve everything.
+pub fn antigravity_bypasses(recipe: &LaunchRecipe) -> bool {
+    crate::agent::antigravity::bypass_options(&recipe.arguments)
+        .next()
+        .is_some()
+}
+
+/// Whether the person's own Antigravity settings, which a launch that names no
+/// permission choice follows as `agy` does, say to ask nothing
+/// (`toolPermission: always-proceed`). The settings are those of the machine
+/// that runs the agent, which is where this runs for a conversation's daemon;
+/// a window that shows a conversation of another device cannot read them.
+/// A project's or an administrator's own choice is not read: Antigravity
+/// documents no file for either that sets `toolPermission`.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub fn antigravity_configured_bypass(recipe: &LaunchRecipe) -> bool {
+    if antigravity_names_permissions(recipe) {
+        return false;
+    }
+    // An account's home, when the launch selects one, replaces the user's;
+    // one that cannot be read asks.
+    let Ok(selected) = crate::agent::antigravity::selected_home(&recipe.arguments) else {
+        return false;
+    };
+    let home = launch_variable(recipe, "HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| home.is_absolute());
+    let Some(home) = home.as_deref().or(selected) else {
+        return false;
+    };
+    crate::agent::antigravity::settings_proceed_without_asking(
+        &crate::agent::antigravity::settings_path(selected, home),
+    )
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -6265,7 +6784,7 @@ fn claude_configured_default_mode_in(
         .ok_or(())
     }
 
-    if claude_launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some() {
+    if launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some() {
         // An explicit environment choice outranks settings.
         return None;
     }
@@ -6309,7 +6828,7 @@ fn claude_configured_default_mode_in(
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
-fn claude_launch_variable(recipe: &LaunchRecipe, name: &str) -> Option<String> {
+fn launch_variable(recipe: &LaunchRecipe, name: &str) -> Option<String> {
     (!recipe.unset_environment.contains(name))
         .then(|| {
             recipe
@@ -6333,10 +6852,10 @@ fn claude_launch_homes(
             recipe.working_directory.join(path)
         }
     };
-    let user_home = claude_launch_variable(recipe, "HOME")
+    let user_home = launch_variable(recipe, "HOME")
         .map(std::path::PathBuf::from)
         .map(resolve);
-    let root = claude_launch_variable(recipe, "CLAUDE_CONFIG_DIR")
+    let root = launch_variable(recipe, "CLAUDE_CONFIG_DIR")
         .map(std::path::PathBuf::from)
         .map(resolve)
         .or_else(|| user_home.as_ref().map(|home| home.join(".claude")))?;

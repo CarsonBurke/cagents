@@ -1184,16 +1184,16 @@ fn completion_action(
     target: Target,
     press: &text_editor::KeyPress,
     open: &OpenList,
-    send: Option<PromptMode>,
+    send: Option<Action>,
 ) -> Option<Action> {
     Some(match completion_key(press)? {
         CompletionKey::Move(down) => Action::CompletionMove(target, down),
         CompletionKey::Choose => Action::Complete(target, open.insertion.clone(), None),
         CompletionKey::Confirm if open.enter_chooses => {
-            let otherwise = send.map_or(
-                Action::Composer(target, text_editor::Action::Edit(text_editor::Edit::Enter)),
-                |mode| Action::Submit(target, mode),
-            );
+            let otherwise = send.unwrap_or(Action::Composer(
+                target,
+                text_editor::Action::Edit(text_editor::Edit::Enter),
+            ));
             Action::Complete(target, open.insertion.clone(), Some(Box::new(otherwise)))
         }
         CompletionKey::Confirm => return None,
@@ -4531,7 +4531,7 @@ impl Runtime {
                 crate::ui_controls::button::primary("Retry")
                     .on_press_maybe(enabled.then(|| {
                         action(if self.is_draft() {
-                            Action::Submit(target, PromptMode::Send)
+                            self.submit_action(PromptMode::Send, false)
                         } else {
                             Action::Reconnect(target)
                         })
@@ -4925,7 +4925,8 @@ impl Runtime {
                             target,
                             &press,
                             open,
-                            submit_chord(&press, key_submit.0, key_submit.1, enter_sends),
+                            submit_chord(&press, key_submit.0, key_submit.1, enter_sends)
+                                .map(|mode| self.submit_action(mode, false)),
                         )
                     {
                         return Some(text_editor::Binding::Custom(action(choice)));
@@ -4986,7 +4987,7 @@ impl Runtime {
                         submit_chord(&press, key_submit.0, key_submit.1, enter_sends)
                     {
                         let submit =
-                            text_editor::Binding::Custom(action(Action::Submit(target, mode)));
+                            text_editor::Binding::Custom(action(self.submit_action(mode, false)));
                         // Once the question about the image is sent, the
                         // keyboard goes back to the image, so the next Escape
                         // closes it rather than interrupt the reply. Typing
@@ -5068,7 +5069,7 @@ impl Runtime {
                                 && !self.start_blocked.is_some()
                                 && !waiting_for_account_home
                                 && !self.provider_coming_up())
-                            .then(|| action(Action::SubmitControl(target, mode))),
+                            .then(|| action(self.submit_action(mode, true))),
                         )
                         .into()
                 }
@@ -9087,6 +9088,8 @@ pub(super) fn permission_mode_label(provider: Provider, mode: &str) -> &str {
         (Provider::Muse, "auto") => "Ask on request",
         (Provider::Muse, "dontAsk") => "Deny unmatched",
         (Provider::Muse, "bypassPermissions") => "Allow all",
+        // Antigravity's own name for its bypass, `always-proceed`.
+        (Provider::Antigravity, "bypassPermissions") => "Always proceed",
         _ => generic_permission_mode_label(mode),
     }
 }

@@ -51,7 +51,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `doctor` | Report each missing prerequisite with its fix, and whether the build host answers |
 | `dev` | Run the browserless [development UI](#development-runner) |
 | `dev:browser` | Run the development UI with the embedded browser |
-| `check:cli`, `check:host`, `check:ui`, `check:settings`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
+| `check:cli`, `check:host`, `check:ui`, `check:composer`, `check:settings`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
 | `check:editor` | Type-check and lint ceditor |
 | `check:macos:cli`, `check:macos:host`, `check:macos:ui` | Type-check and lint one lane for Apple Silicon macOS on the build host, without a Mac; see [macOS](#macos) |
 | `check:dictate`, `test:dictate` | Type-check and lint, or test, the [dictation helper](#feature-boundaries) |
@@ -230,15 +230,20 @@ kit and on top of it. The Settings pane, form draft, and validation live in
 `crates/cagents-ui-settings`. Run `mise run check:settings` or
 `mise run test:lib -- ui-settings --prefix pane:: --prefix form::` for Settings-only edits. The application
 routes actions to window, account, and other feature state and saves accepted
-settings. The application (`crates/cagents-ui/src/app`, the integrated browser) and the
-`cagents-ui` binary are the `cagents-ui` package in `crates/cagents-ui`, on top
-of those packages. Its `crate::settings_widgets` and the like are re-exports
+settings. Composer completion and its tests live in `cagents-ui-composer`.
+Use `mise run check:composer` or `mise run test:lib -- ui-composer --prefix completion::`
+to work on token matching, file and skill choices, and insertion without
+checking or testing the application. The application supplies the local
+commands available in each window. The application (`crates/cagents-ui/src/app`
+and the integrated browser) and the `cagents-ui` binary are the `cagents-ui`
+package in `crates/cagents-ui`, on top of those packages. Its
+`crate::settings_widgets` and the like are re-exports
 of the kit's modules, and its `chat_ui::markdown` and the like of the transcript
 crate's. ceditor depends on the kit alone. Editing the application recompiles
-only that package; editing the transcript crate recompiles it and the
-application, and its tests (`scripts/test-lib ui-transcript`) build without
-the application's. Editing the kit recompiles the kit, the transcript and
-Settings crates, the application and ceditor. Editing the shared library
+only that package. Editing the transcript or composer crate rebuilds that
+crate and the application. Each one's tests build without the application.
+Editing the kit rebuilds it, the transcript, composer and Settings crates,
+the application and ceditor. Editing the shared library
 recompiles all of them. A module moves into the transcript crate once nothing it names is the
 application's: its widgets take the message type as a parameter rather than
 naming `Message`, and an `impl Cagents` block that glues it to the application
@@ -907,7 +912,10 @@ more tokens than they have, each gets an equal share; a build alone in
 wanting more gets everything the others leave. When a build ends, cancelled
 or killed included, every token taken for it returns to the pool. If
 `build-host` itself is killed outright, another build gives back what it had
-taken, from the record each keeps under `builds/`. No service runs the pool:
+taken, from the record each keeps under `builds/`. The sweep also replenishes
+a persistent shortage in the pool after checking every live record under the
+join lock. A pool started by an older gate gets this accounting after its last
+holder exits and a new build initializes the pool. No service runs the pool:
 the first build to find nobody using it fills it. A build that another
 `build-host` started, such as Cargo under `cargo-gate exec`, runs in that
 build's scope with its tokens.
@@ -1023,8 +1031,14 @@ the one main is held to. Its logs hold Cargo's rendered diagnostics, and
 compiled, the issue shows those rather than the log's tail.
 
 Once the newest checked commit compiles, the sentinel starts its release
-prebuild and runs every lane's tests on that commit in the ordinary test
-profile on the sentinel's warm build directory:
+prebuild. The watcher starts another automatic test run at least an hour
+after its last reported run finished. During that hour it still checks the
+newest tips, reports failures, and bisects breakages. When the window opens,
+it uses the newest checked commit. A release can request an exact commit's
+tests without waiting for the window.
+
+Each pass runs every lane's tests in the ordinary test profile on the
+sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
 the shared library with `host` and the daemon, the shared library and application with `ui`,
 the application, UI kit and Settings with the integrated browser
@@ -1482,6 +1496,17 @@ the gate's default compiler wrapper, an undefined-symbol link error in a
 workspace crate moves out that crate's incremental cache and retries the
 compiler once, suppressing repeated diagnostics. The compiler fix is tracked in
 [rust-lang/rust#159287](https://github.com/rust-lang/rust/pull/159287).
+
+Set `CAGENTS_METADATA_SHADOW=1` on an ordinary offloaded check to observe
+debug library metadata compiles of `cagents-git-watch` through this wrapper.
+An eligible successful compile can append fingerprints, compile duration and
+observation duration to the slot's private `metadata-shadow.jsonl`, capped at
+1 MiB per slot. Comparable candidate fingerprints can be checked against the
+recorded metadata and diagnostic digests from other slots. The input
+fingerprints describe files observed after rustc completes. Each command
+still runs its compiler and uses its own incremental state. If a sample
+cannot be read or written, the compiler result stands. Compare the accepted
+samples as a pilot cohort. Leave the variable unset to skip the observer.
 
 A checkout's gate defers to the installed one, `/var/tmp/cagents-cargo-gate`
 (`CAGENTS_BUILD_INSTALLED_GATE`; empty disables this), when the installed
@@ -2031,7 +2056,7 @@ mise run test         # all three, in order
 together with the widgets and views. The lane already names the packages, so
 arguments narrow targets, not packages; for the application's tests alone, run
 `scripts/cargo-gate test --locked -p cagents-ui --all-targets`, for the kit's,
-`-p cagents-ui-kit`, for the Settings crate's, `-p cagents-ui-settings`, and for the
+`-p cagents-ui-kit`, for the composer's, `-p cagents-ui-composer`, for the Settings crate's, `-p cagents-ui-settings`, and for the
 transcript crate's, `-p cagents-ui-transcript`. `test:host` likewise tests the shared library with `host`,
 the daemon's native chat and terminal worker, and the daemon's package; for the daemon's tests alone, run
 `scripts/cargo-gate test --locked --no-default-features -p cagents-host --all-targets`.

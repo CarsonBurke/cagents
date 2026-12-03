@@ -131,24 +131,42 @@ pub(super) fn caller_ceiling(
         .unwrap_or_else(|p| p.into_inner())
         .checked_agent_authority_source(authority)
         .map_err(|error| error.to_string())?;
-    Ok(source.map(|source| match source {
+    source.map(|source| match source {
         HostedSession::Chat(source) => {
             let handle = host
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .chats
                 .get(&source.id)
-                .filter(|record| record.session.proof == source.proof)
+                .filter(|record| {
+                    record.session.proof == source.proof
+                        && record.session.launch.provider == source.launch.provider
+                        && record.session.launch.recipe == source.launch.recipe
+                })
                 .map(|record| record.handle.clone());
-            let mode = handle.and_then(|handle| handle.permission_mode());
-            Ceiling::conversation(
+            let mode = handle.as_ref().and_then(|handle| handle.permission_mode());
+            if let Some(restriction) = handle.and_then(|handle| handle.delegation_restriction()) {
+                return Err(format!(
+                    "This Antigravity agent runs {restriction}. Ask the person to start the child."
+                ));
+            }
+            Ok(Ceiling::conversation(
                 source.launch.provider,
                 mode.as_deref(),
                 &source.launch.recipe,
-            )
+            ))
         }
-        HostedSession::Terminal(source) => Ceiling::launched(&source.launch),
-    }))
+        HostedSession::Terminal(source) => {
+            let recipe = &source.launch;
+            if crate::agent::Provider::launched(recipe).is_some_and(|(provider, arguments)| {
+                provider == crate::agent::Provider::Antigravity
+                    && crate::agent::antigravity::terminal_permission_override(arguments).is_some()
+            }) {
+                return Err("This Antigravity terminal runs with a session review policy. Ask the person to start the child.".into());
+            }
+            Ok(Ceiling::launched(recipe))
+        }
+    }).transpose()
 }
 
 pub(super) fn selected_account(spec: &Spec) -> Result<Account, String> {

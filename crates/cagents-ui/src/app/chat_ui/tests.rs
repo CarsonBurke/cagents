@@ -4809,18 +4809,33 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         (Provider::Antigravity, "plan", true),
         (Provider::Claude, "plan", true),
         (Provider::Codex, "readOnly", true),
+        (Provider::Antigravity, ANTIGRAVITY_ASK, true),
         (Provider::Antigravity, "plan", false),
     ] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let directory = tempfile::tempdir().unwrap();
         open_session(&mut app, directory.path());
-        if !bindable {
+        let inherited_antigravity = provider == Provider::Antigravity && mode == ANTIGRAVITY_ASK;
+        if inherited_antigravity {
+            app.account_ui
+                .use_homes(account::home::Homes::at(directory.path().join("accounts")));
+        } else if !bindable {
             // Account settings can have been saved by another client. AGY
             // cannot use a relative home in a launch, even if usage is cached.
             app.account_ui
                 .use_homes(account::home::Homes::at("relative-accounts"));
         }
         let alternate = app.account_ui.add_managed_fixture(provider, 105);
+        if inherited_antigravity {
+            let home = app
+                .known_account(&alternate)
+                .unwrap()
+                .launch_home()
+                .unwrap();
+            let settings = crate::agent::antigravity::settings_path(Some(&home), directory.path());
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(settings, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        }
         let card = draft_chat_for_provider(&mut app, provider);
         let target = chat_runtime(&app, card).target;
         let now = crate::chat::now_ms().unwrap();
@@ -4859,8 +4874,11 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         let snapshot = Arc::make_mut(&mut runtime.snapshot);
         snapshot.selected_model.clone_from(&model.0);
         snapshot.reasoning.clone_from(&model.1);
+        snapshot.permission_mode = Some(mode.to_owned());
         let recipe = &mut runtime.session.launch.recipe;
-        set_draft_permission_mode(recipe, provider, mode);
+        if !inherited_antigravity {
+            set_draft_permission_mode(recipe, provider, mode);
+        }
         let setting = format!("{} fixture", provider.label());
         recipe
             .environment
@@ -4890,6 +4908,11 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
                 draft_permission_mode(&checkpoint.candidate.launch.recipe, provider).as_deref(),
                 Some(mode),
             );
+            if inherited_antigravity {
+                assert!(chat::antigravity_names_permissions(
+                    &checkpoint.candidate.launch.recipe
+                ));
+            }
             assert_eq!(
                 checkpoint.candidate.launch.recipe.environment["FIXTURE_CHOICE"],
                 setting
@@ -4960,7 +4983,7 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
         .attachments
         .push(attachment.clone());
     Arc::make_mut(&mut chat_runtime_mut(&mut app, card).snapshot).permission_mode =
-        Some("plan".into());
+        Some(ANTIGRAVITY_ASK.into());
     let source = chat_runtime(&app, card).session.clone();
     assert_eq!(
         app.automatic_chat_account(draft_target, PromptMode::Send)
@@ -5000,10 +5023,10 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
     );
     assert_eq!(new_chat.composer.text().trim(), text);
     assert_eq!(new_chat.attachments, [attachment.clone()]);
-    assert_eq!(
-        draft_permission_mode(&new_chat.session.launch.recipe, provider).as_deref(),
-        Some("plan")
-    );
+    assert!(chat::antigravity_names_permissions(
+        &new_chat.session.launch.recipe
+    ));
+    assert_eq!(new_chat.chosen_permission_mode(), Some(ANTIGRAVITY_ASK));
     assert!(new_chat.queued.is_none());
     let original_chat = chat_runtime(&app, card);
     assert_eq!(original_chat.session, source);
@@ -16633,6 +16656,261 @@ fn codex_draft_permissions_follow_the_selected_account_and_explicit_flags() {
     assert_eq!(draft_permission_mode(&recipe, Provider::Codex), None);
     std::fs::write(other.path().join("config.toml"), "malformed TOML [").unwrap();
     assert_eq!(draft_permission_mode(&recipe, Provider::Codex), None);
+}
+
+fn antigravity_recipe(home: &std::path::Path, arguments: &[&str]) -> LaunchRecipe {
+    LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "agy".into(),
+        arguments: arguments
+            .iter()
+            .map(|argument| (*argument).into())
+            .collect(),
+        working_directory: PathBuf::from(FIXTURE_DIRECTORY),
+        environment: [("HOME".into(), home.to_string_lossy().into_owned())].into(),
+    }
+}
+
+fn save_antigravity_settings(home: &std::path::Path, settings: &str) {
+    let path = crate::agent::antigravity::settings_path(None, home);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, settings).unwrap();
+}
+
+/// A draft shows what Antigravity's own settings would start it in, and what
+/// the person chooses in its footer is what it starts in over them.
+#[test]
+fn an_antigravity_draft_follows_its_settings_until_the_person_chooses() {
+    let home = tempfile::tempdir().unwrap();
+    let provider = Provider::Antigravity;
+    let mut recipe = antigravity_recipe(home.path(), &[]);
+    let shown = |recipe: &LaunchRecipe| draft_permission_mode(recipe, provider);
+
+    // Nothing saved, and settings that grant nothing, ask.
+    assert_eq!(shown(&recipe).as_deref(), Some("default"));
+    for settings in [
+        r#"{"toolPermission":"request-review"}"#,
+        r#"{"toolPermission":"strict"}"#,
+        r#"{"toolPermission":"proceed-in-sandbox"}"#,
+        r#"{"toolPermission":"unheard-of"}"#,
+        "{",
+    ] {
+        save_antigravity_settings(home.path(), settings);
+        assert_eq!(shown(&recipe).as_deref(), Some("default"), "{settings}");
+    }
+    save_antigravity_settings(home.path(), r#"{"toolPermission":"always-proceed"}"#);
+    assert!(matches!(
+        recipe_permission_mode(&recipe, provider),
+        PermissionPreview::ReadConfig
+    ));
+    assert_eq!(shown(&recipe).as_deref(), Some("bypassPermissions"));
+    // The draft's controls offer it, and say it in Antigravity's words.
+    let draft = draft_snapshot(provider, Vec::new(), None, None);
+    assert!(
+        draft
+            .capabilities
+            .permission_modes
+            .contains(&"bypassPermissions".to_owned())
+    );
+    assert_eq!(
+        view::permission_mode_label(provider, "bypassPermissions"),
+        "Always proceed"
+    );
+    assert_eq!(
+        view::permission_mode_label(provider, "default"),
+        "Ask before edits"
+    );
+
+    // An explicit choice wins over the setting, and is named in the launch.
+    set_draft_permission_mode(&mut recipe, provider, "default");
+    assert_eq!(recipe.arguments, ["--mode", "default"]);
+    assert_eq!(shown(&recipe).as_deref(), Some("default"));
+    set_draft_permission_mode(&mut recipe, provider, "plan");
+    assert_eq!(recipe.arguments, ["--mode", "plan"]);
+    assert_eq!(shown(&recipe).as_deref(), Some("plan"));
+    set_draft_permission_mode(&mut recipe, provider, "bypassPermissions");
+    assert_eq!(recipe.arguments, ["--dangerously-skip-permissions"]);
+    assert_eq!(shown(&recipe).as_deref(), Some("bypassPermissions"));
+    set_draft_permission_mode(&mut recipe, provider, "acceptEdits");
+    assert_eq!(recipe.arguments, ["--mode", "accept-edits"]);
+
+    // A terminal's own switch is what it is, whatever the settings say.
+    save_antigravity_settings(home.path(), r#"{"toolPermission":"strict"}"#);
+    let switched = antigravity_recipe(home.path(), &["--dangerously-skip-permissions"]);
+    assert_eq!(shown(&switched).as_deref(), Some("bypassPermissions"));
+}
+
+#[test]
+fn an_antigravity_first_send_pins_the_rendered_permission_through_settings_edits() {
+    use iced::futures::StreamExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    open_session(&mut app, home.path());
+    let provider = Provider::Antigravity;
+    let card = draft_chat_in(&mut app, provider, home.path());
+    let runtime = chat_runtime_mut(&mut app, card);
+    let target = runtime.target;
+    runtime.session.launch.recipe = antigravity_recipe(home.path(), &[]);
+    runtime.replace_draft(text_editor::Content::with_text("Please review these files"));
+    let source = runtime.session.clone();
+    app.replace_chat_conversation(card, source);
+
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let read = |task| {
+        executor.block_on(async move {
+            let mut outputs = iced::runtime::task::into_stream(task).unwrap();
+            let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                outputs.next().await
+            else {
+                panic!("the worker must answer");
+            };
+            message
+        })
+    };
+
+    save_antigravity_settings(home.path(), r#"{"toolPermission":"always-proceed"}"#);
+    let initial = app.load_draft_permission(target);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.chosen_permission_mode(), Some(ANTIGRAVITY_ASK));
+    let stale_send = runtime.submit_action(PromptMode::Send, false);
+    drop(app.update(read(initial)));
+    assert_eq!(
+        chat_runtime(&app, card).chosen_permission_mode(),
+        Some(chat::ANTIGRAVITY_BYPASS)
+    );
+    drop(app.handle_chat_ui(stale_send));
+    assert!(
+        !app.chat_start_pending(card),
+        "the Send showed a narrower mode"
+    );
+
+    save_antigravity_settings(home.path(), r#"{"toolPermission":"strict"}"#);
+    let refresh = app.read_draft_permission(target, true);
+    assert_eq!(
+        chat_runtime(&app, card).chosen_permission_mode(),
+        Some(chat::ANTIGRAVITY_BYPASS)
+    );
+    assert_eq!(app.read_draft_permission(target, true).units(), 0);
+    drop(app.update(read(refresh)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.chosen_permission_mode(), Some(ANTIGRAVITY_ASK));
+    assert!(!chat::antigravity_names_permissions(
+        &runtime.session.launch.recipe
+    ));
+    let send = runtime.submit_action(PromptMode::Send, true);
+
+    save_antigravity_settings(home.path(), r#"{"toolPermission":"always-proceed"}"#);
+    drop(app.handle_chat_ui(send));
+    let candidate = &app.chat_ui.draft_checkpoints[&card].candidate;
+    assert!(chat::antigravity_names_permissions(
+        &candidate.launch.recipe
+    ));
+    assert_eq!(
+        chat::acp_permission_mode(&candidate.launch.recipe, provider).as_deref(),
+        Some(ANTIGRAVITY_ASK)
+    );
+    assert!(!chat::antigravity_bypasses(&candidate.launch.recipe));
+    assert_eq!(
+        crate::agent::antigravity::terminal_settings_options(&candidate.launch.recipe.arguments)
+            .last()
+            .and_then(|(_, value)| value),
+        Some(crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS)
+    );
+}
+
+/// A device window uses the device request for its own account preview. The
+/// local reader remains safe even if the two computers have the same path.
+#[test]
+fn a_device_windows_antigravity_draft_does_not_read_this_computers_settings() {
+    const CHILD: &str = "CAGENTS_TEST_REMOTE_ANTIGRAVITY_DRAFT";
+    let Some(directory) = std::env::var_os(CHILD) else {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::chat_ui::tests::a_device_windows_antigravity_draft_does_not_read_this_computers_settings",
+                "--nocapture",
+            ])
+            .env(CHILD, directory.path())
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated device test failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    let home = directory.join("home");
+    save_antigravity_settings(&home, r#"{"toolPermission":"always-proceed"}"#);
+    let recipe = antigravity_recipe(&home, &[]);
+    assert_eq!(
+        draft_permission_mode(&recipe, Provider::Antigravity).as_deref(),
+        Some("bypassPermissions")
+    );
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    crate::device::select(Some("fixture")).unwrap();
+    assert!(crate::device::is_remote());
+    assert!(matches!(
+        recipe_permission_mode(&recipe, Provider::Antigravity),
+        PermissionPreview::ReadConfig
+    ));
+    assert_eq!(
+        draft_permission_mode(&recipe, Provider::Antigravity).as_deref(),
+        Some(ANTIGRAVITY_ASK)
+    );
+    // What the window's person chose still shows.
+    let switched = antigravity_recipe(&home, &["--dangerously-skip-permissions"]);
+    assert_eq!(
+        draft_permission_mode(&switched, Provider::Antigravity).as_deref(),
+        Some("bypassPermissions")
+    );
+}
+
+#[test]
+fn a_device_drafts_permissions_follow_only_its_own_accounts_report() {
+    use crate::device_service::Reply;
+
+    let system = Account::system(Provider::Antigravity).id();
+    let alternate = Account::managed(Provider::Antigravity, uuid::Uuid::nil(), PathBuf::new()).id();
+    let older = serde_json::json!({
+        "registry": crate::account::registry::Registry::default(),
+        "homes": null,
+        "system_homes": {},
+        "entries": {},
+        "catalogs": {},
+        "installed": {},
+    });
+    assert_eq!(
+        device_antigravity_draft_mode(&system, Reply::Accounts(older.clone())),
+        ANTIGRAVITY_ASK,
+    );
+
+    let mut report = older;
+    report["antigravity_bypass_accounts"] = serde_json::json!([&alternate]);
+    assert_eq!(
+        device_antigravity_draft_mode(&system, Reply::Accounts(report.clone())),
+        ANTIGRAVITY_ASK,
+    );
+    assert_eq!(
+        device_antigravity_draft_mode(&alternate, Reply::Accounts(report)),
+        chat::ANTIGRAVITY_BYPASS,
+    );
 }
 
 #[test]

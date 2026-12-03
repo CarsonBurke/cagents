@@ -174,31 +174,3 @@ pub struct Snapshot {
     pub refname: String,
     pub oid: String,
 }
-
-/// Where snapshots live. Shared by every worktree, unlike `refs/worktree/`.
-pub const SNAPSHOT_REFS: &str = "refs/cagents/snapshots/";
-
-#[derive(Debug, thiserror::Error)]
-pub enum ContentError {
-    #[error("{0} is not a canonical absolute path")]
-    Path(PathBuf),
-    #[error("{0} is not the top level of a worktree")]
-    NotTopLevel(PathBuf),
-    #[error("{0}")]
-    Git(String),
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-    #[error("removal is refused: {0}")]
-    Blocked(Blocker),
-    #[error("the worktree changed since it was inspected")]
-    Changed,
-    #[error("the inspection was cancelled")]
-    Cancelled,
-}
-
-#[cfg(any(feature = "ui", feature = "host"))]
-mod analysis;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub use analysis::{inspect, snapshot};
-#[cfg(all(test, any(feature = "ui", feature = "host")))]
-mod tests;

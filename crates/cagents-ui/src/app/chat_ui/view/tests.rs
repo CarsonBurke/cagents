@@ -10127,7 +10127,7 @@ fn an_open_list_takes_only_the_keys_it_answers_to() {
     let send = Some(PromptMode::Send);
     let route = |named, modifiers, open: &OpenList| {
         let press = key(named, modifiers);
-        let send = submit_chord(&press, send, None, true);
+        let send = submit_chord(&press, send, None, true).map(|mode| Action::Submit(target, mode));
         completion_action(target, &press, open, send)
     };
 

@@ -48,6 +48,7 @@ LANES = {
     "storage-ui": ("cagents-window-store", ROOT / "crates/cagents-window-store/Cargo.toml",
                    ("--features", "ui")),
     "ui": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml", ()),
+    "ui-composer": ("cagents-ui-composer", ROOT / "crates/cagents-ui-composer/Cargo.toml", ()),
     "ui-kit": ("cagents-ui-kit", ROOT / "crates/cagents-ui-kit/Cargo.toml", ()),
     "ui-settings": ("cagents-ui-settings", ROOT / "crates/cagents-ui-settings/Cargo.toml", ()),
     "ui-transcript": ("cagents-ui-transcript", ROOT / "crates/cagents-ui-transcript/Cargo.toml", ()),
@@ -62,6 +63,7 @@ LANES = {
 # lane is, so an edit to them is not followed by a check of the application.
 CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "host": "host", "chat-host": "host", "terminal-host": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
               "storage-host": "host", "storage-ui": "ui",
+              "ui-composer": "composer",
               "ui-settings": "settings",
               "ui-transcript": "transcript",
               "browser": "browser"}

@@ -1,16 +1,12 @@
-//! Checked branch deletion shared by worktree removal surfaces.
-#[cfg(any(feature = "ui", feature = "host"))]
+//! Checked branch deletion after the daemon removes a worktree.
 mod force_delete;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) mod registered_heads;
-use serde::{Deserialize, Serialize};
+mod registered_heads;
 
 /// Writes a script Git or a hook will execute, without this process ever
 /// holding a writable descriptor to it. A fork on another thread copies every
 /// open descriptor until its child execs, and executing a file that still has
 /// a writer fails with ETXTBSY. A short-lived shell owns the only writer.
 /// `create_new` refuses an existing file instead of replacing its contents.
-#[cfg(any(feature = "ui", feature = "host"))]
 fn write_executable(path: &std::path::Path, script: &[u8], create_new: bool) -> Result<(), String> {
     use std::io::Write;
     let mut writer = std::process::Command::new("/bin/sh")
@@ -41,54 +37,27 @@ fn write_executable(path: &std::path::Path, script: &[u8], create_new: bool) -> 
     }
     written.map_err(|error| error.to_string())
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BranchDeleteFailureKind {
-    CheckedOutElsewhere,
-    Unmerged,
-    Other,
+#[derive(Debug, thiserror::Error)]
+pub(super) enum BranchDeleteFailure {
+    #[error("{0}")]
+    CheckedOutElsewhere(String),
+    #[error("{0}")]
+    Unmerged(String),
+    #[error("{0}")]
+    Other(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[error("{detail}")]
-pub struct BranchDeleteFailure {
-    pub kind: BranchDeleteFailureKind,
-    pub detail: String,
-}
-
-#[cfg(any(feature = "ui", feature = "host"))]
-pub fn git_command(repository: &std::path::Path) -> crate::repository::CommandSpec {
+pub(super) fn git_command(repository: &std::path::Path) -> crate::repository::CommandSpec {
     crate::repository::RepositoryService::system("git")
         .git_base(repository, false)
         .timeout(std::time::Duration::from_secs(30))
-}
-
-#[cfg(any(feature = "ui", feature = "host"))]
-pub fn delete_branch(
-    repository: &std::path::Path,
-    branch: &str,
-    force: bool,
-    cancellation: &crate::repository::CancellationToken,
-) -> Result<(), String> {
-    delete_branch_checked(repository, branch, force, cancellation)
-        .map_err(|error| error.to_string())
-}
-
-#[cfg(any(feature = "ui", feature = "host"))]
-pub fn delete_branch_checked(
-    repository: &std::path::Path,
-    branch: &str,
-    force: bool,
-    cancellation: &crate::repository::CancellationToken,
-) -> Result<(), BranchDeleteFailure> {
-    delete_branch_checked_at(repository, branch, force, None, cancellation)
 }
 
 /// `branch` is always an exact local branch name, never a full ref.
 /// A force confirmation can bind its consent to the branch commit it showed.
 /// Forced deletion validates the shown OID inside Git's prepared reference
 /// transaction while preserving native checkout refusal and config cleanup.
-#[cfg(any(feature = "ui", feature = "host"))]
-pub fn delete_branch_checked_at(
+pub(super) fn delete_branch_checked_at(
     repository: &std::path::Path,
     branch: &str,
     force: bool,
@@ -98,10 +67,7 @@ pub fn delete_branch_checked_at(
     use crate::repository::{
         Oid, ProcessExecutor, RepositoryService, SystemProcessExecutor, ValidatedBranchName,
     };
-    let other = |detail: String| BranchDeleteFailure {
-        kind: BranchDeleteFailureKind::Other,
-        detail,
-    };
+    let other = BranchDeleteFailure::Other;
     let branch = ValidatedBranchName::parse(branch).map_err(|error| other(error.to_string()))?;
     let service = RepositoryService::system("git");
     let checked_out = || -> Result<(), BranchDeleteFailure> {
@@ -112,14 +78,11 @@ pub fn delete_branch_checked_at(
             .iter()
             .find(|record| record.branch.as_deref() == Some(branch.full_ref().as_str()))
         {
-            return Err(BranchDeleteFailure {
-                kind: BranchDeleteFailureKind::CheckedOutElsewhere,
-                detail: format!(
-                    "Branch {} is checked out at {}",
-                    branch.as_str(),
-                    record.path.display()
-                ),
-            });
+            return Err(BranchDeleteFailure::CheckedOutElsewhere(format!(
+                "Branch {} is checked out at {}",
+                branch.as_str(),
+                record.path.display()
+            )));
         }
         Ok(())
     };
@@ -181,13 +144,10 @@ pub fn delete_branch_checked_at(
             .execute(&command, cancellation)
             .map_err(|error| other(error.reported_detail()))?;
         if output.exit_code == Some(1) {
-            return Err(BranchDeleteFailure {
-                kind: BranchDeleteFailureKind::Unmerged,
-                detail: format!(
-                    "Branch {} contains commits not merged into its upstream or HEAD",
-                    branch.as_str()
-                ),
-            });
+            return Err(BranchDeleteFailure::Unmerged(format!(
+                "Branch {} contains commits not merged into its upstream or HEAD",
+                branch.as_str()
+            )));
         }
         output
             .require_success(&command.program)
@@ -226,11 +186,17 @@ pub fn delete_branch_checked_at(
     }
     Ok(())
 }
-#[cfg(all(test, any(feature = "ui", feature = "host")))]
+#[cfg(test)]
 mod branch_delete_tests {
     use super::*;
     use crate::repository::CancellationToken;
     use std::{fs, path::Path, process::Command};
+
+    #[cfg(target_os = "linux")]
+    fn exact_test(name: &str) -> String {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        format!("{module}::{name}")
+    }
 
     fn git(path: &Path, args: &[&str]) -> String {
         let mut command = Command::new("git");
@@ -273,8 +239,11 @@ mod branch_delete_tests {
         git(path, &["add", "file"]);
         git(path, &["commit", "-qm", "base"]);
         let cancel = CancellationToken::new();
-        let checked = delete_branch_checked(path, "main", true, &cancel).unwrap_err();
-        assert_eq!(checked.kind, BranchDeleteFailureKind::CheckedOutElsewhere);
+        let checked = delete_branch_checked_at(path, "main", true, None, &cancel).unwrap_err();
+        assert!(matches!(
+            checked,
+            BranchDeleteFailure::CheckedOutElsewhere(_)
+        ));
         git(path, &["branch", "merged"]);
         let base = git(path, &["rev-parse", "refs/heads/merged"]);
         delete_branch_checked_at(path, "merged", false, Some(&base), &cancel).unwrap();
@@ -286,7 +255,7 @@ mod branch_delete_tests {
         git(path, &["checkout", "-q", "main"]);
         let error =
             delete_branch_checked_at(path, "unmerged", false, Some(&first), &cancel).unwrap_err();
-        assert_eq!(error.kind, BranchDeleteFailureKind::Unmerged);
+        assert!(matches!(error, BranchDeleteFailure::Unmerged(_)));
         git(path, &["checkout", "-q", "unmerged"]);
         fs::write(path.join("file"), "advanced").unwrap();
         git(path, &["commit", "-qam", "advance"]);
@@ -294,7 +263,7 @@ mod branch_delete_tests {
         git(path, &["checkout", "-q", "main"]);
         let error =
             delete_branch_checked_at(path, "unmerged", true, Some(&first), &cancel).unwrap_err();
-        assert_eq!(error.kind, BranchDeleteFailureKind::Other);
+        assert!(matches!(error, BranchDeleteFailure::Other(_)));
         assert_eq!(git(path, &["rev-parse", "refs/heads/unmerged"]), latest);
         git(
             path,
@@ -310,8 +279,8 @@ mod branch_delete_tests {
         {
             let error = delete_branch_checked_at(path, "unmerged", true, Some(&latest), &cancel)
                 .unwrap_err();
-            assert_eq!(error.kind, BranchDeleteFailureKind::Other);
-            assert!(error.detail.contains("Registered HEAD fencing"));
+            assert!(matches!(error, BranchDeleteFailure::Other(_)));
+            assert!(error.to_string().contains("Registered HEAD fencing"));
             assert_eq!(git(path, &["rev-parse", "refs/heads/unmerged"]), latest);
             assert_eq!(
                 git(
@@ -541,13 +510,23 @@ exec /usr/bin/git "$@"
             let mut path = std::ffi::OsString::from(root.join("bin"));
             path.push(":");
             path.push(std::env::var_os("PATH").unwrap_or_default());
-            let mut child=Command::new(std::env::current_exe().unwrap())
-                .args(["--exact","worktree_branch::branch_delete_tests::force_deletion_fences_checkout_and_changed_commit_during_final_effect","--nocapture"])
-                .env(MODE,mode).env("CAGENTS_BRANCH_RACE_ROOT",root).env("PATH",path)
-                .env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_CONFIG_SYSTEM","/dev/null")
-                .env("GIT_CONFIG_PARAMETERS","'cagents.inherited=parameters'")
-                .env("GIT_CONFIG_COUNT","1").env("GIT_CONFIG_KEY_0","cagents.count").env("GIT_CONFIG_VALUE_0","count")
-                .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+            let test =
+                exact_test("force_deletion_fences_checkout_and_changed_commit_during_final_effect");
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(MODE, mode)
+                .env("CAGENTS_BRANCH_RACE_ROOT", root)
+                .env("PATH", path)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_PARAMETERS", "'cagents.inherited=parameters'")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "cagents.count")
+                .env("GIT_CONFIG_VALUE_0", "count")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
             let deadline = Instant::now() + Duration::from_secs(20);
             while child.try_wait().unwrap().is_none() {
                 if Instant::now() >= deadline {
@@ -805,11 +784,20 @@ exec /usr/bin/git "$@"
             let mut path = std::ffi::OsString::from(root.join("bin"));
             path.push(":");
             path.push(std::env::var_os("PATH").unwrap_or_default());
+            let test = exact_test(
+                "registered_head_fences_recheck_at_native_transaction_and_policy_boundary",
+            );
             let mut child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "worktree_branch::branch_delete_tests::registered_head_fences_recheck_at_native_transaction_and_policy_boundary", "--nocapture"])
-                .env(MODE, mode).env("CAGENTS_REGISTERED_HEAD_ROOT", root).env("PATH", path)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+                .args(["--exact", &test, "--nocapture"])
+                .env(MODE, mode)
+                .env("CAGENTS_REGISTERED_HEAD_ROOT", root)
+                .env("PATH", path)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
             let deadline = Instant::now() + Duration::from_secs(30);
             while child.try_wait().unwrap().is_none() {
                 if Instant::now() >= deadline {

@@ -25,6 +25,10 @@ impl WindowModel {
         crate::revision::Revisioned::revision(&self.0)
     }
 
+    fn observes_registry(&self, identity: uuid::Uuid) -> bool {
+        identity != NO_REGISTRY && self.identity == identity
+    }
+
     #[cfg(test)]
     pub(super) fn into_model(self) -> WorkspaceModel {
         self.0.into_inner()
@@ -156,7 +160,7 @@ pub enum ModelUpdate {
     /// The daemon answered but has no shared model to give, so this window's
     /// shared panes have no registry to wait for.
     Unavailable(String),
-    /// An explicit read of authoritative state outside the observer stream.
+    /// A refresh of the already observed registry from another connection.
     Read(WorkspaceModel),
     ReopenFailed {
         repository: PathBuf,
@@ -1343,9 +1347,21 @@ impl Cagents {
         self.shared_views.snapshot_sequence =
             self.shared_views.snapshot_sequence.max(snapshot_sequence);
         self.browser_agents.known_through(snapshot_sequence);
+        let floor = self.shared_views.snapshot_sequence;
         self.shared_views
             .metadata_revisions
-            .retain(|_, sequence| *sequence > self.shared_views.snapshot_sequence);
+            .retain(|_, sequence| *sequence > floor);
+        // The complete model covers every scope, including scopes it lacks.
+        // Only observations newer than that model can affect a later merge.
+        for observations in [
+            &mut self.shared_views.view_sequences,
+            &mut self.shared_views.scope_absences,
+        ] {
+            observations.retain(|_, sequence| *sequence > floor);
+            if observations.len() < observations.capacity() / 4 {
+                observations.shrink_to_fit();
+            }
+        }
         let open: HashSet<_> = model
             .views
             .iter()
@@ -1902,16 +1918,16 @@ impl Cagents {
         (Task::batch([installed, projected, openings]), projection)
     }
 
-    /// Only stale complete snapshots skip projection. Even an equal model can
-    /// restore optimistic local state after refusal (for example channel titles).
-    /// Newer metadata edges may still lack an older snapshot's full inventory.
+    /// An explicit read can refresh only a registry the observer has joined.
+    /// Within that registry, even an equal snapshot can restore optimistic
+    /// local state after a refusal.
     fn apply_workspace_model_update_full_effect(
         &mut self,
         update: ModelUpdate,
     ) -> (Task<Message>, bool) {
         if let ModelUpdate::Read(model) = &update
-            && model.identity == self.workspace_model.identity
-            && model.sequence < self.shared_views.snapshot_sequence
+            && (!self.workspace_model.observes_registry(model.identity)
+                || model.sequence < self.shared_views.snapshot_sequence)
         {
             return (Task::none(), false);
         }
@@ -1963,8 +1979,7 @@ impl Cagents {
                 Task::batch([closed, reconciled])
             }
             ModelUpdate::PublisherConnected { identity, ready } => {
-                let matches = identity != NO_REGISTRY && identity == self.workspace_model.identity;
-                let _ = ready.send(matches);
+                let _ = ready.send(self.workspace_model.observes_registry(identity));
                 Task::none()
             }
             ModelUpdate::Committed {
@@ -2043,7 +2058,8 @@ impl Cagents {
                 if identity.is_some_and(|identity| identity != self.workspace_model.identity) {
                     return Task::none();
                 }
-                self.install_edge_views(views, true);
+                let current = views.sequence > self.shared_views.snapshot_sequence;
+                self.install_edge_views(views, current);
                 self.refuse_conflicting_view_change(scope, operation, change, error)
             }
             ModelUpdate::RestoreCanonicalTitle => self.reconcile_workspace_model(),
@@ -2604,17 +2620,15 @@ impl Cagents {
         ])
     }
 
-    /// Installs complete views by revision, adding a scope the window lacks
-    /// only when `current`; returns whether any changed.
+    /// Installs complete views by revision. A missing scope requires a current
+    /// edge or its own scoped read taken after the complete snapshot.
     fn install_edge_views(&mut self, changes: ViewChanges, current: bool) -> bool {
+        let floor = self.shared_views.snapshot_sequence;
         let views = &mut self.workspace_model.views;
         let mut changed = false;
         for view in changes.views {
-            let sequence = changes
-                .observed
-                .get(&view.scope)
-                .copied()
-                .unwrap_or(changes.sequence);
+            let read = changes.observed.get(&view.scope).copied();
+            let sequence = read.unwrap_or(changes.sequence);
             if self
                 .shared_views
                 .scope_absences
@@ -2623,18 +2637,20 @@ impl Cagents {
             {
                 continue;
             }
-            self.shared_views
-                .view_sequences
-                .entry(view.scope.clone())
-                .and_modify(|held| *held = (*held).max(sequence))
-                .or_insert(sequence);
+            if sequence > floor {
+                self.shared_views
+                    .view_sequences
+                    .entry(view.scope.clone())
+                    .and_modify(|held| *held = (*held).max(sequence))
+                    .or_insert(sequence);
+            }
             match views.iter_mut().find(|held| held.scope == view.scope) {
                 Some(held) if held.revision < view.revision => {
                     *held = view;
                     changed = true;
                 }
                 Some(_) => {}
-                None if current => {
+                None if read.map_or(current, |sequence| sequence > floor) => {
                     views.push(view);
                     changed = true;
                 }
@@ -2664,33 +2680,37 @@ impl Cagents {
                 true
             });
             changed |= views.len() != held;
-            for (scope, (_, recreated)) in removed {
-                self.shared_views
-                    .view_sequences
-                    .entry(scope.clone())
-                    .and_modify(|held| *held = (*held).max(changes.sequence))
-                    .or_insert(changes.sequence);
-                if !recreated {
+            if changes.sequence > floor {
+                for (scope, (_, recreated)) in removed {
                     self.shared_views
-                        .scope_absences
-                        .entry(scope)
+                        .view_sequences
+                        .entry(scope.clone())
                         .and_modify(|held| *held = (*held).max(changes.sequence))
                         .or_insert(changes.sequence);
+                    if !recreated {
+                        self.shared_views
+                            .scope_absences
+                            .entry(scope)
+                            .and_modify(|held| *held = (*held).max(changes.sequence))
+                            .or_insert(changes.sequence);
+                    }
                 }
             }
         }
         for (scope, sequence) in changes.absent {
+            if sequence <= floor {
+                continue;
+            }
             self.shared_views
                 .scope_absences
                 .entry(scope.clone())
                 .and_modify(|held| *held = (*held).max(sequence))
                 .or_insert(sequence);
-            if sequence < self.shared_views.snapshot_sequence
-                || self
-                    .shared_views
-                    .view_sequences
-                    .get(&scope)
-                    .is_some_and(|held| *held > sequence)
+            if self
+                .shared_views
+                .view_sequences
+                .get(&scope)
+                .is_some_and(|held| *held > sequence)
             {
                 continue;
             }

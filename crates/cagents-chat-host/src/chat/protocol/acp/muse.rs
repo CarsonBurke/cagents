@@ -148,6 +148,7 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
         settings.mode = implied_mode.map(str::to_owned);
     }
     Ok(Startup {
+        bypass: false,
         program: program(&launch.recipe),
         arguments,
         settings,

@@ -2969,7 +2969,7 @@ fn start_publishing(
     let mut resume_environment = None;
     if let Some((original, Some(mode))) = direct_resume {
         let mut launch = recorded_process_launch.clone();
-        if !chat::apply_acp_permission_mode(&mut launch.recipe, launch.provider, mode) {
+        if !chat::apply_native_permission_mode(&mut launch.recipe, launch.provider, mode) {
             return Err(unavailable(
                 "The stopped conversation's permission mode cannot be restored.",
             ));
@@ -3134,6 +3134,13 @@ fn start_publishing(
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
         chat::protocol::create_for_terminal_handoff(&process_launch)
+    } else if process_launch.provider == Provider::Antigravity
+        && direct_resume.is_none()
+        && (restart_launch.is_some() || requested_source.proof.as_ref() == Some(&allocator))
+    {
+        // A saved card still carries its immutable original launch. An
+        // exact restart uses its later confirmed permission mode instead.
+        chat::protocol::create_for_antigravity_restart(&process_launch)
     } else {
         chat::protocol::create_for_start(&process_launch)
     }
@@ -4657,12 +4664,47 @@ enum ResumeExecution {
     Reopened(uuid::Uuid),
 }
 
-fn terminal_handoff_source_closed() -> ProtocolError {
+fn terminal_handoff_source_closed(provider: Provider) -> ProtocolError {
     ProtocolError::new(
         ProtocolErrorCode::TerminalHandoffSourceClosed,
-        "Muse stopped during the switch because the terminal cannot use its current permission mode. Resume the conversation in chat to continue.",
+        format!(
+            "{} stopped during the switch because the terminal cannot use its current permission mode. Resume the conversation in chat to continue.",
+            provider.label(),
+        ),
         false,
     )
+}
+
+/// A handoff uses the native actor's execution environment, with the paired
+/// cagents path prepended by the terminal worker. Check before ending the
+/// actor so an older agy can leave the conversation usable in chat.
+fn check_antigravity_terminal_permissions(
+    recipe: &crate::model::LaunchRecipe,
+    environment: &crate::terminal_ipc::ChatExecutionEnvironment,
+) -> Result<bool, &'static str> {
+    use crate::agent::antigravity::{
+        check_terminal_permission_support, terminal_permission_override,
+    };
+    if Provider::from_program(&recipe.program) != Some(Provider::Antigravity)
+        || terminal_permission_override(&recipe.arguments).is_none()
+    {
+        return Ok(false);
+    }
+    let value = |name| {
+        (!recipe.unset_environment.contains(name))
+            .then(|| environment.0.get(name).map(String::as_str))
+            .flatten()
+    };
+    let path = crate::agent_execution::bundled::matched_path(value("PATH"));
+    check_terminal_permission_support(
+        &recipe.program,
+        &recipe.working_directory,
+        path.as_deref()
+            .or_else(|| value("PATH"))
+            .map(std::ffi::OsStr::new),
+        value("HOME").map(std::ffi::OsStr::new),
+    )?;
+    Ok(true)
 }
 
 /// Everything [`recover_account`] checks before it changes anything. An
@@ -6283,7 +6325,9 @@ fn process_inner(
                                 == ResumeExecution::Stopped(record.execution_instance)
                     })
                 {
-                    return Err(terminal_handoff_source_closed());
+                    return Err(terminal_handoff_source_closed(
+                        record.session.launch.provider,
+                    ));
                 }
                 let owners = paired_close::Owners::capture(&state, record)?;
                 let closing =
@@ -6301,6 +6345,10 @@ fn process_inner(
                 .launch
                 .terminal_recipe_with_permission_mode(snapshot.permission_mode.as_deref())
                 .map_err(unavailable)?;
+            let execution_environment = handle.execution_environment();
+            let permissions_checked =
+                check_antigravity_terminal_permissions(&recipe, &execution_environment)
+                    .map_err(unavailable)?;
             if session.launch.provider == Provider::Codex
                 && (session.terminal.is_some()
                     || session
@@ -6394,7 +6442,12 @@ fn process_inner(
             let recipe = match session
                 .launch
                 .terminal_recipe_with_permission_mode(snapshot.permission_mode.as_deref())
-            {
+                .and_then(|recipe| {
+                    if !permissions_checked {
+                        check_antigravity_terminal_permissions(&recipe, &execution_environment)?;
+                    }
+                    Ok(recipe)
+                }) {
                 Ok(recipe) => recipe,
                 Err(reason) => {
                     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -6405,8 +6458,12 @@ fn process_inner(
                         .permission_mode
                         .as_ref()
                         .filter(|mode| {
-                            session.launch.provider == Provider::Muse
-                                && mode.as_str() == "dontAsk"
+                            ((session.launch.provider == Provider::Muse
+                                && mode.as_str() == "dontAsk")
+                                || (session.launch.provider == Provider::Antigravity
+                                    && Provider::Antigravity
+                                        .permission_modes()
+                                        .contains(&mode.as_str())))
                                 && session.launch.session_id.is_some()
                                 && record.handle.is_completed()
                                 && record.handle.actor_identity().is_none()
@@ -6432,7 +6489,7 @@ fn process_inner(
                         },
                     );
                     return Err(if can_resume {
-                        terminal_handoff_source_closed()
+                        terminal_handoff_source_closed(session.launch.provider)
                     } else {
                         unavailable(format!("{reason} The chat stopped during the switch."))
                     });
@@ -6504,7 +6561,7 @@ fn process_inner(
                     initially_visible: false,
                     ..Default::default()
                 },
-                handle.execution_environment(),
+                execution_environment,
                 directory,
             )?;
             let publication = (|| {
