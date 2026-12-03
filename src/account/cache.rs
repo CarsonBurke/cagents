@@ -13,16 +13,15 @@
 //!
 //! The file is written whole to a temporary sibling and renamed over the
 //! original, under an advisory lock, so a reader never sees half of it and
-//! two writers never lose each other's entries. It holds display metadata
-//! only - the same figures, identity and model names the interface shows -
-//! and is kept private to the user like every other file in the data
-//! directories.
+//! two writers never lose each other's entries. It holds provider observations
+//! and file metadata used to validate routing. It is kept private to the user
+//! like every other file in the data directories.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -82,23 +81,66 @@ impl Entry {
     }
 }
 
-/// Usage plus the models that account offered alongside complete quota.
+/// Cached usage and any validated evidence for explicit model routing.
 pub struct RoutingEntry {
     pub(super) entry: Entry,
-    pub(super) antigravity_models: Option<BTreeSet<String>>,
+    antigravity_quota: Option<CompleteAntigravityQuota>,
+}
+
+impl RoutingEntry {
+    pub(super) fn antigravity_quota(
+        &self,
+        account: &super::Account,
+    ) -> Option<&CompleteAntigravityQuota> {
+        let quota = self.antigravity_quota.as_ref()?;
+        let home = account.resolved_home()?;
+        (AntigravitySignIn::read(&home) == Some(quota.sign_in)).then_some(quota)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct AntigravitySignIn {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl AntigravitySignIn {
+    /// Metadata alone identifies the file-backed sign-in for this observation.
+    pub(super) fn read(home: &Path) -> Option<Self> {
+        let metadata =
+            std::fs::symlink_metadata(crate::agent::antigravity::oauth_token(home)).ok()?;
+        metadata.is_file().then(|| Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct CompleteAntigravityQuota {
-    observed_at: u64,
-    models: BTreeSet<String>,
+pub(super) struct CompleteAntigravityQuota {
+    pub(super) observed_at: u64,
+    pub(super) sign_in: AntigravitySignIn,
+    pub(super) models: BTreeSet<String>,
 }
 
-fn model_ids(catalog: &CatalogObservation) -> BTreeSet<String> {
+pub(super) fn model_ids(catalog: &CatalogObservation) -> BTreeSet<String> {
     catalog
         .models
         .iter()
-        .map(|model| model.id.clone())
+        .flat_map(|model| {
+            std::iter::once(model.id.clone()).chain(
+                model
+                    .reasoning
+                    .iter()
+                    .map(|level| format!("{}-{level}", model.id)),
+            )
+        })
         .collect()
 }
 
@@ -608,15 +650,14 @@ impl Cache {
         entries
             .into_iter()
             .map(|(key, entry)| {
-                let antigravity_models = complete_antigravity_quota
+                let antigravity_quota = complete_antigravity_quota
                     .remove(&key)
-                    .filter(|quota| quota.observed_at == entry.snapshot.observed_at)
-                    .map(|quota| quota.models);
+                    .filter(|quota| quota.observed_at == entry.snapshot.observed_at);
                 (
                     key,
                     RoutingEntry {
                         entry,
-                        antigravity_models,
+                        antigravity_quota,
                     },
                 )
             })
@@ -661,19 +702,14 @@ impl Cache {
         fingerprint: Option<String>,
         provider: Provider,
         catalog: Option<CatalogObservation>,
-        antigravity_quota_complete: bool,
+        complete_antigravity_quota: Option<CompleteAntigravityQuota>,
     ) {
         let observed_at = entry.snapshot.observed_at;
-        let quota = (provider == Provider::Antigravity && antigravity_quota_complete).then(|| {
-            CompleteAntigravityQuota {
-                observed_at,
-                models: catalog.as_ref().map(model_ids).unwrap_or_default(),
-            }
-        });
         let record_entry = |document: &mut Document, entry: Entry, fingerprint, now| {
             let changed = document.record_entry(key, entry, fingerprint, now);
             if changed
-                && let Some(quota) = &quota
+                && let Some(quota) = &complete_antigravity_quota
+                && quota.observed_at == observed_at
                 && document
                     .entries
                     .get(key)
@@ -734,16 +770,12 @@ impl Cache {
                     identity.plan = Some(plan);
                 }
             }
+            // Display can retain this observation. A fresh report is needed
+            // before offering its quota to another launch.
+            if entry.snapshot.observed_at <= observed_at {
+                changed |= document.complete_antigravity_quota.remove(key).is_some();
+            }
             if let Some(catalog) = catalog.clone() {
-                let quota_at = entry.snapshot.observed_at;
-                if let Some(quota) = document.complete_antigravity_quota.get_mut(key)
-                    && quota.observed_at == quota_at
-                    && catalog.observed_at >= quota_at
-                {
-                    let models = model_ids(&catalog);
-                    changed |= quota.models != models;
-                    quota.models = models;
-                }
                 changed |= document.record_catalog(Provider::Antigravity, catalog, now);
             }
             changed
@@ -1815,7 +1847,7 @@ mod tests {
             fingerprint,
             Provider::Codex,
             Some(models.into()),
-            false,
+            None,
         );
 
         assert_eq!(
@@ -1841,7 +1873,7 @@ mod tests {
             Some("current".into()),
             Provider::Codex,
             Some(known.into()),
-            false,
+            None,
         );
         cache.store_probe(
             key,
@@ -1849,7 +1881,7 @@ mod tests {
             Some("older".into()),
             Provider::Codex,
             Some(catalog(40, "model").into()),
-            false,
+            None,
         );
 
         assert_eq!(cache.unchanged(key, "current", 100, 100), Some(usage));
@@ -1864,7 +1896,7 @@ mod tests {
             Some("newer".into()),
             Provider::Codex,
             Some(catalog(20, "older model").into()),
-            false,
+            None,
         );
         assert_eq!(cache.unchanged(key, "newer", 100, 100), Some(usage));
         assert_eq!(cache.catalogs(100)[&Provider::Codex], models);
@@ -1885,7 +1917,7 @@ mod tests {
             None,
             Provider::Codex,
             Some(models.into()),
-            false,
+            None,
         );
         assert_eq!(cache.load(100)[key], usage);
         assert!(cache.catalogs(100).is_empty());
@@ -1897,7 +1929,7 @@ mod tests {
             None,
             Provider::Codex,
             Some(models.clone().into()),
-            false,
+            None,
         );
         assert_eq!(cache.load(100)[key], usage);
         assert_eq!(cache.catalogs(100)[&Provider::Codex], models);

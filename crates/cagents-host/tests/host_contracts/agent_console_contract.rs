@@ -482,7 +482,8 @@ fn daemon_routes_antigravity_agent_models_to_their_available_pool() {
     ] {
         let token = cagents::agent::antigravity::oauth_token(&home);
         fs::create_dir_all(token.parent().unwrap()).unwrap();
-        fs::write(token, "{}").unwrap();
+        fs::write(&token, "{}").unwrap();
+        fs::set_permissions(token, fs::Permissions::from_mode(0o600)).unwrap();
     }
     let registered = fixture.cli(&["account", "link", "agy", alternate_home.to_str().unwrap()]);
     let alternate = registered["account"].as_str().unwrap();
@@ -524,6 +525,17 @@ fn daemon_routes_antigravity_agent_models_to_their_available_pool() {
         let result = fixture.cli(&args);
         assert_eq!(result["run"]["state"], "Succeeded", "{result}");
         assert_eq!(result["agent"]["spec"]["account"], expected, "{result}");
+        use cagents::agent_execution::HostedSession;
+        let session =
+            serde_json::from_value::<HostedSession>(result["agent"]["session"].clone()).unwrap();
+        let recipe = match session {
+            HostedSession::Chat(session) => session.launch.recipe,
+            HostedSession::Terminal(session) => session.launch,
+        };
+        assert_eq!(
+            cagents::agent::antigravity::selected_home(&recipe.arguments),
+            Ok((expected == alternate).then_some(alternate_home.as_path())),
+        );
     }
 }
 

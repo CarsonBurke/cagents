@@ -260,7 +260,7 @@ async fn run_reading(
         ),
     )
     .await;
-    let result = match probed {
+    let mut result = match probed {
         Ok(result) => result,
         Err(_) => {
             return Outcome::Failed(format!(
@@ -270,10 +270,10 @@ async fn run_reading(
             ));
         }
     };
-    let quota_error = result.as_ref().ok().and_then(|probed| probed.quota_error);
-    let antigravity_quota_complete = result
-        .as_ref()
-        .is_ok_and(|probed| probed.antigravity_quota_complete);
+    let antigravity = result
+        .as_mut()
+        .ok()
+        .and_then(|probed| probed.antigravity.take());
     let mut outcome = completed_probe(result);
     if let (
         Outcome::Answered {
@@ -313,8 +313,10 @@ async fn run_reading(
     }
     // Scheduled checks keep previous quota through transient failures. An
     // explicit refresh or sign-in check reports its own answer instead.
-    let retryable_quota_error =
-        quota_error.filter(|error| reuse == Reuse::Reading && error.retryable());
+    let retryable_quota_error = antigravity
+        .as_ref()
+        .and_then(|agy| agy.quota_error)
+        .filter(|error| reuse == Reuse::Reading && error.retryable());
     if let (
         Outcome::Answered {
             identity,
@@ -346,14 +348,20 @@ async fn run_reading(
                 )
             });
             if retained_error.is_none() {
-                cache.store_probe(
-                    &key,
-                    entry,
-                    fingerprint,
-                    provider,
-                    catalog,
-                    antigravity_quota_complete,
-                );
+                let quota = antigravity
+                    .filter(|agy| agy.quota_complete)
+                    .and_then(|agy| {
+                        Some(super::cache::CompleteAntigravityQuota {
+                            observed_at: entry.snapshot.observed_at,
+                            sign_in: agy.sign_in?,
+                            models: agy
+                                .catalog
+                                .as_ref()
+                                .map(super::cache::model_ids)
+                                .unwrap_or_default(),
+                        })
+                    });
+                cache.store_probe(&key, entry, fingerprint, provider, catalog, quota);
             }
             drop(lock);
             retained_error
@@ -491,8 +499,14 @@ struct Probed {
     plan_metadata: super::claude::PlanMetadata,
     /// A model response has its own observation, independent of quota.
     catalog: Option<CatalogObservation>,
+    antigravity: Option<AntigravityProbe>,
+}
+
+struct AntigravityProbe {
     quota_error: Option<antigravity_usage::ReadError>,
-    antigravity_quota_complete: bool,
+    quota_complete: bool,
+    catalog: Option<CatalogObservation>,
+    sign_in: Option<super::cache::AntigravitySignIn>,
 }
 
 impl Probed {
@@ -507,8 +521,7 @@ impl Probed {
             snapshot: UsageSnapshot::state(status, detail, observed_at),
             plan_metadata: Default::default(),
             catalog,
-            quota_error: None,
-            antigravity_quota_complete: false,
+            antigravity: None,
         }
     }
 
@@ -1876,8 +1889,7 @@ fn finish_claude_probe(
         snapshot,
         plan_metadata,
         catalog,
-        quota_error: None,
-        antigravity_quota_complete: false,
+        antigravity: None,
     })
 }
 
@@ -2129,8 +2141,7 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, St
         snapshot,
         plan_metadata: Default::default(),
         catalog,
-        quota_error: None,
-        antigravity_quota_complete: false,
+        antigravity: None,
     })
 }
 

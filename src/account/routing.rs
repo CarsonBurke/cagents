@@ -85,7 +85,8 @@ pub fn select_cached(
             // probe could read. The requested pool needs its own evidence.
             (snapshot.status != UsageStatus::Limited
                 && needs_alternate_for(&preferred, snapshot, now))
-                || pool.remaining(reading, now) == Some(0.0)
+                || (reading.antigravity_quota(&preferred).is_some()
+                    && pool.remaining(snapshot, now) == Some(0.0))
         } else {
             needs_alternate_for(&preferred, snapshot, now)
         }
@@ -102,17 +103,18 @@ pub fn select_cached(
             let reading = entry(&candidate)?;
             let snapshot = &reading.entry.snapshot;
             let allowance = match pool {
-                Some((pool, model))
-                    if matches!(snapshot.status, UsageStatus::Ok | UsageStatus::Warning)
-                        && snapshot.ordinary_usage_allowed != Some(false)
-                        && reading
-                            .antigravity_models
-                            .as_ref()
-                            .is_some_and(|models| models.contains(model)) =>
-                {
-                    pool.remaining(reading, now).filter(|left| *left > 0.0)
+                Some((pool, model)) => {
+                    if !matches!(snapshot.status, UsageStatus::Ok | UsageStatus::Warning)
+                        || snapshot.ordinary_usage_allowed == Some(false)
+                        || !reading
+                            .antigravity_quota(&candidate)?
+                            .models
+                            .contains(model)
+                    {
+                        return None;
+                    }
+                    pool.remaining(snapshot, now).filter(|left| *left > 0.0)
                 }
-                Some(_) => None,
                 None => available(snapshot, now).then(|| {
                     snapshot
                         .binding_window()
@@ -159,9 +161,8 @@ impl AntigravityPool {
         }
     }
 
-    fn remaining(self, reading: &super::cache::RoutingEntry, now: u64) -> Option<f32> {
-        let snapshot = &reading.entry.snapshot;
-        if reading.antigravity_models.is_none() || !report_is_current(snapshot, now) {
+    fn remaining(self, snapshot: &UsageSnapshot, now: u64) -> Option<f32> {
+        if !report_is_current(snapshot, now) {
             return None;
         }
         // The provider's bucket IDs identify the group. All windows in
@@ -513,6 +514,12 @@ mod tests {
             )
             .unwrap();
         let alternate = Account::linked(provider, key, alternate_home);
+        for account in [&preferred, &alternate] {
+            let home = account.resolved_home().unwrap();
+            let token = crate::agent::antigravity::oauth_token(&home);
+            std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+            std::fs::write(token, "fixture sign-in").unwrap();
+        }
         let cache = cache::Cache::at(fixture.path().join("cache"));
         let window = |group: &str, id: &str, used, resets_at| UsageWindow {
             key: format!("agy:{group}:{id}"),
@@ -532,27 +539,33 @@ mod tests {
             },
             inventory_observed_at: Some(observed_at),
         };
-        let publish = |account: &Account, entry: cache::Entry, complete, models: &[&str]| {
-            let catalog = cache::Catalog {
+        let publish = |account: &Account, entry: cache::Entry, complete: bool, models: &[&str]| {
+            let catalog: cache::CatalogObservation = cache::Catalog {
                 models: models
                     .iter()
                     .map(|&model| crate::chat::Model {
                         id: model.into(),
                         label: model.into(),
-                        reasoning: vec![],
+                        reasoning: vec!["high".into()],
                     })
                     .collect(),
                 observed_at: entry.snapshot.observed_at,
                 default_model: None,
                 reasoning_defaults: Default::default(),
-            };
+            }
+            .into();
+            let quota = complete.then(|| cache::CompleteAntigravityQuota {
+                observed_at: entry.snapshot.observed_at,
+                sign_in: cache::AntigravitySignIn::read(&account.resolved_home().unwrap()).unwrap(),
+                models: cache::model_ids(&catalog),
+            });
             cache.store_probe(
                 &account.cache_key().unwrap(),
                 entry,
                 None,
                 provider,
-                Some(catalog.into()),
-                complete,
+                Some(catalog),
+                quota,
             );
         };
         let known = ["claude-sonnet", "gpt-oss-120b-medium", "gemini-flash"];
@@ -596,9 +609,22 @@ mod tests {
         // The preferred weekly limit still binds after its five-hour reset.
         // The alternate's unrelated Gemini reset does not block Claude.
         assert_eq!(choose(Some("claude-sonnet")), alternate);
+        assert_eq!(choose(Some("claude-sonnet-high")), alternate);
         assert_eq!(choose(Some("gpt-oss-120b-medium")), alternate);
         assert_eq!(choose(Some("gemini-flash")), preferred);
         assert_eq!(choose(Some("unknown-model")), preferred);
+
+        let token = crate::agent::antigravity::oauth_token(&alternate.resolved_home().unwrap());
+        std::fs::write(token, "a different fixture sign-in").unwrap();
+        assert_eq!(choose(Some("claude-sonnet")), preferred);
+        publish(&alternate, alternative.clone(), true, &known);
+        assert_eq!(choose(Some("claude-sonnet")), alternate);
+        assert!(cache.retain_antigravity_quota(&alternate.cache_key().unwrap(), now, None, None));
+        assert_eq!(
+            cache.load(now)[&alternate.cache_key().unwrap()].snapshot,
+            alternative.snapshot
+        );
+        assert_eq!(choose(Some("claude-sonnet")), preferred);
 
         let mut newer_incomplete = alternative.clone();
         newer_incomplete.snapshot.observed_at += 1;

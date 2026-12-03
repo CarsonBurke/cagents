@@ -137,8 +137,11 @@ fn quota(report: &Value) -> Result<Quota, ReadError> {
             if windows.len() + own.len() == MAX_WINDOWS {
                 break;
             }
-            if bucket["disabled"] == true {
-                continue;
+            if let Some(disabled) = bucket.get("disabled") {
+                if disabled.as_bool() == Some(true) {
+                    continue;
+                }
+                complete &= disabled.is_boolean() || disabled.is_null();
             }
             let Some((window, reset_readable)) = window(&pool, pool_key, bucket) else {
                 complete = false;
@@ -202,8 +205,12 @@ fn window(pool: &str, pool_key: &str, bucket: &Value) -> Option<(UsageWindow, bo
     let bucket_key = id.as_deref().unwrap_or(&name);
     let reset = bucket["reset_time"]
         .as_str()
-        .and_then(|time| time.parse::<jiff::Timestamp>().ok());
-    let reset_readable = reset.is_some() || bucket["reset_time"].is_null();
+        .and_then(|time| time.parse::<jiff::Timestamp>().ok())
+        .map(|time| time.as_second());
+    let reset_readable = match reset {
+        Some(seconds) => seconds > 0 || (seconds == 0 && remaining == 1.0),
+        None => bucket["reset_time"].is_null() && remaining == 1.0,
+    };
     Some((
         UsageWindow {
             key: format!("agy:{pool_key}:{bucket_key}"),
@@ -211,9 +218,7 @@ fn window(pool: &str, pool_key: &str, bucket: &Value) -> Option<(UsageWindow, bo
             label: format!("{pool} · {name}"),
             used: (1.0 - remaining) as f32,
             // The Unix epoch means that no reset is scheduled.
-            resets_at: reset
-                .map(|time| time.as_second())
-                .filter(|seconds| *seconds > 0),
+            resets_at: reset.filter(|seconds| *seconds > 0),
             span_secs,
             binding: false,
         },
@@ -299,6 +304,9 @@ mod tests {
         }
         let mut report = live_report();
         first_third_party_bucket(&mut report)["reset_time"] = json!("not a timestamp");
+        assert!(!quota(&report).unwrap().complete);
+        first_third_party_bucket(&mut report)["reset_time"] = Value::Null;
+        first_third_party_bucket(&mut report)["remaining_fraction"] = json!(0.0);
         assert!(!quota(&report).unwrap().complete);
         first_third_party_bucket(&mut report)["remaining_fraction"] = json!("not a fraction");
         let partial = quota(&report).unwrap();
