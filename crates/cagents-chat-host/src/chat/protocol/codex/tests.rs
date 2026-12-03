@@ -2392,6 +2392,7 @@ fn adapter() -> Codex {
         held_stop: HeldStop::None,
         notification_turn: None,
         observed_turn_start: None,
+        permissions: Permissions::default(),
         notification_revision: 0,
         busy: false,
         compaction_starting: false,
@@ -5392,7 +5393,7 @@ fn permission_picker_updates_both_codex_policies() {
         "threadSettings": {"approvalPolicy":"on-failure","sandboxPolicy":{"type":"workspaceWrite"}}
     }})).unwrap();
     assert!(custom.events.contains(&Event::PermissionMode(None)));
-    adapter.busy = true;
+    adapter.direct_input = false;
     assert!(
         adapter
             .command(Command::SetPermissionMode {
@@ -5400,6 +5401,205 @@ fn permission_picker_updates_both_codex_policies() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn next_turn_permissions_do_not_widen_the_current_turns_ceiling() {
+    use crate::agent_execution::permission::Ceiling;
+
+    let settings = |approval: &str, sandbox: &str| {
+        json!({
+            "method": "thread/settings/updated",
+            "params": {
+                "threadId": "thread-exact",
+                "threadSettings": {"approvalPolicy":approval, "sandboxPolicy":{"type":sandbox}}
+            }
+        })
+    };
+    let turn = |method: &str, id: &str, status: &str| {
+        json!({
+            "method": method,
+            "params": {"threadId": "thread-exact", "turn": {"id":id, "status":status, "items":[]}}
+        })
+    };
+    let assert_child_capped = |adapter: &Codex, expected: &str| {
+        let mode = adapter.delegation_mode().unwrap().unwrap();
+        assert_eq!(mode, expected);
+        let local = Ceiling::confirmed(Provider::Codex, Some(mode));
+        let peer = Ceiling::from_stated(&local.stated()).unwrap();
+        for ceiling in [local, peer] {
+            assert!(
+                ceiling
+                    .child(Provider::Codex, Some("never/danger-full-access"))
+                    .is_err()
+            );
+            assert_eq!(
+                ceiling.child(Provider::Codex, None).as_deref(),
+                Ok(expected)
+            );
+        }
+    };
+
+    let mut chat = adapter();
+    chat.receive(settings("untrusted", "readOnly")).unwrap();
+    chat.receive(turn("turn/started", "first", "inProgress"))
+        .unwrap();
+    let update = chat
+        .command(Command::SetPermissionMode {
+            mode: "yolo".into(),
+        })
+        .unwrap();
+    assert_eq!(update.writes[0]["method"], "thread/settings/update");
+    chat.receive(json!({"id":update.writes[0]["id"],"result":{"approvalPolicy":"never"}}))
+        .unwrap();
+    assert!(
+        chat.permissions.pending.is_some(),
+        "the RPC reply does not confirm policy"
+    );
+    let notification = chat.receive(settings("never", "dangerFullAccess")).unwrap();
+    assert!(
+        notification
+            .events
+            .contains(&Event::PermissionMode(Some("yolo".into())))
+    );
+    assert_child_capped(&chat, "untrusted/read-only");
+
+    chat.receive(turn("turn/completed", "first", "completed"))
+        .unwrap();
+    let start = chat
+        .command(Command::Prompt {
+            text: "next".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let rpc = start
+        .writes
+        .iter()
+        .find(|request| request["method"] == "turn/start")
+        .unwrap();
+    // A delayed notification can describe work that kept the old policy.
+    // The acknowledgement can even name the turn that took a steer.
+    chat.receive(turn("turn/started", "queued", "inProgress"))
+        .unwrap();
+    chat.receive(json!({
+        "id":rpc["id"],"result":{"turn":{"id":"queued","status":"inProgress","items":[]}}
+    }))
+    .unwrap();
+    assert_child_capped(&chat, "untrusted/read-only");
+    chat.receive(turn("turn/completed", "queued", "completed"))
+        .unwrap();
+    assert_child_capped(&chat, "untrusted/read-only");
+
+    let mut chat = adapter();
+    chat.receive(settings("never", "dangerFullAccess")).unwrap();
+    chat.receive(turn("turn/started", "full", "inProgress"))
+        .unwrap();
+    let change = || Command::SetPermissionMode {
+        mode: "readOnly".into(),
+    };
+    let refusal = chat.command(change());
+    assert!(matches!(refusal, Err(message) if message.contains("stricter")));
+    assert_eq!(chat.delegation_mode(), Some(Ok("never/danger-full-access")));
+    chat.receive(turn("turn/completed", "full", "completed"))
+        .unwrap();
+
+    // Once idle, lower the delegation cap before sending the setting.
+    // A queued successor can run before this actor receives a start frame.
+    let downgrade = chat.command(change()).unwrap();
+    assert_child_capped(&chat, "on-request/read-only");
+    chat.receive(turn("turn/started", "successor", "inProgress"))
+        .unwrap();
+    chat.receive(settings("on-request", "readOnly")).unwrap();
+    chat.receive(json!({"id":downgrade.writes[0]["id"],"result":{}}))
+        .unwrap();
+    let widen = chat
+        .command(Command::SetPermissionMode {
+            mode: "yolo".into(),
+        })
+        .unwrap();
+    chat.receive(settings("never", "dangerFullAccess")).unwrap();
+    chat.receive(json!({"id":widen.writes[0]["id"],"result":{}}))
+        .unwrap();
+    assert_child_capped(&chat, "on-request/read-only");
+}
+
+#[test]
+fn codex_does_not_delegate_from_unconfirmed_turn_settings() {
+    let shared = TransportSpec::UnixWebSocket {
+        socket: PathBuf::from("/fixture/provider.sock"),
+        device: 1,
+        inode: 1,
+    };
+    for (transport, status, expected) in [
+        (
+            TransportSpec::JsonLines,
+            "idle",
+            Some("never/danger-full-access"),
+        ),
+        (TransportSpec::JsonLines, "active", None),
+        (shared, "idle", None),
+    ] {
+        let mut chat = adapter();
+        chat.attached = false;
+        chat.permissions = Permissions::for_transport(&transport);
+        chat.receive(json!({
+            "method":"thread/settings/updated",
+            "params":{"threadId":"thread-exact","threadSettings":{
+                "approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"}
+            }}
+        }))
+        .unwrap();
+        assert!(chat.delegation_mode().unwrap().is_err());
+
+        chat.pending.insert(
+            "attach".into(),
+            Pending::Attach {
+                renamed: None,
+                source_order: 0,
+            },
+        );
+        chat.receive(json!({
+            "id":"attach","result":{
+                "thread":{"id":"thread-exact","status":{"type":status},"canAcceptDirectInput":true},
+                "approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(chat.delegation_mode().unwrap().ok(), expected);
+        chat.receive(json!({
+            "method":"thread/status/changed",
+            "params":{"threadId":"thread-exact","status":{"type":"idle"}}
+        }))
+        .unwrap();
+        assert_eq!(chat.delegation_mode().unwrap().ok(), expected);
+    }
+
+    let mut chat = adapter();
+    chat.receive(json!({
+        "method":"thread/settings/updated",
+        "params":{"threadId":"thread-exact","threadSettings":{"approvalPolicy":"never"}}
+    }))
+    .unwrap();
+    chat.receive(json!({
+        "method":"thread/status/changed",
+        "params":{"threadId":"thread-exact","status":{"type":"active"}}
+    }))
+    .unwrap();
+    assert!(
+        chat.command(Command::SetPermissionMode {
+            mode: "yolo".into()
+        })
+        .is_err()
+    );
+    chat.receive(json!({
+        "method":"thread/settings/updated",
+        "params":{"threadId":"thread-exact","threadSettings":{
+            "approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"}
+        }}
+    }))
+    .unwrap();
+    assert!(chat.delegation_mode().unwrap().is_err());
 }
 
 #[test]

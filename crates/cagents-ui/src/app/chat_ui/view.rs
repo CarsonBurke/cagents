@@ -6235,7 +6235,7 @@ impl Runtime {
             let modes = &snapshot.capabilities.permission_modes;
             let chosen = self.chosen_permission_mode();
             let selected = modes.iter().position(|mode| Some(mode.as_str()) == chosen);
-            if transitioning || (self.session.launch.provider == Provider::Codex && snapshot.busy) {
+            if transitioning {
                 controls.push(footer_cell(design::caption(
                     selected.map_or("Permissions", |index| {
                         permission_mode_label(self.session.launch.provider, &modes[index])
@@ -6243,17 +6243,20 @@ impl Runtime {
                 )));
             } else {
                 let open = self.permission_picker;
+                let label = selected.map_or("Permissions", |index| {
+                    permission_mode_label(self.session.launch.provider, &modes[index])
+                });
+                let label = if self.permissions_apply_next_turn() {
+                    Cow::Owned(format!("{label} · next turn"))
+                } else {
+                    Cow::Borrowed(label)
+                };
                 let anchor = widget::button::custom(
                     // Faded rather than wrapped where a narrow footer leaves
                     // the leading group little room; the chevron that says
                     // this is a picker keeps its place either way.
                     crate::ui_controls::trailing(
-                        crate::ui_controls::FadeText::caption(selected.map_or(
-                            "Permissions",
-                            |index| {
-                                permission_mode_label(self.session.launch.provider, &modes[index])
-                            },
-                        )),
+                        crate::ui_controls::FadeText::caption(label),
                         widget::icon(Icon::ChevronDown.handle()).size(design::COMPACT_ICON_SIZE),
                         step::GAP_XS,
                     ),

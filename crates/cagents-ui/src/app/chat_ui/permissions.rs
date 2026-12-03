@@ -152,15 +152,14 @@ impl Runtime {
                 }
                 controls.push(denial_control_id(card, &denial.tool_use_id, false));
             }
-            if !(self.session.launch.provider == Provider::Codex && self.snapshot.busy) {
-                controls.extend(
-                    self.snapshot
-                        .capabilities
-                        .permission_modes
-                        .iter()
-                        .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}"))),
-                );
-            }
+            controls.extend(
+                self.snapshot
+                    .capabilities
+                    .permission_modes
+                    .iter()
+                    .filter(|mode| self.offers_permission_mode(mode))
+                    .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}"))),
+            );
         }
         controls
     }
@@ -320,7 +319,30 @@ impl Runtime {
             content.push(design::caption("Review retry adds the exact action to your draft. Send it to authorize a retry. Deny rules and hard safety blocks still apply.").into());
         }
         if !snapshot.capabilities.permission_modes.is_empty() {
-            content.push(design::caption("Permission mode").into());
+            let heading = if self.permissions_apply_next_turn() {
+                "Permission mode for the next turn"
+            } else {
+                "Permission mode"
+            };
+            content.push(design::caption(heading).into());
+            if self.permissions_apply_next_turn() {
+                let note = if self.chosen_permission_mode().is_some() {
+                    "To choose a stricter mode, wait for this turn to finish."
+                } else {
+                    "Wait for this turn to finish before changing permissions."
+                };
+                content.push(design::caption(note).into());
+            }
+            if self.permissions_apply_next_turn()
+                && snapshot
+                    .requests
+                    .iter()
+                    .any(|request| request.kind == chat::RequestKind::Approval)
+            {
+                content.push(
+                    design::caption("The current approval request still needs an answer.").into(),
+                );
+            }
             for mode in &snapshot.capabilities.permission_modes {
                 content.push(
                     widget::button::custom(
@@ -346,8 +368,7 @@ impl Runtime {
                         None,
                     ))
                     .on_press_maybe(
-                        (enabled
-                            && !(self.session.launch.provider == Provider::Codex && snapshot.busy))
+                        (enabled && self.offers_permission_mode(mode))
                             .then(|| action(Action::PermissionMode(target, mode.clone()))),
                     )
                     .into(),
@@ -355,6 +376,22 @@ impl Runtime {
             }
         }
         permissions_surface(content, width, target.card)
+    }
+
+    fn offers_permission_mode(&self, mode: &str) -> bool {
+        if !self.permissions_apply_next_turn() {
+            return true;
+        }
+        matches!(
+            (self.chosen_permission_mode(), mode),
+            (Some("readOnly"), "readOnly" | "workspaceWrite" | "yolo")
+                | (Some("workspaceWrite"), "workspaceWrite" | "yolo")
+                | (Some("yolo"), "yolo")
+        )
+    }
+
+    pub(super) fn permissions_apply_next_turn(&self) -> bool {
+        self.session.launch.provider == Provider::Codex && self.turn_under_way()
     }
 
     /// The subagent a block stopped, as its tab names it. The provider

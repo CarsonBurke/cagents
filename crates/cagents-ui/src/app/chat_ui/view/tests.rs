@@ -5977,6 +5977,39 @@ pub(super) fn furnished_runtime() -> (Runtime, Arc<ClientHandle>) {
     (runtime, handle)
 }
 
+#[test]
+fn codex_permissions_remain_selectable_for_the_next_turn() {
+    let (mut runtime, _handle) = furnished_runtime();
+    runtime.session.launch.provider = Provider::Codex;
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.permission_mode = Some("readOnly".into());
+    snapshot.capabilities.permission_modes = vec!["readOnly".into(), "workspaceWrite".into()];
+
+    let ids = runtime.permission_controls(true);
+    assert!(ids.contains(&card_control_id(
+        runtime.target.card,
+        "chat-permission-mode-workspaceWrite"
+    )));
+    let choices = texts(
+        &mut runtime.permissions_view(true, 340.0),
+        iced::Size::new(340.0, 420.0),
+    );
+    assert!(
+        choices
+            .iter()
+            .any(|text| text == "Permission mode for the next turn")
+    );
+
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("workspaceWrite".into());
+    let stricter = card_control_id(runtime.target.card, "chat-permission-mode-readOnly");
+    assert!(!runtime.permission_controls(true).contains(&stricter));
+
+    Arc::make_mut(&mut runtime.snapshot).busy = false;
+    assert!(!runtime.permissions_apply_next_turn());
+    assert!(runtime.permission_controls(true).contains(&stricter));
+}
+
 fn fixture_accounts() -> ChatAccounts<'static> {
     ChatAccounts {
         current: "Synthetic account with a long name",

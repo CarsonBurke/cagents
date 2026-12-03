@@ -141,13 +141,15 @@ pub(super) fn caller_ceiling(
                 .chats
                 .get(&source.id)
                 .filter(|record| {
-                    record.session.proof == source.proof
+                    !record.handle.is_completed()
+                        && record.session.proof == source.proof
                         && record.session.launch.provider == source.launch.provider
                         && record.session.launch.recipe == source.launch.recipe
                 })
-                .map(|record| record.handle.clone());
-            let mode = handle.as_ref().and_then(|handle| handle.permission_mode());
-            if let Some(restriction) = handle.and_then(|handle| handle.delegation_restriction()) {
+                .map(|record| record.handle.clone())
+                .ok_or("The issuing agent session's permissions are no longer confirmed")?;
+            let mode = handle.delegation_mode()?;
+            if let Some(restriction) = handle.delegation_restriction() {
                 return Err(format!(
                     "This Antigravity agent runs {restriction}. Ask the person to start the child."
                 ));
@@ -3499,12 +3501,10 @@ fn console(
             Ok(Reply::Console(None))
         }
         ConsoleCommand::Control(command) => {
-            if !matches!(
-                command,
-                Command::Answer { .. }
-                    | Command::SetModel { .. }
-                    | Command::SetPermissionMode { .. }
-            ) {
+            if matches!(command, Command::SetPermissionMode { .. }) {
+                return Err("Only a person can set the permission mode from the chat pane".into());
+            }
+            if !matches!(command, Command::Answer { .. } | Command::SetModel { .. }) {
                 return Err("Use an accepted agent run to submit console prompts".into());
             }
             let gate = agent_gate(host, id);

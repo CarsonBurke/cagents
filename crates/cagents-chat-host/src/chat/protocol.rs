@@ -643,6 +643,13 @@ pub trait Adapter: Send {
         None
     }
 
+    /// Overrides the displayed session mode when it can differ from the one
+    /// the provider is executing under. An error means there is no safe mode
+    /// to use for delegation.
+    fn delegation_mode(&self) -> Option<Result<&str, &'static str>> {
+        None
+    }
+
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.
     fn prepared_launch_identity(&self) -> Option<claude::PreparedIdentity> {

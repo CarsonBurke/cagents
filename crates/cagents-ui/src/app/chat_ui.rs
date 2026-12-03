@@ -9594,9 +9594,7 @@ impl Cagents {
                 Action::ModelPicker(target, runtime.model_picker.is_none())
             }
             GlobalShortcut::ChatPermissions
-                if !runtime.snapshot.capabilities.permission_modes.is_empty()
-                    && !(runtime.session.launch.provider == Provider::Codex
-                        && runtime.snapshot.busy) =>
+                if !runtime.snapshot.capabilities.permission_modes.is_empty() =>
             {
                 Action::PermissionPicker(target, !runtime.permission_picker)
             }

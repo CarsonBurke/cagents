@@ -1028,6 +1028,15 @@ impl Handle {
         }
     }
 
+    /// The effective mode the provider confirmed for delegation, which can
+    /// differ from the settings a running Codex chat shows for its next turn.
+    pub fn delegation_mode(&self) -> Result<Option<String>, &'static str> {
+        match &self.0 {
+            Owner::Local(local) => local.delegation_mode(),
+            Owner::Remote(_) => Ok(self.permission_mode()),
+        }
+    }
+
     pub fn antigravity_startup_policy(
         &self,
     ) -> Option<super::super::protocol::acp::antigravity::StartupPermissionPolicy> {

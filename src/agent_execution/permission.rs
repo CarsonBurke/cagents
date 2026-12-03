@@ -182,6 +182,23 @@ pub fn codex_launch(value: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// The approval and sandbox ceiling common to two Codex modes.
+#[cfg(feature = "host")]
+pub fn common_codex_ceiling(first: &str, second: &str) -> Option<String> {
+    let Mode::Codex(first_approval, first_sandbox) = Mode::parse(Provider::Codex, first)? else {
+        return None;
+    };
+    let Mode::Codex(second_approval, second_sandbox) = Mode::parse(Provider::Codex, second)? else {
+        return None;
+    };
+    let approval = if first_approval.rank() <= second_approval.rank() {
+        first_approval
+    } else {
+        second_approval
+    };
+    Some(Mode::Codex(approval, first_sandbox.min(second_sandbox)).name())
+}
+
 impl Mode {
     /// `value` as `provider` names a complete mode. A Codex value without a
     /// sandbox is incomplete; see [`codex`].
@@ -346,7 +363,7 @@ impl Ceiling {
                 "readOnly" => Some(Mode::Codex(Approval::OnRequest, Sandbox::ReadOnly)),
                 "workspaceWrite" => Some(Mode::Codex(Approval::OnRequest, Sandbox::WorkspaceWrite)),
                 "yolo" => Some(Mode::Codex(Approval::Never, Sandbox::DangerFullAccess)),
-                _ => None,
+                _ => Mode::parse(provider, mode),
             },
             _ => Mode::parse(provider, mode),
         });
