@@ -25,7 +25,7 @@ import tomllib
 import uuid
 
 sys.dont_write_bytecode = True
-from fixture_home import require_fixture_home
+from fixture_home import atomic_fixture_write, require_fixture_home
 import rehearse_update_carried as carried
 import rehearse_update_queued as queued
 
@@ -1194,6 +1194,169 @@ class Rehearsal:
                     result[0]==2 or 'rehearse-update: case-invalid:' in result[1]):
                 raise RuntimeError('case-invalid: required review failed; this is not an expected refusal')
             return result
+
+    def open_handoff_terminal(self):
+        window = self.mapped()['main']
+        self.call('wm', 'action', 'focus-window', '--id', window['id'])
+        known = {entry['card'] for entry in terminal_cards(self.root)}
+        self.call('drive', 'key', terminal_shortcut(self.root)['chord'], timeout=30)
+        deadline = time.monotonic()+30
+        while time.monotonic()<deadline:
+            try:
+                selected = [row for row in terminal_cards(self.root)
+                            if row['focused'] and row['card'] not in known]
+            except sqlite3.Error:
+                selected = []
+            if len(selected)==1:
+                return selected[0]
+            time.sleep(.2)
+        raise RuntimeError('handoff fixture did not open a focused native terminal')
+
+    def probe_handoff_terminal(self, window, original, label):
+        deadline = time.monotonic()+20
+        while True:
+            try:
+                current = next((row for row in terminal_cards(self.root)
+                                if row['focused'] and row['card']==original['card']
+                                and row['terminal_id']==original['terminal_id']),None)
+            except sqlite3.Error:
+                current = None
+            if current is not None:
+                code, status = self.cli('--no-start','terminal','show',original['terminal_id'],
+                                        check=False,timeout=10)
+                data = status.get('data',{})
+                session = data.get('terminal',{}).get('session',{})
+                proof = data.get('proof')
+                if (not code and isinstance(proof,dict)
+                        and terminal_live_proof(session.get('continuity'))==proof):
+                    break
+            if time.monotonic()>=deadline:
+                raise RuntimeError(f'the {label} terminal pane did not attach to the original live terminal')
+            time.sleep(.2)
+        self.call('wm','action','focus-window','--id',window['id'])
+        if label!='before':
+            # The daemon can answer terminal show while the window is still
+            # attaching. Wait for the window to render the original shell.
+            deadline = time.monotonic()+25
+            while True:
+                observation = self.observe_focused_window(window)
+                words = ' '.join(run.get('text','') for run in observation['runs']) if observation else ''
+                if visible_phrase(words,'Workspace before terminal response'):
+                    break
+                if time.monotonic()>=deadline:
+                    self.call('shot',f'{label}-terminal-input-unavailable',timeout=30,check=False)
+                    raise RuntimeError(f'the {label} native terminal did not render its original output')
+                time.sleep(.2)
+        token = f'Workspace {label} terminal response'
+        receipt = self.root/'logs'/f'{label}-terminal.txt'
+        probe = terminal_probe_command(session, token, receipt)
+        self.call('drive','type',probe['command'],timeout=30)
+        self.call('drive','key','Return',timeout=30)
+        deadline = time.monotonic()+20
+        while time.monotonic()<deadline:
+            if receipt.exists():
+                line = receipt.read_text().strip()
+                result = re.fullmatch(re.escape(token)+r' pid=([1-9][0-9]*)',line)
+                if result:
+                    self.cli('--no-start','terminal','wait',original['terminal_id'],
+                             '--text',line,'--timeout','10')
+                    self.call('shot',f'{label}-terminal',timeout=30)
+                    return int(result[1])
+            time.sleep(.2)
+        self.call('shot',f'{label}-terminal-input-unavailable',timeout=30,check=False)
+        raise RuntimeError(f'the {label} native terminal did not execute its input')
+
+    def probe_handoff_chat(self, window, original, label):
+        if not focused_card_in_channel(self.root,'second',original['card'],original['channel']):
+            raise RuntimeError('native Claude pane selection changed during handoff')
+        prompt = f'Workspace {label} prompt {uuid.uuid4().hex}'
+        reply = f'Workspace {label} Claude response'
+        with atomic_fixture_write('CLAUDE_CONFIG_DIR',self.root/'home/.claude/fixture-reply.md') as stream:
+            stream.write(reply+'\n')
+        deadline = time.monotonic()+12
+        while True:
+            observation = self.observe_window(window)
+            runs = observation['runs'] if observation else ()
+            candidates = [run['ref'] for run in runs if run.get('enabled',True)
+                          and re.match(r'^(?:message|send a message)\b',run.get('text','').casefold())]
+            if len(candidates)==1:
+                break
+            if time.monotonic()>=deadline:
+                if observation:
+                    self.save_observed_shot(f'{label}-chat-input-unavailable',observation)
+                raise RuntimeError(f'expected one visible Claude composer {label}, found {len(candidates)}')
+            time.sleep(.2)
+        self.call('drive','click','--stale-ok',candidates[0],timeout=30)
+        self.call('drive','type',prompt,timeout=30)
+        self.call('drive','key','ctrl+Return',timeout=30)
+        deadline = time.monotonic()+25
+        while time.monotonic()<deadline:
+            starts = queued.starts(queued.turn_log(self.root),prompt)
+            observation = self.observe_focused_window(window)
+            text = ' '.join(run.get('text','') for run in observation['runs']) if observation else ''
+            if len(starts)==1 and visible_phrase(text,reply):
+                self.save_observed_shot(f'{label}-chat',observation)
+                return starts[0]
+        raise RuntimeError(f'no matching native Claude reply appeared {label}')
+
+    def verify_locked_handoff(self, fault, version, code, census, chat, terminal, shell_pid, holder):
+        fault.wait_for_sqlite_lock(10)
+        status, _ = update_status(self.root)
+        if not code or code==124 or (status or {}).get('phase')!='Failed':
+            raise RuntimeError('locked update did not leave its readiness unresolved')
+        bin_dir = self.root/'home/.local/share/cagents-install/versions'/version/'bin'
+        outcome = self.root/'logs/workspace-recovery.json'
+        def verify():
+            exit_code,_ = self.call('env',bin_dir/'cagents','--no-start','daemon',
+                                    'verify-update-census','--census',census,'--outcome',outcome,
+                                    timeout=30,check=False)
+            return exit_code,json.loads(outcome.read_text())
+        locked_code, locked = verify()
+        detail = locked['outcome'].get('detail','')
+        if not locked_code or 'reopening the shared workspace' not in detail:
+            raise RuntimeError(f'the locked candidate did not report its unavailable workspace: {detail}')
+        owner = daemon_owner(self.root)
+        if owner != (fault.evidence['successor_pid'],fault.evidence['successor_start_ticks']):
+            raise RuntimeError('the locked workspace is not serving on the activated standby')
+        windows = self.wait_windows(['main','second'],version=version)
+        errors = []
+        def probe_windows(label):
+            try:
+                if self.probe_handoff_terminal(windows['main'],terminal,label)!=shell_pid:
+                    raise RuntimeError(f'{label} workspace input ran in a different shell')
+            except Exception as error:
+                errors.append(str(error))
+            try:
+                return self.probe_handoff_chat(windows['second'],chat,label)
+            except Exception as error:
+                errors.append(str(error))
+                return None
+        locked_turn = probe_windows('locked')
+        still_locked_code, _ = verify()
+        if not still_locked_code:
+            raise RuntimeError('workspace unexpectedly reopened before its lock was released')
+        fault.release_sqlite_lock()
+        deadline = time.monotonic()+30
+        while True:
+            resumed_code, resumed = verify()
+            if not resumed_code and resumed['outcome']['state']=='usable':
+                break
+            if time.monotonic()>=deadline:
+                raise RuntimeError('the selected daemon did not reopen the workspace after unlock')
+            time.sleep(.25)
+        if owner!=daemon_owner(self.root):
+            raise RuntimeError('the daemon changed while reopening the workspace')
+        unlocked_turn = probe_windows('unlocked')
+        holder_path = self.root/'rt/cagents/native-holders'/f'{chat["session"]["id"]}.json'
+        if json.loads(holder_path.read_text())!=holder:
+            raise RuntimeError('workspace reopen changed the retained Claude holder')
+        (self.root/'logs/workspace-handoff.json').write_text(json.dumps({
+            'locked':locked,'unlocked':resumed,'shell_pid':shell_pid,'chat_holder':holder,
+            'locked_turn':locked_turn,'unlocked_turn':unlocked_turn,'daemon':owner,'errors':errors,
+        },indent=2)+'\n')
+        if errors:
+            raise RuntimeError('\n'.join(errors))
+        self.notes.append('The original terminal and retained Claude returned native input and output during and after the workspace lock.')
 
     def wait_natural_idle(self, pause):
         """Observe normal completion of the original private parent without interrupting it."""
@@ -2745,6 +2908,19 @@ class Rehearsal:
             if args.hold_modifier:
                 self.hold_modifier(tui=args.held_tui)
             baseline_chats = self.capture_chats('before',source_version=args.old_version)
+            if args.successor_fault:
+                chat = next(view['selection'] for view in baseline_chats
+                            if view['slot']=='second' and view['provider']=='claude')
+                chat_id = chat['session']['id']
+                holder_path = self.root/'rt/cagents/native-holders'/f'{chat_id}.json'
+                holder = json.loads(holder_path.read_text())
+                if 'RetainedClaudeActor' not in chat['session']['native_continuity']:
+                    raise RuntimeError('successor fault requires an original retained Claude actor')
+            if args.successor_fault=='sqlite':
+                terminal = self.open_handoff_terminal()
+                shell_pid = self.probe_handoff_terminal(self.mapped()['main'],terminal,'before')
+                census = self.root/'logs/workspace-before.json'
+                self.cli('--no-start','daemon','capture-update-census','--output',census)
             self.capture_console('before')
             code, _ = self.call('record','before',timeout=150,check=False)
             if code:
@@ -2775,7 +2951,29 @@ class Rehearsal:
             self.stall_suppress_flush = args.stall_suppress_flush
             self.stall_resume_after = args.stall_resume_after
             self.stall_under_lock = args.stall_under_lock
-            code, _ = self.observed_update(args.new_dir,args.new_version,args.new_installer,*update_args)
+            if args.successor_fault:
+                from rehearse_update_fault import StandbyFault
+                fault = StandbyFault(self.root,args.old_version,args.new_version,args.successor_fault)
+                fault.start()
+                try:
+                    code, _ = self.observed_update(args.new_dir,args.new_version,args.new_installer,*update_args)
+                    fault.check()
+                    if args.successor_fault=='sqlite':
+                        self.verify_locked_handoff(fault,args.new_version,code,census,chat,terminal,shell_pid,holder)
+                    else:
+                        if not fault.evidence.get('fence_held_at_overdue'):
+                            raise RuntimeError('no inherited launch fence was observed past the first startup wait')
+                        self.wait_windows(['main','second'],version=args.new_version)
+                        if daemon_owner(self.root) != (fault.evidence['successor_pid'],fault.evidence['successor_start_ticks']):
+                            raise RuntimeError('the delayed standby is not the serving daemon')
+                        if json.loads(holder_path.read_text())!=holder:
+                            raise RuntimeError('overdue startup changed the original retained Claude holder')
+                        self.notes.append('Both saved windows reopened from the target after it held the launch fence through the first startup wait.')
+                finally:
+                    fault.close()
+                    (self.root/'logs/successor-fault.json').write_text(json.dumps(fault.evidence,indent=2)+'\n')
+            else:
+                code, _ = self.observed_update(args.new_dir,args.new_version,args.new_installer,*update_args)
             self.finish_checkpoint_watch()
             if args.natural_idle:
                 idle=json.loads((self.root/'natural-idle.json').read_text())
@@ -2824,7 +3022,7 @@ class Rehearsal:
             elif args.expect_refusal:
                 if not code or code==124:
                     self.errors.append('expected refusal did not return a normal nonzero result')
-            elif code and not args.feed:
+            elif code and not args.feed and args.successor_fault!='sqlite':
                 self.errors.append(f'update exited {code}')
             if args.feed and not args.fail_new_daemon and not args.expect_refusal:
                 # On the in-app path OLD's CLI follows OLD's worker, whose
@@ -3072,6 +3270,8 @@ def main():
     run.add_argument('--upgrade-arg',action='append',default=[],help='use --upgrade-arg=--interrupt, for example')
     run.add_argument('--expect-console-refusal', action='store_true', help='with --fail-new-daemon, require console refusal before startup and preserve all work')
     run.add_argument('--fail-new-daemon', action='store_true', help='fail private candidate startup; require old current, serving daemon and preserved work')
+    run.add_argument('--successor-fault',choices=('sqlite','fence'),
+                     help='lock the shared workspace across activation, or retain the standby launch fence past the first startup wait')
     run.add_argument('--reopen-existing-only',action='store_true',help='after a healthy update reopen both UI windows with --restore-existing-only; require unchanged daemon, providers and work')
     run.add_argument('--new-terminal-after-restore',action='store_true',help='after verified existing-only reopening deliberately stop the private daemon, then open and use a new terminal through the same native UI')
     run.add_argument('--expect-terminal-restart-failure',action='store_true',help='before example only: require the native new-terminal action to fail with no daemon after the deliberate stop')
@@ -3164,6 +3364,10 @@ def main():
         parser.error('--ended-provider opens a Codex chat; it cannot be combined with --no-codex')
     if args.command == 'run' and args.feed and args.fail_new_daemon:
         parser.error('--feed installs the published archive; it cannot inject a startup failure with --fail-new-daemon')
+    if args.command == 'run' and args.successor_fault and (
+            args.feed or args.fail_new_daemon or args.expect_refusal or args.stall_window_after_flush
+            or args.restart_after_update or args.plain_restart or not args.no_console or not args.no_codex):
+        parser.error('--successor-fault requires a staged update with --no-console and --no-codex, without another startup fault or restart')
     if args.command == 'run' and args.require_working and args.no_codex:
         parser.error('--require-working requires the seeded Codex chat')
     rehearsal=Rehearsal(args.root,args.shell)
