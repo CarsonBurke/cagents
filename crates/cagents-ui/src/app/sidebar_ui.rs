@@ -1,6 +1,7 @@
 //! Dispatch for the sidebar's actions: navigation, project, channel and
 //! worktree rows, and the confirmations they open.
 use super::*;
+use crate::model::ChannelId;
 use sidebar::{
     SelectionIntent, SelectionRow,
     navigation::{Activation, Current},

@@ -1731,6 +1731,7 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sidebar::SidebarChannel;
 
     /// Run a real scroll operation against the retained native widget tree.
     fn scroll_fixture_step(
@@ -3104,7 +3105,7 @@ mod tests {
                 }).expect("the channel is a palette result");
                 Message::Palette(Action::Run(MessageBox(Box::new(entry.message.clone()))))
             };
-            let activate = |app| {
+            let activate = |app: &Cagents| -> Message {
                 if keyboard {
                     Message::Palette(Action::Submit)
                 } else {
