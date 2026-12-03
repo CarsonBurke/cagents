@@ -65,6 +65,7 @@ required-features = ["hot-reload"]
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }
+cagents-git-watch = { path = "../cagents-git-watch" }
 # The widgets and views the application composes; see crates/cagents-ui-kit.
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 cagents-ui-settings = { path = "../cagents-ui-settings" }

@@ -138,6 +138,9 @@ pub(super) struct State {
     /// `subscription()`, so unrelated messages preserve the timer identity.
     reconciliation_due: Option<Instant>,
     schedule: ProjectSchedule,
+    /// When, by Unix milliseconds, a pull request link next shows a state
+    /// nothing has confirmed for too long.
+    pub(super) labels_lapse_at: Option<u64>,
 }
 
 /// When each project was last read, which ones something has made worth
@@ -154,6 +157,9 @@ struct ProjectSchedule {
     host_ready: HashMap<ProjectId, (u64, Instant)>,
     stale: HashSet<ProjectId>,
     failures: HashMap<ProjectId, u32>,
+    /// When GitHub last answered with each project's pull requests, or that
+    /// they are unchanged, in Unix milliseconds, which count sleep.
+    listed: HashMap<ProjectId, u64>,
 }
 
 impl ProjectSchedule {
@@ -177,6 +183,7 @@ impl ProjectSchedule {
         self.host_ready.retain(|&project, _| open(project));
         self.stale.retain(|&project| open(project));
         self.failures.retain(|&project, _| open(project));
+        self.listed.retain(|&project, _| open(project));
     }
 
     fn mark_stale(&mut self, project: ProjectId) {
@@ -328,6 +335,21 @@ impl State {
         self.schedule.finished(project, succeeded);
     }
 
+    /// A read answered with `project`'s pull requests as they are now.
+    pub(super) fn listed(&mut self, project: ProjectId) {
+        self.schedule.listed.insert(project, unix_ms());
+    }
+
+    /// When a read last did.
+    pub(super) fn listed_at(&self, project: ProjectId) -> Option<u64> {
+        self.schedule.listed.get(&project).copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_listed(&mut self, project: ProjectId, at: u64) {
+        self.schedule.listed.insert(project, at);
+    }
+
     #[cfg(test)]
     pub(super) fn is_stale(&self, project: ProjectId) -> bool {
         self.schedule.stale.contains(&project)
@@ -353,6 +375,9 @@ pub enum Action {
     SourceReload(Instant),
     /// A device project that lost the connection is due to be read again.
     ProbeLost,
+    /// A pull request link's state stopped holding. Every update relabels
+    /// what its time says; this one only makes an idle window have one.
+    LabelsLapsed,
 }
 
 /// The exact refresh deadline is the subscription identity, so replacing it
@@ -383,6 +408,25 @@ fn lost_probe_stream(
     cosmic::iced::futures::stream::once(async move {
         tokio::time::sleep_until(deadline).await;
         Message::RefreshUi(Action::ProbeLost)
+    })
+}
+
+/// The instant pull request links lapse, in Unix milliseconds.
+#[derive(Hash)]
+struct LabelsLapse(u64);
+
+fn labels_lapse_stream(
+    lapse: &LabelsLapse,
+) -> impl cosmic::iced::futures::Stream<Item = Message> + use<> {
+    let lapse = lapse.0;
+    cosmic::iced::futures::stream::once(async move {
+        // A finished one-shot keeps its identity, so one that woke early would
+        // never wake the window again. The timer stops while the host sleeps
+        // and the clock can be set, so the clock is read at least this often.
+        while let Some(left) = lapse.checked_sub(unix_ms()) {
+            tokio::time::sleep(Duration::from_millis(left + 1).min(Duration::from_secs(60))).await;
+        }
+        Message::RefreshUi(Action::LabelsLapsed)
     })
 }
 
@@ -454,15 +498,23 @@ impl Cagents {
             .map_or_else(Subscription::none, |deadline| {
                 Subscription::run_with(LostProbeDeadline(deadline), lost_probe_stream)
             });
+        // What a window in the background shows can be read too, and its
+        // projects are not being polled.
+        let lapse = self
+            .refresh_ui
+            .labels_lapse_at
+            .map_or_else(Subscription::none, |at| {
+                Subscription::run_with(LabelsLapse(at), labels_lapse_stream)
+            });
         if !self.refresh_ui.focused || self.modal_is_open() || self.update_prepared {
-            return Subscription::batch([source, probe]);
+            return Subscription::batch([source, probe, lapse]);
         }
         let refresh = self
             .refresh_deadline(Instant::now())
             .map_or_else(Subscription::none, |deadline| {
                 Subscription::run_with(RefreshDeadline(deadline), refresh_deadline_stream)
             });
-        Subscription::batch([source, probe, refresh])
+        Subscription::batch([source, probe, lapse, refresh])
     }
 
     /// What a watched change in `project` owes the Changes panel: `None`
@@ -694,6 +746,7 @@ impl Cagents {
             Action::ProbeLost => self
                 .probe_lost_projects(Instant::now())
                 .unwrap_or_else(Task::none),
+            Action::LabelsLapsed => Task::none(),
         }
     }
 

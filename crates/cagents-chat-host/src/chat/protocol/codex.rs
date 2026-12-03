@@ -61,6 +61,8 @@ fn skill_source<'a>(path: &str, others: impl Iterator<Item = &'a str>) -> String
 const MAX_PENDING: usize = 128;
 const MAX_MODELS: usize = 512;
 const MAX_ACTIVE_ITEMS: usize = 128;
+const MAX_CHILD_HYDRATION_FRAMES: usize = 128;
+const MAX_CHILD_HYDRATION_BYTES: usize = 512 * 1024;
 const MAX_ITEM_BYTES: usize = 512 * 1024;
 // Reserve for every possible byte count, leaving the rest for real output.
 const OUTPUT_MARKER_BYTES: usize =
@@ -992,7 +994,7 @@ struct Codex {
     /// The turn and message of the last final error a child reported, which
     /// Codex repeats in that turn's failed completion: one failure, one item.
     child_failure: Option<(String, String)>,
-    child_buffer: BTreeMap<String, Vec<Value>>,
+    child_buffer: BTreeMap<String, ChildFrameBuffer>,
     /// Children whose thread read waits for their parent child's, by parent.
     waiting_child_resumes: BTreeMap<String, Vec<String>>,
     /// The children a subagent listing published without reading them,
@@ -1014,6 +1016,42 @@ struct Codex {
     /// The repository the session's directory is in, which a turn diff's
     /// paths are relative to, once looked up.
     repo_root: Option<Option<PathBuf>>,
+}
+
+/// Live frames awaiting a child's initial history. The byte budget measures
+/// compact JSON, including syntax and escaping.
+#[derive(Default)]
+struct ChildFrameBuffer {
+    frames: Vec<Value>,
+    encoded_bytes: usize,
+}
+
+impl ChildFrameBuffer {
+    fn encoded_bytes_after(&self, frame: &Value) -> Option<usize> {
+        if self.frames.len() >= MAX_CHILD_HYDRATION_FRAMES {
+            return None;
+        }
+
+        let mut count = ChildFrameBytes(self.encoded_bytes);
+        serde_json::to_writer(&mut count, frame).ok()?;
+        Some(count.0)
+    }
+}
+
+struct ChildFrameBytes(usize);
+
+impl std::io::Write for ChildFrameBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_CHILD_HYDRATION_BYTES - self.0 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Where the nickname shown for a child was learned, from oldest to newest.
@@ -1374,7 +1412,8 @@ impl Codex {
             child.unloaded_notice_pending = previous.is_some();
             self.children.insert(id.into(), Box::new(child));
             newly_loaded = previous.is_some() && !awaiting_observation;
-            self.child_buffer.insert(id.into(), Vec::new());
+            self.child_buffer
+                .insert(id.into(), ChildFrameBuffer::default());
             // Codex resumes a nested child only through its loaded parent and
             // refuses it while that parent's own read is still outstanding,
             // as it is when one listing discovers both.
@@ -1547,7 +1586,7 @@ impl Codex {
         if let Some(child) = self.children.get_mut(id) {
             child.ready = true;
         }
-        let buffered = self.child_buffer.remove(id).unwrap_or_default();
+        let buffered = self.child_buffer.remove(id).unwrap_or_default().frames;
         let quiet = buffered.is_empty();
         for frame in buffered {
             if let Some(child) = self.children.get_mut(id) {
@@ -3238,7 +3277,7 @@ impl Codex {
                     .get(id)
                     .is_some_and(|child| !child.history_loading)
                 {
-                    for buffered in self.child_buffer.remove(id).unwrap_or_default() {
+                    for buffered in self.child_buffer.remove(id).unwrap_or_default().frames {
                         let content = self.children.get_mut(id).unwrap().receive(buffered)?;
                         self.child_step(id, content, &mut step)?;
                     }
@@ -4234,7 +4273,7 @@ impl Codex {
                     {
                         Vec::new()
                     } else {
-                        self.child_buffer.remove(&id).unwrap_or_default()
+                        self.child_buffer.remove(&id).unwrap_or_default().frames
                     };
                     for frame in buffered {
                         if let Some(child) = self.children.get_mut(&id) {
@@ -4362,18 +4401,12 @@ impl Codex {
                     )?;
                 }
                 if let Some(buffer) = self.child_buffer.get_mut(id) {
-                    if buffer.len() < 128
-                        && buffer
-                            .iter()
-                            .map(|frame| frame.to_string().len())
-                            .sum::<usize>()
-                            + frame.to_string().len()
-                            <= 512 * 1024
-                    {
-                        buffer.push(frame.clone());
+                    if let Some(encoded_bytes) = buffer.encoded_bytes_after(&frame) {
+                        buffer.frames.push(frame);
+                        buffer.encoded_bytes = encoded_bytes;
                         return Ok(step);
                     }
-                    for buffered in self.child_buffer.remove(id).unwrap_or_default() {
+                    for buffered in self.child_buffer.remove(id).unwrap_or_default().frames {
                         let content = self.children.get_mut(id).unwrap().receive(buffered)?;
                         self.child_step(id, content, &mut step)?;
                     }

@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 use tokio::{process::Command, time::Instant};
 
 use super::{
-    CatalogObservation, Identity, Observed, Probed, Session, UsageSnapshot, UsageStatus,
+    AntigravityProbe, CatalogObservation, Identity, Observed, Probed, Session, UsageSnapshot,
+    UsageStatus,
     antigravity_usage::{Quota, ReadError},
 };
 use crate::{
-    account::{Account, status_for},
+    account::{Account, cache::AntigravitySignIn, status_for},
     chat::{Model, acp_levels},
 };
 
@@ -67,6 +68,13 @@ pub(super) async fn probe_antigravity(
     } else {
         home.canonicalize().unwrap_or(home)
     };
+    let original_sign_in = {
+        let home = home.clone();
+        tokio::task::spawn_blocking(move || private_sign_in_stamp(&home, scoped))
+            .await
+            .ok()
+            .flatten()
+    };
     let data = home.join(ANTIGRAVITY_PROBE_DATA);
     let mut command = super::antigravity_command(account, program, search_path)?;
     command
@@ -83,19 +91,14 @@ pub(super) async fn probe_antigravity(
     .await;
     // A probe follows every sign-in, so the sign-in it made is private by
     // the time anyone is told it worked.
-    let _ = tokio::task::spawn_blocking(move || {
-        let _account = if scoped {
-            let Ok(lease) = super::super::registry::authorize_antigravity_probe(&home) else {
-                return;
-            };
-            lease
-        } else {
-            None
-        };
-        keep_sign_in_private(&home);
-    })
-    .await;
+    let current_sign_in = tokio::task::spawn_blocking(move || private_sign_in_stamp(&home, scoped))
+        .await
+        .ok()
+        .flatten();
     probed.map(|mut probed| {
+        if let Some(antigravity) = &mut probed.antigravity {
+            antigravity.sign_in = current_sign_in.filter(|stamp| Some(*stamp) == original_sign_in);
+        }
         // The shared catalog is keyed by provider. The selected chat gets
         // its own model list from ACP, independently of the system catalog.
         if !account.is_system() {
@@ -103,6 +106,16 @@ pub(super) async fn probe_antigravity(
         }
         probed
     })
+}
+
+fn private_sign_in_stamp(home: &Path, scoped: bool) -> Option<AntigravitySignIn> {
+    let _account = if scoped {
+        super::super::registry::authorize_antigravity_probe(home).ok()?
+    } else {
+        None
+    };
+    keep_sign_in_private(home);
+    AntigravitySignIn::read(home)
 }
 
 /// Keeps the sign-in Antigravity holds in `home`, its `~/.gemini`, for the
@@ -311,6 +324,13 @@ fn probed(opened: Opened, observed_at: u64, quota: Result<Observed<Quota>, ReadE
     // so a quota that could not be read leaves a working account whose
     // detail says why it has no figures.
     let quota_error = quota.as_ref().err().copied();
+    // Older builds may satisfy the ACP session from the keyring while a
+    // token file from another login stays on disk.
+    let antigravity_quota_complete = quota.as_ref().is_ok_and(|quota| quota.value.complete)
+        && opened
+            .version
+            .as_deref()
+            .is_some_and(crate::agent::antigravity::supports_account_home);
     let mut snapshot = match quota {
         Ok(Observed {
             value: quota,
@@ -344,8 +364,13 @@ fn probed(opened: Opened, observed_at: u64, quota: Result<Observed<Quota>, ReadE
         }),
         snapshot,
         plan_metadata: Default::default(),
+        antigravity: Some(AntigravityProbe {
+            quota_error,
+            quota_complete: antigravity_quota_complete,
+            catalog: opened.catalog.clone(),
+            sign_in: None,
+        }),
         catalog: opened.catalog,
-        quota_error,
     }
 }
 
@@ -576,6 +601,7 @@ mod tests {
                     value: Quota {
                         windows: vec![pool(used)],
                         exhausted,
+                        complete: true,
                     },
                     observed_at: 1,
                 }),
@@ -991,7 +1017,10 @@ mod tests {
         assert!(unavailable.identity.is_some());
         assert!(unavailable.catalog.is_some());
         assert!(unavailable.snapshot.windows.is_empty());
-        assert_eq!(unavailable.quota_error, Some(ReadError::NoQuota));
+        assert_eq!(
+            unavailable.antigravity.unwrap().quota_error,
+            Some(ReadError::NoQuota)
+        );
         // Quota it could not read is no evidence of an allowance.
         assert_eq!(unavailable.snapshot.ordinary_usage_allowed, None);
         assert_eq!(

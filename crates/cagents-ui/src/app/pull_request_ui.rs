@@ -126,18 +126,17 @@ impl State {
     }
 
     /// The latest list of pull requests an inspector holds for
-    /// `conversation`, with its revision, which its chats label their links
-    /// from.
+    /// `conversation`, which its chats label their links from.
     pub(super) fn conversation_list(
         &self,
         conversation: TerminalId,
-    ) -> Option<(u64, &Arc<crate::work::ConversationPullRequests>)> {
+    ) -> Option<&Arc<crate::work::ConversationPullRequests>> {
         self.conversations
             .values()
             .filter_map(conversation::State::latest_list)
             .filter(|(listed, _, _)| *listed == conversation)
-            .map(|(_, revision, list)| (revision, list))
-            .max_by_key(|(revision, _)| *revision)
+            .max_by_key(|(_, revision, _)| *revision)
+            .map(|(_, _, list)| list)
     }
 }
 
@@ -202,11 +201,6 @@ impl Cagents {
         if let Action::Conversation(ConversationWatch::Listed { list, .. }) = &action {
             self.observe_pull_requests(|seen| seen.take_conversation(list));
         }
-        if let Action::Conversation(watch) = &action {
-            // The conversation's chat labels its links from the same list
-            // rather than watching it a second time.
-            self.label_chat_pull_request_links(watch);
-        }
         match action {
             Action::Conversation(watch) => {
                 // An inspector mounted by scrolling alone is watched before
@@ -215,6 +209,11 @@ impl Cagents {
                 self.sync_pull_request_inspector();
                 for state in self.pull_request_inspector.conversations.values_mut() {
                     state.update(watch.clone(), &self.pull_request_observations);
+                }
+                // The conversation's chat labels its links from the same list
+                // rather than watching it a second time.
+                if let ConversationWatch::Listed { conversation, .. } = watch {
+                    self.label_chat_pull_request_links(conversation);
                 }
                 self.place_inspected_work();
                 Task::none()

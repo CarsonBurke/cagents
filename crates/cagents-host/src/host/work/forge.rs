@@ -86,16 +86,19 @@ impl Snapshot {
 
     /// When and as whom one of these pull requests was read.
     pub fn read_of(&self, pull_request: &PullRequest) -> Option<Read> {
-        let branch = &pull_request.head_ref_name;
-        let other = self
-            .others
-            .get(branch)
-            .is_some_and(|other| std::ptr::eq(other, pull_request));
-        if other {
-            self.others_read.get(branch).copied()
+        if self.is_other(pull_request) {
+            self.others_read.get(&pull_request.head_ref_name).copied()
         } else {
             self.read
         }
+    }
+
+    /// Whether one of these pull requests was looked up by its branch rather
+    /// than listed, so a later listing that skips the lookup doesn't confirm it.
+    pub fn is_other(&self, pull_request: &PullRequest) -> bool {
+        self.others
+            .get(&pull_request.head_ref_name)
+            .is_some_and(|other| std::ptr::eq(other, pull_request))
     }
 
     /// The pull request a local branch is for: the one at its exact commit,

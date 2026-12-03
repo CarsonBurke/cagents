@@ -465,6 +465,81 @@ impl ChatWire {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn daemon_routes_antigravity_agent_models_to_their_available_pool() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let fixture = Fixture::with_claude();
+    let system = fixture.install_antigravity();
+    fs::write(system.join("quota-third-party-exhausted"), "").unwrap();
+    let alternate_home = fixture.root.path().join("alternate-antigravity");
+    let alternate_marks = alternate_home.join("fixture");
+    fs::create_dir_all(&alternate_marks).unwrap();
+    fs::write(alternate_marks.join("quota-gemini-exhausted"), "").unwrap();
+    for home in [
+        fixture.root.path().join("home/.gemini"),
+        alternate_home.clone(),
+    ] {
+        let token = cagents::agent::antigravity::oauth_token(&home);
+        fs::create_dir_all(token.parent().unwrap()).unwrap();
+        fs::write(&token, "{}").unwrap();
+        fs::set_permissions(token, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let registered = fixture.cli(&["account", "link", "agy", alternate_home.to_str().unwrap()]);
+    let alternate = registered["account"].as_str().unwrap();
+    for account in ["agy/system", alternate] {
+        let report = fixture.cli(&["account", "info", "--account", account, "--refresh"]);
+        assert!(
+            report["accounts"][0]["remaining"]
+                .as_array()
+                .is_some_and(|windows| !windows.is_empty()),
+            "{report}"
+        );
+    }
+
+    let project = fixture.root.path().join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    for (model, account, expected) in [
+        ("gpt-oss-120b-medium", None, alternate),
+        ("gemini-4-neon", None, "agy/system"),
+        ("gpt-oss-120b-medium", Some("agy/system"), "agy/system"),
+    ] {
+        let mut args = vec![
+            "agent",
+            "spawn",
+            "--provider",
+            "agy",
+            "--repository",
+            project,
+            "--model",
+            model,
+            "--wait",
+            "--timeout",
+            "15",
+        ];
+        if let Some(account) = account {
+            args.extend(["--account", account]);
+        }
+        args.push("Explain the fixture project's purpose.");
+        let result = fixture.cli(&args);
+        assert_eq!(result["run"]["state"], "Succeeded", "{result}");
+        assert_eq!(result["agent"]["spec"]["account"], expected, "{result}");
+        let session = &result["agent"]["session"];
+        let arguments = session["Chat"]["launch"]["recipe"]
+            .get("arguments")
+            .or_else(|| session["Terminal"]["launch"].get("arguments"))
+            .unwrap_or_else(|| panic!("no launch arguments: {session}"));
+        let arguments: Vec<String> = serde_json::from_value(arguments.clone()).unwrap();
+        assert_eq!(
+            cagents::agent::antigravity::selected_home(&arguments),
+            Ok((expected == alternate).then_some(alternate_home.as_path())),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn antigravity_managed_signup_and_removal_keep_the_login_in_its_home() {
     use cagents::{
         account::remote::{Created, Operation as Lifecycle, Settled},

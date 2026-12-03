@@ -1925,6 +1925,38 @@ fn of_two_reads_of_the_same_update_the_later_shows() {
 }
 
 #[test]
+fn a_pull_request_looked_up_by_its_branch_is_as_old_as_that_lookup() {
+    let mut facts = facts("/w/app");
+    let project = facts.project.as_mut().unwrap();
+    let snapshot = Arc::make_mut(project.snapshot.as_mut().unwrap());
+    snapshot
+        .others
+        .insert("theirs".into(), listed(7, "theirs", "OPEN"));
+    snapshot
+        .others_read
+        .insert("theirs".into(), Read::new("me", 400));
+    let watched = watched(&[(
+        Reference::PullRequest(key("me", 7)),
+        Relation::Mentioned,
+        false,
+    )]);
+    let list = assemble(
+        &watched,
+        Some(&facts),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+    );
+    let row = list
+        .pull_requests
+        .iter()
+        .find(|row| row.number == 7)
+        .unwrap();
+    // The sync at 1 000 ms reused it.
+    assert_eq!(row.observed_at_unix_ms, Some(400));
+}
+
+#[test]
 fn a_missing_answer_does_not_bring_back_a_stale_listed_row() {
     let facts = facts("/w/app");
     let mut observed = observation("MERGED", "2026-11-02T00:00:00Z", 2_000);

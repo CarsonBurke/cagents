@@ -310,14 +310,18 @@ library as the daemon ships it. The integrated-browser lane compiles the
 application's tests too, so a test that uses a browserless-only fixture must be
 gated like that fixture.
 Each task runs one `scripts/cargo-gate clippy --locked` command with its lane's
-features. `mise.toml` defines the lanes once. The CLI lane selects
-`--package cagents --package cagents-cli`. The `host` lane selects the
-shared library, the daemon's native chat and terminal worker, the daemon and the libghostty-vt wrapper,
-`--package cagents --package cagents-chat-host --package cagents-terminal-host --package cagents-host --package ghostty-vt --features cagents/host`. The `ui` lane selects both packages,
-`--package cagents --package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --features cagents/ui`,
-and `browser` selects `--package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --features cagents-ui/browser-protocol-fixture`: the
-integrated browser with the Wayland registry test server its tests use, as main's
-build check selects it. Clippy type-checks exactly as `cargo check` does and
+features. `mise.toml` defines the package lists. The host, UI and integrated
+browser lanes include `cagents-git-watch`. The daemon's Work board and ADE
+Git view link that package, while native chat uses only the shared filesystem
+revision probe. Run the watcher's unit tests on their own with the shared
+repository API from the host lane.
+
+```sh
+scripts/cargo-lane test --locked --no-default-features -p cagents-git-watch --features cagents/host --lib
+```
+
+The browser lane selects the integrated browser with the Wayland registry test
+server its tests use, as main's build check selects it. Clippy type-checks exactly as `cargo check` does and
 adds its lints; `[workspace.lints]` in the root `Cargo.toml` configures them for
 every workspace crate, and a lint warning fails the task like a compiler
 warning. Allow a lint there, with the reason, only when its rewrite is wrong or

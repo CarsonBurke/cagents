@@ -78,8 +78,6 @@ pub mod fs_safety;
 pub mod fs_watch;
 pub mod git_marker;
 #[cfg(any(feature = "ui", feature = "host"))]
-pub mod git_watch;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod github;
 pub(crate) mod github_failure;
 pub mod github_identity;

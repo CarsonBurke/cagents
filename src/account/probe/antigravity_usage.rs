@@ -6,7 +6,7 @@
 //! Each becomes a [`WindowKind::Scoped`] window labelled with its pool, so
 //! running out in one pool leaves the others' models usable.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use serde_json::Value;
 use tokio::{process::Command, time::Instant};
@@ -51,6 +51,8 @@ impl ReadError {
 pub(super) struct Quota {
     pub windows: Vec<UsageWindow>,
     pub exhausted: bool,
+    /// Only a complete report can authorize another account.
+    pub complete: bool,
 }
 
 /// The quota of the signed-in account, or why it could not be read, in
@@ -118,36 +120,44 @@ fn quota(report: &Value) -> Result<Quota, ReadError> {
     let mut windows = Vec::new();
     let mut pools = 0;
     let mut exhausted_pools = 0;
-    let mut unreadable = false;
+    let mut complete = true;
+    let mut pool_keys = BTreeSet::new();
     for group in groups {
         let Some(pool) = group["name"].as_str().and_then(clean_label) else {
-            unreadable = true;
+            complete = false;
             continue;
         };
         let Some(buckets) = group["buckets"].as_array() else {
-            unreadable = true;
+            complete = false;
             continue;
         };
         let pool_id = group["id"].as_str().and_then(clean_label);
         let pool_key = pool_id.as_deref().unwrap_or(&pool);
+        complete &= pool_keys.insert(pool_key.to_owned());
         let mut own: Vec<UsageWindow> = Vec::new();
         for bucket in buckets {
             if windows.len() + own.len() == MAX_WINDOWS {
                 break;
             }
-            if bucket["disabled"] == true {
-                continue;
+            if let Some(disabled) = bucket.get("disabled") {
+                if disabled.as_bool() == Some(true) {
+                    continue;
+                }
+                complete &= disabled.is_boolean() || disabled.is_null();
             }
-            let Some(window) = window(&pool, pool_key, bucket) else {
-                unreadable = true;
+            let Some((window, reset_readable)) = window(&pool, pool_key, bucket) else {
+                complete = false;
                 continue;
             };
+            complete &= reset_readable;
             if !windows
                 .iter()
                 .chain(&own)
                 .any(|existing: &UsageWindow| existing.key == window.key)
             {
                 own.push(window);
+            } else {
+                complete = false;
             }
         }
         if own.is_empty() {
@@ -160,23 +170,25 @@ fn quota(report: &Value) -> Result<Quota, ReadError> {
         exhausted_pools += usize::from(own.iter().any(|window| window.used >= 1.0));
         windows.extend(own);
         if windows.len() == MAX_WINDOWS {
+            complete = false;
             break;
         }
     }
     if windows.is_empty() {
-        return Err(if unreadable {
-            ReadError::Unreadable
-        } else {
+        return Err(if complete {
             ReadError::NoQuota
+        } else {
+            ReadError::Unreadable
         });
     }
     Ok(Quota {
         windows,
         exhausted: exhausted_pools == pools,
+        complete,
     })
 }
 
-fn window(pool: &str, pool_key: &str, bucket: &Value) -> Option<UsageWindow> {
+fn window(pool: &str, pool_key: &str, bucket: &Value) -> Option<(UsageWindow, bool)> {
     let remaining = bucket["remaining_fraction"]
         .as_f64()
         .filter(|fraction| (0.0..=1.0).contains(fraction))?;
@@ -193,21 +205,27 @@ fn window(pool: &str, pool_key: &str, bucket: &Value) -> Option<UsageWindow> {
         .or_else(|| bucket["name"].as_str().and_then(clean_label))
         .or_else(|| id.clone())?;
     let bucket_key = id.as_deref().unwrap_or(&name);
-    Some(UsageWindow {
-        key: format!("agy:{pool_key}:{bucket_key}"),
-        kind: WindowKind::Scoped,
-        label: format!("{pool} · {name}"),
-        used: (1.0 - remaining) as f32,
-        // An allowance nobody has drawn on yet is reported to reset at the
-        // Unix epoch: it has no reset scheduled.
-        resets_at: bucket["reset_time"]
-            .as_str()
-            .and_then(|time| time.parse::<jiff::Timestamp>().ok())
-            .map(|time| time.as_second())
-            .filter(|seconds| *seconds > 0),
-        span_secs,
-        binding: false,
-    })
+    let reset = bucket["reset_time"]
+        .as_str()
+        .and_then(|time| time.parse::<jiff::Timestamp>().ok())
+        .map(|time| time.as_second());
+    let reset_readable = match reset {
+        Some(seconds) => seconds > 0 || (seconds == 0 && remaining == 1.0),
+        None => bucket["reset_time"].is_null() && remaining == 1.0,
+    };
+    Some((
+        UsageWindow {
+            key: format!("agy:{pool_key}:{bucket_key}"),
+            kind: WindowKind::Scoped,
+            label: format!("{pool} · {name}"),
+            used: (1.0 - remaining) as f32,
+            // The Unix epoch means that no reset is scheduled.
+            resets_at: reset.filter(|seconds| *seconds > 0),
+            span_secs,
+            binding: false,
+        },
+        reset_readable && !bucket_key.contains(':'),
+    ))
 }
 
 #[cfg(test)]
@@ -248,6 +266,7 @@ mod tests {
     #[test]
     fn reads_each_pool_s_windows_shortest_first_under_the_pool_s_name() {
         let quota = quota(&live_report()).unwrap();
+        assert!(quota.complete);
         let labels: Vec<_> = quota.windows.iter().map(|w| w.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -278,6 +297,36 @@ mod tests {
                 .all(|window| { window.kind == WindowKind::Scoped && !window.binding })
         );
         assert!(!quota.exhausted);
+    }
+
+    #[test]
+    fn only_well_formed_enabled_windows_certify_a_quota_report() {
+        fn first_third_party_bucket(report: &mut Value) -> &mut Value {
+            &mut report["command"]["data"]["groups"][1]["buckets"][0]
+        }
+        let mut report = live_report();
+        first_third_party_bucket(&mut report)["reset_time"] = json!("not a timestamp");
+        assert!(!quota(&report).unwrap().complete);
+        first_third_party_bucket(&mut report)["reset_time"] = Value::Null;
+        first_third_party_bucket(&mut report)["remaining_fraction"] = json!(0.0);
+        assert!(!quota(&report).unwrap().complete);
+        first_third_party_bucket(&mut report)["remaining_fraction"] = json!("not a fraction");
+        let partial = quota(&report).unwrap();
+        assert!(!partial.complete);
+        assert_eq!(partial.windows.len(), 3);
+        first_third_party_bucket(&mut report)["disabled"] = json!(true);
+        assert!(quota(&report).unwrap().complete);
+    }
+
+    #[test]
+    fn duplicate_pool_keys_cannot_combine_distinct_windows_for_routing() {
+        let mut report = live_report();
+        let groups = &mut report["command"]["data"]["groups"];
+        groups[0]["id"] = json!("same-provider-id");
+        groups[1]["id"] = json!("same-provider-id");
+        let quota = quota(&report).unwrap();
+        assert!(!quota.complete);
+        assert_eq!(quota.windows.len(), 4);
     }
 
     #[test]

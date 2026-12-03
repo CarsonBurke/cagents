@@ -1052,7 +1052,7 @@ impl StalePreference {
                 // The settings writer replaces the file, so qualify the read
                 // with the version both before and after it.
                 if let Some(revision) = revision
-                    && git_watch::supports_file_revisions(path)
+                    && cagents::fs_watch::filesystem::supports_file_revisions(path)
                     && std::fs::metadata(path)
                         .ok()
                         .as_ref()
