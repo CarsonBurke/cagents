@@ -19216,6 +19216,12 @@ impl Cagents {
             Message::CloseCard(card) => Some(card),
             _ => None,
         };
+        let sending = match &message {
+            Message::ChatUi(
+                chat_ui::Action::Submit(target, _) | chat_ui::Action::SubmitControl(target, _),
+            ) => Some(*target),
+            _ => None,
+        };
         // A popup's surface closing is a completion too: held, the popup
         // would be thought open until the app restarts.
         let surface_closed = matches!(message, Message::WindowCloseRequested(window)
@@ -19229,8 +19235,13 @@ impl Cagents {
                 ));
                 return ControlFlow::Break(self.return_kept_panes());
             }
-            // A Close turned away says why, rather than doing nothing.
-            if let Some(card) = closing {
+            // A Close or a Send turned away says why, rather than doing nothing.
+            if let Some(target) = sending {
+                let _ = self.decline_send(
+                    target,
+                    "An update is being prepared. Your message is kept; send it again afterwards.",
+                );
+            } else if let Some(card) = closing {
                 let me = self.pane_name(card);
                 self.status = Some(TransientNotice::warning(format!(
                     "{me} can't close while an update is being prepared. Close it again if the update is cancelled."
@@ -19260,11 +19271,19 @@ impl Cagents {
                     )));
                     return ControlFlow::Break(Task::none());
                 }
+                // Send is aimed at the composer, so a menu goes and Send goes
+                // on. It takes nothing from a rename, which stays open.
+                None if sending.is_some() => self.chrome_ui.close(),
                 None => return ControlFlow::Break(Task::none()),
             }
         }
         if self.modal_is_open() && user_workspace_message_blocked_while_modal(&message) {
-            if let Some(card) = closing {
+            if let Some(target) = sending {
+                let _ = self.decline_send(
+                    target,
+                    "Close or answer the open dialog first, then send again.",
+                );
+            } else if let Some(card) = closing {
                 let me = self.pane_name(card);
                 self.status = Some(TransientNotice::warning(format!(
                     "Close or answer the open dialog first, then close {me}."

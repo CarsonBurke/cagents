@@ -3079,6 +3079,13 @@ impl Cagents {
         (self.update_chrome(action), projection)
     }
 
+    /// Gives the keyboard to the rename field, if a rename is open.
+    pub(super) fn focus_open_rename(&self) -> Option<Task<Message>> {
+        self.chrome_ui.rename.as_ref().map(|_| {
+            iced::widget::operation::focus(widget::Id::new(RENAME_INPUT)).map(cosmic::Action::App)
+        })
+    }
+
     pub(super) fn update_chrome(&mut self, action: Action) -> Task<Message> {
         // Ending a hover is never refused: a dialog that opens while a tab is
         // hovered would otherwise leave it drawn hovered once it closes.
