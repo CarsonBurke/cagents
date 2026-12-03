@@ -88,13 +88,22 @@ pub(super) fn migrate_predecessors(tx: &Transaction<'_>) -> Result<(), String> {
 }
 
 pub(super) fn migrate_prepared_claude_account(tx: &Transaction<'_>) -> Result<(), String> {
-    tx.execute_batch("ALTER TABLE session_lineages ADD COLUMN prepared_claude_account TEXT;")
-        .map_err(|error| error.to_string())
+    tx.execute_batch(
+        "ALTER TABLE session_lineages ADD COLUMN prepared_claude_account TEXT;
+         CREATE TABLE stopped_claude_resumes(
+             source TEXT PRIMARY KEY,
+             successor TEXT NOT NULL UNIQUE REFERENCES session_lineages(session_id)
+         ) STRICT;",
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub(super) fn downgrade_prepared_claude_account(tx: &Transaction<'_>) -> Result<(), String> {
-    tx.execute_batch("ALTER TABLE session_lineages DROP COLUMN prepared_claude_account;")
-        .map_err(|error| error.to_string())
+    tx.execute_batch(
+        "DROP TABLE stopped_claude_resumes;
+         ALTER TABLE session_lineages DROP COLUMN prepared_claude_account;",
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Physical home actually verified when this allocation was prepared. The
@@ -356,11 +365,81 @@ impl Registry {
         predecessor: TerminalId,
         root: Option<TerminalId>,
         account: Option<&PreparedClaudeAccount>,
+        live: impl FnMut(&[TerminalId]) -> bool,
+    ) -> Result<super::Succession, String> {
+        self.record_succession(successor, predecessor, root, account, None, live)
+    }
+
+    pub(in crate::host) fn stopped_claude_resume(
+        &self,
+        source: &crate::chat::Session,
+    ) -> Result<Option<TerminalId>, String> {
+        let encoded = serde_json::to_string(source).map_err(|error| error.to_string())?;
+        self.db
+            .query_row(
+                "SELECT successor FROM stopped_claude_resumes WHERE source=?1",
+                [encoded],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .map(|id| {
+                id.parse()
+                    .map_err(|_| "Stored stopped Claude successor is invalid".to_owned())
+            })
+            .transpose()
+    }
+
+    pub(in crate::host) fn stopped_claude_resume_source(
+        &self,
+        successor: TerminalId,
+    ) -> Result<Option<crate::chat::Session>, String> {
+        self.db
+            .query_row(
+                "SELECT source FROM stopped_claude_resumes WHERE successor=?1",
+                [successor.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .map(|encoded| serde_json::from_str(&encoded).map_err(|error| error.to_string()))
+            .transpose()
+    }
+
+    /// Record the exact stopped source and replacement in the same transaction
+    /// as its pane allocation. A replay can reuse that allocation without
+    /// claiming another lineage or granting a different launch recipe.
+    pub(in crate::host) fn succeed_stopped_claude_resume(
+        &mut self,
+        successor: TerminalId,
+        source: &crate::chat::Session,
+        account: Option<&PreparedClaudeAccount>,
+        live: impl FnMut(&[TerminalId]) -> bool,
+    ) -> Result<TerminalId, String> {
+        if let Some(original) = self.stopped_claude_resume(source)? {
+            return Ok(original);
+        }
+        let encoded = serde_json::to_string(source).map_err(|error| error.to_string())?;
+        let root = source
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.recovery_origin);
+        drop(self.record_succession(successor, source.id, root, account, Some(&encoded), live)?);
+        Ok(successor)
+    }
+
+    fn record_succession(
+        &mut self,
+        successor: TerminalId,
+        predecessor: TerminalId,
+        root: Option<TerminalId>,
+        account: Option<&PreparedClaudeAccount>,
+        stopped_source: Option<&str>,
         mut live: impl FnMut(&[TerminalId]) -> bool,
     ) -> Result<super::Succession, String> {
         let mut succession = super::Succession::begin(successor, predecessor);
         if let Some(lineage) = self.session_lineage(successor)? {
-            if account.is_some() {
+            if account.is_some() || stopped_source.is_some() {
                 return Err("This Claude resume allocation already exists".into());
             }
             let tx = self
@@ -432,7 +511,7 @@ impl Registry {
                 params![successor.to_string(), lineage.to_string(), account],
             )
             .map_err(|error| error.to_string())?;
-        if inserted == 0 && account.is_some() {
+        if inserted == 0 && (account.is_some() || stopped_source.is_some()) {
             return Err("This Claude resume allocation already exists".into());
         }
         if lineage != Lineage(successor) {
@@ -455,6 +534,13 @@ impl Registry {
         let advanced = super::pane_chat_starts::advance(&tx, pane_predecessor, successor)?;
         if pane_current.is_some() && advanced == 0 {
             return Err("This pane changed while its successor was being prepared".into());
+        }
+        if let Some(source) = stopped_source {
+            tx.execute(
+                "INSERT INTO stopped_claude_resumes(source, successor) VALUES (?1, ?2)",
+                params![source, successor.to_string()],
+            )
+            .map_err(|error| error.to_string())?;
         }
         tx.commit().map_err(|error| error.to_string())?;
         succession.lineage = lineage;

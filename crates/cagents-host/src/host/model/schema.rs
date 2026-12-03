@@ -1469,6 +1469,7 @@ mod tests {
                 "agent_run_update_forgone_ends",
                 "automation_attention_resolution",
                 "session_lineage_predecessors",
+                "stopped_claude_resumes",
                 "project_order",
                 "chat_pane_successions",
                 "browser_owners",

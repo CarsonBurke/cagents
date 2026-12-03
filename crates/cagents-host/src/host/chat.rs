@@ -2603,6 +2603,83 @@ impl StartPublication {
     }
 }
 
+/// A repeated Start can be the first reply a window receives. Only a
+/// daemon-recorded floor preparation can attach through its pre-start descriptor.
+fn attach_started_floor_resume(
+    host: &SharedHost,
+    client: ClientId,
+    prepared: &Session,
+) -> Result<Option<ServerResponse>, ProtocolError> {
+    if !chat::is_unstarted_resume_successor(prepared) {
+        return Ok(None);
+    }
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.chats.contains_key(&prepared.id)
+            || state.native_actor_startups.contains_key(&prepared.id)
+        {
+            return Ok(None);
+        }
+    }
+    let registry = super::agent_execution::registry(host).map_err(retryable_unavailable)?;
+    let source = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .stopped_claude_resume_source(prepared.id)
+        .map_err(retryable_unavailable)?;
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    if floor_history::prepared_session(&source, prepared.id) != *prepared {
+        return Err(error(
+            "Start does not match the exact stopped conversation preparation",
+        ));
+    }
+    pane_start::validate_known_allocation(host, prepared)?;
+    let expected = prepared
+        .launch
+        .session_id
+        .as_deref()
+        .expect("named floor resume");
+    let attachment = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down
+            || state.chat_spawning.contains_key(&prepared.id)
+            || state.native_actor_startups.contains_key(&prepared.id)
+            || state.native_closing.contains_key(&prepared.id)
+        {
+            return Err(retryable_unavailable(
+                "The prepared conversation is still transitioning",
+            ));
+        }
+        let proof = state.proof().clone();
+        let Some(record) = state.chats.get_mut(&prepared.id) else {
+            return Ok(None);
+        };
+        let current = record.current_session();
+        if current.proof.as_ref() != Some(&proof)
+            || current.launch != prepared.launch
+            || current.terminal.is_some()
+            || record.returning_terminal
+            || record.handle.is_close_only()
+        {
+            return Err(error(
+                "The prepared conversation changed its hosted identity",
+            ));
+        }
+        match saved_conversation_status(&record.handle, expected, true) {
+            Some(Ok(())) => record.subscribe(client),
+            Some(Err(message)) => return Err(retryable_unavailable(message)),
+            None => {
+                return Err(retryable_unavailable(
+                    "The prepared conversation is still starting",
+                ));
+            }
+        }
+    };
+    current_session_snapshot(host, attachment.0, attachment.1, attachment.2).map(Some)
+}
+
 fn start_publishing(
     host: &SharedHost,
     client: ClientId,
@@ -2633,6 +2710,14 @@ fn start_publishing(
         return Err(unavailable(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
+    }
+    if source.is_none()
+        && pane.is_none()
+        && direct_resume.is_none()
+        && restart_launch.is_none()
+        && let Some(response) = attach_started_floor_resume(host, client, &session)?
+    {
+        return Ok(StartPublication::Attached(response, None));
     }
     // A helper may have committed installation before host publication failed.
     // Recover its durable outbox through authenticated adoption before asking

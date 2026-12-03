@@ -265,6 +265,34 @@ pub(super) fn prepare_resume(
     let conversation = source.launch.session_id.as_deref().ok_or_else(|| {
         unavailable("This pane has no recorded conversation; start a new conversation instead")
     })?;
+    let registry = if source.launch.provider == Provider::Claude {
+        let registry =
+            super::super::agent_execution::registry(host).map_err(retryable_unavailable)?;
+        let prepared = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stopped_claude_resume(source)
+            .map_err(retryable_unavailable)?;
+        if let Some(id) = prepared {
+            let successor = prepared_session(source, id);
+            pane_start::validate_known_allocation(host, &successor)?;
+            let present = {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                state.native_actor_startups.contains_key(&id)
+                    || state.chats.contains_key(&id)
+                    || state.chat_spawning.contains_key(&id)
+                    || state.native_closing.contains_key(&id)
+            };
+            // An exact successor with an owner or unfinished startup must
+            // reconcile that allocation instead of checking for a new writer.
+            if present || has_native_owner(&successor)? {
+                return Ok(Some(successor));
+            }
+        }
+        Some(registry)
+    } else {
+        None
+    };
     let proof = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -327,11 +355,25 @@ pub(super) fn prepare_resume(
         None
     };
     super::super::agent_execution::stopped(host, source).map_err(unavailable)?;
-    let mut successor = source.clone();
-    successor.reset_owned_codex_listener();
-    successor.id = TerminalId::new();
-    successor.proof = None;
-    successor.terminal = None;
+    let mut successor = prepared_session(source, TerminalId::new());
+    if let Some(registry) = registry {
+        let account = verified_home.map(|scope| crate::host::model::PreparedClaudeAccount {
+            boot: proof.boot_id,
+            scope,
+        });
+        let id = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .succeed_stopped_claude_resume(successor.id, source, account.as_ref(), |members| {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .any_other_live(members, source.id)
+            })
+            .map_err(retryable_unavailable)?;
+        successor.id = id;
+        pane_start::validate_known_allocation(host, &successor)?;
+        return Ok(Some(successor));
+    }
     // The client starts the successor in a later request, which refuses it
     // if its pane has moved on (`pane_start::validate_known_allocation`).
     retained_resume::register_successor(
@@ -346,6 +388,15 @@ pub(super) fn prepare_resume(
         &proof.boot_id,
     )?;
     Ok(Some(successor))
+}
+
+pub(super) fn prepared_session(source: &Session, id: TerminalId) -> Session {
+    let mut prepared = source.clone();
+    prepared.reset_owned_codex_listener();
+    prepared.id = id;
+    prepared.proof = None;
+    prepared.terminal = None;
+    prepared
 }
 
 fn verify_resume_processes(
