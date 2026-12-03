@@ -15,7 +15,7 @@ use crate::{
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION,
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
-        WireTerminalEvent, is_cli_peer, older_client, read_frame_with_limit, validate_proof,
+        WireTerminalEvent, read_frame_with_limit, validate_proof,
     },
 };
 
@@ -24,6 +24,9 @@ use super::{
     delivery::DeliveryQueue,
     state::{ClientId, HostState, SharedHost, send_error, spawn_terminal},
 };
+
+pub(super) mod older_clients;
+use older_clients::{is_cli_peer, older_client};
 
 mod project_sessions;
 #[cfg(any(test, feature = "development"))]

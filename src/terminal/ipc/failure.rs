@@ -3,9 +3,9 @@
 use super::{ProtocolError, ProtocolErrorCode};
 use crate::account::remote::ListHeld;
 
-pub(super) const TYPED_REFUSALS: u16 = 231;
-pub(super) const ACCOUNT_SWITCH_SOURCE_CLOSED: u16 = 240;
-pub(super) const TERMINAL_HANDOFF_SOURCE_CLOSED: u16 = 245;
+pub const TYPED_REFUSALS: u16 = 231;
+pub const ACCOUNT_SWITCH_SOURCE_CLOSED: u16 = 240;
+pub const TERMINAL_HANDOFF_SOURCE_CLOSED: u16 = 245;
 const INPUT_WORKER_CLOSED: &str = "the terminal worker has closed";
 const OUTPUT_COMPLETED: &str = "terminal output has completed";
 const SHUTDOWN_COMMITTED: &str =

@@ -486,15 +486,15 @@ pub const TERMINAL_CLOSE_SOURCE_ABSENT: &str =
 /// peers, and live updates refuse its daemons as sources (they are not in
 /// `update::source::RELEASED_SOURCES`), so an install still on it needs a
 /// cold installation. Its CLI, which chats carried across an update keep
-/// running, is served as an [`OlderClient`]: the one wire difference, the
+/// running, is served by the daemon: the one wire difference, the
 /// device account `Restore` operation this release appended, is a request
 /// that CLI cannot send.
 pub const CANDIDATE_LINE_PROTOCOL: u16 = 128;
 
 mod failure;
 pub use failure::{Admission, FailureClass, RetryAdvice};
-mod older_clients;
-pub use older_clients::{
+mod peer_encoding;
+pub use peer_encoding::{
     ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
     CHOICES_ONLY, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS,
     NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS,
@@ -506,7 +506,14 @@ pub use older_clients::{
     before_send_queued_now, before_side_questions, decoding_before, decoding_from, encoding_before,
     encoding_for,
 };
-pub use older_clients::{OlderClient, is_cli_peer, older_client};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod wire_test_support {
+    pub use super::failure::{
+        ACCOUNT_SWITCH_SOURCE_CLOSED, TERMINAL_HANDOFF_SOURCE_CLOSED, TYPED_REFUSALS,
+    };
+    pub use super::peer_encoding::{NOT_ADMITTED_ERROR, STORE_BUSY_ERROR};
+}
 
 /// Postcard encodes an 80x24 grid in roughly 20 KiB and a typical single-row
 /// delta in a few hundred bytes, but a full repaint of a very large grid after
@@ -1327,7 +1334,7 @@ pub struct ServerEnvelopeRef<'envelope> {
 impl Serialize for ServerEnvelopeRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        older_clients::encoding_for(self.version, || {
+        peer_encoding::encoding_for(self.version, || {
             let mut envelope = serializer.serialize_struct("ServerEnvelopeRef", 4)?;
             envelope.serialize_field("version", &self.version)?;
             envelope.serialize_field("request_id", &self.request_id)?;
@@ -2021,25 +2028,25 @@ impl Serialize for ProtocolError {
         // the diagnostic and retryability without sending a new enum variant.
         let code = match self.code {
             ProtocolErrorCode::StoreBusy
-                if older_clients::encoding_before(older_clients::STORE_BUSY_ERROR) =>
+                if peer_encoding::encoding_before(peer_encoding::STORE_BUSY_ERROR) =>
             {
                 ProtocolErrorCode::Internal
             }
             // Which refusal it was is in the message; what an older client
             // loses is only the proof that nothing changed.
             ProtocolErrorCode::NotAdmitted
-                if older_clients::encoding_before(older_clients::NOT_ADMITTED_ERROR) =>
+                if peer_encoding::encoding_before(peer_encoding::NOT_ADMITTED_ERROR) =>
             {
                 ProtocolErrorCode::InvalidRequest
             }
-            code if older_clients::encoding_before(failure::TYPED_REFUSALS) => code.legacy_code(),
+            code if peer_encoding::encoding_before(failure::TYPED_REFUSALS) => code.legacy_code(),
             code @ ProtocolErrorCode::AccountSwitchSourceClosed
-                if older_clients::encoding_before(failure::ACCOUNT_SWITCH_SOURCE_CLOSED) =>
+                if peer_encoding::encoding_before(failure::ACCOUNT_SWITCH_SOURCE_CLOSED) =>
             {
                 code.legacy_code()
             }
             code @ ProtocolErrorCode::TerminalHandoffSourceClosed
-                if older_clients::encoding_before(failure::TERMINAL_HANDOFF_SOURCE_CLOSED) =>
+                if peer_encoding::encoding_before(failure::TERMINAL_HANDOFF_SOURCE_CLOSED) =>
             {
                 code.legacy_code()
             }
@@ -3479,35 +3486,6 @@ mod tests {
         // One out of order or repeating within itself.
         assert!(!page_follows(None, &page(&[2, 1]), true));
         assert!(!page_follows(None, &page(&[1, 1]), true));
-    }
-
-    #[test]
-    fn active_model_sidechannel_round_trips_without_changing_snapshot_encoding() {
-        let model = crate::chat::ActiveModel {
-            id: "claude-opus-5-5".into(),
-            label: "Opus 5.5".into(),
-            reasoning: Some("high".into()),
-            default_reasoning: None,
-            aliases: vec!["opusplan".into()],
-        };
-        let mut snapshot = crate::chat::Snapshot::default();
-        let before = postcard::to_allocvec(&snapshot).unwrap();
-        snapshot.active_model = Some(model.clone());
-        snapshot.active_model_revision = 3;
-        assert_eq!(postcard::to_allocvec(&snapshot).unwrap(), before);
-        let message = ServerMessage::ChatActiveModel {
-            chat_id: TerminalId::new(),
-            revision: 3,
-            model: Some(model),
-        };
-        let encoded = postcard::to_allocvec(&message).unwrap();
-        let decoded: ServerMessage = postcard::from_bytes(&encoded).unwrap();
-        assert_eq!(decoded, message);
-        assert!(
-            !older_client(CANDIDATE_LINE_PROTOCOL)
-                .unwrap()
-                .admits_message(&message)
-        );
     }
 
     #[test]

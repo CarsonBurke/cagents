@@ -14,9 +14,292 @@ use super::{
     wire_shape::{Container, Fields, Shape, Shapes},
     *,
 };
-use crate::terminal_ipc::{ClientEnvelope, ServerEnvelope};
+use crate::terminal_ipc::{
+    ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
+    CHOICES_ONLY, CONVERSATION_TAKING, ClientEnvelope, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS,
+    HISTORY_EXTENTS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS,
+    PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS, QUEUE_HOLDS, RESUMED_PANE_MOVES,
+    SEND_QUEUED_NOW, SIDE_QUESTIONS, ServerEnvelope, TERMINAL_LINEAGE_PROTOCOL,
+    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, decoding_from,
+    wire_test_support::{
+        ACCOUNT_SWITCH_SOURCE_CLOSED, NOT_ADMITTED_ERROR, STORE_BUSY_ERROR,
+        TERMINAL_HANDOFF_SOURCE_CLOSED, TYPED_REFUSALS,
+    },
+};
 
 const RECORD: &str = "CAGENTS_RECORD_WIRE_FORMAT";
+
+/// Fields a later protocol added to a struct, which a client from before it is
+/// sent without, as is a request to a daemon from before it: the struct's type
+/// name, the fields, and the protocol that added them. The wire format proofs
+/// accept exactly these.
+const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
+    (
+        "cagents::terminal::ipc::TerminalDescriptor",
+        &["lineage"],
+        TERMINAL_LINEAGE_PROTOCOL,
+    ),
+    (
+        "cagents::account::info::UsageReading",
+        &["resets", "plan_display_name", "rate_limit_tier"],
+        PLAN_AND_RESET_READINGS,
+    ),
+    ("cagents::chat::FileChange", &["lines"], PATCH_LINE_ORIGIN),
+    (
+        "cagents::chat::FileChangePatch",
+        &["lines"],
+        PATCH_LINE_ORIGIN,
+    ),
+    (
+        "cagents::workspace_model::ModelChannel",
+        &["checkout"],
+        CHANNEL_CHECKOUT,
+    ),
+    (
+        "cagents::chat::Usage",
+        &["compact_limit"],
+        USAGE_COMPACT_LIMIT,
+    ),
+    (
+        "cagents::chat::Launch",
+        &["draft_model"],
+        DRAFT_MODEL_IN_LAUNCH,
+    ),
+    ("cagents::chat::Snapshot", &["send_now"], SEND_QUEUED_NOW),
+    (
+        "cagents::chat::Snapshot",
+        &["reasoning_observed_at"],
+        ACP_REASONING_OBSERVATIONS,
+    ),
+    ("cagents::chat::Snapshot", &["history"], HISTORY_EXTENTS),
+    (
+        "cagents::chat::Capabilities",
+        &["send_queued_now"],
+        SEND_QUEUED_NOW,
+    ),
+    ("cagents::chat::Capabilities", &["queue_holds"], QUEUE_HOLDS),
+    (
+        "cagents::chat::Capabilities",
+        &["side_questions"],
+        SIDE_QUESTIONS,
+    ),
+    ("cagents::work::PullRequest", &["read"], PULL_REQUEST_READS),
+    ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
+    (
+        "cagents::workspace_model::WorkspaceModel",
+        &["project_order"],
+        PROJECT_ORDER,
+    ),
+    (
+        "cagents::workspace_model::delta::EditEffects",
+        &["project_order"],
+        PROJECT_ORDER,
+    ),
+    (
+        "cagents::workspace_model::delta::EditEffects",
+        &["chat_transfer_source"],
+        RESUMED_PANE_MOVES,
+    ),
+    (
+        "cagents::workspace_model::WorkspaceModel",
+        &["browser_agents"],
+        BROWSER_AGENTS,
+    ),
+    (
+        "cagents::workspace_model::delta::EditEffects",
+        &["browser_agents"],
+        BROWSER_AGENTS,
+    ),
+    (
+        "cagents::workspace_model::PaneMove",
+        &["opened"],
+        RESUMED_PANE_MOVES,
+    ),
+    (
+        "cagents::agent_execution::mailbox::Delivery",
+        &["taken"],
+        CONVERSATION_TAKING,
+    ),
+    (
+        "cagents::workspace_model::views::View",
+        &["chat_pane_successions"],
+        RESUMED_PANE_MOVES,
+    ),
+];
+
+/// Fields a later protocol added to a variant of a request's enum, which this
+/// daemon decodes an older client's request without: the enum's type name, the
+/// variant, its fields, and the protocol that added them. The connection reads
+/// such a client's requests in `decoding_from` scope, where each field's
+/// decoder reads nothing and takes its default. The wire format proof accepts
+/// exactly these.
+const REQUEST_FIELDS_DECODED_WITHOUT: &[(&str, &str, &[&str], u16)] = &[(
+    "cagents::workspace_model::ModelEdit",
+    "CreateChannel",
+    &["checkout"],
+    CHANNEL_CHECKOUT,
+)];
+
+/// Fields a later protocol added to a struct that this side reads a message
+/// from an update source, or a request from an older client, before it
+/// without: the struct's type name, the fields, and the protocol that added
+/// them. Each is decoded in `decoding_from` scope as that side encoded it,
+/// so the frozen lifecycle and older client proofs accept exactly these.
+const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
+    (
+        "cagents::terminal::ipc::TerminalDescriptor",
+        &["lineage"],
+        TERMINAL_LINEAGE_PROTOCOL,
+    ),
+    ("cagents::chat::FileChange", &["lines"], PATCH_LINE_ORIGIN),
+    (
+        "cagents::chat::FileChangePatch",
+        &["lines"],
+        PATCH_LINE_ORIGIN,
+    ),
+    (
+        "cagents::chat::Usage",
+        &["compact_limit"],
+        USAGE_COMPACT_LIMIT,
+    ),
+    (
+        "cagents::chat::Launch",
+        &["draft_model"],
+        DRAFT_MODEL_IN_LAUNCH,
+    ),
+    ("cagents::chat::Snapshot", &["send_now"], SEND_QUEUED_NOW),
+    (
+        "cagents::chat::Snapshot",
+        &["reasoning_observed_at"],
+        ACP_REASONING_OBSERVATIONS,
+    ),
+    ("cagents::chat::Snapshot", &["history"], HISTORY_EXTENTS),
+    (
+        "cagents::chat::Capabilities",
+        &["send_queued_now"],
+        SEND_QUEUED_NOW,
+    ),
+    ("cagents::chat::Capabilities", &["queue_holds"], QUEUE_HOLDS),
+    (
+        "cagents::chat::Capabilities",
+        &["side_questions"],
+        SIDE_QUESTIONS,
+    ),
+    ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
+];
+
+/// Variants a later protocol appended that a client from before it is sent as
+/// a variant it knows: the enum's type name, the variant, and the protocol that
+/// added it. The wire format proof accepts exactly these.
+const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
+    ("cagents::chat::ToolStatus", "Waiting", WAITING_TOOL_STATUS),
+    ("cagents::chat::ToolStatus", "Ended", ENDED_TOOL_STATUS),
+    ("cagents::agent::ActivityState", "Approval", WAIT_KINDS),
+    ("cagents::agent::ActivityState", "Question", WAIT_KINDS),
+    ("cagents::chat::RequestKind", "Plan", PLAN_REQUESTS),
+    ("cagents::agent::ActivityState", "Plan", PLAN_WAITS),
+    ("cagents::notifications::RequestType", "Plan", PLAN_WAITS),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "store_busy",
+        STORE_BUSY_ERROR,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "not_admitted",
+        NOT_ADMITTED_ERROR,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "daemon_busy",
+        TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "account_registry_busy",
+        TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "account_lifecycle_busy",
+        TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "startup_recovery_held",
+        TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "update_restart_stopped",
+        TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "unproven_chat_owner",
+        TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "terminal_input_worker_closed",
+        TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "terminal_output_completed",
+        TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "terminal_close_source_conflict",
+        TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "terminal_close_source_absent",
+        TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "daemon_shutdown_committed",
+        TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "account_switch_source_closed",
+        ACCOUNT_SWITCH_SOURCE_CLOSED,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "terminal_handoff_source_closed",
+        TERMINAL_HANDOFF_SOURCE_CLOSED,
+    ),
+];
+
+/// Variants a later protocol appended that a client from before it is never
+/// sent: the enum's type name, the variant, and the protocol that added it.
+/// An optional value naming one reaches the client as absent (see
+/// `crate::agent::absent_where_unknown`), such as a terminal's agent activity;
+/// a reply naming one anywhere else is refused and a notification withheld,
+/// since nothing the client knows could stand for it. The wire format proof
+/// accepts exactly these.
+///
+/// An update source is never sent one either: the update sends a source back
+/// only the conversations and terminals that source listed, which name
+/// providers it knows.
+const WITHHELD_VARIANTS: &[(&str, &str, u16)] = &[
+    (
+        "cagents::agent::Provider",
+        "Antigravity",
+        ANTIGRAVITY_AND_MUSE,
+    ),
+    ("cagents::agent::Provider", "Muse", ANTIGRAVITY_AND_MUSE),
+    (
+        "cagents::notifications::Kind",
+        "NotResumed",
+        NOT_RESUMED_NOTICES,
+    ),
+];
 
 /// By full name, because other enums are also called `Response`.
 const WORK_RESPONSE: &str = "cagents::work::Response";
@@ -185,7 +468,7 @@ fn workspace_delta_requests_and_receipts_round_trip_as_framed_messages() {
 
 fn fixture(protocol: u16) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/wire-formats")
+        .join("../../tests/fixtures/wire-formats")
         .join(format!("{protocol}.json"))
 }
 

@@ -942,7 +942,7 @@ impl<'de> de::Deserializer<'de> for Trace<'_> {
     }
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
