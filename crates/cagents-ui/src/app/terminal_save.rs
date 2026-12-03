@@ -688,6 +688,37 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_save_result_keeps_its_notice_and_the_replacement_registry() {
+        use crate::app::workspace_model_sync::ModelUpdate;
+
+        let (mut app, card, terminal, _directory) = fixture();
+        let (operation, proof) = retry(&mut app, card, terminal);
+        let saved_on_old_registry = saved_model(&app, card);
+        let mut replacement = app.workspace_model.clone();
+        replacement.identity = uuid::Uuid::new_v4();
+        let identity = replacement.identity;
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                model: replacement,
+                closed: vec![],
+            }),
+        );
+        assert_eq!(app.terminal_save.entries[&card].retry, Some(operation));
+
+        drop(app.update(Message::TerminalSave(Action::Finished {
+            card,
+            terminal,
+            proof,
+            operation,
+            result: Ok(Box::new(saved_on_old_registry)),
+        })));
+        assert_eq!(app.workspace_model.identity, identity);
+        assert!(app.notice_stands(NoticeKey::TerminalSave(card, terminal)));
+        assert_eq!(app.terminal_save.entries[&card].retry, None);
+        assert!(app.pending_terminal_reservation(card).is_some());
+    }
+
+    #[test]
     fn successful_retry_restores_keyboard_focus_in_both_completion_orders() {
         for watcher_first in [false, true] {
             let (mut app, card, terminal, _directory) = fixture();

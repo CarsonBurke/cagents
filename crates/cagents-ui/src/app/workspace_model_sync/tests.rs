@@ -3705,6 +3705,57 @@ fn delayed_observer_edge_cannot_mutate_a_replacement_registry() {
 }
 
 #[test]
+fn a_read_can_refresh_only_the_registry_joined_by_the_observer() {
+    let (mut app, _, repository) = app_with_project();
+    let channel = ChannelId::new();
+    let original = registry(vec![shared(channel, &repository, "Original", 0)]);
+    let (task, changed) =
+        app.apply_workspace_model_update_effect(ModelUpdate::Read(original.clone()));
+    drop(task);
+    assert!(!changed);
+    assert_eq!(app.workspace_model.identity, NO_REGISTRY);
+
+    drop(app.apply_workspace_model_update(connected(original.clone())));
+    let mut replacement = registry(vec![shared(channel, &repository, "Replacement", 0)]);
+    replacement.sequence = 8;
+    drop(app.apply_workspace_model_update(connected(replacement.clone())));
+
+    let mut delayed = original;
+    delayed.sequence = 900;
+    delayed.closed_projects.push(repository);
+    let (task, changed) = app.apply_workspace_model_update_effect(ModelUpdate::Read(delayed));
+    drop(task);
+    assert!(!changed);
+    assert_eq!(app.workspace_model.identity, replacement.identity);
+    assert_eq!(
+        app.durable.workspace_model_identity,
+        Some(replacement.identity)
+    );
+    assert_eq!(app.shared_views.snapshot_sequence, 8);
+    assert_eq!(
+        app.workspace_model.channel(channel).unwrap().title,
+        "Replacement"
+    );
+
+    let (task, changed) =
+        app.apply_workspace_model_update_effect(ModelUpdate::Read(replacement.clone()));
+    drop(task);
+    assert!(
+        changed,
+        "an equal refresh can settle optimistic local state"
+    );
+
+    replacement.sequence = 9;
+    replacement.channels[0].title = "Same registry refresh".into();
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(replacement)));
+    assert_eq!(app.shared_views.snapshot_sequence, 9);
+    assert_eq!(
+        app.workspace_model.channel(channel).unwrap().title,
+        "Same registry refresh"
+    );
+}
+
+#[test]
 fn headless_execution_adopts_exact_target_without_stealing_focus_or_resurrecting_tombstones() {
     use crate::agent::Provider;
     use crate::agent_execution::{Agent, HostedSession, Origin, Spec, Surface, Target};
