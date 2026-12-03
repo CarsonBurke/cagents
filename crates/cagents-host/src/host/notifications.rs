@@ -4967,6 +4967,43 @@ mod tests {
         assert!(orphaned.recv().is_err());
     }
 
+    #[tokio::test]
+    async fn a_pending_desktop_notification_test_does_not_hold_daemon_admission() {
+        use crate::terminal_ipc::{ClientRequest, ServerResponse};
+
+        let host = crate::host::service::test_host();
+        let (shared, mut wake) = shared();
+        let gate = {
+            let mut state = host.lock().unwrap();
+            state.register_client(1);
+            state.notifications = Some(Handle(Arc::clone(&shared)));
+            Arc::clone(&state.control_gate)
+        };
+        let requester = thread::spawn(move || {
+            crate::host::client::process_request(&host, 1, ClientRequest::SendTestNotification)
+                .map(|(response, _, _)| response)
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), wake.recv())
+            .await
+            .expect("the test notification was not queued")
+            .expect("the notification broker stopped");
+        let pending = take_pending(&shared);
+        assert_eq!(pending.tests.len(), 1);
+        let exclusive = gate
+            .exclusive_until(Instant::now() + Duration::from_secs(2))
+            .is_some();
+        answer_tests(&pending.tests, &TestOutcome::Sent);
+
+        assert!(matches!(
+            requester.join().unwrap(),
+            Ok(ServerResponse::NotificationTest {
+                outcome: TestOutcome::Sent
+            })
+        ));
+        assert!(exclusive, "a notification reply held daemon admission");
+    }
+
     #[test]
     fn portal_retry_wakes_without_another_ui_or_agent_event() {
         tokio::runtime::Builder::new_current_thread()
