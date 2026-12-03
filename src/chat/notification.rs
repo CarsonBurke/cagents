@@ -1,8 +1,8 @@
 //! A bounded live-turn excerpt, independent of transcript paging.
 #[cfg(feature = "host")]
-use super::{DeliveryKind, Event, ItemContent, Phase, Role, Snapshot, ToolStatus};
+use super::{DeliveryKind, Event, ItemContent, Phase, Role, ToolStatus};
 #[cfg(feature = "host")]
-use crate::notifications::{Content, Kind, RequestType, presentation};
+use crate::notifications::{Kind, presentation};
 
 #[cfg(feature = "host")]
 const RETAINED_BYTES: usize = 8192;
@@ -152,26 +152,27 @@ impl Preview {
         }
     }
 
-    /// Renders the recent response for the outcome of a decoded turn.
-    pub fn outcome_content(
-        &self,
-        provider_title: Option<&str>,
-        error: Option<&str>,
-        kind: Kind,
-    ) -> Content {
-        Content {
-            conversation: self.conversation(provider_title),
-            preview: response_preview(self, error, kind),
-            request: None,
-        }
-    }
-
-    fn conversation(&self, provider_title: Option<&str>) -> String {
+    /// The provider's title or the latest live prompt's safe label.
+    pub fn conversation(&self, provider_title: Option<&str>) -> String {
         let title = presentation::title(provider_title.unwrap_or_default());
         if title.is_empty() {
             self.topic.clone()
         } else {
             title
+        }
+    }
+
+    /// Bounded response text for a live outcome.
+    pub fn response(&self, error: Option<&str>, kind: Kind) -> String {
+        if matches!(kind, Kind::Failed | Kind::Interrupted) {
+            presentation::preview(error.unwrap_or_default())
+        } else {
+            let text = presentation::preview(&self.text);
+            presentation::plain_preview(if text.is_empty() {
+                &self.fallback
+            } else {
+                &text
+            })
         }
     }
 }
@@ -202,472 +203,24 @@ fn bounded(text: &str, bytes: usize) -> String {
     text[..end].to_owned()
 }
 
-#[cfg(feature = "host")]
-fn response_preview(preview: &Preview, error: Option<&str>, kind: Kind) -> String {
-    if matches!(kind, Kind::Failed | Kind::Interrupted) {
-        presentation::preview(error.unwrap_or_default())
-    } else {
-        let text = presentation::preview(&preview.text);
-        presentation::plain_preview(if text.is_empty() {
-            &preview.fallback
-        } else {
-            &text
-        })
-    }
-}
-
-/// Public prompts are provider-neutral here: Claude puts its question in the
-/// field label and Codex puts it in the description. Retain both, without
-/// copying field defaults or answers, under the same bounded Markdown scan.
-#[cfg(feature = "host")]
-fn public_question_preview(request: &super::Request) -> Option<String> {
-    if request.kind != super::RequestKind::Question {
-        return None;
-    }
-    // Some providers put the question in the request message and repeat its
-    // heading as the field label (OMP); those fields contain input help, not
-    // a replacement for that message. Keep the existing meaningful message
-    // first in that shape. Claude/Codex have distinct public question labels.
-    let message_first = request
-        .fields
-        .iter()
-        .filter(|field| !field.secret)
-        .all(|field| field.label.is_empty() || field.label == request.title);
-    let mut text = if message_first {
-        bounded(&request.description, RETAINED_BYTES)
-    } else {
-        String::new()
-    };
-    for field in request.fields.iter().filter(|field| !field.secret) {
-        for part in [field.label.as_str(), field.description.as_str()] {
-            if part.is_empty() || text.len() == RETAINED_BYTES {
-                continue;
-            }
-            if !text.is_empty() {
-                let separator = bounded(" · ", RETAINED_BYTES - text.len());
-                text.push_str(&separator);
-            }
-            text.push_str(&bounded(part, RETAINED_BYTES - text.len()));
-        }
-        if text.len() == RETAINED_BYTES {
-            break;
-        }
-    }
-    let preview = presentation::preview(&text);
-    (!preview.is_empty()).then_some(preview)
-}
-
-#[cfg(feature = "host")]
-impl Snapshot {
-    /// Stream the actionable request metadata into a fixed-size fingerprint.
-    /// Do not truncate identity, clone its payload, or include secret answers
-    /// and unrelated streaming/output changes while waiting.
-    pub fn waiting_fingerprint(&self) -> Option<String> {
-        use sha2::{Digest, Sha256};
-        let request = self.requests.first()?;
-        let mut digest = Sha256::new();
-        for text in [
-            request.id.as_str(),
-            request.title.as_str(),
-            request.description.as_str(),
-        ] {
-            digest.update(text.len().to_le_bytes());
-            digest.update(text.as_bytes());
-        }
-        digest.update([match request.kind {
-            super::RequestKind::Approval => 0,
-            super::RequestKind::Question => 1,
-            super::RequestKind::Consent => 2,
-            super::RequestKind::Plan => 3,
-        }]);
-        // A provider can replace a question or its options under the same RPC ID.
-        // This fingerprint is internal, never a preview or serialized evidence;
-        // secret prompt changes still need fresh attention. Answer/default
-        // values never define a new notice or enter this digest.
-        for field in &request.fields {
-            digest.update([0]);
-            for text in [
-                field.id.as_str(),
-                field.label.as_str(),
-                field.description.as_str(),
-            ] {
-                digest.update(text.len().to_le_bytes());
-                digest.update(text.as_bytes());
-            }
-            digest.update([u8::from(field.multiple), u8::from(field.secret)]);
-            digest.update(field.choices.len().to_le_bytes());
-            for choice in &field.choices {
-                for text in [
-                    choice.id.as_str(),
-                    choice.label.as_str(),
-                    choice.description.as_str(),
-                ] {
-                    digest.update(text.len().to_le_bytes());
-                    digest.update(text.as_bytes());
-                }
-            }
-        }
-        Some(format!("{:x}", digest.finalize()))
-    }
-
-    pub fn notification_content(&self, kind: Kind) -> Content {
-        let mut content = Content {
-            conversation: self
-                .notification_preview
-                .conversation(self.title.as_deref()),
-            preview: String::new(),
-            request: None,
-        };
-        if kind == Kind::Waiting
-            && let Some(request) = self.requests.first()
-        {
-            content.request = Some(match request.kind {
-                super::RequestKind::Approval => RequestType::Approval,
-                super::RequestKind::Plan => RequestType::Plan,
-                super::RequestKind::Question => RequestType::Question,
-                super::RequestKind::Consent => RequestType::Consent,
-            });
-            // Public question prompts are useful; field initial/answer
-            // values and all secret fields stay out of the excerpt.
-            content.preview = public_question_preview(request)
-                .unwrap_or_else(|| presentation::preview(&request.description));
-            if content.preview.is_empty() {
-                content.preview = presentation::preview(&request.title);
-            }
-        }
-        if content.preview.is_empty() {
-            content.preview =
-                response_preview(&self.notification_preview, self.error.as_deref(), kind);
-        }
-        content.preview = presentation::plain_preview(&content.preview);
-        content
-    }
-}
-
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-
-    /// A plan's notice says a plan waits for review, and shows where it starts.
-    #[test]
-    fn a_plan_notice_names_the_plan() {
-        use crate::chat::{Request, RequestKind};
-        let snapshot = Snapshot {
-            requests: vec![Request {
-                kind: RequestKind::Plan,
-                id: "plan".into(),
-                title: "Claude proposed a plan".into(),
-                description: "# Retry failed uploads\n\nThe worker gives up.".into(),
-                fields: vec![],
-                actions: vec![],
-            }],
-            ..Default::default()
-        };
-        let content = snapshot.notification_content(Kind::Waiting);
-        assert_eq!(content.request, Some(RequestType::Plan));
-        assert!(
-            content.preview.starts_with("Retry failed uploads"),
-            "{}",
-            content.preview
-        );
-    }
-
-    #[test]
-    fn notification_question_context_uses_public_metadata_without_answer_values() {
-        use crate::chat::{Choice, Field, Request, RequestKind};
-        let mut snapshot = Snapshot {
-            requests: vec![Request {
-                kind: RequestKind::Question,
-                id: "question".into(),
-                title: "Provider questions".into(),
-                description: "Provider is waiting for your answers.".into(),
-                fields: vec![
-                    Field {
-                        id: "public".into(),
-                        label: "Which `config_file.rs` strategy?".into(),
-                        description: "Migration".into(),
-                        choices: vec![Choice {
-                            id: "keep".into(),
-                            label: "Keep".into(),
-                            description: "Keep existing".into(),
-                        }],
-                        multiple: false,
-                        secret: false,
-                        initial: "PRIVATE_ANSWER".into(),
-                        choices_only: false,
-                    },
-                    Field {
-                        id: "secret".into(),
-                        label: "PRIVATE_LABEL".into(),
-                        description: "PRIVATE_DESCRIPTION".into(),
-                        choices: vec![],
-                        multiple: false,
-                        secret: true,
-                        initial: "PRIVATE_SECRET".into(),
-                        choices_only: false,
-                    },
-                ],
-                actions: vec![],
-            }],
-            ..Default::default()
-        };
-        let content = snapshot.notification_content(Kind::Waiting);
-        assert!(content.preview.contains("Which config_file.rs strategy?"));
-        assert!(!content.preview.contains("PRIVATE"));
-        let original = snapshot.waiting_fingerprint();
-        snapshot.requests[0].fields[0].initial = "EDITED_ANSWER".into();
-        snapshot.requests[0].fields[1].initial = "EDITED_SECRET".into();
-        assert_eq!(snapshot.waiting_fingerprint(), original);
-        snapshot.requests[0].fields[1].label = "EDITED_SECRET_LABEL".into();
-        let changed_secret_prompt = snapshot.waiting_fingerprint();
-        assert_ne!(changed_secret_prompt, original);
-        assert!(
-            !snapshot
-                .notification_content(Kind::Waiting)
-                .preview
-                .contains("SECRET_LABEL")
-        );
-        snapshot.requests[0].fields[0].choices[0].label = "Keep revised option".into();
-        assert_ne!(snapshot.waiting_fingerprint(), changed_secret_prompt);
-        snapshot.requests[0].fields[0].label = "λ".repeat(RETAINED_BYTES * 2);
-        let content = snapshot.notification_content(Kind::Waiting);
-        assert!(content.preview.chars().count() <= 240);
-        assert!(!content.preview.chars().any(char::is_control));
-    }
-
-    #[test]
-    fn notification_topic_fallback_is_bounded_and_fenced_to_live_messages() {
-        let mut state = Snapshot::default();
-        let message = |text: &str| {
-            Event::Item(super::super::Item {
-                id: "current-user".into(),
-                role: Role::User,
-                at: None,
-                started_at: None,
-                content: ItemContent::Text {
-                    text: text.into(),
-                    thinking: false,
-                    phase: Phase::Final,
-                },
-            })
-        };
-        Arc::make_mut(&mut state.notification_preview).observe(&message("Repair `config_file.rs`"));
-        assert_eq!(
-            state.notification_content(Kind::Waiting).conversation,
-            "Repair config_file.rs"
-        );
-        state.title = Some("Provider conversation name".into());
-        assert_eq!(
-            state.notification_content(Kind::Succeeded).conversation,
-            "Provider conversation name"
-        );
-        state.title = None;
-        Arc::make_mut(&mut state.notification_preview).observe(&Event::TurnStarted);
-        assert_eq!(
-            state.notification_content(Kind::Waiting).conversation,
-            "Repair config_file.rs"
-        );
-        Arc::make_mut(&mut state.notification_preview).observe(&message("Review the next change"));
-        assert_eq!(
-            state.notification_content(Kind::Waiting).conversation,
-            "Review the next change"
-        );
-        Arc::make_mut(&mut state.notification_preview).observe(&message(&"🦀".repeat(100_000)));
-        assert!(
-            state
-                .notification_content(Kind::Succeeded)
-                .conversation
-                .chars()
-                .count()
-                <= presentation::TITLE_LIMIT
-        );
-        Arc::make_mut(&mut state.notification_preview).observe(&Event::Reset {
-            reason: "Fixture new conversation".into(),
-        });
-        assert!(
-            state
-                .notification_content(Kind::Succeeded)
-                .conversation
-                .is_empty()
-        );
-    }
-
-    /// A turn that cagents or another agent began is never named by the
-    /// words it sent: the person did not write them. Cagents carrying on
-    /// after an update goes on with the person's task, or says it carried
-    /// on when nothing named one; a message is named by who sent it.
-    #[test]
-    fn notification_topic_never_quotes_a_prompt_the_person_did_not_send() {
-        let user = |content: ItemContent| {
-            Event::Item(super::super::Item {
-                id: "current-user".into(),
-                role: Role::User,
-                at: None,
-                started_at: None,
-                content,
-            })
-        };
-        let text = |text: &str| ItemContent::Text {
-            text: text.into(),
-            thinking: false,
-            phase: Phase::Final,
-        };
-        let topic = |preview: &Preview| {
-            Snapshot {
-                notification_preview: Arc::new(preview.clone()),
-                ..Snapshot::default()
-            }
-            .notification_content(Kind::Succeeded)
-            .conversation
-        };
-        let carry_on = user(text(super::super::CONTINUE_AFTER_UPDATE));
-
-        let mut preview = Preview::default();
-        preview.observe(&carry_on);
-        assert_eq!(topic(&preview), super::super::CONTINUED_AFTER_UPDATE_NOTICE);
-
-        let mut preview = Preview::default();
-        preview.observe(&user(text("Tidy the settings loader")));
-        preview.observe(&Event::TurnStarted);
-        preview.observe(&carry_on);
-        assert_eq!(topic(&preview), "Tidy the settings loader");
-
-        preview.observe(&user(ItemContent::Delivery {
-            kind: super::super::DeliveryKind::Message,
-            from: "tester".into(),
-            sender: "4f2a9c1e".into(),
-            summary: "Suite passes".into(),
-            body: "All 40 tests pass on the branch.".into(),
-        }));
-        assert_eq!(topic(&preview), "Message from tester: Suite passes");
-
-        // A provider's own preview holds a prompt shaped as a sealed frame
-        // until the runtime, which holds the seal, opens it.
-        let framed = "[cagents message · seal 00] All 40 tests pass";
-        let mut preview = Preview::default();
-        preview.observe(&user(text(framed)));
-        // Claude records the prompt before its turn starts.
-        preview.observe(&Event::TurnStarted);
-        let mut forged = preview.clone();
-        forged.open_frames(|_| {});
-        assert_eq!(
-            topic(&forged),
-            topic(&preview),
-            "not a frame the seal opens"
-        );
-        preview.open_frames(|item| {
-            item.content = ItemContent::Delivery {
-                kind: super::super::DeliveryKind::Message,
-                from: "tester".into(),
-                sender: "4f2a9c1e".into(),
-                summary: String::new(),
-                body: "All 40 tests pass".into(),
-            }
-        });
-        assert_eq!(topic(&preview), "Message from tester");
-        preview.open_frames(|_| unreachable!("opened once"));
-    }
-
-    #[test]
-    fn live_preview_survives_history_paging_and_turn_reset_clears_it() {
-        let mut state = Snapshot::default();
-        Arc::make_mut(&mut state.notification_preview).observe(&Event::TurnStarted);
-        Arc::make_mut(&mut state.notification_preview).observe(&Event::Item(super::super::Item {
-            id: "answer".into(),
-            role: Role::Assistant,
-            at: None,
-            started_at: None,
-            content: ItemContent::Text {
-                text: "**Done.**\n```sh\nsecret tool output\n```\nAll tests passed.".into(),
-                thinking: false,
-                phase: Phase::Final,
-            },
-        }));
-        state.items = vec![Arc::new(super::super::Item {
-            id: "old".into(),
-            role: Role::Assistant,
-            at: None,
-            started_at: None,
-            content: ItemContent::Text {
-                text: "Old response must not notify".into(),
-                thinking: false,
-                phase: Phase::Final,
-            },
-        })];
-        assert_eq!(
-            state.notification_content(Kind::Succeeded).preview,
-            "Done. All tests passed."
-        );
-        Arc::make_mut(&mut state.notification_preview).observe(&Event::TurnStarted);
-        assert!(
-            state
-                .notification_content(Kind::Succeeded)
-                .preview
-                .is_empty()
-        );
-    }
 
     #[test]
     fn streaming_preview_is_bounded_before_retention() {
-        let mut state = Snapshot::default();
+        let mut preview = Preview::default();
         for _ in 0..100 {
-            Arc::make_mut(&mut state.notification_preview).observe(&Event::TextDelta {
+            preview.observe(&Event::TextDelta {
                 id: "answer".into(),
                 role: Role::Assistant,
                 thinking: false,
                 delta: "🦀".repeat(10000),
             });
         }
-        assert!(state.notification_preview.text.len() <= RETAINED_BYTES);
+        assert!(preview.text.len() <= RETAINED_BYTES);
         assert!(
-            state
-                .notification_content(Kind::Succeeded)
-                .preview
-                .chars()
-                .count()
-                <= presentation::PREVIEW_LIMIT
+            preview.response(None, Kind::Succeeded).chars().count() <= presentation::PREVIEW_LIMIT
         );
-    }
-
-    #[test]
-    fn producer_to_desktop_preserves_plain_identifiers_and_code_punctuation() {
-        for (raw, expected) in [
-            (
-                "Updated `notification_preview`.",
-                "Updated notification_preview.",
-            ),
-            (
-                "Updated config_file.rs and calculated 2 * 3.",
-                "Updated config_file.rs and calculated 2 * 3.",
-            ),
-            ("```rust\nlet x = *ptr;\n```", "let x = *ptr;"),
-        ] {
-            let mut state = Snapshot::default();
-            Arc::make_mut(&mut state.notification_preview).observe(&Event::Item(
-                super::super::Item {
-                    id: "answer".into(),
-                    role: Role::Assistant,
-                    at: None,
-                    started_at: None,
-                    content: ItemContent::Text {
-                        text: raw.into(),
-                        thinking: false,
-                        phase: Phase::Final,
-                    },
-                },
-            ));
-            let mut event = crate::notifications::Event::session(
-                crate::model::TerminalId::new(),
-                crate::agent::Provider::Codex,
-                "/repo".into(),
-                crate::notifications::Evidence {
-                    key: "turn".into(),
-                    kind: Kind::Succeeded,
-                },
-            );
-            event.content = Some(state.notification_content(Kind::Succeeded));
-            assert!(presentation::message(&event, true).body.ends_with(expected));
-        }
     }
 }

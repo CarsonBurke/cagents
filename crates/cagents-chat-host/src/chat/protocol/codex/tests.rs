@@ -1438,9 +1438,11 @@ fn notification_exact_early_ack_restores_streamed_context_without_reappending_de
     assert_eq!(callbacks[0].1.conversation, "Review B migration");
     assert_eq!(callbacks[0].1.preview, "Exact streamed B response.");
     assert_eq!(
-        state
-            .notification_content(crate::notifications::Kind::Succeeded)
-            .preview,
+        crate::chat::notification::notification_content(
+            &state,
+            crate::notifications::Kind::Succeeded,
+        )
+        .preview,
         "Exact streamed B response."
     );
 }
@@ -1480,9 +1482,11 @@ fn notification_observed_start_transfers_early_context_before_live_deltas_and_ac
     assert_eq!(callbacks[0].1.conversation, "Review B migration");
     assert_eq!(callbacks[0].1.preview, "First part. Second part.");
     assert_eq!(
-        state
-            .notification_content(crate::notifications::Kind::Succeeded)
-            .preview,
+        crate::chat::notification::notification_content(
+            &state,
+            crate::notifications::Kind::Succeeded,
+        )
+        .preview,
         "First part. Second part."
     );
 }
