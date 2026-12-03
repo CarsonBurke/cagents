@@ -878,6 +878,34 @@ pub fn context_menu_lazy<'a, Message: Clone + 'static>(
     .into()
 }
 
+thread_local! {
+    /// Whether the last press a [`notes_input`] surface saw was the
+    /// pointer's or a finger's rather than a key's.
+    static POINTER_PRESSED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `content`, noting whether the reader's last press there was a key or the
+/// pointer, for [`pointer_pressed_last`]. A popover's surface notes the
+/// press that closes it, so that only a reader on the keyboard is handed
+/// back to its opener.
+pub fn notes_input<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::NotesInput,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Whether the last press a [`notes_input`] surface saw was the pointer's
+/// or a finger's, rather than a key's.
+pub fn pointer_pressed_last() -> bool {
+    POINTER_PRESSED_LAST.get()
+}
+
 /// Keeps every key from the layers beneath a transient surface that the
 /// application's keyboard subscription drives, so a key that steers or
 /// dismisses it is not also typed into the pane it covers.
@@ -2565,6 +2593,7 @@ enum Kind {
     KeyboardModal,
     UnclaimedKey,
     FocusScope,
+    NotesInput,
 }
 
 struct Effect<'a, Message> {
@@ -2685,6 +2714,7 @@ struct KeyboardModalTag;
 struct FocusScopeTag;
 struct ContextMenuTag;
 struct RevealWidthTag;
+struct NotesInputTag;
 
 fn effect_layout(kind: Kind, layout: Layout<'_>) -> Layout<'_> {
     if matches!(kind, Kind::RevealWidth { .. }) {
@@ -3024,6 +3054,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::FocusScope => tree::Tag::of::<FocusScopeTag>(),
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
             Kind::RevealWidth { .. } => tree::Tag::of::<RevealWidthTag>(),
+            Kind::NotesInput => tree::Tag::of::<NotesInputTag>(),
         }
     }
     fn state(&self) -> tree::State {
@@ -3124,6 +3155,20 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if matches!(self.kind, Kind::NotesInput) {
+            // Wherever the press lands: one outside still means the reader
+            // has the pointer in hand.
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. }) => {
+                    POINTER_PRESSED_LAST.set(true);
+                }
+                Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. }) => {
+                    POINTER_PRESSED_LAST.set(false);
+                }
+                _ => {}
+            }
+        }
         if matches!(self.kind, Kind::A11yTarget)
             && let Event::A11y(id, request) = event
         {
@@ -3417,7 +3462,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.capture_event();
             return;
         }
-        if matches!(self.kind, Kind::TabHistory(_) | Kind::A11yTarget) {
+        if matches!(
+            self.kind,
+            Kind::TabHistory(_) | Kind::A11yTarget | Kind::NotesInput
+        ) {
             return;
         }
         if matches!(self.kind, Kind::ContextMenu) {

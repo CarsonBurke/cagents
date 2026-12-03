@@ -247,8 +247,11 @@ impl Action {
 #[derive(Debug, Clone)]
 pub enum Effect {
     Refresh(uuid::Uuid),
-    /// Return the keyboard to this control.
+    /// Put the keyboard on this control.
     Focus(widget::Id),
+    /// Hand the keyboard back to this control, which opened a popover just
+    /// dismissed, as [`crate::ui_controls::return_focus`] does.
+    ReturnFocus(widget::Id),
     Pin {
         ticket: PinTicket,
         project: PathBuf,
@@ -485,7 +488,7 @@ impl State {
                 } else {
                     return None;
                 }
-                Some(Effect::Focus(opener))
+                Some(Effect::ReturnFocus(opener))
             }
             Action::Scope(scope) => {
                 if let Some(repository) = &scope
@@ -4126,7 +4129,7 @@ mod tests {
         let dismissed = |state: &mut State, opener: widget::Id| {
             assert!(matches!(
                 state.update(Action::Dismiss(opener.clone())),
-                Some(Effect::Focus(to)) if to == opener
+                Some(Effect::ReturnFocus(to)) if to == opener
             ));
             assert!(!state.scope_menu && !state.problems_open && state.menu.is_none());
             assert!(

@@ -17,7 +17,10 @@ impl Cagents {
             return Task::none();
         };
         match effect {
-            Effect::Focus(opener) => {
+            Effect::Focus(control) => {
+                iced::widget::operation::focus(control).map(cosmic::Action::App)
+            }
+            Effect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
             Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
