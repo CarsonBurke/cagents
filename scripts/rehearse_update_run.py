@@ -1270,7 +1270,9 @@ class Rehearsal:
         if not focused_card_in_channel(self.root,'second',original['card'],original['channel']):
             raise RuntimeError('native Claude pane selection changed during handoff')
         prompt = f'Workspace {label} prompt {uuid.uuid4().hex}'
-        reply = f'Workspace {label} Claude response'
+        # A single short word fits within a tile in the split pane. Longer
+        # replies can leave interleaved fragments in the merged OCR runs.
+        reply = {'locked':'Juniper','unlocked':'Magnolia'}[label]
         with atomic_fixture_write('CLAUDE_CONFIG_DIR',self.root/'home/.claude/fixture-reply.md') as stream:
             stream.write(reply+'\n')
         deadline = time.monotonic()+12
@@ -1296,9 +1298,7 @@ class Rehearsal:
             if observation is None:
                 continue
             text = ' '.join(run.get('text','') for run in observation['runs'])
-            # The opening word can straddle two OCR tiles in the split pane.
-            # The rest identifies this fixture reply apart from shell output.
-            if len(starts)==1 and visible_phrase(text,f'{label} Claude response'):
+            if len(starts)==1 and visible_phrase(text,reply):
                 self.save_observed_shot(f'{label}-chat',observation)
                 return starts[0]
         observation = self.observe_window(window)
