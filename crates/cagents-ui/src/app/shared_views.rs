@@ -3763,6 +3763,9 @@ impl Cagents {
         if !self.shared_views.reopening_chats.contains(&card)
             || !self.chat_awaiting_admission(card)
             || self.chat_start_pending(card)
+            || self.holds_reopen(card)
+            || self.chat_retry_blocked(card)
+            || self.deleting_card_reason(card).is_some()
         {
             return None;
         }

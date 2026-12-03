@@ -9469,9 +9469,6 @@ impl Cagents {
     }
 
     fn retry_card(&mut self, card: CardId) -> Task<Message> {
-        if let Some((source, scope, proof)) = self.reopening_chat_retry(card) {
-            return self.attach_reopening_chat(card, source.clone(), scope.clone(), proof.clone());
-        }
         self.retry_card_as(card, None)
     }
 
@@ -9501,6 +9498,11 @@ impl Cagents {
             || self.shared_views.quarantined.contains(&card)
         {
             return Task::none();
+        }
+        if chat_intent.is_none()
+            && let Some((source, scope, proof)) = self.reopening_chat_retry(card)
+        {
+            return self.attach_reopening_chat(card, source.clone(), scope.clone(), proof.clone());
         }
         // Nothing has started in a pane whose reopen failed: it asks the
         // service to prepare its conversation again.
