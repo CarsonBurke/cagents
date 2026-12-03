@@ -767,8 +767,9 @@ fn remote_command(transport: &Transport) -> String {
     };
     // This session has no private control socket to report a successful login.
     // Send a receipt before executable lookup, leaving stdout for frames.
+    // Some /bin/sh implementations do not accept options on exec.
     let script = format!(
-        "printf '\\n%s\\n' {} >&2; exec -- \"$@\"",
+        "printf '\\n%s\\n' {} >&2; case \"$1\" in -*) command -- \"$@\" ;; *) exec \"$@\" ;; esac",
         quote(BRIDGE_LOGIN_MARKER)
     );
     let command = remote_cli_command(&transport.device.executable, arguments);
