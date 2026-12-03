@@ -125,6 +125,16 @@ fn logical_extent(width: u32, height: u32, scale_factor: f32) -> (i32, i32) {
     (logical(width), logical(height))
 }
 
+/// Where a navigation was initiated when there is no live source document.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitialCookieSite {
+    /// The person chose the address in the app's own UI.
+    Destination,
+    /// The address came from a page or from history without a cookie context.
+    #[default]
+    Opaque,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrowserRestoreState {
     pub url: Url,
@@ -134,6 +144,8 @@ pub struct BrowserRestoreState {
     pub scroll_y: f64,
     pub scale_factor: f32,
     pub viewport: PhysicalViewport,
+    #[serde(skip)]
+    pub(crate) initial_cookie_site: InitialCookieSite,
 }
 
 impl BrowserRestoreState {
@@ -143,6 +155,9 @@ impl BrowserRestoreState {
             self.history_index = 0;
         } else {
             self.history_index = self.history_index.min(self.history.len() - 1);
+            if self.url != self.history[self.history_index] {
+                self.initial_cookie_site = InitialCookieSite::Opaque;
+            }
             self.url = self.history[self.history_index].clone();
         }
         self.scale_factor = if self.scale_factor.is_finite() {

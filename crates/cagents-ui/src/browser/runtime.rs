@@ -18,8 +18,8 @@ use url::Url;
 
 use super::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserLifecycle,
-    BrowserRestoreState, DelegateRequest, DelegateRequestId, InputMethodState, PhysicalViewport,
-    SurfacePlacement,
+    BrowserRestoreState, DelegateRequest, DelegateRequestId, InitialCookieSite, InputMethodState,
+    PhysicalViewport, SurfacePlacement,
     content::CookieRequest,
     fallback::{FallbackSurface, WaylandSubsurfaceFactory},
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus},
@@ -821,6 +821,7 @@ impl Card {
                 &mut self.restore.history_index,
             );
             self.restore.url = url;
+            self.restore.initial_cookie_site = InitialCookieSite::Destination;
         }
         self.publish_history();
     }
@@ -837,6 +838,7 @@ impl Card {
             }
             self.restore.history_index = new_index;
             self.restore.url = self.restore.history[new_index].clone();
+            self.restore.initial_cookie_site = InitialCookieSite::Opaque;
         }
         self.restore.scroll_x = 0.0;
         self.restore.scroll_y = 0.0;
@@ -1048,7 +1050,7 @@ fn traverse_webview(
         HistoryStep::Forward => {
             webview.go_forward(1);
         }
-        HistoryStep::Load(url) => webview.load(url),
+        HistoryStep::Load(url) => webview.load_with_opaque_cookie_site(url),
         HistoryStep::Wait => {}
     }
     true
@@ -1160,12 +1162,16 @@ impl CardSession {
         // its own WebRender instance and GL surface - while the constellation,
         // resource threads and caches behind `servo` are shared. Delegates are
         // per webview too, so every event still lands on this card's bus.
-        let webview = servo::WebViewBuilder::new(servo, rendering_context)
+        let builder = servo::WebViewBuilder::new(servo, rendering_context)
             .url(restore.url.clone())
             .hidpi_scale_factor(Scale::new(restore.scale_factor))
             .delegate(delegate)
-            .clipboard_delegate(clipboard)
-            .build();
+            .clipboard_delegate(clipboard);
+        let webview = match restore.initial_cookie_site {
+            InitialCookieSite::Destination => builder,
+            InitialCookieSite::Opaque => builder.with_opaque_initial_cookie_site(),
+        }
+        .build();
         if visible {
             webview.show();
             webview.set_throttled(false);
@@ -1272,6 +1278,7 @@ impl CardSession {
         let navigation = self.navigation.borrow();
         restore.url = navigation.url().clone();
         (restore.history, restore.history_index) = navigation.entries();
+        restore.initial_cookie_site = navigation.unsent_cookie_site(&restore.url);
     }
 }
 
@@ -1427,8 +1434,11 @@ impl servo::WebViewDelegate for BrowserDelegate {
                 let (entries, current) = navigation.entries();
                 (waiting, entries, current)
             };
-            if let Some(url) = waiting {
-                webview.load(url);
+            if let Some((url, cookie_site)) = waiting {
+                match cookie_site {
+                    InitialCookieSite::Destination => webview.load(url),
+                    InitialCookieSite::Opaque => webview.load_with_opaque_cookie_site(url),
+                }
             }
             self.events
                 .semantic(BrowserEvent::HistoryChanged { entries, current });
@@ -1604,6 +1614,7 @@ mod tests {
             scroll_y: 0.0,
             scale_factor: 1.0,
             viewport: PhysicalViewport::MIN,
+            initial_cookie_site: InitialCookieSite::Opaque,
         }
     }
 
@@ -1741,6 +1752,7 @@ mod tests {
             scroll_y: 99.25,
             scale_factor: 1.25,
             viewport: PhysicalViewport::new(1000, 700),
+            initial_cookie_site: InitialCookieSite::Destination,
         }
         .normalized();
         assert_eq!(state.url, current);
@@ -1748,6 +1760,7 @@ mod tests {
         assert_eq!((state.scroll_x, state.scroll_y), (42.5, 99.25));
         assert_eq!(state.scale_factor, 1.25);
         assert_eq!(state.viewport, PhysicalViewport::new(1000, 700));
+        assert_eq!(state.initial_cookie_site, InitialCookieSite::Opaque);
     }
 
     #[test]
@@ -2153,6 +2166,7 @@ mod tests {
             scroll_y: 0.0,
             scale_factor: 1.0,
             viewport: PhysicalViewport::MIN,
+            initial_cookie_site: InitialCookieSite::Opaque,
         };
         state.history_index = state.history_index.saturating_add_signed(-1);
         assert_eq!(state.history[state.history_index], urls[0]);

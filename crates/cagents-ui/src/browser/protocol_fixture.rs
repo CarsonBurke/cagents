@@ -337,6 +337,7 @@ fn each_missing_global_is_exact_and_engine_registration_is_refused() {
             scroll_y: 0.0,
             scale_factor: 1.0,
             viewport: PhysicalViewport::new(200, 100),
+            initial_cookie_site: crate::browser::InitialCookieSite::Opaque,
         };
         assert!(
             matches!(crate::browser::BrowserHandle::spawn(restore, None, true, Some(factory.clone())),

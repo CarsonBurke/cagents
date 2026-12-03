@@ -220,7 +220,7 @@ use crate::capability::{BrowserRestoreAction, browser_restore_action};
 use crate::{
     browser::{
         BrowserEvent, BrowserHandle, BrowserLifecycle, BrowserRestoreState, BrowserWidget,
-        DelegateRequest, DelegateRequestId, InputMethodState, PhysicalViewport,
+        DelegateRequest, DelegateRequestId, InitialCookieSite, InputMethodState, PhysicalViewport,
         RawWaylandSubsurfaceFactory, WaylandSubsurfaceFactory,
     },
     model::{BrowserId, BrowserRestoreFidelity, BrowserSession},
@@ -3396,7 +3396,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::ResizeCardFinished(_)
         | Message::CyclePaneWidth
         | Message::CloseCard(_)
-        | Message::OpenBrowser(_)
+        | Message::OpenBrowserFromPage(_)
         | Message::OpenBrowserInSystem(_)
         | Message::OpenLink(..)
         | Message::OpenDocumentLink(..)
@@ -3597,7 +3597,7 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
         message,
         Message::NewTerminal
             | Message::NewBrowser
-            | Message::OpenBrowser(_)
+            | Message::OpenBrowserFromPage(_)
             | Message::OpenLink(..)
             | Message::OpenDocumentLink(..)
             | Message::PreviewLocalFile(_)
@@ -4071,7 +4071,7 @@ pub enum Message {
         session: TerminalId,
         token: Option<String>,
     },
-    OpenBrowser(Url),
+    OpenBrowserFromPage(Url),
     OpenBrowserInSystem(CardId),
     BrowserSystemOpened {
         card: CardId,
@@ -4964,6 +4964,9 @@ pub struct Cagents {
     terminal_teardowns: Vec<JoinHandle<()>>,
     #[cfg(feature = "integrated-browser")]
     browser_factory: Option<Arc<RawWaylandSubsurfaceFactory>>,
+    /// Addresses chosen in the application while the browser factory starts.
+    #[cfg(feature = "integrated-browser")]
+    pending_browser_addresses: HashMap<CardId, Url>,
     #[cfg(feature = "integrated-browser")]
     browser_backend: browser_backend::State,
     #[cfg(feature = "integrated-browser")]
@@ -7589,6 +7592,15 @@ impl Cagents {
 
     #[cfg(feature = "integrated-browser")]
     fn add_browser(&mut self, url: Url) -> Task<Message> {
+        self.add_browser_with_cookie_site(url, InitialCookieSite::Destination)
+    }
+
+    #[cfg(feature = "integrated-browser")]
+    fn add_browser_with_cookie_site(
+        &mut self,
+        url: Url,
+        initial_cookie_site: InitialCookieSite,
+    ) -> Task<Message> {
         // A pane that cannot show the page is a dead end, so a page the
         // system browser can show goes there, and the notice says why. A
         // check that might succeed on a second try starts again, so the next
@@ -7623,13 +7635,16 @@ impl Cagents {
             .map(|reason| reason.to_string());
         if let Some(factory) = self.browser_factory.clone() {
             match spawn_browser(
-                &session,
+                BrowserStart {
+                    session: &session,
+                    draft: None,
+                    initial_cookie_site,
+                },
                 None,
                 false,
                 true,
                 effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                 Some(factory),
-                None,
             ) {
                 Ok(runtime) => {
                     self.cards
@@ -7642,6 +7657,9 @@ impl Cagents {
                 }
             }
         } else {
+            if initial_cookie_site == InitialCookieSite::Destination {
+                self.pending_browser_addresses.insert(card_id, url.clone());
+            }
             self.cards.insert(card_id, CardRuntime::Loading);
         }
         let width_fraction = self.new_pane_fraction(self.settings.default_column_fraction);
@@ -7700,6 +7718,14 @@ impl Cagents {
     #[cfg(not(feature = "integrated-browser"))]
     fn add_browser(&mut self, url: Url) -> Task<Message> {
         self.open_external_url(url)
+    }
+
+    #[cfg(feature = "integrated-browser")]
+    fn pending_browser_cookie_site(&mut self, card: CardId, url: &Url) -> InitialCookieSite {
+        match self.pending_browser_addresses.remove(&card) {
+            Some(address) if &address == url => InitialCookieSite::Destination,
+            _ => InitialCookieSite::Opaque,
+        }
     }
 
     fn open_external_url(&self, url: Url) -> Task<Message> {
@@ -9641,14 +9667,19 @@ impl Cagents {
                     }
                 };
                 let (session, draft) = self.browser_start(card, &session, profile.as_ref());
+                let initial_cookie_site =
+                    self.pending_browser_cookie_site(card, &session.current_url);
                 match spawn_browser(
-                    &session,
+                    BrowserStart {
+                        session: &session,
+                        draft: draft.as_ref(),
+                        initial_cookie_site,
+                    },
                     profile,
                     self.browser_driven(card),
                     exposure == Exposure::Visible,
                     effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                     Some(factory),
-                    draft.as_ref(),
                 ) {
                     Ok(runtime) => {
                         self.browser_started(card);
@@ -11088,8 +11119,14 @@ impl Cagents {
                             }
                         };
                         let (session, draft) = self.browser_start(card, &session, profile.as_ref());
+                        let initial_cookie_site =
+                            self.pending_browser_cookie_site(card, &session.current_url);
                         match spawn_browser(
-                            &session,
+                            BrowserStart {
+                                session: &session,
+                                draft: draft.as_ref(),
+                                initial_cookie_site,
+                            },
                             profile,
                             self.browser_driven(card),
                             visible.contains(&card),
@@ -11098,7 +11135,6 @@ impl Cagents {
                                 self.settings.ui_scale,
                             ),
                             Some(factory),
-                            draft.as_ref(),
                         ) {
                             Ok(runtime) => {
                                 self.browser_started(card);
@@ -11582,10 +11618,12 @@ impl Cagents {
                     });
                     // An agent's popup opens as another of its pages, in its
                     // profile, unless the daemon refuses it.
-                    tasks.push(
-                        self.browser_agent_popup(id, url.clone())
-                            .unwrap_or_else(|| cosmic::task::message(Message::OpenBrowser(url))),
-                    );
+                    let popup = self
+                        .browser_agent_popup(id, url.clone())
+                        .unwrap_or_else(|| {
+                            cosmic::task::message(Message::OpenBrowserFromPage(url))
+                        });
+                    tasks.push(popup);
                 }
                 DelegateRequest::FilePicker {
                     id: request,
@@ -16725,6 +16763,8 @@ impl Application for Cagents {
             #[cfg(feature = "integrated-browser")]
             browser_factory: None,
             #[cfg(feature = "integrated-browser")]
+            pending_browser_addresses: HashMap::new(),
+            #[cfg(feature = "integrated-browser")]
             browser_backend: browser_backend::State::default(),
             #[cfg(feature = "integrated-browser")]
             browser_parent_lifetime: None,
@@ -19031,7 +19071,11 @@ impl Cagents {
             {
                 self.request_chat_close(id)
             }
-            Message::CloseCard(id) => self.begin_card_close(id),
+            Message::CloseCard(id) => {
+                #[cfg(feature = "integrated-browser")]
+                self.pending_browser_addresses.remove(&id);
+                self.begin_card_close(id)
+            }
             Message::CloseCardUnasked(id) => self.close_card_unasked(id),
             Message::ConfirmTerminalClose => self.confirm_terminal_close(),
             Message::CancelTerminalClose => self.cancel_terminal_close(),
@@ -19396,7 +19440,12 @@ impl Cagents {
                     activation,
                 ])
             }
-            Message::OpenBrowser(url) => self.add_browser(url),
+            #[cfg(feature = "integrated-browser")]
+            Message::OpenBrowserFromPage(url) => {
+                self.add_browser_with_cookie_site(url, InitialCookieSite::Opaque)
+            }
+            #[cfg(not(feature = "integrated-browser"))]
+            Message::OpenBrowserFromPage(url) => self.add_browser(url),
             Message::OpenBrowserInSystem(card) => self.open_browser_in_system(card),
             Message::BrowserSystemOpened {
                 card,
@@ -20638,15 +20687,26 @@ fn pull_request_dialog_focus_id() -> widget::Id {
 }
 
 #[cfg(feature = "integrated-browser")]
+struct BrowserStart<'a> {
+    session: &'a BrowserSession,
+    draft: Option<&'a Url>,
+    initial_cookie_site: InitialCookieSite,
+}
+
+#[cfg(feature = "integrated-browser")]
 fn spawn_browser(
-    session: &BrowserSession,
+    start: BrowserStart<'_>,
     profile: Option<crate::browser::Profile>,
     driven: bool,
     visible: bool,
     scale_factor: f32,
     fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
-    draft: Option<&Url>,
 ) -> Result<BrowserRuntime, String> {
+    let BrowserStart {
+        session,
+        draft,
+        initial_cookie_site,
+    } = start;
     let restore = BrowserRestoreState {
         url: session.current_url.clone(),
         history: session.history.clone(),
@@ -20655,6 +20715,7 @@ fn spawn_browser(
         scroll_y: session.scroll_y,
         scale_factor: scale_factor.max(0.01),
         viewport: PhysicalViewport::new(1280, 800),
+        initial_cookie_site,
     };
     let driven = driven && profile.is_some();
     let agent = profile.clone().map(|profile| crate::browser::AgentPane {
