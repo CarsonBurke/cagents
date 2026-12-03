@@ -398,17 +398,31 @@ impl Cagents {
             if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
                 return true;
             }
-            if close.registry != self.workspace_model.identity
-                || !self.workspace_model.views.iter().any(|view| {
-                    view.scope == close.scope && view.panes.iter().any(|pane| pane.id == *card)
-                })
-            {
+            if close.registry != self.workspace_model.identity {
                 self.settle_detached_close(&close.scope, close.operation.as_uuid());
                 return false;
             }
-            if !self.shared_views.initialized.contains(&close.scope)
-                || self.shared_views.seeding.contains(&close.scope)
-            {
+            let still_at_source = self.workspace_model.views.iter().any(|view| {
+                view.scope == close.scope && view.panes.iter().any(|pane| pane.id == *card)
+            });
+            let refusal = if !still_at_source {
+                // The source's absence alone cannot distinguish a retirement
+                // from a transfer. The close may only affect its old scope.
+                Some(views::REMOVAL_SOURCE_CONFLICT.to_owned())
+            } else if self.shared_views.seeding.contains(&close.scope) {
+                // An explicit retry can retain the last refusal's reason
+                // while a new attempt is still in flight.
+                return true;
+            } else {
+                self.shared_views.seed_failures.get(&close.scope).cloned()
+            };
+            if let Some(error) = refusal {
+                let operation = close.operation.as_uuid();
+                self.settle_detached_close(&close.scope, operation);
+                self.report_refused_close(&close.scope, operation, *card, &error);
+                return false;
+            }
+            if !self.shared_views.initialized.contains(&close.scope) {
                 return true;
             }
             if !self.publish_pending_pane_close(close, closed_at) {

@@ -860,6 +860,147 @@ fn a_stopped_returned_chat_that_becomes_fenced_settles_its_removal_once() {
     }
 }
 
+fn detached_close_waiting_for_seed() -> (Cagents, Scope, Scope, Pane, TestModelRequests) {
+    let (mut app, source, destination, pane) =
+        channel_move_fixture_with_kind(Some(moving_terminal_kind()));
+    let source = Scope::Channel(source);
+    let destination = Scope::Channel(destination);
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
+    let (tx, requests) = test_model_channel();
+    app.workspace_model_tx = tx;
+    app.shared_views.initialized.remove(&source);
+    app.shared_views.seeding.insert(source.clone());
+    app.shared_views
+        .seed_attempts
+        .insert(source.clone(), uuid::Uuid::new_v4());
+    app.shared_views.quarantined.insert(pane.id);
+    drop(app.update(Message::CloseCard(pane.id)));
+    drop(app.update(Message::CommitClose(pane.id)));
+    assert!(app.durable.pending_pane_closes.contains_key(&pane.id));
+    assert!(app.shared_views.detached_closes.contains_key(&pane.id));
+    assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(notices(&app).is_empty());
+    (app, source, destination, pane, requests)
+}
+
+fn assert_no_detached_close_publication(requests: &TestModelRequests, card: CardId) {
+    for edit in std::iter::from_fn(|| requests.try_recv().ok()) {
+        match edit {
+            ModelEdit::ChangeView { change, .. } => assert_ne!(change.pane_id(), card),
+            ModelEdit::SeedView { closed, .. } => assert!(!closed.contains(&card)),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_detached_close_waiting_for_seed_distinguishes_transfer_from_retirement() {
+    for restart in [false, true] {
+        for moved in [false, true] {
+            let (mut app, source, destination, pane, requests) = detached_close_waiting_for_seed();
+            let before = app.workspace_model.clone();
+            let mut after = before.clone();
+            let (change, scopes) = if moved {
+                views::transfer(&mut after.views, &source, pane.id, &destination, None).unwrap();
+                (
+                    Change::Transfer {
+                        id: pane.id,
+                        destination: destination.clone(),
+                        before: None,
+                    },
+                    vec![source.clone(), destination.clone()],
+                )
+            } else {
+                let change = Change::Remove { id: pane.id };
+                after
+                    .views
+                    .iter_mut()
+                    .find(|view| view.scope == source)
+                    .unwrap()
+                    .apply(&change)
+                    .unwrap();
+                (change, vec![source.clone()])
+            };
+            advance_views(&mut after, &scopes);
+            let update = if restart {
+                app.shared_views = State::for_workspace(&app.durable);
+                app.workspace_model = WorkspaceModel::default();
+                app.publish_view_changes();
+                assert!(app.durable.pending_pane_closes.contains_key(&pane.id));
+                test_server::connected(after)
+            } else {
+                let effects = view_effects(&before, &after, &scopes);
+                let revision = view_in(&before, &source).unwrap().revision;
+                let edit = change_view(source.clone(), revision, uuid::Uuid::new_v4(), change);
+                observe_views(&before, &after, edit, effects)
+            };
+            drop(app.apply_workspace_model_update(update));
+            drop(app.reconcile_shared_views());
+
+            let expected: Vec<_> = moved
+                .then(|| closed_here_notice(&app, pane.id))
+                .into_iter()
+                .collect();
+            assert_eq!(notices(&app), expected, "restart={restart} moved={moved}");
+            assert!(app.durable.pending_pane_closes.is_empty());
+            assert!(app.shared_views.detached_closes.is_empty());
+            assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+            assert_eq!(
+                view_holding(&app, &destination)
+                    .panes
+                    .iter()
+                    .any(|held| held.id == pane.id),
+                moved
+            );
+            assert_no_detached_close_publication(&requests, pane.id);
+        }
+    }
+}
+
+#[test]
+fn a_detached_close_waiting_for_seed_settles_only_on_the_matching_refusal() {
+    let (mut app, source, _, pane, requests) = detached_close_waiting_for_seed();
+    let attempt = app.shared_views.seed_attempts[&source];
+    // During an explicit retry, the notice still holds the previous reason.
+    // Its refusal, including a duplicate reply, cannot settle the new close.
+    app.shared_views
+        .seed_failures
+        .insert(source.clone(), "An earlier attempt was refused".into());
+    let refuse = |app: &mut Cagents, attempt| {
+        drop(app.apply_workspace_model_update(ModelUpdate::SeedRefused {
+            scope: source.clone(),
+            attempt,
+            error: "The workspace refused to seed this view".into(),
+        }));
+    };
+    refuse(&mut app, uuid::Uuid::new_v4());
+    drop(app.reconcile_shared_views());
+    assert!(app.durable.pending_pane_closes.contains_key(&pane.id));
+    assert!(notices(&app).is_empty());
+
+    refuse(&mut app, attempt);
+    assert!(app.durable.pending_pane_closes.is_empty());
+    assert!(app.shared_views.detached_closes.is_empty());
+    assert_eq!(notices(&app), [closed_here_notice(&app, pane.id)]);
+    assert_no_detached_close_publication(&requests, pane.id);
+
+    app.retry_view_seed(&source);
+    let retry = queued_seed_requests(&requests).remove(&source).unwrap();
+    assert!(
+        matches!(&retry.edit, ModelEdit::SeedView { closed, .. } if !closed.contains(&pane.id))
+    );
+    refuse(&mut app, attempt);
+    let kept = app.workspace_model.clone();
+    drop(app.apply_workspace_model_update(seeded_view(retry, &kept, &kept)));
+    drop(app.reconcile_shared_views());
+    assert_eq!(notices(&app), [closed_here_notice(&app, pane.id)]);
+    assert!(app.shared_views.initialized.contains(&source));
+    assert!(app.durable.pending_pane_closes.is_empty());
+    assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(view_holding(&app, &source).panes.contains(&pane));
+    assert_no_detached_close_publication(&requests, pane.id);
+}
+
 #[test]
 fn a_stopped_shared_chat_retries_removal_once_and_reports_only_the_final_refusal() {
     use super::super::workspace_model_sync::ModelUpdate;
