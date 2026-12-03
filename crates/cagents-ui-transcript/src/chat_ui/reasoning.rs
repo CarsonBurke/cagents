@@ -65,11 +65,11 @@ const PREVIEW_CHARS: usize = 1024;
 const ONE_LINE_CHARS: usize = 512;
 
 /// `line`, one line of a prompt or a name, as the words it says, for a place
-/// that shows it on one line rather than rendered. Lines after the first, if
-/// any, follow it after a space: inline code, emphasis,
+/// that shows it on one line rather than rendered: inline code, emphasis,
 /// links and heading, quote or list marks give up their markers, so a task
-/// that asks to run `make check` reads as the words. Words that only look like markup,
-/// such as `snake_case` or `2 * 3`, stay as written.
+/// that asks to run `make check` reads as the words. Words that only look
+/// like markup, such as `snake_case` or `2 * 3`, stay as written. Lines
+/// after the first, if any, follow it after a space.
 ///
 /// Tabs and rows name things by such lines while they draw, so a line with
 /// nothing markdown could read differently is borrowed without parsing, and
