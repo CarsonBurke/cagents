@@ -1740,6 +1740,12 @@ mod tests {
 
     #[test]
     fn worktree_still_listed_by_git_keeps_a_watch_for_its_return() {
+        use super::super::watch_recovery_tests::WatchFixture;
+        use notify::{
+            EventKind,
+            event::{CreateKind, ModifyKind, RenameMode},
+        };
+
         let fixture = fixture();
         let first = run(&fixture, None, &git_watch::Change::default());
         let topic = fixture.linked.clone();
@@ -1757,19 +1763,26 @@ mod tests {
         assert!(!absent.worktrees.iter().any(|row| row.path == topic));
 
         let (wake, changed) = std::sync::mpsc::sync_channel(1);
-        let monitor = git_watch::Monitor::start(move || {
+        let watcher = WatchFixture::default();
+        let monitor = watcher.start(move || {
             let _ = wake.try_send(());
-        })
-        .unwrap();
+        });
         let plan = absent.plan.as_ref().unwrap();
-        let next = || {
-            changed.recv_timeout(Duration::from_secs(5)).unwrap();
-            monitor.drain().remove(&plan.id).unwrap()
+        let next = |phase| {
+            changed
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("watch did not report {phase}: {error}"));
+            monitor
+                .drain()
+                .remove(&plan.id)
+                .unwrap_or_else(|| panic!("watch did not report {phase} for the project"))
         };
         monitor.configure(vec![plan.clone()]);
-        assert!(next().coverage.is_some());
+        let registration = next("recovery anchor registration");
+        assert_eq!(registration.coverage, Some(true), "{registration:?}");
         std::fs::create_dir(&topic).unwrap();
-        let change = next();
+        watcher.emit(EventKind::Create(CreateKind::Folder), topic.clone());
+        let change = next("the checkout directory returning");
         assert!(change.topology && change.membership);
         let empty = run(&fixture, Some(&absent), &change);
         assert!(!empty.worktrees.iter().any(|row| row.path == topic));
@@ -1780,9 +1793,12 @@ mod tests {
         );
 
         monitor.configure(vec![empty_plan.clone()]);
-        assert!(next().coverage.is_some());
-        std::fs::rename(away.join(".git"), topic.join(".git")).unwrap();
-        let change = next();
+        let registration = next("checkout directory registration");
+        assert_eq!(registration.coverage, Some(true), "{registration:?}");
+        let marker = topic.join(".git");
+        std::fs::rename(away.join(".git"), &marker).unwrap();
+        watcher.emit(EventKind::Modify(ModifyKind::Name(RenameMode::To)), marker);
+        let change = next("the checkout marker returning");
         assert!(change.topology && change.membership);
         let restored = run(&fixture, Some(&empty), &change);
         assert!(restored.worktrees.iter().any(|row| row.path == topic));
