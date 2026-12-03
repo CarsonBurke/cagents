@@ -3,9 +3,9 @@
 use std::{os::unix::net::UnixStream, sync::mpsc, time::Duration};
 
 use super::*;
+use crate::mobile_bridge::{Lines, Outgoing};
 use cagents::{
     agent::Provider,
-    mobile::{Lines, Outgoing},
     model::{BootId, HostIncarnation, HostSessionId},
     terminal::ipc::ClientEnvelope,
 };

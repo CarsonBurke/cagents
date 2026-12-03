@@ -170,8 +170,8 @@ mod tests {
     };
 
     use super::*;
+    use crate::mobile_bridge::Outgoing;
     use cagents::{
-        mobile::Outgoing,
         model::{BootId, HostIncarnation, HostSessionId, TerminalId},
         notifications,
         terminal::ipc::{

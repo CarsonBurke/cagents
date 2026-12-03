@@ -4,10 +4,10 @@ use std::{
 };
 
 use super::*;
+use crate::mobile_bridge::{Lines, Outgoing, write_lines};
 use cagents::{
     agent::ActivityState,
     agent_execution::{Lineage, Operation, Reply, directory},
-    mobile::{Lines, Outgoing, write_lines},
     model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe},
     terminal::{
         CellSnapshot, CellStyle, CellText, RowSnapshot,

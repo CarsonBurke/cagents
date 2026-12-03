@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::net::UnixListener;
 
 use crate::{
     terminal::ipc::{

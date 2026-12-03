@@ -1379,6 +1379,7 @@ dependencies = [
  "crossbeam-channel",
  "imara-diff",
  "libc",
+ "png 0.18.1",
  "postcard",
  "serde",
  "serde_json",
