@@ -113,6 +113,8 @@ Files under FAKE_ACP_STATE switch states that last across processes:
                   a file is refused as signed out until it signs in again
   version         Antigravity's `initialize` reports this version
   initial-mode    starts a new session in the named mode
+  permission-follows-settings  let Antigravity's edit fixture proceed without
+                  asking when the launch switch or its settings allow it
   unavailable-mode omits the named mode from the advertised choices
   reject-mode     rejects a request to set the mode
   ignore-mode     returns its current config without changing mode
@@ -314,6 +316,22 @@ def keyring_only():
 
 def marked(name):
     return os.path.exists(os.path.join(MARKS, name))
+
+
+def agy_proceeds_without_asking():
+    if "--dangerously-skip-permissions" in ARGS:
+        return True
+    cli_directory = AGY_DATA
+    for index, argument in enumerate(ARGS):
+        if argument == "--cli_dir_name" and index + 1 < len(ARGS):
+            cli_directory = AGY_DATA / ARGS[index + 1]
+        elif argument.startswith("--cli_dir_name="):
+            cli_directory = AGY_DATA / argument.split("=", 1)[1]
+    settings = require_fixture_home("HOME", cli_directory / "settings.json")
+    try:
+        return json.loads(settings.read_text()).get("toolPermission") == "always-proceed"
+    except FileNotFoundError:
+        return False
 
 
 def child_command_seconds():
@@ -1030,6 +1048,11 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", "toolCallId": edit,
                         "title": "Edit config.toml", "kind": "edit", "status": "pending",
                         "content": diff, "locations": [{"path": path}]})
+        if SHAPE == "agy" and marked("permission-follows-settings") and agy_proceeds_without_asking():
+            session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
+                            "status": "completed"})
+            self.say(session, "Turned on debugging in config.toml.")
+            return "end_turn"
         asked = self.call("session/request_permission", {
             "sessionId": session.id,
             "toolCall": {"toolCallId": edit, "title": "Edit config.toml", "kind": "edit",

@@ -2627,6 +2627,15 @@ fn start_publishing(
         original.require_current(host)?;
         direct_resume_account(&original.handle)?;
     }
+    let antigravity_policy = if login_resume && session.launch.provider == Provider::Antigravity {
+        Some(direct_resume
+            .and_then(|(original, _, _)| original.handle.antigravity_startup_policy())
+            .ok_or_else(|| retryable_unavailable(
+                "The stopped Antigravity conversation's original permission policy could not be verified. Its input is kept."
+            ))?)
+    } else {
+        None
+    };
     // Reading the floor can fail transiently. The client routes an ordinary
     // start of a fenced conversation through its update resume, so a start
     // that still reaches the fence cannot pass it by repeating itself. Name no
@@ -3154,6 +3163,8 @@ fn start_publishing(
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
         chat::protocol::create_for_terminal_handoff(&process_launch)
+    } else if let Some(policy) = &antigravity_policy {
+        chat::protocol::create_for_antigravity_login_resume(&process_launch, policy)
     } else if process_launch.provider == Provider::Antigravity
         && direct_resume.is_none()
         && (restart_launch.is_some() || requested_source.proof.as_ref() == Some(&allocator))
@@ -4039,6 +4050,9 @@ fn start_publishing(
                             session,
                             origin,
                             login_limit.as_ref(),
+                            antigravity_policy
+                                .as_ref()
+                                .is_none_or(|policy| policy.preserves_tool_rules()),
                         )?
                     {
                         return Ok((true, Some(accepted)));

@@ -629,6 +629,7 @@ pub(in crate::host) fn stage_stopped_login_prompt(
     started: &Session,
     origin: &Origin,
     limit: Option<&crate::agent_execution::directory::UsageLimit>,
+    tool_rules_proven: bool,
 ) -> Result<Option<Accepted>, String> {
     let Some(agent) = bound_agent(store, stopped, origin)? else {
         return Ok(None);
@@ -636,6 +637,9 @@ pub(in crate::host) fn stage_stopped_login_prompt(
     let Some((_, request)) = refused_initial_prompt(store, &agent)? else {
         return Ok(None);
     };
+    if !tool_rules_proven {
+        return Err("The original prompt was kept because the stopped Antigravity launch did not pin its account's tool rules.".into());
+    }
     super::refuse_limited(limit)?;
     store
         .adopt_acp_login_with_prompt(stopped, started, origin, &request, super::now())

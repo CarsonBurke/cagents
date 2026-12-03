@@ -31,10 +31,19 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
     {
         return None;
     }
+    // Opening or applying the initial settings can fail before the provider
+    // confirms the intended mode, or while it still reports an earlier mode.
+    let permission_mode = if source.launch.provider == crate::agent::Provider::Antigravity {
+        handle
+            .antigravity_startup_policy()
+            .map(|policy| policy.mode().to_owned())
+    } else {
+        handle.permission_mode()
+    };
     Some(DirectResume {
         source: source.clone(),
         execution: ResumeExecution::Stopped(record.execution_instance),
-        permission_mode: handle.permission_mode(),
+        permission_mode,
         login_refusal: true,
     })
 }
@@ -52,6 +61,14 @@ pub(super) fn reopened_unnamed(state: &HostState, id: TerminalId) -> Option<Sess
         return None;
     }
     let session = record.current_session();
+    if session.launch.provider == crate::agent::Provider::Antigravity
+        && !record
+            .handle
+            .antigravity_startup_policy()
+            .is_some_and(|policy| policy.preserves_tool_rules())
+    {
+        return None;
+    }
     (session.launch.session_id.is_some()
         && session.launch.session_id == record.handle.confirmed_session_id())
     .then_some(session)

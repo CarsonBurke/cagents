@@ -455,7 +455,7 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
     install_fixture_scripts(root);
     let provider = install_fixture_provider(root, "agy", "agy");
     let home = root.join("home/.gemini");
-    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(home.join("antigravity-cli")).unwrap();
     let saved_id = uuid::Uuid::new_v4().to_string();
     std::fs::create_dir_all(provider.join("sessions")).unwrap();
     std::fs::write(
@@ -463,7 +463,6 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
         "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Earlier prompt\"}}\n",
     ).unwrap();
     let marker = provider.join("signed-out");
-    std::fs::write(&marker, "").unwrap();
     let mut session = chat::fresh_session(
         Provider::Antigravity,
         TerminalId::new(),
@@ -480,6 +479,20 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
         terminate_source: false,
         execution_environment: Default::default(),
     };
+    // A previous run confirmed Plan, narrower than the issued Auto recipe
+    // that the pane uses to restore its saved conversation.
+    request(start(session.clone())).unwrap();
+    let seed = host.lock().unwrap().chats[&session.id].handle.clone();
+    eventually(|| seed.is_ready(), "the Plan fixture did not open");
+    assert_eq!(seed.permission_mode().as_deref(), Some("plan"));
+    request(ClientRequest::ChatClose {
+        chat_id: session.id,
+    })
+    .unwrap();
+    session.id = TerminalId::new();
+    session.proof = Some(host.lock().unwrap().proof().clone());
+    session.launch.recipe.arguments = vec!["--mode".into(), "auto".into()];
+    std::fs::write(&marker, "").unwrap();
     request(start(session.clone())).unwrap();
     let failed = host.lock().unwrap().chats[&session.id].handle.clone();
     eventually(
@@ -489,6 +502,7 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
     let source = host.lock().unwrap().chats[&session.id].current_session();
     assert_eq!(source.launch.session_id.as_deref(), Some(saved_id.as_str()));
     assert!(failed.confirmed_session_id().is_none());
+    assert_eq!(failed.antigravity_startup_policy().unwrap().mode(), "plan");
     let current_is_failed = || {
         host.lock().unwrap().chats[&source.id]
             .handle
@@ -584,13 +598,20 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
     install_fixture_scripts(root);
     let provider = install_fixture_provider(root, "agy", "agy");
     std::fs::create_dir_all(root.join("home/.gemini")).unwrap();
+    let settings = crate::agent::antigravity::settings_path(None, &root.join("home"));
+    if native {
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, r#"{"toolPermission":"request-review"}"#).unwrap();
+        std::fs::write(provider.join("permission-follows-settings"), "").unwrap();
+        request.prompt = "permission to edit the fixture configuration".into();
+    }
     let marker = provider.join("signed-out");
     std::fs::write(&marker, "").unwrap();
     let Destination::New(spec) = &mut request.destination else {
         unreachable!()
     };
     spec.provider = Provider::Antigravity;
-    spec.permission_mode = Some("plan".into());
+    spec.permission_mode = (!native).then(|| "plan".into());
     let person = Authority::default();
     let accepted = submit(&host, &person, request.clone()).unwrap();
     let failed = settled(&host, accepted.run.id);
@@ -604,6 +625,11 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
     let old = host.lock().unwrap().chats[&stopped.id].handle.clone();
     eventually(|| old.is_completed(), "the failed provider never completed");
     assert!(old.confirmed_session_id().is_none());
+    assert!(old.permission_mode().is_none());
+    assert_eq!(
+        old.antigravity_startup_policy().unwrap().mode(),
+        if native { "default" } else { "plan" }
+    );
 
     let followup = submit(
         &host,
@@ -646,6 +672,9 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
             .iter()
             .all(|frame| frame["method"] != "session/prompt")
     );
+    if native {
+        std::fs::write(&settings, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+    }
     std::fs::remove_file(marker).unwrap();
     if native {
         // Accept but do not dispatch other work so the reply has to preserve
@@ -755,7 +784,30 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
     let replay = registry.lock().unwrap().latest_agent_run(agent.id).unwrap();
     assert_ne!(replay.id, accepted.run.id);
     assert_ne!(replay.id, followup.run.id);
-    assert_eq!(settled(&host, replay.id).state, State::Succeeded);
+    if native {
+        let [approval]: [chat::Request; 1] = pending_requests(&host, agent.id).try_into().unwrap();
+        crate::host::chat::process(
+            &host,
+            17,
+            ClientRequest::ChatCommand {
+                chat_id: stopped.id,
+                command: Command::Answer {
+                    request_id: approval.id,
+                    action: "cancel".into(),
+                    answers: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+    }
+    let replay = settled(&host, replay.id);
+    assert_eq!(replay.state, State::Succeeded);
+    if native {
+        assert!(
+            replay.result.text.contains("Left config.toml unchanged."),
+            "{replay:?}"
+        );
+    }
 
     let prompts: Vec<_> = frames(&provider)
         .into_iter()
