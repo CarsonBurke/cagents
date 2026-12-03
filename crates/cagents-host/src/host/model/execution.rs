@@ -2179,6 +2179,7 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
+    /// The agent's unfinished runs, earliest first.
     pub(crate) fn unfinished_agent_runs(&self, agent: AgentId) -> Result<Vec<Run>, String> {
         let mut query = self
             .db
