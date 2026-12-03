@@ -5556,6 +5556,333 @@ fn a_failed_automatic_switch_that_was_not_busy_still_offers_account_recovery() {
     retired(&mut app, card);
 }
 
+/// The cancel of the send waiting at `card` for its automatic account
+/// switch.
+fn automatic_send_cancel(app: &Cagents, card: CardId) -> chat::client::SwitchCancel {
+    app.chat_ui
+        .attempt(card)
+        .and_then(|attempt| attempt.recovery.as_ref())
+        .and_then(|recovery| recovery.submit.as_ref())
+        .expect("a send waits for an account switch")
+        .cancel
+        .clone()
+}
+
+/// The conversation at `card` is where it was before its send asked for
+/// a switch: on `source`, attached over `handle`, with nothing said about
+/// the send, its draft and attachment in a composer that can be edited,
+/// and nothing given up.
+fn assert_send_taken_back(
+    app: &Cagents,
+    card: CardId,
+    target: Target,
+    source: &chat::Session,
+    handle: &Arc<ClientHandle>,
+) {
+    assert!(!app.chat_start_pending(card));
+    assert!(!app.chat_account_move_pending(card));
+    assert!(!app.chat_ui.removed_accounts.contains(&card));
+    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    assert!(
+        app.chat_ui
+            .retiring
+            .iter()
+            .all(|retiring| retiring.card != card)
+    );
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(source.clone())
+    );
+    let runtime = chat_runtime(app, card);
+    assert_eq!(runtime.target, target);
+    assert!(Arc::ptr_eq(runtime.handle().unwrap(), handle));
+    assert!(!runtime.disconnected);
+    assert_eq!(runtime.error, None, "the person cancelled; nothing failed");
+    assert_eq!(runtime.composer_note, None);
+    assert!(runtime.composer_available(false));
+    assert_eq!(runtime.composer.text().trim(), "Keep this message");
+    assert_eq!(runtime.attachments, [Attachment::file("kept.png")]);
+    assert!(runtime.commands.is_idle(), "nothing was sent");
+    assert!(runtime.queued.is_none());
+    let text = visible_text(app, card);
+    assert!(!text.iter().any(|text| text == "Cancel"), "{text:?}");
+}
+
+/// A send waiting for its conversation to move to another account says so
+/// in plain words, with Cancel as its one action. Cancelling before the
+/// daemon was asked, as while connecting to a daemon busy with another
+/// operation, ends the wait at once and leaves everything as it was; the
+/// switch's late answer changes nothing, and sending again asks again.
+#[test]
+fn cancelling_a_send_before_its_switch_is_asked_keeps_the_conversation_as_it_was() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .attachments
+        .push(Attachment::file("kept.png"));
+    let source = chat_runtime(&app, card).session.clone();
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(app.chat_account_move_pending(card));
+    let text = visible_text(&app, card);
+    assert!(
+        text.iter()
+            .any(|text| text.starts_with("Moving this conversation to ")
+                && text.ends_with(" before sending your message…")),
+        "{text:?}"
+    );
+    assert!(text.iter().any(|text| text == "Cancel"), "{text:?}");
+    assert!(
+        !text.iter().any(|text| text.contains("disabled")),
+        "{text:?}"
+    );
+    let switch = chat_runtime_attempt(&app, card);
+    let cancel = automatic_send_cancel(&app, card);
+
+    drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+    assert_send_taken_back(&app, card, target, &source, &handle);
+    assert_eq!(cancel.cancel(), chat::client::Cancelled::BeforeAsking);
+
+    // The switch's thread finds the cancel before writing anything, and
+    // its answer arrives for an attempt that is over.
+    fail_start(
+        &mut app,
+        switch,
+        "The send was cancelled before the account changed.",
+        chat::Recovery::NotAdmitted,
+    );
+    assert_send_taken_back(&app, card, target, &source, &handle);
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(
+        app.chat_account_move_pending(card),
+        "sending again asks for the switch again"
+    );
+}
+
+/// Cancelling once the daemon was asked closes the switch's sending side,
+/// and the pane says it is cancelling until the daemon answers. A daemon
+/// that withdrew the switch, or refused it anyway, moved nothing: the
+/// conversation is as it was, with no notice, since the person asked for
+/// exactly this.
+#[test]
+fn a_send_cancelled_while_its_switch_waits_returns_quietly_once_withdrawn() {
+    for (message, recovery) in [
+        (
+            "The client withdrew the request while it was waiting for the daemon",
+            chat::Recovery::NotAdmitted,
+        ),
+        (crate::terminal_ipc::DAEMON_BUSY, chat::Recovery::Busy),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .attachments
+            .push(Attachment::file("kept.png"));
+        let source = chat_runtime(&app, card).session.clone();
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let switch = chat_runtime_attempt(&app, card);
+        let (asked, mut daemon) = std::os::unix::net::UnixStream::pair().unwrap();
+        automatic_send_cancel(&app, card).reached_for_test(&asked, false);
+
+        drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+        assert!(app.chat_start_pending(card), "the daemon still answers");
+        let mut rest = Vec::new();
+        std::io::Read::read_to_end(&mut daemon, &mut rest).unwrap();
+        assert!(rest.is_empty(), "the daemon reads the end of the request");
+        let text = visible_text(&app, card);
+        assert!(text.iter().any(|text| text == "Cancelling…"), "{text:?}");
+        // A second press asks nothing more.
+        drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+        assert_eq!(chat_runtime_attempt(&app, card), switch);
+
+        fail_start(&mut app, switch, message, recovery);
+        assert_send_taken_back(&app, card, target, &source, &handle);
+    }
+}
+
+/// A switch that had already gone ahead when the person cancelled stands:
+/// the conversation stays on the account that now holds it. Only the send
+/// is taken back, and the composer says where the conversation went. A
+/// cancel that closed the switch's connection while it waited attaches the
+/// conversation again over a new one, rather than calling it lost; one
+/// that came after the answer, even while the move was being saved, keeps
+/// the connection it has. Either way the message can be sent from there.
+#[test]
+fn a_send_cancelled_after_its_switch_went_ahead_keeps_the_move_and_the_message() {
+    for (answered, while_saving) in [(false, false), (true, false), (true, true)] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        open_session_at(
+            &mut app,
+            directory.path().join("state.sqlite3"),
+            "cancelled-switch",
+        );
+        let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .attachments
+            .push(Attachment::file("kept.png"));
+        app.persist();
+        flush_session(&app);
+        let launch = &chat_runtime(&app, card).session.launch;
+        let moved_to = app
+            .chat_accounts(launch.provider, &launch.recipe)
+            .unwrap()
+            .choices
+            .into_iter()
+            .find(|choice| !choice.selected)
+            .unwrap()
+            .label
+            .to_owned();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let switch = chat_runtime_attempt(&app, card);
+        let text = visible_text(&app, card);
+        assert!(
+            text.contains(&format!(
+                "Moving this conversation to {moved_to} before sending your message…"
+            )),
+            "{text:?}"
+        );
+        let (asked, _daemon) = std::os::unix::net::UnixStream::pair().unwrap();
+        automatic_send_cancel(&app, card).reached_for_test(&asked, answered);
+        if !while_saving {
+            drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+        }
+
+        let handle = fixture_handle(&app, card, Some(KNOWN_THREAD));
+        let replacement = handle.session();
+        let task = app.update(Message::ChatUi(Action::Ready(
+            switch,
+            Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+        )));
+        if while_saving {
+            assert!(app.chat_account_move_pending(card));
+            drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+            assert!(
+                app.chat_account_move_pending(card),
+                "the move is saved as the daemon made it"
+            );
+        }
+        let reply = account_commit_reply(task);
+        assert!(matches!(
+            &reply,
+            Message::ChatUi(Action::AccountCommitted(_, _, Ok(())))
+        ));
+        drop(app.update(reply));
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(replacement.clone()),
+            "the move stands"
+        );
+        assert!(!app.chat_ui.removed_accounts.contains(&card));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "the message was not sent");
+        assert!(runtime.queued.is_none());
+        assert_eq!(runtime.error, None);
+        assert_eq!(
+            runtime.composer_note.as_deref(),
+            Some(
+                format!(
+                    "Your message wasn’t sent, but this conversation had already moved to {moved_to}."
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(runtime.composer.text().trim(), "Keep this message");
+        assert_eq!(runtime.attachments, [Attachment::file("kept.png")]);
+        assert!(!runtime.disconnected, "nothing was lost");
+        if answered {
+            assert!(!app.chat_start_pending(card));
+        } else {
+            let attach = app.chat_ui.attempt(card).expect("attaches again");
+            assert_eq!(attach.intent, chat::Intent::Restore);
+            assert_eq!(attach.session, replacement);
+            assert!(attach.recovery.is_none());
+            let attach = attach.target;
+            let handle = fixture_handle(&app, card, Some(KNOWN_THREAD));
+            answer_start(&mut app, attach, Ok(handle.clone()));
+            assert!(!app.chat_start_pending(card));
+            let runtime = chat_runtime(&app, card);
+            assert!(Arc::ptr_eq(runtime.handle().unwrap(), &handle));
+            assert_eq!(runtime.composer.text().trim(), "Keep this message");
+            assert_eq!(runtime.attachments, [Attachment::file("kept.png")]);
+        }
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.composer_available(false));
+        let target = runtime.target;
+        assert!(
+            app.automatic_chat_account(target, PromptMode::Send)
+                .is_none(),
+            "the account it moved to can send"
+        );
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert_eq!(
+            chat_runtime(&app, card)
+                .commands
+                .in_flight()
+                .and_then(|pending| pending.sent.as_deref())
+                .map(str::trim),
+            Some("Keep this message"),
+            "sending again sends it"
+        );
+    }
+}
+
+/// Escape in the message input, which keeps the keyboard while it is read
+/// only during the wait, cancels the send as the Cancel beside it does.
+#[test]
+fn escape_in_the_waiting_message_input_cancels_the_send() {
+    use iced::advanced::{clipboard, widget::operation::focusable};
+    use iced::runtime::user_interface::{Cache, UserInterface};
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(app.chat_account_move_pending(card));
+    let mut renderer = crate::app::tests::headless_renderer();
+    let mut ui = UserInterface::build(
+        app.chat_view(card),
+        iced::Size::new(900.0, 980.0),
+        Cache::default(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    ui.operate(
+        &renderer,
+        &mut focusable::focus::<()>(card_control_id(card, "chat-composer")),
+    );
+    ui.update(
+        &[iced::Event::Keyboard(super::test_support::coded_key(
+            keyboard::key::Named::Escape,
+            keyboard::key::Code::Escape,
+        ))],
+        iced::mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    drop(ui);
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::CancelAutomaticSend(c)) if *c == card)),
+        "{messages:?}"
+    );
+
+    // Once cancelled, only the daemon's answer is left to wait for, and
+    // nothing offers to cancel again.
+    let (asked, _daemon) = std::os::unix::net::UnixStream::pair().unwrap();
+    automatic_send_cancel(&app, card).reached_for_test(&asked, false);
+    drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+    assert!(app.chat_account_move_pending(card));
+    let text = visible_text(&app, card);
+    assert!(text.iter().any(|text| text == "Cancelling…"), "{text:?}");
+    assert!(!text.iter().any(|text| text == "Cancel"), "{text:?}");
+}
+
 /// A new conversation, which runs nothing until its first message is
 /// sent. Tasks are dropped throughout: nothing here starts a provider or
 /// reaches a daemon.
