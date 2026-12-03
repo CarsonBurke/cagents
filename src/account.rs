@@ -392,7 +392,7 @@ pub fn same_execution_settings(
 pub fn managed_home_identity(root: &Path, path: &Path) -> Option<(Provider, uuid::Uuid)> {
     let mut components = path.strip_prefix(root).ok()?.components();
     let provider = components.next()?.as_os_str().to_str()?;
-    let provider = Account::ISOLATED_PROVIDERS
+    let provider = Account::PROVIDERS
         .into_iter()
         .find(|candidate| candidate.executable() == provider)?;
     let key = uuid::Uuid::parse_str(components.next()?.as_os_str().to_str()?).ok()?;
@@ -568,14 +568,14 @@ pub fn launch_credential_overrides(
     if let Some(dirs) = crate::instance::project_dirs() {
         let root = dirs.data_dir().join("accounts");
         for provider in Account::PROVIDERS {
-            if recipe
-                .environment
-                .get(home_variable(provider).unwrap())
-                .is_some_and(|home| {
-                    managed_home_identity(&root, Path::new(home))
-                        .is_some_and(|(owner, _)| owner == provider)
-                })
-            {
+            // Antigravity's home is an argument, handled above.
+            let Some(variable) = home_variable(provider) else {
+                continue;
+            };
+            if recipe.environment.get(variable).is_some_and(|home| {
+                managed_home_identity(&root, Path::new(home))
+                    .is_some_and(|(owner, _)| owner == provider)
+            }) {
                 names.extend(
                     credential_overrides(provider)
                         .iter()
@@ -646,13 +646,10 @@ impl Account {
         ]
     }
 
-    /// The providers with additional sign-ins in the Accounts interface.
-    pub const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
-
-    /// Providers with a separate home per additional sign-in. Accounts UI
-    /// enrollment remains on `PROVIDERS` until it supports the argv binding.
-    pub const ISOLATED_PROVIDERS: [Provider; 3] =
-        [Provider::Claude, Provider::Codex, Provider::Antigravity];
+    /// The providers with additional sign-ins, each in a home of its own:
+    /// Claude and Codex name theirs in an environment variable, Antigravity
+    /// on its command line (`--gemini_dir`).
+    pub const PROVIDERS: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Antigravity];
 
     /// The providers whose usage is reported, in the order they are listed.
     pub const REPORTED: [Provider; 5] = [
@@ -689,6 +686,15 @@ impl Account {
 
     pub fn is_linked(&self) -> bool {
         matches!(self.home, AccountHome::Linked { .. })
+    }
+
+    /// Whether cagents can stop listing this account while keeping its home.
+    /// A linked home can always be forgotten; of the managed ones, only an
+    /// Antigravity home, which the registry releases and leaves in place.
+    pub fn can_forget(&self) -> bool {
+        self.is_linked()
+            || (self.provider == Provider::Antigravity
+                && matches!(self.home, AccountHome::Managed { .. }))
     }
 
     pub fn is_system(&self) -> bool {

@@ -138,7 +138,7 @@ pub fn affected_accounts(operation: &Operation) -> Result<Vec<super::Account>, L
         | Operation::Restore { provider, .. } => Some(provider),
         _ => None,
     };
-    if provider.is_some_and(|provider| !super::Account::ISOLATED_PROVIDERS.contains(provider)) {
+    if provider.is_some_and(|provider| !super::Account::PROVIDERS.contains(provider)) {
         return Err("Only Claude, Codex and Antigravity support additional account homes".into());
     }
     use super::{
@@ -404,7 +404,7 @@ fn create(
         .build()
         .map_err(|error| Failed(error.to_string()))?;
     reservation.verify()?;
-    if !Account::ISOLATED_PROVIDERS.contains(&provider) {
+    if !Account::PROVIDERS.contains(&provider) {
         return Err(Failed(
             "Only Claude, Codex and Antigravity support additional account homes".into(),
         ));
@@ -476,7 +476,7 @@ fn change(
             key,
             path,
         } => {
-            if !Account::ISOLATED_PROVIDERS.contains(&provider) {
+            if !Account::PROVIDERS.contains(&provider) {
                 return Err(
                     "Only Claude, Codex and Antigravity support additional account homes".into(),
                 );
@@ -486,6 +486,9 @@ fn change(
             let path = reservation.link_home(provider, key, &chosen)?;
             crate::secure_file::validate_owned_directory(&path)
                 .map_err(|error| LifecycleError::Failed(error.to_string()))?;
+            if provider == Provider::Antigravity {
+                runtime.block_on(probe::require_installed_antigravity_account_home())?;
+            }
             let system = Account::system(provider).resolved_home();
             let (registry, result) = reservation.commit(|| {
                 let _lifecycle = homes.try_lifecycle_lock()?;
@@ -782,7 +785,7 @@ fn restore_reserved(
         probe::{self, Outcome},
         registry::{Registered, RestoreProbe, Restored},
     };
-    if !Account::ISOLATED_PROVIDERS.contains(&provider) {
+    if !Account::PROVIDERS.contains(&provider) {
         return Err(RestoreFailure::settled(
             "Only Claude, Codex and Antigravity support restoring account homes",
         ));

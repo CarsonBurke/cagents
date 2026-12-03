@@ -118,6 +118,10 @@ pub(in crate::app) fn link_id() -> widget::Id {
     widget::Id::new("accounts.link-home")
 }
 
+pub(super) fn scroll_id() -> widget::Id {
+    widget::Id::new("accounts.scroll")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Column {
     Plan,
@@ -556,7 +560,7 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     if let Some((_, name, _)) = project {
         sections.push(
             design::caption(format!(
-                "Project: {name} · Choose ‘Use for this project’ from an account’s menu to use it for new shells and conversations in every worktree."
+                "Project: {name} · Choose ‘Use for this project’ from an account’s menu to use it for new conversations in every worktree."
             ))
             .into(),
         );
@@ -579,6 +583,7 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
         .padding(Padding::from([space::L, GUTTER]))
         .center_x(Length::Fill),
     )
+    .id(scroll_id())
     .direction(iced::widget::scrollable::Direction::Vertical(
         design::scrollbar(),
     ))
@@ -770,6 +775,7 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
     };
     let claude = state.uses(Provider::Claude);
     let codex = state.uses(Provider::Codex);
+    let antigravity = state.uses(Provider::Antigravity);
     let mut items: Vec<Element<'a, Message>> = Vec::new();
     if claude {
         items.push(
@@ -851,6 +857,32 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             );
         }
     }
+    if antigravity {
+        items.push(
+            crate::ui_controls::popover_item(
+                crate::ui_controls::provider_icon(Provider::Antigravity),
+                if missing(Provider::Antigravity) {
+                    "Install Antigravity"
+                } else {
+                    "Antigravity"
+                },
+                if missing(Provider::Antigravity) {
+                    state.provider_settings_status(Provider::Antigravity)
+                } else {
+                    "Sign in with a Google account".into()
+                },
+                action(if missing(Provider::Antigravity) {
+                    Action::Install(Provider::Antigravity)
+                } else {
+                    Action::Add {
+                        provider: Provider::Antigravity,
+                        device: false,
+                    }
+                }),
+            )
+            .into(),
+        );
+    }
     if claude {
         items.push(
             crate::ui_controls::popover_item(
@@ -872,28 +904,55 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             )
             .into(),
         );
-        items.push(design::horizontal_rule());
+    }
+    if antigravity {
+        items.push(
+            crate::ui_controls::popover_item(
+                crate::ui_controls::provider_icon(Provider::Antigravity),
+                "Existing Antigravity home",
+                existing_home(Provider::Antigravity),
+                action(Action::LinkStart(Provider::Antigravity)),
+            )
+            .into(),
+        );
+    }
+    items.push(design::horizontal_rule());
+    if codex {
         items.push(
             crate::ui_controls::field::checkbox(state.table.own_codex_config)
                 .label("Keep a separate Codex configuration")
                 .on_toggle(|own| Message::AccountUi(Action::OwnCodexConfig(own)))
                 .into(),
         );
-    } else {
-        items.push(design::horizontal_rule());
     }
     items.push(
-        design::caption(match (claude, codex) {
-            (true, true) => "Logins stay separate. Codex accounts can share preferences; new Claude accounts start with a copy of your preferences.",
-            (true, false) => "Logins stay separate. New Claude accounts start with a copy of your preferences.",
-            _ => "Logins stay separate. Codex accounts can share preferences.",
-        })
-        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-        .into(),
+        design::caption(add_menu_note(claude, codex, antigravity))
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .into(),
     );
     widget::container(widget::column::with_children(items).spacing(space::XXS))
         .width(300)
         .into()
+}
+
+/// What the add menu says about how new accounts relate to each other and to
+/// the system login, for the providers it offers.
+fn add_menu_note(claude: bool, codex: bool, antigravity: bool) -> String {
+    let mut note = String::from("Logins stay separate.");
+    match (claude, codex) {
+        (true, true) => note.push_str(
+            " Codex accounts can share preferences; new Claude accounts start with a copy of your preferences.",
+        ),
+        (true, false) => {
+            note.push_str(" New Claude accounts start with a copy of your preferences.")
+        }
+        (false, true) => note.push_str(" Codex accounts can share preferences."),
+        (false, false) => {}
+    }
+    if antigravity {
+        note.push_str(" Each Antigravity account keeps its own conversations.");
+    }
+    note
 }
 
 fn link_form<'a>(state: &'a State, provider: Provider, path: &'a str) -> Element<'a, Message> {
@@ -964,7 +1023,11 @@ fn group<'a>(
         header.push(
             crate::ui_controls::icon_button(
                 Icon::Plus,
-                format!("Add a {} account", provider.label()),
+                format!(
+                    "Add {} {} account",
+                    article(provider, false),
+                    provider.label()
+                ),
             )
             .compact()
             .on_press(Message::AccountUi(Action::Add {
@@ -1720,33 +1783,36 @@ fn menu<'a>(
     let id = &account.id;
     let content: Element<'a, Message> = if state.table.confirm_remove.as_ref() == Some(id) {
         let question = widget::column::with_children(vec![
-            design::body(if account.account.is_linked() {
+            design::body(if account.account.can_forget() {
                 format!("Forget {}?", state.display_name(account))
             } else {
                 "Managed account removal is unavailable".into()
             })
             .into(),
-            design::caption(if account.account.is_linked() {
-                "This only removes the home from cagents. Its login, sessions and files stay where they are.".to_owned()
+            design::caption(if account.account.can_forget() {
+                format!(
+                    "This only removes the {} from cagents. Its login, sessions and files stay where they are.",
+                    forget_noun(&account.account)
+                )
             } else {
                 "Managed accounts can't be removed yet. This one stays, with its login, conversations and files unchanged.".to_owned()
             })
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into(),
-            in_use_warning(state.table.confirm_in_use, account.account.is_linked()),
+            in_use_warning(state.table.confirm_in_use, account.account.can_forget()),
             widget::row::with_children(vec![
                 iced::widget::Space::new().width(Length::Fill).into(),
                 crate::ui_controls::button::secondary("Cancel")
                     .id(forget_cancel_id(id))
                     .on_press(action(Action::RemoveCancel))
                     .into(),
-                crate::ui_controls::button::destructive(if account.account.is_linked() {
-                    "Forget home"
+                crate::ui_controls::button::destructive(if account.account.can_forget() {
+                    forget_label(&account.account)
                 } else {
                     "Removal unavailable"
                 })
                     .id(forget_confirm_id(id))
-                    .on_press_maybe(account.account.is_linked().then(|| action(Action::RemoveConfirm(id.clone()))))
+                    .on_press_maybe(account.account.can_forget().then(|| action(Action::RemoveConfirm(id.clone()))))
                     .into(),
             ])
             .spacing(space::S)
@@ -1759,13 +1825,18 @@ fn menu<'a>(
             question,
         )
     } else {
+        let binds_shells = account::home_variable(account.account.provider).is_some();
         let mut items: Vec<Element<'a, Message>> = Vec::new();
         if state.login_conflict(account).is_none() && !state.registry.is_default(&account.account) {
             items.push(
                 crate::ui_controls::popover_item(
                     Icon::Check,
                     "Set as default",
-                    "New conversations and shell terminals use this account",
+                    if binds_shells {
+                        "New conversations and shell terminals use this account"
+                    } else {
+                        "New conversations use this account"
+                    },
                     action(Action::SetDefault(id.clone())),
                 )
                 .into(),
@@ -1793,7 +1864,11 @@ fn menu<'a>(
                     crate::ui_controls::popover_item(
                         Icon::Folder,
                         "Use for this project",
-                        "New shells and conversations in every worktree of this project use this account",
+                        if binds_shells {
+                            "New shells and conversations in every worktree of this project use this account"
+                        } else {
+                            "New conversations in every worktree of this project use this account"
+                        },
                         action(Action::SetProjectDefault(project, id.clone())),
                     )
                     .into(),
@@ -1837,7 +1912,11 @@ fn menu<'a>(
             .into(),
         );
         if account.account.registry_key().is_some() {
-            if let Some(retained) = state.duplicate_to_keep(account) {
+            // Antigravity's homes are kept where they are, so a duplicate is
+            // forgotten rather than archived.
+            if account.account.provider != Provider::Antigravity
+                && let Some(retained) = state.duplicate_to_keep(account)
+            {
                 items.push(
                     crate::ui_controls::popover_item(
                         Icon::Folder,
@@ -1851,16 +1930,16 @@ fn menu<'a>(
             items.push(
                 crate::ui_controls::popover_item(
                     Icon::Minus,
-                    if account.account.is_linked() { "Forget home" } else { "Removal unavailable" },
-                    if account.account.is_linked() {
-                        "Forget this home without changing its files"
+                    if account.account.can_forget() { forget_label(&account.account) } else { "Removal unavailable" },
+                    if account.account.can_forget() {
+                        format!("Forget this {} without changing its files", forget_noun(&account.account))
                     } else {
-                        "Managed accounts can't be removed yet; its login, conversations and files are kept"
+                        "Managed accounts can't be removed yet; its login, conversations and files are kept".to_owned()
                     },
                     action(Action::Remove(id.clone())),
                 )
                 .id(forget_item_id(id))
-                .on_press_maybe(account.account.is_linked().then(|| action(Action::Remove(id.clone()))))
+                .on_press_maybe(account.account.can_forget().then(|| action(Action::Remove(id.clone()))))
                 .into(),
             );
         }
@@ -1869,6 +1948,24 @@ fn menu<'a>(
             .into()
     };
     widget::container(content).width(300).into()
+}
+
+/// What forgetting `account` removes from cagents: a linked home, or, for an
+/// account cagents made, the account.
+fn forget_noun(account: &Account) -> &'static str {
+    if account.is_linked() {
+        "home"
+    } else {
+        "account"
+    }
+}
+
+fn forget_label(account: &Account) -> &'static str {
+    if account.is_linked() {
+        "Forget home"
+    } else {
+        "Forget account"
+    }
 }
 
 /// What a pending sign-in's row says it is waiting for.
@@ -2704,8 +2801,7 @@ pub(in crate::app) mod tests {
         );
     }
 
-    /// What a row reads, laid out at `width`: each text it draws.
-    fn row_texts(app: &Cagents, id: &AccountId, width: f32) -> Vec<String> {
+    fn rendered_texts(mut element: Element<'_, Message>, width: f32) -> Vec<String> {
         use iced::advanced::{
             Layout as WidgetLayout, layout,
             widget::{Operation, Tree},
@@ -2722,27 +2818,67 @@ pub(in crate::app) mod tests {
             }
         }
         let renderer = crate::app::tests::headless_renderer();
-        let state = &app.account_ui;
-        let account = state.account(id).unwrap();
-        let pools = model_pools(state, account.account.provider);
-        let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
-        let mut element: Element<'_, Message> = widget::column::with_children(vec![
-            column_titles(&layout, account.account.provider, &pools),
-            row(app, account, &layout, &pools, None),
-        ])
-        .into();
         let mut tree = Tree::new(element.as_widget());
-        let available = width.min(MAX_WIDTH) - 2.0 * GUTTER;
         let node = element.as_widget_mut().layout(
             &mut tree,
             &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(available, 900.0)),
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 900.0)),
         );
         let mut texts = Texts::default();
         element
             .as_widget_mut()
             .operate(&mut tree, WidgetLayout::new(&node), &renderer, &mut texts);
         texts.0
+    }
+
+    /// What a row reads, laid out at `width`: each text it draws.
+    fn row_texts(app: &Cagents, id: &AccountId, width: f32) -> Vec<String> {
+        let state = &app.account_ui;
+        let account = state.account(id).unwrap();
+        let pools = model_pools(state, account.account.provider);
+        let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
+        let element = widget::column::with_children(vec![
+            column_titles(&layout, account.account.provider, &pools),
+            row(app, account, &layout, &pools, None),
+        ])
+        .into();
+        rendered_texts(element, width.min(MAX_WIDTH) - 2.0 * GUTTER)
+    }
+
+    #[test]
+    fn default_account_menus_describe_shell_binding_only_when_supported() {
+        let project = (
+            crate::model::ProjectId::new(),
+            "Fixture",
+            Path::new("/fixture"),
+        );
+        for (provider, expected) in [
+            (
+                Provider::Claude,
+                [
+                    "New conversations and shell terminals use this account",
+                    "New shells and conversations in every worktree of this project use this account",
+                ],
+            ),
+            (
+                Provider::Antigravity,
+                [
+                    "New conversations use this account",
+                    "New conversations in every worktree of this project use this account",
+                ],
+            ),
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let id = app.account_ui.add_managed_fixture(provider, 201);
+            let account = app.account_ui.account(&id).unwrap();
+            let texts = rendered_texts(menu(&app, account, Some(project)), 320.0);
+            assert!(
+                expected
+                    .iter()
+                    .all(|label| texts.iter().any(|text| text == *label)),
+                "{texts:?}"
+            );
+        }
     }
 
     #[test]

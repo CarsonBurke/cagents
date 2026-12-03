@@ -642,6 +642,43 @@ fn antigravity_managed_signup_and_removal_keep_the_login_in_its_home() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn antigravity_link_checks_the_device_version_before_saving() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let fixture = Fixture::with_claude();
+    let version = fixture.install_antigravity().join("version");
+    let home = fixture.root.path().join("existing-agy-home");
+    fs::create_dir(&home).unwrap();
+    let link = ["account", "link", "agy", home.to_str().unwrap()];
+    let list = || fixture.cli(&["account", "list", "--provider", "agy"])["accounts"].clone();
+    let before = list();
+
+    fs::write(&version, "1.5.21\n").unwrap();
+    let refused = fixture.output(&link);
+    assert!(!refused.status.success(), "{refused:?}");
+    let response: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert!(
+        response["error"]["message"].as_str().is_some_and(
+            |message| message.contains(cagents::agent::antigravity::ACCOUNT_HOME_UNSUPPORTED)
+        ),
+        "{response}"
+    );
+    assert_eq!(list(), before);
+
+    fs::write(&version, "1.5.22\n").unwrap();
+    let linked = fixture.cli(&link);
+    assert!(
+        list()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == linked["account"])
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn antigravity_agent_reopens_its_exact_conversation_after_a_daemon_crash() {
     antigravity_reopens_after_crash(false);
 }

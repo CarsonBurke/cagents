@@ -438,6 +438,7 @@ pub enum Action {
     DraftModel(Target, Provider, Option<String>),
     /// Points a draft at another account of its provider.
     ChooseAccount(Target, AccountId),
+    NewChatOnAvailableAccount(Target),
     RecoverAccount(CardId, AccountId),
     /// Asks the device to list a conversation's account again: its home is
     /// still there, but the account list lost it.
@@ -1098,6 +1099,7 @@ impl Action {
             Self::FlowReady(..) => "FlowReady",
             Self::DraftModel(..) => "DraftModel",
             Self::ChooseAccount(..) => "ChooseAccount",
+            Self::NewChatOnAvailableAccount(..) => "NewChatOnAvailableAccount",
             Self::RecoverAccount(..) => "RecoverAccount",
             Self::RestoreAccount(..) => "RestoreAccount",
             Self::AccountRestored(..) => "AccountRestored",
@@ -1420,6 +1422,7 @@ impl Action {
             Self::Composer(target, action) if action.is_edit() => Some(*target),
             Self::DraftModel(target, _, _)
             | Self::ChooseAccount(target, _)
+            | Self::NewChatOnAvailableAccount(target)
             | Self::AccountPicker(target, _)
             | Self::Reconnect(target)
             | Self::ResumeSaved(target)
@@ -1574,6 +1577,11 @@ fn unnamed_agent_conversation(session: &chat::Session) -> String {
     )
 }
 
+const ANTIGRAVITY_ORIGINAL_HOME_NOTE: &str =
+    "Your message wasn’t sent. Antigravity keeps this conversation in its original account home.";
+const ANTIGRAVITY_NEW_CHAT_NOTE: &str = "Your message wasn’t sent. Antigravity keeps this conversation in its original account home. You can copy your draft to a new chat on another account.";
+const RELINK_DRAFT_NOTE: &str = "Relink the original account home, then send your draft.";
+
 /// Why sending cannot move a conversation to another account yet: a
 /// background subagent holds it, which the daemon would refuse to close.
 fn account_switch_hold(snapshot: &chat::Snapshot) -> Option<String> {
@@ -1590,6 +1598,12 @@ fn account_switch_hold(snapshot: &chat::Snapshot) -> Option<String> {
 
 /// The account home `session` launches its provider in, as its launch names it.
 fn chat_account_home(session: &chat::Session) -> Option<&str> {
+    if session.launch.provider == Provider::Antigravity {
+        // Its home is an option of its command, not a variable.
+        return crate::agent::antigravity::selected_home(&session.launch.recipe.arguments)
+            .ok()??
+            .to_str();
+    }
     let variable = account::home_variable(session.launch.provider)?;
     session
         .launch
@@ -9021,6 +9035,33 @@ fn fresh_chat_session(
     Ok(session)
 }
 
+/// Replace the home and its credential policy while keeping the launch options.
+fn bind_chat_account(recipe: &mut LaunchRecipe, account: &Account) -> Result<(), String> {
+    let names = account::credential_overrides(account.provider);
+    recipe
+        .environment
+        .retain(|name, _| !names.contains(&name.as_str()));
+    recipe
+        .unset_environment
+        .retain(|name| !names.contains(&name.as_str()));
+    recipe.unset_environment.extend(
+        account
+            .credential_overrides()
+            .iter()
+            .map(|name| (*name).to_owned()),
+    );
+    if crate::device::is_remote()
+        && matches!(account.home, account::AccountHome::System)
+        && let Some(variable) = account::home_variable(account.provider)
+    {
+        // The owning device resolves its system home when it hasn't reported it.
+        recipe.environment.remove(variable);
+        recipe.unset_environment.remove(variable);
+        return Ok(());
+    }
+    account.bind_home(recipe)
+}
+
 /// What a draft for `provider` shows before anything runs: the models the
 /// provider listed last, the one chosen among them, and the controls every
 /// conversation of that provider offers.
@@ -10030,50 +10071,69 @@ impl Cagents {
 
     /// Points a draft at account `id` of its own provider.
     fn choose_chat_account(&mut self, target: Target, id: AccountId) -> Task<Message> {
+        self.known_account(&id)
+            .and_then(|account| self.select_chat_draft_account(target, &account, false))
+            .unwrap_or_else(Task::none)
+    }
+
+    /// Rebind an unstarted draft while keeping its permission mode and other
+    /// launch options. A failed rebind leaves the draft in place.
+    fn select_chat_draft_account(
+        &mut self,
+        target: Target,
+        account: &Account,
+        automatic: bool,
+    ) -> Option<Task<Message>> {
         if self.chat_start_pending(target.card) {
-            return Task::none();
+            return None;
         }
-        let Some(account) = self.known_account(&id) else {
-            return Task::none();
-        };
-        let Some(runtime) = self.chat_runtime_mut(target) else {
-            return Task::none();
-        };
+        let recovering = account.provider == Provider::Antigravity
+            && self.chat_ui.removed_accounts.contains(&target.card);
+        let runtime = self.chat_runtime_mut(target)?;
         runtime.close_account_picker();
-        if !runtime.choosing() || account.provider != runtime.session.launch.provider {
-            return Task::none();
+        if !runtime.choosing()
+            || !runtime.session.is_unstarted()
+            || account.provider != runtime.session.launch.provider
+        {
+            return None;
         }
-        let mut session = match fresh_chat_session(
-            account.provider,
-            runtime.session.id,
-            runtime.session.launch.recipe.working_directory.clone(),
-            &account,
-            false,
-        ) {
-            Ok(session) => session,
-            Err(error) => {
-                runtime.error = Some(error);
-                return Task::none();
-            }
-        };
-        // A picker choice is a pin, even if it chooses the same home as the
-        // automatic router. Keep it across saves, restarts and terminal views.
-        session
-            .launch
-            .recipe
-            .environment
-            .remove(account::routing::AUTOMATIC_MARKER);
-        // Another account runs the same model and effort.
-        draft_choice::carry(&runtime.session, &mut session);
+        let mut session = runtime.session.clone();
+        let recipe = &mut session.launch.recipe;
+        if let Err(error) = bind_chat_account(recipe, account) {
+            runtime.composer_note = Some(format!(
+                "Couldn’t change accounts while keeping this draft’s launch settings. Your message wasn’t sent. {error}"
+            ));
+            return None;
+        }
+        // The picker is a pin even when it names the account already in use.
+        if automatic {
+            recipe
+                .environment
+                .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+        } else {
+            recipe
+                .environment
+                .remove(account::routing::AUTOMATIC_MARKER);
+        }
+        if automatic && chat_account_home(&session) == chat_account_home(&runtime.session) {
+            runtime.composer_note =
+                Some("Couldn’t select the available account. Your message wasn’t sent.".into());
+            return None;
+        }
         if session == runtime.session {
-            return Task::none();
+            return Some(Task::none());
         }
         runtime.session = session.clone();
         runtime.release_start_block();
+        runtime.composer_note = None;
         Arc::make_mut(&mut runtime.snapshot).skills.clear();
         runtime.completion.restart(true);
+        if recovering {
+            runtime.error = None;
+            self.chat_ui.removed_accounts.remove(&target.card);
+        }
         self.replace_chat_conversation(target.card, session);
-        self.load_draft_details(target)
+        Some(self.load_draft_details(target))
     }
 
     /// The managed account `session` was recorded on, when the account list
@@ -10270,6 +10330,8 @@ impl Cagents {
         self.change_chat_account(card, id, None, None)
     }
 
+    // For an existing Antigravity chat this finds the account a new chat
+    // could use. Antigravity cannot move the existing conversation there.
     fn automatic_chat_account(
         &self,
         target: Target,
@@ -10294,6 +10356,7 @@ impl Cagents {
                 .map(String::as_str)
                 != Some("1")
             || slash_invocation(&runtime.composer.text(), &runtime.snapshot).is_some()
+            || resume_invocation(&runtime.composer.text()).is_some()
         {
             return None;
         }
@@ -10324,6 +10387,76 @@ impl Cagents {
         ))
     }
 
+    fn new_chat_on_available_account(&mut self, target: Target) -> Task<Message> {
+        if !self.chat_provider_available(Provider::Antigravity) {
+            return Task::none();
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
+            return Task::none();
+        };
+        if runtime.target != target
+            || runtime.composer_note.as_deref() != Some(ANTIGRAVITY_NEW_CHAT_NOTE)
+        {
+            return Task::none();
+        }
+        let Some((account, Some(_), _)) = self.automatic_chat_account(target, PromptMode::Send)
+        else {
+            if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.composer_note = Some(
+                    "Another Antigravity account isn’t available for this draft right now. Your message is still here."
+                        .into(),
+                );
+            }
+            return Task::none();
+        };
+        if account.provider != Provider::Antigravity {
+            return Task::none();
+        }
+        let directory = runtime.session.launch.recipe.working_directory.clone();
+        let draft = runtime.composer.text();
+        let attachments = runtime.attachments.clone();
+        let model = (
+            runtime.snapshot.selected_model.clone(),
+            runtime.snapshot.reasoning.clone(),
+        );
+        let permission_mode = runtime.chosen_permission_mode().map(str::to_owned);
+        if self.refuse_in_deleting_worktree(&directory) {
+            return Task::none();
+        }
+        let mut session = match fresh_chat_session(
+            account.provider,
+            TerminalId::new(),
+            directory,
+            &account,
+            false,
+        ) {
+            Ok(session) => session,
+            Err(error) => {
+                self.status = Some(TransientNotice::error(error));
+                return Task::none();
+            }
+        };
+        if let Some(mode) = permission_mode
+            && !chat::apply_acp_permission_mode(&mut session.launch.recipe, account.provider, &mode)
+        {
+            if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.composer_note = Some(
+                    "The permission mode can’t be kept on the other account. Your draft is still here.".into(),
+                );
+            }
+            return Task::none();
+        }
+        draft_choice::set(&mut session, &model);
+        let (card, task) =
+            self.insert_chat_card_as(session, Some(target.card), false, None, None, None);
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            runtime.replace_draft(text_editor::Content::with_text(&draft));
+            runtime.replace_attachments(attachments);
+        }
+        self.persist();
+        task
+    }
+
     fn change_chat_account(
         &mut self,
         card: CardId,
@@ -10345,6 +10478,9 @@ impl Cagents {
         let Some(CardKind::Chat(source)) = self.card_state(card).map(|state| &state.kind) else {
             return Task::none();
         };
+        if source.launch.provider == Provider::Antigravity {
+            return Task::none();
+        }
         let Some(account) = self
             .known_account(&id)
             .filter(|account| account.provider == source.launch.provider)
@@ -10358,24 +10494,7 @@ impl Cagents {
         replacement.id = TerminalId::new();
         replacement.proof = None;
         replacement.terminal = None;
-        let names = account::credential_overrides(account.provider);
-        replacement
-            .launch
-            .recipe
-            .environment
-            .retain(|name, _| !names.contains(&name.as_str()));
-        replacement
-            .launch
-            .recipe
-            .unset_environment
-            .retain(|name| !names.contains(&name.as_str()));
-        replacement.launch.recipe.unset_environment.extend(
-            account
-                .credential_overrides()
-                .iter()
-                .map(|name| (*name).to_owned()),
-        );
-        if account.bind_home(&mut replacement.launch.recipe).is_err() {
+        if bind_chat_account(&mut replacement.launch.recipe, &account).is_err() {
             return Task::none();
         }
         if !chat::is_account_recovery(&source, &replacement) {
@@ -10437,6 +10556,26 @@ impl Cagents {
         })
     }
 
+    /// The Antigravity home refused at start still needs to be linked before
+    /// retrying this launch.
+    pub(super) fn antigravity_recovery_home(&self, card: CardId) -> Option<&str> {
+        if !self.chat_ui.removed_accounts.contains(&card) {
+            return None;
+        }
+        let CardKind::Chat(source) = &self.card_state(card)?.kind else {
+            return None;
+        };
+        if source.launch.provider != Provider::Antigravity
+            || (source.launch.session_id.is_none() && !source.is_unstarted())
+        {
+            return None;
+        }
+        if self.chat_account_is_listed(Provider::Antigravity, &source.launch.recipe) {
+            return None;
+        }
+        chat_account_home(source)
+    }
+
     pub(super) fn account_recovery_controls(&self, card: CardId) -> Option<Element<'_, Message>> {
         if self.chat_retry_blocked(card) || !self.chat_ui.removed_accounts.contains(&card) {
             return None;
@@ -10444,21 +10583,26 @@ impl Cagents {
         let Some(CardKind::Chat(source)) = self.card_state(card).map(|state| &state.kind) else {
             return None;
         };
-        source.launch.session_id.as_ref()?;
-        let choices = self
-            .chat_accounts(source.launch.provider, &source.launch.recipe)
-            .into_iter()
-            .flat_map(|accounts| accounts.choices)
-            .filter(|choice| !choice.selected)
-            .collect::<Vec<_>>();
         let pending = self.chat_start_pending(card);
         let restorable = self.chat_ui.restorable_accounts.get(&card);
+        let antigravity = source.launch.provider == Provider::Antigravity;
+        let home = self.antigravity_recovery_home(card);
+        let draft = source.is_unstarted();
+        if source.launch.session_id.is_none() && !(draft && home.is_some()) {
+            return None;
+        }
+        if antigravity && home.is_none() && restorable.is_none() {
+            // The account is listed again. Retry starts this same chat.
+            return None;
+        }
         let restoring = restorable.map(|restorable| restorable.restoring);
         // Choosing another account while the conversation's own is being
         // restored would start it twice.
         let busy = pending || restoring == Some(true);
         let mut content: Vec<Element<'_, Message>> = Vec::new();
-        if let Some(restorable) = restorable {
+        if let Some(restorable) =
+            restorable.filter(|restorable| !antigravity || restorable.failure.is_none())
+        {
             // The conversation's own account is the one that holds its
             // history, so getting it back comes before moving elsewhere.
             content.push(
@@ -10485,45 +10629,75 @@ impl Cagents {
                     .into()
             });
         }
-        content.push(
-            design::caption(if pending {
-                "Checking the saved conversation on the selected account…"
-            } else if restoring.is_some() {
-                "Or continue on another account. The conversation's identity stays unchanged until the provider confirms it."
-            } else {
-                "Continue this saved conversation on another account. Its identity stays unchanged until the provider confirms it."
-            })
-            .into(),
-        );
-        if choices.is_empty() && !pending && restoring.is_none() {
+        if antigravity {
+            if content.is_empty() {
+                let home = home?;
+                content.extend([
+                    design::caption(if draft {
+                        RELINK_DRAFT_NOTE
+                    } else {
+                        "Relink the original account home, then retry this conversation."
+                    })
+                    .into(),
+                    widget::selectable_text(self.account_ui.display_home_path(home))
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .into(),
+                    crate::ui_controls::button::primary("Relink original home")
+                        .on_press_maybe((!pending).then(|| {
+                            Message::AccountUi(account_ui::Action::RelinkAntigravityHome(
+                                home.to_owned(),
+                            ))
+                        }))
+                        .into(),
+                ]);
+            }
+        } else {
+            let choices = self
+                .chat_accounts(source.launch.provider, &source.launch.recipe)
+                .into_iter()
+                .flat_map(|accounts| accounts.choices)
+                .filter(|choice| !choice.selected)
+                .collect::<Vec<_>>();
             content.push(
-                design::caption("Add or sign in to another account in Accounts to continue.")
+                design::caption(if pending {
+                    "Checking the saved conversation on the selected account…"
+                } else if restoring.is_some() {
+                    "Or continue on another account. The conversation's identity stays unchanged until the provider confirms it."
+                } else {
+                    "Continue this saved conversation on another account. Its identity stays unchanged until the provider confirms it."
+                })
+                .into(),
+            );
+            if choices.is_empty() && !pending && restoring.is_none() {
+                content.push(
+                    design::caption("Add or sign in to another account in Accounts to continue.")
+                        .into(),
+                );
+            }
+            for choice in choices {
+                content.push(
+                    crate::ui_controls::button::secondary(format!(
+                        "{}{}",
+                        choice.label,
+                        if choice.detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", choice.detail)
+                        }
+                    ))
+                    .on_press_maybe((!busy).then_some(Message::ChatUi(Action::RecoverAccount(
+                        card,
+                        choice.id.clone(),
+                    ))))
+                    .into(),
+                );
+            }
+            content.push(
+                crate::ui_controls::button::secondary("Open Accounts")
+                    .on_press(Message::AccountUi(account_ui::Action::OpenPane))
                     .into(),
             );
         }
-        for choice in choices {
-            content.push(
-                crate::ui_controls::button::secondary(format!(
-                    "{}{}",
-                    choice.label,
-                    if choice.detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {}", choice.detail)
-                    }
-                ))
-                .on_press_maybe((!busy).then_some(Message::ChatUi(Action::RecoverAccount(
-                    card,
-                    choice.id.clone(),
-                ))))
-                .into(),
-            );
-        }
-        content.push(
-            crate::ui_controls::button::secondary("Open Accounts")
-                .on_press(Message::AccountUi(account_ui::Action::OpenPane))
-                .into(),
-        );
         Some(
             widget::container(crate::interaction::overflow_fade_y(
                 widget::scrollable(
@@ -14081,6 +14255,7 @@ impl Cagents {
     /// anything an earlier start of this card may have left in the daemon.
     fn start_chat_draft(&mut self, target: Target) -> Task<Message> {
         if self.chat_start_pending(target.card)
+            || self.antigravity_recovery_home(target.card).is_some()
             || self
                 .card_state(target.card)
                 .is_none_or(|state| !state.existence.is_open())
@@ -16103,6 +16278,9 @@ impl Cagents {
             Action::ChooseAccount(target, id) => {
                 return self.choose_chat_account(target, id);
             }
+            Action::NewChatOnAvailableAccount(target) => {
+                return self.new_chat_on_available_account(target);
+            }
             Action::RecoverAccount(card, id) => return self.recover_chat_account(card, id),
             Action::RestoreAccount(card) => return self.restore_chat_account(card),
             Action::AccountRestored(card, result) => {
@@ -17126,13 +17304,28 @@ impl Cagents {
                         // an identity of its own.
                         // Each refusal follows the reader's own send, so
                         // each one asks for its account to be restored.
+                        let account_refused = failure.recovery == chat::Recovery::Account
+                            && attempt.session.launch.provider == Provider::Antigravity
+                            && chat_account_home(&attempt.session).is_some();
+                        if account_refused {
+                            // The local account list can still be catching up
+                            // with the daemon's refusal.
+                            self.chat_ui.removed_accounts.insert(target.card);
+                        }
+                        let needs_link = account_refused
+                            && !self.chat_account_is_listed(
+                                Provider::Antigravity,
+                                &attempt.session.launch.recipe,
+                            );
                         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                             runtime.unqueue();
                             runtime.capacity_refusal = (failure.recovery
                                 == chat::Recovery::Capacity)
                                 .then(|| failure.message.clone());
                             runtime.start_blocked = blocked_recovery::Reopen::of(failure.recovery);
-                            runtime.error = Some(failure.message);
+                            // The relink controls explain this refusal and
+                            // disappear when the home becomes available again.
+                            runtime.error = (!needs_link).then_some(failure.message);
                         }
                         let restore = match failure.recovery {
                             chat::Recovery::Account => {
@@ -17847,7 +18040,10 @@ impl Cagents {
                 return self.resume_after_sign_in(target);
             }
             Action::Reconnect(target) => {
-                if self.chat_start_pending(target.card) || self.chat_retry_blocked(target.card) {
+                if self.chat_start_pending(target.card)
+                    || self.chat_retry_blocked(target.card)
+                    || self.antigravity_recovery_home(target.card).is_some()
+                {
                     return Task::none();
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -17889,7 +18085,10 @@ impl Cagents {
                 return self.start_chat(target.card, session, intent, None, false);
             }
             Action::ResumeSaved(target) => {
-                if self.chat_start_pending(target.card) || self.chat_retry_blocked(target.card) {
+                if self.chat_start_pending(target.card)
+                    || self.chat_retry_blocked(target.card)
+                    || self.antigravity_recovery_home(target.card).is_some()
+                {
                     return Task::none();
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -18354,33 +18553,21 @@ impl Cagents {
                     self.automatic_chat_account(target, mode)
                 {
                     if generation.is_none() {
-                        let home = |app: &Self| match app.cards.get(&target.card) {
-                            Some(CardRuntime::Chat(runtime)) => {
-                                chat_account_home(&runtime.session).map(str::to_owned)
-                            }
-                            _ => None,
+                        let Some(changed) = self.select_chat_draft_account(target, &account, true)
+                        else {
+                            return Task::none();
                         };
-                        let before = home(self);
-                        let task = self.choose_chat_account(target, account.id());
-                        // An account that could not be taken says why; sending
-                        // again would only choose it again.
-                        if home(self) == before {
-                            return task;
-                        }
+                        let held_for_update = self.chat_held_for_update(target);
                         if let Some(runtime) = self.chat_runtime_mut(target) {
-                            runtime
-                                .session
-                                .launch
-                                .recipe
-                                .environment
-                                .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
-                            let session = runtime.session.clone();
-                            self.replace_chat_conversation(target.card, session);
+                            runtime.update_holds = held_for_update;
                         }
-                        return Task::batch([
-                            task,
-                            self.handle_chat_ui(Action::Submit(target, mode)),
-                        ]);
+                        return Task::batch([changed, self.start_chat_draft(target)]);
+                    }
+                    if account.provider == Provider::Antigravity {
+                        if let Some(runtime) = self.chat_runtime_mut(target) {
+                            runtime.composer_note = Some(ANTIGRAVITY_NEW_CHAT_NOTE.into());
+                        }
+                        return Task::none();
                     }
                     // The daemon closes the conversation before moving it, and
                     // a conversation that looks finished can still hold a

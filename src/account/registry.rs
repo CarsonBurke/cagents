@@ -373,7 +373,7 @@ impl Registry {
                     .filter_map(|account| account.resolved_home()),
             );
         }
-        for provider in Account::ISOLATED_PROVIDERS {
+        for provider in Account::PROVIDERS {
             let name = provider.executable();
             if self.defaults.get(name) != next.defaults.get(name)
                 || self.system_labels.get(name) != next.system_labels.get(name)
@@ -906,7 +906,7 @@ impl Registry {
             self.released.push(key);
         }
         self.released.retain(|released| {
-            super::Account::ISOLATED_PROVIDERS
+            super::Account::PROVIDERS
                 .iter()
                 .any(|provider| homes.is_kept(*provider, *released))
         });
@@ -1104,6 +1104,9 @@ pub enum LaunchAccountError {
     Archived {
         provider: Provider,
     },
+    /// An existing Antigravity directory outside the managed namespace is
+    /// no longer listed. Its conversations can reopen once it is linked.
+    UnregisteredAntigravityHome,
     Unreadable(io::Error),
 }
 
@@ -1131,6 +1134,9 @@ impl std::fmt::Display for LaunchAccountError {
                 formatter,
                 "This {} account was archived. Choose another account with this conversation's history.",
                 provider.label()
+            ),
+            Self::UnregisteredAntigravityHome => formatter.write_str(
+                "This Antigravity home isn't linked. Link it again to resume the conversation.",
             ),
             Self::Unreadable(error) => {
                 write!(formatter, "Cannot verify the selected account: {error}")
@@ -1424,7 +1430,7 @@ impl Store {
                     && entry.linked_home.as_deref() == Some(path)
                     && !registry.is_archived(entry.key)
             }) {
-                return Err(unavailable_antigravity_home());
+                return Err(LaunchAccountError::UnregisteredAntigravityHome);
             }
         }
         for (provider, key) in selected {
@@ -1811,7 +1817,7 @@ impl Store {
             if registry.find(key).is_some() {
                 continue;
             }
-            for provider in Account::ISOLATED_PROVIDERS {
+            for provider in Account::PROVIDERS {
                 if !homes.is_released(provider, key)
                     && homes.is_unregistered(&registry, provider, key)
                     && let Err(error) = homes.mark_released(provider, key)
@@ -1970,7 +1976,7 @@ mod provider_name {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Provider, D::Error> {
         let name = String::deserialize(deserializer)?;
-        super::super::Account::ISOLATED_PROVIDERS
+        super::super::Account::PROVIDERS
             .into_iter()
             .find(|provider| provider.executable() == name)
             .ok_or_else(|| D::Error::custom(format!("unknown account provider {name:?}")))
@@ -2101,8 +2107,31 @@ mod tests {
             })
             .unwrap();
         assert!(authorize(Some(&managed)).is_err());
-        assert!(authorize(Some(&linked)).is_err());
+        assert!(matches!(
+            authorize(Some(&linked)),
+            Err(LaunchAccountError::UnregisteredAntigravityHome)
+        ));
         assert!(managed.is_dir() && linked.is_dir());
+        // Relinking is admission to the exact original history, even after
+        // giving the linked row a different key or releasing the managed one.
+        store
+            .update(|registry| {
+                for home in [&managed, &linked] {
+                    registry
+                        .link(
+                            provider,
+                            Uuid::new_v4(),
+                            home.clone(),
+                            Some(&system),
+                            Some(&homes),
+                            4,
+                        )
+                        .unwrap();
+                }
+            })
+            .unwrap();
+        assert!(authorize(Some(&managed)).unwrap().is_some());
+        assert!(authorize(Some(&linked)).unwrap().is_some());
     }
 
     #[test]

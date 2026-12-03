@@ -2055,6 +2055,8 @@ impl Cagents {
                     ),
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
+                    self.antigravity_recovery_home(card).is_some(),
+                    self.chat_provider_available(current),
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),
                 );
@@ -3754,6 +3756,8 @@ impl Runtime {
             None,
             fresh_available,
             None,
+            false,
+            true,
             None,
         )
     }
@@ -3775,6 +3779,8 @@ impl Runtime {
         reset_controls: Option<crate::app::account_ui::resets::Controls>,
         fresh_available: bool,
         provider_note: Option<String>,
+        waiting_for_account_home: bool,
+        provider_available: bool,
         pane_title: Option<&str>,
     ) -> Element<'a, Message> {
         let transition = transition.into();
@@ -3788,6 +3794,7 @@ impl Runtime {
         let target = self.target;
         // Nothing is sent past a first message still waiting to go.
         let available = self.composer_available(transitioning);
+        let can_copy_draft = available && provider_available;
         let snapshot = &self.snapshot;
         // One theme lookup and one settings value per frame, rather than one
         // per rendered message.
@@ -4531,8 +4538,9 @@ impl Runtime {
                     }))
                     .into(),
             );
-        } else if self.start_blocked.is_some()
-            || ((self.disconnected || self.provider_stopped()) && self.auth_error().is_none())
+        } else if !waiting_for_account_home
+            && (self.start_blocked.is_some()
+                || ((self.disconnected || self.provider_stopped()) && self.auth_error().is_none()))
         {
             content.push(self.stopped_controls(
                 transitioning,
@@ -4553,7 +4561,7 @@ impl Runtime {
                 .into(),
             );
         }
-        if !self.closed_elsewhere && self.auth_error().is_some() {
+        if !self.closed_elsewhere && !waiting_for_account_home && self.auth_error().is_some() {
             content.push(auth_recovery::view(self, recovery, !transitioning));
         }
         // A question stays on this surface until the reader resolves it: no
@@ -4760,9 +4768,15 @@ impl Runtime {
         // the moment the preference changed. The steering and queueing modes
         // still say so, because there the mode is not what a reader expects
         // Enter to do.
-        let unsendable = self
-            .start_blocked
-            .map(|reopen| reopen.unsendable(fresh_available));
+        let unsendable = waiting_for_account_home
+            .then_some(blocked_recovery::Unsendable {
+                placeholder: "Relink to send",
+                reason: "relink the original account home before sending",
+            })
+            .or_else(|| {
+                self.start_blocked
+                    .map(|reopen| reopen.unsendable(fresh_available))
+            });
         let placeholder = composer_hint(
             transitioning,
             unsendable,
@@ -5052,6 +5066,7 @@ impl Runtime {
                         .on_press_maybe(
                             (available
                                 && !self.start_blocked.is_some()
+                                && !waiting_for_account_home
                                 && !self.provider_coming_up())
                             .then(|| action(Action::SubmitControl(target, mode))),
                         )
@@ -5092,7 +5107,7 @@ impl Runtime {
                             .chain(self.restored_waiting_notice())
                             .chain(self.dictation_view())
                             .chain(self.side_question_view())
-                            .chain(self.composer_note_view(provider_note))
+                            .chain(self.composer_note_view(provider_note, can_copy_draft))
                             // Above the draft, so the row with Stop keeps
                             // its place for the second press.
                             .chain(self.stop_confirmation())
@@ -6193,7 +6208,9 @@ impl Runtime {
                 ),
                 usage(
                     crate::interaction::RichTip::new(accounts.current.to_owned()).note(
-                        if !accounts.choosable {
+                        if self.session.launch.provider == Provider::Antigravity && !self.is_draft() {
+                            "Antigravity keeps this conversation on its original account. Start a new chat to use another account."
+                        } else if !accounts.choosable {
                             "The only account signed in for this agent."
                         } else if self
                             .session
@@ -7736,43 +7753,63 @@ impl Runtime {
     ///
     /// Without one, a draft whose provider isn't installed says so, before
     /// it is tried. That follows Accounts, so it has nothing to dismiss.
-    fn composer_note_view(&self, provider_note: Option<String>) -> Option<Element<'_, Message>> {
-        let (note, dismiss): (Cow<'_, str>, _) = match self.composer_note.as_deref() {
+    fn composer_note_view(
+        &self,
+        provider_note: Option<String>,
+        can_copy_draft: bool,
+    ) -> Option<Element<'_, Message>> {
+        let (mut note, dismiss): (Cow<'_, str>, _) = match self.composer_note.as_deref() {
             Some(note) => (note.into(), true),
             None => (provider_note?.into(), false),
         };
-        Some(
-            widget::container(
-                widget::row::with_children(
-                    [
-                        crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
-                        design::caption(note)
-                            .class(cosmic::theme::Text::Custom(design::warning_text))
-                            .wrapping(iced::widget::text::Wrapping::Word)
-                            .width(Length::Fill)
-                            .into(),
-                    ]
-                    .into_iter()
-                    .chain(dismiss.then(|| {
-                        small_icon(
-                            Icon::Close,
-                            "Dismiss",
-                            Action::DismissComposerNote(self.target),
-                        )
-                    }))
-                    .collect::<Vec<_>>(),
-                )
-                .spacing(step::GAP_S)
-                .align_y(Alignment::Center),
+        let copy_draft = if note != ANTIGRAVITY_NEW_CHAT_NOTE {
+            None
+        } else if can_copy_draft {
+            Some(
+                crate::ui_controls::button::secondary("Copy draft to new chat")
+                    .on_press(action(Action::NewChatOnAvailableAccount(self.target)))
+                    .into(),
             )
-            .width(Length::Fill)
-            .padding(step::GAP_S)
-            .class(design::surface(
-                Some(design::sunken),
-                [design::RADIUS_M, design::RADIUS_M, 0.0, 0.0],
-                false,
-            ))
-            .into(),
+        } else {
+            note = ANTIGRAVITY_ORIGINAL_HOME_NOTE.into();
+            None
+        };
+        let notice = widget::row::with_children(
+            [
+                crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+                design::caption(note)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .width(Length::Fill)
+                    .into(),
+            ]
+            .into_iter()
+            .chain(dismiss.then(|| {
+                small_icon(
+                    Icon::Close,
+                    "Dismiss",
+                    Action::DismissComposerNote(self.target),
+                )
+            })),
+        )
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center);
+        let content: Element<'_, Message> = match copy_draft {
+            Some(copy_draft) => widget::column::with_children([notice.into(), copy_draft])
+                .spacing(step::GAP_XS)
+                .into(),
+            None => notice.into(),
+        };
+        Some(
+            widget::container(content)
+                .width(Length::Fill)
+                .padding(step::GAP_S)
+                .class(design::surface(
+                    Some(design::sunken),
+                    [design::RADIUS_M, design::RADIUS_M, 0.0, 0.0],
+                    false,
+                ))
+                .into(),
         )
     }
 
