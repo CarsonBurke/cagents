@@ -9276,6 +9276,20 @@ fn draft_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<St
     }
 }
 
+fn device_antigravity_draft_mode(
+    account: &AccountId,
+    reply: crate::device_service::Reply,
+) -> &'static str {
+    use crate::device_service::{AccountSnapshot, Reply};
+    if let Reply::Accounts(value) = reply
+        && serde_json::from_value::<AccountSnapshot>(value)
+            .is_ok_and(|snapshot| snapshot.antigravity_bypass_accounts.contains(account))
+    {
+        return chat::ANTIGRAVITY_BYPASS;
+    }
+    ANTIGRAVITY_ASK
+}
+
 enum CodexRecipePolicy<'a> {
     Known(Option<&'static str>),
     Config {
@@ -10861,21 +10875,15 @@ impl Cagents {
         cosmic::task::future(async move {
             let mode = tokio::task::spawn_blocking(move || {
                 if remote {
-                    let bypass = account.is_some_and(|account| {
-                        use crate::device_service::{Operation, Reply, request};
-                        matches!(
-                            request(Operation::AntigravityDraftBypass { account }),
-                            Ok(Reply::AntigravityDraftBypass(true))
-                        )
-                    });
-                    return Some(
-                        if bypass {
-                            chat::ANTIGRAVITY_BYPASS
-                        } else {
-                            ANTIGRAVITY_ASK
-                        }
-                        .into(),
-                    );
+                    use crate::device_service::{Operation, request};
+                    let mode = account
+                        .and_then(|account| {
+                            request(Operation::AccountsRead)
+                                .ok()
+                                .map(|reply| device_antigravity_draft_mode(&account, reply))
+                        })
+                        .unwrap_or(ANTIGRAVITY_ASK);
+                    return Some(mode.into());
                 }
                 draft_permission_mode(&recipe, provider)
             })
@@ -12346,8 +12354,10 @@ impl Cagents {
             subscriptions.push(find_navigation::availability());
         }
         if visible().any(|runtime| runtime.inherits_antigravity_permissions()) {
+            // Device reads carry the whole account list over the connection.
+            let refresh_seconds = if crate::device::is_remote() { 12 } else { 3 };
             subscriptions.push(
-                iced::time::every(Duration::from_secs(3))
+                iced::time::every(Duration::from_secs(refresh_seconds))
                     .map(|_| Message::ChatUi(Action::RefreshDraftPermissions)),
             );
         }

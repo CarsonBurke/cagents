@@ -112,11 +112,6 @@ pub enum Operation {
     /// every check has let its pane go. Appended wire tag.
     CloseTerminalProof(Box<crate::close_proof::CloseProofRequest>),
     CloseTerminalRetained(Box<crate::close_proof::RetainedCloseRequest>),
-    /// The initial permission for a draft on one of this device's accounts.
-    /// Appended wire tag.
-    AntigravityDraftBypass {
-        account: crate::account::AccountId,
-    },
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -238,7 +233,6 @@ pub enum Reply {
     /// wire tag.
     TerminalCloseProof(crate::close_proof::CloseProofReply),
     TerminalRetainedClosed,
-    AntigravityDraftBypass(bool),
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -307,7 +301,7 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::ProjectNavigation { repository, kind } => {
             navigation(repository, kind).map(Reply::ProjectNavigation)
         }
-        Operation::AccountsRead | Operation::AccountsRefresh => accounts(),
+        Operation::AccountsRead | Operation::AccountsRefresh => accounts(|| {}),
         // Under the daemon, account preference changes run typed, through
         // [`account_default`] and [`update_accounts`], so a held account list
         // reaches the window as a retryable refusal.
@@ -342,9 +336,6 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
             Ok(Reply::Saved)
         }
         Operation::Skills { launch } => Ok(Reply::Skills(crate::chat::skills::discover(&launch))),
-        Operation::AntigravityDraftBypass { account } => {
-            antigravity_draft_bypass(&account).map(Reply::AntigravityDraftBypass)
-        }
         Operation::AccountLogin { account } => account_login(account),
         Operation::AccountProbe { account, force } => probe_account(account, force, false),
         Operation::AccountProbeAfterLogin { account } => probe_account(account, true, true),
@@ -3343,23 +3334,18 @@ pub struct AccountSnapshot {
         crate::account::cache::CatalogObservation,
     >,
     pub installed: std::collections::BTreeMap<crate::agent::Provider, bool>,
+    /// Device accounts whose settings grant bypass for new Antigravity chats.
+    /// An older device leaves this empty, so its unnamed drafts ask.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub antigravity_bypass_accounts: std::collections::BTreeSet<crate::account::AccountId>,
 }
 #[cfg(feature = "host")]
-fn antigravity_draft_bypass(id: &crate::account::AccountId) -> Result<bool, String> {
-    use crate::account::{home::Homes, registry::Store};
+fn antigravity_draft_bypass(account: &crate::account::Account) -> bool {
     use crate::agent::Provider;
 
-    let registry = Store::installation()
-        .map(|store| store.load())
-        .transpose()
-        .map_err(|error| error.to_string())?
-        .unwrap_or_default();
-    let homes = Homes::installation();
-    let account = registry
-        .accounts(homes.as_ref())
-        .into_iter()
-        .find(|account| account.provider == Provider::Antigravity && account.id() == *id)
-        .ok_or("This device does not know this Antigravity account")?;
+    if account.provider != Provider::Antigravity {
+        return false;
+    }
     let mut recipe = crate::model::LaunchRecipe {
         program: Provider::Antigravity.executable().into(),
         arguments: Vec::new(),
@@ -3367,12 +3353,13 @@ fn antigravity_draft_bypass(id: &crate::account::AccountId) -> Result<bool, Stri
         environment: Default::default(),
         unset_environment: Default::default(),
     };
-    account.bind_home(&mut recipe)?;
-    Ok(crate::chat::antigravity_configured_bypass(&recipe))
+    account.bind_home(&mut recipe).is_ok() && crate::chat::antigravity_configured_bypass(&recipe)
 }
 
+/// Keep the interrupted-removal sweep under admission. Permission previews
+/// read settings only after the caller has released its admission guard.
 #[cfg(feature = "host")]
-fn accounts() -> Result<Reply, String> {
+pub fn accounts(release_admission: impl FnOnce()) -> Result<Reply, String> {
     use crate::account::{cache::Cache, home::Homes, probe, registry::Store};
     let homes = Homes::installation();
     let registry = match (Store::installation(), homes.as_ref()) {
@@ -3385,12 +3372,12 @@ fn accounts() -> Result<Reply, String> {
     let cache = Cache::installation();
     let search_path = probe::current_search_path();
     let installed = probe::provider_installations(search_path.as_deref());
-    let cache_keys = registry
-        .accounts(homes.as_ref())
-        .into_iter()
+    let accounts = registry.accounts(homes.as_ref());
+    let cache_keys = accounts
+        .iter()
         .filter_map(|account| account.cache_key().map(|key| (account.id(), key)))
         .collect();
-    let snapshot = AccountSnapshot {
+    let mut snapshot = AccountSnapshot {
         cache_keys,
         registry,
         homes,
@@ -3411,7 +3398,14 @@ fn accounts() -> Result<Reply, String> {
             .map(|cache| cache.catalog_observations(now))
             .unwrap_or_default(),
         installed,
+        antigravity_bypass_accounts: Default::default(),
     };
+    release_admission();
+    snapshot.antigravity_bypass_accounts = accounts
+        .iter()
+        .filter(|account| antigravity_draft_bypass(account))
+        .map(crate::account::Account::id)
+        .collect();
     serde_json::to_value(snapshot)
         .map(Reply::Accounts)
         .map_err(|error| error.to_string())

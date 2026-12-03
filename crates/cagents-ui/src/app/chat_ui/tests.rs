@@ -16877,6 +16877,37 @@ fn a_device_windows_antigravity_draft_does_not_read_this_computers_settings() {
 }
 
 #[test]
+fn a_device_drafts_permissions_follow_only_its_own_accounts_report() {
+    use crate::device_service::Reply;
+
+    let system = Account::system(Provider::Antigravity).id();
+    let alternate = Account::managed(Provider::Antigravity, uuid::Uuid::nil(), PathBuf::new()).id();
+    let older = serde_json::json!({
+        "registry": crate::account::registry::Registry::default(),
+        "homes": null,
+        "system_homes": {},
+        "entries": {},
+        "catalogs": {},
+        "installed": {},
+    });
+    assert_eq!(
+        device_antigravity_draft_mode(&system, Reply::Accounts(older.clone())),
+        ANTIGRAVITY_ASK,
+    );
+
+    let mut report = older;
+    report["antigravity_bypass_accounts"] = serde_json::json!([&alternate]);
+    assert_eq!(
+        device_antigravity_draft_mode(&system, Reply::Accounts(report.clone())),
+        ANTIGRAVITY_ASK,
+    );
+    assert_eq!(
+        device_antigravity_draft_mode(&alternate, Reply::Accounts(report)),
+        chat::ANTIGRAVITY_BYPASS,
+    );
+}
+
+#[test]
 fn draft_permission_choice_sets_the_first_turns_launch_policy() {
     let mut recipe = LaunchRecipe {
         unset_environment: Default::default(),

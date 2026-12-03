@@ -16726,6 +16726,7 @@ mod app_tests {
             cache_keys: BTreeMap::new(),
             catalogs: BTreeMap::new(),
             installed: BTreeMap::from([(provider, installed), (Provider::Claude, true)]),
+            antigravity_bypass_accounts: Default::default(),
         };
         drop(app.update(Message::AccountUi(Action::RemoteLoaded(
             generation.wrapping_sub(1),
