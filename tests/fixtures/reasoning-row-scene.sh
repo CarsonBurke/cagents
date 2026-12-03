@@ -382,7 +382,8 @@ fi
 
 # One command, then a long thought with nothing to read, then the answer:
 # the command's row, the group counting on as its strip while the agent
-# thinks, and the row again once it answers, at one scroll position.
+# thinks, and once it answers that strip with the group's time, at one
+# scroll position, then opened onto the command and the thought.
 if [ "$scene" = lone-thinking ]; then
     rm -f "$config/fixture-release.lone-think" "$config/fixture-release.lone-answer"
     cp "$here/reasoning-row-scene/lone-thinking.jsonl" "$config/fixture-frames.jsonl.next"
@@ -418,6 +419,10 @@ if [ "$scene" = lone-thinking ]; then
     [ "$finished" = true ] || late 'the turn did not finish'
     sleep 1
     shot lone-answered
+    # Opened: the command alone, or the command and how long the agent
+    # thought after it.
+    click_row 'fixture.verified'
+    shot lone-answered-open
     printf '%s\n' 'Captured a lone step before, during and after the thinking that follows it.'
     exit 0
 fi

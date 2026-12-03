@@ -336,3 +336,100 @@ fn a_lone_steps_open_choice_survives_its_strip() {
         "the group follows its step"
     );
 }
+
+/// The reported case: one command, then the agent thinks for long with
+/// nothing to read before it answers. While it thinks, the group counts on
+/// as its strip; once it has answered, that strip stays, still where the row
+/// was, and says how long the group took rather than how long the command
+/// did. Opened, it lists the command and the thinking.
+#[test]
+fn a_lone_steps_long_thinking_still_shows_once_its_turn_ends() {
+    let (mut runtime, handle) = prepared_runtime_for_test(&[prompt(), command("c1", 1_000, 2_000)]);
+    let mut tree = None;
+    let publish =
+        |runtime: &mut Runtime, tree: &mut Option<Tree>, item: Option<chat::Item>, busy: bool| {
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.generation += 1;
+            snapshot.busy = busy;
+            snapshot.items.extend(item.map(Arc::new));
+            handle.publish_delta_snapshot_for_test(snapshot);
+            runtime.refresh();
+            preparation::drain_fixture(runtime);
+            placed_texts(runtime, tree);
+            placed_texts(runtime, tree)
+        };
+    let line = |shown: &[(String, f32, f32)]| {
+        shown
+            .iter()
+            .find(|(text, ..)| text == "Ran cargo test c1")
+            .map(|(_, y, height)| (*y, *height))
+            .unwrap_or_else(|| panic!("no group line: {shown:?}"))
+    };
+    let thinking = publish(
+        &mut runtime,
+        &mut tree,
+        Some(thought("t", 2_000, 19_000)),
+        true,
+    );
+    let answered = publish(
+        &mut runtime,
+        &mut tree,
+        Some(stamped(
+            "answer",
+            chat::Role::Assistant,
+            ItemContent::Text {
+                text: "The tests pass.".into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            19_000,
+            20_000,
+        )),
+        false,
+    );
+    assert_eq!(
+        line(&answered),
+        line(&thinking),
+        "{thinking:?}\n{answered:?}"
+    );
+    let turn = &runtime.turns[0];
+    assert_eq!(runtime.lone_step(turn), None, "{turn:?}");
+    assert!(!runtime.strip_stands_for_step(turn));
+    assert!(!runtime.steps_shown(turn), "the strip stays closed");
+    // From the prompt to the end of the thought, not the command's second.
+    assert!(
+        turn.working_for(0).is_some_and(|ms| ms >= 19_000),
+        "{turn:?}"
+    );
+    let total = turn.duration_label(0).expect("a finished group's time");
+    assert!(
+        answered.iter().any(|(text, ..)| *text == total),
+        "{answered:?}"
+    );
+
+    // Opened, the strip lists the command and how long the agent thought.
+    let target = runtime.target;
+    let key = turn.key.clone();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    drop(app.handle_chat_ui(Action::ToggleTurn(target, key)));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let shown = texts(runtime, &mut None);
+    let rows: Vec<_> = shown
+        .iter()
+        .filter(|text| text.starts_with("Thought for") || text.contains("cargo test"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        rows,
+        ["Ran cargo test c1", "Ran cargo test c1", "Thought for 17s"],
+        "{shown:?}"
+    );
+    // The command opens and closes in the strip, which stays open.
+    for _ in 0..2 {
+        drop(app.handle_chat_ui(Action::Toggle(target, "c1".into())));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.group_open(&runtime.turns[0]));
+    }
+}
