@@ -9699,6 +9699,9 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
         Some("Sending to the device… 25%")
     );
     assert!(runtime.finish_attachment_insert(&second, "", Vec::new()));
+    // Its load is over, so its worker goes back to the pool, as it does when
+    // the app's load ends; the third image below needs that slot.
+    drop(second);
     assert_eq!(
         runtime.attachment_loading_caption().as_deref(),
         Some("Sending to the device… 62%")
