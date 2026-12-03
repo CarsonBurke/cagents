@@ -340,11 +340,12 @@ pub fn secondary_text(theme: &Theme) -> text::Style {
     ink(muted_icon_color(theme))
 }
 
-/// An agent's notes between its steps: inked like a qualifier, so its answer,
-/// drawn at full strength, stands out from them, yet strong enough to read
-/// comfortably as paragraphs.
+/// An agent's notes between its steps: a clear step behind its answer, drawn
+/// at full strength, so the answer is what a reader finds, yet at the
+/// contrast of ordinary body text, so the notes still read as paragraphs.
+/// The faint step: the qualifier step reads almost as strong as the answer.
 pub fn narration_color(theme: &Theme) -> Color {
-    muted_icon_color(theme)
+    faint_color(theme)
 }
 
 /// Text that reports a failure the reader is expected to act on.
@@ -469,7 +470,8 @@ mod tests {
             let answer = contrast(theme.current_container().on.into(), surface);
             let narration = contrast(narration_color(&theme), surface);
             assert!(narration >= 4.5, "{narration}");
-            assert!(narration < answer * 0.8, "{narration} against {answer}");
+            // A step a reader sees at a glance, not a shade.
+            assert!(narration < answer * 0.6, "{narration} against {answer}");
         }
     }
 
