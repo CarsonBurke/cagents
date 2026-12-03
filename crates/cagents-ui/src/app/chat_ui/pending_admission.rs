@@ -16,7 +16,10 @@ pub(in crate::app) fn same_conversation(a: &chat::Session, b: &chat::Session) ->
 pub(super) enum PendingPane {
     /// It waits for its view, which `held` says more about when the view
     /// itself is held back.
-    Waiting { held: Option<&'static str> },
+    Waiting {
+        held: Option<&'static str>,
+        retry: bool,
+    },
     /// Its saved descriptor failed its agent's proof, so it stays as saved
     /// rather than waiting to reconnect.
     Fenced,
@@ -64,12 +67,30 @@ impl Runtime {
         let mut children = Vec::new();
         // Why the pane waits leads: an update restore the daemon is still
         // running or holds, when that is the reason, above the draft it kept.
-        if let PendingPane::Waiting { held } = pending {
+        if let PendingPane::Waiting { held, retry } = pending {
             let (title, explanation) = self.update_wait.admission(held);
             if let Some(title) = title {
                 children.push(design::title(title).into());
             }
             children.push(design::body(explanation).into());
+            if retry {
+                children.push(
+                    widget::row::with_children(vec![
+                        crate::ui_controls::button::primary("Retry")
+                            .id(card_control_id(card, "failed.retry"))
+                            .name("Retry Agent")
+                            .on_press(Message::RetryCard(card))
+                            .into(),
+                        crate::ui_controls::button::secondary("Close")
+                            .id(card_control_id(card, "failed.close"))
+                            .name("Close Agent")
+                            .on_press(Message::CloseCard(card))
+                            .into(),
+                    ])
+                    .spacing(space::S)
+                    .into(),
+                );
+            }
         }
         if matches!(pending, PendingPane::Copy) {
             // A copy waits for nothing: it says what it is, and closes.
@@ -415,6 +436,7 @@ impl Cagents {
         } else {
             PendingPane::Waiting {
                 held: self.channel_pane_view_hold(card),
+                retry: self.reopening_chat_retry(card).is_some(),
             }
         }
     }

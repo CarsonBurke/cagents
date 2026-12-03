@@ -3752,6 +3752,26 @@ impl Cagents {
         .then_some(&view.scope)
     }
 
+    pub(super) fn reopening_chat_retry(
+        &self,
+        card: CardId,
+    ) -> Option<(
+        &crate::chat::Session,
+        &Scope,
+        &crate::model::HostSessionProof,
+    )> {
+        if !self.shared_views.reopening_chats.contains(&card)
+            || !self.chat_awaiting_admission(card)
+            || self.chat_start_pending(card)
+        {
+            return None;
+        }
+        let source = self.durable.pending_chat_admissions.get(&card)?;
+        let scope = self.reopening_chat_scope(card, source)?;
+        let proof = self.shared_views.reopening.as_ref()?.proof()?;
+        Some((source, scope, proof))
+    }
+
     fn attach_reopening_chats(&mut self) -> Task<Message> {
         let Some(proof) = self
             .shared_views

@@ -90,6 +90,7 @@ struct ScriptedDaemon {
     commands: Arc<Mutex<Vec<(TerminalId, crate::chat::Command)>>>,
     connections: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>>,
     stopped: Arc<AtomicBool>,
+    refuse_attachment: Arc<AtomicBool>,
     visibility_cancellations: Arc<AtomicUsize>,
     visibility_canceled: std::sync::mpsc::Receiver<u64>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -134,6 +135,7 @@ impl ScriptedDaemon {
         let commands = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(Mutex::new(Vec::new()));
         let stopped = Arc::new(AtomicBool::new(false));
+        let refuse_attachment = Arc::new(AtomicBool::new(refuse_attachment));
         let visibility_cancellations = Arc::new(AtomicUsize::new(0));
         let (visibility_canceled_tx, visibility_canceled) = std::sync::mpsc::channel();
         let cancellations = visibility_cancellations.clone();
@@ -142,6 +144,7 @@ impl ScriptedDaemon {
         let sent = commands.clone();
         let sockets = connections.clone();
         let stop = stopped.clone();
+        let refuse = refuse_attachment.clone();
         let worker = std::thread::spawn(move || {
             let proof = scripted_proof();
             let mut clients = Vec::new();
@@ -170,6 +173,7 @@ impl ScriptedDaemon {
                 let proof = proof.clone();
                 let upgrade = upgrade.clone();
                 let stop = stop.clone();
+                let refuse = refuse.clone();
                 let cancellations = cancellations.clone();
                 let visibility_canceled_tx = visibility_canceled_tx.clone();
                 clients.push(std::thread::spawn(move || {
@@ -252,7 +256,7 @@ impl ScriptedDaemon {
                                             || script.attachable.contains(&session),
                                         "unexpected attachment: {session:?}"
                                     );
-                                    if refuse_attachment {
+                                    if refuse.load(Ordering::Acquire) {
                                         ServerMessage::Error(ProtocolError::new(
                                             ProtocolErrorCode::TerminalUnavailable,
                                             "Scripted exact attachment refused",
@@ -342,6 +346,7 @@ impl ScriptedDaemon {
             commands,
             connections,
             stopped,
+            refuse_attachment,
             visibility_cancellations,
             visibility_canceled,
             worker: Some(worker),
@@ -1715,7 +1720,14 @@ fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
     assert!(app.card_state(pane.id).unwrap().existence.is_open());
 }
 
-fn exercise_reopening_attachment(change_while_attaching: bool) {
+#[derive(PartialEq, Eq)]
+enum ReopeningAttachment {
+    Succeeds,
+    RegistryChanges,
+    Retry,
+}
+
+fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
     let (mut app, active, hidden, mut pane, identity) = cached_chat();
     let CardKind::Chat(source) = &mut pane.kind else {
         unreachable!()
@@ -1732,7 +1744,7 @@ fn exercise_reopening_attachment(change_while_attaching: bool) {
             refuse_lineage: false,
             attachable: Vec::new(),
         }),
-        false,
+        scenario == ReopeningAttachment::Retry,
         true,
     );
     let text = "Continue in the same conversation";
@@ -1784,7 +1796,7 @@ fn exercise_reopening_attachment(change_while_attaching: bool) {
     });
     let mut changed = false;
     settle_observing(&mut app, connected, |app, message| {
-        if change_while_attaching
+        if scenario == ReopeningAttachment::RegistryChanges
             && !changed
             && matches!(
                 &message,
@@ -1811,12 +1823,26 @@ fn exercise_reopening_attachment(change_while_attaching: bool) {
     );
     assert_eq!(daemon.resolutions(), vec![source.clone(), source.clone()]);
     assert_eq!(daemon.requests(), vec![canonical.clone()]);
+    if scenario == ReopeningAttachment::Retry {
+        assert!(app.chat_awaiting_admission(pane.id));
+        assert!(app.reopening_chat_retry(pane.id).is_some());
+        assert!(daemon.commands.lock().unwrap().is_empty());
+        daemon.refuse_attachment.store(false, Ordering::Release);
+        let retry = app.retry_card(pane.id);
+        assert!(
+            app.reopening_chat_retry(pane.id).is_none(),
+            "only one attach attempt at a time"
+        );
+        settle(&mut app, retry);
+        assert_eq!(daemon.resolutions(), vec![source.clone(); 4]);
+        assert_eq!(daemon.requests(), vec![canonical.clone(); 2]);
+    }
 
     let (ready, target) = match app.cards.get(&pane.id).unwrap() {
         CardRuntime::Chat(runtime) => (runtime.startup_host_proof(), runtime.target),
         _ => panic!("saved chat missing"),
     };
-    if change_while_attaching {
+    if scenario == ReopeningAttachment::RegistryChanges {
         assert!(changed);
         assert!(ready.is_none());
         assert!(app.chat_awaiting_admission(pane.id));
@@ -1911,7 +1937,7 @@ fn reopening_workspace_attaches_exact_retained_chat_and_leaves_migration_pending
     if isolated("reopening_workspace_attaches_exact_retained_chat_and_leaves_migration_pending") {
         return;
     }
-    exercise_reopening_attachment(false);
+    exercise_reopening_attachment(ReopeningAttachment::Succeeds);
 }
 
 #[test]
@@ -1919,7 +1945,15 @@ fn reopening_workspace_rejects_late_attachment_after_registry_mismatch() {
     if isolated("reopening_workspace_rejects_late_attachment_after_registry_mismatch") {
         return;
     }
-    exercise_reopening_attachment(true);
+    exercise_reopening_attachment(ReopeningAttachment::RegistryChanges);
+}
+
+#[test]
+fn reopening_workspace_retries_only_the_exact_retained_attachment() {
+    if isolated("reopening_workspace_retries_only_the_exact_retained_attachment") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::Retry);
 }
 
 #[test]

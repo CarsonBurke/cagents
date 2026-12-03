@@ -3909,7 +3909,10 @@ impl Runtime {
         if self.awaiting_admission() {
             return self.pending_admission_view(
                 transcript_clearance,
-                super::pending_admission::PendingPane::Waiting { held: None },
+                super::pending_admission::PendingPane::Waiting {
+                    held: None,
+                    retry: false,
+                },
             );
         }
         let target = self.target;

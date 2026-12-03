@@ -464,7 +464,11 @@ fn observe_with_client(
     // One request subscribes and reads, so an edit applied between the two
     // cannot fall into a gap - the hazard `watch_terminals` then `list` has to
     // order around with two requests.
-    let (model, closed) = match client.watch_workspace_state() {
+    let crate::control::WorkspaceObservation {
+        model,
+        closed,
+        reopening_labels,
+    } = match client.watch_workspace_with_reopening() {
         Ok(state) => state,
         Err(ControlError::Remote { message, .. })
             if message == crate::workspace_model::REGISTRY_UNAVAILABLE =>
@@ -476,25 +480,17 @@ fn observe_with_client(
         }
         Err(error) => return Err(error.to_string()),
     };
-    let identity = model.identity;
-    let reopening = match client.workspace_registry_identity() {
-        Ok(registry) if registry == identity => None,
-        Ok(_) => return Err("The workspace registry changed while subscribing".into()),
-        Err(ControlError::Remote {
-            code: crate::terminal_ipc::ProtocolErrorCode::StoreBusy,
-            retryable: true,
-            ..
-        }) => Some(client.proof().clone()),
-        Err(error) => return Err(error.to_string()),
-    };
-    let mut labelled = HashSet::new();
-    read_new_agent_labels(client, sender, identity, &model.agents, &mut labelled)?;
-    if let Some(proof) = reopening {
+    if let Some(labels) = reopening_labels {
+        if !labels.is_empty() {
+            sender
+                .send_blocking(ModelUpdate::AgentLabels(labels))
+                .map_err(|error| error.to_string())?;
+        }
         sender
             .send_blocking(ModelUpdate::ConnectedReopening {
                 model,
                 closed,
-                proof,
+                proof: client.proof().clone(),
             })
             .map_err(|error| error.to_string())?;
         // The host ends this observation when it publishes the writer. Its
@@ -504,6 +500,9 @@ fn observe_with_client(
             Ok(_) => Err("A reopening workspace published an unexpected edit".into()),
         };
     }
+    let identity = model.identity;
+    let mut labelled = HashSet::new();
+    read_new_agent_labels(client, sender, identity, &model.agents, &mut labelled)?;
     let mut mirror = Mirror::for_model(&model);
     sender
         .send_blocking(ModelUpdate::ConnectedClosed {

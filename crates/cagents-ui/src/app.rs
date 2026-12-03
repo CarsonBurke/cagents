@@ -9469,6 +9469,9 @@ impl Cagents {
     }
 
     fn retry_card(&mut self, card: CardId) -> Task<Message> {
+        if let Some((source, scope, proof)) = self.reopening_chat_retry(card) {
+            return self.attach_reopening_chat(card, source.clone(), scope.clone(), proof.clone());
+        }
         self.retry_card_as(card, None)
     }
 

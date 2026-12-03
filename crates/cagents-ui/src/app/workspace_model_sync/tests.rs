@@ -21,8 +21,128 @@ fn receipt_response(model: WorkspaceModel) -> ServerResponse {
 
 use super::test_server::{
     connected, connected_with_closed, observed, published, publisher_connection, publisher_reply,
-    reply_to_identity,
 };
+
+#[test]
+fn reopening_watch_requires_an_explicit_reply() {
+    use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Watch {
+        OlderDaemon,
+        Reopening,
+        WriterRecovered,
+    }
+    for watch in [Watch::OlderDaemon, Watch::Reopening, Watch::WriterRecovered] {
+        let identity = uuid::Uuid::new_v4();
+        let label = (crate::model::AgentId::new(), "Existing task".to_owned());
+        let expected_label = label.clone();
+        let (mut client, server) = publisher_connection(move |peer, proof| {
+            let legacy: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(legacy.request, ClientRequest::WatchWorkspaceModel);
+            publisher_reply(
+                peer,
+                proof,
+                legacy.request_id,
+                ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::Internal,
+                    crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
+                    false,
+                )),
+            );
+            let identity_request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(
+                identity_request.request,
+                ClientRequest::ReadWorkspaceMetadata {
+                    query: crate::workspace_model::metadata::Query::Identity
+                }
+            );
+            let message = if watch == Watch::OlderDaemon {
+                "The replacement is reopening the shared workspace and its writers"
+            } else {
+                crate::workspace_model::REOPENING_WATCH_AVAILABLE
+            };
+            publisher_reply(
+                peer,
+                proof,
+                identity_request.request_id,
+                ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::StoreBusy,
+                    message,
+                    true,
+                )),
+            );
+            if watch == Watch::OlderDaemon {
+                assert!(read_frame::<ClientEnvelope>(peer).unwrap().is_none());
+                return;
+            }
+            let opted_in: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(opted_in.request, ClientRequest::WatchWorkspaceModel);
+            if watch == Watch::WriterRecovered {
+                publisher_reply(
+                    peer,
+                    proof,
+                    opted_in.request_id,
+                    ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::Internal,
+                        crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
+                        false,
+                    )),
+                );
+                return;
+            }
+            let model = WorkspaceModel {
+                identity,
+                ..Default::default()
+            };
+            publisher_reply(
+                peer,
+                proof,
+                opted_in.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceSnapshot {
+                        model,
+                        closed: vec![],
+                    },
+                },
+            );
+            let labels: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(
+                labels.request,
+                ClientRequest::ReadWorkspaceMetadata {
+                    query: crate::workspace_model::metadata::Query::AgentLabels
+                }
+            );
+            publisher_reply(
+                peer,
+                proof,
+                labels.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceMetadata(
+                        crate::workspace_model::metadata::Reply::AgentLabels {
+                            identity,
+                            labels: vec![label],
+                        },
+                    ),
+                },
+            );
+        });
+        let (tx, rx) = async_channel::unbounded();
+        let proof = client.proof().clone();
+        assert!(observe_with_client(&tx, &mut client).is_err());
+        drop(client);
+        server.join().unwrap();
+        if watch == Watch::Reopening {
+            assert!(
+                matches!(rx.try_recv().unwrap(), ModelUpdate::AgentLabels(labels) if labels == vec![expected_label])
+            );
+            assert!(
+                matches!(rx.try_recv().unwrap(), ModelUpdate::ConnectedReopening { model, proof: owner, .. } if model.identity == identity && owner == proof)
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
 
 #[test]
 fn refused_seed_is_reported_to_the_window() {
@@ -722,7 +842,6 @@ fn agent_and_rank_edges_carry_canonical_rows_without_full_reads() {
                     },
                 },
             );
-            reply_to_identity(peer, proof, identity);
             if removed {
                 labels(peer);
             }
@@ -968,7 +1087,6 @@ fn a_view_edge_applies_to_the_held_view_and_reads_only_the_scope_it_cannot() {
         );
         let watch: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
         assert_eq!(watch.request, ClientRequest::WatchWorkspaceModel);
-        let identity = watched.identity;
         send(
             &mut peer,
             Some(watch.request_id),
@@ -979,7 +1097,6 @@ fn a_view_edge_applies_to_the_held_view_and_reads_only_the_scope_it_cannot() {
                 },
             },
         );
-        reply_to_identity(&mut peer, &proof, identity);
         for (sequence, ((edit, effects), read)) in (1..).zip(edges.into_iter().zip(reads)) {
             send(
                 &mut peer,
