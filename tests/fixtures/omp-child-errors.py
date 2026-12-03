@@ -24,6 +24,7 @@ marked fixture home. It writes nothing.
 """
 
 import json
+from base64 import b64encode
 import sys
 import uuid
 from pathlib import Path
@@ -39,6 +40,8 @@ from fixture_home import require_fixture_home
 # history budget, up to 1 MiB per original (crates/cagents-chat-host/src/chat/runtime/child_diagnostics.rs).
 RETAINED_BYTES = 96 * 1024
 REFUSED_BYTES = 1024 * 1024 + 64 * 1024
+RPC_FRAME_BYTES = 1024 * 1024
+RPC_CHUNK_BYTES = 256 * 1024
 FIRST_LINE = "The fixture request failed."
 RETRY_CHILD = "retry-worker"
 RETRY_TASK = "Check the offline retry path."
@@ -78,8 +81,10 @@ def message(role, timestamp, text=None, error=None):
 
 
 class Peer:
-    def __init__(self, session):
+    def __init__(self, session, large_history):
         self.session = session
+        self.large_history = large_history
+        self.chunk_id = 0
         self.clock = 100
         self.retry_status = None
         self.delay_child_history = False
@@ -90,7 +95,23 @@ class Peer:
         ]
 
     def send(self, frame):
-        sys.stdout.write(json.dumps(frame, ensure_ascii=False) + "\n")
+        encoded = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+        if self.large_history and frame.get("command") == "get_messages_page":
+            body = encoded.encode()
+            if len(body) + 1 > RPC_FRAME_BYTES:
+                self.chunk_id += 1
+                count = (len(body) + RPC_CHUNK_BYTES - 1) // RPC_CHUNK_BYTES
+                for index, offset in enumerate(range(0, len(body), RPC_CHUNK_BYTES)):
+                    self.send({
+                        "type": "rpc_chunk",
+                        "chunkId": f"rpc-{self.chunk_id}",
+                        "index": index,
+                        "count": count,
+                        "byteLength": len(body),
+                        "data": b64encode(body[offset:offset + RPC_CHUNK_BYTES]).decode(),
+                    })
+                return
+        sys.stdout.write(encoded + "\n")
         sys.stdout.flush()
 
     def answer(self, request, data=None, error=None):
@@ -104,13 +125,34 @@ class Peer:
     def state(self):
         return {
             "sessionId": self.session,
-            "sessionName": "OMP diagnostic fixture",
+            "sessionName": "Saved OMP output" if self.large_history else "OMP diagnostic fixture",
             "isStreaming": self.held_turn is not None,
             "isCompacting": False,
             "model": {"provider": "fixture", "id": "offline", "name": "Offline fixture"},
             "thinkingLevel": "off",
             "contextUsage": {"tokens": 0, "contextWindow": 200000},
         }
+
+    def history_page(self, request):
+        if not self.large_history:
+            self.answer(request, {"messages": self.history, "nextCursor": None})
+            return
+        cursor = request.get("cursor")
+        if cursor is None:
+            call = message("assistant", 2, "")
+            call["content"] = [{"type": "toolCall", "id": "saved-scan", "name": "bash",
+                                "arguments": {"command": "collect records"}}]
+            messages = [message("user", 1, "Collect the saved records."), call]
+            next_cursor = "saved-result"
+        elif cursor == "saved-result":
+            result = message("toolResult", 3, "Offline record\n" * (17 * 1024 * 1024 // 15))
+            result.update(toolCallId="saved-scan", toolName="bash")
+            messages = [result]
+            next_cursor = "saved-summary"
+        else:
+            messages = [message("assistant", 4, "Finished collecting the saved records.")]
+            next_cursor = None
+        self.answer(request, {"messages": messages, "nextCursor": next_cursor, "totalMessages": 4})
 
     def prompt(self, request):
         if self.held_turn is not None:
@@ -210,8 +252,11 @@ class Peer:
         elif kind == "get_session_stats":
             self.answer(request, {"tokens": {"input": 0, "output": 0}})
         elif kind == "get_messages_page":
-            self.answer(request, {"messages": self.history, "nextCursor": None})
+            self.history_page(request)
         elif kind == "get_subagents":
+            if self.large_history:
+                self.answer(request, {"subagents": []})
+                return
             children = [
                 {"id": child, "agent": "task", "description": name,
                  "task": f"{name}: run the offline check", "status": "failed"}
@@ -245,14 +290,14 @@ class Peer:
 
 
 def main(arguments):
-    require_fixture_home("HOME")
+    home = require_fixture_home("HOME")
     session = str(uuid.uuid4())
     for index, argument in enumerate(arguments):
         if argument in ("--resume", "-r") and index + 1 < len(arguments):
             session = arguments[index + 1]
         elif argument.startswith("--resume="):
             session = argument.split("=", 1)[1]
-    peer = Peer(session)
+    peer = Peer(session, (home / ".config/fixture-omp-large-history").is_file())
     peer.send({"type": "ready"})
     for line in sys.stdin:
         line = line.strip()

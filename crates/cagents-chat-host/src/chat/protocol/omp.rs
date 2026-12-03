@@ -12,7 +12,8 @@ use std::{
     io::Read,
 };
 
-const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
+mod chunks;
+
 const MAX_IMAGE: u64 =
     chat::AttachmentRules::for_provider(crate::agent::Provider::Omp).max_image_bytes;
 /// The same bound the Codex adapter puts on the items it keeps live, so the two
@@ -157,8 +158,7 @@ struct Omp {
     /// missing outer option means a page could not establish coverage.
     history_opening: Option<Option<chat::OpeningTitle>>,
     requests: HashMap<String, String>,
-    chunks: HashMap<String, Chunk>,
-    dropped_chunks: HashMap<String, (usize, usize)>,
+    chunks: chunks::Reader,
     calls: HashMap<String, Call>,
     call_order: VecDeque<String>,
     usage: chat::Usage,
@@ -228,12 +228,6 @@ struct Execution {
     /// if a newer autonomous turn starts before that result arrives.
     turn_error: Option<TurnError>,
 }
-struct Chunk {
-    next: usize,
-    count: usize,
-    bytes: usize,
-    data: Vec<u8>,
-}
 /// What OMP classified a tool call as, together with the arguments it ran with.
 ///
 /// OMP splits a call across frames: the arguments come with its start and the
@@ -281,6 +275,28 @@ impl Call {
     }
 }
 impl Omp {
+    fn finish_oversized_child_history(&mut self, request: &str) -> Result<Step, String> {
+        let mut step = Step::default();
+        let Some(id) = self.child_requests.remove(request) else {
+            return Ok(step);
+        };
+        self.child_loaded.insert(id.clone());
+        self.finish_child_history(&id, &[], None, &mut step)?;
+        step.events.push(Event::Subagent {
+            model: None,
+            waiting: None,
+            detail: None,
+            id,
+            kind: String::new(),
+            description:
+                "Earlier child history exceeds the display limit; live activity remains available"
+                    .into(),
+            status: None,
+            background: None,
+        });
+        Ok(step)
+    }
+
     fn finish_execution(
         &mut self,
         request: &str,
@@ -1066,6 +1082,16 @@ impl Adapter for Omp {
         Ok(step)
     }
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
+        let pending_children = &self.child_requests;
+        let frame = match self.chunks.read(frame, |prefix| {
+            optional_child_history(prefix, pending_children)
+        })? {
+            chunks::Read::Pending => return Ok(Step::default()),
+            chunks::Read::Frame(frame) => frame,
+            chunks::Read::SkippedChild(request) => {
+                return self.finish_oversized_child_history(&request);
+            }
+        };
         let mut step = Step::default();
         let execution_scope = self
             .execution
@@ -1077,87 +1103,6 @@ impl Adapter for Omp {
                 let mut request = self.request("negotiate_protocol");
                 request["protocolVersion"] = 2.into();
                 step.writes.push(request);
-            }
-            "rpc_chunk" => {
-                let id = text(&frame, "chunkId").to_owned();
-                let index = frame["index"].as_u64().ok_or("Invalid OMP chunk index")? as usize;
-                let count = frame["count"].as_u64().ok_or("Invalid OMP chunk count")? as usize;
-                let bytes = frame["byteLength"]
-                    .as_u64()
-                    .ok_or("Invalid OMP chunk size")? as usize;
-                if let Some((expected, next)) = self.dropped_chunks.get_mut(&id) {
-                    if *expected != count || *next != index {
-                        return Err("Out-of-order OMP child history chunks".into());
-                    }
-                    *next += 1;
-                    if *next == count {
-                        self.dropped_chunks.remove(&id);
-                    }
-                    return Ok(step);
-                }
-                if index == 0
-                    && (bytes > MAX_PAYLOAD || count > 1024)
-                    && count <= 1_000_000
-                    && self.dropped_chunks.len() < 4
-                {
-                    let decoded = STANDARD
-                        .decode(text(&frame, "data"))
-                        .map_err(|error| error.to_string())?;
-                    // Chunk zero contains the response envelope before its data.
-                    // Authenticate that request ID before discarding an optional
-                    // transcript; mandatory parent replies still fail normally.
-                    let envelope = decoded
-                        .windows(b"\"data\":".len())
-                        .position(|bytes| bytes == b"\"data\":")
-                        .and_then(|end| std::str::from_utf8(&decoded[..end]).ok())
-                        .and_then(|prefix| {
-                            serde_json::from_str::<Value>(&format!("{prefix}\"data\":null}}")).ok()
-                        });
-                    if let Some(envelope) = envelope
-                        && envelope["command"] == "get_subagent_messages"
-                        && let Some(child_id) = self.child_requests.remove(text(&envelope, "id"))
-                    {
-                        if count > 1 {
-                            self.dropped_chunks.insert(id, (count, 1));
-                        }
-                        self.child_loaded.insert(child_id.clone());
-                        self.finish_child_history(&child_id, &[], None, &mut step)?;
-                        step.events.push(Event::Subagent {
-                            model: None, waiting: None, detail: None,
-                            id: child_id, kind: String::new(),
-                            description: "Earlier child history exceeds the display limit; live activity remains available".into(), status: None, background: None,
-                        });
-                        return Ok(step);
-                    }
-                }
-                if count == 0 || count > 1024 || bytes > MAX_PAYLOAD || self.chunks.len() > 4 {
-                    return Err("OMP chunked frame exceeds protocol limits.".into());
-                }
-                let chunk = self.chunks.entry(id.clone()).or_insert_with(|| Chunk {
-                    next: 0,
-                    count,
-                    bytes,
-                    data: Vec::with_capacity(bytes),
-                });
-                if chunk.next != index || chunk.count != count || chunk.bytes != bytes {
-                    return Err("Out-of-order OMP chunked frame.".into());
-                }
-                let decoded = STANDARD
-                    .decode(text(&frame, "data"))
-                    .map_err(|e| e.to_string())?;
-                if chunk.data.len() + decoded.len() > bytes {
-                    return Err("OMP chunk exceeds declared size.".into());
-                }
-                chunk.data.extend_from_slice(&decoded);
-                chunk.next += 1;
-                if chunk.next == count {
-                    let chunk = self.chunks.remove(&id).unwrap();
-                    if chunk.data.len() != bytes {
-                        return Err("Incomplete OMP chunked frame.".into());
-                    }
-                    return self
-                        .receive(serde_json::from_slice(&chunk.data).map_err(|e| e.to_string())?);
-                }
             }
             "response" => {
                 if text(&frame, "command") == "get_subagent_messages" {
@@ -1871,6 +1816,22 @@ fn terminal_run_usage(before: &chat::Usage, messages: &Value) -> Option<chat::Us
         });
     }
     observed.then_some(usage)
+}
+
+fn optional_child_history(prefix: &[u8], pending: &HashMap<String, String>) -> Option<String> {
+    // OMP writes the response header before its data. Only that exact
+    // envelope can authorize omitting a body from the child transcript.
+    let key = b"\"data\":";
+    let end = prefix.windows(key.len()).position(|bytes| bytes == key)? + key.len();
+    let mut envelope = prefix[..end].to_vec();
+    envelope.extend_from_slice(b"null}");
+    let envelope: Value = serde_json::from_slice(&envelope).ok()?;
+    let id = envelope["id"].as_str()?;
+    (envelope["type"] == "response"
+        && envelope["command"] == "get_subagent_messages"
+        && envelope["success"] == true
+        && pending.contains_key(id))
+    .then(|| id.to_owned())
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -2728,38 +2689,93 @@ mod tests {
             Event::Subagent { id, kind, .. } if id == "child" && kind.is_empty())));
     }
 
+    fn rpc_chunks(body: &[u8], chunk_size: usize) -> Vec<Value> {
+        body.chunks(chunk_size)
+            .enumerate()
+            .map(|(index, data)| {
+                json!({
+                    "type": "rpc_chunk",
+                    "chunkId": "rpc-1",
+                    "index": index,
+                    "count": body.len().div_ceil(chunk_size),
+                    "byteLength": body.len(),
+                    "data": STANDARD.encode(data),
+                })
+            })
+            .collect()
+    }
+
     #[test]
     fn oversized_optional_child_history_preserves_parent_control() {
+        const PACKET: usize = 256;
         let mut adapter = Omp {
             ready: true,
             busy: true,
+            chunks: chunks::Reader::with_limits(2048, PACKET, 512),
             ..Default::default()
         };
         let metadata = adapter.receive(json!({"type":"subagent_lifecycle","payload":{"progress":{"id":"child","status":"running"},"task":"review"}})).unwrap();
         let request_id = metadata.writes[0]["id"].as_str().unwrap();
-        let prefix = format!(
-            "{{\"type\":\"response\",\"id\":\"{request_id}\",\"command\":\"get_subagent_messages\",\"success\":true,\"data\":{{"
+        let data = json!({"messages": [
+            {"role": "assistant", "timestamp": 1, "content": "€".repeat(250)},
+        ]});
+        // Use the field order OMP writes, and split a UTF-8 character at a
+        // chunk boundary so the prefix cannot be parsed as a whole string.
+        let body = format!(
+            r#"{{"type":"response","id":"{request_id}","command":"get_subagent_messages","success":true,"data":{data}}}"#
         );
-        // Chunks can end midway through a UTF-8 code point in the data body.
-        let mut prefix = prefix.into_bytes();
-        prefix.extend_from_slice(&[b'"', 0xe2, 0x82]);
-        let dropped = adapter.receive(json!({"type":"rpc_chunk","chunkId":"large","index":0,"count":2,"byteLength":MAX_PAYLOAD+1,"data":STANDARD.encode(prefix)})).unwrap();
         assert!(
-            dropped
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::Subagent { id, .. } if id == "child"))
+            body.as_bytes()
+                .chunks(PACKET)
+                .any(|part| std::str::from_utf8(part).is_err())
         );
-        adapter.receive(json!({"type":"rpc_chunk","chunkId":"large","index":1,"count":2,"byteLength":MAX_PAYLOAD+1,"data":""})).unwrap();
+        let mut frames = rpc_chunks(body.as_bytes(), PACKET);
+        let last = frames.pop().unwrap();
+        for frame in frames {
+            assert!(adapter.receive(frame).unwrap().events.is_empty());
+            assert!(adapter.child_requests.contains_key(request_id));
+        }
+        let dropped = adapter.receive(last).unwrap();
+        assert!(dropped.events.iter().any(|event| matches!(event,
+            Event::Subagent { id, description, .. }
+                if id == "child" && description.contains("exceeds the display limit")
+        )));
+        assert!(!adapter.child_requests.contains_key(request_id));
         let live = adapter.receive(json!({"type":"subagent_event","payload":{"id":"child","event":{"type":"message_end","message":{"role":"assistant","timestamp":123,"content":[{"type":"text","text":"still live"}]}}}})).unwrap();
         assert!(
             live.events
                 .iter()
                 .any(|event| matches!(event, Event::SubagentItem { id, .. } if id == "child"))
         );
-        assert!(adapter.chunks.is_empty());
-        assert!(adapter.dropped_chunks.is_empty());
         assert!(adapter.command(Command::Interrupt).is_ok());
+    }
+
+    #[test]
+    fn required_history_larger_than_a_child_preview_completes_opening() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        const PACKET: usize = 256;
+        let mut adapter = Omp {
+            chunks: chunks::Reader::with_limits(2048, PACKET, 512),
+            ..Default::default()
+        };
+        let page = adapter.history_page(None);
+        let content = "Saved output\n".repeat(60);
+        let response = json!({
+            "type": "response", "command": "get_messages_page", "id": page["id"],
+            "success": true, "data": {
+                "messages": [{"role": "assistant", "timestamp": 1, "content": content}],
+                "nextCursor": null,
+            },
+        });
+        let mut history = HistoryHarness::default();
+        for frame in rpc_chunks(&serde_json::to_vec(&response).unwrap(), PACKET) {
+            history.apply_step(adapter.receive(frame).unwrap());
+        }
+        assert!(history.ready);
+        assert!(history.items.iter().any(|item| matches!(
+            &item.content, ItemContent::Text { text, .. } if text == &content
+        )));
     }
 
     #[test]
