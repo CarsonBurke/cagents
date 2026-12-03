@@ -4176,6 +4176,9 @@ impl Cagents {
                 continue;
             }
             if move_draft {
+                if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&shared.id) {
+                    runtime.restore_unsent_after_recall();
+                }
                 self.move_unsent_chat(alias, shared.id);
             }
             if let CardKind::Terminal(session) = &shared.kind {
