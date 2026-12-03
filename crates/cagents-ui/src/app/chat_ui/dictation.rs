@@ -140,6 +140,18 @@ pub(super) struct Session {
     names: HashSet<String>,
 }
 
+impl Runtime {
+    pub(super) fn has_deferred_dictation_send(&self) -> bool {
+        matches!(&self.dictation, Some(Pane::Session(session)) if session.send.is_some())
+    }
+
+    pub(super) fn cancel_deferred_dictation_send(&mut self) {
+        if let Some(Pane::Session(session)) = &mut self.dictation {
+            session.send = None;
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// The microphone is opening.

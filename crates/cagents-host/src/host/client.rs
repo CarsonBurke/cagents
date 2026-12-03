@@ -1992,9 +1992,19 @@ fn process_admitted_request(
                         },
                     )?
                 }
-                operation => crate::device_service::execute(operation).map_err(|message| {
-                    ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
-                })?,
+                operation => {
+                    if matches!(
+                        operation,
+                        crate::device_service::Operation::AntigravityDraftBypass { .. }
+                    ) {
+                        // An account setting preview grants no launch authority
+                        // and needs no admission fence while doing I/O.
+                        drop(_shared);
+                    }
+                    crate::device_service::execute(operation).map_err(|message| {
+                        ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                    })?
+                }
             };
             Ok((ServerResponse::DeviceOperation { reply }, Vec::new(), false))
         }

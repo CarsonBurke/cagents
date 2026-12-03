@@ -17707,7 +17707,9 @@ impl Cagents {
         };
         let sending = match &message {
             Message::ChatUi(
-                chat_ui::Action::Submit(target, _) | chat_ui::Action::SubmitControl(target, _),
+                chat_ui::Action::Submit(target, _)
+                | chat_ui::Action::SubmitControl(target, _)
+                | chat_ui::Action::SubmitDraftWithPermission(target, ..),
             ) => Some(*target),
             _ => None,
         };

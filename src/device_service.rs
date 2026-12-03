@@ -112,6 +112,11 @@ pub enum Operation {
     /// every check has let its pane go. Appended wire tag.
     CloseTerminalProof(Box<crate::close_proof::CloseProofRequest>),
     CloseTerminalRetained(Box<crate::close_proof::RetainedCloseRequest>),
+    /// The initial permission for a draft on one of this device's accounts.
+    /// Appended wire tag.
+    AntigravityDraftBypass {
+        account: crate::account::AccountId,
+    },
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -233,6 +238,7 @@ pub enum Reply {
     /// wire tag.
     TerminalCloseProof(crate::close_proof::CloseProofReply),
     TerminalRetainedClosed,
+    AntigravityDraftBypass(bool),
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -336,6 +342,9 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
             Ok(Reply::Saved)
         }
         Operation::Skills { launch } => Ok(Reply::Skills(crate::chat::skills::discover(&launch))),
+        Operation::AntigravityDraftBypass { account } => {
+            antigravity_draft_bypass(&account).map(Reply::AntigravityDraftBypass)
+        }
         Operation::AccountLogin { account } => account_login(account),
         Operation::AccountProbe { account, force } => probe_account(account, force, false),
         Operation::AccountProbeAfterLogin { account } => probe_account(account, true, true),
@@ -3335,6 +3344,33 @@ pub struct AccountSnapshot {
     >,
     pub installed: std::collections::BTreeMap<crate::agent::Provider, bool>,
 }
+#[cfg(feature = "host")]
+fn antigravity_draft_bypass(id: &crate::account::AccountId) -> Result<bool, String> {
+    use crate::account::{home::Homes, registry::Store};
+    use crate::agent::Provider;
+
+    let registry = Store::installation()
+        .map(|store| store.load())
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    let homes = Homes::installation();
+    let account = registry
+        .accounts(homes.as_ref())
+        .into_iter()
+        .find(|account| account.provider == Provider::Antigravity && account.id() == *id)
+        .ok_or("This device does not know this Antigravity account")?;
+    let mut recipe = crate::model::LaunchRecipe {
+        program: Provider::Antigravity.executable().into(),
+        arguments: Vec::new(),
+        working_directory: PathBuf::new(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    account.bind_home(&mut recipe)?;
+    Ok(crate::chat::antigravity_configured_bypass(&recipe))
+}
+
 #[cfg(feature = "host")]
 fn accounts() -> Result<Reply, String> {
     use crate::account::{cache::Cache, home::Homes, probe, registry::Store};
