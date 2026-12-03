@@ -10,6 +10,7 @@ impl Cagents {
 
     pub(in crate::app) fn can_retry_view_seeds(&self) -> bool {
         self.has_refused_view_seeds()
+            && self.shared_views.reopening.is_none()
             && !self
                 .shared_views
                 .seed_failures
@@ -140,7 +141,12 @@ impl Cagents {
             )));
             body.push(notice_surface_detail(severity, error.as_str()));
         }
-        if self.can_retry_view_seeds() {
+        if self.shared_views.reopening.is_some() {
+            body.push(notice_surface_detail(
+                severity,
+                crate::app::chat_ui::WAITING_FOR_WORKSPACE,
+            ));
+        } else if self.can_retry_view_seeds() {
             body.push(notice_surface_action(
                 severity,
                 "Retry",

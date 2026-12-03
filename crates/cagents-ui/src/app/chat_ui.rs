@@ -19,6 +19,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace";
+
 /// A value the whole application shares, such as an admission queue. Each
 /// libtest thread is its own application, so a concurrent test can neither
 /// take nor release what this test holds. Call it on the UI thread and keep
@@ -10709,9 +10711,12 @@ impl Cagents {
                 .flat_map(|accounts| accounts.choices)
                 .filter(|choice| !choice.selected)
                 .collect::<Vec<_>>();
+            let waiting_for_workspace = self.workspace_holds_chat_start(card);
             content.push(
                 design::caption(if pending {
                     "Checking the saved conversation on the selected account…"
+                } else if waiting_for_workspace && !choices.is_empty() {
+                    WAITING_FOR_WORKSPACE
                 } else if restoring.is_some() {
                     "Or continue on another account. The conversation's identity stays unchanged until the provider confirms it."
                 } else {
@@ -10725,7 +10730,7 @@ impl Cagents {
                         .into(),
                 );
             }
-            for choice in choices {
+            for choice in choices.into_iter().filter(|_| !waiting_for_workspace) {
                 content.push(
                     crate::ui_controls::button::secondary(format!(
                         "{}{}",
@@ -13198,8 +13203,15 @@ impl Cagents {
     pub(super) fn chat_switch_ready(&self, card: CardId) -> bool {
         self.chat_switch_blocker(card).is_none()
     }
+
+    pub(super) fn workspace_holds_chat_start(&self, card: CardId) -> bool {
+        self.shared_views.reopening.is_some() || self.chat_has_reopening_attachment(card)
+    }
     /// The control and its handler share the reason a handoff cannot start.
     pub(super) fn chat_switch_blocker(&self, card: CardId) -> Option<Cow<'static, str>> {
+        if self.workspace_holds_chat_start(card) {
+            return Some(Cow::Borrowed(WAITING_FOR_WORKSPACE));
+        }
         if self.pane_transfer_pending(card) {
             return Some(Cow::Borrowed(
                 "This pane is moving to a channel. Wait for the move to finish before changing views.",
@@ -16250,8 +16262,7 @@ impl Cagents {
             return Task::none();
         }
         if let Some(card) = action.starts_session()
-            && (self.shared_views.reopening.is_some()
-                || self.chat_has_reopening_attachment(card)
+            && (self.workspace_holds_chat_start(card)
                 || self.chat_awaiting_admission(card)
                 || self.chat_closed_elsewhere(card)
                 || self.refuse_for_deleting_card(card))
@@ -16269,6 +16280,9 @@ impl Cagents {
             Action::ReattachDue(due) => return self.reattach_due(due, Instant::now()),
             Action::UpdateRecoveryReady => return self.release_update_recovery(),
             Action::SendAgain(target) => {
+                if self.workspace_holds_chat_start(target.card) {
+                    return Task::none();
+                }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };

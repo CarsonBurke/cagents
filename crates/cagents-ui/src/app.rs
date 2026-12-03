@@ -9472,6 +9472,15 @@ impl Cagents {
         self.retry_card_as(card, None)
     }
 
+    fn failed_chat_retry_waits_for_workspace(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Failed(_)))
+            && self.workspace_holds_chat_start(card)
+            && (self
+                .card_state(card)
+                .is_some_and(|state| matches!(state.kind, CardKind::Chat(_)))
+                || self.completed_terminal_has_native_owner(card))
+    }
+
     /// Retries `card`; a chat starts with `chat_intent` when given, rather
     /// than the intent a retry would choose for it.
     fn retry_card_as(
@@ -9503,6 +9512,9 @@ impl Cagents {
             && let Some((source, scope, proof)) = self.reopening_chat_retry(card)
         {
             return self.attach_reopening_chat(card, source.clone(), scope.clone(), proof.clone());
+        }
+        if self.failed_chat_retry_waits_for_workspace(card) {
+            return Task::none();
         }
         // Nothing has started in a pane whose reopen failed: it asks the
         // service to prepare its conversation again.
@@ -12019,6 +12031,7 @@ impl Cagents {
         } else {
             "Retry"
         };
+        let waiting_for_chat_start = self.failed_chat_retry_waits_for_workspace(id);
         let content: Element<'a, Message> = if let Some(view) = self.saved_terminal_view(id) {
             view
         } else {
@@ -12379,7 +12392,8 @@ impl Cagents {
                         },
                         self.account_recovery_controls(id)
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
-                        self.blocked_failure_guidance(id)
+                        waiting_for_chat_start.then(|| chat_ui::WAITING_FOR_WORKSPACE.to_owned())
+                            .or_else(|| self.blocked_failure_guidance(id))
                             .filter(|guidance| !guidance.is_empty())
                             .or_else(|| self.chat_capacity_guidance(id).map(str::to_owned))
                             .or_else(|| message.creation_guidance().map(str::to_owned))
@@ -12388,11 +12402,11 @@ impl Cagents {
                                 .into())
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
                         widget::row::with_children({
-                            let mut controls = if self.chat_retry_blocked(id)
+                            let mut controls = if waiting_for_chat_start || self.chat_retry_blocked(id)
                                 || self.antigravity_recovery_home(id).is_some()
                             {
-                                // A permanent refusal keeps no Retry; the
-                                // recovery guidance above names the next step.
+                                // The recovery guidance above says why the
+                                // pane cannot retry now.
                                 Vec::new()
                             } else if let Some(reason) = browser_session
                                 .and(self.browser_unavailable_reason())
@@ -12476,7 +12490,7 @@ impl Cagents {
                                     crate::ui_controls::button::secondary(label)
                                 }
                             };
-                            if self
+                            if !waiting_for_chat_start && self
                                 .blocked_failure(id)
                                 .is_some_and(|blocked| blocked.reopen.reopens())
                             {
@@ -12491,7 +12505,7 @@ impl Cagents {
                                         .into(),
                                 );
                             }
-                            if self.chat_offers_fresh_conversation(id) {
+                            if !waiting_for_chat_start && self.chat_offers_fresh_conversation(id) {
                                 controls.push(
                                     button(&controls, "Start a new conversation")
                                         .id(card_control_id(id, "chat.fresh"))

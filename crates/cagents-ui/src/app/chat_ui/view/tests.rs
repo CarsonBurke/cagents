@@ -103,6 +103,117 @@ fn click(
     }
 }
 
+#[test]
+fn refused_draft_offers_retry_when_the_workspace_writer_returns() {
+    use iced::advanced::Layout;
+    use iced::mouse::Cursor;
+
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let session = chat::Session {
+        id: crate::model::TerminalId::new(),
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell(PathBuf::from("/project")).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: chat::NativeContinuity::ReconnectOnly,
+    };
+    let scope = crate::workspace_model::views::Scope::Channel(crate::model::ChannelId::new());
+    let text = "Keep this message for Retry";
+    let mut draft = Runtime::draft(
+        Target {
+            card: CardId::new(),
+            generation: 0,
+        },
+        session,
+        Snapshot::default(),
+        true,
+        crate::settings::EditorSyntaxTheme::default(),
+    );
+    draft.composer = text_editor::Content::with_text(text);
+    draft.view_refused = Some(scope.clone());
+    let target = mount_focused(&mut app, draft);
+    app.shared_views
+        .seed_failures
+        .insert(scope.clone(), "Seed refused".into());
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(700.0, 800.0));
+    let mut view = app.chat_view(target.card);
+    assert!(
+        texts(&mut view, viewport.size())
+            .iter()
+            .any(|text| text == WAITING_FOR_WORKSPACE)
+    );
+    let (tree, node) = laid_out(&mut view, &renderer, viewport.size());
+    let accessible = view
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, Cursor::Unavailable);
+    assert!(button_bounds(&accessible, "Retry").is_none());
+    assert!(!app.can_retry_view_seeds());
+    drop(view);
+
+    drop(app.handle_chat_ui(Action::RetryRefusedView(target)));
+    let held = chat_runtime(&app, target.card);
+    assert_eq!(held.view_refused.as_ref(), Some(&scope));
+    assert_eq!(held.composer.text(), text);
+    assert!(app.shared_views.seed_failures.contains_key(&scope));
+
+    app.set_workspace_reopening(None);
+    assert!(app.can_retry_view_seeds());
+    let mut view = app.chat_view(target.card);
+    let (mut tree, node) = laid_out(&mut view, &renderer, viewport.size());
+    let accessible = view
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, Cursor::Unavailable);
+    let retry = button_bounds(&accessible, "Retry").expect("the writable pane offers Retry again");
+    let mut messages = vec![];
+    click(
+        &mut view,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        Cursor::Available(centre(retry)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(messages.iter().any(|message| matches!(message,
+        Message::ChatUi(Action::RetryRefusedView(found)) if *found == target)));
+}
+
+#[test]
+fn stopped_chat_waits_to_reopen_and_keeps_close_available() {
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    app.chat_runtime_mut(target).unwrap().start_blocked =
+        Some(blocked_recovery::Reopen::UpdateStopped);
+    let size = iced::Size::new(700.0, 800.0);
+    for waiting in [true, false] {
+        app.set_workspace_reopening(
+            waiting.then_some(crate::app::shared_views::WorkspaceReopening::Unverified),
+        );
+        let mut view = app.chat_view(target.card);
+        let renderer = crate::app::tests::headless_renderer();
+        let (tree, node) = laid_out(&mut view, &renderer, size);
+        let nodes = view.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(button_bounds(&nodes, "Close").is_some());
+        assert_eq!(
+            button_bounds(&nodes, blocked_recovery::REOPEN_LABEL).is_some(),
+            !waiting
+        );
+    }
+}
+
 /// [`view_with`] the default shortcuts.
 pub(super) fn view_at(runtime: &Runtime, width: f32) -> Element<'_, Message> {
     view_with(runtime, &Default::default(), width)

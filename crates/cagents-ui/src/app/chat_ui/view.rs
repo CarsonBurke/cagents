@@ -2182,6 +2182,7 @@ impl Cagents {
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
                     self.antigravity_recovery_home(card).is_some(),
+                    self.workspace_holds_chat_start(card),
                     self.chat_provider_available(current),
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),
@@ -3878,6 +3879,7 @@ impl Runtime {
             fresh_available,
             None,
             false,
+            false,
             true,
             None,
         )
@@ -3901,6 +3903,7 @@ impl Runtime {
         fresh_available: bool,
         provider_note: Option<String>,
         waiting_for_account_home: bool,
+        waiting_for_workspace: bool,
         provider_available: bool,
         pane_title: Option<&str>,
     ) -> Element<'a, Message> {
@@ -4622,6 +4625,9 @@ impl Runtime {
         }
         if self.closed_elsewhere {
             content.push(self.closed_draft_controls(transitioning));
+        } else if waiting_for_workspace && (self.view_refused.is_some() || self.capacity_refused())
+        {
+            content.push(design::caption(WAITING_FOR_WORKSPACE).into());
         } else if self.view_refused.is_some() {
             let enabled = !transitioning
                 && self.commands.is_idle()
@@ -4659,6 +4665,7 @@ impl Runtime {
                 transitioning,
                 matches!(transition, ViewTransition::Resuming),
                 fresh_available,
+                waiting_for_workspace,
             ));
         }
         if let Some((url, instructions)) = &snapshot.open_url {
@@ -4675,7 +4682,12 @@ impl Runtime {
             );
         }
         if !self.closed_elsewhere && !waiting_for_account_home && self.auth_error().is_some() {
-            content.push(auth_recovery::view(self, recovery, !transitioning));
+            content.push(auth_recovery::view(
+                self,
+                recovery,
+                !transitioning,
+                waiting_for_workspace,
+            ));
         }
         // A question stays on this surface until the reader resolves it: no
         // answer is synthesized from a default, a timeout, or a closing pane.
