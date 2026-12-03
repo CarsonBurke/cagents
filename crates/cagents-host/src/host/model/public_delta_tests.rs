@@ -286,7 +286,7 @@ fn navigation_receipts_carry_the_merged_order_and_reset() {
 
 #[test]
 fn subscriber_snapshot_excludes_transfer_tombstones_from_closed_identities() {
-    let (mut registry, _dir, id) = setup();
+    let (mut registry, dir, id) = setup();
     let other = ChannelId::new();
     registry
         .apply_delta(&ModelEdit::CreateChannel {
@@ -324,6 +324,8 @@ fn subscriber_snapshot_excludes_transfer_tombstones_from_closed_identities() {
             })
             .unwrap();
     }
+    drop(registry);
+    let registry = Registry::at(&dir.path().join("model.sqlite3")).unwrap();
     let (snapshot, ids) = registry.subscriber_snapshot().unwrap();
     assert_eq!(ids, vec![closed.id]);
     assert_eq!(snapshot, registry.model().unwrap());
