@@ -282,18 +282,19 @@ fn create_inner(
 }
 
 /// The Claude Code configuration directory a launch runs with, which holds
-/// its account, transcripts and plans: `CLAUDE_CONFIG_DIR`, relative to the
-/// working directory `cwd`, or else `.claude` in the home directory.
-fn config_dir(launch: &Launch, cwd: &Path) -> Option<PathBuf> {
-    let environment = &launch.recipe.environment;
-    match environment
-        .get("CLAUDE_CONFIG_DIR")
-        .filter(|config| !config.is_empty())
-    {
+/// its account, transcripts and plans. Resolve either `CLAUDE_CONFIG_DIR`
+/// or the default `$HOME/.claude` from the provider's working directory.
+pub(super) fn config_dir(launch: &Launch, cwd: &Path) -> Option<PathBuf> {
+    let recipe = &launch.recipe;
+    let value = |key: &str| {
+        recipe
+            .environment
+            .get(key)
+            .filter(|value| !value.is_empty() && !recipe.unset_environment.contains(key))
+    };
+    match value("CLAUDE_CONFIG_DIR") {
         Some(config) => Some(cwd.join(config)),
-        None => environment
-            .get("HOME")
-            .map(|home| Path::new(home).join(".claude")),
+        None => value("HOME").map(|home| cwd.join(home).join(".claude")),
     }
 }
 
