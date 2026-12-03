@@ -740,7 +740,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
             },
         )
     };
-    let resume_cli = || super::resume::resume(&host, &person, &id);
+    let resume_cli = || crate::host::agent_execution::resume::resume(&host, &person, &id);
     if native {
         assert!(resume_pane().is_err());
     } else {
