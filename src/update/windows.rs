@@ -4,7 +4,7 @@ use super::*;
 #[cfg(all(target_os = "linux", any(test, feature = "update-worker")))]
 use crate::instance::WindowDisplay;
 #[cfg(target_os = "linux")]
-use crate::instance::{UiUpdateGuard, WindowDisplays, WindowRestorePolicy};
+use crate::instance::{UiUpdateGuard, WindowDisplays};
 use crate::model::HostSessionProof;
 #[cfg(any(test, feature = "update-worker"))]
 use std::os::unix::fs::PermissionsExt;
@@ -490,6 +490,8 @@ pub(super) fn reopen_failed_successor(
 fn restore_policy(
     verified: &recovery::Receipt,
 ) -> Result<(&HostSessionProof, crate::instance::WindowRestorePolicy), UpdateError> {
+    use crate::instance::WindowRestorePolicy;
+
     use crate::terminal_ipc::StartupState;
     match &verified.outcome {
         recovery::Outcome::Usable { serving, .. } => Ok((serving, WindowRestorePolicy::Ordinary)),

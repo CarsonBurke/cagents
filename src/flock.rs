@@ -191,7 +191,6 @@ fn proven_owners_from<T>(
     Ok(Vec::new())
 }
 
-#[cfg(any(test, feature = "update-worker"))]
 #[cfg(target_os = "linux")]
 pub(crate) fn fdinfo_owns_lock(info: &str, pid: u32, metadata: &fs::Metadata) -> bool {
     info.lines()
@@ -199,7 +198,6 @@ pub(crate) fn fdinfo_owns_lock(info: &str, pid: u32, metadata: &fs::Metadata) ->
         .any(|line| flock_owner(line, metadata) == Some(pid))
 }
 
-#[cfg(any(test, feature = "update-worker"))]
 #[cfg(target_os = "linux")]
 pub(crate) fn process_owns_lock(
     process: &Path,

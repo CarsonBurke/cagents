@@ -974,10 +974,8 @@ pub(super) fn observe_installed_source_for_test(
     worker::observe_installed_source(layout, root, staged, policy)
 }
 
-#[cfg(any(test, feature = "update-worker"))]
 const WAITING_FOR_STARTUP: &str = "Restoring sessions is taking longer. Saved windows will reopen after terminal startup settles.";
 
-#[cfg(any(test, feature = "update-worker"))]
 pub(super) fn report_overdue_startup(state: &Path, job: &mut UpdateJob) -> io::Result<()> {
     let persisted = set_phase(state, job, UpdatePhase::Installing, WAITING_FOR_STARTUP)
         .map_err(|error| io::Error::other(error.to_string()));

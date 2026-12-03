@@ -11,7 +11,9 @@ pub(super) use interrupts::Interrupts;
 #[cfg(any(test, feature = "update-worker"))]
 pub(super) use turns::TurnReview;
 
-use super::{UpdateError, impact, invalid};
+#[cfg(any(test, feature = "update-worker"))]
+use super::impact;
+use super::{UpdateError, invalid};
 use crate::{
     control::{ControlClient, ControlError},
     model::HostSessionProof,

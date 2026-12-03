@@ -1277,12 +1277,10 @@ fn inspect_at(path: PathBuf) -> io::Result<Report> {
 /// Whether UI process `pid` recorded a complete final flush at or after
 /// `since_unix_ms`, with no later persistence restart. The caller pins `pid`
 /// from before `since_unix_ms`, so its records cannot belong to a reused PID.
-#[cfg(any(test, feature = "update-worker"))]
 pub(crate) fn ui_final_flush_complete(pid: u32, since_unix_ms: u64) -> io::Result<bool> {
     final_flush_complete_at(&state_path()?, pid, since_unix_ms)
 }
 
-#[cfg(any(test, feature = "update-worker"))]
 fn final_flush_complete_at(path: &Path, pid: u32, since_unix_ms: u64) -> io::Result<bool> {
     // The window being proven may be the writer: one stopped mid-append keeps
     // the lock forever, so this proof must not wait for it.
@@ -1336,7 +1334,6 @@ fn read_product(dir: &File, product: Product) -> io::Result<Vec<Record>> {
 /// complete record, and only rotation renames a generation, so a read during
 /// which every opened generation kept its name is a consistent snapshot. A
 /// rotation can only make the read fail, never supply records it lacked.
-#[cfg(any(test, feature = "update-worker"))]
 fn read_product_snapshot(dir: &File, product: Product) -> io::Result<Vec<Record>> {
     for _ in 0..3 {
         let generations = open_generations(dir, product)?;

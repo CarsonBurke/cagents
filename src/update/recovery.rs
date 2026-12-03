@@ -8,8 +8,6 @@ use crate::{
 };
 use source::BusyPatience;
 use std::collections::BTreeSet;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::PermissionsExt;
 
 const VERSION: u8 = 1;
 /// How long the update lets `verify-update-census` run before stopping it.
@@ -486,6 +484,8 @@ impl Census {
         &self,
         target: &Path,
     ) -> Result<Receipt, UpdateError> {
+        use std::os::unix::fs::PermissionsExt;
+
         let scratch = tempfile::Builder::new()
             .prefix("update-verifier-")
             .permissions(fs::Permissions::from_mode(0o700))

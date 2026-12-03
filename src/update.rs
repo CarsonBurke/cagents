@@ -2805,6 +2805,7 @@ fn inspect_source_panes_mode(
 
 /// Probe only a fixed, owned companion beside an authenticated editor process.
 /// No daemon startup command or inherited installer authority is passed.
+#[cfg(any(test, feature = "update-worker"))]
 pub(crate) fn companion_protocol(executable: &Path) -> Result<u16, UpdateError> {
     owned_cli_protocol(
         executable,
@@ -2813,6 +2814,7 @@ pub(crate) fn companion_protocol(executable: &Path) -> Result<u16, UpdateError> 
     )
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 const CEDITOR_COMPANION: &str = "Ceditor's companion";
 
 pub(crate) fn owned_cli_protocol(
@@ -2832,6 +2834,7 @@ pub(crate) fn owned_cli_protocol(
         .ok_or_else(|| invalid(format!("{subject} did not report a valid protocol")))
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(crate) fn companion_identity(
     executable: &Path,
 ) -> Result<(String, Option<String>), UpdateError> {
@@ -3014,7 +3017,6 @@ fn report_recovery_failure<T>(
     Err(error)
 }
 
-#[cfg(any(test, feature = "update-worker"))]
 fn set_phase(
     state: &Path,
     job: &mut UpdateJob,
