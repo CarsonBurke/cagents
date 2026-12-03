@@ -2112,6 +2112,65 @@ fn startup_request(
     receive_start(stream, codec, request_id, Some(proof))
 }
 
+/// A linked daemon can speak this wire version without enforcing a saved
+/// Antigravity policy. Check the connection that will actually start the
+/// provider, keeping the saved recipe and any confirmed mode intact.
+fn require_antigravity_resume_policy(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    next: &mut u64,
+    proof: &HostSessionProof,
+    request: &ClientRequest,
+) -> Result<(), StartFailure> {
+    use crate::{
+        agent::Provider,
+        device_service::{Operation, Reply},
+    };
+
+    let (session, from_terminal) = match request {
+        ClientRequest::ChatStart {
+            session, source, ..
+        } => (session, source.is_some()),
+        ClientRequest::ChatStartInPane { session, .. } => (session, false),
+        _ => return Ok(()),
+    };
+    if session.launch.provider != Provider::Antigravity {
+        return Ok(());
+    }
+    // A terminal handoff replaces the client's recipe with the live worker's.
+    // The old adapter rejects the review marker before a source-free start. A
+    // bare --mode leaves tool approval at the account policy, and a saved
+    // bypass recipe can have a newer, narrower permission record.
+    if !from_terminal
+        && (session.launch.session_id.is_none()
+            || crate::agent::antigravity::terminal_permission_override(
+                &session.launch.recipe.arguments,
+            )
+            .is_some())
+    {
+        return Ok(());
+    }
+    let response = startup_request(
+        stream,
+        codec,
+        next,
+        proof,
+        ClientRequest::DeviceOperation {
+            operation: Operation::AccountsRead,
+        },
+    )?;
+    if let ServerResponse::DeviceOperation {
+        reply: Reply::Accounts(accounts),
+    } = response
+        && accounts["supports_antigravity_resume_policy"].as_bool() == Some(true)
+    {
+        return Ok(());
+    }
+    Err(StartFailure::retry(
+        "This device cannot preserve the Antigravity permission mode. Update cagents on the device and try again.",
+    ))
+}
+
 fn read_queue_before_direct_restart(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
@@ -3179,6 +3238,15 @@ impl ClientHandle {
                 wake.as_ref(),
             )?
         };
+        if crate::device::is_remote() {
+            require_antigravity_resume_policy(
+                &mut stream,
+                &mut codec,
+                &mut attach_request,
+                &proof,
+                &request,
+            )?;
+        }
         if let ClientRequest::ChatStart { session, .. } = &request
             && resumed_from.is_some()
         {
@@ -4657,5 +4725,7 @@ pub mod fixture {
     }
 }
 
+#[cfg(test)]
+mod antigravity_resume_tests;
 #[cfg(test)]
 mod tests;
