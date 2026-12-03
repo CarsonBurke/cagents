@@ -170,6 +170,22 @@ fn softened(surface: Color, divider: Color, strength: f32) -> Color {
     mix(surface, painted, strength)
 }
 
+/// How strongly the selected control in a group is tinted with its surface's
+/// ink. A hovered peer takes half of it and a pressed control more, so the
+/// selected control stays the strongest resting surface in its group.
+pub const SELECTED_TINT: f32 = 0.12;
+pub const HOVERED_TINT: f32 = SELECTED_TINT / 2.0;
+pub const PRESSED_TINT: f32 = 0.2;
+
+/// The surface's ink at `share` of its strength, translucent, so it darkens a
+/// light surface and lightens a dark one by the same share whichever surface
+/// it is laid over.
+pub fn ink_tint(theme: &Theme, share: f32) -> Color {
+    let mut ink: Color = theme.current_container().on.into();
+    ink.a *= share;
+    ink
+}
+
 /// One step above the surface: a code block, a composer, a notice.
 pub fn raised(theme: &Theme) -> Color {
     mix(base(theme), theme.current_container().on.into(), 0.045)
@@ -263,7 +279,10 @@ pub fn activity_color(theme: &Theme) -> Color {
 /// permission, an answer or input, or stopped by a usage limit; or a caution
 /// the user should weigh. A failure is [`destructive_color`]. Never routine
 /// progress or a durable fact such as uncommitted changes. The stock themes
-/// paint it yellow (`settings::attention_in_yellow`).
+/// paint it yellow, an amber on a light theme (`settings::shell_palette`).
+///
+/// This is the tone at the strength of a mark: a glyph, a frame or a gauge.
+/// Text in it takes [`warning_text`], which keeps it legible.
 pub fn warning_color(theme: &Theme) -> Color {
     theme.cosmic().warning.base.into()
 }
@@ -352,7 +371,73 @@ pub fn narration_color(theme: &Theme) -> Color {
 
 /// Text that reports a failure the reader is expected to act on.
 pub fn warning_text(theme: &Theme) -> text::Style {
-    ink(warning_color(theme))
+    ink(tone_text_color(theme, warning_color(theme)))
+}
+
+/// The contrast text keeps against the surface it is set on.
+const TEXT_CONTRAST: f32 = 4.5;
+
+/// `tone` for text: the tone itself where it already reads as text on the
+/// pane and on a component surface such as a popover, otherwise moved toward
+/// the surface's ink only as far as it takes to.
+///
+/// A tone chosen to be seen as a mark, such as a light theme's attention
+/// amber in a 14px glyph, can be too light for the words beside it; text in
+/// it keeps its hue and gains the contrast.
+pub fn tone_text_color(theme: &Theme, tone: Color) -> Color {
+    tone_text_color_on_wash(theme, tone, 0.0)
+}
+
+/// [`tone_text_color`] for text set on a wash of its own tone, such as a
+/// badge's label on its tinted pill: `wash` is the share of the tone in the
+/// pill's fill.
+pub fn tone_text_color_on_wash(theme: &Theme, tone: Color, wash: f32) -> Color {
+    let container = theme.current_container();
+    let grounds = [container.base.into(), container.component.base.into()]
+        .map(|surface: Color| luminance(mix(surface, tone, wash)));
+    let legible = |color: Color| {
+        let color = luminance(color);
+        grounds
+            .iter()
+            .all(|&ground| luminance_contrast(color, ground) >= TEXT_CONTRAST)
+    };
+    if legible(tone) {
+        return tone;
+    }
+    let ink: Color = container.on.into();
+    // Contrast grows with the share of ink, so halving the interval ten
+    // times finds the least share that reads to within 1/1024.
+    let (mut short, mut enough) = (0.0, 1.0);
+    for _ in 0..10 {
+        let share = (short + enough) / 2.0;
+        if legible(mix(tone, ink, share)) {
+            enough = share;
+        } else {
+            short = share;
+        }
+    }
+    mix(tone, ink, enough)
+}
+
+/// The WCAG contrast ratio between two opaque colors.
+pub fn contrast(a: Color, b: Color) -> f32 {
+    luminance_contrast(luminance(a), luminance(b))
+}
+
+fn luminance_contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The WCAG relative luminance of an opaque color.
+fn luminance(color: Color) -> f32 {
+    let channel = |c: f32| {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
 }
 
 /// Text that reports an error the reader has to correct.
@@ -485,20 +570,6 @@ mod tests {
     /// must stay apart in both themes.
     #[test]
     fn a_selected_link_stays_legible() {
-        let luminance = |color: Color| {
-            let channel = |c: f32| {
-                if c <= 0.039_28 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
-        };
-        let contrast = |a: Color, b: Color| {
-            let (a, b) = (luminance(a), luminance(b));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
-        };
         // Links keep the 3:1 of large or non-text UI, and body text the 4.5:1
         // of ordinary text, on the selection.
         for theme in [Theme::dark(), Theme::light()] {
@@ -507,6 +578,31 @@ mod tests {
             assert!(link >= 3.0, "{link}");
             let text = contrast(theme.cosmic().on_bg_color().into(), wash);
             assert!(text >= 4.5, "{text}");
+        }
+    }
+
+    /// A badge's label is set in its tone on a wash of that tone; whatever
+    /// the tone, the label reads on the wash over the pane and over a
+    /// popover.
+    #[test]
+    fn tone_text_reads_on_its_own_wash() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let container = theme.current_container();
+            for tone in [
+                accent_color(&theme),
+                warning_color(&theme),
+                theme.cosmic().destructive_color().into(),
+                theme.cosmic().success_color().into(),
+            ] {
+                for wash in [0.0, 0.12, 0.18] {
+                    let text = tone_text_color_on_wash(&theme, tone, wash);
+                    for surface in [container.base.into(), container.component.base.into()] {
+                        let ground = mix(surface, tone, wash);
+                        let ratio = contrast(text, ground);
+                        assert!(ratio >= 4.5, "{tone:?} on a {wash} wash: {ratio}");
+                    }
+                }
+            }
         }
     }
 

@@ -2888,7 +2888,7 @@ impl Cagents {
                                                 &card.existence,
                                                 Existence::Closed { tombstone }
                                                     if tombstone.operation_id.is_none()
-                                            ) && !crate::persistence::is_snapshot_absence(
+                                            ) && !cagents_window_store::is_snapshot_absence(
                                                 &card.existence,
                                             )
                                         })

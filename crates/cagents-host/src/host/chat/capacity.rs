@@ -339,7 +339,7 @@ impl Reservation {
 
     #[cfg(test)]
     pub(super) fn new(host: &SharedHost, source: &Session) -> Result<Option<Self>, ProtocolError> {
-        Self::new_with_source(host, source, None, None)
+        Self::new_with_source(host, source, None, None, None)
     }
 
     /// A full daemon first makes room by stopping a finished chat nobody is
@@ -349,10 +349,11 @@ impl Reservation {
         source: &Session,
         terminal_proof: Option<&HostSessionProof>,
         retrying: Option<&retained_actor::Startup>,
+        replacing: Option<&CloseTarget>,
     ) -> Result<Option<Self>, ProtocolError> {
-        match Self::admit(host, source, terminal_proof, true, retrying) {
+        match Self::admit(host, source, terminal_proof, true, retrying, replacing) {
             Err(refused) if refused.code == ProtocolErrorCode::ChatCapacity && make_room(host) => {
-                Self::admit(host, source, terminal_proof, true, retrying)
+                Self::admit(host, source, terminal_proof, true, retrying, replacing)
             }
             admitted => admitted,
         }
@@ -365,7 +366,7 @@ impl Reservation {
         host: &SharedHost,
         source: &Session,
     ) -> Result<Option<Self>, ProtocolError> {
-        Self::admit(host, source, None, false, None)
+        Self::admit(host, source, None, false, None, None)
     }
 
     fn admit(
@@ -374,6 +375,7 @@ impl Reservation {
         terminal_proof: Option<&HostSessionProof>,
         needs_slot: bool,
         retrying: Option<&retained_actor::Startup>,
+        replacing: Option<&CloseTarget>,
     ) -> Result<Option<Self>, ProtocolError> {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down {
@@ -440,7 +442,10 @@ impl Reservation {
                 validate_proof(terminal_proof.or(source.proof.as_ref()), state.proof())?;
                 return Ok(None);
             }
-            if record.returning_terminal || record.handle.owns_work() {
+            if record.returning_terminal
+                || (record.handle.owns_work()
+                    && !replacing.is_some_and(|owner| owner.replaces_completed(record)))
+            {
                 if record.session.launch.provider != source.launch.provider
                     || record.session.launch.recipe != source.launch.recipe
                     || record.handle.session_id() != source.launch.session_id
@@ -470,7 +475,9 @@ impl Reservation {
         if state.chats.values().any(|record| {
             let mut launch = record.session.launch.clone();
             launch.session_id = record.handle.session_id();
-            record.handle.owns_work() && same_conversation(&launch, &source.launch)
+            record.handle.owns_work()
+                && same_conversation(&launch, &source.launch)
+                && !replacing.is_some_and(|owner| owner.replaces_completed(record))
         }) {
             return Err(retryable_unavailable(
                 "This exact conversation already owns work; attach to its existing chat",

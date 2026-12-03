@@ -3,15 +3,12 @@
 use super::*;
 use crate::{
     model::{BootId, HostIncarnation, HostSessionId},
-    terminal::{
-        HostedTerminalHandle,
-        ipc::{
-            ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-            ServerEnvelope, ServerMessage, ServerResponse, TerminalDescriptor, read_frame,
-            write_frame,
-        },
+    terminal::ipc::{
+        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
+        ServerEnvelope, ServerMessage, ServerResponse, TerminalDescriptor, read_frame, write_frame,
     },
 };
+use cagents_terminal_client::HostedTerminalHandle;
 use std::{
     io,
     os::unix::net::{UnixListener, UnixStream},

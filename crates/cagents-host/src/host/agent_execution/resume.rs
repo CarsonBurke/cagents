@@ -14,12 +14,13 @@
 use super::{EXECUTION_CLIENT, SharedHost, caller, directory, mailbox, registry, start_gate};
 use crate::{
     agent_execution::{
-        Agent, Authority, HostedSession, Lineage, Origin, Placement,
+        Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement, State,
+        Submit,
         directory::{Member, Scope as Sessions, Surface},
         resume::{Resumed, Scope, Stopped, StoppedSessions},
     },
     chat::{self, Session},
-    model::{AgentId, BootId, ChannelId, TerminalId},
+    model::{AgentId, BootId, ChannelId, RunId, TerminalId},
     terminal_ipc::{ClientRequest, ProtocolError, ServerResponse},
     upgrade::floor,
 };
@@ -38,10 +39,10 @@ const SETTLE: Duration = Duration::from_secs(5);
 /// Who asks for a conversation to reopen, which decides what proves its
 /// earlier process can no longer write it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Basis {
+pub(super) enum Basis<'a> {
     /// The person, or the session that owns it, asked by name, as a pane's
     /// Resume does. Starting it in place is the pane's own restore.
-    Explicit,
+    Explicit(&'a Origin),
     /// An agent's next prompt. Without an explicit request it reopens in place
     /// only when this daemon saw its provider exit, or an earlier boot ran it.
     Prompt,
@@ -202,7 +203,7 @@ fn listed(
             }
             // What the boot pass needs of each one, read once here.
             match &read {
-                Ok(Some(source)) if resumable(source) => {
+                Ok(Some(source)) if resumable(host, source) => {
                     sources.insert(
                         member.session.id,
                         ListedSource {
@@ -215,13 +216,18 @@ fn listed(
                 Err(error) => unreadable.push((member.session.id, error.clone())),
                 Ok(None) => {}
             }
-            candidate(member.session.id, read, || Stopped {
-                id: member.session.id,
-                provider,
-                title: member.session.title.clone(),
-                agent: agent.map(|agent| agent.id),
-                failure: member.failure.clone(),
-            })
+            candidate(
+                member.session.id,
+                read,
+                |source| resumable(host, source),
+                || Stopped {
+                    id: member.session.id,
+                    provider,
+                    title: member.session.title.clone(),
+                    agent: agent.map(|agent| agent.id),
+                    failure: member.failure.clone(),
+                },
+            )
         },
     );
     // An agent no pane shows, such as one started from a shell on a machine
@@ -242,7 +248,7 @@ fn listed(
         };
         if hosted.contains(&session.id)
             || !in_scope(&agent.placement)
-            || !resumable(session)
+            || !resumable(host, session)
             || needs_saved_console(host, session, agent)
             || !may_resume(&origin, Some(agent))
         {
@@ -325,6 +331,7 @@ impl Successions {
 fn candidate(
     id: TerminalId,
     descriptor: Result<Option<Session>, String>,
+    resumable: impl FnOnce(&Session) -> bool,
     stopped: impl FnOnce() -> Stopped,
 ) -> Candidate {
     match descriptor {
@@ -447,6 +454,16 @@ pub(super) fn resume(
         false,
     )?;
     let registry = registry(host)?;
+    let retry_initial = |mut resumed: Resumed| {
+        if retry_refused_initial_prompt(host, &registry, authority, &origin, resumed.session)
+            .is_err()
+        {
+            resumed.note = Some(
+                "The conversation reopened, but its original prompt could not be submitted.".into(),
+            );
+        }
+        resumed
+    };
     let agents = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -466,7 +483,7 @@ pub(super) fn resume(
         Resolved::Running(member) => {
             let repaired = retry_codex_pair(host, &registry, &origin, &agents, member)?;
             let id = member.session.id;
-            return Ok(Resumed {
+            let resumed = Resumed {
                 stopped: repaired.as_ref().map_or(id, |(stopped, _)| *stopped),
                 session: id,
                 provider: member
@@ -489,7 +506,8 @@ pub(super) fn resume(
                         .note
                         .or_else(|| Some("Reopened its paired terminal.".into()))
                 }),
-            });
+            };
+            return Ok(retry_initial(resumed));
         }
         Resolved::Stopped(id, title) => (id, title),
     };
@@ -515,16 +533,19 @@ pub(super) fn resume(
             .get(&id)
             .map(|record| record.session.launch.provider);
         return match session {
-            Some(provider) => Ok(Resumed {
-                stopped: id,
-                session: id,
-                provider,
-                title,
-                agent: agent.map(|agent| agent.id),
-                already_running: true,
-                starting: false,
-                note: None,
-            }),
+            Some(provider) => {
+                drop(starting_gate);
+                Ok(retry_initial(Resumed {
+                    stopped: id,
+                    session: id,
+                    provider,
+                    title,
+                    agent: agent.map(|agent| agent.id),
+                    already_running: true,
+                    starting: false,
+                    note: None,
+                }))
+            }
             None => Err(format!(
                 "Session {id} has no saved conversation to resume; it may have been closed"
             )),
@@ -533,7 +554,7 @@ pub(super) fn resume(
     // This request already holds the shared control admission; taking it
     // again could wait behind a queued exclusive request that waits on it.
     open_for_work(host)?;
-    let reopened = reopen(host, &source, Basis::Explicit)?;
+    let reopened = reopen(host, &source, Basis::Explicit(&origin))?;
     drop(starting_gate);
     let starting = match reopened.starting {
         Some(starting) => starting,
@@ -549,8 +570,175 @@ pub(super) fn resume(
         starting,
         note: reopened.note,
     };
-    describe_agent_binding(&registry, &mut resumed, agent.map(|agent| agent.id))?;
-    Ok(resumed)
+    describe_agent_binding(
+        &registry,
+        &mut resumed,
+        agent.as_ref().map(|agent| agent.id),
+    )?;
+    Ok(retry_initial(resumed))
+}
+
+pub(super) fn retry_refused_initial_prompt(
+    host: &SharedHost,
+    registry: &super::SharedRegistry,
+    authority: &Authority,
+    origin: &Origin,
+    chat_id: TerminalId,
+) -> Result<(), String> {
+    let Some(session) = super::super::chat::reopened_unnamed_login(host, chat_id) else {
+        return Ok(());
+    };
+    let retry = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(agent) = bound_agent(&store, &session, origin)? else {
+            return Ok(());
+        };
+        refused_initial_prompt(&store, &agent)?
+    };
+    if let Some((original, prompt)) = retry {
+        let retry = InitialLoginRetry { original, session };
+        let (accepted, decision) = match super::accept_with_acknowledgment(
+            host,
+            authority,
+            prompt,
+            false,
+            None,
+            Some(&retry),
+        ) {
+            Ok(accepted) => accepted,
+            Err(failure) => {
+                let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                // A concurrent resume or later accepted work supersedes this
+                // retry. Only a still-pending original needs the refusal.
+                return match retry.still_needed(host, &store, origin) {
+                    Ok(false) => Ok(()),
+                    _ => Err(failure.to_string()),
+                };
+            }
+        };
+        let _ = decision.map_err(|failure| super::unstarted(host, &accepted, failure))?;
+    }
+    Ok(())
+}
+
+/// The caller holds the registry and checked the stopped actor under the
+/// host lock. Accept the exact original input together with the new binding.
+pub(in crate::host) fn stage_stopped_login_prompt(
+    store: &mut crate::host::model::Registry,
+    stopped: &Session,
+    started: &Session,
+    origin: &Origin,
+    limit: Option<&crate::agent_execution::directory::UsageLimit>,
+    tool_rules_proven: bool,
+) -> Result<Option<Accepted>, String> {
+    let Some(agent) = bound_agent(store, stopped, origin)? else {
+        return Ok(None);
+    };
+    let Some((_, request)) = refused_initial_prompt(store, &agent)? else {
+        return Ok(None);
+    };
+    if !tool_rules_proven {
+        return Err("The original prompt was kept because the stopped Antigravity launch did not pin its account's tool rules.".into());
+    }
+    super::refuse_limited(limit)?;
+    store
+        .adopt_acp_login_with_prompt(stopped, started, origin, &request, super::now())
+        .map(Some)
+        .map_err(|failure| failure.to_string())
+}
+
+pub(super) struct InitialLoginRetry {
+    original: RunId,
+    session: Session,
+}
+
+impl InitialLoginRetry {
+    /// Recheck the exact actor, authorization, and run ordering under the
+    /// same registry lock that accepts the recovered input.
+    pub(super) fn require_current(
+        &self,
+        host: &SharedHost,
+        store: &crate::host::model::Registry,
+        origin: &Origin,
+    ) -> Result<(), String> {
+        if self.still_needed(host, store, origin)? {
+            return Ok(());
+        }
+        Err("The original prompt was superseded before it could be submitted".into())
+    }
+
+    fn still_needed(
+        &self,
+        host: &SharedHost,
+        store: &crate::host::model::Registry,
+        origin: &Origin,
+    ) -> Result<bool, String> {
+        if super::super::chat::reopened_unnamed_login(host, self.session.id).as_ref()
+            != Some(&self.session)
+        {
+            return Err(
+                "The reopened conversation changed before its original prompt was submitted".into(),
+            );
+        }
+        let Some(agent) = bound_agent(store, &self.session, origin)? else {
+            return Ok(false);
+        };
+        Ok(store
+            .initial_run_before_dispatch_of_later_work(agent.id, origin)?
+            .is_some_and(|(initial, _)| initial.id == self.original))
+    }
+}
+
+fn bound_agent(
+    store: &crate::host::model::Registry,
+    session: &Session,
+    origin: &Origin,
+) -> Result<Option<Agent>, String> {
+    // A user may reopen another caller's agent without submitting work on
+    // its behalf. The original caller owns the retry's idempotency key.
+    Ok(store.agent_for_session(session.id)?.filter(|agent| {
+        !agent.closed
+            && &agent.origin == origin
+            && matches!(&agent.session, Some(HostedSession::Chat(bound)) if bound == session)
+    }))
+}
+
+/// An unnamed ACP actor that refused sign-in never became ready to receive
+/// its initial prompt. Use the failed first run's identity to make repeat
+/// requests idempotent.
+fn refused_initial_prompt(
+    store: &crate::host::model::Registry,
+    agent: &Agent,
+) -> Result<Option<(RunId, Submit)>, String> {
+    let Some((run, original)) =
+        store.initial_run_before_dispatch_of_later_work(agent.id, &agent.origin)?
+    else {
+        return Ok(None);
+    };
+    if run.state != State::Failed
+        || run.started_ms.is_some()
+        || run.provider_key.is_some()
+        || !run
+            .result
+            .diagnostic
+            .as_deref()
+            .is_some_and(|failure| chat::requires_sign_in(agent.spec.provider, failure))
+    {
+        return Ok(None);
+    }
+    if !matches!(&original.destination, Destination::New(spec) if spec.provider == agent.spec.provider)
+    {
+        return Ok(None);
+    }
+    Ok(Some((
+        run.id,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent.id),
+            prompt: original.prompt,
+            idempotency_key: format!("resume-sign-in:{}", run.id),
+        },
+    )))
 }
 
 /// The boot pass already selected one saved session per lineage. Recheck
@@ -665,7 +853,7 @@ struct BootStart {
 pub(super) fn reopen(
     host: &SharedHost,
     source: &Session,
-    basis: Basis,
+    basis: Basis<'_>,
 ) -> Result<Reopened, String> {
     let registry = registry(host)?;
     // An agent's record keeps the descriptor it launched; the window showing
@@ -724,6 +912,29 @@ pub(super) fn reopen(
         return Err(
             "This boot already ran this conversation, so it is not resumed by itself".into(),
         );
+    }
+    if basis != Basis::Boot && super::super::chat::can_resume_stopped_login(host, source) {
+        let response = super::super::chat::resume_direct(
+            host,
+            EXECUTION_CLIENT,
+            source.clone(),
+            Default::default(),
+            match basis {
+                Basis::Explicit(origin) => Some(origin),
+                _ => None,
+            },
+        )
+        .map_err(|error| error.message)?;
+        let ServerResponse::ChatAttached { session, .. } = response else {
+            return Err("The daemon did not attach the reopened conversation".into());
+        };
+        save_pane(host, &registry, expected_pane, &session);
+        return Ok(Reopened {
+            session,
+            note: None,
+            starting: Some(false),
+            boot: None,
+        });
     }
     let request = |request| {
         super::super::chat::process(host, EXECUTION_CLIENT, request)
@@ -1063,9 +1274,14 @@ fn open_for_work(host: &SharedHost) -> Result<(), String> {
 }
 
 /// Whether there is a saved conversation for the daemon to try to reopen.
-fn resumable(session: &Session) -> bool {
+fn resumable(host: &SharedHost, session: &Session) -> bool {
     !has_managed_console(session)
-        && (session.launch.session_id.is_some() || session.native_continuity.retains_provider())
+        && (has_saved_conversation(session)
+            || super::super::chat::can_resume_stopped_login(host, session))
+}
+
+fn has_saved_conversation(session: &Session) -> bool {
+    session.launch.session_id.is_some() || session.native_continuity.retains_provider()
 }
 
 fn needs_saved_console(host: &SharedHost, session: &Session, agent: &Agent) -> bool {
@@ -2148,13 +2364,13 @@ mod tests {
     #[test]
     fn only_a_conversation_a_start_can_name_is_resumable() {
         let session = conversation;
-        assert!(resumable(&session(Some("conversation"))));
+        assert!(has_saved_conversation(&session(Some("conversation"))));
         // Nothing names the conversation to reopen.
-        assert!(!resumable(&session(None)));
+        assert!(!has_saved_conversation(&session(None)));
         // A retained owner knows it.
         let mut retained = session(None);
         retained.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
-        assert!(resumable(&retained));
+        assert!(has_saved_conversation(&retained));
     }
 
     fn saved(title: Option<&str>) -> (Session, Stopped) {
@@ -2393,10 +2609,18 @@ mod tests {
             failure: None,
         };
         assert!(matches!(
-            candidate(id, Err("no saved conversation".into()), stopped),
+            candidate(
+                id,
+                Err("no saved conversation".into()),
+                has_saved_conversation,
+                stopped
+            ),
             Candidate::Ends
         ));
-        assert!(matches!(candidate(id, Ok(None), stopped), Candidate::Ends));
+        assert!(matches!(
+            candidate(id, Ok(None), has_saved_conversation, stopped),
+            Candidate::Ends
+        ));
     }
 
     #[test]

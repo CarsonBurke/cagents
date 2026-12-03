@@ -18,7 +18,7 @@ use crate::model::HostSessionProof;
 /// than treating writability/SO_ERROR as evidence that EAGAIN completed.
 /// Darwin answers that pressure with a refusal, which callers take to mean no
 /// daemon runs; see [`crate::descriptor::retry_refusal`].
-pub(crate) fn connect_until(
+pub fn connect_until(
     path: &Path,
     deadline: Instant,
     cancelled: impl Fn() -> bool,
@@ -112,14 +112,14 @@ fn connect_with_deadline(
 
 /// Recompute the socket timeout before each partial read. Polling callers can
 /// set a shorter idle interval and retry with the same codec and deadline.
-pub(crate) struct DeadlineReader<'a> {
+pub struct DeadlineReader<'a> {
     stream: &'a mut UnixStream,
     pub(crate) deadline: Instant,
     poll_interval: Option<Duration>,
 }
 
 impl<'a> DeadlineReader<'a> {
-    pub(crate) fn new(stream: &'a mut UnixStream, deadline: Instant) -> Self {
+    pub fn new(stream: &'a mut UnixStream, deadline: Instant) -> Self {
         Self {
             stream,
             deadline,
@@ -127,7 +127,7 @@ impl<'a> DeadlineReader<'a> {
         }
     }
 
-    pub(crate) fn with_poll_interval(mut self, interval: Duration) -> Self {
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = Some(interval);
         self
     }
@@ -145,13 +145,13 @@ impl Read for DeadlineReader<'_> {
 }
 
 /// Bound every partial write of a request against the same overall deadline.
-pub(crate) struct DeadlineWriter<'a> {
+pub struct DeadlineWriter<'a> {
     stream: &'a mut UnixStream,
     deadline: Instant,
 }
 
 impl<'a> DeadlineWriter<'a> {
-    pub(crate) fn new(stream: &'a mut UnixStream, deadline: Instant) -> Self {
+    pub fn new(stream: &'a mut UnixStream, deadline: Instant) -> Self {
         Self { stream, deadline }
     }
 }
@@ -177,7 +177,7 @@ fn remaining(deadline: Instant, message: &'static str) -> io::Result<Duration> {
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum ReplyError {
+pub enum ReplyError {
     UnsupportedVersion { actual: u16 },
     RequestIdMismatch { expected: u64, actual: Option<u64> },
     IncompleteProof,
@@ -185,7 +185,7 @@ pub(crate) enum ReplyError {
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum HandshakeError<'a> {
+pub enum HandshakeError<'a> {
     InvalidReply(ReplyError),
     Remote(&'a ProtocolError),
     UnexpectedMessage(&'a ServerMessage),
@@ -193,7 +193,7 @@ pub(crate) enum HandshakeError<'a> {
 
 /// Validate one connect reply, checking its envelope before its message.
 /// Protocol qualification and any expected host remain the caller's policy.
-pub(crate) fn validate_handshake(
+pub fn validate_handshake(
     envelope: &ServerEnvelope,
     protocol: u16,
     request_id: u64,

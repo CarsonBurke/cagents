@@ -233,15 +233,20 @@ impl Cagents {
                 let service = RepositoryService::system("git");
                 match origin {
                     Some(origin) => service.create_worktree_journaled_for_pr(
-                        &store,
+                        store.as_ref(),
                         &request,
                         &origin.consent,
                         generation,
                         &token,
                         &sender,
                     ),
-                    None => service
-                        .create_worktree_journaled(&store, &request, generation, &token, &sender),
+                    None => service.create_worktree_journaled(
+                        store.as_ref(),
+                        &request,
+                        generation,
+                        &token,
+                        &sender,
+                    ),
                 }
             })
             .await
@@ -394,7 +399,7 @@ impl Cagents {
         cosmic::task::future(async move {
             Message::WorktreeOperationsRehydrated(
                 tokio::task::spawn_blocking(move || {
-                    RepositoryService::system("git").rehydrate_worktree_operations(&store)
+                    RepositoryService::system("git").rehydrate_worktree_operations(store.as_ref())
                 })
                 .await
                 .map_err(|error| error.to_string())

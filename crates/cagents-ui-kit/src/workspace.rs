@@ -794,6 +794,9 @@ impl ViewportPoint {
 struct PendingClose {
     id: CardId,
     handoff: FocusHandoff,
+    /// The pane the keyboard goes back to once the close lands, when it was
+    /// out of view as the close began and so could not take it then.
+    back: Option<CardId>,
 }
 
 /// A pane taken out of the strip while whatever decides its removal runs.
@@ -824,11 +827,20 @@ fn next_geometry_revision() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many panes the user chose that the workspace remembers, for
+/// [`Workspace::arrived_from`]: enough to step back through a few closes.
+const CHOSEN_PANES: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct Workspace {
     cards: Vec<WorkspaceCard>,
     card_indices: Arc<HashMap<CardId, usize>>,
     focused: Option<CardId>,
+    /// The panes the user chose, by asking for them rather than passing the
+    /// pointer over them, or by closing the pane they were on, most recent
+    /// last and each once. A closed pane leaves it. See
+    /// [`Workspace::arrived_from`].
+    chosen: Vec<CardId>,
     viewport_width: f32,
     geometry: StripGeometry,
     geometry_revision: u64,
@@ -864,6 +876,7 @@ impl Workspace {
             cards: Vec::new(),
             card_indices: Arc::default(),
             focused: None,
+            chosen: Vec::new(),
             viewport_width: 0.0,
             geometry: StripGeometry::build(&[], 0.0, config),
             geometry_revision: next_geometry_revision(),
@@ -1204,6 +1217,9 @@ impl Workspace {
             self.focused = Some(id);
             self.pending_widget_focus = Some(id);
         }
+        if focus {
+            self.choose(id);
+        }
         self.rebuild_geometry();
         if let Some(previous) = previous {
             self.begin_layout_transition(previous);
@@ -1386,6 +1402,9 @@ impl Workspace {
                 self.held_fill = None;
             }
         }
+        if !removed.is_empty() {
+            self.chosen.retain(|chosen| kept.contains(chosen));
+        }
         self.cards = cards;
         self.rebuild_card_indices();
         if let Some(target) = handoff {
@@ -1454,8 +1473,12 @@ impl Workspace {
             .map(|other| self.cards[other].id)
     }
 
+    /// Gives `id` the keyboard as the user's choice. See
+    /// [`Self::focus_without_scrolling`] for a pane the pointer only rests on.
     pub fn focus(&mut self, id: CardId) -> Result<ViewportUpdate, WorkspaceError> {
-        self.focus_card(id, true)
+        let update = self.focus_card(id, true)?;
+        self.choose(id);
+        Ok(update)
     }
 
     pub fn focus_without_scrolling(
@@ -1521,17 +1544,60 @@ impl Workspace {
         }
     }
 
+    fn choose(&mut self, id: CardId) {
+        if self.chosen.last() == Some(&id) {
+            return;
+        }
+        self.chosen.retain(|chosen| *chosen != id);
+        if self.chosen.len() == CHOSEN_PANES {
+            self.chosen.remove(0);
+        }
+        self.chosen.push(id);
+    }
+
+    /// Where the user was before they came to `id`, while `id` has the
+    /// keyboard: the pane they chose most recently before it that is still
+    /// shown, or the one they chose last when the pointer only rests on `id`.
+    pub fn arrived_from(&self, id: CardId) -> Option<CardId> {
+        if self.focused != Some(id) {
+            return None;
+        }
+        self.chosen.iter().rev().copied().find(|chosen| {
+            *chosen != id && self.index_of(*chosen).is_some() && !self.is_hidden(*chosen)
+        })
+    }
+
     pub fn request_close(&mut self, id: CardId) -> Result<FocusHandoff, WorkspaceError> {
+        self.request_close_returning_to(id, None)
+    }
+
+    /// Reserves `id`'s removal as [`Self::request_close`] does, except that
+    /// a focused `id` hands the keyboard back to `back`, such as the pane
+    /// [`Self::arrived_from`] names, while that pane is still shown in the
+    /// strip; one out of view takes it once the close lands and the strip
+    /// brings it into view. Otherwise it goes to a neighbour as usual.
+    pub fn request_close_returning_to(
+        &mut self,
+        id: CardId,
+        back: Option<CardId>,
+    ) -> Result<FocusHandoff, WorkspaceError> {
         if self.pending_close.is_some() {
             return Err(WorkspaceError::CloseAlreadyPending);
         }
         let index = self.index_of(id).ok_or(WorkspaceError::UnknownCard(id))?;
-        let target = if self.focused == Some(id) {
-            self.shown_neighbour(index)
-                .filter(|next| {
-                    self.visibility(*next)
-                        .is_some_and(VisibilityClass::is_mounted)
-                })
+        let mounted = |card: &CardId| {
+            self.visibility(*card)
+                .is_some_and(VisibilityClass::is_mounted)
+        };
+        let focused = self.focused == Some(id);
+        let back = back.filter(|back| {
+            focused && *back != id && self.index_of(*back).is_some() && !self.is_hidden(*back)
+        });
+        let target = if focused {
+            // Out of view, the pane cannot take the keyboard until the close
+            // has brought it back, so the toolbar holds it meanwhile.
+            back.or_else(|| self.shown_neighbour(index))
+                .filter(mounted)
                 .map(FocusTarget::Card)
                 .unwrap_or(FocusTarget::WorkspaceToolbar)
         } else {
@@ -1541,7 +1607,11 @@ impl Workspace {
             unmounting: id,
             target,
         };
-        self.pending_close = Some(PendingClose { id, handoff });
+        self.pending_close = Some(PendingClose {
+            id,
+            handoff,
+            back: back.filter(|back| target != FocusTarget::Card(*back)),
+        });
         Ok(handoff)
     }
 
@@ -1564,12 +1634,17 @@ impl Workspace {
         self.pending_close = None;
         self.hidden.remove(&id);
         self.visibility.remove(&id);
+        self.chosen.retain(|chosen| *chosen != id);
         if self.pending_widget_focus == Some(id) {
             self.pending_widget_focus = None;
         }
         if self.focused == Some(id) {
+            let back = pending
+                .back
+                .filter(|back| self.index_of(*back).is_some() && !self.is_hidden(*back));
             self.focused = match pending.handoff.target {
                 FocusTarget::Card(next) if self.index_of(next).is_some() => Some(next),
+                _ if back.is_some() => back,
                 // The pane now at its index is the one after it; a hidden
                 // pane is passed over while any other is shown. A close
                 // requested while another pane was focused, which then gave
@@ -1582,6 +1657,11 @@ impl Workspace {
             };
             if !matches!(pending.handoff.target, FocusTarget::Card(_)) {
                 self.pending_widget_focus = self.focused;
+            }
+            // Closing the pane they were on puts the user on the next one,
+            // as much their choice as asking for it.
+            if let Some(next) = self.focused {
+                self.choose(next);
             }
         }
         if self.cards.is_empty() {
@@ -4977,6 +5057,146 @@ mod tests {
         workspace.commit_close(ids[1]).unwrap();
         assert_eq!(workspace.focused(), Some(ids[2]));
         workspace.check_invariants().unwrap();
+    }
+
+    /// A pane closed with somewhere to go back to hands the keyboard there,
+    /// and to its neighbour as usual once that pane is hidden or gone.
+    #[test]
+    fn a_close_returns_to_the_pane_it_came_from_while_that_pane_is_shown() {
+        let mut workspace = workspace_with_widths(&[CardWidth::Fixed(300.0); 4], 1300.0);
+        let ids: Vec<_> = workspace.order().collect();
+        workspace.focus(ids[1]).unwrap();
+        let handoff = workspace
+            .request_close_returning_to(ids[1], Some(ids[3]))
+            .unwrap();
+        assert_eq!(handoff.target, FocusTarget::Card(ids[3]));
+        workspace.commit_close(ids[1]).unwrap();
+        assert_eq!(workspace.focused(), Some(ids[3]));
+        workspace.check_invariants().unwrap();
+
+        workspace.focus(ids[2]).unwrap();
+        workspace.hide_card(ids[0]).unwrap();
+        let handoff = workspace
+            .request_close_returning_to(ids[2], Some(ids[0]))
+            .unwrap();
+        assert_eq!(handoff.target, FocusTarget::Card(ids[3]));
+        workspace.commit_close(ids[2]).unwrap();
+        let handoff = workspace
+            .request_close_returning_to(ids[3], Some(ids[2]))
+            .unwrap();
+        assert_eq!(handoff.target, FocusTarget::WorkspaceToolbar);
+        workspace.check_invariants().unwrap();
+    }
+
+    /// The pane to go back to may be out of view, too far along the strip
+    /// to take the keyboard as the close begins. The toolbar holds it until
+    /// the close lands, then the strip brings that pane into view and hands
+    /// it the keyboard, rather than to the closing pane's neighbour.
+    #[test]
+    fn a_close_returns_to_a_pane_out_of_view_once_it_lands() {
+        let mut workspace = workspace_with_widths(&[CardWidth::Fixed(600.0); 6], 700.0);
+        let ids: Vec<_> = workspace.order().collect();
+        workspace.focus(ids[5]).unwrap();
+        workspace.focus(ids[0]).unwrap();
+        while workspace.is_animating() {
+            workspace.tick(Duration::from_millis(16));
+        }
+        assert!(
+            !workspace
+                .visibility(ids[5])
+                .is_some_and(VisibilityClass::is_mounted)
+        );
+        let back = workspace.arrived_from(ids[0]);
+        assert_eq!(back, Some(ids[5]));
+        let handoff = workspace.request_close_returning_to(ids[0], back).unwrap();
+        assert_eq!(handoff.target, FocusTarget::WorkspaceToolbar);
+        workspace.commit_close(ids[0]).unwrap();
+        assert_eq!(workspace.focused(), Some(ids[5]));
+        while workspace.is_animating() {
+            workspace.tick(Duration::from_millis(16));
+        }
+        assert_eq!(workspace.take_widget_focus_request(), Some(ids[5]));
+        workspace.check_invariants().unwrap();
+    }
+
+    /// Where the user was before a pane is the pane they chose before it,
+    /// by focus or by a pane added with the keyboard, and not one the
+    /// pointer passed over on its way.
+    #[test]
+    fn a_pane_knows_which_pane_the_user_came_to_it_from() {
+        let mut workspace = workspace_with_widths(&[CardWidth::Fixed(300.0); 3], 1300.0);
+        let ids: Vec<_> = workspace.order().collect();
+        workspace.focus(ids[0]).unwrap();
+        assert_eq!(workspace.arrived_from(ids[0]), None);
+        workspace.focus(ids[2]).unwrap();
+        assert_eq!(workspace.arrived_from(ids[2]), Some(ids[0]));
+        // Asking for the pane it is already on changes nothing.
+        workspace.focus(ids[2]).unwrap();
+        assert_eq!(workspace.arrived_from(ids[2]), Some(ids[0]));
+        // Only the pane with the keyboard has come from anywhere.
+        workspace.focus_adjacent(FocusDirection::Left).unwrap();
+        assert_eq!(workspace.arrived_from(ids[2]), None);
+        assert_eq!(workspace.arrived_from(ids[1]), Some(ids[2]));
+
+        // The pointer crosses ids[0] on its way to add a pane: the pane
+        // came from ids[1], where the user was working.
+        workspace.focus_without_scrolling(ids[0]).unwrap();
+        let added = CardId::new();
+        workspace
+            .add_card(
+                WorkspaceCard::new(added, "Added", CardWidth::Fixed(300.0)).unwrap(),
+                3,
+                true,
+            )
+            .unwrap();
+        assert_eq!(workspace.arrived_from(added), Some(ids[1]));
+        // A pane the pointer rests on came from the pane last chosen.
+        workspace.focus_without_scrolling(ids[2]).unwrap();
+        assert_eq!(workspace.arrived_from(ids[2]), Some(added));
+        workspace.check_invariants().unwrap();
+    }
+
+    /// Closing a page opened from a page opened from a pane steps back
+    /// through them: each close returns to the one before.
+    #[test]
+    fn closing_a_chain_of_panes_steps_back_through_them() {
+        let mut workspace = workspace_with_widths(&[CardWidth::Fixed(300.0); 3], 1600.0);
+        let ids: Vec<_> = workspace.order().collect();
+        workspace.focus(ids[0]).unwrap();
+        let open = |workspace: &mut Workspace, index| {
+            let id = CardId::new();
+            workspace
+                .add_card(
+                    WorkspaceCard::new(id, "Page", CardWidth::Fixed(300.0)).unwrap(),
+                    index,
+                    true,
+                )
+                .unwrap();
+            id
+        };
+        let settings = open(&mut workspace, 1);
+        let accounts = open(&mut workspace, 2);
+        for (closing, back) in [(accounts, settings), (settings, ids[0])] {
+            let from = workspace.arrived_from(closing);
+            assert_eq!(from, Some(back));
+            let handoff = workspace.request_close_returning_to(closing, from).unwrap();
+            assert_eq!(handoff.target, FocusTarget::Card(back));
+            workspace.commit_close(closing).unwrap();
+            assert_eq!(workspace.focused(), Some(back));
+        }
+        workspace.check_invariants().unwrap();
+    }
+
+    /// A strip rebuilt with its saved focus has no past: the pane it
+    /// restores came from nowhere the user went.
+    #[test]
+    fn a_rebuilt_strip_restores_focus_without_a_past() {
+        let cards: Vec<_> = (0..3).map(|_| card(CardWidth::Fixed(300.0))).collect();
+        let ids: Vec<_> = cards.iter().map(|card| card.id).collect();
+        let mut workspace = Workspace::with_cards(WorkspaceConfig::default(), cards).unwrap();
+        workspace.resize_viewport(1300.0);
+        workspace.focus(ids[2]).unwrap();
+        assert_eq!(workspace.arrived_from(ids[2]), None);
     }
 
     #[test]

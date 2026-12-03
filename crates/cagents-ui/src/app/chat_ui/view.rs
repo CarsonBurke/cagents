@@ -2181,7 +2181,7 @@ impl Cagents {
                     ),
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
-                    self.antigravity_recovery_home(card).is_some(),
+                    self.antigravity_account_recovery_required(card),
                     self.chat_provider_available(current),
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),
@@ -4705,6 +4705,7 @@ impl Runtime {
                                         &self.answers,
                                         self.plans.get(&request.id).map(|plan| PlanView {
                                             items: &plan.items,
+                                            fences: &plan.fences,
                                             feedback: &plan.feedback,
                                             ceiling: plan_ceiling,
                                             enter_sends,
@@ -9426,6 +9427,8 @@ pub(super) fn request_view<'a>(
 pub(super) struct PlanView<'a> {
     /// The plan's Markdown, parsed when it arrived.
     pub(super) items: &'a [cosmic::widget::markdown::Item],
+    /// The plan's fences, highlighted when it was parsed.
+    pub(super) fences: &'a crate::code_fence::Fences,
     /// What the reader is writing should change.
     pub(super) feedback: &'a text_editor::Content,
     /// How tall the plan may grow before it scrolls.
@@ -9439,12 +9442,13 @@ pub(super) struct PlanView<'a> {
 /// runs.
 fn plan_view<'a>(request: &'a chat::Request, plan: Option<&PlanView<'a>>) -> Element<'a, Message> {
     let ceiling = plan.map_or_else(|| plan_ceilings(f32::INFINITY).1, |plan| plan.ceiling);
-    let plan: Element<'a, Message> = match plan.map(|plan| plan.items) {
-        Some(items) => {
+    let plan: Element<'a, Message> = match plan.map(|plan| (plan.items, plan.fences)) {
+        Some((items, fences)) => {
             let theme = cosmic::theme::active();
-            cosmic::widget::markdown::view(
+            crate::code_fence::view(
                 items,
                 design::markdown_settings(&theme, design::TEXT_BODY),
+                fences,
             )
             .map(|uri| action(Action::OpenUrl(uri.to_string())))
         }
@@ -10757,10 +10761,7 @@ mod prepared_disclosure_tests {
         let cached = &live.cache["prepared-thought"];
         let revision = cached.revision;
         let item = cached.item.clone().expect("prepared item owner");
-        let palettes = cached
-            .palette_views
-            .clone()
-            .expect("worker prepared syntax palettes");
+        let palettes = [cached.fences.palette(false), cached.fences.palette(true)];
         app.cards
             .insert(target.card, CardRuntime::Chat(Box::new(live)));
         for expanded in [true, false, true] {
@@ -10775,9 +10776,8 @@ mod prepared_disclosure_tests {
                 "disclosure must not rebuild prepared prose"
             );
             assert!(Arc::ptr_eq(cached.item.as_ref().unwrap(), &item));
-            let current = cached.palette_views.as_ref().unwrap();
-            assert!(Arc::ptr_eq(&current[0], &palettes[0]));
-            assert!(Arc::ptr_eq(&current[1], &palettes[1]));
+            assert!(cached.fences.palette(false).ptr_eq(&palettes[0]));
+            assert!(cached.fences.palette(true).ptr_eq(&palettes[1]));
         }
     }
 }

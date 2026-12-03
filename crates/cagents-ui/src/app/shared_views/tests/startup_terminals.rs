@@ -132,7 +132,7 @@ fn attached_with_connection(
         connection_tx.send(stream.try_clone().unwrap()).unwrap();
         serve(stream, vec![served]);
     });
-    let handle = crate::terminal::HostedTerminalHandle::connect_at(
+    let handle = cagents_terminal_client::HostedTerminalHandle::connect_at(
         socket,
         saved.id,
         Some(replacement_proof()),

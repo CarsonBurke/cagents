@@ -17,6 +17,10 @@ pub use isolated_git::IsolatedGitChild;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use managed_worktrees::{isolated_git_test, retained_managed_fixture_directory};
+mod operation_store;
+pub use operation_store::{
+    PendingOperation, PendingOperationStatus, WorktreeJournalViolation, WorktreeOperationStore,
+};
 mod worktree_setup_intent;
 pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
 
@@ -59,7 +63,8 @@ pub use pr_creation::PrWorktreeCreationConsent;
 
 use crate::fs_safety;
 use crate::model::{OperationId, WorktreeId};
-use crate::persistence::{PendingOperation, PendingOperationStatus, StateStore, StoreError};
+#[cfg(test)]
+use crate::persistence::StateStore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -161,6 +166,15 @@ pub struct WorktreeRecord {
     pub bare: bool,
     pub lock: WorktreeLock,
     pub prunable_reason: Option<String>,
+}
+
+/// Filesystem creation evidence for a checkout, when the filesystem supplies it.
+pub fn worktree_birth_time(metadata: &std::fs::Metadata) -> Option<i64> {
+    metadata
+        .created()
+        .ok()
+        .and_then(|created| created.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
 }
 
 /// Keep worktrees that Git would remove along with their registered parent.
@@ -4630,10 +4644,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             Ok(mut worktrees) => {
                 for worktree in &mut worktrees {
                     worktree.created_at_unix_ms = std::fs::metadata(&worktree.path)
-                        .and_then(|metadata| metadata.created())
                         .ok()
-                        .and_then(|created| created.duration_since(std::time::UNIX_EPOCH).ok())
-                        .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+                        .and_then(|metadata| worktree_birth_time(&metadata));
                 }
                 Ok(worktrees)
             }
@@ -12715,10 +12727,10 @@ fn missing_registration_at(common_dir: &Path, destination: &Path) -> Option<Remo
 /// ask for that.
 ///
 /// Every matching creation is attempted; the failures are returned.
-pub fn release_deleted_worktree_creations(
-    store: &StateStore,
+pub fn release_deleted_worktree_creations<S: WorktreeOperationStore>(
+    store: &S,
     removed: &RemovedWorktree,
-) -> Result<(), Vec<StoreError>> {
+) -> Result<(), Vec<S::Error>> {
     let mut failures = Vec::new();
     let creations = applied_worktree_creations(store, removed).map_err(|error| vec![error])?;
     for operation in creations {
@@ -12733,10 +12745,10 @@ pub fn release_deleted_worktree_creations(
     }
 }
 
-fn applied_worktree_creations(
-    store: &StateStore,
+fn applied_worktree_creations<S: WorktreeOperationStore>(
+    store: &S,
     removed: &RemovedWorktree,
-) -> Result<Vec<PendingOperation>, StoreError> {
+) -> Result<Vec<PendingOperation>, S::Error> {
     Ok(store
         .journaled_worktree_operations()?
         .into_iter()
@@ -12935,11 +12947,11 @@ impl WorktreeJournal {
         }
     }
 
-    fn persist(
+    fn persist<S: WorktreeOperationStore>(
         &self,
-        store: &StateStore,
+        store: &S,
         prior: &serde_json::Value,
-    ) -> Result<serde_json::Value, StoreError> {
+    ) -> Result<serde_json::Value, S::Error> {
         let payload = serde_json::to_value(self)?;
         let status = match self.state {
             WorktreeOperationState::Prepared | WorktreeOperationState::Running => {
@@ -13050,7 +13062,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     #[cfg(feature = "ui")]
     pub fn create_worktree_journaled(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeOperationStore,
         request: &CreateWorktreeRequest,
         generation: u64,
         cancellation: &CancellationToken,
@@ -13071,7 +13083,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     #[cfg(feature = "ui")]
     pub fn create_worktree_journaled_for_pr(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeOperationStore,
         request: &CreateWorktreeRequest,
         consent: &PrWorktreeCreationConsent,
         generation: u64,
@@ -13091,7 +13103,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     #[cfg(feature = "ui")]
     fn create_worktree_journaled_with_pr_consent(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeOperationStore,
         request: &CreateWorktreeRequest,
         consent: Option<&PrWorktreeCreationConsent>,
         generation: u64,
@@ -13916,10 +13928,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Rehydrates all journaled rows, including durable terminal results. Only
     /// unresolved well-formed rows are inspected; nothing is ever replayed.
-    pub fn rehydrate_worktree_operations(
+    pub fn rehydrate_worktree_operations<S: WorktreeOperationStore>(
         &self,
-        store: &StateStore,
-    ) -> Result<Vec<WorktreeOperationReport>, StoreError> {
+        store: &S,
+    ) -> Result<Vec<WorktreeOperationReport>, S::Error> {
         let mut reports = Vec::new();
         for operation in store.journaled_worktree_operations()? {
             let parsed = serde_json::from_value::<WorktreeJournal>(operation.payload.clone());
@@ -14032,7 +14044,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 }
 
 fn finish_worktree_journal(
-    store: &StateStore,
+    store: &impl WorktreeOperationStore,
     journal: &WorktreeJournal,
     prior: &serde_json::Value,
     created: i64,

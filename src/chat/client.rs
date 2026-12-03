@@ -140,7 +140,8 @@ fn start_failure(error: ipc::ProtocolError) -> StartFailure {
 
     let class = error.failure_class();
     let recovery = match class.reason {
-        ProtocolErrorCode::AccountRemoved => Recovery::Account,
+        ProtocolErrorCode::AccountRemoved => Recovery::Account(None),
+        ProtocolErrorCode::ManagedAccountRemoved(removed) => Recovery::Account(Some(removed)),
         ProtocolErrorCode::ChatCapacity => Recovery::Capacity,
         ProtocolErrorCode::DaemonBusy if class.is_daemon_busy() => Recovery::Busy,
         ProtocolErrorCode::NotAdmitted => Recovery::NotAdmitted,
@@ -1494,6 +1495,16 @@ impl HandshakeError {
             Self::Unanswered(message) | Self::Transport(message) => message,
         }
     }
+
+    fn into_start_failure(self) -> StartFailure {
+        match self {
+            Self::Protocol(error) => start_failure(error),
+            Self::ProofChanged(error) => StartFailure::retry(
+                error.map_or_else(|| "Daemon proof changed".into(), |error| error.message),
+            ),
+            Self::Unanswered(message) | Self::Transport(message) => StartFailure::retry(message),
+        }
+    }
 }
 fn receive_start(
     stream: &mut UnixStream,
@@ -1511,14 +1522,29 @@ fn receive_start_with_timeout(
     proof: Option<&HostSessionProof>,
     timeout: Duration,
 ) -> Result<ServerResponse, StartFailure> {
-    receive_handshake(stream, codec, request_id, proof, timeout).map_err(|error| match error {
-        HandshakeError::Protocol(error) => start_failure(error),
-        HandshakeError::ProofChanged(error) => StartFailure::retry(
-            error.map_or_else(|| "Daemon proof changed".into(), |error| error.message),
-        ),
-        HandshakeError::Unanswered(message) | HandshakeError::Transport(message) => {
-            StartFailure::retry(message)
+    receive_handshake(stream, codec, request_id, proof, timeout)
+        .map_err(HandshakeError::into_start_failure)
+}
+
+/// Read the answer to ResolveUpgradeChat. For this lookup a missing owner
+/// means the daemon verified a saved chat that needs an explicit reopen.
+fn receive_upgrade_chat(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    request_id: u64,
+    proof: &HostSessionProof,
+) -> Result<ServerResponse, StartFailure> {
+    let response = receive_handshake(stream, codec, request_id, Some(proof), CHAT_ATTACH_TIMEOUT);
+    response.map_err(|error| match error {
+        HandshakeError::Protocol(error)
+            if error.code == ipc::ProtocolErrorCode::TerminalNotFound && error.retryable =>
+        {
+            StartFailure {
+                message: error.message,
+                recovery: super::Recovery::DaemonLost,
+            }
         }
+        error => error.into_start_failure(),
     })
 }
 #[cfg(test)]
@@ -1980,7 +2006,7 @@ fn restore(
                 },
             )
             .map_err(|error| error.to_string())?;
-        match receive_start(stream, codec, request_id, Some(proof)) {
+        match receive_upgrade_chat(stream, codec, request_id, proof) {
             Ok(ServerResponse::UpgradeChatResolved { session: restored })
                 if restored.id == session.id
                     && restored.proof.as_ref() == Some(proof)
@@ -2013,6 +2039,11 @@ fn restore(
                     message: "The daemon answered this chat's upgrade lineage with a different conversation.".into(),
                     recovery: super::Recovery::Blocked,
                 });
+            }
+            Err(failure)
+                if failure.recovery == super::Recovery::DaemonLost && !retry_explicit_start =>
+            {
+                return Err(failure);
             }
             // A daemon an installer stopped and restarted never wrote an
             // upgrade checkpoint, which is the ordinary case after an
@@ -2112,6 +2143,65 @@ fn startup_request(
     receive_start(stream, codec, request_id, Some(proof))
 }
 
+/// A linked daemon can speak this wire version without enforcing a saved
+/// Antigravity policy. Check the connection that will actually start the
+/// provider, keeping the saved recipe and any confirmed mode intact.
+fn require_antigravity_resume_policy(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    next: &mut u64,
+    proof: &HostSessionProof,
+    request: &ClientRequest,
+) -> Result<(), StartFailure> {
+    use crate::{
+        agent::Provider,
+        device_service::{Operation, Reply},
+    };
+
+    let (session, from_terminal) = match request {
+        ClientRequest::ChatStart {
+            session, source, ..
+        } => (session, source.is_some()),
+        ClientRequest::ChatStartInPane { session, .. } => (session, false),
+        _ => return Ok(()),
+    };
+    if session.launch.provider != Provider::Antigravity {
+        return Ok(());
+    }
+    // A terminal handoff replaces the client's recipe with the live worker's.
+    // The old adapter rejects the review marker before a source-free start. A
+    // bare --mode leaves tool approval at the account policy, and a saved
+    // bypass recipe can have a newer, narrower permission record.
+    if !from_terminal
+        && (session.launch.session_id.is_none()
+            || crate::agent::antigravity::terminal_permission_override(
+                &session.launch.recipe.arguments,
+            )
+            .is_some())
+    {
+        return Ok(());
+    }
+    let response = startup_request(
+        stream,
+        codec,
+        next,
+        proof,
+        ClientRequest::DeviceOperation {
+            operation: Operation::AccountsRead,
+        },
+    )?;
+    if let ServerResponse::DeviceOperation {
+        reply: Reply::Accounts(accounts),
+    } = response
+        && accounts["supports_antigravity_resume_policy"].as_bool() == Some(true)
+    {
+        return Ok(());
+    }
+    Err(StartFailure::retry(
+        "This device cannot preserve the Antigravity permission mode. Update cagents on the device and try again.",
+    ))
+}
+
 fn read_queue_before_direct_restart(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
@@ -2161,11 +2251,14 @@ fn resume_direct(
 fn matches_direct_resume(source: &Session, attached: &Session, snapshot: &Snapshot) -> bool {
     source.id == attached.id
         && source.proof == attached.proof
-        && source.launch == attached.launch
+        && (source.launch == attached.launch
+            || (source.launch.provider.speaks_acp()
+                && source.launch.session_id.is_none()
+                && super::is_confirmed_identity_update(source, attached)))
         && source.terminal == attached.terminal
         && source.owned_codex_listener == attached.owned_codex_listener
         && attached.has_valid_native_continuity()
-        && snapshot.session_id == source.launch.session_id
+        && snapshot.session_id == attached.launch.session_id
 }
 
 /// A retained Claude card whose helper no daemon hosts any more, typically
@@ -2946,6 +3039,7 @@ impl ClientHandle {
             session.native_continuity,
             super::NativeContinuity::RetainedClaudeActor { .. }
         ) && session.launch.provider == crate::agent::Provider::Claude;
+        let direct_acp_resume = session.launch.provider.speaks_acp() && session.terminal.is_none();
         if intent == Intent::Resume
             && (source.is_some()
                 || terminate_source
@@ -2957,8 +3051,9 @@ impl ClientHandle {
                         session.launch.provider,
                         crate::agent::Provider::Claude
                             | crate::agent::Provider::Codex
+                            | crate::agent::Provider::Antigravity
                             | crate::agent::Provider::Muse
-                    ) || session.launch.session_id.is_none()
+                    ) || (!direct_acp_resume && session.launch.session_id.is_none())
                         || session.proof.is_none()
                         || (session.terminal.is_some()
                             && session.launch.provider != crate::agent::Provider::Muse))))
@@ -3025,7 +3120,7 @@ impl ClientHandle {
                     },
                 )
                 .map_err(|error| error.to_string())?;
-            match receive_start(&mut stream, &mut codec, request_id, Some(&proof))? {
+            match receive_upgrade_chat(&mut stream, &mut codec, request_id, &proof)? {
                 ServerResponse::UpgradeChatResolved { session: resolved }
                     if resolved == expected => {}
                 _ => return Err("The daemon did not authenticate the exact canonical chat".into()),
@@ -3179,6 +3274,15 @@ impl ClientHandle {
                 wake.as_ref(),
             )?
         };
+        if crate::device::is_remote() {
+            require_antigravity_resume_policy(
+                &mut stream,
+                &mut codec,
+                &mut attach_request,
+                &proof,
+                &request,
+            )?;
+        }
         if let ClientRequest::ChatStart { session, .. } = &request
             && resumed_from.is_some()
         {
@@ -4657,5 +4761,7 @@ pub mod fixture {
     }
 }
 
+#[cfg(test)]
+mod antigravity_resume_tests;
 #[cfg(test)]
 mod tests;

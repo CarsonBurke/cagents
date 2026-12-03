@@ -745,7 +745,7 @@ mod tests {
                 capture.columns,
                 capture.rows
             );
-            let screen = capture.apply(None).unwrap();
+            let screen = cagents_terminal_client::apply_snapshot(capture, None).unwrap();
             assert!(
                 screen.lines.iter().any(|row| row
                     .cells
@@ -808,11 +808,8 @@ mod tests {
                 .set_visibility(3, id, TerminalVisibility::Visible)
                 .unwrap();
         }
-        let screen = snapshot(&host, 3, id, 0)
-            .unwrap()
-            .unwrap()
-            .apply(None)
-            .unwrap();
+        let capture = snapshot(&host, 3, id, 0).unwrap().unwrap();
+        let screen = cagents_terminal_client::apply_snapshot(capture, None).unwrap();
         assert!(
             screen.lines.iter().any(|row| row
                 .cells

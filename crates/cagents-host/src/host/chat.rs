@@ -8,6 +8,7 @@ pub(super) mod capacity;
 mod codex_owners;
 pub(super) mod codex_reconnect;
 mod console_relaunch;
+mod stopped_login;
 pub(super) use console_relaunch::matched_cli;
 #[cfg(test)]
 mod console_relaunch_tests;
@@ -62,7 +63,7 @@ pub(super) mod upgrade_resolution;
 use super::delivery::{Outbound, publish};
 use crate::{
     agent::Provider,
-    agent_execution::HostedSession,
+    agent_execution::{HostedSession, Origin},
     chat::{
         self, Session,
         runtime::{Handle, Update, UpgradeRestoreQueueBudget},
@@ -512,24 +513,34 @@ fn retryable_unavailable(message: impl Into<String>) -> ProtocolError {
 }
 
 fn launch_account_error(failure: crate::account::registry::LaunchAccountError) -> ProtocolError {
-    let retryable = matches!(&failure,
-        crate::account::registry::LaunchAccountError::Unreadable(error)
-            if !matches!(error.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::Unsupported)
-    );
-    ProtocolError::new(
-        if matches!(
-            failure,
-            crate::account::registry::LaunchAccountError::Removed { .. }
-                | crate::account::registry::LaunchAccountError::Archived { .. }
-                | crate::account::registry::LaunchAccountError::UnregisteredAntigravityHome
-        ) {
-            ProtocolErrorCode::AccountRemoved
-        } else {
-            ProtocolErrorCode::TerminalUnavailable
-        },
-        failure.to_string(),
-        retryable,
-    )
+    use crate::account::registry::LaunchAccountError;
+
+    let message = failure.to_string();
+    match failure {
+        LaunchAccountError::Removed {
+            provider,
+            key,
+            restorable_home,
+        } => ProtocolError::new(
+            ProtocolErrorCode::ManagedAccountRemoved(crate::terminal_ipc::RemovedAccount {
+                provider,
+                key,
+                restorable_home,
+            }),
+            message,
+            false,
+        ),
+        LaunchAccountError::Archived { .. } | LaunchAccountError::UnregisteredAntigravityHome => {
+            ProtocolError::new(ProtocolErrorCode::AccountRemoved, message, false)
+        }
+        LaunchAccountError::Unreadable(error) => {
+            let retryable = !matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::Unsupported
+            );
+            ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, retryable)
+        }
+    }
 }
 fn check_launch_account(launch: &chat::Launch) -> Result<(), ProtocolError> {
     crate::account::registry::authorize_spawn(
@@ -2526,15 +2537,16 @@ fn publication_refusal(
     proof: &HostSessionProof,
     reservation_id: TerminalId,
     reservation: &Session,
+    replacing_login: Option<&CloseTarget>,
 ) -> Option<ProtocolError> {
     const MESSAGE: &str = "Native startup ownership changed before attachment publication";
     let transient = state.shutting_down
         || require_unreserved_terminals(state, session).is_err()
         || state.proof() != proof
-        || state
-            .chats
-            .get(&session.id)
-            .is_some_and(|current| current.handle.owns_work());
+        || state.chats.get(&session.id).is_some_and(|current| {
+            current.handle.owns_work()
+                && !replacing_login.is_some_and(|owner| owner.replaces_completed(current))
+        });
     if transient {
         Some(retryable_unavailable(MESSAGE))
     } else if state.chat_spawning.get(&reservation_id) != Some(reservation) {
@@ -2618,13 +2630,25 @@ fn start_publishing(
     upgrade_restart: Option<UpgradeRestart<'_>>,
     pane: Option<crate::terminal_ipc::PaneChatStart>,
     reconnect: Option<&codex_reconnect::Managed>,
-    direct_resume: Option<(&CloseTarget, Option<&str>)>,
+    direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
 ) -> Result<StartPublication, ProtocolError> {
     let restart_launch = upgrade_restart.map(|restart| restart.launch);
-    if let Some((original, _)) = direct_resume {
+    let login_resume = direct_resume.is_some_and(|(_, resume, _)| resume.login_refusal);
+    let replacing_login =
+        direct_resume.and_then(|(owner, resume, _)| resume.login_refusal.then_some(owner));
+    if let Some((original, _, _)) = direct_resume {
         original.require_current(host)?;
         direct_resume_account(&original.handle)?;
     }
+    let antigravity_policy = if login_resume && session.launch.provider == Provider::Antigravity {
+        Some(direct_resume
+                .and_then(|(original, _, _)| original.handle.stopped_antigravity_policy())
+            .ok_or_else(|| retryable_unavailable(
+                "The stopped Antigravity conversation's original permission policy could not be verified. Its input is kept."
+            ))?)
+    } else {
+        None
+    };
     // Reading the floor can fail transiently. The client routes an ordinary
     // start of a fenced conversation through its update resume, so a start
     // that still reaches the fence cannot pass it by repeating itself. Name no
@@ -2637,6 +2661,13 @@ fn start_publishing(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
     }
+    if login_resume && super::agent_execution::mailbox::defers_for_update(host) {
+        return Err(retryable_unavailable(super::agent_execution::NEW_WORK_HELD));
+    }
+    let login_registry = direct_resume
+        .filter(|(_, resume, _)| resume.login_refusal && resume.source.launch.session_id.is_none())
+        .map(|_| super::agent_execution::registry(host).map_err(retryable_unavailable))
+        .transpose()?;
     // A helper may have committed installation before host publication failed.
     // Recover its durable outbox through authenticated adoption before asking
     // an unexposed startup guard to retire it without a semantic consumer.
@@ -2682,8 +2713,13 @@ fn start_publishing(
     }
     // Reserve before provider/account initialization. Pending owners recovered above
     // use their own exact reservation through restore.
-    let mut admission =
-        capacity::Reservation::new_with_source(host, &session, source.as_ref(), retrying)?;
+    let mut admission = capacity::Reservation::new_with_source(
+        host,
+        &session,
+        source.as_ref(),
+        retrying,
+        replacing_login,
+    )?;
     if pane.is_none() {
         pane_start::validate_known_allocation(host, &session)?;
     }
@@ -2927,6 +2963,10 @@ fn start_publishing(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (state.proof().clone(), state.codex_listeners.clone())
     };
+    let lost_daemon_reopen = source.is_none()
+        && direct_resume.is_none()
+        && restart_launch.is_none()
+        && native_recovery::lost_daemon_chat(host, &requested_source, &allocator);
     let owned = source.is_none() && listeners.claim(&mut session, &allocator);
     let owned_socket = owned.then(|| {
         session
@@ -2969,9 +3009,13 @@ fn start_publishing(
     let empty_execution_environment = BTreeMap::new();
     let mut resume_launch = None;
     let mut resume_environment = None;
-    if let Some((original, Some(mode))) = direct_resume {
+    if let Some((original, resume, _)) = direct_resume
+        && (resume.permission_mode.is_some() || resume.login_refusal)
+    {
         let mut launch = recorded_process_launch.clone();
-        if !chat::apply_native_permission_mode(&mut launch.recipe, launch.provider, mode) {
+        if let Some(mode) = &resume.permission_mode
+            && !chat::apply_native_permission_mode(&mut launch.recipe, launch.provider, mode)
+        {
             return Err(unavailable(
                 "The stopped conversation's permission mode cannot be restored.",
             ));
@@ -3136,6 +3180,8 @@ fn start_publishing(
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
         chat::protocol::create_for_terminal_handoff(&process_launch)
+    } else if let Some(policy) = &antigravity_policy {
+        chat::protocol::create_for_antigravity_login_resume(&process_launch, policy)
     } else if process_launch.provider == Provider::Antigravity
         && direct_resume.is_none()
         && (restart_launch.is_some() || requested_source.proof.as_ref() == Some(&allocator))
@@ -3184,7 +3230,7 @@ fn start_publishing(
         (None, Some((_, opened))) => Some(Arc::new(chat::protocol::ExecutionContext::new(Some(
             opened.directory.clone(),
         )))),
-        (None, None) if remote => Some(Arc::new(
+        (None, None) if remote || login_resume => Some(Arc::new(
             chat::protocol::ExecutionContext::capture_for_start(&spec.working_directory)
                 .map_err(setup_error)?,
         )),
@@ -3254,7 +3300,9 @@ fn start_publishing(
                     "Retry the pending terminal handoff or explicitly close it before starting another native writer",
                 ));
             }
-            if record.handle.owns_work() {
+            if record.handle.owns_work()
+                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+            {
                 if record.session.launch.provider != session.launch.provider
                     || record.session.launch.recipe != session.launch.recipe
                     || record.handle.session_id() != session.launch.session_id
@@ -3297,7 +3345,10 @@ fn start_publishing(
         for record in state.chats.values() {
             let mut launch = record.session.launch.clone();
             launch.session_id = record.handle.session_id();
-            if same_conversation(&launch, &session.launch) && record.handle.owns_work() {
+            if same_conversation(&launch, &session.launch)
+                && record.handle.owns_work()
+                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+            {
                 return Err(retryable_unavailable(
                     "This exact conversation already has a daemon writer or unconfirmed backend work; attach to its existing chat",
                 ));
@@ -3376,7 +3427,7 @@ fn start_publishing(
     };
     let mut managed_startup = None;
     let result = (|| {
-        if let Some((original, _)) = direct_resume {
+        if let Some((original, _, _)) = direct_resume {
             original.require_current(host)?;
             require_same_account_for_direct_resume(original, &spec, session.launch.provider)?;
         }
@@ -3652,7 +3703,10 @@ fn start_publishing(
                     failed_close: None,
                 },
             );
-        } else if let Some(context) = execution.as_ref().filter(|_| agent_directory.is_some()) {
+        } else if let Some(context) = execution
+            .as_ref()
+            .filter(|_| agent_directory.is_some() || login_resume)
+        {
             managed_startup = Some(retained_actor::Startup {
                 source: startup_source.clone(),
                 requested: requested_source.clone(),
@@ -3755,37 +3809,38 @@ fn start_publishing(
             }
         }
         if !remote {
-            if let Some((original, _)) = direct_resume {
-                let confirmation = direct_resume_account(&original.handle)
+            let confirmation = if let Some((original, resume, _)) = direct_resume {
+                direct_resume_account(&original.handle)
                     .and_then(|captured| {
                         require_same_resume_account(captured, direct_resume_account(&handle)?)
                     })
+                    .and_then(|()| confirm_reopened_conversation(host, &handle, &session))
                     .and_then(|()| {
-                        confirm_saved_conversation(
-                            &handle,
-                            session
-                                .launch
-                                .session_id
-                                .as_deref()
-                                .expect("exact direct resume"),
-                            true,
-                            Instant::now() + Duration::from_secs(15),
-                            || {
-                                crate::daemon::termination_requested()
-                                    || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
-                            },
-                        )
-                        .map_err(retryable_unavailable)
-                    });
-                if let Err(failure) = confirmation {
-                    handle.close().map_err(|cleanup| {
-                        retryable_unavailable(format!(
-                            "{}. Provider cleanup failed: {cleanup}",
-                            failure.message
-                        ))
-                    })?;
-                    return Err(failure);
-                }
+                        if resume.login_refusal
+                            && let Some(mode) = &resume.permission_mode
+                            && handle.permission_mode().as_ref() != Some(mode)
+                        {
+                            return Err(retryable_unavailable(
+                                "The provider did not confirm the stopped conversation's permission mode",
+                            ));
+                        }
+                        Ok(())
+                    })
+            } else if lost_daemon_reopen {
+                // Publish neither the replacement nor its prior descriptor
+                // until the provider has answered for the exact conversation.
+                confirm_reopened_conversation(host, &handle, &session)
+            } else {
+                Ok(())
+            };
+            if let Err(failure) = confirmation {
+                handle.close().map_err(|cleanup| {
+                    retryable_unavailable(format!(
+                        "{}. Provider cleanup failed: {cleanup}",
+                        failure.message
+                    ))
+                })?;
+                return Err(failure);
             }
             handle
                 .commit_native_installation()
@@ -3891,12 +3946,21 @@ fn start_publishing(
                 .map(Some)
                 .map_err(retryable_unavailable)
         };
+        let login_limit = direct_resume
+            .filter(|(_, _, origin)| login_registry.is_some() && origin.is_some())
+            .and_then(|_| {
+                super::agent_execution::current_chat_limit(
+                    record.session.launch.provider,
+                    &record.handle,
+                )
+            });
 
         // Agent and pane must follow the new provider before it becomes
         // attachable. The registry lock precedes the host lock.
         let mut publication_store = reconnect
             .map(|reconnect| &reconnect.registry)
             .or_else(|| managed_handoff.as_ref().map(|(registry, _)| registry))
+            .or(login_registry.as_ref())
             .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(refusal) = publication_refusal(
@@ -3905,6 +3969,7 @@ fn start_publishing(
             &proof,
             reservation_id,
             &reservation,
+            replacing_login,
         ) {
             let retain = state.shutting_down && remote && !state.has_committed_upgrade();
             drop(state);
@@ -3948,8 +4013,27 @@ fn start_publishing(
             }
         }
         let installed_handle = record.handle.clone();
-        if let Some((original, mode)) = direct_resume {
-            if mode.is_some() && original.source.terminal.is_some() {
+        let mut learned_login_identity = false;
+        let mut accepted_login_prompt = None;
+        if let Some((original, requested, retry_origin)) = direct_resume {
+            if requested.login_refusal {
+                let Some(ServerResponse::ChatAttached { snapshot, .. }) = &response else {
+                    unreachable!("direct login recovery requires a confirmed snapshot");
+                };
+                if snapshot.exited || !snapshot.ready || record.handle.is_completed() {
+                    let failure = record.handle.failure().unwrap_or_else(|| {
+                        "The provider stopped before the reopened conversation could attach".into()
+                    });
+                    drop(state);
+                    drop(publication_store);
+                    let _ = record.handle.close();
+                    return Err(retryable_unavailable(failure));
+                }
+            }
+            if !requested.login_refusal
+                && requested.permission_mode.is_some()
+                && original.source.terminal.is_some()
+            {
                 let pair = state
                     .chats
                     .get(&id)
@@ -3975,6 +4059,44 @@ fn start_publishing(
                     "The stopped conversation changed before its replacement was installed",
                 ));
             };
+            if let Some(store) = publication_store
+                .as_mut()
+                .filter(|_| login_registry.is_some())
+            {
+                let Some(ServerResponse::ChatAttached { session, .. }) = &response else {
+                    unreachable!("direct login recovery requires a confirmed snapshot");
+                };
+                let mut persist = || {
+                    if let Some(origin) = retry_origin
+                        && let Some(accepted) = super::agent_execution::stage_stopped_login_prompt(
+                            store,
+                            &requested.source,
+                            session,
+                            origin,
+                            login_limit.as_ref(),
+                            antigravity_policy
+                                .as_ref()
+                                .is_none_or(|policy| policy.preserves_tool_rules()),
+                        )?
+                    {
+                        return Ok((true, Some(accepted)));
+                    }
+                    stopped_login::persist_identity(store, &requested.source, session)
+                        .map(|changed| (changed, None))
+                };
+                match persist() {
+                    Ok((learned, accepted)) => {
+                        learned_login_identity = learned;
+                        accepted_login_prompt = accepted;
+                    }
+                    Err(failure) => {
+                        drop(state);
+                        drop(publication_store);
+                        let _ = record.handle.close();
+                        return Err(retryable_unavailable(failure));
+                    }
+                }
+            }
             resume.execution = ResumeExecution::Reopened(execution_instance);
         } else {
             state.direct_chat_resumes.remove(&id);
@@ -4016,6 +4138,18 @@ fn start_publishing(
         }
         if let Some(reconnect) = reconnect {
             super::agent_execution::announce(host, &reconnect.registry);
+        }
+        if learned_login_identity && let Some(registry) = &login_registry {
+            super::agent_execution::announce(host, registry);
+        }
+        if let Some(accepted) = accepted_login_prompt
+            && !super::agent_execution::mailbox::defers_for_update(host)
+        {
+            // The transaction admitted this as the next run. Its claim still
+            // serializes with the courier, which can also start it if deferred.
+            if let Err(error) = super::agent_execution::dispatch_accepted(host, accepted) {
+                tracing::warn!(%id, %error, "Could not start the recovered ACP prompt");
+            }
         }
         // The agent's provider now runs in the directory judged for it.
         if let Some((registry, opened)) = &agent_directory
@@ -4653,11 +4787,13 @@ struct AdmittedSwitch {
     history: crate::account::handoff::Staged,
 }
 
+#[derive(Clone)]
 pub(super) struct DirectResume {
     source: Session,
     execution: ResumeExecution,
-    /// The final ACP policy when teardown itself made a terminal handoff impossible.
+    /// The last policy confirmed by the stopped ACP provider, when known.
     permission_mode: Option<String>,
+    login_refusal: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4737,7 +4873,11 @@ fn admit_account_recovery(
         ));
     }
     match check_launch_account(&source.launch) {
-        Err(failure) if failure.code == ProtocolErrorCode::AccountRemoved => {}
+        Err(failure)
+            if matches!(
+                failure.code,
+                ProtocolErrorCode::AccountRemoved | ProtocolErrorCode::ManagedAccountRemoved(_)
+            ) => {}
         Err(failure) => return Err(failure),
         Ok(()) if automatic => {}
         Ok(()) => {
@@ -4862,6 +5002,7 @@ fn recover_account(
                         source: source.clone(),
                         execution: ResumeExecution::Stopped(original.instance),
                         permission_mode: None,
+                        login_refusal: false,
                     },
                 );
             }
@@ -5001,13 +5142,14 @@ fn recover_account(
 
 /// Reopen the exact hosted direct actor, or attach if its recovery reply
 /// was lost. A missing or changed resident record proves no restart authority.
-fn resume_direct(
+pub(in crate::host) fn resume_direct(
     host: &SharedHost,
     client: ClientId,
     source: Session,
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    retry_origin: Option<&Origin>,
 ) -> Result<ServerResponse, ProtocolError> {
-    let (current, ended, permission_mode) = {
+    let (current, ended, resume) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(source.proof.as_ref(), state.proof())?;
         let changed =
@@ -5021,28 +5163,39 @@ fn resume_direct(
                 "The original conversation is changing. Try again when it settles.",
             ));
         }
-        let (execution, permission_mode) = state
-            .direct_chat_resumes
-            .get(&source.id)
-            .filter(|resume| resume.source == source)
-            .map(|resume| (resume.execution, resume.permission_mode.clone()))
-            .ok_or_else(changed)?;
         let record = state.chats.get(&source.id).ok_or_else(changed)?;
-        let expected_execution = if record.handle.is_completed() {
+        let execution = if record.handle.is_completed() {
             ResumeExecution::Stopped(record.execution_instance)
         } else {
             ResumeExecution::Reopened(record.execution_instance)
         };
+        let resume = state
+            .direct_chat_resumes
+            .get(&source.id)
+            .filter(|resume| resume.source == source && resume.execution == execution)
+            .cloned()
+            .or_else(|| stopped_login::candidate(&state, &source))
+            .ok_or_else(changed)?;
         let current = record.current_session();
         let mut expected = source.clone();
         // A resumed actor can learn its own continuity after it starts.
         expected.native_continuity = current.native_continuity.clone();
-        if execution != expected_execution
-            || expected != current
-            || source.launch.session_id.is_none()
+        let confirmed = record.handle.confirmed_session_id();
+        if resume.login_refusal
+            && matches!(execution, ResumeExecution::Reopened(_))
+            && source.launch.session_id.is_none()
+        {
+            expected.launch.session_id = confirmed.clone();
+        }
+        let matching_identity = confirmed == expected.launch.session_id
+            || (resume.login_refusal
+                && matches!(execution, ResumeExecution::Stopped(_))
+                && confirmed.is_none());
+        if expected != current
             || !source.has_valid_native_continuity()
-            || record.handle.confirmed_session_id() != source.launch.session_id
-            || (permission_mode.is_none()
+            || !matching_identity
+            || (!resume.login_refusal && source.launch.session_id.is_none())
+            || ((resume.login_refusal || resume.permission_mode.is_none())
                 && (source.terminal.is_some() || record.paired_terminal.is_some()))
             || record.returning_terminal
             || record.handle.actor_identity().is_some()
@@ -5050,10 +5203,9 @@ fn resume_direct(
         {
             return Err(changed());
         }
-        if permission_mode.is_some() {
+        if !resume.login_refusal && resume.permission_mode.is_some() {
             // A converted Muse pane still names its old terminal. Keep that
-            // exact, stopped alias so the pane and any queued input keep
-            // their existing identity.
+            // exact, stopped alias so the pane and queued input keep their ID.
             paired_close::Owners::capture(&state, record)?
                 .require_stopped_pair(record.paired_terminal.as_ref())?;
         }
@@ -5063,7 +5215,9 @@ fn resume_direct(
             drop(state);
             return current_session_snapshot(host, session, handle, instance);
         }
-        (current, CloseTarget::from_record(record), permission_mode)
+        let ended = CloseTarget::from_record(record);
+        state.direct_chat_resumes.insert(source.id, resume.clone());
+        (current, ended, resume)
     };
     let session = normalize_start_session(
         host,
@@ -5084,13 +5238,70 @@ fn resume_direct(
         None,
         None,
         None,
-        Some((&ended, permission_mode.as_deref())),
+        Some((&ended, &resume, retry_origin)),
     )?
     .into_response(host)?;
     if let ServerResponse::ChatAttached { session, .. } = &response {
         super::agent_execution::follow_restart(host, session);
     }
     Ok(response)
+}
+
+fn confirm_reopened_conversation(
+    host: &SharedHost,
+    handle: &Handle,
+    session: &Session,
+) -> Result<(), ProtocolError> {
+    let cancelled = || {
+        crate::daemon::termination_requested()
+            || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    if let Some(expected) = session.launch.session_id.as_deref() {
+        return confirm_saved_conversation(handle, expected, true, deadline, cancelled)
+            .map_err(retryable_unavailable);
+    }
+    loop {
+        if cancelled() {
+            return Err(retryable_unavailable(
+                "Reopening the conversation was cancelled",
+            ));
+        }
+        if let Some(failure) = handle.failure() {
+            return Err(retryable_unavailable(failure));
+        }
+        if handle.is_completed() {
+            return Err(retryable_unavailable(
+                "The provider stopped before reopening the conversation",
+            ));
+        }
+        if handle.is_ready()
+            && handle
+                .confirmed_session_id()
+                .as_deref()
+                .is_some_and(chat::valid_acp_session_id)
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(retryable_unavailable(
+                "The provider did not confirm the new conversation after sign-in",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// An explicit CLI resume can use the same in-place direct recovery as a pane.
+pub(in crate::host) fn can_resume_stopped_login(host: &SharedHost, source: &Session) -> bool {
+    stopped_login::candidate(&host.lock().unwrap_or_else(|p| p.into_inner()), source).is_some()
+}
+
+pub(in crate::host) fn reopened_unnamed_login(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Option<Session> {
+    stopped_login::reopened_unnamed(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
 }
 
 fn require_same_account_for_direct_resume(
@@ -5158,6 +5369,8 @@ impl RetainedStart {
     }
 
     fn wait(&mut self, host: &SharedHost) -> Result<ServerResponse, ProtocolError> {
+        #[cfg(all(test, target_os = "linux"))]
+        super::exit_drain_tests::pause_retained_confirmation(self.source.id);
         #[cfg(all(test, target_os = "linux"))]
         if self.upgrade_restart
             && let Some(action) =
@@ -6080,7 +6293,13 @@ fn process_inner(
         ClientRequest::ChatResumeDirect {
             source,
             execution_environment,
-        } => resume_direct(host, client, source, execution_environment),
+        } => resume_direct(
+            host,
+            client,
+            source,
+            execution_environment,
+            (client != super::agent_execution::EXECUTION_CLIENT).then_some(&Origin::User),
+        ),
         ClientRequest::ChatPreview { session, source } => preview(host, session, source),
         ClientRequest::ChatCandidates { session, source } => candidates(host, session, source),
         ClientRequest::ChatStartSelected {
@@ -6547,6 +6766,7 @@ fn process_inner(
                             source: record.current_session(),
                             execution: ResumeExecution::Stopped(owners.target.instance),
                             permission_mode: Some(mode.clone()),
+                            login_refusal: false,
                         });
                     let can_resume = resume.is_some();
                     if let Some(resume) = resume {
@@ -6917,6 +7137,13 @@ impl CloseTarget {
             .filter(|record| record.execution_instance == instance)
             .ok_or_else(|| unavailable("The conversation's cleanup owner changed"))?;
         Self::for_execution(&state, record, session)
+    }
+
+    fn replaces_completed(&self, record: &Record) -> bool {
+        record.handle.is_completed()
+            && record.handle.actor_identity().is_none()
+            && !record.handle.is_read_only_history()
+            && self.matches(record)
     }
 
     fn matches(&self, record: &Record) -> bool {

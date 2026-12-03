@@ -33,6 +33,7 @@ pub use fallback::{
 pub use handle::BrowserHandle;
 pub use import::{ImportReport, ImportRequest};
 pub use runtime::ProcessShutdown;
+pub(crate) use types::InitialCookieSite;
 pub use types::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserKeyLocation,
     BrowserLifecycle, BrowserModifiers, BrowserMouseButton, BrowserRestoreState, ButtonState,

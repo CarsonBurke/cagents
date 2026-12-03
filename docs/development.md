@@ -1365,6 +1365,15 @@ line. It says so, and until the record has enough of both it does not wait.
 `leases.log` records each lease, whether it found the worktree's own slot,
 how long it waited for it and how far the slot was by that measure.
 
+`queue_ms` measures elapsed milliseconds on the build host's monotonic
+clock from first joining the slot queue to acquiring a slot lock. It appears
+in both `leases.log` and `holds.log` for granted leases, and includes any
+same-build or own-slot wait outside the queue. Trimming, source sync, memory
+admission and command execution happen after this interval. The `waited`
+field still records only own-slot wait in seconds. A missing `queue_ms`
+value in older records means the duration is unknown. Requests cancelled
+before a grant are outside this population.
+
 For a direct offloaded `test:2:run` lease, `holds.log` can also carry
 `phases`. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
 covers host preparation before the command, including the wait for a slot
@@ -2203,7 +2212,9 @@ command; `--clippy` also lints the lane once they pass
 The `host` lane runs the daemon's tests (`-p cagents-host`), `chat-host` the
 native chat's (`-p cagents-chat-host`), `terminal-host` the terminal worker's
 (`-p cagents-terminal-host`), and
-`shared-host` the shared library's tests under `--features host`. The `ui` lane
+`shared-host` the shared library's tests under `--features host`. The
+`storage-host` and `storage-ui` lanes test the window database separately under
+the host and UI features. The `ui` lane
 runs the application's tests (`-p cagents-ui`), `ui-kit`
 the widgets' and views' tests (`-p cagents-ui-kit`), `ui-transcript` the chat
 pane's rendering leaves' tests (`-p cagents-ui-transcript`), which build

@@ -44,6 +44,15 @@ pub static PROFILE: Profile = Profile {
     thoughts_narrate: false,
 };
 
+pub(crate) fn create(
+    launch: &Launch,
+    prefer_loaded_model: bool,
+) -> Result<(super::ProcessSpec, Box<dyn super::Adapter>), String> {
+    let (spec, mut adapter) = super::prepare(&PROFILE, launch)?;
+    adapter.prefer_loaded_model = prefer_loaded_model;
+    Ok((spec, Box::new(adapter)))
+}
+
 /// `muse acp` options that set up the server and mean the same there.
 const SERVER_VALUES: [&str; 5] = [
     "--provider",

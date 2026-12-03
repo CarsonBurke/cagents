@@ -11,7 +11,10 @@
 //! on it, in room the preview keeps whatever it shows.
 
 use super::*;
-use crate::sidebar::AttentionSummary;
+use crate::sidebar::{
+    AttentionSummary,
+    navigation::{Activation, Current},
+};
 use cosmic::Theme;
 
 /// How long the selection rests on a workspace before its pane is brought up
@@ -64,7 +67,7 @@ impl Row {
 
     /// Which end of the place gives way: a repository's place is its path.
     fn place_edge(&self) -> crate::ui_controls::FadeEdge {
-        if matches!(self.action, SidebarAction::OpenRepository { .. }) {
+        if matches!(self.destination, WorkspaceDestination::Folder(_)) {
             crate::ui_controls::FadeEdge::Start
         } else {
             crate::ui_controls::FadeEdge::End
@@ -235,9 +238,11 @@ impl Cagents {
         let Some(action) = self.next_workspace(direction) else {
             return Task::none();
         };
-        if self
-            .sidebar_entered_directory(&action)
-            .is_some_and(|directory| self.refuse_in_deleting_worktree(&directory))
+        if let SidebarAction::ActivateRow(activation) = &action
+            && self
+                .current_sidebar_activation(activation)
+                .and_then(Self::sidebar_checkout_directory)
+                .is_some_and(|directory| self.refuse_in_deleting_worktree(&directory))
         {
             self.cancel_workspace_preview();
             return Task::none();
@@ -270,9 +275,6 @@ impl Cagents {
             .filter(|action| {
                 let destination = workspace_destination(action);
                 destination != self.active_workspace_destination()
-                    && sidebar::workspace_cycle(&self.sidebar_model, &self.sidebar_state)
-                        .iter()
-                        .any(|available| available == action)
             })
             .map_or_else(Task::none, |action| self.dispatch(Message::Sidebar(action)));
         self.workspace_history
@@ -374,79 +376,37 @@ impl Cagents {
     /// A row for each workspace the switcher can name, in the sidebar's
     /// order. Only these take part in the hold, so the rows and the frozen
     /// order index the same destinations.
-    fn build_workspace_switcher_rows(&self, actions: Vec<SidebarAction>) -> Vec<Row> {
+    fn build_workspace_switcher_rows(&self) -> Vec<Row> {
         let mut seen = HashSet::new();
-        let worktrees: HashMap<_, _> = self
-            .sidebar_model
-            .projects
-            .iter()
-            .flat_map(|project| {
-                project
-                    .worktrees
-                    .iter()
-                    .map(move |worktree| (worktree.id, (project, worktree)))
-            })
-            .collect();
-        let channels: HashMap<_, _> = self
-            .sidebar_model
-            .projects
-            .iter()
-            .flat_map(|project| {
-                project
-                    .channels
-                    .iter()
-                    .map(move |channel| (channel.id, (project, channel)))
-            })
-            .collect();
-        actions
+        sidebar::workspace_rows(&self.sidebar_model, &self.sidebar_state)
             .into_iter()
-            .filter_map(|action| {
+            .filter_map(|current| {
+                let action = SidebarAction::ActivateRow(Activation::open(current));
                 let destination = workspace_destination(&action)?;
                 if !seen.insert(destination) {
                     return None;
                 }
-                let (project, name, place) = match &action {
-                    SidebarAction::OpenRepository {
-                        project_id,
-                        repository,
-                    } => {
-                        let project = self.sidebar_model.project(*project_id);
-                        let folder = crate::workspace_model::primary_checkout(repository);
-                        (
-                            project.map(|project| project.id),
-                            project.map_or_else(
-                                || display_path(folder).into_owned(),
-                                |project| project.name.clone(),
-                            ),
-                            display_path(folder).into_owned(),
-                        )
+                let (name, place) = match current {
+                    Current::Project(project) => (
+                        project.name.clone(),
+                        display_path(project.folder()).into_owned(),
+                    ),
+                    Current::Worktree(project, worktree) => {
+                        (worktree.label().to_owned(), project.name.clone())
                     }
-                    SidebarAction::OpenWorktree { worktree_id, .. } => {
-                        let (project, worktree) = worktrees.get(worktree_id)?;
-                        (
-                            Some(project.id),
-                            worktree.label().to_owned(),
-                            project.name.clone(),
-                        )
-                    }
-                    SidebarAction::OpenChannel { channel_id } => {
-                        let (project, channel) = channels.get(channel_id)?;
-                        let branch = self.channel_branch(*channel_id);
-                        (
-                            Some(project.id),
-                            channel.title.clone(),
-                            branch.map_or_else(
-                                || project.name.clone(),
-                                |branch| format!("{} · {branch}", project.name),
-                            ),
-                        )
-                    }
-                    _ => return None,
+                    Current::Channel(project, channel) => (
+                        channel.title.clone(),
+                        self.channel_branch(channel.id).map_or_else(
+                            || project.name.clone(),
+                            |branch| format!("{} · {branch}", project.name),
+                        ),
+                    ),
+                    Current::Card(..) => return None,
                 };
                 Some(Row {
                     destination,
                     action,
-                    project,
+                    project: Some(current.project().id),
                     name,
                     place,
                 })
@@ -673,10 +633,7 @@ impl Cagents {
         if self.workspace_history.cycle_order().is_some() {
             self.workspace_history.advance(backwards)?;
         } else {
-            let rows = self.build_workspace_switcher_rows(sidebar::workspace_cycle(
-                &self.sidebar_model,
-                &self.sidebar_state,
-            ));
+            let rows = self.build_workspace_switcher_rows();
             let available: Vec<_> = rows.iter().map(|row| row.destination).collect();
             let live: HashSet<_> = available.iter().copied().collect();
             self.workspace_history.retain(|id| live.contains(&id));
@@ -763,18 +720,34 @@ impl Cagents {
                 channel: None,
             };
         }
+        let Some(current) = self
+            .chrome_ui
+            .workspace_switcher_rows
+            .iter()
+            .find_map(|row| {
+                let SidebarAction::ActivateRow(activation) = &row.action else {
+                    return None;
+                };
+                if row.destination != destination {
+                    return None;
+                }
+                self.current_sidebar_activation(activation)
+            })
+        else {
+            return Panes::default();
+        };
         let open = |id: &CardId| {
             self.card_state(*id)
                 .is_some_and(|card| card.existence.is_open())
         };
         let mut channeled = Vec::new();
-        let (cards, preferred): (Vec<CardId>, Option<CardId>) = match destination {
-            WorkspaceDestination::Channel(id) => {
+        let (cards, preferred): (Vec<CardId>, Option<CardId>) = match current {
+            Current::Channel(_, row) => {
                 let Some(channel) = self
                     .durable
                     .channels
                     .iter()
-                    .find(|channel| channel.id == id)
+                    .find(|channel| channel.id == row.id)
                 else {
                     return Panes::default();
                 };
@@ -783,16 +756,8 @@ impl Cagents {
                     channel.focused,
                 )
             }
-            WorkspaceDestination::Worktree(_) | WorkspaceDestination::Folder(_) => {
-                let Some(scope) = self
-                    .chrome_ui
-                    .workspace_switcher_rows
-                    .iter()
-                    .find(|row| row.destination == destination)
-                    .and_then(|row| self.sidebar_entered_directory(&row.action))
-                else {
-                    return Panes::default();
-                };
+            Current::Project(_) | Current::Worktree(..) => {
+                let scope = Self::sidebar_checkout_directory(current).expect("a checkout row");
                 let in_channels: HashSet<_> = self
                     .durable
                     .channels
@@ -822,6 +787,7 @@ impl Cagents {
                 channeled = elsewhere;
                 (own, self.worktree_focus.get(&scope).copied())
             }
+            Current::Card(..) => return Panes::default(),
         };
         // With no panes of its own, a worktree whose status counts agents
         // working in it from channels shows one of those at work.
@@ -888,6 +854,16 @@ impl Cagents {
     /// has shown its panes by then, and a previewed pane on screen there is
     /// left as it is.
     pub(super) fn settle_workspace_switcher_preview(&mut self) -> Task<Message> {
+        if self
+            .chrome_ui
+            .workspace_switcher_panes
+            .destination
+            .is_some()
+            && let Some(SidebarAction::ActivateRow(activation)) = &self.chrome_ui.workspace_preview
+            && self.current_sidebar_activation(activation).is_none()
+        {
+            self.chrome_ui.workspace_switcher_panes = Panes::default();
+        }
         let wanted = self.wanted_workspace_preview_card();
         let current = self.chrome_ui.workspace_switcher_preview;
         if wanted == current {
@@ -1219,7 +1195,7 @@ impl Cagents {
             // The screen's own background reaches the edges; its text keeps
             // the same inset as a conversation's.
             Some(CardRuntime::Terminal(handle)) => widget::container(
-                cagents_ui_kit::terminal::SnapshotPreview::new(handle)
+                cagents_ui_terminal::SnapshotPreview::new(handle)
                     .font_size(TERMINAL_PREVIEW_FONT)
                     .font_family(&self.settings.terminal_font_family)
                     .scale_factor(effective_surface_scale(
@@ -1396,6 +1372,38 @@ fn digit(key: &keyboard::Key, physical: &keyboard::key::Physical) -> Option<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_channel_retarget_unmounts_its_preview_and_cancels_the_frozen_open() {
+        let (mut app, _, ids) = super::super::sidebar_selection_ui::tests::fixture();
+        drop(app.cycle_workspace(
+            crate::workspace::FocusDirection::Right,
+            keyboard::Modifiers::ALT,
+        ));
+        let Some(WorkspaceDestination::Channel(chosen)) = app.workspace_switcher_selection() else {
+            panic!("the switcher offered no channel");
+        };
+        assert_ne!(chosen, ids[2]);
+        assert_eq!(
+            app.chrome_ui.workspace_switcher_panes.destination,
+            Some(WorkspaceDestination::Channel(chosen)),
+        );
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == chosen)
+            .unwrap()
+            .checkout = Some("/selection-project/new-checkout".into());
+        app.refresh_sidebar_channels();
+
+        drop(app.settle_workspace_switcher_preview());
+        assert!(app.chrome_ui.workspace_switcher_panes.destination.is_none());
+
+        drop(app.commit_workspace_preview());
+
+        assert_eq!(app.durable.active_channel, Some(ids[2]));
+        assert!(app.chrome_ui.workspace_preview.is_none());
+    }
 
     #[test]
     fn the_panel_follows_the_window_and_drops_its_preview_when_narrow() {

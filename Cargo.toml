@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-fixture-workspace", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt"]
+members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-fixture-workspace", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-window-store", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt"]
 # A plain Cargo invocation selects the shared library and the CLI.
 default-members = [".", "crates/cagents-cli"]
 resolver = "3"
@@ -87,10 +87,6 @@ ui = [
 # The UI crate adds the embedded browser itself; this selects the product
 # identity and browser-only paths in the shared code.
 integrated-browser = ["full", "ui"]
-
-[[example]]
-name = "repair-closed-terminal-owner"
-required-features = ["ui"]
 
 [[example]]
 name = "enrich-shared-terminal-hint"
@@ -186,7 +182,8 @@ sha2-image = { package = "sha2", version = "0.11" }
 # The real Git contracts share the production source-control runner.
 cagents-source-control = { path = "crates/cagents-source-control", default-features = false }
 tokio = { version = "1.47", features = ["test-util"] }
-tracing-log = "0.2"
+# Match the features tracing-subscriber selects in focused UI tests.
+tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -371,3 +368,12 @@ cryoglyph = { path = "vendor/cryoglyph" }
 # Keep the clipboard worker alive when an input device is removed (#1464).
 [patch."https://github.com/pop-os/smithay-clipboard"]
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
+
+# Enforce SameSite cookies in the embedded browser; see vendor/servo-net/README.cagents.md.
+[patch."https://github.com/servo/servo.git"]
+servo = { path = "vendor/servo" }
+servo-constellation = { path = "vendor/servo-constellation" }
+servo-constellation-traits = { path = "vendor/servo-constellation-traits" }
+servo-net = { path = "vendor/servo-net" }
+servo-net-traits = { path = "vendor/servo-net-traits" }
+servo-script = { path = "vendor/servo-script" }

@@ -10,7 +10,6 @@ use cagents::{
         CardId, CardKind, CardState, Existence, LaunchRecipe, TerminalContinuity, TerminalId,
         TerminalSession, WorkspaceState,
     },
-    persistence::{SnapshotBase, StateStore},
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput,
         SystemProcessExecutor,
@@ -18,6 +17,7 @@ use cagents::{
     terminal::TerminalSpawnOptions,
     terminal_ipc::{ProtocolErrorCode, TerminalCloseResult, TerminalDescriptor},
 };
+use cagents_window_store::persistence::{SnapshotBase, StateStore};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,

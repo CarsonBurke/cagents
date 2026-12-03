@@ -871,16 +871,6 @@ fn fences(count: usize) -> String {
         .collect()
 }
 
-/// The settled, closed blocks `cached` would offer for reuse.
-fn settled_blocks(cached: &CachedItem) -> HashMap<u64, prose::CodeBlock> {
-    cached
-        .blocks
-        .iter()
-        .filter(|(key, block)| block.is_settled() && Some(**key) != cached.open)
-        .map(|(key, block)| (*key, block.settled_clone()))
-        .collect()
-}
-
 fn permit() -> tokio::sync::OwnedSemaphorePermit {
     Arc::new(tokio::sync::Semaphore::new(1))
         .try_acquire_owned()
@@ -2527,24 +2517,34 @@ fn cold_rich_paragraph_is_parsed_once_and_syntax_is_ready_before_install() {
     let output = std::thread::spawn(move || execute(shared, permit()).unwrap())
         .join()
         .unwrap();
-    assert_eq!(output.blocks.len(), 4_000);
-    let key = fence_key("rust", "let value_123 = 123;\n");
+    assert_eq!(output.fences.len(), 4_000);
+    let code = "let value_123 = 123;\n";
     let expected = prose::CodeBlock::new(
         Some("rust"),
         "let value_123 = 123;\n",
         crate::settings::EditorSyntaxTheme::Mocha,
     );
-    let dark = output.blocks[&key].highlight(true).clone();
-    let light = output.blocks[&key].highlight(false).clone();
+    let dark = output
+        .fences
+        .block(Some("rust"), code)
+        .unwrap()
+        .highlight(true)
+        .clone();
+    let light = output
+        .fences
+        .block(Some("rust"), code)
+        .unwrap()
+        .highlight(false)
+        .clone();
     assert_eq!(&dark, expected.highlight(true));
     assert_eq!(&light, expected.highlight(false));
     let mut cached = CachedItem::preparing(&source, crate::settings::EditorSyntaxTheme::Mocha);
     output.install(&mut cached, false, false);
     assert!(
-        dark.ptr_eq(cached.blocks[&key].highlight(true)),
+        dark.ptr_eq(cached.block(Some("rust"), code).unwrap().highlight(true)),
         "installation moves the worker's spans without re-highlighting"
     );
-    assert!(light.ptr_eq(cached.blocks[&key].highlight(false)));
+    assert!(light.ptr_eq(cached.block(Some("rust"), code).unwrap().highlight(false)));
     assert!(!cached.placeholder);
 }
 #[test]
@@ -2565,8 +2565,12 @@ fn a_regrown_final_answer_reuses_its_unchanged_fence_highlights() {
     assert!(!state.contains("message"));
     let mut cached = CachedItem::preparing(&first, theme);
     output.install(&mut cached, false, false);
-    let key = fence_key("rust", "let value_12 = 12;\n");
-    let highlight = cached.blocks[&key].highlight(true).clone();
+    let code = "let value_12 = 12;\n";
+    let highlight = cached
+        .block(Some("rust"), code)
+        .unwrap()
+        .highlight(true)
+        .clone();
 
     body.push_str("\n\nAnother final paragraph.");
     let next = item(&body);
@@ -2575,12 +2579,20 @@ fn a_regrown_final_answer_reuses_its_unchanged_fence_highlights() {
         false,
         theme,
         |_, _| true,
-        || settled_blocks(&cached),
+        || cached.fences.reusable(),
     );
     let (_, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
     assert_eq!(output.syntax_work, (0, 0));
-    assert!(highlight.ptr_eq(output.blocks[&key].highlight(true)));
+    assert!(
+        highlight.ptr_eq(
+            output
+                .fences
+                .block(Some("rust"), code)
+                .unwrap()
+                .highlight(true)
+        )
+    );
 }
 
 #[test]
@@ -2601,7 +2613,7 @@ fn a_regrown_final_answer_highlights_only_its_changed_fence() {
     assert!(!state.contains("message"));
     let mut cached = CachedItem::preparing(&first, theme);
     output.install(&mut cached, false, false);
-    let old_key = fence_key("rust", "let value_12 = 12;\n");
+    let old_code = "let value_12 = 12;\n";
 
     body = body.replace("let value_12 = 12;", "let value_12 = 42;");
     body.push_str("\n\nAnother final paragraph.");
@@ -2611,16 +2623,17 @@ fn a_regrown_final_answer_highlights_only_its_changed_fence() {
         false,
         theme,
         |_, _| false,
-        || settled_blocks(&cached),
+        || cached.fences.reusable(),
     );
     let (_, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
     assert_eq!(output.syntax_work.0, 1);
-    assert!(!output.blocks.contains_key(&old_key));
+    assert!(output.fences.block(Some("rust"), old_code).is_none());
     assert!(
         output
-            .blocks
-            .contains_key(&fence_key("rust", "let value_12 = 42;\n"))
+            .fences
+            .block(Some("rust"), "let value_12 = 42;\n")
+            .is_some()
     );
 }
 
@@ -2630,24 +2643,23 @@ fn open_blocks_are_not_reused() {
     let target = target();
     let mut state = configured(target, &source);
     let theme = crate::settings::EditorSyntaxTheme::Mocha;
-    let key = fence_key("rust", "let value = 1;\n");
+    let code = "let value = 1;\n";
     let mut cached = CachedItem::preparing(&source, theme);
-    cached.blocks.insert(
-        key,
-        prose::CodeBlock::open(Some("rust"), "let value = 1;\n", theme),
-    );
-    assert!(!cached.blocks[&key].is_settled());
+    let body = CachedItem::prose(&source.content).unwrap();
+    cached.extend(body, true, theme);
+    assert!(!cached.fences.is_settled());
     state.stage_reusing(
         (&source.id, &source),
         false,
         theme,
         |_, _| false,
-        || settled_blocks(&cached),
+        || cached.fences.reusable(),
     );
     let (_, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
     assert_eq!(output.syntax_work.0, 1);
-    assert!(output.blocks[&key].is_settled());
+    assert!(output.fences.is_settled());
+    assert!(output.fences.block(Some("rust"), code).is_some());
 }
 
 #[test]
@@ -2689,8 +2701,13 @@ fn streaming_tail_reuses_finished_fence_highlights_without_new_syntax_work() {
     let (run, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
     assert_eq!(output.syntax_work.0, 200);
-    let key = fence_key("rust", "let value_123 = 123;\n");
-    let highlight = output.blocks[&key].highlight(true).clone();
+    let code = "let value_123 = 123;\n";
+    let highlight = output
+        .fences
+        .block(Some("rust"), code)
+        .unwrap()
+        .highlight(true)
+        .clone();
     drop(
         state
             .accept(target, "message", run, ready(Ok(output)))
@@ -2707,7 +2724,15 @@ fn streaming_tail_reuses_finished_fence_highlights_without_new_syntax_work() {
             (0, 0),
             "a tiny tail append does not highlight completed history again"
         );
-        assert!(highlight.ptr_eq(output.blocks[&key].highlight(true)));
+        assert!(
+            highlight.ptr_eq(
+                output
+                    .fences
+                    .block(Some("rust"), code)
+                    .unwrap()
+                    .highlight(true)
+            )
+        );
         drop(
             state
                 .accept(target, "message", run, ready(Ok(output)))
@@ -2832,7 +2857,7 @@ fn zero_rendered_reference_document_retires_its_actual_parser_off_thread() {
     let mut cached = CachedItem::preparing(&source, crate::settings::EditorSyntaxTheme::Auto);
     output.install(&mut cached, true, false);
     assert!(cached.markdown.items().is_empty());
-    assert!(cached.blocks.is_empty());
+    assert!(cached.fences.is_empty());
     assert!(cached.markdown.reference_count() >= 3_999);
     assert!(cached.markdown.has_retained_allocations());
     // Remove the canonical copy first: the cached document is the final

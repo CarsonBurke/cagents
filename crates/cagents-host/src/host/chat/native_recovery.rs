@@ -395,6 +395,14 @@ fn restore_reserved(
                 chat::update_restart_stopped(&reason),
                 true,
             ))
+        } else if source.proof.as_ref() != Some(proof) && lost_daemon_chat(host, source, proof) {
+            // Older attach-only windows retry this refusal. Updated ones
+            // can offer an explicit reopen of this verified saved chat.
+            SetupError::Refused(ProtocolError::new(
+                ProtocolErrorCode::TerminalNotFound,
+                "This conversation stopped when the background service disconnected. Nothing was resent.",
+                true,
+            ))
         } else {
             SetupError::Unavailable(
                 "The durable native holder is unavailable; this conversation was not restarted or resent".into(),
@@ -472,6 +480,55 @@ fn restore_reserved(
         super::super::state::retire_unattached_upgrade_chat(host, source.id);
     }
     result
+}
+
+/// The exact bound chat belongs to an earlier daemon and has no other kind of
+/// owner that can be reattached. An explicit start may name the same chat with
+/// the current daemon's proof, as ordinary saved-conversation restore does.
+pub(super) fn lost_daemon_chat(
+    host: &SharedHost,
+    source: &Session,
+    proof: &HostSessionProof,
+) -> bool {
+    if !matches!(
+        source.launch.provider,
+        Provider::Antigravity | Provider::Muse | Provider::Omp
+    ) || source.native_continuity.retains_provider()
+        || source.terminal.is_some()
+        || source.owned_codex_listener.is_some()
+        || source
+            .launch
+            .session_id
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    let Ok(registry) = super::super::agent_execution::registry(host) else {
+        return false;
+    };
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Ok(Some(agent)) = registry.agent_for_session(source.id) else {
+        return false;
+    };
+    let Some(crate::agent_execution::HostedSession::Chat(mut bound)) = agent.session else {
+        return false;
+    };
+    if !bound
+        .proof
+        .as_ref()
+        .is_some_and(|saved| saved.is_complete() && saved != proof)
+    {
+        return false;
+    }
+    if source.proof.as_ref() == Some(proof) {
+        bound.proof = source.proof.clone();
+    }
+    agent.console.is_none()
+        && bound == *source
+        && registry
+            .pending_agent_launch(agent.id)
+            .is_ok_and(|pending| pending.is_none())
 }
 
 fn restore_authenticated(

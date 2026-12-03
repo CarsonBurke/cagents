@@ -269,9 +269,7 @@ fn styled_control(selected: bool, tone: Option<Tone>, outlined: bool) -> cosmic:
             }
         }),
         pressed: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(iced::Background::Color(
-                theme.current_container().component.pressed.into(),
-            )),
+            background: Some(iced::Background::Color(pressed_fill(theme))),
             ..appearance(focused, theme)
         }),
     }
@@ -321,8 +319,8 @@ pub fn floating_control_style() -> cosmic::theme::Button {
                 theme,
                 design::mix(
                     design::raised(theme),
-                    theme.current_container().component.pressed.into(),
-                    0.5,
+                    pressed_fill(theme),
+                    pressed_fill(theme).a,
                 ),
             )
         }),
@@ -331,25 +329,29 @@ pub fn floating_control_style() -> cosmic::theme::Button {
 
 /// The fill of the selected control in a group: the chosen tab or view, or
 /// a toggle that is on.
+///
+/// The fill is the surface's ink, translucent, so it reads on whichever
+/// surface the control sits on: the pane, a segmented control's track or a
+/// popover. COSMIC's own selected color is opaque and is made for a
+/// component's fill; a light theme lifts that nearly white fill with a white
+/// overlay, which left a selected control in a popover or a segmented
+/// control the color of the surface under it. On a dark component this
+/// matches COSMIC's; on a dark pane it is quieter than COSMIC's was, as the
+/// sidebar's selected rows are.
 pub fn selected_fill(theme: &cosmic::Theme) -> iced::Color {
-    theme
-        .current_container()
-        .component
-        .selected_state_color()
-        .into()
+    design::ink_tint(theme, design::SELECTED_TINT)
 }
 
-/// The fill of a hovered control that is not selected.
-///
-/// COSMIC derives a component's selected color from the same overlay as its
-/// hover color, so the two are identical. A hovered peer drawn with it reads
-/// as a second selection beside the real one. Half the lift still answers
-/// the pointer while leaving the selected control the strongest surface in
-/// its group.
+/// The fill of a hovered control that is not selected: half the selected
+/// fill, which still answers the pointer while a hovered peer never reads as
+/// a second selection.
 pub fn hover_fill(theme: &cosmic::Theme) -> iced::Color {
-    let mut fill: iced::Color = theme.current_container().component.hover.into();
-    fill.a *= 0.5;
-    fill
+    design::ink_tint(theme, design::HOVERED_TINT)
+}
+
+/// The fill of a control held down by the pointer.
+pub fn pressed_fill(theme: &cosmic::Theme) -> iced::Color {
+    design::ink_tint(theme, design::PRESSED_TINT)
 }
 
 /// `style` with the shell's keyboard focus ring: an accent outline outside
@@ -510,6 +512,39 @@ mod tests {
         assert_eq!(send(false, released), 0);
         assert_eq!(send(true, released), 0);
         assert_eq!(send(true, pressed) + send(true, released), 1);
+    }
+
+    /// A selected control sits on the pane, on a segmented control's track
+    /// or on a popover, which is the component fill. In every theme its fill
+    /// stands apart from each of them, clearly more than a hovered peer's,
+    /// and a press shows more than either.
+    #[test]
+    fn a_selected_control_stands_apart_from_every_surface_it_sits_on() {
+        use crate::settings::AppTheme;
+        let over = |surface: iced::Color, fill: iced::Color| design::mix(surface, fill, fill.a);
+        let system = cosmic::Theme::dark();
+        for app_theme in AppTheme::ALL {
+            let theme = app_theme.resolve(&system);
+            let container = theme.current_container();
+            for surface in [container.base.into(), container.component.base.into()] {
+                let lift = |fill| design::contrast(over(surface, fill), surface);
+                let (hovered, selected, pressed) = (
+                    lift(hover_fill(&theme)),
+                    lift(selected_fill(&theme)),
+                    lift(pressed_fill(&theme)),
+                );
+                let name = app_theme.label();
+                assert!(
+                    selected >= 1.2,
+                    "{name} selected on {surface:?}: {selected}"
+                );
+                assert!(hovered >= 1.08, "{name} hovered on {surface:?}: {hovered}");
+                assert!(
+                    selected > hovered * 1.08 && pressed > selected,
+                    "{name} on {surface:?}: hovered {hovered}, selected {selected}, pressed {pressed}"
+                );
+            }
+        }
     }
 
     #[test]

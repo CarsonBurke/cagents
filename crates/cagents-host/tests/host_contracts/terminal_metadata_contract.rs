@@ -9,8 +9,9 @@ use std::{
 use cagents::{
     control::ControlClient,
     model::{LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession},
-    terminal::{HostedTerminalHandle, TerminalConfig, TerminalEvent},
+    terminal::{TerminalConfig, TerminalEvent},
 };
+use cagents_terminal_client::HostedTerminalHandle;
 
 const DEADLINE: Duration = Duration::from_secs(15);
 

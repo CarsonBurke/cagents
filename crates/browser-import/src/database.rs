@@ -315,21 +315,22 @@ pub(super) fn extract(
         } else {
             Some(expiry)
         };
-        // Pinned Servo does not enforce SameSite at request dispatch. Import
-        // only explicitly unrestricted cookies; retaining Lax/Strict/default
-        // attributes alone would silently broaden their credential scope.
         let secure: bool = row.get(5).map_err(sql)?;
-        // None without Secure is not unrestricted in modern source browsers:
-        // Firefox can repair such persisted records to SameSite=Unset on load.
-        // Servo lacks that repair and would send them cross-site and over HTTP.
-        if partition
-            || site != 0
-            || !secure
-            || expires_unix.is_some_and(|expiry| expiry <= now_unix)
-        {
+        if partition || expires_unix.is_some_and(|expiry| expiry <= now_unix) {
             batch.skipped += 1;
             continue;
         }
+        let same_site = match site {
+            0 if secure => SameSite::None,
+            1 => SameSite::Lax,
+            2 => SameSite::Strict,
+            // Keep the existing skip for unset and unknown values and for
+            // insecure None cookies whose source browser may discard them.
+            _ => {
+                batch.skipped += 1;
+                continue;
+            }
+        };
         let path: String = row.get(1).map_err(sql)?;
         let name: String = row.get(2).map_err(sql)?;
         let encrypted = Zeroizing::new(row.get::<_, Vec<u8>>(4).map_err(sql)?);
@@ -372,12 +373,6 @@ pub(super) fn extract(
         if imported_bytes > 16 * 1024 * 1024 || batch.cookies.len() >= 20_000 {
             return Err(Error::TooManySelected);
         }
-        let same_site = match site {
-            0 => SameSite::None,
-            1 => SameSite::Lax,
-            2 => SameSite::Strict,
-            _ => SameSite::Unspecified,
-        };
         batch.cookies.push(Cookie {
             host,
             domain: raw_host.starts_with('.'),
@@ -487,14 +482,32 @@ mod tests {
                 ("strict", 2, (now + 60) * factor, 0),
                 ("unspecified", -1, (now + 60) * factor, 0),
                 ("firefox-unset", 256, (now + 60) * factor, 0),
+                ("unknown", 3, (now + 60) * factor, 0),
             ] {
                 source.execute("INSERT INTO moz_cookies VALUES('example.test','/',?1,'fixture',1,1,?2,?3,'',?4)", rusqlite::params![name, same_site, expiry, partition]).unwrap();
             }
             let batch = extract(&profile, &selected, &mut NoKeys, &cancel, now).unwrap();
-            assert_eq!(batch.cookies.len(), 1, "schema {version}");
-            assert_eq!(batch.cookies[0].name, "allowed");
-            assert_eq!(batch.cookies[0].expires_unix, Some(now + 60));
-            assert_eq!(batch.skipped, 7);
+            let imported: Vec<_> = batch
+                .cookies
+                .iter()
+                .map(|cookie| (cookie.name.as_str(), cookie.same_site))
+                .collect();
+            assert_eq!(
+                imported,
+                [
+                    ("allowed", SameSite::None),
+                    ("lax", SameSite::Lax),
+                    ("strict", SameSite::Strict),
+                ],
+                "schema {version}"
+            );
+            assert!(
+                batch
+                    .cookies
+                    .iter()
+                    .all(|cookie| cookie.expires_unix == Some(now + 60))
+            );
+            assert_eq!(batch.skipped, 6);
         }
         for unknown in [-1, 0, 18] {
             source.pragma_update(None, "user_version", unknown).unwrap();
@@ -528,8 +541,9 @@ mod tests {
                 source.execute_batch("PRAGMA user_version=17; CREATE TABLE moz_cookies(host TEXT,path TEXT,name TEXT,value TEXT,isSecure INTEGER,isHttpOnly INTEGER,sameSite INTEGER,expiry INTEGER); INSERT INTO moz_cookies VALUES('example.test','/','insecure','fixture',0,1,0,2000000000000),('example.test','/','secure','fixture',1,1,0,2000000000000);").unwrap();
             }
             let batch = extract(&profile, &selected, &mut NoKeys, &cancel, 1_700_000_000).unwrap();
-            assert_eq!(batch.cookies.len(), 1);
+            assert_eq!(batch.cookies.len(), 1, "{browser:?}");
             assert!(batch.cookies[0].secure);
+            assert_eq!(batch.cookies[0].same_site, SameSite::None);
             assert_eq!(batch.skipped, 1);
             if browser.chromium() {
                 assert_eq!(batch.cookies[0].expires_unix, None);

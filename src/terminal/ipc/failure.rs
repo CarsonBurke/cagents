@@ -6,6 +6,7 @@ use crate::account::remote::ListHeld;
 pub(super) const TYPED_REFUSALS: u16 = 231;
 pub(super) const ACCOUNT_SWITCH_SOURCE_CLOSED: u16 = 240;
 pub(super) const TERMINAL_HANDOFF_SOURCE_CLOSED: u16 = 245;
+pub(super) const MANAGED_ACCOUNT_REMOVED: u16 = 266;
 const INPUT_WORKER_CLOSED: &str = "the terminal worker has closed";
 const OUTPUT_COMPLETED: &str = "terminal output has completed";
 const SHUTDOWN_COMMITTED: &str =
@@ -112,7 +113,8 @@ impl ProtocolError {
 
 impl ProtocolErrorCode {
     /// The code clients received before typed refusals were introduced.
-    pub(crate) fn legacy_code(self) -> Self {
+    #[doc(hidden)]
+    pub fn legacy_code(self) -> Self {
         use ProtocolErrorCode::*;
         match self {
             DaemonBusy => Internal,
@@ -128,6 +130,7 @@ impl ProtocolErrorCode {
             | AccountSwitchSourceClosed
             | TerminalHandoffSourceClosed => TerminalUnavailable,
             TerminalCloseSourceAbsent => TerminalNotFound,
+            ManagedAccountRemoved(_) => AccountRemoved,
             code => code,
         }
     }

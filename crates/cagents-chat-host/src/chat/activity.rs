@@ -1,5 +1,8 @@
 //! Parent turn activity and maintenance, separate from outcome custody.
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ActivityStamp(u64);
 

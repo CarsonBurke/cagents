@@ -17,7 +17,8 @@ mod chrome_popup;
 #[cfg(feature = "integrated-browser")]
 mod chrome_tip;
 mod chrome_ui;
-use cagents_ui_kit::terminal::TerminalWidget;
+use cagents_terminal_client::{HostedTerminalHandle, TerminalSurface};
+use cagents_ui_terminal::TerminalWidget;
 use cagents_ui_transcript::command_text;
 mod context_sections;
 mod daemon_health_ui;
@@ -204,7 +205,7 @@ use crate::{
         SidebarPullRequest, SidebarState, SidebarWorktree, SourceControlModel,
     },
     splitter::{Edge as SplitterEdge, Splitter},
-    terminal::{HostedTerminalHandle, TerminalConfig, TerminalEvent, TerminalSurface},
+    terminal::{TerminalConfig, TerminalEvent},
     ui_controls::Icon,
     workspace::{
         CardWidth, ViewportUpdate, VisibilityClass, VisibilityTransition, Workspace, WorkspaceCard,
@@ -220,7 +221,7 @@ use crate::capability::{BrowserRestoreAction, browser_restore_action};
 use crate::{
     browser::{
         BrowserEvent, BrowserHandle, BrowserLifecycle, BrowserRestoreState, BrowserWidget,
-        DelegateRequest, DelegateRequestId, InputMethodState, PhysicalViewport,
+        DelegateRequest, DelegateRequestId, InitialCookieSite, InputMethodState, PhysicalViewport,
         RawWaylandSubsurfaceFactory, WaylandSubsurfaceFactory,
     },
     model::{BrowserId, BrowserRestoreFidelity, BrowserSession},
@@ -685,8 +686,8 @@ fn terminal_handoff_pending_notice(error: String) -> TransientNotice {
 /// A card the window's saved state could not restore. The notice stands until
 /// the card opens here anyway, as a pane another window or the daemon still
 /// holds does, and then the copy that arrived replaces the unreadable one.
-fn card_restore_notice(warning: &cagents::persistence::RestoreWarning) -> TransientNotice {
-    use cagents::persistence::RestoreProblem;
+fn card_restore_notice(warning: &cagents_window_store::RestoreWarning) -> TransientNotice {
+    use cagents_window_store::RestoreProblem;
     let title = &warning.title;
     match &warning.problem {
         RestoreProblem::Missing => TransientNotice::warning(format!(
@@ -2928,7 +2929,7 @@ pub(crate) struct Bootstrap {
     status: Option<String>,
     save_health: Option<SaveHealthState>,
     /// Cards that storage held but could not restore. Advisory, never fatal.
-    restore_warnings: Vec<cagents::persistence::RestoreWarning>,
+    restore_warnings: Vec<cagents_window_store::RestoreWarning>,
     /// Settings the file holds that this build could not use. Advisory.
     settings_warnings: Vec<String>,
 }
@@ -3396,7 +3397,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::ResizeCardFinished(_)
         | Message::CyclePaneWidth
         | Message::CloseCard(_)
-        | Message::OpenBrowser(_)
+        | Message::OpenBrowserFromPage(_)
         | Message::OpenBrowserInSystem(_)
         | Message::OpenLink(..)
         | Message::OpenDocumentLink(..)
@@ -3593,11 +3594,18 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
     if let Message::ChannelUi(action) = message {
         return !action.answers_own_dialog();
     }
+    if let Message::Sidebar(
+        SidebarAction::ActivateRow(activation)
+        | SidebarAction::ActivatePaletteWorkspace(activation),
+    ) = message
+    {
+        return activation.opens_workspace();
+    }
     matches!(
         message,
         Message::NewTerminal
             | Message::NewBrowser
-            | Message::OpenBrowser(_)
+            | Message::OpenBrowserFromPage(_)
             | Message::OpenLink(..)
             | Message::OpenDocumentLink(..)
             | Message::PreviewLocalFile(_)
@@ -4071,7 +4079,7 @@ pub enum Message {
         session: TerminalId,
         token: Option<String>,
     },
-    OpenBrowser(Url),
+    OpenBrowserFromPage(Url),
     OpenBrowserInSystem(CardId),
     BrowserSystemOpened {
         card: CardId,
@@ -4755,6 +4763,17 @@ impl LspInspectorState {
 /// The workspace a sidebar action opens, if it opens one.
 fn workspace_destination(action: &SidebarAction) -> Option<WorkspaceDestination> {
     match action {
+        SidebarAction::ActivateRow(activation)
+        | SidebarAction::ActivatePaletteWorkspace(activation)
+            if activation.opens_workspace() =>
+        {
+            match activation.row() {
+                sidebar::SelectionRow::Project(id) => Some(WorkspaceDestination::Folder(id)),
+                sidebar::SelectionRow::Worktree(_, id) => Some(WorkspaceDestination::Worktree(id)),
+                sidebar::SelectionRow::Channel(id) => Some(WorkspaceDestination::Channel(id)),
+                sidebar::SelectionRow::Card(_) => None,
+            }
+        }
         SidebarAction::OpenRepository { project_id, .. } => {
             Some(WorkspaceDestination::Folder(*project_id))
         }
@@ -4801,7 +4820,7 @@ pub struct Cagents {
     terminal_review_card: Option<CardId>,
     terminal_review_revision: u64,
     terminal_review_identity: Option<crate::model::TerminalId>,
-    terminal_review_input: cagents_ui_kit::terminal::ReviewInputBarrier,
+    terminal_review_input: cagents_ui_terminal::ReviewInputBarrier,
     terminal_context: Option<terminal_ui::Context>,
     terminal_paste: Option<(CardId, String)>,
     card_chrome: HashMap<CardId, CardChrome>,
@@ -4964,6 +4983,9 @@ pub struct Cagents {
     terminal_teardowns: Vec<JoinHandle<()>>,
     #[cfg(feature = "integrated-browser")]
     browser_factory: Option<Arc<RawWaylandSubsurfaceFactory>>,
+    /// Addresses chosen in the application while the browser factory starts.
+    #[cfg(feature = "integrated-browser")]
+    pending_browser_addresses: HashMap<CardId, Url>,
     #[cfg(feature = "integrated-browser")]
     browser_backend: browser_backend::State,
     #[cfg(feature = "integrated-browser")]
@@ -6681,7 +6703,7 @@ impl Cagents {
         });
         runtime.set_standalone(true);
         runtime.set_editor_font(
-            cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family()),
+            cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
         );
         runtime.set_wrap(self.settings.editor_wrap());
@@ -6691,15 +6713,18 @@ impl Cagents {
         );
         runtime.set_syntax_theme(self.settings.editor_syntax_theme);
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
-        PullRequestPane {
-            repository: view.repository.clone(),
-            review: pull_request_review::State::new(
+        let mut review =
+            pull_request_review::State::new(
                 Arc::new(GitHubService::system("gh")),
                 RepositoryService::system("git"),
             )
             .with_cache(self.session.as_ref().map(|session| {
                 session.operation_store() as Arc<dyn pull_request_review::cache::Store>
-            })),
+            }));
+        review.set_syntax_theme(self.settings.editor_syntax_theme);
+        PullRequestPane {
+            repository: view.repository.clone(),
+            review,
             runtime,
             pending_number: view.selected_number,
             file_panel_width: view
@@ -7435,7 +7460,7 @@ impl Cagents {
         };
         runtime.set_auto_save(self.settings.editor_auto_save);
         runtime.set_editor_font(
-            cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family()),
+            cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
         );
         runtime.set_wrap(self.settings.editor_wrap());
@@ -7589,6 +7614,15 @@ impl Cagents {
 
     #[cfg(feature = "integrated-browser")]
     fn add_browser(&mut self, url: Url) -> Task<Message> {
+        self.add_browser_with_cookie_site(url, InitialCookieSite::Destination)
+    }
+
+    #[cfg(feature = "integrated-browser")]
+    fn add_browser_with_cookie_site(
+        &mut self,
+        url: Url,
+        initial_cookie_site: InitialCookieSite,
+    ) -> Task<Message> {
         // A pane that cannot show the page is a dead end, so a page the
         // system browser can show goes there, and the notice says why. A
         // check that might succeed on a second try starts again, so the next
@@ -7623,13 +7657,16 @@ impl Cagents {
             .map(|reason| reason.to_string());
         if let Some(factory) = self.browser_factory.clone() {
             match spawn_browser(
-                &session,
+                BrowserStart {
+                    session: &session,
+                    draft: None,
+                    initial_cookie_site,
+                },
                 None,
                 false,
                 true,
                 effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                 Some(factory),
-                None,
             ) {
                 Ok(runtime) => {
                     self.cards
@@ -7642,6 +7679,9 @@ impl Cagents {
                 }
             }
         } else {
+            if initial_cookie_site == InitialCookieSite::Destination {
+                self.pending_browser_addresses.insert(card_id, url.clone());
+            }
             self.cards.insert(card_id, CardRuntime::Loading);
         }
         let width_fraction = self.new_pane_fraction(self.settings.default_column_fraction);
@@ -7700,6 +7740,14 @@ impl Cagents {
     #[cfg(not(feature = "integrated-browser"))]
     fn add_browser(&mut self, url: Url) -> Task<Message> {
         self.open_external_url(url)
+    }
+
+    #[cfg(feature = "integrated-browser")]
+    fn pending_browser_cookie_site(&mut self, card: CardId, url: &Url) -> InitialCookieSite {
+        match self.pending_browser_addresses.remove(&card) {
+            Some(address) if &address == url => InitialCookieSite::Destination,
+            _ => InitialCookieSite::Opaque,
+        }
     }
 
     fn open_external_url(&self, url: Url) -> Task<Message> {
@@ -9641,14 +9689,19 @@ impl Cagents {
                     }
                 };
                 let (session, draft) = self.browser_start(card, &session, profile.as_ref());
+                let initial_cookie_site =
+                    self.pending_browser_cookie_site(card, &session.current_url);
                 match spawn_browser(
-                    &session,
+                    BrowserStart {
+                        session: &session,
+                        draft: draft.as_ref(),
+                        initial_cookie_site,
+                    },
                     profile,
                     self.browser_driven(card),
                     exposure == Exposure::Visible,
                     effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                     Some(factory),
-                    draft.as_ref(),
                 ) {
                     Ok(runtime) => {
                         self.browser_started(card);
@@ -11088,8 +11141,14 @@ impl Cagents {
                             }
                         };
                         let (session, draft) = self.browser_start(card, &session, profile.as_ref());
+                        let initial_cookie_site =
+                            self.pending_browser_cookie_site(card, &session.current_url);
                         match spawn_browser(
-                            &session,
+                            BrowserStart {
+                                session: &session,
+                                draft: draft.as_ref(),
+                                initial_cookie_site,
+                            },
                             profile,
                             self.browser_driven(card),
                             visible.contains(&card),
@@ -11098,7 +11157,6 @@ impl Cagents {
                                 self.settings.ui_scale,
                             ),
                             Some(factory),
-                            draft.as_ref(),
                         ) {
                             Ok(runtime) => {
                                 self.browser_started(card);
@@ -11517,6 +11575,11 @@ impl Cagents {
         let mut tasks = Vec::new();
         let mut durable_changed = false;
         match event {
+            BrowserEvent::ActiveDocumentChanged => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.document = None;
+                }
+            }
             BrowserEvent::UrlChanged(url) => {
                 self.browser_document_left(id, &url);
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
@@ -11577,10 +11640,12 @@ impl Cagents {
                     });
                     // An agent's popup opens as another of its pages, in its
                     // profile, unless the daemon refuses it.
-                    tasks.push(
-                        self.browser_agent_popup(id, url.clone())
-                            .unwrap_or_else(|| cosmic::task::message(Message::OpenBrowser(url))),
-                    );
+                    let popup = self
+                        .browser_agent_popup(id, url.clone())
+                        .unwrap_or_else(|| {
+                            cosmic::task::message(Message::OpenBrowserFromPage(url))
+                        });
+                    tasks.push(popup);
                 }
                 DelegateRequest::FilePicker {
                     id: request,
@@ -14618,38 +14683,6 @@ impl Cagents {
             || self.sidebar_state.pending_git_confirmation().is_some()
     }
 
-    fn open_sidebar_navigation_row(&mut self, row: sidebar::SelectionRow) -> Task<Message> {
-        let action = self.sidebar_navigation_action(row);
-        action.map_or_else(Task::none, |action| self.dispatch(Message::Sidebar(action)))
-    }
-
-    fn sidebar_navigation_action(&self, row: sidebar::SelectionRow) -> Option<SidebarAction> {
-        match row {
-            sidebar::SelectionRow::Project(id) => self
-                .sidebar_model
-                .project(id)
-                .and_then(sidebar::project_primary_action),
-            sidebar::SelectionRow::Channel(channel_id) => {
-                Some(SidebarAction::OpenChannel { channel_id })
-            }
-            sidebar::SelectionRow::Card(card) => Some(SidebarAction::OpenCard { card }),
-            sidebar::SelectionRow::Worktree(project_id, worktree_id) => self
-                .sidebar_model
-                .project(project_id)
-                .and_then(|project| {
-                    project
-                        .worktrees
-                        .iter()
-                        .find(|worktree| worktree.id == worktree_id)
-                })
-                .map(|worktree| SidebarAction::OpenWorktree {
-                    project_id,
-                    worktree_id,
-                    path: worktree.path.clone(),
-                }),
-        }
-    }
-
     fn projects_sidebar_mode(&self) -> SidebarMode {
         if self.chrome_ui.projects_collapsed {
             SidebarMode::Compact
@@ -15843,7 +15876,7 @@ impl Cagents {
         if previous.editor_font_family() != self.settings.editor_font_family()
             || previous.editor_font_size() != self.settings.editor_font_size()
         {
-            let font = cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family());
+            let font = cagents_ui_terminal::monospace_font(self.settings.editor_font_family());
             let size = self.settings.editor_font_size();
             for (&card, runtime) in self.cards.iter_mut() {
                 let runtime = match runtime {
@@ -15904,7 +15937,10 @@ impl Cagents {
             for (&card, runtime) in self.cards.iter_mut() {
                 let runtime = match runtime {
                     CardRuntime::Repository(runtime) => runtime,
-                    CardRuntime::PullRequests(pane) => &mut pane.runtime,
+                    CardRuntime::PullRequests(pane) => {
+                        pane.review.set_syntax_theme(syntax_theme);
+                        &mut pane.runtime
+                    }
                     CardRuntime::Chat(runtime) => {
                         tasks.push(runtime.change_syntax_theme(syntax_theme));
                         continue;
@@ -16510,7 +16546,7 @@ impl Application for Cagents {
         // Before any system theme is applied, so none shows the stock warning.
         cosmic::theme::adjust_system_themes(crate::settings::attention_in_yellow);
         // Before anything is shaped: no text may select a face swash cannot shape.
-        let unusable_faces = cagents_ui_kit::terminal::drop_faces_without_advances();
+        let unusable_faces = cagents_ui_terminal::drop_faces_without_advances();
         if unusable_faces > 0 {
             tracing::info!(
                 unusable_faces,
@@ -16597,19 +16633,16 @@ impl Application for Cagents {
         let workspace = Self::rebuild_workspace(&durable);
         let chat_ui = chat_ui::State::for_workspace(&durable);
         let (terminal_wake_tx, terminal_wake_rx) = async_channel::unbounded();
-        // The daemon owns the terminal inventory; this window observes it for
-        // the whole of its life, so the observer starts with the window rather
-        // than with the first card that happens to need a daemon.
+        // The daemon owns both inventories, so one connection observes them
+        // for the window's lifetime, independently of any attached panes.
         let (hosted_terminals_tx, hosted_terminals_rx) = async_channel::unbounded();
-        // The daemon owns the shared sidebar model for the same reason it owns
-        // the terminal inventory: it outlives every window. Both threads start
-        // with the window, so a channel created elsewhere appears without the
-        // window having to do anything first.
         let (workspace_model_updates, workspace_model_rx) = async_channel::unbounded();
         let (workspace_model_tx, workspace_model_requests) = async_channel::unbounded();
         if !startup.first_frame_probe {
-            terminal_adoption::observe_hosted_inventory(hosted_terminals_tx);
-            workspace_model_sync::observe_workspace_model(workspace_model_updates.clone());
+            workspace_model_sync::observe_workspace_model(
+                workspace_model_updates.clone(),
+                Some(hosted_terminals_tx),
+            );
             workspace_model_sync::publish_workspace_model(
                 workspace_model_updates,
                 workspace_model_requests,
@@ -16644,7 +16677,7 @@ impl Application for Cagents {
             terminal_review_card: None,
             terminal_review_revision: 0,
             terminal_review_identity: None,
-            terminal_review_input: cagents_ui_kit::terminal::ReviewInputBarrier::default(),
+            terminal_review_input: cagents_ui_terminal::ReviewInputBarrier::default(),
             terminal_context: None,
             terminal_paste: None,
             card_chrome: HashMap::new(),
@@ -16719,6 +16752,8 @@ impl Application for Cagents {
             terminal_teardowns: Vec::new(),
             #[cfg(feature = "integrated-browser")]
             browser_factory: None,
+            #[cfg(feature = "integrated-browser")]
+            pending_browser_addresses: HashMap::new(),
             #[cfg(feature = "integrated-browser")]
             browser_backend: browser_backend::State::default(),
             #[cfg(feature = "integrated-browser")]
@@ -19026,7 +19061,11 @@ impl Cagents {
             {
                 self.request_chat_close(id)
             }
-            Message::CloseCard(id) => self.begin_card_close(id),
+            Message::CloseCard(id) => {
+                #[cfg(feature = "integrated-browser")]
+                self.pending_browser_addresses.remove(&id);
+                self.begin_card_close(id)
+            }
             Message::CloseCardUnasked(id) => self.close_card_unasked(id),
             Message::ConfirmTerminalClose => self.confirm_terminal_close(),
             Message::CancelTerminalClose => self.cancel_terminal_close(),
@@ -19391,7 +19430,12 @@ impl Cagents {
                     activation,
                 ])
             }
-            Message::OpenBrowser(url) => self.add_browser(url),
+            #[cfg(feature = "integrated-browser")]
+            Message::OpenBrowserFromPage(url) => {
+                self.add_browser_with_cookie_site(url, InitialCookieSite::Opaque)
+            }
+            #[cfg(not(feature = "integrated-browser"))]
+            Message::OpenBrowserFromPage(url) => self.add_browser(url),
             Message::OpenBrowserInSystem(card) => self.open_browser_in_system(card),
             Message::BrowserSystemOpened {
                 card,
@@ -20633,15 +20677,26 @@ fn pull_request_dialog_focus_id() -> widget::Id {
 }
 
 #[cfg(feature = "integrated-browser")]
+struct BrowserStart<'a> {
+    session: &'a BrowserSession,
+    draft: Option<&'a Url>,
+    initial_cookie_site: InitialCookieSite,
+}
+
+#[cfg(feature = "integrated-browser")]
 fn spawn_browser(
-    session: &BrowserSession,
+    start: BrowserStart<'_>,
     profile: Option<crate::browser::Profile>,
     driven: bool,
     visible: bool,
     scale_factor: f32,
     fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
-    draft: Option<&Url>,
 ) -> Result<BrowserRuntime, String> {
+    let BrowserStart {
+        session,
+        draft,
+        initial_cookie_site,
+    } = start;
     let restore = BrowserRestoreState {
         url: session.current_url.clone(),
         history: session.history.clone(),
@@ -20650,6 +20705,7 @@ fn spawn_browser(
         scroll_y: session.scroll_y,
         scale_factor: scale_factor.max(0.01),
         viewport: PhysicalViewport::new(1280, 800),
+        initial_cookie_site,
     };
     let driven = driven && profile.is_some();
     let agent = profile.clone().map(|profile| crate::browser::AgentPane {

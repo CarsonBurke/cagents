@@ -23,6 +23,11 @@ impl super::State {
     }
 }
 
+struct ExpectedCheckout {
+    project: ProjectId,
+    birth: Option<i64>,
+}
+
 impl Cagents {
     /// The channel that opening `checkout` of project `project_id` enters,
     /// where `None` is the project's main checkout.
@@ -84,11 +89,54 @@ impl Cagents {
         default_pane: bool,
         change: DurableChange,
     ) -> (bool, Task<Message>) {
-        let root = self
-            .refresh_worktree_owners(Some(&path))
-            .expect("a selected directory resolves to a root");
-        let Some((project_id, checkout)) = self.checkout_at(&root) else {
-            return self.show_worktree(path, default_pane, change);
+        self.open_checkout_in(path, default_pane, change, None)
+    }
+
+    /// A row already established which checkout to open and who owns it.
+    /// Path resolution must still reach that checkout in the same project.
+    pub(in crate::app) fn open_sidebar_checkout(
+        &mut self,
+        project: ProjectId,
+        path: PathBuf,
+        birth: Option<i64>,
+    ) -> (bool, Task<Message>) {
+        self.open_checkout_in(
+            path,
+            true,
+            DurableChange::Navigation,
+            Some(ExpectedCheckout { project, birth }),
+        )
+    }
+
+    fn open_checkout_in(
+        &mut self,
+        path: PathBuf,
+        default_pane: bool,
+        change: DurableChange,
+        expected: Option<ExpectedCheckout>,
+    ) -> (bool, Task<Message>) {
+        let root = if expected.is_some() {
+            let Some(root) = self.resolve_sidebar_checkout(&path) else {
+                return (false, Task::none());
+            };
+            root
+        } else {
+            self.refresh_worktree_owners(Some(&path))
+                .expect("a selected directory resolves to a root")
+        };
+        if let Some(birth) = expected.as_ref().and_then(|expected| expected.birth)
+            && !crate::device::is_remote()
+            && !Self::matches_checkout_birth(&root, birth)
+        {
+            return (false, Task::none());
+        }
+        let expected_project = expected.map(|expected| expected.project);
+        let Some((project_id, checkout)) = self.checkout_at(&root, expected_project) else {
+            return if expected_project.is_some() {
+                (false, Task::none())
+            } else {
+                self.show_worktree(path, default_pane, change)
+            };
         };
         if self.legacy_strip_holds_panes(&root) {
             return self.show_worktree(path, default_pane, change);
@@ -139,17 +187,35 @@ impl Cagents {
     /// worktree, is still the main checkout, and a worktree reached through a
     /// symlink is still the one worktree. Opening a checkout is a user's
     /// action, so the few small reads this takes stay out of the view.
-    fn checkout_at(&self, root: &Path) -> Option<(ProjectId, Option<PathBuf>)> {
+    fn checkout_at(
+        &self,
+        root: &Path,
+        expected_project: Option<ProjectId>,
+    ) -> Option<(ProjectId, Option<PathBuf>)> {
         use super::super::worktree_ui::project_main_checkout;
-        let (project, main) = match self.sidebar_model.worktree_at(root) {
-            Some(key) => {
-                let project = self.sidebar_model.project(key.project_id)?;
-                (project, project_main_checkout(project))
+        let (project, main) = if let Some(expected) = expected_project {
+            let project = self.sidebar_model.project(expected)?;
+            let main = project_main_checkout(project);
+            if main != root
+                && !project
+                    .worktrees
+                    .iter()
+                    .any(|worktree| worktree.path == root)
+            {
+                return None;
             }
-            None => self.sidebar_model.projects.iter().find_map(|project| {
-                let main = project_main_checkout(project);
-                (main == root).then_some((project, main))
-            })?,
+            (project, main)
+        } else {
+            match self.sidebar_model.worktree_at(root) {
+                Some(key) => {
+                    let project = self.sidebar_model.project(key.project_id)?;
+                    (project, project_main_checkout(project))
+                }
+                None => self.sidebar_model.projects.iter().find_map(|project| {
+                    let main = project_main_checkout(project);
+                    (main == root).then_some((project, main))
+                })?,
+            }
         };
         // A Git directory kept elsewhere, as a submodule's is, names none of
         // its rows, so which row is its main checkout rests on their order,
@@ -158,20 +224,34 @@ impl Cagents {
             .repository
             .file_name()
             .is_some_and(|name| name != ".git");
-        if project.kind == ProjectKind::Folder || (main == root && !separate) {
+        if project.kind == ProjectKind::Folder
+            || (main == root
+                && !separate
+                && (expected_project.is_none() || crate::device::is_remote()))
+        {
             return Some((project.id, None));
         }
-        // Retain the row's spelling if its checkout cannot be resolved.
-        // Opening it still requires protection for that directory.
-        let repository = if crate::device::is_remote() {
-            project.repository.clone()
-        } else {
-            std::fs::canonicalize(&project.repository)
-                .unwrap_or_else(|_| project.repository.clone())
+        let repository = crate::workspace_model::canonical_repository(&project.repository).ok()?;
+        let checkout = match crate::workspace_model::canonical_checkout(&repository, root) {
+            Ok(checkout) => checkout,
+            // A registered but missing checkout remains readable and can
+            // offer recovery. A present directory must prove Git membership.
+            Err(_)
+                if expected_project.is_none() || root.try_exists().is_ok_and(|exists| !exists) =>
+            {
+                Some(root.to_path_buf())
+            }
+            Err(_) => return None,
         };
-        let checkout = crate::workspace_model::canonical_checkout(&repository, root)
-            .unwrap_or_else(|_| Some(root.to_path_buf()));
         Some((project.id, checkout))
+    }
+
+    pub(in crate::app) fn matches_checkout_birth(path: &Path, expected: i64) -> bool {
+        use std::io::ErrorKind;
+        match std::fs::metadata(path) {
+            Ok(metadata) => crate::repository::worktree_birth_time(&metadata) == Some(expected),
+            Err(error) => matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+        }
     }
 
     /// Resolves a legacy strip whose worktree row disappeared before startup.
@@ -232,7 +312,7 @@ impl Cagents {
         for (root, cards) in strips {
             let Some((project_id, checkout)) = self
                 .retired_strip_checkout(&root)
-                .or_else(|| self.checkout_at(&root))
+                .or_else(|| self.checkout_at(&root, None))
             else {
                 // A project whose rows have not loaded yet is tried again when
                 // they do.
@@ -338,9 +418,66 @@ mod tests {
         _state: tempfile::TempDir,
     }
 
+    fn git(directory: &Path, arguments: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(directory)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Cagents")
+            .env("GIT_AUTHOR_EMAIL", "cagents@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Cagents")
+            .env("GIT_COMMITTER_EMAIL", "cagents@example.invalid")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {arguments:?}");
+    }
+
+    fn observed_birth(path: &Path) -> Option<i64> {
+        let metadata = std::fs::metadata(path).unwrap();
+        crate::repository::worktree_birth_time(&metadata)
+    }
+
+    fn record_birth(row: &mut SidebarWorktree, birth: Option<i64>) {
+        row.apply_repository(
+            &crate::repository::WorktreeRecord {
+                id: row.id,
+                path: row.path.clone(),
+                created_at_unix_ms: birth,
+                head_oid: None,
+                branch: row.branch.clone(),
+                detached: false,
+                bare: false,
+                lock: Default::default(),
+                prunable_reason: None,
+            },
+            None,
+            None,
+        );
+    }
+
     fn fixture() -> Fixture {
         let main = tempfile::tempdir().unwrap();
         let linked = tempfile::tempdir().unwrap();
+        git(main.path(), &["init", "--quiet"]);
+        git(
+            main.path(),
+            &["commit", "--quiet", "--allow-empty", "-m", "start"],
+        );
+        git(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feature",
+                linked.path().to_str().unwrap(),
+            ],
+        );
         let primary = SidebarWorktree::from_durable(
             WorktreeId::new(),
             main.path().into(),
@@ -351,8 +488,11 @@ mod tests {
             linked.path().into(),
             Some("feature".into()),
         );
-        let (app, state, project) =
-            super::super::super::project_ui::tests::deletable_app(main.path(), &feature, &primary);
+        let (app, state, project) = super::super::super::project_ui::tests::deletable_app(
+            &main.path().join(".git"),
+            &feature,
+            &primary,
+        );
         Fixture {
             app,
             project,
@@ -396,7 +536,7 @@ mod tests {
         }
 
         fn open_project(&mut self) {
-            let repository = self.main.path().into();
+            let repository = self.main.path().join(".git");
             drop(
                 self.app
                     .update(Message::Sidebar(SidebarAction::OpenRepository {
@@ -414,6 +554,449 @@ mod tests {
                 .map(|channel| (channel.title.clone(), channel.checkout.clone()))
                 .collect()
         }
+    }
+
+    #[test]
+    fn a_queued_worktree_open_cannot_navigate_to_a_reused_path() {
+        use crate::sidebar::navigation::{Activation, Current};
+        let mut fixture = fixture();
+        let linked = fixture.linked.path().to_path_buf();
+        let project = fixture.app.sidebar_model.project(fixture.project).unwrap();
+        let row = project
+            .worktrees
+            .iter()
+            .find(|row| row.id == fixture.linked_id)
+            .unwrap();
+        let new_click =
+            SidebarAction::ActivateRow(Activation::open(Current::Worktree(project, row)));
+        let old_click = SidebarAction::OpenWorktree {
+            project_id: fixture.project,
+            worktree_id: fixture.linked_id,
+            path: linked.clone(),
+        };
+        let old_project = &mut fixture.app.sidebar_model.projects[0];
+        let position = old_project
+            .worktrees
+            .iter()
+            .position(|row| row.id == fixture.linked_id)
+            .unwrap();
+        let reused = old_project.worktrees.remove(position);
+        fixture.app.sidebar_model.projects.push(SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "another project".into(),
+            linked.join(".git"),
+            vec![reused],
+            Vec::new(),
+        ));
+        for click in [old_click, new_click] {
+            drop(fixture.app.update(Message::Sidebar(click)));
+            assert!(fixture.app.durable.active_channel.is_none());
+            assert_ne!(
+                fixture.app.active_workspace.as_deref(),
+                Some(linked.as_path())
+            );
+            assert!(fixture.app.durable.cards.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_queued_worktree_open_refuses_a_retargeted_symlink() {
+        use crate::sidebar::navigation::{Activation, Current};
+        use std::os::unix::fs::symlink;
+
+        for (listed, directory) in [(false, false), (true, false), (false, true)] {
+            let mut fixture = fixture();
+            let aliases = tempfile::tempdir().unwrap();
+            let posted = aliases.path().join("checkout");
+            symlink(fixture.linked.path(), &posted).unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let other_path = other.path().canonicalize().unwrap();
+            let other_id = WorktreeId::new();
+            if listed {
+                git(
+                    fixture.main.path(),
+                    &[
+                        "worktree",
+                        "add",
+                        "--quiet",
+                        "-b",
+                        "other",
+                        other_path.to_str().unwrap(),
+                    ],
+                );
+            }
+            let original_birth = observed_birth(fixture.linked.path());
+            if listed && original_birth.is_none() {
+                eprintln!("skipping positive alias rebind: no filesystem birth time");
+                continue;
+            }
+            let project = &mut fixture.app.sidebar_model.projects[0];
+            let row = project
+                .worktrees
+                .iter_mut()
+                .find(|row| row.id == fixture.linked_id)
+                .unwrap();
+            row.path = posted.clone();
+            record_birth(row, original_birth);
+            let registered = if listed {
+                project.worktrees.push(SidebarWorktree::from_durable(
+                    other_id,
+                    other_path.clone(),
+                    Some("other".into()),
+                ));
+                Some(fixture.channel(1, Some(&other_path)))
+            } else {
+                None
+            };
+            assert_eq!(
+                fixture.app.refresh_worktree_owners(Some(&posted)),
+                Some(posted.clone())
+            );
+            let project = fixture.app.sidebar_model.project(fixture.project).unwrap();
+            let row = project
+                .worktrees
+                .iter()
+                .find(|row| row.id == fixture.linked_id)
+                .unwrap();
+            let queued =
+                SidebarAction::ActivateRow(Activation::open(Current::Worktree(project, row)));
+            let previous = fixture.app.active_workspace.clone();
+            if directory {
+                std::fs::remove_file(&posted).unwrap();
+                std::fs::create_dir(&posted).unwrap();
+            } else {
+                let replacement = aliases.path().join("replacement");
+                symlink(&other_path, &replacement).unwrap();
+                std::fs::rename(replacement, &posted).unwrap();
+            }
+
+            drop(fixture.app.update(Message::Sidebar(queued.clone())));
+            assert_eq!(fixture.app.active_workspace, previous, "listed={listed}");
+            assert!(fixture.app.durable.active_channel.is_none());
+
+            if let Some(channel) = registered {
+                let next_birth = observed_birth(&other_path);
+                if next_birth.is_none() || next_birth == original_birth {
+                    eprintln!("skipping positive alias rebind: no distinct filesystem birth time");
+                    continue;
+                }
+                let project = &mut fixture.app.sidebar_model.projects[0];
+                project.worktrees.retain(|row| row.id != other_id);
+                let row = project
+                    .worktrees
+                    .iter_mut()
+                    .find(|row| row.id == fixture.linked_id)
+                    .unwrap();
+                record_birth(row, None);
+                drop(fixture.app.update(Message::Sidebar(queued.clone())));
+                assert_eq!(fixture.app.active_workspace, previous);
+                let row = fixture.app.sidebar_model.projects[0]
+                    .worktrees
+                    .iter_mut()
+                    .find(|row| row.id == fixture.linked_id)
+                    .unwrap();
+                row.branch = Some("other".into());
+                record_birth(row, next_birth);
+                drop(fixture.app.update(Message::Sidebar(queued)));
+                assert_eq!(fixture.app.active_workspace, previous);
+
+                // A newly captured channel can settle its checkout without a
+                // worktree open first resolving the same alias as a side effect.
+                use crate::sidebar::SelectionRow;
+                let current =
+                    Current::find(&fixture.app.sidebar_model, SelectionRow::Channel(channel))
+                        .unwrap();
+                let click = SidebarAction::ActivateRow(Activation::open(current));
+                drop(fixture.app.update(Message::Sidebar(click)));
+                assert_eq!(fixture.app.durable.active_channel, Some(channel));
+                assert_eq!(
+                    fixture.app.active_workspace.as_deref(),
+                    Some(posted.as_path())
+                );
+
+                let project = fixture.app.sidebar_model.project(fixture.project).unwrap();
+                let row = project
+                    .worktrees
+                    .iter()
+                    .find(|row| row.id == fixture.linked_id)
+                    .unwrap();
+                let current =
+                    SidebarAction::ActivateRow(Activation::open(Current::Worktree(project, row)));
+                drop(fixture.app.update(Message::Sidebar(current)));
+                assert_eq!(
+                    fixture.app.active_workspace.as_deref(),
+                    Some(posted.as_path())
+                );
+            } else {
+                let (opened, task) =
+                    fixture
+                        .app
+                        .open_checkout(other_path.clone(), false, DurableChange::Navigation);
+                drop(task);
+                assert!(opened);
+                assert_eq!(
+                    fixture.app.active_workspace.as_deref(),
+                    Some(other_path.as_path())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_queued_git_worktree_open_requires_current_git_membership() {
+        use crate::sidebar::navigation::{Activation, Current};
+        for main in [false, true] {
+            let mut fixture = fixture();
+            let (checkout, other) = if main {
+                (fixture.main.path(), fixture.linked.path())
+            } else {
+                (fixture.linked.path(), fixture.main.path())
+            };
+            let project = fixture.app.sidebar_model.project(fixture.project).unwrap();
+            let row = project
+                .worktrees
+                .iter()
+                .find(|row| row.path == checkout)
+                .unwrap();
+            let action =
+                SidebarAction::ActivateRow(Activation::open(Current::Worktree(project, row)));
+            drop(fixture.app.update(Message::Sidebar(action.clone())));
+            assert_eq!(fixture.app.active_workspace.as_deref(), Some(checkout));
+            drop(fixture.app.navigate_to_worktree(other.into(), false));
+            let before = fixture.app.active_workspace.clone();
+
+            // A watcher has not reloaded the worktree list yet.
+            let retired = tempfile::tempdir().unwrap();
+            std::fs::rename(checkout, retired.path().join("old")).unwrap();
+            std::fs::create_dir(checkout).unwrap();
+            drop(fixture.app.update(Message::Sidebar(action)));
+
+            assert_eq!(fixture.app.active_workspace, before);
+            assert!(fixture.app.durable.active_channel.is_none());
+        }
+    }
+
+    #[test]
+    fn a_queued_checkout_open_rejects_a_recreated_git_checkout_at_the_same_path() {
+        use super::super::super::palette_ui::{Action, MessageBox};
+        use crate::sidebar::{
+            SelectionRow,
+            navigation::{Activation, Current},
+        };
+
+        let mut fixture = fixture();
+        let Some(original_birth) = observed_birth(fixture.linked.path()) else {
+            eprintln!("skipping recreated checkout: no filesystem birth time");
+            return;
+        };
+        let checkout = fixture.linked.path().to_owned();
+        let row = SelectionRow::Worktree(fixture.project, fixture.linked_id);
+        let listed = fixture.app.sidebar_model.projects[0]
+            .worktrees
+            .iter_mut()
+            .find(|entry| entry.id == fixture.linked_id)
+            .unwrap();
+        record_birth(listed, Some(original_birth));
+        let channel = fixture.channel(1, Some(&checkout));
+        let activate = |app: &Cagents, row| {
+            let current = Current::find(&app.sidebar_model, row).unwrap();
+            Message::Sidebar(SidebarAction::ActivateRow(Activation::open(current)))
+        };
+        let worktree_click = activate(&fixture.app, row);
+        let channel_click = activate(&fixture.app, SelectionRow::Channel(channel));
+        let before = fixture.app.active_workspace.clone();
+
+        git(
+            fixture.main.path(),
+            &["worktree", "remove", checkout.to_str().unwrap()],
+        );
+        git(
+            fixture.main.path(),
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "recreated",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let Some(new_birth) = observed_birth(&checkout).filter(|birth| *birth != original_birth)
+        else {
+            eprintln!("skipping recreated checkout: no distinct filesystem birth time");
+            return;
+        };
+        eprintln!("recreated checkout birth changed from {original_birth} to {new_birth}");
+        for click in [worktree_click, channel_click.clone()] {
+            drop(fixture.app.update(click));
+            assert_eq!(fixture.app.active_workspace, before);
+            assert!(fixture.app.durable.active_channel.is_none());
+        }
+        let query = "#Channel 1";
+        drop(
+            fixture
+                .app
+                .update(Message::Palette(Action::Query(query.into()))),
+        );
+        let recents = fixture.app.settings.palette_recents.clone();
+        for selection in [
+            Action::Run(MessageBox(Box::new(channel_click))),
+            Action::Submit,
+        ] {
+            drop(fixture.app.update(Message::Palette(selection)));
+            assert_eq!(fixture.app.active_workspace, before);
+            assert_eq!(fixture.app.settings.palette_recents, recents);
+            assert!(fixture.app.palette.is_open());
+        }
+
+        let listed = fixture.app.sidebar_model.projects[0]
+            .worktrees
+            .iter_mut()
+            .find(|entry| entry.id == fixture.linked_id)
+            .unwrap();
+        record_birth(listed, Some(new_birth));
+        fixture.app.refresh_sidebar_channels();
+        let new_click = activate(&fixture.app, SelectionRow::Channel(channel));
+        drop(
+            fixture
+                .app
+                .update(Message::Palette(Action::Run(MessageBox(Box::new(
+                    new_click,
+                ))))),
+        );
+        assert_eq!(
+            fixture.app.active_workspace.as_deref(),
+            Some(checkout.as_path())
+        );
+        assert_eq!(fixture.app.durable.active_channel, Some(channel));
+        assert!(!fixture.app.palette.is_open());
+    }
+
+    #[test]
+    fn a_palette_channel_activation_keeps_query_and_recents_after_alias_retarget() {
+        use super::super::super::palette_ui::{Action, MessageBox};
+        use crate::sidebar::SelectionRow;
+        use std::os::unix::fs::symlink;
+
+        for keyboard in [false, true] {
+            let mut fixture = fixture();
+            let linked = fixture.linked.path().canonicalize().unwrap();
+            let aliases = tempfile::tempdir().unwrap();
+            let alias = aliases.path().join("checkout");
+            symlink(&linked, &alias).unwrap();
+            let worktree = fixture.app.sidebar_model.projects[0]
+                .worktrees
+                .iter_mut()
+                .find(|row| row.id == fixture.linked_id)
+                .unwrap();
+            worktree.path = alias.clone();
+            let _ = fixture.app.refresh_worktree_owners(Some(&alias));
+            let channel = fixture.channel(1, Some(&linked));
+            let query = "#Channel 1";
+            drop(
+                fixture
+                    .app
+                    .update(Message::Palette(Action::Query(query.into()))),
+            );
+            let entry = fixture
+                .app
+                .palette_entries()
+                .into_iter()
+                .find_map(|(_, _, message)| match &message {
+                    Message::Sidebar(SidebarAction::ActivateRow(activation))
+                        if activation.row() == SelectionRow::Channel(channel) =>
+                    {
+                        Some(message)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let activate = if keyboard {
+                Message::Palette(Action::Submit)
+            } else {
+                Message::Palette(Action::Run(MessageBox(Box::new(entry))))
+            };
+            let other = tempfile::tempdir().unwrap();
+            let replacement = aliases.path().join("replacement");
+            symlink(other.path(), &replacement).unwrap();
+            std::fs::rename(replacement, &alias).unwrap();
+            let recents = fixture.app.settings.palette_recents.clone();
+
+            drop(fixture.app.update(activate.clone()));
+
+            assert!(fixture.app.durable.active_channel.is_none());
+            assert_eq!(fixture.app.settings.palette_recents, recents);
+            assert!(fixture.app.palette.is_open());
+            assert!(
+                fixture
+                    .app
+                    .notices
+                    .recent()
+                    .any(|entry| entry.notice.message
+                        == "That palette result is no longer available. Choose another result.")
+            );
+            let restored = aliases.path().join("restored");
+            symlink(&linked, &restored).unwrap();
+            std::fs::rename(restored, &alias).unwrap();
+            drop(fixture.app.update(activate));
+            assert_eq!(fixture.app.durable.active_channel, Some(channel));
+            assert!(!fixture.app.palette.is_open());
+            assert_eq!(
+                fixture.app.settings.palette_recents.first(),
+                Some(&format!("channel:{channel}"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_queued_channel_open_cannot_fall_back_when_its_worktree_disappears() {
+        use crate::sidebar::{
+            SelectionRow,
+            navigation::{Activation, Current},
+        };
+        let mut fixture = fixture();
+        let linked = fixture.linked.path().to_path_buf();
+        let channel = fixture.channel(1, Some(&linked));
+        let activation = |app: &Cagents| {
+            SidebarAction::ActivateRow(Activation::open(
+                Current::find(&app.sidebar_model, SelectionRow::Channel(channel)).unwrap(),
+            ))
+        };
+        let before_removal = activation(&fixture.app);
+        fixture.app.sidebar_model.projects[0]
+            .worktrees
+            .retain(|row| row.id != fixture.linked_id);
+
+        drop(fixture.app.update(Message::Sidebar(before_removal)));
+        assert!(fixture.app.durable.active_channel.is_none());
+
+        fixture.app.refresh_sidebar_channels();
+        let fresh = activation(&fixture.app);
+        drop(fixture.app.update(Message::Sidebar(fresh)));
+        assert_eq!(fixture.app.durable.active_channel, Some(channel));
+        assert_eq!(
+            fixture.app.active_workspace.as_deref(),
+            Some(fixture.main.path())
+        );
+    }
+
+    #[test]
+    fn a_queued_project_open_cannot_fall_back_to_a_removed_directory() {
+        let mut fixture = fixture();
+        let click = SidebarAction::OpenRepository {
+            project_id: fixture.project,
+            repository: fixture.main.path().join(".git"),
+        };
+        fixture.app.sidebar_model.projects.clear();
+
+        drop(fixture.app.update(Message::Sidebar(click)));
+
+        assert_ne!(
+            fixture.app.active_workspace.as_deref(),
+            Some(fixture.main.path())
+        );
+        assert!(fixture.app.durable.cards.is_empty());
     }
 
     #[test]
@@ -571,26 +1154,15 @@ mod tests {
         let real = std::fs::canonicalize(directory.path()).unwrap();
         let repo = real.join("repo");
         std::fs::create_dir(&repo).unwrap();
-        let git = |arguments: &[&str]| {
-            let status = std::process::Command::new("git")
-                .args(arguments)
-                .current_dir(&repo)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_AUTHOR_NAME", "Cagents")
-                .env("GIT_AUTHOR_EMAIL", "cagents@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Cagents")
-                .env("GIT_COMMITTER_EMAIL", "cagents@example.invalid")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .expect("git runs");
-            assert!(status.success(), "git {arguments:?}");
-        };
-        git(&["init", "--quiet"]);
-        git(&["commit", "--quiet", "--allow-empty", "-m", "start"]);
-        git(&["worktree", "add", "--quiet", "-b", "feature", "../feature"]);
+        git(&repo, &["init", "--quiet"]);
+        git(
+            &repo,
+            &["commit", "--quiet", "--allow-empty", "-m", "start"],
+        );
+        git(
+            &repo,
+            &["worktree", "add", "--quiet", "-b", "feature", "../feature"],
+        );
         // The rows name both checkouts through a symlinked parent, while the
         // registry recorded the worktree's canonical path.
         let alias = real.join("alias");
@@ -773,7 +1345,10 @@ mod tests {
                 branch: Some("feature".into()),
                 existence: Existence::Open,
             }];
-            std::fs::remove_dir(&linked).unwrap();
+            git(
+                fixture.main.path(),
+                &["worktree", "remove", linked.to_str().unwrap()],
+            );
             super::super::super::worktree_ui::retire_missing_worktrees(&mut worktrees);
             fixture.app.channel_ui = super::super::State::with_saved_worktrees(&worktrees);
             fixture.app.sidebar_model.projects[0]

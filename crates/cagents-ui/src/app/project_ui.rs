@@ -1,6 +1,7 @@
 use super::*;
+use crate::persistence::add_saved_owners;
 use crate::project_sessions::{
-    ProjectSessionOwnership, ProjectSessionScope, add_saved_owners, shared_project_session_scope,
+    ProjectSessionOwnership, ProjectSessionScope, shared_project_session_scope,
 };
 use crate::repository::{
     CommandSpec, ProcessExecutor, RemovedWorktree, SystemProcessExecutor, refuse_nested_worktrees,
@@ -2204,8 +2205,10 @@ impl Cagents {
                 };
                 if let Some(store) = store
                     && let Some(removed) = removed
-                    && let Err(errors) =
-                        crate::repository::release_deleted_worktree_creations(&store, &removed)
+                    && let Err(errors) = crate::repository::release_deleted_worktree_creations(
+                        store.as_ref(),
+                        &removed,
+                    )
                 {
                     // The worktree is gone either way; what stays held is
                     // only the chance to create the same one again.

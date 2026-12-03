@@ -28,7 +28,7 @@ use cagents_ui_kit::{
         SidebarFocus, SidebarMode, SidebarModel, SidebarProject, SidebarState, SidebarWorktree,
         SourceControlModel, WorktreePanel,
     },
-    ui_controls::{Icon, icon_button, popover, toolbar_actions},
+    ui_controls::{self, Icon, icon_button, popover, toolbar_actions},
     workspace_widget,
 };
 use cosmic::app::ApplicationExt;
@@ -1185,7 +1185,7 @@ fn tab_title_style() -> cosmic::theme::Button {
         widget::button::Style {
             border_radius: theme.cosmic().corner_radii.radius_s.into(),
             background: focused
-                .then(|| iced::Background::Color(theme.current_container().component.hover.into())),
+                .then(|| iced::Background::Color(ui_controls::hover_fill(theme))),
             border_width: 0.0,
             ..widget::button::Style::new()
         }
@@ -1194,15 +1194,11 @@ fn tab_title_style() -> cosmic::theme::Button {
         active: Box::new(appearance),
         disabled: Box::new(|_| widget::button::Style::new()),
         hovered: Box::new(|focused, theme| widget::button::Style {
-            background: Some(iced::Background::Color(
-                theme.current_container().component.hover.into(),
-            )),
+            background: Some(iced::Background::Color(ui_controls::hover_fill(theme))),
             ..appearance(focused, theme)
         }),
         pressed: Box::new(|focused, theme| widget::button::Style {
-            background: Some(iced::Background::Color(
-                theme.current_container().component.pressed.into(),
-            )),
+            background: Some(iced::Background::Color(ui_controls::pressed_fill(theme))),
             ..appearance(focused, theme)
         }),
     }
@@ -1718,6 +1714,7 @@ impl Editor {
         .with_cache(Some(Arc::new(pull_request_review::cache::JsonStore::new(
             self.settings_path.with_file_name("review.json"),
         ))));
+        review.set_syntax_theme(self.settings.editor_syntax_theme);
         let review_task = review
             .set_source(review_source(&descriptor_root, opened.snapshot.as_deref()))
             .map(move |action| Message::PullRequestReview(id, action))
@@ -3287,13 +3284,7 @@ fn tab_strip(editor: &Editor) -> Element<'_, Message> {
                     .class(cosmic::theme::Container::custom(move |theme| {
                         iced::widget::container::Style {
                             background: selected.then(|| {
-                                iced::Background::Color(
-                                    theme
-                                        .current_container()
-                                        .component
-                                        .selected_state_color()
-                                        .into(),
-                                )
+                                iced::Background::Color(ui_controls::selected_fill(theme))
                             }),
                             border: iced::Border {
                                 radius: theme.cosmic().corner_radii.radius_s.into(),
@@ -3341,6 +3332,9 @@ impl Application for Editor {
 
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
         core.window.border_padding = Some(0);
+        // Before any system theme is applied, so the desktop's theme takes the
+        // same attention tone and component states as the stock ones.
+        cosmic::theme::adjust_system_themes(settings::shell_palette);
         // This load creates and validates the private configuration directory
         // that every later preference write assumes exists. It is the only
         // place that happens: doing it again from a navigation-state save went
@@ -4735,6 +4729,8 @@ impl Application for Editor {
                             .set_line_height(self.settings.terminal_line_height);
                         tab.runtime
                             .set_syntax_theme(self.settings.editor_syntax_theme);
+                        tab.review
+                            .set_syntax_theme(self.settings.editor_syntax_theme);
                     }
                     let options = self.settings.editor_find_options;
                     let preserve = self.settings.editor_replace_preserve_case;
@@ -4931,6 +4927,7 @@ impl Application for Editor {
                         .iter_mut()
                         .map(|tab| {
                             tab.runtime.set_syntax_theme(theme);
+                            tab.review.set_syntax_theme(theme);
                             repository_task(tab.runtime.refresh_diff_presentation(tab.id))
                         })
                         .collect::<Vec<_>>();

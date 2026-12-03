@@ -1370,15 +1370,20 @@ dependencies = [
 name = "cagents-cli"
 version = "0.2.7"
 dependencies = [
+ "base64 0.22.1",
  "cagents",
+ "cagents-mobile-api",
+ "cagents-terminal-client",
  "clap",
  "clap_complete",
  "crossbeam-channel",
  "imara-diff",
  "libc",
+ "png 0.18.1",
  "postcard",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tracing",
  "unicode-properties",
@@ -1444,7 +1449,9 @@ dependencies = [
  "cagents-fixture-workspace",
  "cagents-git-watch",
  "cagents-source-control",
+ "cagents-terminal-client",
  "cagents-terminal-host",
+ "cagents-window-store",
  "clap",
  "crossbeam-channel",
  "diesel",
@@ -1509,12 +1516,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-terminal-client"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "cagents",
+ "crossbeam-channel",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "cagents-terminal-host"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
  "cagents",
+ "cagents-terminal-client",
+ "cagents-window-store",
  "crossbeam-channel",
  "directories",
  "ghostty-vt",
@@ -1548,11 +1570,14 @@ dependencies = [
  "cagents-fixture-workspace",
  "cagents-git-watch",
  "cagents-source-control",
+ "cagents-terminal-client",
  "cagents-ui-accounts",
  "cagents-ui-composer",
  "cagents-ui-kit",
  "cagents-ui-settings",
+ "cagents-ui-terminal",
  "cagents-ui-transcript",
+ "cagents-window-store",
  "cookie 0.18.2",
  "crossbeam-channel",
  "directories",
@@ -1632,6 +1657,7 @@ dependencies = [
  "cagents",
  "cagents-dictate",
  "cagents-source-control",
+ "cagents-window-store",
  "crossbeam-channel",
  "directories",
  "foldhash 0.2.0",
@@ -1652,7 +1678,6 @@ dependencies = [
  "regex",
  "resvg",
  "roxmltree",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -1684,6 +1709,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-ui-terminal"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-terminal-client",
+ "crossbeam-channel",
+ "iced_accessibility",
+ "libcosmic",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
+]
+
+[[package]]
 name = "cagents-ui-transcript"
 version = "0.0.0"
 dependencies = [
@@ -1703,6 +1745,25 @@ dependencies = [
  "unicode-casefold",
  "unicode-linebreak",
  "unicode-segmentation",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "cagents-window-store"
+version = "0.0.0"
+dependencies = [
+ "async-channel",
+ "cagents",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
 ]
@@ -1782,6 +1843,7 @@ dependencies = [
  "cagents",
  "cagents-source-control",
  "cagents-ui-kit",
+ "cagents-window-store",
  "clap",
  "directories",
  "libcosmic",
@@ -9434,7 +9496,6 @@ dependencies = [
 [[package]]
 name = "servo"
 version = "0.1.3"
-source = "git+https://github.com/servo/servo.git?rev=5c14ac9428d8d95c2f6c2f0300fe248d3929f282#5c14ac9428d8d95c2f6c2f0300fe248d3929f282"
 dependencies = [
  "accesskit 0.24.1",
  "bitflags 2.13.1",
@@ -9624,7 +9685,6 @@ dependencies = [
 [[package]]
 name = "servo-constellation"
 version = "0.1.3"
-source = "git+https://github.com/servo/servo.git?rev=5c14ac9428d8d95c2f6c2f0300fe248d3929f282#5c14ac9428d8d95c2f6c2f0300fe248d3929f282"
 dependencies = [
  "accesskit 0.24.1",
  "backtrace",
@@ -9669,7 +9729,6 @@ dependencies = [
 [[package]]
 name = "servo-constellation-traits"
 version = "0.1.3"
-source = "git+https://github.com/servo/servo.git?rev=5c14ac9428d8d95c2f6c2f0300fe248d3929f282#5c14ac9428d8d95c2f6c2f0300fe248d3929f282"
 dependencies = [
  "content-security-policy",
  "encoding_rs",
@@ -10187,7 +10246,6 @@ dependencies = [
 [[package]]
 name = "servo-net"
 version = "0.1.3"
-source = "git+https://github.com/servo/servo.git?rev=5c14ac9428d8d95c2f6c2f0300fe248d3929f282#5c14ac9428d8d95c2f6c2f0300fe248d3929f282"
 dependencies = [
  "async-compression",
  "async-recursion",
@@ -10256,7 +10314,6 @@ dependencies = [
 [[package]]
 name = "servo-net-traits"
 version = "0.1.3"
-source = "git+https://github.com/servo/servo.git?rev=5c14ac9428d8d95c2f6c2f0300fe248d3929f282#5c14ac9428d8d95c2f6c2f0300fe248d3929f282"
 dependencies = [
  "content-security-policy",
  "cookie 0.18.2",
@@ -10418,7 +10475,6 @@ dependencies = [
 [[package]]
 name = "servo-script"
 version = "0.1.3"
-source = "git+https://github.com/servo/servo.git?rev=5c14ac9428d8d95c2f6c2f0300fe248d3929f282#5c14ac9428d8d95c2f6c2f0300fe248d3929f282"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",

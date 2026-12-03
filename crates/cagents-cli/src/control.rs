@@ -825,7 +825,7 @@ where
             };
         }
         let served = if mobile {
-            cagents::mobile::serve_bridge()
+            crate::mobile_bridge::serve_bridge()
         } else if multiplex {
             // Before anything that can wait on the daemon, so the computer
             // that started this knows SSH got this far.

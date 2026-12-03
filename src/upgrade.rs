@@ -1267,7 +1267,7 @@ pub mod handoff {
     const MAX_BYTES: u64 = 8 * 1024 * 1024;
     pub const MAX_TERMINALS: usize = 1024;
     pub const MAX_CHATS: usize = crate::native_chat_capacity::MAX_LIMIT as usize;
-    pub(crate) const MAX_SESSIONS: usize = MAX_TERMINALS + MAX_CHATS;
+    pub const MAX_SESSIONS: usize = MAX_TERMINALS + MAX_CHATS;
     const FILE: &str = "daemon-upgrade.json";
     const ABANDONED_FILE: &str = "daemon-upgrade.abandoned.json";
     #[cfg(target_os = "macos")]

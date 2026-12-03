@@ -1,5 +1,5 @@
 //! The UI's widgets and views below the application: controls, the sidebar,
-//! the editor, repository and review views, and the session runtime. The
+//! the editor, repository and review views. The
 //! application (`cagents-ui`) composes them into windows; the standalone
 //! editor (`ceditor`) uses them without it.
 
@@ -18,9 +18,12 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 // These modules name the shared library's modules from this crate's root, as
 // they did when they and the application were one crate.
 use cagents::*;
+#[cfg(test)]
+use cagents_window_store as persistence;
 
 pub mod automation_ui;
 pub mod capability;
+pub mod code_fence;
 #[doc(hidden)]
 pub mod desktop_cursor_blink;
 pub mod dialog_ui;
@@ -55,7 +58,6 @@ pub mod reorder;
 pub mod repository_widget;
 #[doc(hidden)]
 pub mod revision;
-pub mod session;
 pub mod settings_widgets;
 pub mod shortcut_hints;
 pub mod sidebar;
@@ -63,7 +65,6 @@ pub mod startup_window;
 mod sticky_tree;
 pub mod tab_history;
 pub mod tab_strip;
-pub mod terminal;
 #[cfg(test)]
 mod tooltip_audit;
 pub mod ui_controls;

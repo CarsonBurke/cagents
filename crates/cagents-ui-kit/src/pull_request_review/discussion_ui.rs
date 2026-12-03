@@ -72,7 +72,21 @@ struct Composer {
     destination: Destination,
     content: text_editor::Content<cosmic::Renderer>,
     preview: bool,
+    /// What the reader wrote, parsed when they last turned to the preview.
+    ///
+    /// The preview takes the editor's place, so nothing reads this while they
+    /// type and a keystroke parses nothing.
     markdown: Vec<markdown::Item>,
+    /// The preview's fences, highlighted when it was parsed.
+    fences: crate::code_fence::Fences,
+}
+
+impl Composer {
+    /// Parses what the reader has written, for its preview.
+    fn parse(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+        self.markdown = markdown::parse(&self.content.text()).collect();
+        self.fences.sync(theme, [&self.markdown[..]]);
+    }
 }
 
 #[derive(Default)]
@@ -90,6 +104,8 @@ pub(super) struct DiscussionState {
     conversation: Option<Arc<PullRequestConversation>>,
     threads: HashMap<String, FileThreads>,
     markdown: HashMap<String, Vec<markdown::Item>>,
+    /// The fences of every comment in [`Self::markdown`].
+    fences: crate::code_fence::Fences,
     expanded: BTreeSet<String>,
     composer: Option<Composer>,
     /// The submission surface is disclosed on demand rather than parked
@@ -128,6 +144,7 @@ impl Default for DiscussionState {
             conversation: None,
             threads: HashMap::new(),
             markdown: HashMap::new(),
+            fences: crate::code_fence::Fences::default(),
             expanded: BTreeSet::new(),
             composer: None,
             review_open: false,
@@ -162,6 +179,21 @@ impl DiscussionState {
             drafts_saved: self.drafts_saved,
             cache_version: self.cache_version,
             ..Self::default()
+        }
+    }
+
+    /// Highlights the fences of the comments and of the comment being
+    /// written in `theme`, unless they already are.
+    pub(super) fn restyle(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+        if self.fences.theme() != Some(theme) {
+            self.fences
+                .sync(theme, self.markdown.values().map(Vec::as_slice));
+        }
+        if let Some(composer) = &mut self.composer
+            && composer.preview
+            && composer.fences.theme() != Some(theme)
+        {
+            composer.fences.sync(theme, [&composer.markdown[..]]);
         }
     }
 
@@ -236,7 +268,8 @@ impl State {
             destination: draft.destination,
             content: text_editor::Content::with_text(&draft.body),
             preview: false,
-            markdown: markdown::parse(&draft.body).collect(),
+            markdown: Vec::new(),
+            fences: crate::code_fence::Fences::default(),
         });
     }
 
@@ -495,6 +528,10 @@ impl State {
                                     .map(|id| (id.clone(), markdown::parse(&c.body).collect()))
                             })
                             .collect();
+                        self.discussion.fences.sync(
+                            self.syntax_theme,
+                            self.discussion.markdown.values().map(Vec::as_slice),
+                        );
                         self.discussion.conversation = Some(conversation);
                     }
                     Err(error) => {
@@ -608,16 +645,15 @@ impl State {
             // completion replaces the draft, holds them back.
             Action::Composer(action) if !self.discussion.busy => {
                 if let Some(composer) = &mut self.discussion.composer {
-                    let edit = action.is_edit();
                     composer.content.perform(action);
-                    if edit {
-                        composer.markdown = markdown::parse(&composer.content.text()).collect();
-                    }
                 }
             }
             Action::Preview if !self.discussion.busy => {
                 if let Some(composer) = &mut self.discussion.composer {
                     composer.preview = !composer.preview;
+                    if composer.preview {
+                        composer.parse(self.syntax_theme);
+                    }
                 }
             }
             Action::Summary(action) if !self.discussion.busy => {
@@ -710,6 +746,7 @@ impl State {
                     content: text_editor::Content::new(),
                     preview: false,
                     markdown: Vec::new(),
+                    fences: crate::code_fence::Fences::default(),
                 });
             }
             Action::BeginFile(path) => {
@@ -731,6 +768,7 @@ impl State {
                     content: text_editor::Content::new(),
                     preview: false,
                     markdown: Vec::new(),
+                    fences: crate::code_fence::Fences::default(),
                 });
                 // File discussions sit above the first diff row.
                 self.effects.push(Effect::RevealFileDiscussion);
@@ -748,6 +786,7 @@ impl State {
                     content: text_editor::Content::new(),
                     preview: false,
                     markdown: Vec::new(),
+                    fences: crate::code_fence::Fences::default(),
                 });
             }
             Action::Edit(id) => {
@@ -768,7 +807,8 @@ impl State {
                     destination: Destination::Edit(id),
                     content: text_editor::Content::with_text(&comment.body),
                     preview: false,
-                    markdown: markdown::parse(&comment.body).collect(),
+                    markdown: Vec::new(),
+                    fences: crate::code_fence::Fences::default(),
                 });
             }
             Action::Composer(_) | Action::Preview | Action::Summary(_) | Action::Cancel => {}
@@ -1791,8 +1831,12 @@ impl State {
                     .and_then(|id| self.discussion.markdown.get(id))
                 {
                     let theme = cosmic::theme::active();
-                    markdown::view(items, design::markdown_settings(&theme, design::TEXT_BODY))
-                        .map(|uri| Action::OpenLink(uri.to_string()))
+                    crate::code_fence::view(
+                        items,
+                        design::markdown_settings(&theme, design::TEXT_BODY),
+                        &self.discussion.fences,
+                    )
+                    .map(|uri| Action::OpenLink(uri.to_string()))
                 } else {
                     design::body(&comment.body).into()
                 };
@@ -1900,12 +1944,13 @@ impl State {
             }
             if composer.preview {
                 rows.push(
-                    markdown::view(
+                    crate::code_fence::view(
                         &composer.markdown,
                         crate::design::markdown_settings(
                             &cosmic::theme::active(),
                             crate::design::TEXT_BODY,
                         ),
+                        &composer.fences,
                     )
                     .map(|uri| Action::OpenLink(uri.to_string())),
                 );
@@ -3332,5 +3377,36 @@ pub(crate) mod tests {
         drop(state.update_discussion(Action::BeginFile("file.rs".into())));
         assert_eq!(state.take_effects(), [Effect::RevealFileDiscussion]);
         assert!(state.notice.is_none());
+    }
+
+    /// #3430: a comment's preview draws its code in the editor's syntax
+    /// theme, and parses only when the reader turns to it.
+    #[test]
+    fn the_comment_preview_highlights_its_code_in_the_editor_syntax_theme() {
+        use crate::settings::EditorSyntaxTheme;
+        let mut state = ready();
+        state.set_syntax_theme(EditorSyntaxTheme::Mocha);
+        drop(state.update_discussion(Action::Begin(anchor())));
+        drop(
+            state.update_discussion(Action::Composer(text_editor::Action::Edit(
+                text_editor::Edit::Paste(Arc::new("```rust\nfn main() {}\n```\n".into())),
+            ))),
+        );
+        let composer = state.discussion.composer.as_ref().unwrap();
+        assert!(composer.markdown.is_empty(), "typing parses nothing");
+
+        drop(state.update_discussion(Action::Preview));
+        let composer = state.discussion.composer.as_ref().unwrap();
+        assert_eq!(composer.markdown.len(), 1);
+        assert_eq!(composer.fences.theme(), Some(EditorSyntaxTheme::Mocha));
+        assert_eq!(composer.fences.len(), 1);
+
+        state.set_syntax_theme(EditorSyntaxTheme::Auto);
+        let composer = state.discussion.composer.as_ref().unwrap();
+        assert_eq!(composer.fences.theme(), Some(EditorSyntaxTheme::Auto));
+        assert_eq!(
+            state.discussion.fences.theme(),
+            Some(EditorSyntaxTheme::Auto)
+        );
     }
 }

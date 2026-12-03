@@ -562,7 +562,7 @@ impl Cagents {
                             Some(url) => self
                                 .browser_agent_popup(card, url.clone())
                                 .unwrap_or_else(|| {
-                                    cosmic::task::message(Message::OpenBrowser(url))
+                                    cosmic::task::message(Message::OpenBrowserFromPage(url))
                                 }),
                             None => Task::none(),
                         }
@@ -760,6 +760,32 @@ pub(super) mod tests {
 
     fn open_id(app: &Cagents) -> Option<u64> {
         app.browser_menu.open.as_ref().map(|open| open.menu.id)
+    }
+
+    #[test]
+    fn only_an_address_chosen_in_the_app_has_a_cookie_site_when_loading_is_deferred() {
+        let (mut app, _) = app_with_page();
+        let target = Url::parse("https://example.test/article").unwrap();
+        assert!(app.browser_factory.is_none());
+
+        drop(app.update(Message::OpenBrowserFromPage(target.clone())));
+        let from_page = app.durable.focused.unwrap();
+        assert_eq!(
+            app.pending_browser_cookie_site(from_page, &target),
+            InitialCookieSite::Opaque
+        );
+
+        drop(app.add_browser(target.clone()));
+        let from_app = app.durable.focused.unwrap();
+        assert_ne!(from_app, from_page);
+        assert_eq!(
+            app.pending_browser_cookie_site(from_app, &target),
+            InitialCookieSite::Destination
+        );
+        assert_eq!(
+            app.pending_browser_cookie_site(from_app, &target),
+            InitialCookieSite::Opaque
+        );
     }
 
     fn press(key: keyboard::Key) -> keyboard::Event {

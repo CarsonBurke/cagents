@@ -1353,9 +1353,9 @@ pub struct StartFailure {
 /// What the reader can still do about a conversation that did not come back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recovery {
-    /// The recorded managed home was removed; choose another account of this
-    /// provider before attempting the exact conversation again.
-    Account,
+    /// The account is unavailable. For an unlisted managed account, the
+    /// daemon reports whether its home can be checked for restoration.
+    Account(Option<crate::terminal_ipc::RemovedAccount>),
     /// Running the same start again is a real next step, because what refused
     /// it - a stopped daemon, a busy writer, a provider that failed to launch -
     /// can succeed on the next attempt.
@@ -1425,6 +1425,9 @@ pub enum Recovery {
     /// restore does, only meets the same refusal; an explicit start of the
     /// saved conversation reopens it, and the reader has to ask for that.
     UpdateStopped,
+    /// The daemon that hosted the saved conversation is gone. The reader can
+    /// ask to reopen it after checking for an exact current owner.
+    DaemonLost,
 }
 
 impl Recovery {
@@ -1433,7 +1436,11 @@ impl Recovery {
     pub fn is_blocked(self) -> bool {
         matches!(
             self,
-            Self::Blocked | Self::AfterRestart | Self::UpdateRecovery | Self::UpdateStopped
+            Self::Blocked
+                | Self::AfterRestart
+                | Self::UpdateRecovery
+                | Self::UpdateStopped
+                | Self::DaemonLost
         )
     }
 }

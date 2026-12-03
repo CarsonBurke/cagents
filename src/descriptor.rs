@@ -577,7 +577,8 @@ pub fn set_read_timeout_or_hangup(
     socket_option_or_hangup(stream, stream.set_read_timeout(timeout))
 }
 
-pub(crate) fn set_write_timeout_or_hangup(
+#[doc(hidden)]
+pub fn set_write_timeout_or_hangup(
     stream: &UnixStream,
     timeout: Option<std::time::Duration>,
 ) -> io::Result<()> {

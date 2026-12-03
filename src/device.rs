@@ -1740,7 +1740,8 @@ fn forward(transport: &Arc<Transport>, stream: UnixStream) -> io::Result<()> {
 /// and a bridge to another device, give an SSH login the runtime directory
 /// it lacks, and find the daemon, starting it unless `--no-start` says not
 /// to. Returns the daemon's socket.
-pub(crate) fn bridge_socket() -> io::Result<PathBuf> {
+#[doc(hidden)]
+pub fn bridge_socket() -> io::Result<PathBuf> {
     bridge_preflight()?;
     bridge_daemon_socket()
 }
