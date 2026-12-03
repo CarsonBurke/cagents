@@ -87,10 +87,12 @@ variables leaves terminals without them;
 `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY SSH_AUTH_SOCK` in
 its startup exports them.
 
-Native agents receive the same variables from the app that starts them, whose
-own environment takes precedence over the daemon's. A conversation never saves
-them: resumed, it takes the session current then, so a socket from an earlier
-login is never handed on.
+Native agents receive the same variables, first from the app that starts or
+resumes one, then, for a daemon started at boot, from the user manager as
+terminals do, then from the daemon's own environment. A variable the conversation's launch sets or
+unsets itself is never replaced, and one started from a terminal keeps that
+terminal's. A conversation never saves them: resumed, it takes the session
+current then, so a socket from an earlier login is not handed on.
 
 The unit runs the installation's stable `cagents`: an `install.sh`
 installation's `current/bin/cagents`, whatever its `--prefix`, which every

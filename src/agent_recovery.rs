@@ -1424,12 +1424,13 @@ fn native_environment_parts(
         explicit
     };
     let execution = preserved_native_environment(bytes, provider, selected)?;
+    // What a recipe keeps: what its launch named, and otherwise only what a
+    // fresh conversation would save, never the login's session.
     let durable = execution
         .iter()
         .filter(|(name, value)| {
-            (explicit.get(*name) == Some(*value)
-                || fresh_environment_key(provider, name, value, false))
-                && persistable_environment_entry(name, value)
+            (explicit.get(*name) == Some(*value) && persistable_environment_entry(name, value))
+                || fresh_environment_key(provider, name, value, true)
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
@@ -2133,19 +2134,25 @@ mod tests {
                 );
             }
         }
-        // A terminal switched to native chat keeps its session too.
-        let environment = preserved_native_environment(
+        // A terminal switched to native chat runs with its session too, but
+        // its recipe keeps none of it.
+        let (durable, execution) = native_environment_parts(
             b"HOME=/h\0XDG_SESSION_TYPE=wayland\0NIRI_SOCKET=/run/user/1000/niri.sock\0XAUTHORITY=/run/user/1000/xauth\0",
             Provider::Claude,
             &BTreeMap::new(),
+            None,
         )
         .unwrap();
         assert_eq!(
-            environment.get("XDG_SESSION_TYPE").map(String::as_str),
+            execution.get("XDG_SESSION_TYPE").map(String::as_str),
             Some("wayland")
         );
-        assert!(environment.contains_key("NIRI_SOCKET"));
-        assert!(environment.contains_key("XAUTHORITY"));
+        assert!(execution.contains_key("NIRI_SOCKET"));
+        assert!(execution.contains_key("XAUTHORITY"));
+        assert_eq!(
+            durable,
+            BTreeMap::from([("HOME".to_owned(), "/h".to_owned())])
+        );
     }
 
     #[cfg(feature = "host")]

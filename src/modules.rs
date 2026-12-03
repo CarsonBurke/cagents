@@ -121,6 +121,8 @@ pub mod secure_file;
 mod selected_file_path;
 #[cfg(feature = "ui")]
 mod separator;
+#[cfg(feature = "host")]
+pub mod session_environment;
 pub mod settings;
 #[cfg(feature = "ui")]
 pub mod splitter;

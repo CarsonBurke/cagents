@@ -2994,6 +2994,14 @@ fn start_publishing(
             resume_environment.as_ref().or(source_execution.as_ref())
         },
     )?;
+    if !saved_history_only && source.is_none() {
+        take_current_session(
+            &mut process_launch.recipe,
+            &recorded_process_launch.recipe,
+            &execution_environment.0,
+            crate::session_environment::from_user_manager().unwrap_or_default(),
+        );
+    }
     #[cfg(target_os = "linux")]
     let ambient_path = if source.is_none()
         && session.terminal.is_none()
@@ -7138,6 +7146,38 @@ fn sourceless_environment(
     environment.extend(selected);
     environment.extend(recipe);
     environment
+}
+
+/// Gives a conversation the graphical session current as it starts, which a
+/// resumed one's recorded environment predates. The client's own variables
+/// come first, then, for a daemon started at boot, the user manager's
+/// (`session`), as its terminals take them. A variable the recipe sets or
+/// unsets is the recipe's. A conversation started from a terminal keeps that
+/// terminal's instead, so this is not applied to one.
+///
+/// Only at the launch itself: the user manager may take a deadline to answer,
+/// and the other callers of [`prepare_native_process_launch`] hold the host
+/// lock or need only the account.
+fn take_current_session(
+    process: &mut crate::model::LaunchRecipe,
+    recipe: &crate::model::LaunchRecipe,
+    selected: &BTreeMap<String, String>,
+    session: Vec<(String, String)>,
+) {
+    let session = session.into_iter().collect::<BTreeMap<_, _>>();
+    for name in crate::instance::GRAPHICAL_SESSION_VARIABLES {
+        if recipe.environment.contains_key(*name)
+            || recipe.unset_environment.contains(*name)
+            || process.unset_environment.contains(*name)
+        {
+            continue;
+        }
+        if let Some(value) = selected.get(*name).or_else(|| session.get(*name)) {
+            process
+                .environment
+                .insert((*name).to_owned(), value.clone());
+        }
+    }
 }
 
 /// Materialize the exact constructor/process environment once, off HostLock.
