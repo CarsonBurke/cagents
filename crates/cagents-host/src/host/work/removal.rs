@@ -2,13 +2,18 @@
 //! worktree's content; a removal installs the worktree's reservation, checks
 //! that nothing runs there, and removes it behind the cleanup fences once its
 //! content is still what the accepted plan judged.
+mod analysis;
+mod branch;
+
 use std::path::{Path, PathBuf};
+
+use analysis::SNAPSHOT_REFS;
 
 use super::{Handle, SharedHost, agent_execution};
 use crate::{
     repository::CancellationToken,
     work::{Item, Keep, Removal, RemovalPlan, Removed, SavedSnapshot, Scope},
-    worktree_content::{self, Inspection, SNAPSHOT_REFS, Verdict},
+    worktree_content::{self, Inspection, Verdict},
 };
 
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -38,7 +43,7 @@ impl Handle {
         if fetch {
             self.fetch(&subject.request.path)?;
         }
-        let inspection = worktree_content::inspect(&subject.request, &self.0.cancellation)
+        let inspection = analysis::inspect(&subject.request, &self.0.cancellation)
             .map_err(|error| error.to_string())?;
         Ok(subject.plan(inspection))
     }
@@ -57,7 +62,7 @@ impl Handle {
         reservation.ensure_unoccupied(host)?;
         reservation.ensure_no_processes()?;
         let inspection =
-            worktree_content::inspect(request, cancellation).map_err(|error| error.to_string())?;
+            analysis::inspect(request, cancellation).map_err(|error| error.to_string())?;
         if inspection.token.as_deref() != Some(removal.token.as_str()) {
             return Err(CHANGED.into());
         }
@@ -81,12 +86,12 @@ impl Handle {
                 match keep {
                     Keep::Snapshot => {
                         snapshot = Some(
-                            worktree_content::snapshot(request, &removal.token, cancellation)
+                            analysis::snapshot(request, &removal.token, cancellation)
                                 .map_err(|error| error.to_string())?,
                         );
                     }
                     Keep::Nothing | Keep::Discard => {
-                        let again = worktree_content::inspect(request, cancellation)
+                        let again = analysis::inspect(request, cancellation)
                             .map_err(|error| error.to_string())?;
                         if again.token.as_deref() != Some(removal.token.as_str()) {
                             return Err(CHANGED.into());
@@ -126,7 +131,7 @@ impl Handle {
         {
             // A squash-merged branch is not merged as far as Git can tell;
             // the plan proved its work landed, at exactly this commit.
-            match crate::worktree_branch::delete_branch_checked_at(
+            match branch::delete_branch_checked_at(
                 &subject.item.project,
                 &branch,
                 true,
@@ -134,7 +139,7 @@ impl Handle {
                 cancellation,
             ) {
                 Ok(()) => removed.deleted_branch = Some(branch),
-                Err(failure) => removed.branch_error = Some(failure.detail),
+                Err(failure) => removed.branch_error = Some(failure.to_string()),
             }
         }
         if let Err(error) = compact_removed_view(host, &subject.item.project, &request.path) {
@@ -153,7 +158,7 @@ impl Handle {
         use crate::process::ProcessExecutor;
         let mut snapshots = Vec::new();
         for (repository, name) in self.resolve(host, scope)? {
-            let command = crate::worktree_branch::git_command(&repository)
+            let command = branch::git_command(&repository)
                 .args([
                     "for-each-ref",
                     "--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(subject)%00%(trailers:key=Cagents-Worktree,valueonly,separator=%x00)",
@@ -233,7 +238,7 @@ impl Handle {
 
     fn fetch(&self, worktree: &Path) -> Result<(), String> {
         use crate::process::ProcessExecutor;
-        let command = crate::worktree_branch::git_command(worktree)
+        let command = branch::git_command(worktree)
             .args(["fetch", "--all", "--no-tags", "--quiet"])
             .timeout(FETCH_TIMEOUT)
             .output_limits(64 * 1024, 64 * 1024);
@@ -273,7 +278,7 @@ impl Subject {
 /// lives on whichever remote it was opened against.
 fn remote_branches(worktree: &Path, branch: &str) -> Result<Vec<String>, String> {
     use crate::process::ProcessExecutor;
-    let command = crate::worktree_branch::git_command(worktree)
+    let command = branch::git_command(worktree)
         .args(["for-each-ref", "--format=%(refname)"])
         .arg(format!("refs/remotes/*/{branch}"))
         .output_limits(64 * 1024, 64 * 1024);
