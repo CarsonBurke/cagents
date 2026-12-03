@@ -113,7 +113,8 @@ impl ProtocolError {
 
 impl ProtocolErrorCode {
     /// The code clients received before typed refusals were introduced.
-    pub(crate) fn legacy_code(self) -> Self {
+    #[doc(hidden)]
+    pub fn legacy_code(self) -> Self {
         use ProtocolErrorCode::*;
         match self {
             DaemonBusy => Internal,

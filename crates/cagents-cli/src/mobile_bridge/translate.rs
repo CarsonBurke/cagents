@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use cagents_mobile_api as api;
 
-use crate::{
+use cagents::{
     agent::{ActivityState, Provider},
     agent_execution::{State, directory},
     chat,
@@ -536,6 +536,6 @@ fn appended(held: &api::Item, current: &api::Item) -> Option<api::TextAppend> {
         })
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 #[path = "translate_tests.rs"]
 mod tests;

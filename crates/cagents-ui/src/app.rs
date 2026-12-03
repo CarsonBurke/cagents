@@ -17,7 +17,8 @@ mod chrome_popup;
 #[cfg(feature = "integrated-browser")]
 mod chrome_tip;
 mod chrome_ui;
-use cagents_ui_kit::terminal::TerminalWidget;
+use cagents_terminal_client::{HostedTerminalHandle, TerminalSurface};
+use cagents_ui_terminal::TerminalWidget;
 use cagents_ui_transcript::command_text;
 mod context_sections;
 mod daemon_health_ui;
@@ -204,7 +205,7 @@ use crate::{
         SidebarPullRequest, SidebarState, SidebarWorktree, SourceControlModel,
     },
     splitter::{Edge as SplitterEdge, Splitter},
-    terminal::{HostedTerminalHandle, TerminalConfig, TerminalEvent, TerminalSurface},
+    terminal::{TerminalConfig, TerminalEvent},
     ui_controls::Icon,
     workspace::{
         CardWidth, ViewportUpdate, VisibilityClass, VisibilityTransition, Workspace, WorkspaceCard,
@@ -4819,7 +4820,7 @@ pub struct Cagents {
     terminal_review_card: Option<CardId>,
     terminal_review_revision: u64,
     terminal_review_identity: Option<crate::model::TerminalId>,
-    terminal_review_input: cagents_ui_kit::terminal::ReviewInputBarrier,
+    terminal_review_input: cagents_ui_terminal::ReviewInputBarrier,
     terminal_context: Option<terminal_ui::Context>,
     terminal_paste: Option<(CardId, String)>,
     card_chrome: HashMap<CardId, CardChrome>,
@@ -6702,7 +6703,7 @@ impl Cagents {
         });
         runtime.set_standalone(true);
         runtime.set_editor_font(
-            cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family()),
+            cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
         );
         runtime.set_wrap(self.settings.editor_wrap());
@@ -7459,7 +7460,7 @@ impl Cagents {
         };
         runtime.set_auto_save(self.settings.editor_auto_save);
         runtime.set_editor_font(
-            cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family()),
+            cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
         );
         runtime.set_wrap(self.settings.editor_wrap());
@@ -15875,7 +15876,7 @@ impl Cagents {
         if previous.editor_font_family() != self.settings.editor_font_family()
             || previous.editor_font_size() != self.settings.editor_font_size()
         {
-            let font = cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family());
+            let font = cagents_ui_terminal::monospace_font(self.settings.editor_font_family());
             let size = self.settings.editor_font_size();
             for (&card, runtime) in self.cards.iter_mut() {
                 let runtime = match runtime {
@@ -16545,7 +16546,7 @@ impl Application for Cagents {
         // Before any system theme is applied, so none shows the stock warning.
         cosmic::theme::adjust_system_themes(crate::settings::attention_in_yellow);
         // Before anything is shaped: no text may select a face swash cannot shape.
-        let unusable_faces = cagents_ui_kit::terminal::drop_faces_without_advances();
+        let unusable_faces = cagents_ui_terminal::drop_faces_without_advances();
         if unusable_faces > 0 {
             tracing::info!(
                 unusable_faces,
@@ -16676,7 +16677,7 @@ impl Application for Cagents {
             terminal_review_card: None,
             terminal_review_revision: 0,
             terminal_review_identity: None,
-            terminal_review_input: cagents_ui_kit::terminal::ReviewInputBarrier::default(),
+            terminal_review_input: cagents_ui_terminal::ReviewInputBarrier::default(),
             terminal_context: None,
             terminal_paste: None,
             card_chrome: HashMap::new(),

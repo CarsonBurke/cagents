@@ -41,8 +41,9 @@ use cosmic::{
 use cagents::terminal::{
     CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton,
     MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot, SearchMatch,
-    TerminalKey, TerminalSendError, TerminalSize, TerminalSurface, Underline,
+    TerminalKey, TerminalSendError, TerminalSize, Underline,
 };
+use cagents_terminal_client::TerminalSurface;
 
 use cagents::{
     design::{SCROLLBAR_GUTTER, SCROLLBAR_MARGIN, SCROLLBAR_THUMB_WIDTH},

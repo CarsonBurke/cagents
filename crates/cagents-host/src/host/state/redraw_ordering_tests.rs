@@ -233,7 +233,7 @@ fn replay(delivery: &DeliveryQueue, id: TerminalId, mut snapshot_pending: bool) 
                 "a delta was pushed against a frame other than the one queued before it"
             );
         }
-        let Ok(resolved) = snapshot.apply(current) else {
+        let Ok(resolved) = cagents_terminal_client::apply_snapshot(snapshot, current) else {
             // Only a reply can get here: its base was replaced by a frame
             // pushed before it. The client asks for a full grid.
             assert!(reply);

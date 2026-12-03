@@ -44,6 +44,7 @@ url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
 
 [dev-dependencies]
+cagents-terminal-client = { path = "../cagents-terminal-client" }
 cagents-window-store = { path = "../cagents-window-store", features = ["host"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["host", "test-support"] }

@@ -2224,7 +2224,7 @@ impl Cagents {
                         .spacing(space::XS)
                         .into(),
                         iced::widget::text_editor(&state.content)
-                            .font(cagents_ui_kit::terminal::monospace_font(
+                            .font(cagents_ui_terminal::monospace_font(
                                 self.settings.editor_font_family(),
                             ))
                             .size(self.settings.editor_font_size())

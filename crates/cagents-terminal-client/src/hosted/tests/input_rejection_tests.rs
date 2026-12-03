@@ -1,7 +1,7 @@
 //! Real Unix framing at the hosted adapter boundary; no daemon/provider starts.
 use super::*;
-use crate::terminal::ipc::WireTerminalEvent;
-use crate::terminal::{KeyAction, KeyModifiers, MouseAction, MouseButton, TerminalKey};
+use cagents::terminal::ipc::WireTerminalEvent;
+use cagents::terminal::{KeyAction, KeyModifiers, MouseAction, MouseButton, TerminalKey};
 
 struct MockHost {
     _directory: tempfile::TempDir,
@@ -18,7 +18,7 @@ impl MockHost {
     fn begin(spawn: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("host.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
+        let listener = cagents::descriptor::bind(&socket).unwrap();
         let proof = proof("input-admission");
         let session = session();
         let wakes = Arc::new(AtomicUsize::new(0));
@@ -156,7 +156,7 @@ impl MockHost {
     }
     fn no_reconnect(&self) {
         assert!(
-            matches!(crate::descriptor::accept(&self.listener), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            matches!(cagents::descriptor::accept(&self.listener), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
     }
     fn reconnect(&self) -> UnixStream {

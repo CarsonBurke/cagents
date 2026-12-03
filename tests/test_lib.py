@@ -212,6 +212,8 @@ class TestLib(unittest.TestCase):
         (self.root / "crates/cagents-terminal-host").mkdir(parents=True)
         (self.root / "crates/cagents-window-store").mkdir(parents=True)
         (self.root / "crates/cagents-cli").mkdir(parents=True)
+        (self.root / "crates/cagents-terminal-client").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-terminal").mkdir(parents=True)
         self.lock = self.root / "slot.lock"
         self.env = {
             "PATH": str(self.root / "bin") + ":/usr/bin:/bin",
@@ -342,6 +344,7 @@ class TestLib(unittest.TestCase):
         for lane, profile in (("cli", None), ("shared-cli", None), ("host", "dev-runtime"), ("chat-host", None), ("terminal-host", None), ("shared-host", None),
                               ("storage-host", None), ("storage-ui", None),
                               ("shared-ui", "test"), ("ui", None), ("ui-accounts", None), ("ui-composer", None), ("ui-kit", None), ("ui-settings", None), ("ui-transcript", None),
+                              ("terminal-client", None), ("terminal-client-ui", None), ("ui-terminal", None),
                               ("browser", None)):
             with self.subTest(lane=lane):
                 self.clear()
@@ -350,6 +353,7 @@ class TestLib(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 events = self.events()
                 package = {"cli": "cagents-cli", "host": "cagents-host", "chat-host": "cagents-chat-host", "terminal-host": "cagents-terminal-host", "ui": "cagents-ui", "ui-accounts": "cagents-ui-accounts", "ui-composer": "cagents-ui-composer", "ui-kit": "cagents-ui-kit",
+                           "terminal-client": "cagents-terminal-client", "terminal-client-ui": "cagents-terminal-client", "ui-terminal": "cagents-ui-terminal",
                            "storage-host": "cagents-window-store", "storage-ui": "cagents-window-store",
                            "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript", "browser": "cagents-ui"}.get(lane, "cagents")
                 options = ["--locked", "--no-default-features", "--manifest-path",
@@ -358,6 +362,7 @@ class TestLib(unittest.TestCase):
                             "ui-transcript": ["--features", "default,test-support"],
                             "shared-host": ["--features", "host"],
                             "shared-ui": ["--features", "ui"],
+                            "terminal-client-ui": ["--features", "ui"],
                             "storage-host": ["--features", "host"],
                             "storage-ui": ["--features", "ui"],
                             "browser": ["--features", "browser-protocol-fixture"]}.get(lane, [])
@@ -609,24 +614,24 @@ class TestLib(unittest.TestCase):
         self.configure()
         # Built only under cfg(test), an item only tests use looks used; main's
         # build check, of every target, says otherwise.
-        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-cli"],
+        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-cli", "--package", "cagents-terminal-client"],
                  "host": ["--locked", "--no-default-features", "--package", "cagents",
                           "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt",
                           "--features", "cagents/host"],
                  "shared-ui": ["--locked", "--no-default-features", "--package", "cagents",
-                               "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit",
+                               "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-ui-terminal",
                                "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--features", "cagents/ui"]}
-        lanes["shared-cli"] = lanes["cli"]
+        lanes["shared-cli"] = lanes["terminal-client"] = lanes["cli"]
         lanes["shared-host"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
         lanes["storage-host"] = lanes["host"]
-        lanes["ui"] = lanes["ui-kit"] = lanes["shared-ui"]
+        lanes["ui"] = lanes["ui-kit"] = lanes["terminal-client-ui"] = lanes["ui-terminal"] = lanes["shared-ui"]
         lanes["storage-ui"] = lanes["shared-ui"]
         lanes["ui-accounts"] = ["--locked", "--no-default-features", "--package", "cagents-ui-accounts"]
         lanes["ui-composer"] = ["--locked", "--no-default-features", "--package", "cagents-ui-composer"]
         lanes["ui-settings"] = ["--locked", "--no-default-features", "--package", "cagents-ui-settings"]
         lanes["ui-transcript"] = ["--locked", "--no-default-features", "--package", "cagents-ui-transcript"]
         lanes["browser"] = ["--locked", "--no-default-features", "--package", "cagents-ui",
-                            "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace", "--features",
+                            "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace", "--features",
                             "cagents-ui/browser-protocol-fixture"]
         for lane, selection in lanes.items():
             with self.subTest(lane=lane):

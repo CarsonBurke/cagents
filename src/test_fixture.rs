@@ -2,6 +2,8 @@
 //! checkout or provider configuration. This module never changes the process
 //! environment or repairs an unsafe temporary directory.
 pub(crate) mod isolated_case;
+#[doc(hidden)]
+pub mod terminal;
 
 use std::{
     ffi::{CStr, OsStr},

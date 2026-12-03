@@ -4,10 +4,10 @@ use std::{
 };
 
 use super::*;
-use crate::{
+use crate::mobile_bridge::{Lines, Outgoing, write_lines};
+use cagents::{
     agent::ActivityState,
     agent_execution::{Lineage, Operation, Reply, directory},
-    mobile::{Lines, Outgoing, write_lines},
     model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe},
     terminal::{
         CellSnapshot, CellStyle, CellText, RowSnapshot,
@@ -159,7 +159,7 @@ fn proof() -> HostSessionProof {
 }
 
 fn accept_directory_lookup(listener: &UnixListener, proof: &HostSessionProof) -> (FakeDaemon, u64) {
-    let (stream, _) = crate::descriptor::accept(listener).unwrap();
+    let (stream, _) = cagents::descriptor::accept(listener).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let mut daemon = FakeDaemon {
         stream,
@@ -229,7 +229,7 @@ fn listed_terminal(session: TerminalId) -> ServerResponse {
 fn unwatch_cancels_a_stalled_terminal_directory_lookup() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
-    let listener = crate::descriptor::bind(&socket).unwrap();
+    let listener = cagents::descriptor::bind(&socket).unwrap();
     let proof = proof();
     let (outbox, lines) = Outbox::new();
     let watch = Watch::start(1, TerminalId::new(), socket, proof.clone(), outbox).unwrap();
@@ -257,7 +257,7 @@ fn unwatch_cancels_a_stalled_terminal_directory_lookup() {
 fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
-    let listener = crate::descriptor::bind(&socket).unwrap();
+    let listener = cagents::descriptor::bind(&socket).unwrap();
     let session = TerminalId::new();
     let proof = proof();
     let (outbox, lines) = Outbox::new();
@@ -269,7 +269,7 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
             .unwrap()
             .is_none()
     );
-    let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+    let (stream, _) = cagents::descriptor::accept(&listener).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let mut daemon = FakeDaemon { stream, proof };
     let connect = daemon.receive();
@@ -287,7 +287,7 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
     );
     terminal.attached = true;
     terminal.event_sequence = 2;
-    terminal.agent_activity = Some(crate::agent::Activity {
+    terminal.agent_activity = Some(cagents::agent::Activity {
         provider: Provider::Claude,
         state: ActivityState::Working,
     });
@@ -312,7 +312,7 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
         (1, None),
         (
             2,
-            Some(crate::agent::Activity {
+            Some(cagents::agent::Activity {
                 provider: Provider::Codex,
                 state: ActivityState::Idle,
             }),
@@ -384,7 +384,7 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
             terminal_id: session,
             sequence: 3,
             event: WireTerminalEvent::AgentActivityChanged {
-                activity: Some(crate::agent::Activity {
+                activity: Some(cagents::agent::Activity {
                     provider: Provider::Claude,
                     state: ActivityState::Approval,
                 }),

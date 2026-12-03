@@ -47,7 +47,8 @@ impl ControlClient {
     }
 
     /// Make the socket available for cancellation before the handshake.
-    pub(crate) fn connect_observing_socket(
+    #[doc(hidden)]
+    pub fn connect_observing_socket(
         socket_path: &Path,
         connected: impl FnOnce(&UnixStream) -> io::Result<()>,
     ) -> Result<Self, ControlError> {

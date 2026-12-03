@@ -1370,15 +1370,20 @@ dependencies = [
 name = "cagents-cli"
 version = "0.2.7"
 dependencies = [
+ "base64 0.22.1",
  "cagents",
+ "cagents-mobile-api",
+ "cagents-terminal-client",
  "clap",
  "clap_complete",
  "crossbeam-channel",
  "imara-diff",
  "libc",
+ "png 0.18.1",
  "postcard",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tracing",
  "unicode-properties",
@@ -1444,6 +1449,7 @@ dependencies = [
  "cagents-fixture-workspace",
  "cagents-git-watch",
  "cagents-source-control",
+ "cagents-terminal-client",
  "cagents-terminal-host",
  "cagents-window-store",
  "clap",
@@ -1510,12 +1516,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-terminal-client"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "cagents",
+ "crossbeam-channel",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "cagents-terminal-host"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
  "cagents",
+ "cagents-terminal-client",
  "cagents-window-store",
  "crossbeam-channel",
  "directories",
@@ -1550,10 +1570,12 @@ dependencies = [
  "cagents-fixture-workspace",
  "cagents-git-watch",
  "cagents-source-control",
+ "cagents-terminal-client",
  "cagents-ui-accounts",
  "cagents-ui-composer",
  "cagents-ui-kit",
  "cagents-ui-settings",
+ "cagents-ui-terminal",
  "cagents-ui-transcript",
  "cagents-window-store",
  "cookie 0.18.2",
@@ -1684,6 +1706,23 @@ dependencies = [
  "libcosmic",
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "cagents-ui-terminal"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-terminal-client",
+ "crossbeam-channel",
+ "iced_accessibility",
+ "libcosmic",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
 ]
 
 [[package]]

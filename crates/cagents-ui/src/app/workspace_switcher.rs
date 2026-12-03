@@ -1195,7 +1195,7 @@ impl Cagents {
             // The screen's own background reaches the edges; its text keeps
             // the same inset as a conversation's.
             Some(CardRuntime::Terminal(handle)) => widget::container(
-                cagents_ui_kit::terminal::SnapshotPreview::new(handle)
+                cagents_ui_terminal::SnapshotPreview::new(handle)
                     .font_size(TERMINAL_PREVIEW_FONT)
                     .font_family(&self.settings.terminal_font_family)
                     .scale_factor(effective_surface_scale(

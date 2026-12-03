@@ -1,12 +1,19 @@
 #[cfg(feature = "host")]
 pub mod holder;
-mod hosted;
 pub mod ipc;
+
+/// Shared connection deadlines and handshake checks for terminal clients.
+#[doc(hidden)]
+pub mod client_session {
+    pub use super::ipc::client_session::{
+        DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
+        validate_handshake,
+    };
+}
 mod search;
 mod snapshot;
 pub use search::SearchMatch;
-#[cfg(feature = "ui")]
-mod surface;
+mod startup;
 mod theme;
 mod types;
 pub use theme::{TerminalPalette, TerminalTheme, ThemeColor};
@@ -26,19 +33,15 @@ pub const TRANSCRIPT_TRUNCATED_MARKER: &[u8] =
 pub const SPAWN_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub use ipc::TerminalSpawnOptions;
 
-#[cfg(all(any(test, feature = "test-support"), feature = "host"))]
-pub use hosted::RetainedPresentationFixture;
-pub use hosted::{
-    HostedTerminalHandle, HostedTerminalStartError, ReadyDaemon, connect_ready_daemon,
-    connect_ready_daemon_for, ensure_daemon_ready, ensure_daemon_ready_for,
-};
-pub use hosted::{connect_ready_daemon_for_explicit_action, existing_daemon_socket_path};
 pub use snapshot::{
     CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, HyperlinkSpan, RenderSnapshot,
     Rgb, RowSnapshot, ScrollSnapshot, Underline,
 };
-#[cfg(feature = "ui")]
-pub use surface::TerminalSurface;
+pub use startup::{
+    HostedTerminalStartError, ReadyDaemon, connect_ready_daemon, connect_ready_daemon_for,
+    ensure_daemon_ready, ensure_daemon_ready_for,
+};
+pub use startup::{connect_ready_daemon_for_explicit_action, existing_daemon_socket_path};
 pub use types::{
     KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton, MouseInput, PasteOrigin,
     TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalWake,

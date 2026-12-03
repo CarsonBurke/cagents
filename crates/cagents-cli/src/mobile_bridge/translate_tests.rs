@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::{
+use cagents::{
     agent_execution::{Lineage, Origin},
     model::{AgentId, TerminalId},
 };
