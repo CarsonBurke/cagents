@@ -19183,7 +19183,9 @@ impl Cagents {
             _ => None,
         };
         let sending = match &message {
-            Message::ChatUi(chat_ui::Action::Submit(target, _)) => Some(*target),
+            Message::ChatUi(
+                chat_ui::Action::Submit(target, _) | chat_ui::Action::SubmitControl(target, _),
+            ) => Some(*target),
             _ => None,
         };
         // A popup's surface closing is a completion too: held, the popup

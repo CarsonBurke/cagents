@@ -1823,7 +1823,10 @@ fn store(peer: &mut Peer, kind: CardKind) {
 fn kept(peer: &Peer, text: &str) {
     let runtime = draft_runtime(&peer.app, peer.card);
     assert_eq!(runtime.composer.text().trim_end(), text);
-    assert!(runtime.error.is_some(), "a Send that does nothing says why");
+    assert!(
+        runtime.composer_note.is_some(),
+        "a Send that does nothing says why"
+    );
     assert!(!peer.app.chat_start_pending(peer.card));
 }
 
@@ -1875,6 +1878,10 @@ fn sending_a_draft_another_window_started_attaches_it_with_its_message() {
         peer.app.chat_ui.drafts.get(&peer.card).map(String::as_str),
         Some("first prompt")
     );
+    assert!(
+        peer.app.status.is_some(),
+        "the composer that held the reason is gone"
+    );
 }
 
 #[test]
@@ -1923,8 +1930,8 @@ fn sending_a_draft_started_out_of_view_does_not_offer_another_send() {
     drop(send(&mut peer));
 
     kept(&peer, "first prompt");
-    let error = draft_runtime(&peer.app, peer.card).error.as_deref();
-    assert_eq!(error, Some(ALREADY_STARTED));
+    let note = draft_runtime(&peer.app, peer.card).composer_note.as_deref();
+    assert_eq!(note, Some(ALREADY_STARTED));
 }
 
 /// Sends the draft `peer` shows as its Send control does, through the window.
@@ -1932,7 +1939,7 @@ fn send_through_window(peer: &mut Peer) {
     let target = draft_runtime(&peer.app, peer.card).target;
     drop(cosmic::Application::update(
         &mut peer.app,
-        Message::ChatUi(Action::Submit(target, PromptMode::Send)),
+        Message::ChatUi(Action::SubmitControl(target, PromptMode::Send)),
     ));
 }
 
@@ -1982,5 +1989,35 @@ fn a_rename_left_open_does_not_swallow_a_send() {
         peer.app.chrome_ui.is_open(),
         "the rename keeps what it holds"
     );
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn a_send_past_a_menu_reaches_the_start() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let _ = peer
+        .app
+        .open_chrome_popup(crate::app::chrome_ui::Popup::Device);
+
+    send_through_window(&mut peer);
+
+    assert!(!peer.app.chrome_ui.is_open());
+    assert!(
+        peer.app.chat_start_pending(peer.card)
+            || draft_runtime(&peer.app, peer.card).error.is_some(),
+        "the Send reaches storage, which answers it"
+    );
+}
+
+#[test]
+fn a_send_under_a_dialog_says_so() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    peer.app.settings_reset_confirm = true;
+    assert!(peer.app.modal_is_open());
+
+    send_through_window(&mut peer);
+
     kept(&peer, "first prompt");
 }

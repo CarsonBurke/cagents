@@ -14199,9 +14199,29 @@ impl Cagents {
     /// does nothing looks like a broken composer.
     pub(super) fn decline_send(&mut self, target: Target, reason: &str) -> Task<Message> {
         if let Some(runtime) = self.chat_card_runtime_mut(target) {
-            runtime.error = Some(reason.into());
+            runtime.composer_note = Some(reason.into());
         }
         Task::none()
+    }
+
+    /// The conversation draft `target`'s card holds, when its composer was
+    /// left on another.
+    fn replaced_draft(&self, target: Target) -> Option<chat::Session> {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
+            return None;
+        };
+        if runtime.target != target
+            || !runtime.is_draft()
+            || !runtime.choosing()
+            || self.chat_start_pending(target.card)
+            || self.pane_transfer_pending(target.card)
+        {
+            return None;
+        }
+        match self.card_state(target.card).map(|state| &state.kind) {
+            Some(CardKind::Chat(stored)) if stored != &runtime.session => Some(stored.clone()),
+            _ => None,
+        }
     }
 
     /// Brings draft `target` onto `stored`, the conversation its card holds,
@@ -14214,7 +14234,14 @@ impl Cagents {
             let declined = self.decline_send(target, ALREADY_STARTED);
             // Nothing is attached until the shared view holds the started
             // conversation too, so the notice mustn't promise another Send.
-            return Task::batch([declined, self.attach_draft_started_elsewhere(card, &stored)]);
+            let attached = self.attach_draft_started_elsewhere(card, &stored);
+            // Attaching replaces the composer the notice was beside.
+            if !self.chat_is_draft(card) {
+                self.status = Some(TransientNotice::warning(
+                    "Another window already started this conversation. Your message is kept in its composer and was not sent.",
+                ));
+            }
+            return Task::batch([declined, attached]);
         }
         let declined = self.decline_send(target, REPLACED_DRAFT);
         let same_draft = matches!(
@@ -14223,9 +14250,9 @@ impl Cagents {
         );
         if same_draft {
             let adopted = self.adopt_shared_draft_session(card, &stored);
-            // Adopting another home clears the notice with the launch's own.
+            // Adopting another home clears the note with the launch's own.
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
-                runtime.error = Some(REPLACED_DRAFT.into());
+                runtime.composer_note = Some(REPLACED_DRAFT.into());
             }
             return Task::batch([declined, adopted]);
         }
@@ -14233,14 +14260,17 @@ impl Cagents {
         self.cards.remove(&card);
         let opened = self.open_chat_draft(card, stored);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
-            runtime.error = Some(REPLACED_DRAFT.into());
+            runtime.composer_note = Some(REPLACED_DRAFT.into());
         }
-        Task::batch([
-            declined,
-            opened,
+        // A Send that waited for dictation must not take the keyboard from
+        // wherever the reader has gone since.
+        let focus = if self.workspace.focused() == Some(card) {
             iced::widget::operation::focus(card_control_id(card, "chat-composer"))
-                .map(cosmic::Action::App),
-        ])
+                .map(cosmic::Action::App)
+        } else {
+            Task::none()
+        };
+        Task::batch([declined, opened, focus])
     }
 
     /// What a draft says when its first save failed: why, in terms of what
@@ -18287,11 +18317,28 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                // Routing an account writes the composer's conversation over
+                // the card's, so one the card has left is caught up first.
+                if let Some(stored) = self.replaced_draft(target) {
+                    return self.resume_replaced_draft(target, stored);
+                }
                 if let Some((account, generation, revision)) =
                     self.automatic_chat_account(target, mode)
                 {
                     if generation.is_none() {
+                        let home = |app: &Self| match app.cards.get(&target.card) {
+                            Some(CardRuntime::Chat(runtime)) => {
+                                chat_account_home(&runtime.session).map(str::to_owned)
+                            }
+                            _ => None,
+                        };
+                        let before = home(self);
                         let task = self.choose_chat_account(target, account.id());
+                        // An account that could not be taken says why; sending
+                        // again would only choose it again.
+                        if home(self) == before {
+                            return task;
+                        }
                         if let Some(runtime) = self.chat_runtime_mut(target) {
                             runtime
                                 .session
