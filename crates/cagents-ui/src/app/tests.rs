@@ -14404,6 +14404,113 @@ fn four_terminals() -> (Cagents, Vec<CardId>) {
     (app, ids)
 }
 
+/// Settings, Accounts and the other application pages close as any pane
+/// does, by the close shortcut, the tab's Close or the tab menu's Close
+/// pane, and the keyboard goes back to the pane they were opened from rather
+/// than to whatever pane follows them in the strip (#5551).
+#[test]
+fn an_application_page_closes_back_to_the_pane_it_was_opened_from() {
+    let pages = [
+        CardKind::Settings,
+        CardKind::Accounts,
+        CardKind::Automations,
+        CardKind::Work,
+    ];
+    for kind in pages {
+        for by_keyboard in [true, false] {
+            let (mut app, ids) = four_terminals();
+            drop(app.update(Message::FocusCard(ids[1])));
+            drop(app.open_utility_card(kind.clone()));
+            let page = app.utility_card(&kind).unwrap();
+            assert_eq!(app.workspace.focused(), Some(page));
+            assert_eq!(
+                app.workspace.order().collect::<Vec<_>>(),
+                [ids[0], ids[1], page, ids[2], ids[3]],
+                "{kind:?} opens beside the pane it was opened from"
+            );
+            drop(app.update(if by_keyboard {
+                Message::RunCommand(workspace_widget::GlobalShortcut::CloseFocusedCard)
+            } else {
+                Message::CloseCard(page)
+            }));
+            assert_eq!(
+                app.workspace
+                    .pending_close()
+                    .map(|pending| pending.unmounting),
+                Some(page),
+                "{kind:?} starts closing"
+            );
+            drop(app.update(Message::CommitClose(page)));
+            assert!(!app.card_state(page).unwrap().existence.is_open());
+            assert_eq!(app.workspace.order().collect::<Vec<_>>(), ids);
+            assert_eq!(
+                app.workspace.focused(),
+                Some(ids[1]),
+                "closing {kind:?} returns to where it was opened"
+            );
+        }
+    }
+}
+
+/// A page the user left and came back to from another pane closes back to
+/// that pane, the one they were on before they came to it, even when it is
+/// along the strip out of view. Once that pane is gone the page closes to its
+/// neighbour as any pane does.
+#[test]
+fn an_application_page_closes_back_to_where_the_user_last_came_from() {
+    let (mut app, ids) = four_terminals();
+    drop(app.update(Message::FocusCard(ids[0])));
+    drop(app.open_utility_card(CardKind::Settings));
+    let page = app.utility_card(&CardKind::Settings).unwrap();
+    drop(app.update(Message::FocusCard(ids[3])));
+    drop(app.open_utility_card(CardKind::Settings));
+    assert_eq!(app.utility_card(&CardKind::Settings), Some(page));
+    // Asked for again while it has the keyboard, it keeps where it came from.
+    drop(app.open_utility_card(CardKind::Settings));
+    drop(app.update(Message::RunCommand(
+        workspace_widget::GlobalShortcut::CloseFocusedCard,
+    )));
+    drop(app.update(Message::CommitClose(page)));
+    assert!(!app.card_state(page).unwrap().existence.is_open());
+    assert_eq!(app.workspace.focused(), Some(ids[3]));
+
+    // From a pane that has since closed.
+    drop(app.update(Message::FocusCard(ids[0])));
+    drop(app.open_utility_card(CardKind::Accounts));
+    let page = app.utility_card(&CardKind::Accounts).unwrap();
+    drop(app.update(Message::CloseCard(ids[0])));
+    drop(app.update(Message::CommitClose(ids[0])));
+    drop(app.update(Message::FocusCard(page)));
+    let order: Vec<_> = app.workspace.order().collect();
+    let at = order.iter().position(|card| *card == page).unwrap();
+    let neighbour = order
+        .get(at + 1)
+        .or(at.checked_sub(1).map(|left| &order[left]));
+    drop(app.update(Message::CloseCard(page)));
+    drop(app.update(Message::CommitClose(page)));
+    assert_eq!(app.workspace.focused(), neighbour.copied());
+}
+
+/// With focus following the mouse, the pointer crosses other panes on its
+/// way to open a page. Closing the page goes back to the pane the user was
+/// working in, not one the pointer passed over.
+#[test]
+fn an_application_page_closes_back_past_panes_the_pointer_crossed() {
+    let (mut app, ids) = four_terminals();
+    app.settings.focus_follows_mouse = true;
+    drop(app.update(Message::FocusCard(ids[1])));
+    viewport(&mut app, WorkspaceViewportEvent::PointerEntered(ids[0]));
+    assert_eq!(app.workspace.focused(), Some(ids[0]));
+    drop(app.open_utility_card(CardKind::Accounts));
+    let page = app.utility_card(&CardKind::Accounts).unwrap();
+    assert_eq!(app.workspace.focused(), Some(page));
+    drop(app.update(Message::RunCommand(
+        workspace_widget::GlobalShortcut::CloseFocusedCard,
+    )));
+    drop(app.update(Message::CommitClose(page)));
+    assert_eq!(app.workspace.focused(), Some(ids[1]));
+}
+
 fn viewport(app: &mut Cagents, event: WorkspaceViewportEvent) {
     drop(app.update(Message::Viewport {
         generation: app.workspace_view_generation,
