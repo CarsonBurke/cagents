@@ -384,6 +384,13 @@ pub struct ModelEdge {
     pub effects: crate::workspace_model::delta::EditEffects,
 }
 
+pub struct WorkspaceObservation {
+    pub model: WorkspaceModel,
+    pub closed: Vec<crate::model::CardId>,
+    /// Present for a read-only snapshot, even if there are no labels.
+    pub reopening_labels: Option<Vec<(crate::model::AgentId, String)>>,
+}
+
 /// The old provider's independently verified queue and the successor result.
 pub type PreparedChatResume = (
     Option<crate::chat::ExitedQueue>,
@@ -833,6 +840,48 @@ impl ControlClient {
         match self.request_strict(ClientRequest::WatchWorkspaceModel)? {
             ServerResponse::WorkspaceSnapshot { model, closed } => Ok((model, closed)),
             response => Err(unexpected_response("a workspace snapshot", &response)),
+        }
+    }
+
+    /// An ordinary watch keeps the writable baseline available on older daemons.
+    /// After a refusal, ask whether the same connection can observe reopening.
+    /// Only a daemon that confirms the opt-in accepts the second watch as read-only.
+    pub fn watch_workspace_with_reopening(&mut self) -> Result<WorkspaceObservation, ControlError> {
+        match self.watch_workspace_state() {
+            Ok((model, closed)) => Ok(WorkspaceObservation {
+                model,
+                closed,
+                reopening_labels: None,
+            }),
+            Err(
+                error @ ControlError::Remote {
+                    code: ProtocolErrorCode::Internal,
+                    ..
+                },
+            ) => {
+                if !matches!(&error, ControlError::Remote { message, .. }
+                    if message == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE)
+                    || !matches!(self.workspace_registry_identity(), Err(ControlError::Remote {
+                        code: ProtocolErrorCode::StoreBusy, message, retryable: true,
+                    }) if message == crate::workspace_model::REOPENING_WATCH_AVAILABLE)
+                {
+                    return Err(error);
+                }
+                let (model, closed) = self.watch_workspace_state()?;
+                let (identity, labels) = self.read_agent_labels()?;
+                if identity != model.identity {
+                    return Err(ControlError::UnexpectedResponse {
+                        expected: "agent labels for the observed workspace",
+                        actual: "agent labels for a different workspace",
+                    });
+                }
+                Ok(WorkspaceObservation {
+                    model,
+                    closed,
+                    reopening_labels: Some(labels),
+                })
+            }
+            Err(error) => Err(error),
         }
     }
 

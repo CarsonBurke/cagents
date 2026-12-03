@@ -8,7 +8,7 @@ use crate::{
     model::{CardId, CardKind, HostSessionProof, TerminalId, TerminalSession},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
     workspace_model::{
-        ModelEdit, WorkspaceModel,
+        ModelEdit, WORKSPACE_WRITER_UNAVAILABLE, WorkspaceModel,
         views::{Change, Pane, Scope},
     },
 };
@@ -114,21 +114,29 @@ pub(super) fn subscriber_snapshot(
             && state.workspace_reopening
             && state.workspace_registry.is_none()
         {
-            let new = state.subscribe_reopening_model(watcher);
+            if !state.subscribe_reopening_model(watcher) {
+                return Err(unavailable(WORKSPACE_WRITER_UNAVAILABLE));
+            }
             drop(state);
             let result =
                 Registry::read_reopening_workspace(Registry::subscriber_snapshot_in_snapshot);
-            if new && result.is_err() {
+            if result.is_err() {
                 host.lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .forget_reopening_model(watcher);
             }
             return result.map_err(unavailable);
         }
+        #[cfg(target_os = "linux")]
+        if watcher.is_some_and(|id| state.reopening_model_accepted(id)) {
+            // This connection has opted into the read-only snapshot. If the
+            // writer has returned, its next subscription belongs on a fresh connection.
+            return Err(unavailable(WORKSPACE_WRITER_UNAVAILABLE));
+        }
         let writer = state
             .workspace_registry
             .clone()
-            .ok_or_else(|| unavailable("The workspace model writer is unavailable"))?;
+            .ok_or_else(|| unavailable(WORKSPACE_WRITER_UNAVAILABLE))?;
         if let Some(watcher) = watcher {
             state.subscribe_model(watcher);
         }
@@ -143,34 +151,46 @@ pub(super) fn subscriber_snapshot(
 
 pub(super) fn metadata(
     host: &SharedHost,
+    client: Option<ClientId>,
     query: crate::workspace_model::metadata::Query,
 ) -> Result<crate::workspace_model::metadata::Reply, ProtocolError> {
-    #[cfg(target_os = "linux")]
-    if matches!(query, crate::workspace_model::metadata::Query::Identity)
-        && super::workspace_reopening(host)
-    {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::StoreBusy,
-            "The replacement is reopening the shared workspace and its writers",
-            true,
-        ));
-    }
-    let writer = match writer(host) {
-        Ok(writer) => writer,
-        // Complete the observer's baseline without claiming that the registry
-        // identity query used by the update census has a writer behind it.
+    #[cfg(not(target_os = "linux"))]
+    let _ = client;
+    let writer = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(target_os = "linux")]
-        Err(_)
-            if matches!(query, crate::workspace_model::metadata::Query::AgentLabels)
-                && super::workspace_reopening(host) =>
         {
-            return Registry::read_reopening_workspace(|registry| {
-                registry.metadata_in_snapshot(query)
-            })
-            .map_err(unavailable);
+            let mut state = state;
+            if state.workspace_reopening {
+                use crate::workspace_model::metadata::Query;
+                if matches!(query, Query::Identity) {
+                    let message = if client.is_some_and(|id| state.accept_reopening_model(id)) {
+                        crate::workspace_model::REOPENING_WATCH_AVAILABLE
+                    } else {
+                        "The replacement is reopening the shared workspace and its writers"
+                    };
+                    return Err(ProtocolError::new(
+                        ProtocolErrorCode::StoreBusy,
+                        message,
+                        true,
+                    ));
+                }
+                if matches!(query, Query::AgentLabels)
+                    && client.is_some_and(|id| state.observing_reopening_model(id))
+                {
+                    drop(state);
+                    return Registry::read_reopening_workspace(|registry| {
+                        registry.metadata_in_snapshot(query)
+                    })
+                    .map_err(unavailable);
+                }
+            }
+            state.workspace_registry.clone()
         }
-        Err(error) => return Err(error),
-    };
+        #[cfg(not(target_os = "linux"))]
+        state.workspace_registry.clone()
+    }
+    .ok_or_else(|| unavailable(WORKSPACE_WRITER_UNAVAILABLE))?;
     let registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     registry.metadata(query).map_err(unavailable)
 }
