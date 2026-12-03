@@ -131,7 +131,11 @@ both use the same fixture data and selected providers.
                   by a key, such as Alt held across a Tab, run the hold in the
                   background: `nested wtype -M alt -k Tab -s 9000 -m alt &`.
                   A shot takes several seconds, so hold well past the shots
-                  meant to land within it.
+                  meant to land within it. wtype brings its own keymap, in
+                  which its first key has Escape's keycode; right after a
+                  launch the app may read it with its old keymap, so a
+                  focused terminal gets Alt+Escape and types ^[^[. A chord
+                  that needn't stay held is safer as `drive key alt+Tab`.
   notification wait [--timeout SECONDS]
                   Wait for the next desktop notification no earlier wait
                   printed, up to SECONDS (default 30, at most 600), and print
