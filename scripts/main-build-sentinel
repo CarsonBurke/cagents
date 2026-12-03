@@ -122,6 +122,9 @@ TEST_TITLE = "Main test sentinel: test failure"
 # Lanes whose UI fixtures still interfere with each other at higher
 # parallelism (#2058); the others take a test thread per CPU.
 TEST_THREADS = {"ui": "2", "browser": "2"}
+# Leave time for check-only ticks and other builds between automatic full
+# passes. A release can still demand the tests for its exact commit.
+TEST_PASS_COOLDOWN = 60 * 60
 # Cargo exits 101 when a test fails or the code does not compile. Any other
 # status, such as the disk guard's refusal or a kill, says nothing about the
 # commit, so it leaves no verdict and the lane is tested again.
@@ -809,12 +812,24 @@ def test_main(repository, directory, state):
     sha = state.get("checked")
     if state.get("tests_pending") or not sha or state.get("compiled") != sha:
         return
-    # A verdict removed by hand has the commit tested again.
-    if state.get("tested") == sha and read_verdict(directory, sha) is not None:
+    tested = state.get("tested")
+    verdict = read_verdict(directory, sha)
+    if tested == sha and verdict is not None:
         return
-    if time.time() < state.get("tests_retry_after", 0):
-        return
-    verdict = read_verdict(directory, sha) or test_commit(repository, directory, state, sha)
+    if verdict is None:
+        now = time.time()
+        if now < state.get("tests_retry_after", 0):
+            return
+        # Only a different, previously reported verdict can delay this pass.
+        # Deleting the last reported verdict requests a rerun of that tip.
+        if tested and tested != sha:
+            with contextlib.suppress(OSError, ValueError):
+                previous = read_verdict(directory, tested)
+                if isinstance(previous, dict) and previous.get("sha") == tested:
+                    finished = previous.get("finished")
+                    if type(finished) in (int, float) and now - TEST_PASS_COOLDOWN < finished <= now:
+                        return
+        verdict = test_commit(repository, directory, state, sha)
     if verdict.get("outside_code"):
         # Not the code's verdict; tested again after a pause.
         state["tests_retry_after"] = time.time() + 1800
