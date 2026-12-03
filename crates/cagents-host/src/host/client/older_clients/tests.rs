@@ -37,6 +37,32 @@ fn a_device_reply_after_the_older_protocol_is_refused() {
 }
 
 #[test]
+fn an_older_client_cannot_request_or_receive_provider_discovery() {
+    use crate::{
+        account::{Account, conversations::DeviceListing},
+        agent::Provider,
+        device_service::{Operation, Reply},
+    };
+    let client = older_client(CANDIDATE_LINE_PROTOCOL).unwrap();
+    let request = |operation| ClientRequest::DeviceOperation { operation };
+    assert!(client.admits_request(&request(Operation::AccountsRead)));
+    assert!(
+        !client.admits_request(&request(Operation::AccountConversations {
+            account: Account::system(Provider::Muse).id(),
+        }))
+    );
+    assert!(!client.admits_message(&ServerMessage::Response {
+        response: ServerResponse::DeviceOperation {
+            reply: Reply::AccountConversations(DeviceListing {
+                history_home: None,
+                conversations: Ok(None),
+                truncated: false,
+            }),
+        },
+    }));
+}
+
+#[test]
 fn an_active_model_detail_is_withheld_from_the_candidate_cli() {
     let model = crate::chat::ActiveModel {
         id: "claude-opus-5-5".into(),

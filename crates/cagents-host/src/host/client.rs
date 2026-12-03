@@ -1583,6 +1583,48 @@ fn process_wire_request(
             false,
         ));
     }
+    if let ClientRequest::DeviceOperation {
+        operation: crate::device_service::Operation::AccountConversations { account },
+    } = &request
+    {
+        use crate::device_service::{Reply, provider_conversations};
+        let resolve = || {
+            let _shared = gate.shared();
+            ensure_request_open(host, &request)?;
+            ensure_startup_recovery_request(host, &request)?;
+            super::agent_execution::terminals::admit(host, client_id, &request)?;
+            let selected = provider_conversations::resolve(account).map_err(lifecycle_refusal)?;
+            super::account_lifecycle::ensure_paths(host, selected.resolved_home())?;
+            Ok::<_, ProtocolError>(selected)
+        };
+        let selected = resolve()?;
+        if stream.is_some_and(|stream| request_abandoned(stream, true)) {
+            return Err(WireFailure::Abandoned);
+        }
+        // A provider can take seconds to list. Leave input, shutdown checks
+        // and other accounts' work free to proceed while it answers.
+        let listing = provider_conversations::list(&selected)
+            .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, false))?;
+        if stream.is_some_and(|stream| request_abandoned(stream, true)) {
+            return Err(WireFailure::Abandoned);
+        }
+        if resolve()? != selected {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::InvalidRequest,
+                "The selected account changed while its conversations were listed. Try again.",
+                true,
+            )
+            .into());
+        }
+        return Ok((
+            ServerResponse::DeviceOperation {
+                reply: Reply::AccountConversations(listing),
+            }
+            .into(),
+            Vec::new(),
+            false,
+        ));
+    }
     use crate::device_service::Operation::{AccountsRead, AccountsRefresh};
     if let ClientRequest::DeviceOperation {
         operation: operation @ (AccountsRead | AccountsRefresh),

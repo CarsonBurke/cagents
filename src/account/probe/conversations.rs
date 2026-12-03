@@ -17,6 +17,8 @@ use std::{
 
 use serde_json::{Value, json};
 
+pub use crate::account::conversations::{Listed, Unlisted};
+
 use super::{Session, command_with_path, find_executable};
 use crate::{account::Account, agent::Provider};
 
@@ -36,24 +38,18 @@ const MAX_TITLE_BYTES: usize = 4096;
 /// Session directories looked at when finding a Muse conversation's lock.
 const MUSE_ENTRY_LIMIT: usize = 100_000;
 
-/// One conversation as the agent lists it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Listed {
-    pub id: String,
-    /// The directory the conversation works in.
-    pub directory: PathBuf,
-    pub title: Option<String>,
-    pub updated_at_unix_ms: Option<i64>,
-}
-
-/// Why an agent's conversations could not be listed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unlisted {
-    /// It needs its sign-in first.
-    SignedOut,
-    /// It failed, stopped or did not answer in time. What went wrong is
-    /// logged, not shown.
-    Failed,
+/// Where the selected account's ACP agent keeps its local history and locks.
+#[cfg(feature = "host")]
+pub fn history_home(account: &Account) -> Option<PathBuf> {
+    match account.provider {
+        Provider::Antigravity => account
+            .resolved_home()
+            .map(|home| home.join("antigravity-cli")),
+        // Muse stores history in the provider's XDG data directory, apart
+        // from its credentials in the XDG configuration directory.
+        Provider::Muse => super::muse::data_home(&|name| std::env::var(name).ok()),
+        Provider::Claude | Provider::Codex | Provider::Omp => None,
+    }
 }
 
 /// Every conversation `account`'s agent lists, newest first. `Ok(None)` when
@@ -83,6 +79,7 @@ pub async fn list(
         )),
         None => program,
     };
+    let mut session = None;
     let listed = tokio::time::timeout(TIMEOUT, async {
         let mut command = if provider == Provider::Antigravity {
             if !account.is_system() {
@@ -90,19 +87,25 @@ pub async fn list(
                     .await
                     .map_err(Asked::Failed)?;
             }
-            super::antigravity_command(account, &program, search_path).map_err(Asked::Failed)?
+            let mut command = super::antigravity_command(account, &program, search_path)
+                .map_err(Asked::Failed)?;
+            command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+            command
         } else {
-            command_with_path(account, &program, search_path)
+            let mut command = command_with_path(account, &program, search_path);
+            command.env("MUSE_NO_AUTO_UPDATE", "1");
+            command
         };
         command.args(arguments);
-        let mut session = Session::spawn(command).await.map_err(Asked::Failed)?;
-        let listed = ask(&mut session).await;
-        // The answer is in; the agent's exit is not waited on for it.
-        tokio::spawn(session.close());
-        listed
+        ask(session.insert(Session::spawn(command).await?)).await
     })
     .await
     .unwrap_or_else(|_| Err(Asked::Failed("it did not answer in time".into())));
+    if let Some(session) = session {
+        // Reap the probe even if the caller drops its runtime after listing
+        // or the probe does not answer before the deadline.
+        session.close().await;
+    }
     listed.map_err(|asked| match asked {
         Asked::SignedOut => Unlisted::SignedOut,
         Asked::Failed(error) => {

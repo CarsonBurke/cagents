@@ -60,7 +60,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 266,
+    proven_at: 268,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -135,6 +135,9 @@ impl OlderClient {
             && !matches!(
                 request,
                 ClientRequest::Work(crate::work::Request::PinCard { .. })
+                    | ClientRequest::DeviceOperation {
+                        operation: crate::device_service::Operation::AccountConversations { .. },
+                    }
                     | ClientRequest::Agent {
                         operation: crate::agent_execution::Operation::Compact(_)
                             | crate::agent_execution::Operation::CompactTracked(_)
