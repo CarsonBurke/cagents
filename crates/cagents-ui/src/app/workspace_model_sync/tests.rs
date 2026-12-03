@@ -94,7 +94,7 @@ fn pane_reorder_retries_then_settles_without_blocking_the_next_edit() {
         let mut model = registry(vec![shared(channel, &repository, "Work", 1)]);
         model.views.push(view.clone());
         let durable = Arc::make_mut(&mut app.durable);
-        durable.cards.push(second.into());
+        durable.cards.push(second);
         durable.channels.push(local_channel);
         durable.active_channel = Some(channel);
         durable.workspace_model_identity = Some(model.identity);
