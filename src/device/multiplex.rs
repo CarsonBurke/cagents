@@ -1169,6 +1169,7 @@ fn unsupported(
         && exit.is_some_and(|exit| exit.code() == Some(2))
         && detail.text.lines().chain(detail.tail.lines()).any(|line| {
             let line = line.trim_start();
+            let line = line.strip_prefix("cagents: ").unwrap_or(line);
             line.starts_with("error: unexpected argument '--multiplex'")
                 || line.starts_with("error: unexpected argument '--no-start'")
         })
