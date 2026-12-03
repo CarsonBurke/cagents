@@ -52,7 +52,7 @@ LANES = {
     "ui-composer": ("cagents-ui-composer", ROOT / "crates/cagents-ui-composer/Cargo.toml", ()),
     # Match the full UI lane's test graph for the kit and transcript harnesses.
     "ui-kit": ("cagents-ui-kit", ROOT / "crates/cagents-ui-kit/Cargo.toml",
-               ("--features", "default,test-support,tokio/signal")),
+               ("--features", "default,test-support,tokio/signal,cagents-window-store/test-support")),
     "ui-settings": ("cagents-ui-settings", ROOT / "crates/cagents-ui-settings/Cargo.toml", ()),
     "ui-transcript": ("cagents-ui-transcript", ROOT / "crates/cagents-ui-transcript/Cargo.toml",
                       ("--features", "default,test-support")),
