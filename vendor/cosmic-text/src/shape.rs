@@ -947,6 +947,19 @@ struct PreviousWords {
 }
 
 impl PreviousWords {
+    fn take_before(&mut self, offset: usize, capacity_limit: usize) -> Option<ShapeWord> {
+        let next = self.words.peek()?;
+        if next.glyphs.capacity() > capacity_limit
+            || next
+                .glyphs
+                .first()
+                .is_some_and(|first| first.start >= offset)
+        {
+            return None;
+        }
+        self.words.next()
+    }
+
     fn take_matching(
         &mut self,
         new_len: usize,
@@ -954,13 +967,19 @@ impl PreviousWords {
         blank: bool,
         spare: &mut Vec<ShapeWord>,
     ) -> Option<ShapeWord> {
-        let original = self.unchanged.original_range(new_len, range)?;
-        while self.words.peek().is_some_and(|word| {
-            word.glyphs
-                .first()
-                .is_none_or(|first| first.start < original.start)
-        }) {
-            spare.extend(self.words.next());
+        let Some(original) = self.unchanged.original_range(new_len, range) else {
+            // Later ranges start after this word. A dirty word can borrow the
+            // next old buffer before the earliest possible later suffix match.
+            // Borrow one in source order and leave oversized buffers behind.
+            let unchanged = self.unchanged;
+            let consumed_suffix = range.end.saturating_sub(new_len - unchanged.suffix);
+            let next_suffix = unchanged.old_len - unchanged.suffix + consumed_suffix;
+            // Allow the small initial glyph Vec capacity for short ASCII words.
+            spare.extend(self.take_before(next_suffix, range.len().max(4)));
+            return None;
+        };
+        while let Some(word) = self.take_before(original.start, usize::MAX) {
+            spare.push(word);
         }
 
         let next = self.words.peek()?;
@@ -1300,7 +1319,11 @@ impl ShapeSpan {
             }
         }
 
-        // Cache buffer for future reuse.
+        // Keep the scratch list's capacity. The next span clears its contents
+        // before filling it, so old glyph storage need not survive this edit.
+        if previous.is_some() {
+            cached_words.clear();
+        }
         font_system.shape_buffer.words = cached_words;
     }
 }

@@ -4,10 +4,10 @@
 //! fallback order cannot change the word boundaries under test.
 use cosmic_text::{
     fontdb, Action, Attrs, AttrsList, Buffer, Cursor, Edit, Editor, Ellipsize,
-    EllipsizeHeightLimit, Family, FontSystem, Hinting, LayoutLine, Metrics, ShapeBuffer, ShapeLine,
-    Shaping, Wrap,
+    EllipsizeHeightLimit, Family, FontSystem, Hinting, LayoutLine, Metrics, Selection, ShapeBuffer,
+    ShapeLine, Shaping, Wrap,
 };
-use std::ops::Range;
+use std::{collections::HashSet, ops::Range};
 
 fn font_system() -> FontSystem {
     let mut db = fontdb::Database::new();
@@ -216,6 +216,126 @@ fn wrapped_editor_edits_match_reshaping_from_fresh_text() {
     editor.shape_as_needed(&mut fonts, false);
     replace_editor_text(&mut editor, &mut text, 4..6, "fi");
     assert_same_editor_layout(&mut fonts, &mut editor, &text, 660.0);
+}
+
+fn glyph_buffers(
+    editor: &mut Editor<'_>,
+    fonts: &mut FontSystem,
+    bytes: &Range<usize>,
+) -> HashSet<(usize, usize)> {
+    editor.with_buffer_mut(|buffer| {
+        buffer
+            .line_shape(fonts, 0)
+            .unwrap()
+            .spans
+            .iter()
+            .flat_map(|span| &span.words)
+            .filter(|word| {
+                word.glyphs
+                    .first()
+                    .is_some_and(|first| first.start >= bytes.start)
+                    && word.glyphs.last().is_some_and(|last| last.end <= bytes.end)
+            })
+            .map(|word| (word.glyphs.as_ptr() as usize, word.glyphs.capacity()))
+            .collect()
+    })
+}
+
+#[test]
+fn replacing_a_large_wrapped_selection_recycles_its_glyph_buffers() {
+    let mut fonts = font_system();
+    let text = json_draft(1_000);
+    let mut editor = wrapped_editor(&text);
+    let record_start = |record| text.match_indices(r#"{"id":"#).nth(record).unwrap().0;
+    let range = record_start(50)..record_start(950);
+    let previous_glyphs = glyph_buffers(&mut editor, &mut fonts, &range);
+    assert!(!previous_glyphs.is_empty());
+
+    let replacement = text[range.clone()].replace(r#""status":"ready""#, r#""status":"stale""#);
+    let start = Cursor::new(0, range.start);
+    let end = Cursor::new(0, range.end);
+    editor.set_cursor(end);
+    editor.set_selection(Selection::Normal(start));
+    editor.start_change();
+    editor.insert_string(&replacement, None);
+    let mut change = editor.finish_change().unwrap();
+
+    assert_eq!(editor.cursor(), end);
+    assert_eq!(editor.selection(), Selection::None);
+    let [deletion, insertion] = change.items.as_slice() else {
+        panic!("replacing the selection records a deletion and an insertion");
+    };
+    assert_eq!((deletion.start, deletion.end), (start, end));
+    assert_eq!((insertion.start, insertion.end), (start, end));
+    assert!(!deletion.insert && insertion.insert);
+    assert!(deletion.breaks.is_empty() && insertion.breaks.is_empty());
+    assert_eq!(deletion.text, text[range.clone()]);
+    assert_eq!(insertion.text, replacement);
+
+    let current_glyphs = glyph_buffers(&mut editor, &mut fonts, &range);
+    assert!(
+        current_glyphs == previous_glyphs,
+        "reshaping equal-size words keeps their glyph buffers and capacities"
+    );
+
+    let mut expected = text.clone();
+    expected.replace_range(range, &replacement);
+    assert_same_editor_layout(&mut fonts, &mut editor, &expected, 311.0);
+    change.reverse();
+    assert!(editor.apply_change(&change));
+    assert_same_editor_layout(&mut fonts, &mut editor, &text, 311.0);
+}
+
+#[test]
+fn editing_one_byte_recycles_the_oversized_word_it_changes() {
+    let mut fonts = font_system();
+    let word_len = 40_000;
+    let mut text = format!("{} other words", "a".repeat(word_len));
+    let mut editor = wrapped_editor(&text);
+    let bytes = 0..word_len;
+    let before = glyph_buffers(&mut editor, &mut fonts, &bytes);
+    assert_eq!(before.len(), 1, "the first word must be unbroken");
+
+    replace_editor_text(&mut editor, &mut text, 10_000..10_001, "b");
+    assert!(
+        glyph_buffers(&mut editor, &mut fonts, &bytes) == before,
+        "reshaping the word fills its existing glyph buffer"
+    );
+    assert_same_editor_layout(&mut fonts, &mut editor, &text, 660.0);
+}
+
+#[test]
+fn shortening_a_wrapped_word_releases_its_oversized_buffer() {
+    let prefix = "keep ".repeat(4_000);
+    let text = format!("{prefix}{}", "a".repeat(40_000));
+    for replacement in ["", "b"] {
+        let mut fonts = font_system();
+        let mut editor = wrapped_editor(&text);
+        let whole_word = prefix.len()..text.len();
+        let initial = glyph_buffers(&mut editor, &mut fonts, &whole_word);
+        assert!(
+            initial
+                .iter()
+                .any(|&(_, capacity)| capacity >= whole_word.len()),
+            "fixture must shape the old oversized word"
+        );
+
+        let mut expected = text.clone();
+        replace_editor_text(
+            &mut editor,
+            &mut expected,
+            (prefix.len() + 3)..text.len(),
+            replacement,
+        );
+        let shortened_word = prefix.len()..expected.len();
+        let remaining = glyph_buffers(&mut editor, &mut fonts, &shortened_word);
+        assert_eq!(remaining.len(), 1);
+        assert!(
+            remaining.iter().all(|&(_, capacity)| capacity <= 16),
+            "shortening the word releases its old large glyph allocation"
+        );
+        assert_same_editor_layout(&mut fonts, &mut editor, &expected, 660.0);
+    }
 }
 
 #[test]
