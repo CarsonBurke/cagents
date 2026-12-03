@@ -117,10 +117,11 @@ class WorkBoardProjects(unittest.TestCase):
         self.assertEqual([node["number"] for node in data["open"]["nodes"]], list(range(12, 2, -1)))
         self.assertEqual(data["open"]["pageInfo"], {"hasNextPage": True, "endCursor": "10"})
         rest = self.gh(project, "api", "graphql", "--hostname", "github.com",
-                       "-f", "query=query CagentsAuthoredOpenPullRequests{open}",
+                       "-f", "query=query CagentsAuthoredOpenPullRequests{viewer{login} open}",
                        "-f", f"open={search} is:open", "-F", "openLimit=10", "-f", "openCursor=10")
         data = json.loads(rest.stdout)["data"]
-        self.assertEqual(set(data), {"open"})
+        self.assertEqual(set(data), {"open", "viewer"})
+        self.assertEqual(data["viewer"]["login"], "fixture")
         self.assertEqual([node["number"] for node in data["open"]["nodes"]], [2, 1])
         self.assertFalse(data["open"]["pageInfo"]["hasNextPage"])
 

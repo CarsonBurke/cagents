@@ -516,7 +516,7 @@ api() {
                          else .statusCheckRollup | {state: aggregate, contexts: contexts(0)} end)}}]}}))}} as $page
             | if $first then
                 {data: ({viewer: {login: $login}, all: {nodes: (.[:$all] | map(identity))}} + $page)}
-              else {data: $page} end'
+              else {data: ({viewer: {login: $login}} + $page)} end'
         return
     fi
     if [ "$endpoint" = graphql ]; then

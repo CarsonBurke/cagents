@@ -83,12 +83,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             ],
             cancellation,
         )?;
-        let viewer = data
-            .pointer("/viewer/login")
-            .and_then(serde_json::Value::as_str)
-            .filter(|login| !login.is_empty())
-            .ok_or_else(|| GitHubError::Inspection("GitHub did not say who is signed in".into()))?
-            .to_owned();
+        let viewer = viewer_login(&data)?.to_owned();
         let all = data
             .pointer_mut("/all/nodes")
             .and_then(serde_json::Value::as_array_mut)
@@ -96,7 +91,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .ok_or_else(|| {
                 GitHubError::Inspection("GitHub returned no all-state pull request search".into())
             })?;
-        let mut open = self.read_open_pages(repository, &open_query, open, data, cancellation)?;
+        let mut open =
+            self.read_open_pages(repository, &open_query, open, &viewer, data, cancellation)?;
         for node in &mut open {
             self.read_more_checks(repository, node, cancellation);
         }
@@ -112,11 +108,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
         repository: &GitHubRepoKey,
         search: &str,
         limit: usize,
+        viewer: &str,
         mut data: serde_json::Value,
         cancellation: &CancellationToken,
     ) -> Result<Vec<serde_json::Value>, GitHubError> {
         let query = format!(
-            "query CagentsAuthoredOpenPullRequests($open:String!,$openLimit:Int!,$openCursor:String){{{}}}",
+            "query CagentsAuthoredOpenPullRequests($open:String!,$openLimit:Int!,$openCursor:String){{viewer{{login}} {}}}",
             open_search()
         );
         let mut nodes = Vec::with_capacity(limit);
@@ -174,6 +171,13 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 ],
                 cancellation,
             )?;
+            // Each request runs its own gh process. Reject a page fetched
+            // after the signed-in account changed.
+            if viewer_login(&data)? != viewer {
+                return Err(GitHubError::Inspection(
+                    "GitHub changed the signed-in account during the pull request search".into(),
+                ));
+            }
         }
         Err(GitHubError::Inspection(
             "GitHub did not complete the open pull request search within its page limit".into(),
@@ -251,6 +255,13 @@ impl<E: ProcessExecutor> GitHubService<E> {
             page_info = Some(contexts["pageInfo"].clone());
         }
     }
+}
+
+fn viewer_login(data: &serde_json::Value) -> Result<&str, GitHubError> {
+    data.pointer("/viewer/login")
+        .and_then(serde_json::Value::as_str)
+        .filter(|login| !login.is_empty())
+        .ok_or_else(|| GitHubError::Inspection("GitHub did not say who is signed in".into()))
 }
 
 fn decode_authored(
@@ -630,6 +641,22 @@ mod tests {
         }})
     }
 
+    fn following_open_page(page: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"data": {"viewer": {"login": "me"}, "open": page}})
+    }
+
+    #[test]
+    fn a_second_page_from_a_different_viewer_is_refused() {
+        let mut last = following_open_page(open_page(11..14, None));
+        last["data"]["viewer"]["login"] = "another-viewer".into();
+        let (read, commands) = read_result(vec![first_open_page(), last], false);
+        assert!(matches!(
+            read,
+            Err(GitHubError::Inspection(message)) if message.contains("changed the signed-in account")
+        ));
+        assert_eq!(commands.len(), 2);
+    }
+
     #[test]
     fn invalid_open_pages_cannot_replace_a_complete_listing() {
         for page in [
@@ -639,13 +666,8 @@ mod tests {
             serde_json::json!({"pageInfo": {"hasNextPage": true}, "nodes": []}),
             open_page(1..11, Some("open-1")),
         ] {
-            let (read, commands) = read_result(
-                vec![
-                    first_open_page(),
-                    serde_json::json!({"data": {"open": page}}),
-                ],
-                false,
-            );
+            let (read, commands) =
+                read_result(vec![first_open_page(), following_open_page(page)], false);
             assert!(matches!(read, Err(GitHubError::Inspection(_))));
             assert_eq!(commands.len(), 2);
         }
@@ -654,9 +676,11 @@ mod tests {
     #[test]
     fn distinct_cursors_do_not_extend_the_request_budget() {
         let mut responses = vec![first_open_page()];
-        responses.extend((2..=6).map(|number| {
-            serde_json::json!({"data": {"open": open_page(1..11, Some(&format!("open-{number}")))}})
-        }));
+        responses.extend(
+            (2..=6).map(|number| {
+                following_open_page(open_page(1..11, Some(&format!("open-{number}"))))
+            }),
+        );
         let (read, commands) = read_result(responses, false);
         assert!(
             matches!(read, Err(GitHubError::Inspection(message)) if message.contains("page limit"))
@@ -673,11 +697,12 @@ mod tests {
         }});
         let mut responses = vec![first];
         // An update between pages moves 10 onto the next page; it is kept once.
-        responses.push(serde_json::json!({"data": {"open": open_page(10..20, Some("open-2"))}}));
+        responses.push(following_open_page(open_page(10..20, Some("open-2"))));
         for (page, start) in (3..).zip([20, 30, 40, 50]) {
-            responses.push(serde_json::json!({"data": {
-                "open": open_page(start..start + 10, Some(&format!("open-{page}"))),
-            }}));
+            responses.push(following_open_page(open_page(
+                start..start + 10,
+                Some(&format!("open-{page}")),
+            )));
         }
         let (listing, commands) = read(responses);
         let numbers = listing.open.iter().map(|pr| pr.number).collect::<Vec<_>>();
@@ -720,7 +745,7 @@ mod tests {
             "open": open_page(1..11, Some("open-1")),
             "all": {"nodes": []},
         }});
-        let last = serde_json::json!({"data": {"open": open_page(11..14, None)}});
+        let last = following_open_page(open_page(11..14, None));
         let (listing, commands) = read(vec![first, last]);
         assert_eq!(listing.open.len(), 13);
         assert_eq!(commands.len(), 2);
