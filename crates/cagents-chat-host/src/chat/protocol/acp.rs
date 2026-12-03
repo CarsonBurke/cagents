@@ -1588,7 +1588,7 @@ impl Acp {
         let live = self.turn.is_some() && self.replay.is_none();
         let session = self.session.as_deref().filter(|_| self.replay.is_none());
         let child = if self.profile.subagents {
-            self.subagents.step(call, live, session, None, false)
+            self.subagents.step(false, call, live, session, None)
         } else {
             None
         };
@@ -1608,7 +1608,7 @@ impl Acp {
                 if self.profile.subagents {
                     step.events.extend(self.subagents.invoked(call, live));
                 }
-                if let Some((id, content)) = self.calls.merge(call, None) {
+                if let Some((id, content)) = self.calls.merge(true, call, None) {
                     self.segment = None;
                     step.events.push(Event::Item(tool_item(id, content)));
                 }
@@ -1759,11 +1759,11 @@ impl Acp {
             step.events.extend(
                 self.subagents
                     .step(
+                        false,
                         &update,
                         self.turn.is_some(),
                         self.session.as_deref(),
                         questions,
-                        false,
                     )
                     .into_iter()
                     .flatten(),
@@ -2064,7 +2064,7 @@ impl Acp {
                         && self.stage == Stage::Ready
                         && !self.turn.as_ref().is_some_and(|turn| turn.cancelling);
                     self.subagents
-                        .step(update, live, session, questions, observe_start)
+                        .step(observe_start, update, live, session, questions)
                 } else {
                     None
                 };
@@ -2093,7 +2093,7 @@ impl Acp {
                     if self.profile.subagents {
                         events.extend(self.subagents.invoked(update, live));
                     }
-                    if let Some((id, content)) = self.calls.merge(update, questions) {
+                    if let Some((id, content)) = self.calls.merge(true, update, questions) {
                         self.segment = None;
                         events.push(Event::Item(tool_item(id, content)));
                     }

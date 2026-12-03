@@ -232,11 +232,11 @@ impl Subagents {
     /// is one of the parent's own.
     pub fn step(
         &mut self,
+        observe_start: bool,
         update: &Value,
         live: bool,
         session: Option<&str>,
         questions: Option<(&super::question_records::Records, &str)>,
-        observe_start: bool,
     ) -> Option<Vec<Event>> {
         let id = update["toolCallId"].as_str()?;
         let child = child_of(id)?.to_owned();
@@ -321,9 +321,7 @@ impl Subagents {
         let attached = self.is_live(&self.children.get(&child)?.subagent);
         let known = self.children.get_mut(&child)?;
         let was_working = !attached && known.calls.has_confirmed_work();
-        let item = known
-            .calls
-            .merge_with_activity(update, questions, observe_start);
+        let item = known.calls.merge(observe_start, update, questions);
         let working = !attached && known.calls.has_confirmed_work();
         if new_row {
             events.push(Event::Subagent {

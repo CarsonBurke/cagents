@@ -85,22 +85,13 @@ impl Calls {
 
     /// Merges a `tool_call`, a `tool_call_update` or a permission request's
     /// `toolCall` into what is known of the call, and returns the step to
-    /// show for it.
+    /// show for it. Historic child frames and approval cards supply content
+    /// without establishing that a tool is executing now.
     pub fn merge(
         &mut self,
-        update: &Value,
-        questions: Option<(&super::question_records::Records, &str)>,
-    ) -> Option<(String, ItemContent)> {
-        self.merge_with_activity(update, questions, true)
-    }
-
-    /// Historic child frames and approval cards supply transcript content
-    /// without establishing that a tool is executing now.
-    pub fn merge_with_activity(
-        &mut self,
-        update: &Value,
-        questions: Option<(&super::question_records::Records, &str)>,
         observe_start: bool,
+        update: &Value,
+        questions: Option<(&super::question_records::Records, &str)>,
     ) -> Option<(String, ItemContent)> {
         let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
         let new = !self.contains(id);
