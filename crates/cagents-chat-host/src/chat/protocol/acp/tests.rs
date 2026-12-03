@@ -6123,6 +6123,54 @@ fn stopped_antigravity_ignores_early_mode_reports_and_refuses_unconfirmed_live_c
     assert!(acp.stopped_antigravity_policy().is_none());
 }
 
+#[test]
+fn an_unrequested_antigravity_mode_does_not_replace_the_asking_receipt() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let session = "eec05109-6f99-47f4-90d3-bcb0ecc46eb0";
+    let records = antigravity_records(data.path(), home.path());
+    records.arm_asking_restart(session).unwrap();
+    let mut acp = Acp::new(&antigravity::PROFILE);
+    acp.session = Some(session.into());
+    acp.antigravity_records = Some(antigravity_records(data.path(), home.path()));
+    acp.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
+        mode: "default".into(),
+        pinned: None,
+    });
+    acp.config.learn(&agy_new());
+    acp.config.mode_changed("auto");
+    acp.become_ready(&mut Step::default());
+    assert_eq!(records.permission_mode(session).as_deref(), Some("default"));
+
+    for (read_error, mode) in [(true, "auto"), (false, "accept-edits")] {
+        acp.antigravity_records
+            .as_ref()
+            .unwrap()
+            .fail_next_asking_read
+            .set(read_error);
+        acp.receive(update(
+            session,
+            json!({"sessionUpdate":"current_mode_update","currentModeId":mode}),
+        ))
+        .unwrap();
+        assert_eq!(records.permission_mode(session).as_deref(), Some("default"));
+    }
+
+    let setter = acp
+        .command(Command::SetPermissionMode {
+            mode: "auto".into(),
+        })
+        .unwrap();
+    let mut options = agy_new()["configOptions"].clone();
+    options[2]["currentValue"] = json!("auto");
+    acp.receive(reply(
+        only_write(&setter),
+        json!({"configOptions": options}),
+    ))
+    .unwrap();
+    assert_eq!(records.permission_mode(session).as_deref(), Some("auto"));
+}
+
 /// Antigravity's ACP server reports `default` whether or not it was told to
 /// approve everything, so that a conversation which does is not shown, and
 /// never offered, as one that asks.

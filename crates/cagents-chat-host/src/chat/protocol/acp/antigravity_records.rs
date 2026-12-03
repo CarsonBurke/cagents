@@ -52,6 +52,45 @@ impl saved::Fact for PermissionRecord {
     }
 }
 
+/// A user reduced a saved conversation from process-wide bypass. The mode
+/// starts at Default even if an older record named a broader policy. Keep
+/// later non-bypass modes here so neither the original launch nor a closing
+/// provider's last reported bypass can become effective again.
+#[derive(Deserialize, Serialize)]
+struct AskingRestart {
+    mode: String,
+}
+
+impl AskingRestart {
+    fn read(root: &Path, scope: &str) -> io::Result<Option<Self>> {
+        let mark = saved::find::<Self>(root, scope, "return-to-asking")?;
+        if mark.as_ref().is_some_and(|mark| {
+            !known_mode(&mark.mode) || mark.mode == crate::chat::ANTIGRAVITY_BYPASS
+        }) {
+            return Err(io::Error::other("Invalid saved Antigravity asking policy"));
+        }
+        Ok(mark)
+    }
+
+    fn save(root: &Path, scope: &str, mode: &str) -> io::Result<()> {
+        saved::replace(root, scope, &Self { mode: mode.into() })
+    }
+}
+
+impl saved::Fact for AskingRestart {
+    const KIND: &'static str = <PermissionRecord as saved::Fact>::KIND;
+    const LABEL: &'static str = "Antigravity permission downgrade";
+    const MAX_BYTES: u64 = 256;
+
+    fn validate_scope(scope: &str) -> Result<(), String> {
+        validate_scope(scope)
+    }
+
+    fn identity(&self) -> String {
+        "return-to-asking".into()
+    }
+}
+
 fn validate_scope(scope: &str) -> Result<(), String> {
     if scope.len() == 64 && scope.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok(())
@@ -66,6 +105,8 @@ pub(super) struct Records {
     fingerprint: OnceCell<Sha256>,
     #[cfg(test)]
     pub(super) fail_permission_writes: std::cell::Cell<u8>,
+    #[cfg(test)]
+    pub(super) fail_next_asking_read: std::cell::Cell<bool>,
 }
 
 impl Records {
@@ -87,6 +128,8 @@ impl Records {
             fingerprint: OnceCell::new(),
             #[cfg(test)]
             fail_permission_writes: std::cell::Cell::new(0),
+            #[cfg(test)]
+            fail_next_asking_read: std::cell::Cell::new(false),
         })
     }
 
@@ -113,11 +156,36 @@ impl Records {
         self.permission_scope(session).ok().flatten()
     }
 
+    pub(super) fn arm_asking_restart(&self, session: &str) -> io::Result<()> {
+        let scope = self.permission_scope(session)?.ok_or_else(|| {
+            io::Error::other("The exact Antigravity account state is unavailable")
+        })?;
+        AskingRestart::save(&self.root, &scope, "default")
+    }
+
+    pub(super) fn asking_restart(&self, session: &str) -> io::Result<Option<String>> {
+        #[cfg(test)]
+        if self.fail_next_asking_read.replace(false) {
+            return Err(io::Error::other("fixture could not read asking receipt"));
+        }
+        let Some(scope) = self.permission_scope(session)? else {
+            return Ok(None);
+        };
+        Ok(AskingRestart::read(&self.root, &scope)?.map(|mark| mark.mode))
+    }
+
     pub fn permission_mode(&self, session: &str) -> Option<String> {
-        match saved::find::<PermissionRecord>(&self.root, &self.scope(session)?, "mode") {
-            Ok(record) => record
+        let scope = self.scope(session)?;
+        let read = || -> io::Result<Option<String>> {
+            if let Some(mark) = AskingRestart::read(&self.root, &scope)? {
+                return Ok(Some(mark.mode));
+            }
+            Ok(saved::find::<PermissionRecord>(&self.root, &scope, "mode")?
                 .map(|record| record.mode)
-                .filter(|mode| known_mode(mode)),
+                .filter(|mode| known_mode(mode)))
+        };
+        match read() {
+            Ok(mode) => mode,
             Err(error) => {
                 tracing::warn!(%error, "Cannot load Antigravity permission mode");
                 None
@@ -135,16 +203,25 @@ impl Records {
                 .set(self.fail_permission_writes.get() - 1);
             return Err(io::Error::other("fixture could not write permission mode"));
         }
-        let record = PermissionRecord {
-            mode: if known_mode(mode) { mode } else { "default" }.into(),
-        };
-        saved::replace(&self.root, &scope, &record)?;
+        let mode = if known_mode(mode) { mode } else { "default" };
+        if AskingRestart::read(&self.root, &scope)?.is_some() {
+            if mode == crate::chat::ANTIGRAVITY_BYPASS {
+                return Ok(false);
+            }
+            AskingRestart::save(&self.root, &scope, mode)?;
+        } else {
+            saved::replace(&self.root, &scope, &PermissionRecord { mode: mode.into() })?;
+        }
         Ok(true)
     }
 
     pub fn invalidate_permission_mode(&self, session: &str) -> io::Result<()> {
         if let Some(scope) = self.permission_scope(session)? {
-            saved::remove::<PermissionRecord>(&self.root, &scope, "mode")?;
+            if AskingRestart::read(&self.root, &scope)?.is_some() {
+                AskingRestart::save(&self.root, &scope, "default")?;
+            } else {
+                saved::remove::<PermissionRecord>(&self.root, &scope, "mode")?;
+            }
         }
         Ok(())
     }

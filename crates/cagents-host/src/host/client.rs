@@ -508,6 +508,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 | ClientRequest::ChatStartInPane { .. }
                 | ClientRequest::ChatStartSelected { .. }
                 | ClientRequest::ChatResumeDirect { .. }
+                | ClientRequest::ChatRestartAntigravityAsking { .. }
                 | ClientRequest::CloseTerminalChecked { .. }
                 | ClientRequest::CloseTerminalSource { .. }
                 | ClientRequest::ReleaseCompletedTerminal { .. }
@@ -662,6 +663,7 @@ fn chat_startup_request(request: &ClientRequest) -> bool {
         request,
         ClientRequest::ChatStart { .. }
             | ClientRequest::ChatResumeDirect { .. }
+            | ClientRequest::ChatRestartAntigravityAsking { .. }
             | ClientRequest::ChatStartSelected { .. }
             | ClientRequest::ChatAttach { .. }
             | ClientRequest::ChatList
@@ -1306,7 +1308,8 @@ fn exclusive_patience(request: &ClientRequest) -> Option<Duration> {
         // `ControlClient::prepare_confirmed_upgrade` allows sixty seconds.
         ClientRequest::PrepareConfirmedUpgrade { .. } => Some(Duration::from_secs(30)),
         // The chat connection's `return_terminal` waits forty seconds.
-        ClientRequest::ChatReturnTerminal { .. } => Some(Duration::from_secs(20)),
+        ClientRequest::ChatReturnTerminal { .. }
+        | ClientRequest::ChatRestartAntigravityAsking { .. } => Some(Duration::from_secs(20)),
         // An account switch reads its attach connection for seventy seconds.
         ClientRequest::ChatRecoverAccount {
             idle_generation: Some(_),
@@ -2616,6 +2619,7 @@ fn process_admitted_request(
         request @ (ClientRequest::ChatStart { .. }
         | ClientRequest::ChatStartInPane { .. }
         | ClientRequest::ChatResumeDirect { .. }
+        | ClientRequest::ChatRestartAntigravityAsking { .. }
         | ClientRequest::ChatPrepareResume { .. }
         | ClientRequest::ChatPrepareResumeWithQueue { .. }
         | ClientRequest::ChatQueueRecipientScope { .. }

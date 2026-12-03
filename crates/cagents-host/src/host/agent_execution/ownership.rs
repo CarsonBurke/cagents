@@ -30,6 +30,7 @@ pub(in crate::host) fn interactive(
             chat_id, command, ..
         } => (*chat_id, chat_command_takes_control(host, command)),
         ClientRequest::ChatReturnTerminal { chat_id } => (*chat_id, true),
+        ClientRequest::ChatRestartAntigravityAsking { source, .. } => (source.id, false),
         ClientRequest::ChatCommitTerminal { terminal_id } => (*terminal_id, false),
         ClientRequest::ChatClose { chat_id } => (*chat_id, false),
         _ => return apply(request),

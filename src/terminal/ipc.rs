@@ -463,7 +463,8 @@ use crate::{
 /// operations and a spawn bound to the shared terminal pane being retried.
 /// Version 266 identifies a removed managed account and whether its home
 /// can be checked for restoration. An older client receives AccountRemoved.
-pub const PROTOCOL_VERSION: u16 = 266;
+/// Draft version 269 appends the exact Antigravity asking restart request.
+pub const PROTOCOL_VERSION: u16 = 269;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
 pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;
@@ -1132,6 +1133,12 @@ pub enum ClientRequest {
         capture: Box<crate::workspace_model::views::CapturedTerminalSource>,
         session: TerminalSession,
         options: TerminalSpawnOptions,
+    },
+    /// Replace the exact idle Antigravity process in this pane with an
+    /// asking one. A confirmed replacement returns ChatAttached.
+    ChatRestartAntigravityAsking {
+        source: Box<crate::chat::Session>,
+        idle_generation: u64,
     },
 }
 

@@ -3088,10 +3088,40 @@ impl Registry {
         predecessor: &crate::chat::Session,
         successor: &crate::chat::Session,
     ) -> Result<bool, String> {
+        self.adopt_stopped_chat(predecessor, successor, false)
+    }
+
+    /// The daemon proved an old Antigravity actor stopped and confirmed a new
+    /// actor for the exact same allocation, recipe and conversation. Its
+    /// issued descriptor is unchanged, but its process authority is fresh.
+    pub(in crate::host) fn adopt_asking_restart(
+        &mut self,
+        predecessor: &crate::chat::Session,
+        successor: &crate::chat::Session,
+        stopped_instance: uuid::Uuid,
+        ready_instance: uuid::Uuid,
+    ) -> Result<bool, String> {
+        if stopped_instance == ready_instance
+            || predecessor.launch.provider != crate::agent::Provider::Antigravity
+            || predecessor.launch.session_id.is_none()
+            || successor.launch.session_id != predecessor.launch.session_id
+            || !crate::agent_execution::same_chat_process(predecessor, successor)
+        {
+            return Err("The asking restart did not replace the exact original actor".into());
+        }
+        self.adopt_stopped_chat(predecessor, successor, true)
+    }
+
+    fn adopt_stopped_chat(
+        &mut self,
+        predecessor: &crate::chat::Session,
+        successor: &crate::chat::Session,
+        proved_same_allocation_restart: bool,
+    ) -> Result<bool, String> {
         let in_place = successor.id == predecessor.id;
         if in_place
-            && HostedSession::Chat(successor.clone())
-                .same_process(&HostedSession::Chat(predecessor.clone()))
+            && !proved_same_allocation_restart
+            && crate::agent_execution::same_chat_process(predecessor, successor)
         {
             return Err("The successor is the process the agent already holds".into());
         }

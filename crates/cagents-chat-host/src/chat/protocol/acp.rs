@@ -841,6 +841,22 @@ impl Acp {
             return;
         }
 
+        let authorized = self.antigravity_authorized_mode.as_deref().or_else(|| {
+            self.antigravity_startup_policy
+                .as_ref()
+                .map(|policy| policy.mode())
+        });
+        // A spontaneous report can change what the person sees. Only the
+        // pinned startup choice or a confirmed setter can replace their
+        // durable downgrade. During readiness, the startup choice still
+        // owns the policy before the active authority field is initialized.
+        // Only a successful read can rule out a saved downgrade.
+        if authorized.is_some_and(|current| current != mode)
+            && !matches!(records.asking_restart(session), Ok(None))
+        {
+            return;
+        }
+
         let error = match records.save_permission_mode(session, mode) {
             Ok(saved) => {
                 self.last_saved_antigravity_mode = saved.then(|| mode.to_owned());
@@ -2701,6 +2717,23 @@ impl Adapter for Acp {
             policy.mode.clone_from(mode);
         }
         Some(policy)
+    }
+
+    fn arm_asking_restart(&self) -> Result<(), String> {
+        if self.profile.label != antigravity::PROFILE.label
+            || !self.bypass
+            || self.stage != Stage::Ready
+        {
+            return Err("This is not a ready Antigravity process in Always proceed".into());
+        }
+        let (records, id) = self
+            .antigravity_records
+            .as_ref()
+            .zip(self.session.as_deref())
+            .ok_or("The exact Antigravity conversation or account could not be recorded")?;
+        records.arm_asking_restart(id).map_err(|error| {
+            format!("Cannot save the asking policy before restarting Antigravity: {error}")
+        })
     }
 
     fn delegation_restriction(&self) -> Option<&'static str> {

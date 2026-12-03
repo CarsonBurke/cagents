@@ -141,6 +141,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatStart { .. }
         | R::ChatStartInPane { .. }
         | R::ChatResumeDirect { .. }
+        | R::ChatRestartAntigravityAsking { .. }
         | R::ChatRecoverAccount { .. }
         | R::ChatAttach { .. }
         | R::ChatDetach { .. }

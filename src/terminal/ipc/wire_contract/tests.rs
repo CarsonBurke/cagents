@@ -157,6 +157,32 @@ fn workspace_delta_requests_and_receipts_round_trip_as_framed_messages() {
 }
 
 #[test]
+fn asking_restart_appends_a_request_without_changing_direct_resume() {
+    // Protocol 253 is a live-update source and already had direct resume.
+    let previous = recorded(253);
+    let previous_shape = &previous.containers["cagents::terminal::ipc::ClientRequest"];
+    let Container::Enum(previous_requests) = previous_shape else {
+        panic!("ClientRequest was recorded as an enum");
+    };
+    let current = traced();
+    let current_shape = &current.containers["cagents::terminal::ipc::ClientRequest"];
+    let Container::Enum(current_requests) = current_shape else {
+        panic!("ClientRequest was traced as an enum");
+    };
+    let restart = current_requests
+        .iter()
+        .position(|(name, _)| name == "ChatRestartAntigravityAsking")
+        .expect("the draft records the asking restart");
+    // Protocol 266's request variants occupy indices 0 through 118.
+    assert_eq!(restart, 119);
+    let resume = previous_requests
+        .iter()
+        .position(|(name, _)| name == "ChatResumeDirect")
+        .expect("the older protocol recorded direct resume");
+    assert_eq!(previous_requests[resume], current_requests[resume]);
+}
+
+#[test]
 fn this_protocols_wire_format_is_recorded() {
     let current = traced();
     if std::env::var_os(RECORD).is_some() {

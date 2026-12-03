@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod asking_restart_contract;
+
 use crate::{acp_settings, console_fixture, host_fixture, private_cli_capture};
 use cagents::{
     chat::Session,

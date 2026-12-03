@@ -45,6 +45,7 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
         execution: ResumeExecution::Stopped(record.execution_instance),
         permission_mode,
         login_refusal: true,
+        asking_restart: false,
     })
 }
 

@@ -4993,6 +4993,9 @@ impl Server {
         self.ensure_close_scope(detached.unwrap_or(DetachedWork::Stop))?;
         if self.closed_snapshot.is_none() {
             let closed = match mode {
+                IdleClose::AskingRestart(_) => {
+                    return Err("A retained actor cannot restart in Antigravity asking mode".into());
+                }
                 IdleClose::Default => self.actor.try_close_if_idle(generation)?,
                 IdleClose::Capacity(detached) => {
                     self.actor.try_stop_if_idle(generation, detached)?

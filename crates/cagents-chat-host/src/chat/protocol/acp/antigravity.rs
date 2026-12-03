@@ -135,6 +135,19 @@ pub(super) fn startup_for_chat(
 ) -> Result<Startup, String> {
     let mut startup = (PROFILE.launch)(launch)?;
     let named_mode = startup.settings.mode.is_some() || startup.bypass;
+    if let Some((records, id)) = records.zip(launch.session_id.as_deref())
+        && let Some(mode) = records.asking_restart(id).map_err(|error| {
+            format!("Cannot verify Antigravity's saved permission downgrade: {error}")
+        })?
+    {
+        // A saved bypass launch may also contain an unused mode. The
+        // downgrade's receipt takes priority over that original selection.
+        if startup.bypass || startup.settings.mode.is_none() {
+            startup.settings.mode = Some(PROFILE.own_mode(&mode).into());
+        }
+        startup.bypass = false;
+        return Ok(startup);
+    }
     if named_mode && !restore_confirmed {
         return Ok(startup);
     }
@@ -327,6 +340,61 @@ fn settings_directory_argument(account_root: &Path, directory: &Path) -> PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_receipt_outlives_the_original_bypass_and_its_last_report() {
+        use crate::agent::antigravity::BYPASS_SWITCH;
+        let home = tempfile::tempdir().unwrap();
+        let facts = tempfile::tempdir().unwrap();
+        let session = "eec05109-6f99-47f4-90d3-bcb0ecc46eb0";
+        let mut launch = launch_of(
+            &[
+                BYPASS_SWITCH,
+                "--mode",
+                "auto",
+                "--gemini_dir",
+                home.path().to_str().unwrap(),
+            ],
+            Some(session),
+        );
+        let settings = home.path().join("antigravity-cli/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, br#"{"toolPermission":"always-proceed"}"#).unwrap();
+        let records = Records::for_launch_at(facts.path().into(), &launch.recipe).unwrap();
+        records.save_permission_mode(session, "auto").unwrap();
+        assert!(
+            startup_for_chat(&launch, Some(&records), false)
+                .unwrap()
+                .bypass
+        );
+
+        // A daemon dying at this point leaves the earlier Auto report
+        // and the original bypass command line intact.
+        records.arm_asking_restart(session).unwrap();
+        assert_eq!(records.permission_mode(session).as_deref(), Some("default"));
+        assert!(
+            !records
+                .save_permission_mode(session, chat::ANTIGRAVITY_BYPASS)
+                .unwrap(),
+            "the retiring process cannot overwrite the downgrade"
+        );
+        for restore_confirmed in [false, true] {
+            let startup = startup_for_chat(&launch, Some(&records), restore_confirmed).unwrap();
+            assert!(!startup.bypass);
+            assert_eq!(startup.settings.mode.as_deref(), Some("default"));
+        }
+        records.save_permission_mode(session, "plan").unwrap();
+        let startup = startup_for_chat(&launch, Some(&records), true).unwrap();
+        assert!(!startup.bypass);
+        assert_eq!(startup.settings.mode.as_deref(), Some("plan"));
+
+        launch.session_id = Some("another-conversation".into());
+        assert!(
+            startup_for_chat(&launch, Some(&records), false)
+                .unwrap()
+                .bypass
+        );
+    }
 
     fn launch_of(arguments: &[&str], session: Option<&str>) -> Launch {
         Launch {
