@@ -850,10 +850,9 @@ impl Acp {
         // pinned startup choice or a confirmed setter can replace their
         // durable downgrade. During readiness, the startup choice still
         // owns the policy before the active authority field is initialized.
+        // Only a successful read can rule out a saved downgrade.
         if authorized.is_some_and(|current| current != mode)
-            && records
-                .asking_restart(session)
-                .is_ok_and(|record| record.is_some())
+            && !matches!(records.asking_restart(session), Ok(None))
         {
             return;
         }

@@ -6142,12 +6142,19 @@ fn an_unrequested_antigravity_mode_does_not_replace_the_asking_receipt() {
     acp.become_ready(&mut Step::default());
     assert_eq!(records.permission_mode(session).as_deref(), Some("default"));
 
-    acp.receive(update(
-        session,
-        json!({"sessionUpdate":"current_mode_update","currentModeId":"accept-edits"}),
-    ))
-    .unwrap();
-    assert_eq!(records.permission_mode(session).as_deref(), Some("default"));
+    for (read_error, mode) in [(true, "auto"), (false, "accept-edits")] {
+        acp.antigravity_records
+            .as_ref()
+            .unwrap()
+            .fail_next_asking_read
+            .set(read_error);
+        acp.receive(update(
+            session,
+            json!({"sessionUpdate":"current_mode_update","currentModeId":mode}),
+        ))
+        .unwrap();
+        assert_eq!(records.permission_mode(session).as_deref(), Some("default"));
+    }
 
     let setter = acp
         .command(Command::SetPermissionMode {

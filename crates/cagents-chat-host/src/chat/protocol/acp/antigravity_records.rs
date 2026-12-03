@@ -105,6 +105,8 @@ pub(super) struct Records {
     fingerprint: OnceCell<Sha256>,
     #[cfg(test)]
     pub(super) fail_permission_writes: std::cell::Cell<u8>,
+    #[cfg(test)]
+    pub(super) fail_next_asking_read: std::cell::Cell<bool>,
 }
 
 impl Records {
@@ -126,6 +128,8 @@ impl Records {
             fingerprint: OnceCell::new(),
             #[cfg(test)]
             fail_permission_writes: std::cell::Cell::new(0),
+            #[cfg(test)]
+            fail_next_asking_read: std::cell::Cell::new(false),
         })
     }
 
@@ -160,6 +164,10 @@ impl Records {
     }
 
     pub(super) fn asking_restart(&self, session: &str) -> io::Result<Option<String>> {
+        #[cfg(test)]
+        if self.fail_next_asking_read.replace(false) {
+            return Err(io::Error::other("fixture could not read asking receipt"));
+        }
         let Some(scope) = self.permission_scope(session)? else {
             return Ok(None);
         };
