@@ -343,6 +343,21 @@ pub(in crate::host::model) fn is_retired(db: &Connection, id: CardId) -> Result<
     .map_err(sql)
 }
 
+/// Enumerate the closed identities in the same snapshot as the subscriber baseline.
+pub(in crate::host::model) fn closed_pane_ids(db: &Connection) -> Result<Vec<CardId>, String> {
+    db.prepare_cached(
+        "SELECT DISTINCT pane FROM retired_panes
+         WHERE pane NOT IN (SELECT id FROM panes) ORDER BY pane",
+    )
+    .map_err(sql)?
+    .query_map([], |row| row.get::<_, String>(0))
+    .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+    .map_err(sql)?
+    .into_iter()
+    .map(|id| id.parse().map_err(|error: uuid::Error| error.to_string()))
+    .collect()
+}
+
 fn retired_of(db: &Connection, scope: i64) -> Result<Vec<CardId>, String> {
     let mut statement = db
         .prepare_cached("SELECT pane FROM retired_panes WHERE scope = ?1 ORDER BY ordinal")
