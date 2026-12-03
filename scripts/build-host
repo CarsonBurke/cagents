@@ -97,9 +97,9 @@ SHARE = 4 * 2**30
 # Shares beyond the host's count of them, taken only while there is memory
 # for the build: builds' peaks rarely coincide, and with every share held,
 # builds' anonymous memory on fw16 came to about a third of their shares' on
-# average and at most 57%. With two extra shares, fw16 held every share in a
-# five-minute sample while about 25 GiB stayed available and a quarter of its
-# CPU time idle. The checks below, not this count, are meant to be what limits
+# average and at most 57%. With two extra shares, fw16 held every share in
+# nearly all of a five-minute sample, 2.5 of 8 leased slots waiting for one, while
+# about 28 GiB stayed available. The checks below, not this count, are meant to be what limits
 # extra shares. A build takes extra shares only when they complete what it
 # needs, and only if both the host's MemAvailable,
 # less a floor, and what the build slice's MemoryHigh leaves above its builds'
