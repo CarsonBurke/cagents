@@ -101,12 +101,30 @@ pub(super) fn snapshot(
 }
 
 /// Initial closed-identity inventory is read in the model's WAL snapshot.
+/// Reopening can admit an observer from committed rows. An unsubscribed read
+/// is also the publisher's baseline and still waits for the writer.
 pub(super) fn subscriber_snapshot(
     host: &SharedHost,
     watcher: Option<ClientId>,
 ) -> Result<(WorkspaceModel, Vec<CardId>), ProtocolError> {
     let writer = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(target_os = "linux")]
+        if let Some(watcher) = watcher
+            && state.workspace_reopening
+            && state.workspace_registry.is_none()
+        {
+            let new = state.subscribe_reopening_model(watcher);
+            drop(state);
+            let result =
+                Registry::read_reopening_workspace(Registry::subscriber_snapshot_in_snapshot);
+            if new && result.is_err() {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .forget_reopening_model(watcher);
+            }
+            return result.map_err(unavailable);
+        }
         let writer = state
             .workspace_registry
             .clone()
@@ -137,7 +155,22 @@ pub(super) fn metadata(
             true,
         ));
     }
-    let writer = writer(host)?;
+    let writer = match writer(host) {
+        Ok(writer) => writer,
+        // Complete the observer's baseline without claiming that the registry
+        // identity query used by the update census has a writer behind it.
+        #[cfg(target_os = "linux")]
+        Err(_)
+            if matches!(query, crate::workspace_model::metadata::Query::AgentLabels)
+                && super::workspace_reopening(host) =>
+        {
+            return Registry::read_reopening_workspace(|registry| {
+                registry.metadata_in_snapshot(query)
+            })
+            .map_err(unavailable);
+        }
+        Err(error) => return Err(error),
+    };
     let registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     registry.metadata(query).map_err(unavailable)
 }

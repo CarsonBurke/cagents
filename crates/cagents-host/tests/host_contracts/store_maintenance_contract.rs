@@ -901,6 +901,20 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     let candidate_proof = client.proof().clone();
     assert_ne!(candidate_proof, source_proof);
     assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
+    let mut observer = ControlClient::connect(&paths.socket).unwrap();
+    let (committed, _) = observer.watch_workspace_state().unwrap();
+    assert_eq!(committed.identity, identity);
+    assert!(
+        committed
+            .projects
+            .iter()
+            .any(|project| project.repository == saved_project)
+    );
+    let (label_identity, _) = observer.read_agent_labels().unwrap();
+    assert_eq!(label_identity, identity);
+    // A window can observe the committed model, while a publisher still
+    // has no baseline from which to make shared workspace changes.
+    assert!(client.read_workspace_state().is_err());
     let workspace_edit = ModelEdit::OpenProject {
         repository: root.clone(),
         name: "Fixture folder".into(),
@@ -940,6 +954,12 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     lock.execute_batch("ROLLBACK").unwrap();
     wait_for_workspace(&mut client, identity);
     assert_eq!(client.proof(), &candidate_proof);
+    assert!(
+        observer.read_agent_labels().is_err(),
+        "the read-only observer must obtain a fresh snapshot after the writer opens"
+    );
+    let mut observer = ControlClient::connect(&paths.socket).unwrap();
+    assert_eq!(observer.watch_workspace_model().unwrap().identity, identity);
     let model = client.edit_workspace_model(workspace_edit).unwrap();
     assert!(
         model

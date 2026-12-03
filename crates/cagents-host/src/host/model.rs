@@ -508,13 +508,22 @@ impl Registry {
         &self,
         query: crate::workspace_model::metadata::Query,
     ) -> Result<crate::workspace_model::metadata::Reply, String> {
-        use crate::workspace_model::metadata::{Query, Reply};
         let snapshot = self
             .db
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
+        let reply = self.metadata_in_snapshot(query)?;
+        snapshot.commit().map_err(|error| error.to_string())?;
+        Ok(reply)
+    }
+
+    pub(super) fn metadata_in_snapshot(
+        &self,
+        query: crate::workspace_model::metadata::Query,
+    ) -> Result<crate::workspace_model::metadata::Reply, String> {
+        use crate::workspace_model::metadata::{Query, Reply};
         let identity = self.identity()?;
-        let reply = match query {
+        Ok(match query {
             Query::Identity => Reply::Identity(identity),
             Query::Projects => Reply::Projects {
                 identity,
@@ -528,9 +537,7 @@ impl Registry {
                 identity,
                 labels: self.agent_labels()?,
             },
-        };
-        snapshot.commit().map_err(|error| error.to_string())?;
-        Ok(reply)
+        })
     }
 
     /// One coherent initial subscriber snapshot, including retained closed identities.
@@ -541,9 +548,16 @@ impl Registry {
             .db
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
-        let model = self.model_snapshot()?;
-        let closed = views::store::closed_pane_ids(&snapshot)?;
+        let result = self.subscriber_snapshot_in_snapshot()?;
         snapshot.commit().map_err(|error| error.to_string())?;
+        Ok(result)
+    }
+
+    pub(super) fn subscriber_snapshot_in_snapshot(
+        &self,
+    ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), String> {
+        let model = self.model_snapshot()?;
+        let closed = views::store::closed_pane_ids(&self.db)?;
         Ok((model, closed))
     }
 
