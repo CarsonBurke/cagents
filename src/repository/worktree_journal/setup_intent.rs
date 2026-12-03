@@ -1,7 +1,21 @@
 //! Durable setup choices, independent of execution or UI state.
 
-use super::*;
-use crate::persistence::{Violation, invalid_state};
+use super::{
+    WorktreeJournal, WorktreeOperationReport, WorktreeOperationState,
+    destination_within_managed_root, journal_identity,
+};
+use crate::{
+    model::OperationId,
+    persistence::{
+        PendingOperation, PendingOperationStatus, StateStore, StoreError, Violation, invalid_state,
+    },
+    repository::{
+        ProcessExecutor, RepositoryService, ValidatedBranchName, WorktreeCreationOutcome,
+        is_hex_oid,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Exact configuration reviewed for one creation. Execution still reloads and
 /// verifies this snapshot through `worktree_setup` before preparing commands.
@@ -139,6 +153,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        model::WorktreeId,
+        repository::{BaseRevision, CreateWorktreeRequest, WorktreeLock, WorktreeRecord},
+    };
+    use std::path::Path;
 
     fn request(root: &Path) -> CreateWorktreeRequest {
         CreateWorktreeRequest {

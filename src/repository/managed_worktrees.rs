@@ -354,6 +354,8 @@ pub fn retained_managed_fixture_directory() -> tempfile::TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ui")]
+    use crate::persistence::StateStore;
 
     #[test]
     fn isolated_git_fixture_removes_passing_roots_and_retains_failed_roots() {

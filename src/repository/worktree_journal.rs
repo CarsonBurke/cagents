@@ -1,0 +1,1396 @@
+//! Durable worktree creation and recovery. The store persists the journal;
+//! this module owns its Git evidence, operation lease, and settlement rules.
+
+mod pr_creation;
+mod setup_intent;
+
+pub use pr_creation::PrWorktreeCreationConsent;
+pub use setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
+
+#[cfg(all(test, feature = "ui"))]
+mod pr_creation_tests;
+#[cfg(all(test, feature = "ui"))]
+mod tests;
+
+#[cfg(feature = "ui")]
+use super::{
+    BaseRevision, Oid, RepositoryError, ValidationError, WorktreeLock, git_failure,
+    missing_registration, parse_utf8_line, repository_warning,
+};
+use super::{
+    CLEANUP_GRACE, CancellationToken, CommandSpec, CreateWorktreeRequest, DestinationResidualState,
+    ProcessExecutor, ProcessFailure, ProcessFailureKind, RemovedWorktree, RepositoryService,
+    ValidatedBranchName, WorktreeCreationOutcome, bytes_to_path, canonical_future_path, is_hex_oid,
+    parse_path_line, process_failure, trim_one_line_ending,
+};
+use crate::{
+    model::OperationId,
+    persistence::{PendingOperation, PendingOperationStatus, StateStore, StoreError},
+};
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "ui")]
+use std::{ffi::OsString, os::fd::AsRawFd};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// These states map to the generic journal: Prepared/Running => Pending,
+/// Created => Applied, NotCreated => RolledBack, all unresolved recovery
+/// states => NeedsReconciliation. Unknown never releases the identity lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeOperationState {
+    Prepared,
+    Running,
+    ReconcileRequired,
+    Created,
+    NotCreated,
+    OutcomeUnknown,
+    MalformedPayload,
+    JournalWriteFailed,
+    LeaseConflict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeProgressStage {
+    Validating,
+    ResolvingBase,
+    RunningGit,
+    Reconciling,
+    Finished,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorktreeProgressEvent {
+    pub operation_id: OperationId,
+    pub generation: u64,
+    pub stage: WorktreeProgressStage,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorktreeOperationReport {
+    pub operation_id: OperationId,
+    pub generation: u64,
+    pub request: Option<CreateWorktreeRequest>,
+    pub state: WorktreeOperationState,
+    pub outcome: Option<WorktreeCreationOutcome>,
+    pub detail: String,
+    pub created_at_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorktreeJournal {
+    version: u32,
+    request: CreateWorktreeRequest,
+    common_dir: PathBuf,
+    generation: u64,
+    state: WorktreeOperationState,
+    // Held across every filesystem/Git effect and inherited by child processes.
+    // Unlike a pid, the kernel lease cannot be confused by pid reuse or reboot.
+    lease_path: PathBuf,
+    lease_identity: Option<(u64, u64)>,
+    effects_started: bool,
+    checkout_completed: bool,
+    base_oid: Option<String>,
+    #[serde(default)]
+    existing_branch_oid: Option<String>,
+    /// Exact PR consent is durable before fetching. Ordinary payloads stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr_checkout: Option<PrWorktreeCreationConsent>,
+    /// The administrative directory Git keeps for the created worktree,
+    /// `<common dir>/worktrees/<name>`. Unlike its path, it stays with the
+    /// worktree when the worktree is moved, and no two live worktrees share
+    /// one. Absent until the worktree is known to be created, and in
+    /// journals written before it was recorded.
+    #[serde(default)]
+    admin_dir: Option<PathBuf>,
+    outcome: Option<WorktreeCreationOutcome>,
+    warnings: Vec<ProcessFailure>,
+    detail: String,
+}
+
+#[cfg(feature = "ui")]
+fn operation_timestamp() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or_default()
+}
+
+/// A managed destination lies strictly inside the managed root. A branch with
+/// slashes nests its directory under intermediate ones, so the destination
+/// need not be the root's direct child, but it can never be the root itself
+/// or leave it.
+fn destination_within_managed_root(destination: &Path, managed_root: &Path) -> bool {
+    destination != managed_root && destination.starts_with(managed_root)
+}
+
+fn journal_identity(common: &Path, request: &CreateWorktreeRequest) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    // Length-delimited raw path bytes avoid aliases from lossy UTF-8 or separators.
+    serde_json::to_string(&(
+        common.as_os_str().as_bytes(),
+        request.branch.as_str(),
+        request.destination.as_os_str().as_bytes(),
+    ))
+    .expect("byte slices and strings serialize")
+}
+
+/// The worktree Git still has registered at `destination` although its folder
+/// is gone, found by the administrative directory whose `gitdir` names it.
+#[cfg(feature = "ui")]
+fn missing_registration_at(common_dir: &Path, destination: &Path) -> Option<RemovedWorktree> {
+    if !matches!(fs::symlink_metadata(destination), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+    let named = destination.join(".git");
+    let admin_dir = fs::read_dir(common_dir.join("worktrees"))
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|admin| {
+            fs::read_to_string(admin.join("gitdir"))
+                .is_ok_and(|line| Path::new(line.trim_end()) == named)
+        })?;
+    let branch = fs::read_to_string(admin_dir.join("HEAD"))
+        .ok()
+        .and_then(|head| head.trim_end().strip_prefix("ref: ").map(str::to_owned));
+    Some(RemovedWorktree {
+        common_dir: common_dir.to_path_buf(),
+        admin_dir: fs::canonicalize(&admin_dir).ok()?,
+        path: destination.to_path_buf(),
+        branch,
+    })
+}
+
+/// Releases the identities held by the applied creations of `removed`.
+///
+/// An applied creation keeps its identity so that a replay of the request
+/// cannot run while what it made exists. Once the user has deleted the
+/// worktree there is nothing left to protect, and holding on would refuse
+/// creating the same worktree again for good (#269).
+///
+/// A creation is known to have made `removed` by the administrative
+/// directory it recorded, which follows the worktree wherever it was moved
+/// and is never shared by two live worktrees, so a creation whose worktree
+/// still exists is never released. A creation recorded before that directory
+/// was must have been made at the removed path on the branch the removed
+/// worktree had checked out; Git refuses checking a branch out twice, so its
+/// worktree cannot be live elsewhere on that branch. A worktree removed
+/// outside the app keeps its creation's identity: nothing here saw the user
+/// ask for that.
+///
+/// Every matching creation is attempted; the failures are returned.
+pub fn release_deleted_worktree_creations(
+    store: &StateStore,
+    removed: &RemovedWorktree,
+) -> Result<(), Vec<StoreError>> {
+    let mut failures = Vec::new();
+    let creations = applied_worktree_creations(store, removed).map_err(|error| vec![error])?;
+    for operation in creations {
+        if let Err(error) = store.release_worktree_creation(operation.id) {
+            failures.push(error);
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures)
+    }
+}
+
+fn applied_worktree_creations(
+    store: &StateStore,
+    removed: &RemovedWorktree,
+) -> Result<Vec<PendingOperation>, StoreError> {
+    Ok(store
+        .journaled_worktree_operations()?
+        .into_iter()
+        .filter(|operation| {
+            operation.status == PendingOperationStatus::Applied
+                && WorktreeJournal::deserialize(&operation.payload)
+                    .is_ok_and(|journal| journal.created(removed))
+        })
+        .collect())
+}
+
+#[cfg(feature = "ui")]
+fn worktree_lease(path: &Path, create: bool) -> io::Result<crate::instance::OwnedLock> {
+    worktree_lease_with_grace(path, create, Duration::ZERO)
+}
+
+fn worktree_lease_with_grace(
+    path: &Path,
+    create: bool,
+    grace: Duration,
+) -> io::Result<crate::instance::OwnedLock> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::other("unsafe worktree operation lease file"));
+    }
+    let deadline = Instant::now() + grace;
+    loop {
+        match crate::instance::owned_file_lock(file.try_clone()?, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(guard) => return Ok(guard),
+            Err(error) => {
+                if error.kind() != io::ErrorKind::WouldBlock || Instant::now() >= deadline {
+                    return Err(error);
+                }
+                // Only a live owner or independently locked child now contends.
+                thread::sleep(
+                    Duration::from_millis(2)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+        }
+    }
+}
+
+/// Prepare a child handoff while retaining the parent's scoped ownership.
+/// Settlement always requests EX, so SH still fences it. The process opens its
+/// independent SH description only after fork: unrelated parent forks can copy
+/// this guard, but cannot inherit an intended child's independent lock.
+#[cfg(feature = "ui")]
+fn inherited_worktree_lease(lease: &fs::File) -> Result<i32, RepositoryError> {
+    // flock conversion is not atomic. On contention the caller must abort the
+    // operation before executing another command, even if EX was lost.
+    if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        return Err(ValidationError::Io(format!(
+            "cannot prepare child lease: {}",
+            io::Error::last_os_error()
+        ))
+        .into());
+    }
+    Ok(lease.as_raw_fd())
+}
+
+/// Git lock files are evidence, never debris this service is entitled to remove.
+fn git_locks_present(common: &Path) -> io::Result<bool> {
+    fn walk(path: &Path, depth: usize) -> io::Result<bool> {
+        if depth > 64 {
+            return Err(io::Error::other("Git lock inspection depth exceeded"));
+        }
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if entry.file_name().as_encoded_bytes().ends_with(b".lock") {
+                return Ok(true);
+            }
+            if kind.is_dir() && walk(&entry.path(), depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    for entry in fs::read_dir(common)? {
+        let entry = entry?;
+        if entry.file_name().as_encoded_bytes().ends_with(b".lock") {
+            return Ok(true);
+        }
+    }
+    for subtree in ["refs", "worktrees"] {
+        let path = common.join(subtree);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                if walk(&path, 0)? {
+                    return Ok(true);
+                }
+            }
+            Ok(_) => return Err(io::Error::other("unsafe Git lock directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+impl WorktreeJournal {
+    /// Whether this creation made `removed`; see
+    /// [`release_deleted_worktree_creations`].
+    fn created(&self, removed: &RemovedWorktree) -> bool {
+        if self.common_dir != removed.common_dir {
+            return false;
+        }
+        match &self.admin_dir {
+            Some(admin_dir) => *admin_dir == removed.admin_dir,
+            None => {
+                self.request.destination == removed.path
+                    && removed.branch.as_deref() == Some(self.request.branch.full_ref().as_str())
+            }
+        }
+    }
+
+    fn report(&self, created_at_unix_ms: i64) -> WorktreeOperationReport {
+        let mut outcome = self.outcome.clone();
+        // A worktree this operation created must never be reported without
+        // its creation time. The record carries the destination's filesystem
+        // birth time, which several filesystems - overlay and network mounts
+        // among them - do not keep, and a caller that orders worktrees by
+        // creation can only put a timeless row last. This journal already
+        // holds the instant the operation began, which is the creation
+        // instant to within the seconds Git spent on it, so fill the gap from
+        // the record this operation owns rather than by re-stating a
+        // filesystem that has already answered.
+        if let Some(WorktreeCreationOutcome::Created { worktree, .. }) = &mut outcome {
+            worktree
+                .created_at_unix_ms
+                .get_or_insert(created_at_unix_ms);
+        }
+        WorktreeOperationReport {
+            operation_id: self.request.operation_id,
+            generation: self.generation,
+            request: Some(self.request.clone()),
+            state: self.state,
+            outcome,
+            detail: self.detail.clone(),
+            created_at_unix_ms,
+        }
+    }
+
+    fn persist(
+        &self,
+        store: &StateStore,
+        prior: &serde_json::Value,
+    ) -> Result<serde_json::Value, StoreError> {
+        let payload = serde_json::to_value(self)?;
+        let status = match self.state {
+            WorktreeOperationState::Prepared | WorktreeOperationState::Running => {
+                PendingOperationStatus::Pending
+            }
+            WorktreeOperationState::Created => PendingOperationStatus::Applied,
+            WorktreeOperationState::NotCreated => PendingOperationStatus::RolledBack,
+            _ => PendingOperationStatus::NeedsReconciliation,
+        };
+        store.update_operation(self.request.operation_id, prior, &payload, status)?;
+        Ok(payload)
+    }
+}
+
+impl<E: ProcessExecutor> RepositoryService<E> {
+    /// The production entrypoint. No caller may create the managed root first.
+    /// The retained token and generation belong to the UI; this emits at most
+    /// five events, so a per-operation bounded(8) channel cannot drop a stage.
+    #[cfg(feature = "ui")]
+    pub fn create_worktree_journaled(
+        &self,
+        store: &StateStore,
+        request: &CreateWorktreeRequest,
+        generation: u64,
+        cancellation: &CancellationToken,
+        progress: &async_channel::Sender<WorktreeProgressEvent>,
+    ) -> WorktreeOperationReport {
+        self.create_worktree_journaled_with_pr_consent(
+            store,
+            request,
+            None,
+            generation,
+            cancellation,
+            progress,
+        )
+    }
+
+    /// Create the reviewed PR commit and source through the ordinary durable
+    /// creation, tracking, setup and settlement pipeline.
+    #[cfg(feature = "ui")]
+    pub fn create_worktree_journaled_for_pr(
+        &self,
+        store: &StateStore,
+        request: &CreateWorktreeRequest,
+        consent: &PrWorktreeCreationConsent,
+        generation: u64,
+        cancellation: &CancellationToken,
+        progress: &async_channel::Sender<WorktreeProgressEvent>,
+    ) -> WorktreeOperationReport {
+        self.create_worktree_journaled_with_pr_consent(
+            store,
+            request,
+            Some(consent),
+            generation,
+            cancellation,
+            progress,
+        )
+    }
+
+    #[cfg(feature = "ui")]
+    fn create_worktree_journaled_with_pr_consent(
+        &self,
+        store: &StateStore,
+        request: &CreateWorktreeRequest,
+        consent: Option<&PrWorktreeCreationConsent>,
+        generation: u64,
+        cancellation: &CancellationToken,
+        progress: &async_channel::Sender<WorktreeProgressEvent>,
+    ) -> WorktreeOperationReport {
+        let created_at = operation_timestamp();
+        let emit = |stage| {
+            let _ = progress.try_send(WorktreeProgressEvent {
+                operation_id: request.operation_id,
+                generation,
+                stage,
+            });
+        };
+        emit(WorktreeProgressStage::Validating);
+        let failure_report = |state, detail: String| WorktreeOperationReport {
+            operation_id: request.operation_id,
+            generation,
+            request: Some(request.clone()),
+            state,
+            outcome: None,
+            detail,
+            created_at_unix_ms: created_at,
+        };
+        let mut journal = match self.prepare_worktree_journal(request, generation, cancellation) {
+            Ok(journal) => journal,
+            Err(error) => {
+                if cancellation.is_cancelled() {
+                    // Discovery is read-only and begin_operation has not run:
+                    // service control flow proves that no mutation was attempted.
+                    emit(WorktreeProgressStage::Reconciling);
+                    emit(WorktreeProgressStage::Finished);
+                    let mut report = failure_report(
+                        WorktreeOperationState::NotCreated,
+                        "Cancelled during read-only validation; no mutation was accepted".into(),
+                    );
+                    report.outcome = Some(WorktreeCreationOutcome::NotCreated {
+                        failure: repository_warning(&self.git, error),
+                    });
+                    return report;
+                }
+                emit(WorktreeProgressStage::Finished);
+                return failure_report(WorktreeOperationState::MalformedPayload, error.to_string());
+            }
+        };
+        if let Some(consent) = consent {
+            if let Err(error) = consent.validate_request(&journal.request) {
+                emit(WorktreeProgressStage::Finished);
+                let detail =
+                    format!("PR checkout consent changed: {error}; prepare checkout again");
+                let failure = process_failure(
+                    &CommandSpec::new(&self.git),
+                    ProcessFailureKind::Io,
+                    &detail,
+                    false,
+                );
+                let mut report = failure_report(WorktreeOperationState::NotCreated, detail);
+                report.outcome = Some(WorktreeCreationOutcome::NotCreated { failure });
+                return report;
+            }
+            journal.pr_checkout = Some(consent.clone());
+        }
+        let mut payload = match serde_json::to_value(&journal) {
+            Ok(payload) => payload,
+            Err(error) => {
+                return failure_report(WorktreeOperationState::MalformedPayload, error.to_string());
+            }
+        };
+        let operation = PendingOperation {
+            id: request.operation_id,
+            entity_kind: "worktree_creation".into(),
+            entity_id: journal_identity(&journal.common_dir, &journal.request),
+            action: "create".into(),
+            base_generation: generation,
+            payload: payload.clone(),
+            status: PendingOperationStatus::Pending,
+            created_at_unix_ms: created_at,
+            updated_at_unix_ms: created_at,
+        };
+        // Recreating a missing worktree takes over its identity only once
+        // the replacement operation can be recorded.
+        let admission = if journal.request.replaces_missing
+            && let Some(removed) =
+                missing_registration_at(&journal.common_dir, &journal.request.destination)
+        {
+            applied_worktree_creations(store, &removed).and_then(|creations| {
+                store.begin_operation_replacing_worktree_creations(&operation, &creations)
+            })
+        } else {
+            store.begin_operation(&operation)
+        };
+        if let Err(error) = admission {
+            emit(WorktreeProgressStage::Finished);
+            let state = if error.to_string().contains("lease is occupied") {
+                WorktreeOperationState::LeaseConflict
+            } else {
+                WorktreeOperationState::JournalWriteFailed
+            };
+            return failure_report(state, error.to_string());
+        }
+        // From this commit onward every effect is recoverable through this row.
+        let lease = match worktree_lease(&journal.lease_path, true) {
+            Ok(lease) => lease,
+            Err(error) => {
+                journal.state = WorktreeOperationState::OutcomeUnknown;
+                journal.detail = format!("Cannot establish process lease: {error}");
+                return finish_worktree_journal(store, &journal, &payload, created_at, &emit);
+            }
+        };
+        journal.lease_identity = match lease_file_identity(&lease) {
+            Ok(identity) => Some(identity),
+            Err(error) => {
+                emit(WorktreeProgressStage::Finished);
+                return failure_report(
+                    WorktreeOperationState::JournalWriteFailed,
+                    error.to_string(),
+                );
+            }
+        };
+        journal.state = WorktreeOperationState::Running;
+        if let Err(error) = journal.persist(store, &payload).map(|next| payload = next) {
+            emit(WorktreeProgressStage::Finished);
+            return failure_report(
+                WorktreeOperationState::JournalWriteFailed,
+                error.to_string(),
+            );
+        }
+        emit(WorktreeProgressStage::ResolvingBase);
+        let mut journal_write_failed = false;
+        let mut remote_refresh_warning = None;
+        let attempt = (|| -> Result<(), RepositoryError> {
+            if cancellation.is_cancelled() {
+                return Err(process_failure(
+                    &CommandSpec::new(&self.git),
+                    ProcessFailureKind::Cancelled,
+                    "termination requested before Git",
+                    false,
+                )
+                .into());
+            }
+            if let Some(consent) = &journal.pr_checkout
+                && journal
+                    .existing_branch_oid
+                    .as_deref()
+                    .is_some_and(|oid| oid != consent.expected_head().as_str())
+            {
+                return Err(ValidationError::InvalidBranch(
+                        "The existing local branch is not at the reviewed PR commit. Its history was preserved; choose another branch or explicitly open the local work instead".into(),
+                    ).into());
+            }
+            // The durable identity lease must win over changed repository state:
+            // a replay is still a conflict after an earlier attempt made a branch.
+            if journal.existing_branch_oid.is_some()
+                && !(matches!(&journal.request.base, BaseRevision::LocalBranch(branch) if branch == &journal.request.branch)
+                    || (journal.request.track
+                        && matches!(&journal.request.base, BaseRevision::RemoteRef(_)))
+                    || journal.pr_checkout.as_ref().is_some_and(|consent| {
+                        !consent.tracks_remote()
+                            && journal.existing_branch_oid.as_deref() == Some(consent.expected_head().as_str())
+                            && matches!(&journal.request.base, BaseRevision::ObjectId(oid) if oid == consent.expected_head().as_str())
+                    }))
+            {
+                return Err(ValidationError::InvalidBranch(
+                    "Branch already exists; resolve it as an existing branch instead of overriding its base".into()
+                ).into());
+            }
+            if let Some(worktree) = self
+                .list_worktrees(&journal.request.repository, cancellation)?
+                .iter()
+                .find(|worktree| {
+                    worktree.branch.as_deref() == Some(journal.request.branch.full_ref().as_str())
+                        && !(journal.request.replaces_missing
+                            && missing_registration(worktree, &journal.request.destination))
+                })
+            {
+                return Err(ValidationError::InvalidBranch(format!(
+                    "Branch is already checked out at {}; no branch was changed",
+                    worktree.path.display()
+                ))
+                .into());
+            }
+            // Fetch is a mutation too: journal its intention before updating any
+            // remote-tracking ref. Force only that cache, never a local branch.
+            journal.effects_started = true;
+            journal
+                .persist(store, &payload)
+                .map(|next| payload = next)
+                .map_err(|error| {
+                    journal_write_failed = true;
+                    ValidationError::Io(format!("journal write failed: {error}"))
+                })?;
+            if let Some(consent) = &journal.pr_checkout {
+                self.fetch_reviewed_pr_creation_head(
+                    &journal.request,
+                    consent,
+                    &lease,
+                    cancellation,
+                )?;
+            } else if let BaseRevision::RemoteRef(reference) = &journal.request.base {
+                // A tag with a remote ref's spelling is not a cached branch.
+                let cache_check = self
+                    .git_read(
+                        &journal.request.repository,
+                        ["show-ref", "--verify", "--quiet", "--", reference.as_str()],
+                    )
+                    .env("GIT_NO_LAZY_FETCH", "1");
+                let cache_output = self.run(&cache_check, cancellation)?;
+                let cached = if cache_output.success {
+                    true
+                } else if cache_output.exit_code == Some(1) {
+                    false
+                } else {
+                    return Err(git_failure(&cache_check, cache_output).into());
+                };
+                if journal.request.track || !cached {
+                    let remotes = self.remotes(&journal.request.repository, cancellation)?;
+                    let (remote, branch) = remotes
+                        .iter()
+                        .filter_map(|remote| {
+                            reference
+                                .strip_prefix(&format!("refs/remotes/{}/", remote.name))
+                                .map(|branch| (&remote.name, branch))
+                        })
+                        .max_by_key(|(remote, _)| remote.len())
+                        .ok_or_else(|| {
+                            ValidationError::InvalidBase(format!(
+                                "No configured remote owns {reference}"
+                            ))
+                        })?;
+                    let _remote =
+                        self.checked_remote(&journal.request.repository, remote, cancellation)?;
+                    ValidatedBranchName::parse(branch)?;
+                    // `--refmap=`: the refspec names the one cache this
+                    // creation reads, and the remote's configured mapping
+                    // must not also rewrite whatever other refs it routes the
+                    // fetched branch to.
+                    let mut fetch = self.git_mutation(
+                        &journal.request.repository,
+                        [
+                            "fetch",
+                            "--no-tags",
+                            "--no-recurse-submodules",
+                            "--refmap=",
+                            "--end-of-options",
+                            remote.as_str(),
+                            &format!("+refs/heads/{branch}:{reference}"),
+                        ],
+                    );
+                    fetch.inherited_lease = Some(inherited_worktree_lease(&lease)?);
+                    if let Err(failure) = self.run_checked(&fetch, cancellation) {
+                        if !cached || cancellation.is_cancelled() {
+                            return Err(failure.into());
+                        }
+                        remote_refresh_warning = Some(format!(
+                            "Remote refresh failed; using cached {reference}: {}",
+                            failure.reported_detail()
+                        ));
+                        // The outcome's warnings are what the app shows, so
+                        // say which ref the worktree was created from.
+                        let mut warning = failure;
+                        warning.message = format!(
+                            "Could not refresh {reference}; created from its last fetched commit"
+                        );
+                        journal.warnings.push(warning);
+                    }
+                }
+            }
+            // Resolve exact typed refs before peeling their objects. A full ref
+            // passed to rev-parse can still fall through to a similarly named
+            // tag or remote if the branch disappeared after input resolution.
+            let exact_ref = match &journal.request.base {
+                BaseRevision::LocalBranch(branch) => Some(branch.full_ref()),
+                BaseRevision::RemoteRef(reference) => Some(reference.clone()),
+                BaseRevision::ObjectId(_) => None,
+            };
+            let base_revision = if let Some(reference) = exact_ref {
+                self.resolve_exact_ref_oid(&journal.request.repository, &reference, cancellation)?
+                    .to_string()
+            } else {
+                journal.request.base.revision_argument()
+            };
+            let resolve = self.git_read(
+                &journal.request.repository,
+                [
+                    OsString::from("rev-parse"),
+                    OsString::from("--verify"),
+                    OsString::from("--end-of-options"),
+                    format!("{base_revision}^{{commit}}").into(),
+                ],
+            );
+            let output = self.run_checked(&resolve, cancellation)?;
+            let mut oid = parse_utf8_line(&output.stdout, "base_oid")?;
+            if !is_hex_oid(&oid) {
+                return Err(ValidationError::InvalidBase(oid).into());
+            }
+            if let Some(existing) = &journal.existing_branch_oid {
+                let current = self.resolve_optional_ref(
+                    &journal.request.repository,
+                    &journal.request.branch.full_ref(),
+                    cancellation,
+                )?;
+                if current.as_ref().map(Oid::as_str) != Some(existing.as_str()) {
+                    return Err(ValidationError::InvalidBranch(
+                        "Branch changed while preparing; submit again".into(),
+                    )
+                    .into());
+                }
+                if existing != &oid {
+                    let ahead = self.git_read(
+                        &journal.request.repository,
+                        [
+                            "merge-base",
+                            "--is-ancestor",
+                            oid.as_str(),
+                            existing.as_str(),
+                        ],
+                    );
+                    let output = self.run(&ahead, cancellation)?;
+                    if output.success {
+                        // Locally ahead: keep every local commit.
+                        oid.clone_from(existing);
+                    } else if output.exit_code == Some(1) {
+                        self.run_checked(&self.git_read(&journal.request.repository,
+                            ["merge-base", "--is-ancestor", existing.as_str(), oid.as_str()]), cancellation)
+                            .map_err(|_| ValidationError::InvalidBranch(
+                                "Local and upstream branches diverged; reconcile them before creating a worktree".into()))?;
+                    } else {
+                        return Err(git_failure(&ahead, output).into());
+                    }
+                }
+            }
+            if journal
+                .pr_checkout
+                .as_ref()
+                .is_some_and(|consent| oid != consent.expected_head().as_str())
+            {
+                return Err(ValidationError::InvalidBase(
+                    "The PR branch no longer serves the reviewed commit; refresh the review. No worktree was created".into(),
+                ).into());
+            }
+            journal.base_oid = Some(oid.clone());
+            // Persist intention before the first managed-directory or Git effect.
+            journal.effects_started = true;
+            journal
+                .persist(store, &payload)
+                .map(|next| payload = next)
+                .map_err(|error| {
+                    journal_write_failed = true;
+                    ValidationError::Io(format!("journal write failed: {error}"))
+                })?;
+            if cancellation.is_cancelled() {
+                return Err(process_failure(
+                    &resolve,
+                    ProcessFailureKind::Cancelled,
+                    "termination requested before Git",
+                    false,
+                )
+                .into());
+            }
+            if git_locks_present(&journal.common_dir)
+                .map_err(|e| ValidationError::Io(e.to_string()))?
+            {
+                return Err(ValidationError::Io(
+                    "Git lock contention; no mutation launched".into(),
+                )
+                .into());
+            }
+            self.ensure_creation_destination_ignored(&journal.request, cancellation)?;
+            self.ignore_legacy_managed_worktrees(&journal.request.repository, cancellation)?;
+            fs::create_dir_all(&journal.request.managed_root)
+                .map_err(|e| ValidationError::Io(e.to_string()))?;
+            let plan = self.plan_worktree_creation(&journal.request)?;
+            self.run_checked(&plan.validate_branch, cancellation)?;
+            let branch = self.run(&plan.check_branch_absent, cancellation)?;
+            let mut command = if journal.existing_branch_oid.is_some() {
+                if !branch.success {
+                    return Err(ValidationError::InvalidBranch(
+                        "Existing branch disappeared; submit again".into(),
+                    )
+                    .into());
+                }
+                self.git_mutation(
+                    &journal.request.repository,
+                    [
+                        OsString::from("worktree"),
+                        OsString::from("add"),
+                        OsString::from("--lock"),
+                        OsString::from("--reason"),
+                        format!("cagents:{}", journal.request.operation_id).into(),
+                    ]
+                    .into_iter()
+                    // Takes over only the missing folder's registration:
+                    // resolution refused every other checkout of the branch.
+                    .chain(
+                        journal
+                            .request
+                            .replaces_missing
+                            .then(|| OsString::from("--force")),
+                    )
+                    .chain([
+                        OsString::from("--"),
+                        journal.request.destination.as_os_str().to_owned(),
+                        journal.request.branch.as_str().into(),
+                    ]),
+                )
+            } else {
+                if branch.exit_code != Some(1) {
+                    return Err(ValidationError::InvalidBranch(
+                        "Branch appeared during creation; submit again".into(),
+                    )
+                    .into());
+                }
+                self.create_worktree_command(&journal.request, &oid)?
+            };
+            command.inherited_lease = Some(inherited_worktree_lease(&lease)?);
+            emit(WorktreeProgressStage::RunningGit);
+            self.run_checked(&command, cancellation)?;
+            if journal
+                .existing_branch_oid
+                .as_ref()
+                .is_some_and(|existing| existing != &oid)
+            {
+                let mut advance = self.git_mutation(
+                    &journal.request.destination,
+                    ["merge", "--ff-only", "--no-edit", oid.as_str()],
+                );
+                advance.inherited_lease = Some(inherited_worktree_lease(&lease)?);
+                self.run_checked(&advance, cancellation)?;
+            }
+            journal.checkout_completed = true;
+            journal
+                .persist(store, &payload)
+                .map(|next| payload = next)
+                .map_err(|error| {
+                    journal_write_failed = true;
+                    ValidationError::Io(format!("journal write failed: {error}"))
+                })?;
+            if journal.request.track && !cancellation.is_cancelled() {
+                if let Some(consent) = &journal.pr_checkout {
+                    // Preserve an upstream selected by a post-checkout hook or
+                    // another admitted product action instead of overwriting it.
+                    self.reviewed_pr_creation_endpoint_at(
+                        &journal.request,
+                        consent,
+                        &journal.request.destination,
+                        cancellation,
+                    )?;
+                    self.validate_pr_creation_tracking_at(
+                        &journal.request,
+                        consent,
+                        &journal.request.destination,
+                        false,
+                        cancellation,
+                    )?;
+                }
+                let mut upstream = self.set_upstream_command(&journal.request)?;
+                upstream.inherited_lease = Some(inherited_worktree_lease(&lease)?);
+                self.run_checked(&upstream, cancellation)?;
+            }
+            // Keep Git's operation-id lock until after durable settlement. It is
+            // ownership evidence, not permission to replay or mutate on restart.
+            Ok(())
+        })();
+        journal.detail = match attempt {
+            Ok(()) => remote_refresh_warning
+                .unwrap_or_else(|| "Git exited; reconciling durable outcome".into()),
+            Err(error) => {
+                let detail = error.to_string();
+                journal.warnings.push(repository_warning(&self.git, error));
+                detail
+            }
+        };
+        if journal_write_failed {
+            emit(WorktreeProgressStage::Finished);
+            return failure_report(WorktreeOperationState::JournalWriteFailed, journal.detail);
+        }
+        emit(WorktreeProgressStage::Reconciling);
+        journal.state = WorktreeOperationState::ReconcileRequired;
+        if let Err(error) = journal.persist(store, &payload).map(|next| payload = next) {
+            emit(WorktreeProgressStage::Finished);
+            return failure_report(
+                WorktreeOperationState::JournalWriteFailed,
+                error.to_string(),
+            );
+        }
+        // Closing our reference allows a fresh independent flock to prove that
+        // no inherited child/escaped hook reference is still live.
+        drop(lease);
+        self.settle_worktree_journal(&mut journal, CLEANUP_GRACE);
+        if journal.state == WorktreeOperationState::Created {
+            // Never discard the ownership marker before success is durable.
+            if let Err(error) = journal.persist(store, &payload).map(|next| payload = next) {
+                emit(WorktreeProgressStage::Finished);
+                return failure_report(
+                    WorktreeOperationState::JournalWriteFailed,
+                    error.to_string(),
+                );
+            }
+            self.unlock_created_worktree(&mut journal);
+        }
+        let report = finish_worktree_journal(store, &journal, &payload, created_at, &emit);
+        self.guard_created_pr_checkout_report(&journal, report)
+    }
+
+    #[cfg(feature = "ui")]
+    fn prepare_worktree_journal(
+        &self,
+        request: &CreateWorktreeRequest,
+        generation: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<WorktreeJournal, RepositoryError> {
+        ValidatedBranchName::parse(request.branch.as_str())?;
+        request.base.validate()?;
+        if request.track && matches!(request.base, BaseRevision::ObjectId(_)) {
+            return Err(ValidationError::TrackingRequiresBranch.into());
+        }
+        let common_dir = self.common_dir(&request.repository, cancellation)?;
+        let mut request = request.clone();
+        request.managed_root = canonical_future_path(&request.managed_root)
+            .map_err(|e| ValidationError::Io(e.to_string()))?;
+        request.destination = canonical_future_path(&request.destination)
+            .map_err(|e| ValidationError::Io(e.to_string()))?;
+        if let Some(ignore_root) = &mut request.managed_ignore_root {
+            *ignore_root = canonical_future_path(ignore_root)
+                .map_err(|error| ValidationError::Io(error.to_string()))?;
+            if *ignore_root != request.managed_root && *ignore_root != request.destination {
+                return Err(ValidationError::DestinationOutsideRoot.into());
+            }
+        }
+        if !destination_within_managed_root(&request.destination, &request.managed_root) {
+            return Err(ValidationError::DestinationOutsideRoot.into());
+        }
+        let lease_path =
+            common_dir.join(format!("cagents-operation-{}.lease", request.operation_id));
+        let existing_branch_oid = self
+            .resolve_optional_ref(
+                &request.repository,
+                &request.branch.full_ref(),
+                cancellation,
+            )?
+            .map(|oid| oid.to_string());
+        let warnings = request.resolution_warnings.clone();
+        Ok(WorktreeJournal {
+            version: 1,
+            request,
+            common_dir,
+            generation,
+            state: WorktreeOperationState::Prepared,
+            lease_path,
+            lease_identity: None,
+            effects_started: false,
+            checkout_completed: false,
+            base_oid: None,
+            existing_branch_oid,
+            pr_checkout: None,
+            admin_dir: None,
+            outcome: None,
+            warnings,
+            detail: "Prepared durable worktree request".into(),
+        })
+    }
+
+    fn settle_worktree_journal(&self, journal: &mut WorktreeJournal, lease_grace: Duration) {
+        journal.outcome = None;
+        let evidence = worktree_lease_with_grace(&journal.lease_path, false, lease_grace);
+        let _lease = match evidence {
+            Ok(lease) => {
+                if journal.lease_identity.is_some()
+                    && lease_file_identity(&lease).ok() != journal.lease_identity
+                {
+                    journal.state = WorktreeOperationState::OutcomeUnknown;
+                    journal.detail =
+                        "Process lease identity changed; a prior child may still be live".into();
+                    return;
+                }
+                Some(lease)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !journal.effects_started => {
+                None
+            }
+            Err(error) => {
+                journal.state = WorktreeOperationState::OutcomeUnknown;
+                journal.detail = format!(
+                    "A live/orphaned child or unavailable lease prevents settlement: {error}"
+                );
+                return;
+            }
+        };
+        match git_locks_present(&journal.common_dir) {
+            Ok(false) => {}
+            result => {
+                journal.state = WorktreeOperationState::OutcomeUnknown;
+                journal.detail = format!("Git lock evidence prevents settlement: {result:?}");
+                return;
+            }
+        }
+        // A `rev-parse` that could not run says nothing about the repository:
+        // a spawn refused under load, or a Git that is gone, leaves the
+        // outcome unknown until the next settlement, and is reported as that
+        // rather than as evidence that the repository moved.
+        let current_common = match self.run_checked(
+            &self.git_read(
+                &journal.request.repository,
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            ),
+            &CancellationToken::new(),
+        ) {
+            Ok(output) => parse_path_line(&output.stdout, "common_dir")
+                .ok()
+                .and_then(|path| fs::canonicalize(path).ok()),
+            Err(failure) => {
+                journal.state = WorktreeOperationState::OutcomeUnknown;
+                journal.detail = format!(
+                    "Could not read the repository's common directory; settlement will be \
+                     retried: {failure}"
+                );
+                return;
+            }
+        };
+        if current_common.as_ref() != Some(&journal.common_dir)
+            || canonical_future_path(&journal.request.managed_root)
+                .ok()
+                .as_ref()
+                != Some(&journal.request.managed_root)
+            || canonical_future_path(&journal.request.destination)
+                .ok()
+                .as_ref()
+                != Some(&journal.request.destination)
+        {
+            journal.state = WorktreeOperationState::OutcomeUnknown;
+            journal.detail =
+                "Canonical repository or destination identity changed; no mutation performed"
+                    .into();
+            return;
+        }
+        let failure = process_failure(
+            &CommandSpec::new(&self.git),
+            ProcessFailureKind::Io,
+            &journal.detail,
+            journal.effects_started,
+        );
+        let residual = match self.reconcile_worktree(&journal.request, &CancellationToken::new()) {
+            Ok(residual) => residual,
+            Err(error) => {
+                journal.state = WorktreeOperationState::OutcomeUnknown;
+                journal.detail = format!("Read-only reconciliation failed: {error}");
+                return;
+            }
+        };
+        // Canonical paths and the .git backlink must agree, not just the list entry.
+        let owned = residual
+            .registered_worktree
+            .as_ref()
+            .is_some_and(|worktree| {
+                worktree.branch.as_deref() == Some(journal.request.branch.full_ref().as_str())
+                    && journal
+                        .base_oid
+                        .as_ref()
+                        .is_some_and(|oid| worktree.head_oid.as_ref() == Some(oid))
+                    && worktree.lock.reason.as_deref()
+                        == Some(format!("cagents:{}", journal.request.operation_id).as_str())
+            });
+        let admin_dir = self.created_admin_dir(journal);
+        if residual.branch_exists && owned && admin_dir.is_some() {
+            if let Some(consent) = &journal.pr_checkout {
+                let token = CancellationToken::new();
+                let source = self
+                    .reviewed_pr_creation_endpoint(&journal.request, consent, &token)
+                    .and_then(|_| {
+                        self.reviewed_pr_creation_endpoint_at(
+                            &journal.request,
+                            consent,
+                            &journal.request.destination,
+                            &token,
+                        )
+                    })
+                    .and_then(|_| {
+                        self.validate_pr_creation_tracking(&journal.request, consent, true, &token)
+                    });
+                if let Err(error) = source {
+                    journal.state = WorktreeOperationState::OutcomeUnknown;
+                    journal.detail = format!(
+                        "PR checkout source changed before settlement: {error}; inspect the retained worktree"
+                    );
+                    journal.outcome =
+                        Some(WorktreeCreationOutcome::OutcomeUnknown { failure, residual });
+                    return;
+                }
+            }
+            journal.admin_dir = admin_dir;
+            journal.state = WorktreeOperationState::Created;
+            journal.outcome = Some(WorktreeCreationOutcome::Created {
+                worktree: residual.registered_worktree.expect("ownership checked"),
+                warnings: journal.warnings.clone(),
+            });
+            journal.detail = if journal.warnings.is_empty() {
+                "Created; branch, registration, destination and process lease reconciled".into()
+            } else {
+                format!("Created with warning: {}", journal.detail)
+            };
+        } else if (!residual.branch_exists
+            || journal.existing_branch_oid.as_ref().is_some_and(|before| {
+                self.resolve_optional_ref(
+                    &journal.request.repository,
+                    &journal.request.branch.full_ref(),
+                    &CancellationToken::new(),
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|current| current.as_str() == before)
+            }))
+            && residual.registered_worktree.is_none()
+            && residual.destination == DestinationResidualState::Absent
+        {
+            journal.state = WorktreeOperationState::NotCreated;
+            journal.outcome = Some(WorktreeCreationOutcome::NotCreated { failure });
+        } else {
+            journal.state = WorktreeOperationState::OutcomeUnknown;
+            journal.outcome = Some(WorktreeCreationOutcome::OutcomeUnknown { failure, residual });
+            journal.detail = "Partial or unowned state; inspect manually, do not retry".into();
+        }
+    }
+
+    /// The created worktree's administrative directory, when the destination
+    /// is evidently the worktree this journal created.
+    fn created_admin_dir(&self, journal: &WorktreeJournal) -> Option<PathBuf> {
+        let token = CancellationToken::new();
+        let destination = &journal.request.destination;
+        if fs::canonicalize(destination).ok().as_ref() != Some(destination) {
+            return None;
+        }
+        let git_dir = self.git_dir(destination, &token).ok()?;
+        // A linked worktree must resolve to its own administrative directory,
+        // whose backlink names exactly this destination's .git file.
+        if git_dir.parent() != Some(journal.common_dir.join("worktrees").as_path())
+            || fs::read(git_dir.join("gitdir"))
+                .ok()
+                .map(|bytes| bytes_to_path(trim_one_line_ending(&bytes)))
+                .as_ref()
+                != Some(&destination.join(".git"))
+            || fs::read(git_dir.join("commondir"))
+                .ok()
+                .map(|bytes| git_dir.join(bytes_to_path(trim_one_line_ending(&bytes))))
+                .and_then(|path| fs::canonicalize(path).ok())
+                .as_ref()
+                != Some(&journal.common_dir)
+        {
+            return None;
+        }
+        if journal.checkout_completed {
+            return Some(git_dir);
+        }
+        // HEAD and backlinks precede checkout in Git. Without a recorded
+        // successful exit, require a real index and a clean index/worktree
+        // comparison; partial checkout and subsequent edits remain unknown.
+        let clean = fs::symlink_metadata(git_dir.join("index"))
+            .is_ok_and(|metadata| metadata.is_file())
+            && self
+                .run_checked(
+                    &self.git_read(
+                        destination,
+                        ["status", "--porcelain=v2", "-z", "--untracked-files=all"],
+                    ),
+                    &token,
+                )
+                .is_ok_and(|output| output.stdout.is_empty());
+        clean.then_some(git_dir)
+    }
+
+    /// Only the original live request may clean up its own Git lock. Startup
+    /// reconciliation deliberately never calls this mutating helper.
+    #[cfg(feature = "ui")]
+    fn unlock_created_worktree(&self, journal: &mut WorktreeJournal) {
+        let cleanup = (|| -> Result<(), RepositoryError> {
+            let lease = worktree_lease_with_grace(&journal.lease_path, false, CLEANUP_GRACE)
+                .map_err(|error| ValidationError::Io(error.to_string()))?;
+            if lease_file_identity(&lease).ok() != journal.lease_identity {
+                return Err(ValidationError::Io(
+                    "operation lease identity changed; left worktree locked".into(),
+                )
+                .into());
+            }
+            let worktree = self
+                .list_worktrees(&journal.request.repository, &CancellationToken::new())?
+                .into_iter()
+                .find(|worktree| worktree.path == journal.request.destination)
+                .ok_or_else(|| {
+                    ValidationError::Io("created worktree is no longer registered".into())
+                })?;
+            if worktree.lock.reason.as_deref()
+                != Some(format!("cagents:{}", journal.request.operation_id).as_str())
+                || worktree.branch.as_deref() != Some(journal.request.branch.full_ref().as_str())
+            {
+                return Err(ValidationError::Io(
+                    "worktree lock ownership changed; left lock untouched".into(),
+                )
+                .into());
+            }
+            let mut unlock = self.git_mutation(
+                &journal.request.repository,
+                [
+                    OsString::from("worktree"),
+                    OsString::from("unlock"),
+                    journal.request.destination.as_os_str().to_owned(),
+                ],
+            );
+            unlock.inherited_lease = Some(inherited_worktree_lease(&lease)?);
+            self.run_checked(&unlock, &CancellationToken::new())?;
+            if let Some(WorktreeCreationOutcome::Created { worktree, .. }) = &mut journal.outcome {
+                worktree.lock = WorktreeLock::default();
+            }
+            Ok(())
+        })();
+        if let Err(error) = cleanup {
+            journal.detail = format!("{}; worktree unlock warning: {error}", journal.detail);
+            journal.warnings.push(repository_warning(&self.git, error));
+        }
+        if let Some(WorktreeCreationOutcome::Created { warnings, .. }) = &mut journal.outcome {
+            warnings.clone_from(&journal.warnings);
+        }
+    }
+
+    /// Rehydrates all journaled rows, including durable terminal results. Only
+    /// unresolved well-formed rows are inspected; nothing is ever replayed.
+    pub fn rehydrate_worktree_operations(
+        &self,
+        store: &StateStore,
+    ) -> Result<Vec<WorktreeOperationReport>, StoreError> {
+        let mut reports = Vec::new();
+        for operation in store.journaled_worktree_operations()? {
+            let parsed = serde_json::from_value::<WorktreeJournal>(operation.payload.clone());
+            let mut journal = match parsed {
+                Ok(journal)
+                    if journal.version == 1
+                        && operation.action == "create"
+                        && match operation.status {
+                            PendingOperationStatus::Applied => {
+                                journal.state == WorktreeOperationState::Created
+                                    && matches!(
+                                        &journal.outcome,
+                                        Some(WorktreeCreationOutcome::Created { .. })
+                                    )
+                            }
+                            PendingOperationStatus::RolledBack => {
+                                journal.state == WorktreeOperationState::NotCreated
+                                    && matches!(
+                                        &journal.outcome,
+                                        Some(WorktreeCreationOutcome::NotCreated { .. })
+                                    )
+                            }
+                            _ => matches!(
+                                journal.state,
+                                WorktreeOperationState::Prepared
+                                    | WorktreeOperationState::Running
+                                    | WorktreeOperationState::ReconcileRequired
+                                    | WorktreeOperationState::OutcomeUnknown
+                            ),
+                        }
+                        && journal.request.operation_id == operation.id
+                        && journal.generation == operation.base_generation
+                        && operation.entity_id
+                            == journal_identity(&journal.common_dir, &journal.request)
+                        && journal.lease_path
+                            == journal
+                                .common_dir
+                                .join(format!("cagents-operation-{}.lease", operation.id))
+                        && destination_within_managed_root(
+                            &journal.request.destination,
+                            &journal.request.managed_root,
+                        )
+                        && journal.common_dir.is_absolute()
+                        && journal.request.managed_root.is_absolute()
+                        && journal.request.destination.is_absolute()
+                        && [
+                            &journal.common_dir,
+                            &journal.request.managed_root,
+                            &journal.request.destination,
+                        ]
+                        .iter()
+                        .all(|path| {
+                            !path
+                                .components()
+                                .any(|part| matches!(part, std::path::Component::ParentDir))
+                        })
+                        // Fetch can start before the checkout target is resolved.
+                        // A missing target cannot establish Created ownership.
+                        && journal.base_oid.as_ref().is_none_or(|oid| is_hex_oid(oid))
+                        && journal
+                            .existing_branch_oid
+                            .as_ref()
+                            .is_none_or(|oid| is_hex_oid(oid))
+                        && (!journal.checkout_completed
+                            || (journal.effects_started && journal.base_oid.is_some()))
+                        && ValidatedBranchName::parse(journal.request.branch.as_str()).is_ok()
+                        && journal.request.base.validate().is_ok()
+                        && journal.valid_pr_checkout_evidence() =>
+                {
+                    journal
+                }
+                _ => {
+                    reports.push(WorktreeOperationReport {
+                        operation_id: operation.id, generation: operation.base_generation, request: None,
+                        state: WorktreeOperationState::MalformedPayload, outcome: None,
+                        detail: "Unsupported, malformed or identity-mismatched worktree journal; no mutation performed".into(),
+                        created_at_unix_ms: operation.created_at_unix_ms,
+                    });
+                    continue;
+                }
+            };
+            if matches!(
+                operation.status,
+                PendingOperationStatus::Pending | PendingOperationStatus::NeedsReconciliation
+            ) {
+                // Settlement at launch races every process the daemon is
+                // starting - restored terminals, status polls - and each of
+                // those briefly holds a copy of this lease between fork and
+                // exec. Read without grace, that copy was "a live child" and
+                // an operation that had in fact settled was handed to the
+                // user to reconcile by hand. The grace is the same bound the
+                // in-process path accepts, and costs nothing uncontended.
+                self.settle_worktree_journal(&mut journal, CLEANUP_GRACE);
+                reports.push(finish_worktree_journal(
+                    store,
+                    &journal,
+                    &operation.payload,
+                    operation.created_at_unix_ms,
+                    &|_| {},
+                ));
+            } else {
+                reports.push(self.guard_created_pr_checkout_report(
+                    &journal,
+                    journal.report(operation.created_at_unix_ms),
+                ));
+            }
+        }
+        Ok(reports)
+    }
+}
+
+fn finish_worktree_journal(
+    store: &StateStore,
+    journal: &WorktreeJournal,
+    prior: &serde_json::Value,
+    created: i64,
+    emit: &impl Fn(WorktreeProgressStage),
+) -> WorktreeOperationReport {
+    let mut report = journal.report(created);
+    if let Err(error) = journal.persist(store, prior) {
+        report.state = WorktreeOperationState::JournalWriteFailed;
+        report.outcome = None;
+        report.detail = format!("Journal settlement failed; durable recovery is required: {error}");
+    }
+    emit(WorktreeProgressStage::Finished);
+    report
+}
+
+fn lease_file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}

@@ -1,6 +1,23 @@
 //! Reviewed PR identity carried through the existing creation journal.
-use super::*;
-use crate::github::{GitHubRepoKey, remote_repository_key};
+#[cfg(feature = "ui")]
+use super::inherited_worktree_lease;
+use super::{WorktreeJournal, WorktreeOperationReport, WorktreeOperationState};
+#[cfg(feature = "ui")]
+use crate::repository::{ProcessFailure, ProcessFailureKind};
+use crate::{
+    github::{GitHubRepoKey, remote_repository_key},
+    repository::{
+        BaseRevision, CancellationToken, CreateWorktreeRequest, Oid, ProcessExecutor,
+        RepositoryError, RepositoryService, ValidatedBranchName, ValidationError,
+        WorktreeCreationOutcome, WorktreeInput,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+#[cfg(feature = "ui")]
+use std::{ffi::OsString, fs};
+#[cfg(feature = "ui")]
+use uuid::Uuid;
 
 /// Immutable consent for a new PR checkout. It does not authorize opening an
 /// existing, different local commit or changing the selected PR source.

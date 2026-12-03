@@ -10,7 +10,7 @@ use std::{
 };
 mod effect;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const CONFIG_LIMIT: u64 = 4 * 1024 * 1024;
 
