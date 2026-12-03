@@ -701,6 +701,7 @@ mod tests {
             app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
                 model: replacement,
                 closed: vec![],
+                proof: None,
             }),
         );
         assert_eq!(app.terminal_save.entries[&card].retry, Some(operation));
