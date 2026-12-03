@@ -961,7 +961,7 @@ fn emitted_seed_replies_are_additive_and_apply_closed_before_panes() {
         panes: vec![stale, closed.clone(), added.clone()],
         closed: vec![closed.id],
     };
-    let mut app = context_inspector_test_app(false);
+    let mut app = crate::app::tests::context_inspector_test_app(false);
     let (publisher, requests) = test_model_channel();
     app.workspace_model_tx = publisher;
     assert!(app.publish_model_edit(edit.clone()));
