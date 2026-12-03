@@ -3969,6 +3969,20 @@ fn start_publishing(
         let installed_handle = record.handle.clone();
         let mut learned_login_identity = false;
         if let Some((original, requested)) = direct_resume {
+            if requested.login_refusal {
+                let Some(ServerResponse::ChatAttached { snapshot, .. }) = &response else {
+                    unreachable!("direct login recovery requires a confirmed snapshot");
+                };
+                if snapshot.exited || !snapshot.ready || record.handle.is_completed() {
+                    let failure = record.handle.failure().unwrap_or_else(|| {
+                        "The provider stopped before the reopened conversation could attach".into()
+                    });
+                    drop(state);
+                    drop(publication_store);
+                    let _ = record.handle.close();
+                    return Err(retryable_unavailable(failure));
+                }
+            }
             if !requested.login_refusal
                 && requested.permission_mode.is_some()
                 && original.source.terminal.is_some()
@@ -5171,10 +5185,13 @@ fn confirm_direct_resume(
                 "Reopening the conversation was cancelled",
             ));
         }
+        if let Some(failure) = handle.failure() {
+            return Err(retryable_unavailable(failure));
+        }
         if handle.is_completed() {
-            return Err(retryable_unavailable(handle.failure().unwrap_or_else(
-                || "The provider stopped before reopening the conversation".to_owned(),
-            )));
+            return Err(retryable_unavailable(
+                "The provider stopped before reopening the conversation",
+            ));
         }
         if handle.is_ready()
             && handle
