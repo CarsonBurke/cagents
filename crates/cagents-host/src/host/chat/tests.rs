@@ -1166,7 +1166,7 @@ fn native_constructor_history_uses_effective_source_selected_and_unset_home_with
 #[test]
 fn upgrade_history_validation_keeps_recorded_home_after_live_working_directory_disappears() {
     use std::{
-        io::Read,
+        io::{self, Read},
         os::fd::{AsRawFd, FromRawFd},
     };
     const ID: &str = "12345678-1234-4234-8234-123456789abc";
@@ -1180,29 +1180,44 @@ fn upgrade_history_validation_keeps_recorded_home_after_live_working_directory_d
         .collect();
     let home_a = root.path().join("recorded-home");
     let home_b = root.path().join("daemon-home");
-    let mut watches = Vec::new();
-    for (home, body) in [(&home_a, "recorded-A"), (&home_b, "unrelated-B")] {
+    // SAFETY: inotify_init1 accepts only flags.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    assert!(fd >= 0, "opening inotify: {}", io::Error::last_os_error());
+    // SAFETY: inotify_init1 returned an owned descriptor.
+    let mut watcher = unsafe { std::fs::File::from_raw_fd(fd) };
+    let watch_history = |home: &std::path::Path, body: &str| {
         let file = home
             .join(".claude/projects")
             .join(&project)
             .join(format!("{ID}.jsonl"));
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, json!({"type":"user","uuid":"private-prompt","parentUuid":null,"sessionId":ID,"message":{"role":"user","content":body}}).to_string()+"\n").unwrap();
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        assert!(fd >= 0);
-        let watcher = unsafe { std::fs::File::from_raw_fd(fd) };
+        let prompt = json!({
+            "type": "user",
+            "uuid": "private-prompt",
+            "parentUuid": null,
+            "sessionId": ID,
+            "message": {"role": "user", "content": body},
+        });
+        std::fs::write(&file, format!("{prompt}\n")).unwrap();
         let path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the descriptor is live and the path is a valid C string.
+        let watch = unsafe {
+            libc::inotify_add_watch(
+                watcher.as_raw_fd(),
+                path.as_ptr(),
+                libc::IN_OPEN | libc::IN_ACCESS,
+            )
+        };
         assert!(
-            unsafe {
-                libc::inotify_add_watch(
-                    watcher.as_raw_fd(),
-                    path.as_ptr(),
-                    libc::IN_OPEN | libc::IN_ACCESS,
-                )
-            } >= 0
+            watch >= 0,
+            "watching {}: {}",
+            file.display(),
+            io::Error::last_os_error()
         );
-        watches.push(watcher);
-    }
+        watch
+    };
+    let recorded_watch = watch_history(&home_a, "recorded-A");
+    let daemon_watch = watch_history(&home_b, "unrelated-B");
     let launch = chat::Launch {
         provider: Provider::Claude,
         session_id: Some(ID.into()),
@@ -1234,15 +1249,39 @@ fn upgrade_history_validation_keeps_recorded_home_after_live_working_directory_d
     )
     .unwrap();
     assert_eq!(restored, launch.recipe.environment);
-    let mut bytes = [0_u8; 256];
+    let mut accessed_recorded_home = false;
+    let mut bytes = [0_u8; 4096];
+    loop {
+        let len = match watcher.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(len) => len,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("reading inotify: {error}"),
+        };
+        // Watches on individual files have no names in the event records.
+        let (events, remainder) = bytes[..len].as_chunks::<{ size_of::<libc::inotify_event>() }>();
+        assert!(remainder.is_empty());
+        for header in events {
+            // SAFETY: the header contains a complete event of integer fields.
+            let event = unsafe {
+                header
+                    .as_ptr()
+                    .cast::<libc::inotify_event>()
+                    .read_unaligned()
+            };
+            assert_eq!(event.len, 0);
+            assert_eq!(event.mask & libc::IN_Q_OVERFLOW, 0, "inotify lost events");
+            assert_ne!(
+                event.wd, daemon_watch,
+                "upgrade validation must not read daemon B"
+            );
+            accessed_recorded_home |= event.wd == recorded_watch;
+        }
+    }
     assert!(
-        watches[0].read(&mut bytes).unwrap() > 0,
+        accessed_recorded_home,
         "actual upgrade factory must read recorded A"
-    );
-    assert_eq!(
-        watches[1].read(&mut bytes).unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock,
-        "upgrade validation must not read daemon B"
     );
     assert_eq!(launch, issued);
 }
