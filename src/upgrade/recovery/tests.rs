@@ -4486,6 +4486,7 @@ fn retiring_verifier_recovers_interrupted_checkpoint_custody() {
     use crate::update::recovery::{
         Census as UpdateCensus, Outcome, Receipt, verify_file, verify_file_retiring,
     };
+    use crate::workspace_model::metadata;
     use std::time::{Duration, Instant};
 
     const PRIVATE: &str = "CAGENTS_TEST_RETIRING_VERIFIER_ROOT";
@@ -4583,6 +4584,12 @@ fn retiring_verifier_recovers_interrupted_checkpoint_custody() {
         (
             ClientRequest::StartupState,
             ServerResponse::StartupState(StartupState::Ready),
+        ),
+        (
+            ClientRequest::ReadWorkspaceMetadata {
+                query: metadata::Query::Identity,
+            },
+            ServerResponse::WorkspaceMetadata(metadata::Reply::Identity(uuid::Uuid::from_u128(1))),
         ),
         (
             ClientRequest::ListPage { after: None },
