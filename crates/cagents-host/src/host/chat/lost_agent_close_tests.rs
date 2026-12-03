@@ -1109,7 +1109,7 @@ fn an_earlier_boot_resume_keeps_the_account_home_it_ran_under() {
 }
 
 #[test]
-fn a_prepared_system_claude_resume_preserves_the_unset_selector() {
+fn a_prepared_relative_system_claude_resume_reads_the_child_home_without_setting_a_selector() {
     let host = host();
     let fixture = retained_source(&host, "earlier-boot");
     let original_home = fixture.directory.path().join("claude");
@@ -1122,10 +1122,11 @@ fn a_prepared_system_claude_resume_preserves_the_unset_selector() {
         .recipe
         .unset_environment
         .insert("CLAUDE_CONFIG_DIR".into());
-    source.launch.recipe.environment.insert(
-        "HOME".into(),
-        fixture.directory.path().to_str().unwrap().into(),
-    );
+    source
+        .launch
+        .recipe
+        .environment
+        .insert("HOME".into(), "..".into());
     std::fs::write(
         &source.launch.recipe.program,
         format!(
@@ -1143,6 +1144,7 @@ printf '%s' "$result" > '{}'
     else {
         panic!("expected a prepared system-account resume");
     };
+    let id = session.id;
     process_inner(
         &host,
         0,
@@ -1160,6 +1162,16 @@ printf '%s' "$result" > '{}'
             .filter(|value| !value.is_empty())
     });
     assert_eq!(selector, "unset");
+    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    handle.set_visible(true);
+    crate::test_timing::wait_for("the saved prompt under the relative home", || {
+        handle.snapshot(None).filter(|snapshot| {
+            snapshot.items.iter().any(|item| {
+                matches!(&item.content,
+                chat::ItemContent::Text { text, .. } if text == "lost agent question")
+            })
+        })
+    });
 }
 
 #[test]

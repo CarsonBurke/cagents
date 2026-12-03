@@ -1411,12 +1411,6 @@ fn ensure_credential_roots(
         if let Some(selected) = selected.filter(|value| !value.is_empty()) {
             paths.push(cwd.join(selected));
         } else if let Some(home) = effective("HOME").filter(|value| !value.is_empty()) {
-            // Main's Claude saved-history fallback resolves a relative HOME
-            // against daemon cwd, unlike the spawned provider's launch cwd.
-            // Admission cannot infer a single physical root from that value.
-            if variable == "CLAUDE_CONFIG_DIR" && Path::new(&home).is_relative() {
-                unknown_root = true;
-            }
             paths.push(cwd.join(home).join(fallback));
         } else {
             unknown_root = true;
@@ -2512,16 +2506,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn relative_claude_home_fallback_cannot_prove_a_constructor_root() {
+    fn relative_claude_home_fallback_checks_the_launch_directory() {
         let root = tempfile::tempdir().unwrap();
         let homes = Homes::at(root.path().join("homes"));
         let store = Store::at(root.path().join("registry"));
-        let selected = root.path().join("reserved");
         let cwd = root.path().join("working");
         let foreign = root.path().join("foreign");
-        for path in [&selected, &cwd, &foreign] {
-            std::fs::create_dir(path).unwrap();
-        }
+        let selected = cwd.join("relative-home/.claude");
+        std::fs::create_dir_all(&selected).unwrap();
+        std::fs::create_dir(&foreign).unwrap();
         let host = host();
         let reservation = Reservation::test_install(
             &host,
@@ -2538,8 +2531,7 @@ pub(crate) mod tests {
             ("HOME".into(), "relative-home".into()),
             ("CODEX_HOME".into(), foreign.display().to_string()),
         ]);
-        // The old guard proved cwd/relative-home, although actual resumed
-        // Claude history resolves the fallback against the daemon directory.
+        // The relative default and explicit override name different homes.
         assert!(ensure_launch(&host, &cwd, &environment, &BTreeSet::new(), false).is_err());
         environment.insert("CLAUDE_CONFIG_DIR".into(), String::new());
         assert!(ensure_launch(&host, &cwd, &environment, &BTreeSet::new(), false).is_err());
