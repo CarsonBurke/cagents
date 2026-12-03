@@ -6322,7 +6322,12 @@ impl Cagents {
         // A shell can start either provider's CLI. Give it the same default
         // homes as native conversations, and persist those choices in its
         // launch recipe so a restored terminal never silently changes login.
-        for provider in Account::PROVIDERS {
+        // Antigravity names its home in the command it runs, which a shell
+        // does not run, so it has none to bind here.
+        for provider in Account::PROVIDERS
+            .into_iter()
+            .filter(|provider| account::home_variable(*provider).is_some())
+        {
             let account = self.default_account_for_directory(provider, &working_directory);
             if crate::device::is_remote() {
                 launch

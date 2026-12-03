@@ -962,7 +962,7 @@ fn command_with_path(account: &Account, program: &Path, search_path: Option<&OsS
 
 /// Check the CLI before starting a probe or offering a scoped sign-in. Old
 /// versions can use the system keyring, which cannot attest this account home.
-pub(crate) async fn require_antigravity_account_home(
+pub async fn require_antigravity_account_home(
     program: &Path,
     search_path: Option<&OsStr>,
 ) -> Result<(), String> {
@@ -2406,7 +2406,7 @@ mod tests {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.args(["--exact", "account::probe::tests::selected_home_probes_remove_inherited_credentials_but_system_keeps_them", "--nocapture"])
                 .env(CHILD, "1").env("HOME", directory.path()).env("PATH", "/usr/bin:/bin");
-            for provider in Account::ISOLATED_PROVIDERS {
+            for provider in Account::PROVIDERS {
                 for name in super::super::credential_overrides(provider) {
                     child.env(name, "fixture-only");
                 }
@@ -2414,7 +2414,7 @@ mod tests {
             assert!(child.status().unwrap().success());
             return;
         }
-        for provider in Account::ISOLATED_PROVIDERS {
+        for provider in Account::PROVIDERS {
             let home = std::env::temp_dir();
             for account in [
                 Account::system(provider),

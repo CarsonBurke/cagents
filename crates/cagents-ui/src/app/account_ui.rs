@@ -49,7 +49,7 @@ use crate::account::{
     registry::{self, Registered, Registry, Store},
     schedule::{self, Millis, Schedule, Trigger},
 };
-use crate::agent::Provider;
+use crate::agent::{Provider, antigravity};
 use crate::interaction::{RichTip, TipRow, TipTone};
 use crate::settings::AccountUsageDisplay;
 
@@ -560,9 +560,32 @@ impl State {
         }
         if account.account.is_system() {
             "System default".into()
+        } else if let Some(number) = self.unnamed_number(account) {
+            format!("{} account {number}", account.name())
         } else {
             format!("{} account", account.name())
         }
+    }
+
+    /// Which of its provider's accounts that nothing names `account` is, in
+    /// the order they were added, when there are several to tell apart.
+    /// Antigravity reports no address, so its accounts are otherwise alike
+    /// until the reader names them.
+    fn unnamed_number(&self, account: &AccountState) -> Option<usize> {
+        if account.account.provider != Provider::Antigravity {
+            return None;
+        }
+        let unnamed = |other: &&AccountState| {
+            !other.account.is_system()
+                && !other.account.is_brokered()
+                && !other.account.is_linked()
+                && other.email(&self.registry).is_none()
+                && self.registry.label(&other.account).is_none()
+        };
+        let mut others = self.of(account.account.provider).filter(unnamed);
+        let position = others.by_ref().position(|other| other.id == account.id)?;
+        let several = position > 0 || others.next().is_some();
+        several.then_some(position + 1)
     }
 
     /// Why `account` cannot be trusted to be the login it is listed as, if
@@ -2768,8 +2791,23 @@ fn login_arguments(provider: Provider, device: bool) -> Option<&'static [&'stati
 }
 
 /// Antigravity's sign-in, which its ACP server offers a client to run in a
-/// terminal: Google's, in the browser, after which `agy` exits.
+/// terminal: Google's, in the browser, after which `agy` exits. The account's
+/// home is bound into it as an option (see [`Account::bind_home`]).
 const ANTIGRAVITY_LOGIN: &[&str] = &["acp", "--login", "--disable-telemetry"];
+
+/// What a reader signing in to Antigravity is told about its telemetry: the
+/// sign-in runs with it off, but Google keeps the setting with the account.
+const ANTIGRAVITY_TELEMETRY_NOTE: &str = "Google stores \u{201c}Enable Telemetry\u{201d} with the signed-in account; turn it off in agy's /config.";
+
+/// "a" or "an" before the provider's name, capitalized at a sentence start.
+fn article(provider: Provider, capital: bool) -> &'static str {
+    match (provider == Provider::Antigravity, capital) {
+        (true, true) => "An",
+        (true, false) => "an",
+        (false, true) => "A",
+        (false, false) => "a",
+    }
+}
 
 /// The terminal that runs `account`'s login command: the CLI at `program`,
 /// the same executable the probes run, started in the reader's home - not in
@@ -2876,6 +2914,15 @@ fn signs_in(account: &Account, recipe: &LaunchRecipe) -> bool {
     if sign_in_provider(recipe) != Some(account.provider) {
         return false;
     }
+    // Antigravity names the home it signs in to on its command line; naming
+    // none signs in the system account.
+    if account.provider == Provider::Antigravity {
+        return match antigravity::selected_home(&recipe.arguments) {
+            Ok(Some(named)) => resolved_home(account).as_deref() == Some(named),
+            Ok(None) => account.is_system(),
+            Err(_) => false,
+        };
+    }
     // A provider without a home of its own, as Muse, has only its system
     // account, which every one of its sign-ins signs in.
     let Some(variable) = account::home_variable(account.provider) else {
@@ -2921,6 +2968,15 @@ pub(super) fn is_sign_in(recipe: &LaunchRecipe) -> bool {
 /// [`login_arguments`] gives, or Claude's older `auth login`.
 fn sign_in_provider(recipe: &LaunchRecipe) -> Option<Provider> {
     let (provider, arguments) = Provider::launched(recipe)?;
+    // Antigravity's account is an option of the command itself, so the login
+    // is the same command whichever account's home it names.
+    let mut unbound;
+    let mut arguments = arguments;
+    if provider == Provider::Antigravity {
+        unbound = arguments.to_vec();
+        antigravity::bind_home(&mut unbound, None).ok()?;
+        arguments = &unbound;
+    }
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let login = [false, true]
         .into_iter()
@@ -2966,6 +3022,14 @@ enum RecipeHome<'a> {
 impl<'a> RecipeHome<'a> {
     /// `None` for a provider without a home variable.
     fn of(provider: Provider, recipe: &'a LaunchRecipe) -> Option<Self> {
+        if provider == Provider::Antigravity {
+            // Its home is an option of its command: without one it resolves
+            // its own default, and an unreadable one belongs to no account.
+            return match antigravity::selected_home(&recipe.arguments).ok()? {
+                Some(home) => Some(Self::Named(home)),
+                None => Some(Self::Default),
+            };
+        }
         let variable = account::home_variable(provider)?;
         if recipe.unset_environment.contains(variable) {
             return Some(Self::Default);
@@ -2977,6 +3041,20 @@ impl<'a> RecipeHome<'a> {
                 .filter(|value| !value.is_empty())
                 .map_or(Self::Inherited, |home| Self::Named(Path::new(home))),
         )
+    }
+}
+
+/// Whether `recipe` names a home for `provider` itself, as every launch on an
+/// account with a home of its own does, rather than leaving the CLI to resolve
+/// its default.
+fn names_home(provider: Provider, recipe: &LaunchRecipe) -> bool {
+    match account::home_variable(provider) {
+        Some(variable) => recipe.environment.contains_key(variable),
+        // A terminal may run something else, which has no such option.
+        None => {
+            Provider::launched(recipe).is_some_and(|(launched, _)| launched == provider)
+                && antigravity::selected_home(&recipe.arguments).is_ok_and(|home| home.is_some())
+        }
     }
 }
 
@@ -3820,12 +3898,14 @@ impl Cagents {
     }
 
     /// The account a conversation's rejection is reported against: the one
-    /// it runs on, or for an ACP provider, whose conversations all run on
-    /// its own sign-in, the system account.
+    /// it runs on, or for Muse, whose conversations all run on its own
+    /// sign-in, the system account.
     fn reporting_account(&self, provider: Provider, recipe: &LaunchRecipe) -> Option<AccountId> {
         match provider {
-            Provider::Claude | Provider::Codex => self.chat_account(provider, recipe),
-            Provider::Antigravity | Provider::Muse => {
+            Provider::Claude | Provider::Codex | Provider::Antigravity => {
+                self.chat_account(provider, recipe)
+            }
+            Provider::Muse => {
                 let id = Account::system(provider).id();
                 self.account_ui.account(&id).is_some().then_some(id)
             }
@@ -6056,19 +6136,25 @@ impl Cagents {
 
     /// The open card running a sign-in to `home`, if any.
     fn sign_in_card(&self, provider: Provider, home: &Path) -> Option<CardId> {
-        let variable = account::home_variable(provider)?;
+        let variable = account::home_variable(provider);
         self.durable
             .cards
             .iter()
             .find(|card| {
                 card.existence.is_open()
                     && matches!(&card.kind, CardKind::Terminal(session)
-                        if is_sign_in(&session.launch)
-                            && session
+                    if is_sign_in(&session.launch)
+                        && match variable {
+                            Some(variable) => session
                                 .launch
                                 .environment
                                 .get(variable)
-                                .is_some_and(|value| Path::new(value) == home))
+                                .is_some_and(|value| Path::new(value) == home),
+                            None => {
+                                antigravity::selected_home(&session.launch.arguments)
+                                    == Ok(Some(home))
+                            }
+                        })
             })
             .map(|card| card.id)
     }
@@ -6242,7 +6328,25 @@ impl Cagents {
         let store = self.account_ui.store.clone();
         cosmic::task::future(async move {
             let search_path = probe::search_path().await;
+            // An Antigravity too old to name its home would sign in to the
+            // system account, so it is asked before a home is made for it.
+            let supported = match provider {
+                Provider::Antigravity => {
+                    match probe::find_executable(provider.executable(), search_path.as_deref()) {
+                        Some(program) => {
+                            probe::require_antigravity_account_home(
+                                &program,
+                                search_path.as_deref(),
+                            )
+                            .await
+                        }
+                        None => Ok(()),
+                    }
+                }
+                _ => Ok(()),
+            };
             let result = tokio::task::spawn_blocking(move || {
+                supported?;
                 if provider == Provider::Codex && !device {
                     browser_login_available()?;
                 }
@@ -6281,7 +6385,8 @@ impl Cagents {
             Ok(ready) => ready,
             Err(error) => {
                 self.status = Some(TransientNotice::error(format!(
-                    "A {} account could not be added: {error}",
+                    "{} {} account could not be added: {error}",
+                    article(provider, true),
                     provider.label()
                 )));
                 return Task::none();
@@ -6314,8 +6419,14 @@ impl Cagents {
         home: PathBuf,
         launch: LaunchRecipe,
     ) -> Task<Message> {
-        let (task, _) =
-            self.open_login_terminal(launch, format!("Add a {} account", provider.label()));
+        let (task, _) = self.open_login_terminal(
+            launch,
+            format!(
+                "Add {} {} account",
+                article(provider, false),
+                provider.label()
+            ),
+        );
         let now = now_ms();
         self.account_ui.logins.push(Login {
             provider,
@@ -6837,7 +6948,13 @@ impl Cagents {
                     .as_ref()
                     .and_then(|identity| identity.email.as_deref())
                     .map(|email| self.account_ui.display_address(email).into_owned())
-                    .unwrap_or_else(|| format!("A {} account", login.provider.label()));
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{} {} account",
+                            article(login.provider, true),
+                            login.provider.label()
+                        )
+                    });
                 if let Some(state) = self.account_ui.account_mut(&id) {
                     // Signing in just ran its CLI in this home.
                     state.present = true;
@@ -6849,10 +6966,13 @@ impl Cagents {
                     }
                     state.identity = identity;
                 }
-                self.status = Some(
-                    TransientNotice::success(format!("{name} was added."))
-                        .with_key(NoticeKey::SignIn(key)),
-                );
+                let mut added = format!("{name} was added.");
+                if login.provider == Provider::Antigravity {
+                    added.push(' ');
+                    added.push_str(ANTIGRAVITY_TELEMETRY_NOTE);
+                }
+                self.status =
+                    Some(TransientNotice::success(added).with_key(NoticeKey::SignIn(key)));
                 self.close_settled_sign_in(login.provider, &login.home)
             }
             Ok(Settled::Duplicate { existing, registry }) => {
@@ -7229,9 +7349,7 @@ impl Cagents {
                 _ => None,
             })
             .filter(|recipe| {
-                recipe
-                    .environment
-                    .contains_key(account::home_variable(provider).unwrap_or_default())
+                names_home(provider, recipe)
                     && self
                         .running_account(provider, recipe)
                         .is_some_and(|account| &account.id == id)
@@ -9599,6 +9717,157 @@ mod tests {
             );
             assert!(is_sign_in(&launch));
         }
+    }
+
+    /// Antigravity's account is an option of its login command, so the
+    /// sign-in is matched by the home the command names.
+    #[test]
+    fn an_antigravity_sign_in_signs_in_the_account_whose_home_it_names() {
+        let work = Account::managed(
+            Provider::Antigravity,
+            uuid::Uuid::from_u128(7),
+            PathBuf::from("/accounts/antigravity/work"),
+        );
+        let other = Account::managed(
+            Provider::Antigravity,
+            uuid::Uuid::from_u128(8),
+            PathBuf::from("/accounts/antigravity/other"),
+        );
+        let system = Account::system(Provider::Antigravity);
+        let launch = login_launch(&work, Path::new("/usr/bin/agy"), PathBuf::from("/h"), false)
+            .expect("Antigravity logs in");
+        assert_eq!(
+            launch.arguments,
+            [
+                "acp",
+                "--gemini_dir",
+                "/accounts/antigravity/work",
+                "--login",
+                "--disable-telemetry"
+            ]
+        );
+        assert_eq!(Provider::recognize_launch(&launch), None);
+        assert!(is_sign_in(&launch));
+        assert!(signs_in(&work, &launch));
+        assert!(!signs_in(&other, &launch));
+        assert!(!signs_in(&system, &launch));
+        assert!(!signs_in(&Account::system(Provider::Claude), &launch));
+        assert!(!names_home(Provider::Claude, &launch));
+        assert!(names_home(Provider::Antigravity, &launch));
+
+        // The system account's sign-in names no home.
+        let launch = login_launch(
+            &system,
+            Path::new("/usr/bin/agy"),
+            PathBuf::from("/h"),
+            false,
+        )
+        .expect("Antigravity logs in");
+        assert_eq!(launch.arguments, ["acp", "--login", "--disable-telemetry"]);
+        assert!(is_sign_in(&launch));
+        assert!(signs_in(&system, &launch));
+        assert!(!signs_in(&work, &launch));
+
+        // Only the login command is a sign-in, whatever home it names.
+        let mut chat =
+            login_launch(&work, Path::new("/usr/bin/agy"), PathBuf::from("/h"), false).unwrap();
+        chat.arguments = ["acp", "--gemini_dir", "/accounts/antigravity/work"]
+            .map(str::to_owned)
+            .into();
+        assert!(!is_sign_in(&chat));
+        chat.arguments = [
+            "acp",
+            "--gemini_dir",
+            "relative",
+            "--login",
+            "--disable-telemetry",
+        ]
+        .map(str::to_owned)
+        .into();
+        assert!(!is_sign_in(&chat), "an unreadable home is no sign-in");
+    }
+
+    /// Antigravity reports no address, so several of its accounts are told
+    /// apart by the order they were added until the reader names them.
+    #[test]
+    fn several_antigravity_accounts_are_numbered_until_named() {
+        let mut app = context_inspector_test_app(false);
+        // An account with an address, which needs no number.
+        let addressed = app
+            .account_ui
+            .add_managed_fixture(Provider::Antigravity, 9100);
+        let homes = app.account_ui.homes.clone().unwrap();
+        let add = |app: &mut Cagents, key: u128| {
+            let key = uuid::Uuid::from_u128(key);
+            let mut registry = app.account_ui.registry.clone();
+            registry
+                .register(
+                    registry::Registered {
+                        key,
+                        provider: Provider::Antigravity,
+                        linked_home: None,
+                        label: None,
+                        email: None,
+                        organization: None,
+                        added_at: 0,
+                    },
+                    &[],
+                )
+                .unwrap();
+            app.account_ui.set_registry(registry);
+            Account::managed(
+                Provider::Antigravity,
+                key,
+                homes.path(Provider::Antigravity, key),
+            )
+            .id()
+        };
+        let name = |app: &Cagents, id: &AccountId| {
+            app.account_ui
+                .display_name(app.account_ui.account(id).unwrap())
+        };
+        let first = add(&mut app, 9101);
+        assert_eq!(name(&app, &first), "Antigravity account");
+        let second = add(&mut app, 9102);
+        assert_eq!(name(&app, &first), "Antigravity account 1");
+        assert_eq!(name(&app, &second), "Antigravity account 2");
+        assert!(!name(&app, &addressed).contains("account"));
+        app.account_ui.set_fixture_label(&second, Some("Work"));
+        assert_eq!(name(&app, &first), "Antigravity account");
+        assert_eq!(name(&app, &second), "Work");
+    }
+
+    /// A chat's rejection is reported against the account it runs on, not
+    /// against the provider's system account.
+    #[test]
+    fn an_antigravity_rejection_is_reported_against_the_chats_own_account() {
+        let mut app = context_inspector_test_app(false);
+        let managed = app
+            .account_ui
+            .add_managed_fixture(Provider::Antigravity, 9001);
+        let account = app.account_ui.account(&managed).unwrap().account.clone();
+        let mut recipe = LaunchRecipe {
+            program: "agy".into(),
+            arguments: vec!["acp".into()],
+            working_directory: PathBuf::from("/work"),
+            environment: BTreeMap::new(),
+            unset_environment: BTreeSet::new(),
+        };
+        account.bind_home(&mut recipe).unwrap();
+        assert_eq!(
+            app.reporting_account(Provider::Antigravity, &recipe),
+            Some(managed.clone())
+        );
+        let system = Account::system(Provider::Antigravity).id();
+        recipe.arguments = vec!["acp".into()];
+        assert_eq!(
+            app.reporting_account(Provider::Antigravity, &recipe),
+            app.account_ui.account(&system).map(|_| system)
+        );
+        assert!(
+            app.chat_accounts(Provider::Antigravity, &recipe).is_some(),
+            "its conversations offer an account picker"
+        );
     }
 
     #[test]

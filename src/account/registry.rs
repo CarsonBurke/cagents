@@ -373,7 +373,7 @@ impl Registry {
                     .filter_map(|account| account.resolved_home()),
             );
         }
-        for provider in Account::ISOLATED_PROVIDERS {
+        for provider in Account::PROVIDERS {
             let name = provider.executable();
             if self.defaults.get(name) != next.defaults.get(name)
                 || self.system_labels.get(name) != next.system_labels.get(name)
@@ -906,7 +906,7 @@ impl Registry {
             self.released.push(key);
         }
         self.released.retain(|released| {
-            super::Account::ISOLATED_PROVIDERS
+            super::Account::PROVIDERS
                 .iter()
                 .any(|provider| homes.is_kept(*provider, *released))
         });
@@ -1811,7 +1811,7 @@ impl Store {
             if registry.find(key).is_some() {
                 continue;
             }
-            for provider in Account::ISOLATED_PROVIDERS {
+            for provider in Account::PROVIDERS {
                 if !homes.is_released(provider, key)
                     && homes.is_unregistered(&registry, provider, key)
                     && let Err(error) = homes.mark_released(provider, key)
@@ -1970,7 +1970,7 @@ mod provider_name {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Provider, D::Error> {
         let name = String::deserialize(deserializer)?;
-        super::super::Account::ISOLATED_PROVIDERS
+        super::super::Account::PROVIDERS
             .into_iter()
             .find(|provider| provider.executable() == name)
             .ok_or_else(|| D::Error::custom(format!("unknown account provider {name:?}")))

@@ -89,7 +89,7 @@ pub enum AccountCommand {
 pub fn parse_link_provider(value: &str) -> Result<Provider, String> {
     let provider = super::agents::parse_provider(value)
         .map_err(|_| "Choose claude, codex, or agy".to_owned())?;
-    if !crate::account::Account::ISOLATED_PROVIDERS.contains(&provider) {
+    if !crate::account::Account::PROVIDERS.contains(&provider) {
         return Err(format!(
             "{} does not support linked homes. Choose claude, codex, or agy",
             provider.label()

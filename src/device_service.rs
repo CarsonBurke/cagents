@@ -3358,7 +3358,7 @@ fn accounts() -> Result<Reply, String> {
         cache_keys,
         registry,
         homes,
-        system_homes: crate::account::Account::ISOLATED_PROVIDERS
+        system_homes: crate::account::Account::PROVIDERS
             .into_iter()
             .filter_map(|provider| {
                 crate::account::Account::system(provider)

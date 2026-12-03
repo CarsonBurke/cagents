@@ -292,6 +292,14 @@ remote device, add `--device NAME` and give the path on that device. Point
 to the directory that contains `antigravity-cli/`. The system home
 `~/.gemini` already has an account row.
 
+In the Accounts pane, **Add account** offers Antigravity, a new sign-in or an
+existing home, as it does for Claude and Codex, and an account's menu offers
+**Forget account**. An Antigravity older than 1.5.22 is refused when you add an
+account, with the reason. Antigravity reports no address, so accounts without a
+name of your own are numbered in the order they were added; rename them to tell
+them apart. Because there is no address, cagents cannot tell that two homes hold
+the same Google account.
+
 Cagents passes the selected directory to `agy` as `--gemini_dir` for chats,
 sign-in terminals, account checks and usage. Google sign-in uses the same
 paste-code flow locally and over SSH. A shell where you run `agy` on its own

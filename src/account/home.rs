@@ -268,7 +268,7 @@ impl Homes {
         registry: &super::registry::Registry,
     ) -> Vec<(Provider, Uuid, Option<std::time::SystemTime>)> {
         let mut found = Vec::new();
-        for provider in super::Account::ISOLATED_PROVIDERS {
+        for provider in super::Account::PROVIDERS {
             let directory = self.provider_directory(provider);
             if crate::secure_file::reject_symlink_components(&directory).is_err()
                 || crate::secure_file::validate_owned_directory(&directory).is_err()
@@ -436,7 +436,7 @@ impl Homes {
     // from discovery, sign-in cleanup, or any product lifecycle request.
     #[cfg(any(test, feature = "test-support"))]
     pub fn finish_removals(&self) {
-        for provider in super::Account::ISOLATED_PROVIDERS {
+        for provider in super::Account::PROVIDERS {
             let directory = self.provider_directory(provider);
             if crate::secure_file::reject_symlink_components(&directory).is_err()
                 || crate::secure_file::validate_owned_directory(&directory).is_err()

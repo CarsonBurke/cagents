@@ -1590,6 +1590,12 @@ fn account_switch_hold(snapshot: &chat::Snapshot) -> Option<String> {
 
 /// The account home `session` launches its provider in, as its launch names it.
 fn chat_account_home(session: &chat::Session) -> Option<&str> {
+    if session.launch.provider == Provider::Antigravity {
+        // Its home is an option of its command, not a variable.
+        return crate::agent::antigravity::selected_home(&session.launch.recipe.arguments)
+            .ok()??
+            .to_str();
+    }
     let variable = account::home_variable(session.launch.provider)?;
     session
         .launch
