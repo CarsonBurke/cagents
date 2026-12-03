@@ -8514,9 +8514,9 @@ mod tests {
             let mut app = context_inspector_test_app(false);
             app.settings.show_status_bar = false;
             app.refresh_ui.focused = true;
-            let account = app
-                .account_ui
+            app.account_ui
                 .add_managed_fixture(Provider::Antigravity, 109);
+            app.account_ui.registry_ready = true;
             for provider in [Provider::Claude, Provider::Codex] {
                 app.account_ui
                     .registry
@@ -8545,8 +8545,12 @@ mod tests {
 
             drop(app.probe_accounts(Trigger::Focus));
             assert_eq!(
-                app.account_ui.pending_probe_for_test(&account).is_some(),
-                show_chat && installed && enabled
+                app.account_ui.accounts.iter().any(|state| {
+                    state.account.provider == Provider::Antigravity
+                        && (state.pending_probe.is_some() || state.queued.is_some())
+                }),
+                show_chat && installed && enabled,
+                "visible chat: {show_chat}, installed: {installed}, enabled: {enabled}"
             );
             assert!(
                 app.account_ui
