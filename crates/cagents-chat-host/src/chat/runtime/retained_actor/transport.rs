@@ -3563,6 +3563,7 @@ struct Server {
     proof: HostSessionProof,
     epoch: uuid::Uuid,
     installed: bool,
+    retirement_published: bool,
     journal: Arc<Mutex<Journal>>,
     changed: Arc<std::sync::atomic::AtomicU64>,
     watcher: Arc<push::Watcher>,
@@ -3800,6 +3801,7 @@ impl Server {
                 socket_identity,
                 _directory: directory,
                 closed_snapshot: None,
+                retirement_published: false,
                 published_exit_queue: None,
                 session_stopping: false,
                 attachment_preserved: false,
@@ -4921,6 +4923,7 @@ impl Server {
                     #[cfg(target_os = "macos")]
                     detached_cleanup_proved: self.actor.detached_cleanup_proved(),
                 })?;
+                self.retirement_published = true;
                 if self.installed {
                     journal.allow_retired_cache_removal()?;
                 }
@@ -5552,7 +5555,7 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<std::process::ExitCode,
             }
             detached = server.detached;
             cleanup_proved = server.actor.detached_cleanup_proved();
-            if server.installed || server.closed_snapshot.is_some() {
+            if server.installed || server.retirement_published {
                 exit = HelperExit::SemanticClosure;
             }
             served

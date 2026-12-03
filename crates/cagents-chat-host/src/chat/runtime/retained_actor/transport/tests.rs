@@ -607,6 +607,7 @@ pub(super) fn resident_server(body: Option<String>) -> (Server, tempfile::TempDi
             socket_identity: (metadata.dev(), metadata.ino()),
             _directory: None,
             closed_snapshot: None,
+            retirement_published: false,
             published_exit_queue: None,
             session_stopping: false,
             attachment_preserved: false,

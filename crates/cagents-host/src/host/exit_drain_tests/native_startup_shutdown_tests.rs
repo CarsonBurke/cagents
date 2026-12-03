@@ -479,6 +479,15 @@ fn ordinary_exit_retires_a_committed_actor_when_host_publication_failed() {
 
 #[test]
 fn ordinary_exit_clears_the_native_census_after_private_install_is_cancelled() {
+    private_install_shutdown(false);
+}
+
+#[test]
+fn ordinary_exit_clears_the_native_census_after_a_private_close_without_retirement() {
+    private_install_shutdown(true);
+}
+
+fn private_install_shutdown(closed: bool) {
     if crate::retained_fixture::run_isolated() {
         return;
     }
@@ -500,9 +509,10 @@ fn ordinary_exit_clears_the_native_census_after_private_install_is_cancelled() {
     let observation = Observation::install(source.clone(), None);
     let (arrived, release) =
         super::super::chat::retained_actor::startup_install_fixture::arm(source.id);
+    let requested = source.clone();
     let starting = thread::spawn(move || {
         client.request(ClientRequest::ChatStart {
-            session: source,
+            session: requested,
             source: None,
             terminate_source: false,
             execution_environment: Default::default(),
@@ -511,6 +521,15 @@ fn ordinary_exit_clears_the_native_census_after_private_install_is_cancelled() {
     arrived.recv_timeout(EVENTUALLY).unwrap();
     let context = observation.context.get().unwrap();
     let identity = context.retained_startup_identity().unwrap();
+    if closed {
+        use crate::chat::runtime::Handle;
+        let proof = source.proof.clone().unwrap();
+        let close = Handle::adopt_remote_for_close(&identity.record, source, proof.clone(), |_| {})
+            .unwrap();
+        close.close().unwrap();
+        let observed = Handle::inspect_remote(&identity.record, proof).unwrap();
+        assert!(observed.state.close.exited && !observed.state.installed);
+    }
     let registry = super::super::agent_execution::registry(&host).unwrap();
     assert!(
         registry
