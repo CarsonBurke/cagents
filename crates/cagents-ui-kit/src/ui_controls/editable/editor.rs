@@ -389,6 +389,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
     ) {
         self.inner
             .operate(&mut tree.children[0], layout, renderer, operation);
+        // A focus request reaches a disabled editor as any other; it takes
+        // none.
+        self.drop_focus_if_disabled(tree);
     }
     fn overlay<'b>(
         &'b mut self,
@@ -540,6 +543,13 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
                 return;
             }
         }
+        // An editor that became disabled while focused, such as a message
+        // box whose conversation stopped taking messages, lets the focus go:
+        // the native editor would go on drawing a caret where typing does
+        // nothing.
+        if self.drop_focus_if_disabled(tree) {
+            shell.request_redraw();
+        }
         self.inner.update(
             &mut tree.children[0],
             event,
@@ -550,6 +560,24 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             shell,
             viewport,
         );
+    }
+}
+
+impl<Message> TextEditor<'_, Message> {
+    /// Clears the native editor's focus when nothing can be done with it,
+    /// returning whether it held any.
+    fn drop_focus_if_disabled(&self, tree: &mut Tree) -> bool {
+        if self.on_action.is_some() {
+            return false;
+        }
+        let state = tree.children[0]
+            .state
+            .downcast_mut::<text_editor::State<PlainText>>();
+        let focused = state.is_focused();
+        if focused {
+            state.clear_focus();
+        }
+        focused
     }
 }
 impl<'a, Message: Clone + 'static> From<TextEditor<'a, Message>> for Element<'a, Message> {
@@ -925,6 +953,82 @@ mod tests {
                 &layout.bounds(),
             );
         }
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    /// A focused editor that stops taking any action, such as a message box
+    /// whose conversation stops taking messages, lets its focus go at the
+    /// next event or focus request, so the native editor draws no caret
+    /// where typing does nothing.
+    #[test]
+    fn a_focused_editor_that_becomes_disabled_lets_its_focus_go() {
+        use cosmic::iced::advanced::widget::operation::{Focusable, focusable};
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let content = text_editor::Content::new();
+        let id = Id::new("test.form.disabled");
+        let mut messages = Vec::new();
+        let focused = |tree: &Tree| {
+            tree.children[0]
+                .state
+                .downcast_ref::<text_editor::State<PlainText>>()
+                .is_focused()
+        };
+        let mut editable = TextEditor::new("Message", &content)
+            .id(id.clone())
+            .on_action(Message::Edit);
+        let mut tree = Tree::new(&editable as &dyn Widget<Message, Theme, Renderer>);
+        let node = editable.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 180.0)),
+        );
+        Focusable::focus(
+            tree.children[0]
+                .state
+                .downcast_mut::<text_editor::State<PlainText>>(),
+        );
+        assert!(focused(&tree));
+        // An editor that still takes actions keeps its focus.
+        editable.update(
+            &mut tree,
+            &Event::Window(cosmic::iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &Layout::new(&node).bounds(),
+        );
+        assert!(focused(&tree));
+
+        let mut disabled = TextEditor::new("Message", &content)
+            .id(id.clone())
+            .read_only();
+        disabled.diff(&mut tree);
+        disabled.update(
+            &mut tree,
+            &Event::Window(cosmic::iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &Layout::new(&node).bounds(),
+        );
+        assert!(!focused(&tree), "a disabled editor keeps no caret");
+
+        // Nor does a request to focus it give it one.
+        disabled.operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut focusable::focus(id),
+        );
+        assert!(!focused(&tree));
         assert!(messages.is_empty(), "{messages:?}");
     }
 }

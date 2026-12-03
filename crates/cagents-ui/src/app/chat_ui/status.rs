@@ -23,6 +23,9 @@ struct State {
     reconnecting: bool,
     choosing_attachments: bool,
     sending: bool,
+    /// Refused only while the daemon still reopens conversations after an
+    /// update: a wait that ends by itself, not a lost connection.
+    restoring_update: bool,
     disconnected: bool,
     exited: bool,
     owns_listener: bool,
@@ -218,6 +221,9 @@ impl Runtime {
             reconnecting: self.disconnected && self.reattaching && !choosing_attachments,
             choosing_attachments,
             sending: self.on_its_way() && !(working && self.queue_sending()),
+            restoring_update: self.start_blocked
+                == Some(super::blocked_recovery::Reopen::UpdateRecovery)
+                && self.update_wait == super::update_recovery::UpdateWait::Restoring,
             disconnected: self.disconnected,
             exited: snapshot.exited,
             owns_listener: snapshot.exited && self.session.owns_codex_listener(),
@@ -287,6 +293,12 @@ impl State {
             (Some(Icon::AgentWorking), "Choosing attachments")
         } else if self.sending {
             (Some(Icon::AgentWorking), "Sending")
+        } else if self.restoring_update {
+            // As the pane's own notice says it.
+            (
+                Some(Icon::AgentWorking),
+                super::update_recovery::RESTORING_TITLE,
+            )
         } else if self.disconnected {
             (Some(Icon::Warning), "Disconnected")
         } else if self.exited && self.owns_listener {
@@ -352,6 +364,7 @@ impl State {
             || transitioning
             || self.choosing_attachments
             || self.sending
+            || self.restoring_update
             || self.disconnected
             || self.exited
         {

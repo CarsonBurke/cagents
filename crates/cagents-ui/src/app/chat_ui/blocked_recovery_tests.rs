@@ -1378,6 +1378,17 @@ fn a_conversation_refused_by_the_update_restore_says_which_and_reopens_after_it(
                     !labels.iter().any(|l| l.contains("still reopening")),
                     "{case}: {labels:?}"
                 );
+                // Its status says the same, not that it lost its connection.
+                if runtime {
+                    assert_eq!(
+                        chat_runtime(&app, card).conversation_status(false),
+                        (
+                            Some(Icon::AgentWorking),
+                            update_recovery::RESTORING_TITLE.to_owned()
+                        ),
+                        "{case}"
+                    );
+                }
             } else {
                 assert!(
                     labels.iter().any(|l| l == UPDATE_HEADLINE),
