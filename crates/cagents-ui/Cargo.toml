@@ -159,6 +159,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 
 [dev-dependencies]
 cagents-fixture-workspace = { path = "../cagents-fixture-workspace", features = ["test-support"] }
+cagents-storage = { path = "../cagents-storage", default-features = false, features = ["ui", "test-support"] }
 # The shared library's test fixtures, which the UI's tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }

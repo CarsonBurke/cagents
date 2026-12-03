@@ -11,7 +11,7 @@ publish = false
 workspace = true
 
 # The UI's widgets and views below the application: the sidebar, editor,
-# repository and review views, controls and the session runtime. A crate of its
+# repository and review views, and controls. A crate of its
 # own so that editing the application (`cagents-ui`) does not recompile them,
 # and so ceditor builds without the application. Never Ghostty or Servo.
 [features]
@@ -28,7 +28,6 @@ bench = false
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
-cagents-storage = { path = "../cagents-storage", default-features = false, features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }
 yaml-rust = "0.4.5"
 regex = "1.13"
@@ -68,7 +67,6 @@ qrcode = { version = "0.15", default-features = false, features = ["std"] }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = { version = "0.45.1", default-features = false, features = ["text"] }
 roxmltree = "0.20"
-rusqlite = { version = "0.37", features = ["bundled"] }
 jiff = "0.2.35"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
@@ -90,6 +88,7 @@ libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c255
 ashpd = { version = "0.12.3", default-features = false, features = ["tokio", "wayland"] }
 
 [dev-dependencies]
+cagents-storage = { path = "../cagents-storage", default-features = false, features = ["ui"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 tokio = { version = "1.47", features = ["test-util"] }

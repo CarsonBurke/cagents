@@ -91,7 +91,7 @@ async fn folder_editor_navigation_survives_saved_file_and_sqlite_restart() {
         return;
     }
     use crate::model::{CardKind, CardState, WorkspaceState};
-    use crate::persistence::{SnapshotBase, StateStore};
+    use cagents_storage::persistence::{SnapshotBase, StateStore};
     let directory = Checkout::new();
     let root = directory.path().canonicalize().unwrap();
     std::fs::write(root.join("notes.txt"), "first\nsecond\nthird\n").unwrap();

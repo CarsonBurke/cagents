@@ -10,5 +10,7 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod persistence;
+#[cfg(feature = "ui")]
+pub mod session;
 
 cagents::test_binary_setup!();

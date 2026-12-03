@@ -206,8 +206,6 @@ impl Fixture {
     }
 }
 
-/// Deleting a created worktree in the app frees its identity, so the same
-/// worktree can be created again on the branch the deletion kept (#269).
 #[test]
 fn journaled_creation_resolves_a_configured_slash_remote() {
     let fixture = Fixture::new();
@@ -253,6 +251,8 @@ fn journaled_creation_resolves_a_configured_slash_remote() {
     );
 }
 
+/// Deleting a created worktree in the app frees its identity, so the same
+/// worktree can be created again on the branch the deletion kept (#269).
 #[test]
 fn a_deleted_worktree_can_be_created_again_on_its_kept_branch() {
     let mut fixture = Fixture::new();
