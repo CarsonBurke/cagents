@@ -409,14 +409,7 @@ impl CodeBlock {
     }
 }
 
-/// The language a fence's info string names: its first word.
-///
-/// What follows the language is for whatever runs the block - `rust,ignore`,
-/// `ts title="x.ts"` - and is neither a grammar to look up nor a caption.
-pub fn fence_language(info: &str) -> Option<&str> {
-    info.split(|character: char| character == ',' || character.is_whitespace())
-        .find(|word| !word.is_empty())
-}
+pub use cagents_ui_kit::code_fence::fence_language;
 
 /// Immutable highlights for one appearance, shared by retained rows.
 #[derive(Clone)]

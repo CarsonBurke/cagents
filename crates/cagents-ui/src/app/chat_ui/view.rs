@@ -4705,6 +4705,7 @@ impl Runtime {
                                         &self.answers,
                                         self.plans.get(&request.id).map(|plan| PlanView {
                                             items: &plan.items,
+                                            fences: &plan.fences,
                                             feedback: &plan.feedback,
                                             ceiling: plan_ceiling,
                                             enter_sends,
@@ -9426,6 +9427,8 @@ pub(super) fn request_view<'a>(
 pub(super) struct PlanView<'a> {
     /// The plan's Markdown, parsed when it arrived.
     pub(super) items: &'a [cosmic::widget::markdown::Item],
+    /// The plan's fences, highlighted when it was parsed.
+    pub(super) fences: &'a crate::code_fence::Fences,
     /// What the reader is writing should change.
     pub(super) feedback: &'a text_editor::Content,
     /// How tall the plan may grow before it scrolls.
@@ -9439,12 +9442,13 @@ pub(super) struct PlanView<'a> {
 /// runs.
 fn plan_view<'a>(request: &'a chat::Request, plan: Option<&PlanView<'a>>) -> Element<'a, Message> {
     let ceiling = plan.map_or_else(|| plan_ceilings(f32::INFINITY).1, |plan| plan.ceiling);
-    let plan: Element<'a, Message> = match plan.map(|plan| plan.items) {
-        Some(items) => {
+    let plan: Element<'a, Message> = match plan.map(|plan| (plan.items, plan.fences)) {
+        Some((items, fences)) => {
             let theme = cosmic::theme::active();
-            cosmic::widget::markdown::view(
+            crate::code_fence::view(
                 items,
                 design::markdown_settings(&theme, design::TEXT_BODY),
+                fences,
             )
             .map(|uri| action(Action::OpenUrl(uri.to_string())))
         }

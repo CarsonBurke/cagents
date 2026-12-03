@@ -2580,7 +2580,7 @@ fn editor_dirty_state_and_markdown_preview_follow_edits() {
     )));
     assert!(document.dirty);
     assert!(document.markdown_items.is_empty());
-    document.sync_markdown();
+    document.sync_markdown(crate::settings::EditorSyntaxTheme::Auto);
     assert!(!document.markdown_items.is_empty());
     assert_eq!(document.preview_text, document.content.text());
     assert!(!document.markdown_stale);
@@ -2589,7 +2589,7 @@ fn editor_dirty_state_and_markdown_preview_follow_edits() {
     assert!(document.active_save.is_none());
     assert_eq!(document.content.text(), "# Title\n");
     assert!(document.markdown_stale);
-    document.sync_markdown();
+    document.sync_markdown(crate::settings::EditorSyntaxTheme::Auto);
     assert_eq!(document.preview_text, "# Title\n");
     assert_eq!(document.markdown_items.len(), 1);
 }
@@ -12653,4 +12653,52 @@ fn dismissing_the_toolbar_overflow_returns_to_its_control() {
     let task = runtime.update(RepositoryAction::CloseToolbarOverflow { card });
     assert!(!runtime.toolbar_overflow_open);
     assert!(!focuses(task, &more));
+}
+
+/// #3430: the preview's fences are drawn in the editor's syntax theme, which
+/// a change of that theme recolours without waiting for an edit.
+#[test]
+fn the_preview_highlights_its_fences_in_the_editor_syntax_theme() {
+    const GUIDE: &str = "# Guide\n\n```sh\ncargo clean && cargo build --locked\n```\n";
+    let card = CardId::new();
+    let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "GUIDE.md");
+    drop(runtime.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "GUIDE.md".into(),
+            content: FileContent::Editable {
+                text: GUIDE.into(),
+                content_hash: blake3::hash(GUIDE.as_bytes()),
+                markdown: true,
+            },
+        }),
+    }));
+    assert_eq!(
+        editable(&runtime).fences.theme(),
+        None,
+        "nothing is highlighted before the preview"
+    );
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(
+        editable(&runtime).fences.theme(),
+        Some(crate::settings::EditorSyntaxTheme::default())
+    );
+    assert_eq!(editable(&runtime).fences.len(), 1);
+    drop(view(card, &runtime));
+
+    runtime.set_editor_hover(Some("```rust\nfn hovered() {}\n```\n"), None);
+    assert_eq!(runtime.language.hover_fences.len(), 1);
+
+    runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Mocha);
+    assert_eq!(
+        editable(&runtime).fences.theme(),
+        Some(crate::settings::EditorSyntaxTheme::Mocha)
+    );
+    assert_eq!(
+        runtime.language.hover_fences.theme(),
+        Some(crate::settings::EditorSyntaxTheme::Mocha)
+    );
 }

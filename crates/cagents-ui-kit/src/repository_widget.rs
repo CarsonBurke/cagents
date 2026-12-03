@@ -495,6 +495,8 @@ struct EditorLanguageState {
     completion_popup: bool,
     selected: usize,
     hover: Vec<markdown::Item>,
+    /// The hover's fences, highlighted when it arrived.
+    hover_fences: crate::code_fence::Fences,
     hover_at: Option<text_editor::Position>,
 }
 
@@ -1106,6 +1108,8 @@ struct EditorDocument {
     /// at the debounce boundary — or at the moment the preview is mounted,
     /// whichever comes first.
     markdown_stale: bool,
+    /// The preview's fences, highlighted when the items were parsed.
+    fences: crate::code_fence::Fences,
     preview_text: String,
     diagrams: HashMap<blake3::Hash, preview::Diagram>,
     diagram_pending: Option<u64>,
@@ -1227,6 +1231,7 @@ impl EditorDocument {
             // when preview is first mounted, alongside its text snapshot.
             markdown_items: Vec::new(),
             markdown_stale: true,
+            fences: crate::code_fence::Fences::default(),
             preview_text: String::new(),
             diagrams: HashMap::new(),
             diagram_pending: None,
@@ -1667,17 +1672,22 @@ impl EditorDocument {
     /// mounted, never from [`EditorDocument::apply`]: this is the one place
     /// that pays for a full document walk, and nothing reads
     /// [`EditorDocument::markdown_items`] until the preview is on screen.
-    fn sync_markdown(&mut self) {
+    ///
+    /// The fences are highlighted here too, in `theme`, so drawing the
+    /// preview only looks them up.
+    fn sync_markdown(&mut self, theme: crate::settings::EditorSyntaxTheme) {
         self.sync_language();
-        if !std::mem::take(&mut self.markdown_stale) {
+        if std::mem::take(&mut self.markdown_stale) {
+            self.preview_text = self.content.text();
+            self.markdown_items = if self.markdown {
+                markdown::parse(&self.preview_text).collect()
+            } else {
+                Vec::new()
+            };
+        } else if self.fences.theme() == Some(theme) {
             return;
         }
-        self.preview_text = self.content.text();
-        self.markdown_items = if self.markdown {
-            markdown::parse(&self.preview_text).collect()
-        } else {
-            Vec::new()
-        };
+        self.fences.sync(theme, [&self.markdown_items[..]]);
     }
 }
 
@@ -3302,6 +3312,14 @@ impl RepositoryRuntime {
         }
         self.syntax_theme = theme;
         self.discard_rendered_diffs();
+        self.language
+            .hover_fences
+            .sync(theme, [&self.language.hover[..]]);
+        if self.markdown_mode == MarkdownMode::Preview
+            && let DocumentState::Editable(document) = &mut self.document
+        {
+            document.sync_markdown(theme);
+        }
     }
 
     /// Drops every comparison built with a previous presentation.
@@ -4329,6 +4347,7 @@ impl RepositoryRuntime {
         self.language.completion_epoch = CompletionEpoch::new();
         self.language.completions = items.into_iter().map(Arc::new).collect();
         self.language.hover.clear();
+        self.language.hover_fences.clear();
         self.language.hover_diagnostic = None;
     }
 
@@ -4360,6 +4379,9 @@ impl RepositoryRuntime {
     pub fn set_editor_hover(&mut self, markdown: Option<&str>, at: Option<LspPosition>) {
         self.language.hover_diagnostic = None;
         self.language.hover = markdown.map_or_else(Vec::new, |raw| markdown::parse(raw).collect());
+        self.language
+            .hover_fences
+            .sync(self.syntax_theme, [&self.language.hover[..]]);
         self.language.hover_at = at.and_then(|at| match &self.document {
             DocumentState::Editable(document) => caret_for_position(&document.content, at),
             _ => None,
@@ -4376,6 +4398,7 @@ impl RepositoryRuntime {
         self.language
             .retire_completions(&mut self.completion_intent);
         self.language.hover.clear();
+        self.language.hover_fences.clear();
         self.language.hover_diagnostic = None;
         self.language.hover_at = None;
     }
@@ -5515,7 +5538,7 @@ impl RepositoryRuntime {
         if !document.markdown {
             return Task::none();
         }
-        document.sync_markdown();
+        document.sync_markdown(self.syntax_theme);
         self.source_surface = SourceSurface::Editor;
         self.markdown_mode = MarkdownMode::Preview;
         if fragment.is_empty() {
@@ -5818,7 +5841,7 @@ impl RepositoryRuntime {
         self.markdown_debounce.deadline = None;
         if let DocumentState::Editable(document) = &mut self.document {
             if self.markdown_mode == MarkdownMode::Preview {
-                document.sync_markdown();
+                document.sync_markdown(self.syntax_theme);
             } else {
                 // The parse waits for the preview to be mounted.
                 document.sync_language();
@@ -5837,7 +5860,7 @@ impl RepositoryRuntime {
         if document.diagram_pending.is_some() {
             return Task::none();
         }
-        document.sync_markdown();
+        document.sync_markdown(self.syntax_theme);
         let sources = preview::sources(
             &document.path,
             &document.preview_text,
@@ -8297,7 +8320,7 @@ impl RepositoryRuntime {
                     // mounted, so this is the deadline the debounce was
                     // deferring to — and the one tick a shell may have
                     // filtered away while a modal was open.
-                    document.sync_markdown();
+                    document.sync_markdown(self.syntax_theme);
                 }
                 self.restore_native_viewport();
                 Task::batch([
@@ -8353,7 +8376,7 @@ impl RepositoryRuntime {
                 if self.markdown_mode != MarkdownMode::Preview {
                     return Task::none();
                 }
-                document.sync_markdown();
+                document.sync_markdown(self.syntax_theme);
                 self.diagram_task(card)
             }
             RepositoryAction::ApplyDiffMode { split, .. } => {
@@ -12018,6 +12041,7 @@ fn editable_document_view<'a>(
                                 &preview::Viewer {
                                     diagrams: &document.diagrams,
                                     loading: document.diagram_pending.is_some(),
+                                    fences: &document.fences,
                                 },
                                 settings,
                                 item,
@@ -12094,27 +12118,31 @@ fn editable_document_view<'a>(
                         })
                         .into()
                 });
-            let rows: Vec<Element<'_, RepositoryAction>> = if let Some(diagnostic) =
-                &runtime.language.hover_diagnostic
-            {
-                vec![
-                    crate::design::body(diagnostic.message_preview().into_owned())
-                        .wrapping(iced::widget::text::Wrapping::Word)
-                        .width(Length::Fill)
-                        .into(),
-                ]
-            } else {
-                runtime
-                    .language
-                    .hover
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| {
-                        markdown::item(&crate::document_link::PreviewViewer, settings, item, index)
+            let rows: Vec<Element<'_, RepositoryAction>> =
+                if let Some(diagnostic) = &runtime.language.hover_diagnostic {
+                    vec![
+                        crate::design::body(diagnostic.message_preview().into_owned())
+                            .wrapping(iced::widget::text::Wrapping::Word)
+                            .width(Length::Fill)
+                            .into(),
+                    ]
+                } else {
+                    runtime
+                        .language
+                        .hover
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            markdown::item(
+                                &crate::code_fence::Viewer(&runtime.language.hover_fences),
+                                settings,
+                                item,
+                                index,
+                            )
                             .map(move |uri| RepositoryAction::MarkdownLink { card, uri })
-                    })
-                    .collect()
-            };
+                        })
+                        .collect()
+                };
             Some(
                 widget::container(
                     widget::scrollable(

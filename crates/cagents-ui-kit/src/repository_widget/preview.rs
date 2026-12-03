@@ -42,46 +42,25 @@ pub fn standalone(path: &Path) -> bool {
 }
 
 pub fn sources(path: &Path, text: &str, items: &[markdown::Item]) -> Vec<String> {
-    fn collect(items: &[markdown::Item], out: &mut Vec<String>, seen: &mut HashSet<blake3::Hash>) {
-        for item in items {
-            match item {
-                markdown::Item::CodeBlock {
-                    language: Some(language),
-                    code,
-                    ..
-                } if language.eq_ignore_ascii_case("mermaid") => {
-                    if out.len() < MAX_DIAGRAMS && seen.insert(blake3::hash(code.as_bytes())) {
-                        out.push(code.clone());
-                    }
-                }
-                markdown::Item::List { bullets, .. } => {
-                    for bullet in bullets {
-                        let (markdown::Bullet::Point { items }
-                        | markdown::Bullet::Task { items, .. }) = bullet;
-                        collect(items, out, seen);
-                    }
-                }
-                markdown::Item::Quote(items) => collect(items, out, seen),
-                markdown::Item::Table { columns, rows } => {
-                    for column in columns {
-                        collect(&column.header, out, seen);
-                    }
-                    for row in rows {
-                        for cell in &row.cells {
-                            collect(cell, out, seen);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
     if standalone(path) {
         return vec![text.to_owned()];
     }
     let mut result = Vec::new();
-    collect(items, &mut result, &mut HashSet::new());
+    let mut seen = HashSet::new();
+    crate::code_fence::code_blocks(items, &mut |language, code| {
+        if language.is_some_and(mermaid)
+            && result.len() < MAX_DIAGRAMS
+            && seen.insert(blake3::hash(code.as_bytes()))
+        {
+            result.push(code.to_owned());
+        }
+    });
     result
+}
+
+/// Whether a fence's info string asks for a diagram.
+fn mermaid(language: &str) -> bool {
+    language.eq_ignore_ascii_case("mermaid")
 }
 
 pub fn available_budget(diagrams: &HashMap<blake3::Hash, Diagram>) -> usize {
@@ -226,6 +205,7 @@ fn render_one_cancellable(
 pub struct Viewer<'a> {
     pub diagrams: &'a HashMap<blake3::Hash, Diagram>,
     pub loading: bool,
+    pub fences: &'a crate::code_fence::Fences,
 }
 impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> for Viewer<'a> {
     fn on_link_click(uri: markdown::Uri) -> markdown::Uri {
@@ -236,9 +216,9 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         settings: markdown::Settings,
         language: Option<&'a str>,
         code: &'a str,
-        lines: &'a [markdown::Text],
+        _lines: &'a [markdown::Text],
     ) -> Element<'a, markdown::Uri> {
-        if language.is_some_and(|s| s.eq_ignore_ascii_case("mermaid")) {
+        if language.is_some_and(mermaid) {
             return diagram_view(
                 self.diagrams.get(&blake3::hash(code.as_bytes())),
                 code,
@@ -246,7 +226,7 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
                 settings.code_size,
             );
         }
-        markdown::code_block(settings, lines, Self::on_link_click)
+        self.fences.view(settings, language, code)
     }
 }
 
