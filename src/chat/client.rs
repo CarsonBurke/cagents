@@ -403,6 +403,7 @@ struct Wire {
 }
 struct PendingCommand {
     prompt: bool,
+    asking_restart: Option<Box<Session>>,
     reply: crossbeam_channel::Sender<Result<Option<crate::model::TerminalSession>, StartFailure>>,
 }
 type Pending = Arc<Mutex<BTreeMap<u64, PendingCommand>>>;
@@ -2231,6 +2232,16 @@ fn matches_direct_resume(source: &Session, attached: &Session, snapshot: &Snapsh
         && snapshot.session_id == attached.launch.session_id
 }
 
+fn confirms_asking_restart(source: &Session, attached: &Session, snapshot: &Snapshot) -> bool {
+    source.launch.provider == crate::agent::Provider::Antigravity
+        && source.launch.session_id.is_some()
+        && matches_direct_resume(source, attached, snapshot)
+        && snapshot.ready
+        && !snapshot.exited
+        && snapshot.read_only_reason.is_none()
+        && snapshot.permission_mode.as_deref() == Some("default")
+}
+
 /// A retained Claude card whose helper no daemon hosts any more, typically
 /// because an application update or crash outlived it.
 ///
@@ -3719,7 +3730,16 @@ impl ClientHandle {
                     if reply.prompt && matches!(&envelope.message, ServerMessage::Response { response: ServerResponse::Accepted }) {
                         prompt_accepted.store(true, Ordering::Release);
                     }
-                    let result = match envelope.message { ServerMessage::Response { response: ServerResponse::Accepted | ServerResponse::Detached } => Ok(None), ServerMessage::Error(error) => Err(start_failure(error)), _ => Err("Unexpected chat command response".into()) };
+                    let result = match (reply.asking_restart.as_deref(), envelope.message) {
+                        (_, ServerMessage::Error(error)) => Err(start_failure(error)),
+                        (Some(source), ServerMessage::Response { response: ServerResponse::ChatAttached { session, snapshot } })
+                            if confirms_asking_restart(source, &session, &snapshot) => Ok(None),
+                        (Some(_), _) => Err(StartFailure::retry(
+                            "The daemon did not confirm the original Antigravity conversation in asking mode",
+                        )),
+                        (None, ServerMessage::Response { response: ServerResponse::Accepted | ServerResponse::Detached }) => Ok(None),
+                        (None, _) => Err("Unexpected chat command response".into()),
+                    };
                     let _ = reply.reply.try_send(result);
                     // Request-specific command failures are delivered to the
                     // caller; they do not make presentation unavailable.
@@ -4098,6 +4118,12 @@ impl ClientHandle {
         if !self.inner.alive.load(Ordering::Acquire) {
             return Err("Chat is disconnected; exact reattachment is required".into());
         }
+        let (asking_restart, timeout) = match &request {
+            ClientRequest::ChatRestartAntigravityAsking { source, .. } => {
+                (Some(source.clone()), CHAT_ATTACH_TIMEOUT)
+            }
+            _ => (None, Duration::from_secs(40)),
+        };
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = crossbeam_channel::bounded(1);
         {
@@ -4118,6 +4144,7 @@ impl ClientHandle {
                             ..
                         }
                     ),
+                    asking_restart,
                     reply,
                 },
             );
@@ -4125,11 +4152,9 @@ impl ClientHandle {
         let result = transmit(&self.inner.wire, &self.inner.proof, id, request)
             .map_err(StartFailure::from)
             .and_then(|()| {
-                response
-                    .recv_timeout(Duration::from_secs(40))
-                    .map_err(|_| {
-                        "Chat request acknowledgement timed out; do not retry blindly".to_string()
-                    })?
+                response.recv_timeout(timeout).map_err(|_| {
+                    "Chat request acknowledgement timed out; do not retry blindly".to_string()
+                })?
             });
         self.inner
             .pending
@@ -4157,6 +4182,61 @@ impl ClientHandle {
         }
         Ok(terminal)
     }
+    /// Return the exact idle Antigravity conversation to asking. Call off the
+    /// UI thread with the generation the user acted on. The returned client
+    /// attaches with a fresh projection; the caller keeps its unsent draft.
+    pub fn restart_antigravity_asking(
+        &self,
+        idle_generation: u64,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        self.restart_antigravity_asking_on(
+            idle_generation,
+            || chat_stream(Intent::RestoreExisting),
+            wake,
+        )
+    }
+
+    fn restart_antigravity_asking_on(
+        &self,
+        idle_generation: u64,
+        reconnect: impl FnOnce() -> Result<ChatStream, StartFailure>,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        let source = self.session();
+        if source.launch.provider != crate::agent::Provider::Antigravity
+            || source.launch.session_id.is_none()
+            || source.proof.as_ref() != Some(&self.inner.proof)
+        {
+            return Err("An asking restart requires an exact Antigravity conversation".into());
+        }
+        self.request_response(ClientRequest::ChatRestartAntigravityAsking {
+            source: Box::new(source.clone()),
+            idle_generation,
+        })?;
+
+        // Generations belong to the actor that produced them. Attach through
+        // the normal reader startup to give the replacement fresh transcript,
+        // activity and observation state.
+        let attached = Self::connect_on(
+            reconnect()?,
+            source.clone(),
+            Intent::RestoreExisting,
+            None,
+            false,
+            None,
+            None,
+            None,
+            wake,
+        )?;
+        if !confirms_asking_restart(&source, &attached.session(), &attached.snapshot()) {
+            return Err(StartFailure::retry(
+                "Could not attach the original Antigravity conversation in asking mode",
+            ));
+        }
+        Ok(attached)
+    }
+
     /// Read immutable cached edit data on this connection's own reply channel.
     /// Call off the UI thread; no watch publication or provider state is mutated.
     pub fn file_changes(&self, command: Command) -> Result<super::FileChangeReply, String> {

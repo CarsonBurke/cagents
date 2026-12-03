@@ -16,6 +16,123 @@ fn chat_read_timeout_reset_preserves_a_closed_peers_buffered_data() {
 }
 
 #[test]
+fn an_asking_restart_needs_confirmed_policy_and_attaches_a_fresh_projection() {
+    for confirmed in [false, true] {
+        let proof = handoff_proof();
+        let mut source = omp_card(Some(CONVERSATION), Some(proof.clone()));
+        source.launch.provider = crate::agent::Provider::Antigravity;
+        source.launch.recipe.program = "agy".into();
+        source.launch.recipe.arguments = vec!["--dangerously-skip-permissions".into()];
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let (replacement, mut replacement_server) = UnixStream::pair().unwrap();
+        let expected = source.clone();
+        let worker = thread::spawn(move || {
+            let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+            let attach = |generation, mode: &str| ServerMessage::Response {
+                response: ServerResponse::ChatAttached {
+                    session: expected.clone(),
+                    snapshot: Snapshot {
+                        session_id: expected.launch.session_id.clone(),
+                        ready: true,
+                        generation,
+                        permission_mode: Some(mode.into()),
+                        ..Snapshot::default()
+                    },
+                },
+            };
+            handoff_handshake(&mut server, &mut codec);
+            let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            assert_eq!(
+                request.request,
+                ClientRequest::ChatAttach {
+                    session: expected.clone()
+                }
+            );
+            handoff_reply(
+                &mut server,
+                &mut codec,
+                Some(request.request_id),
+                &proof,
+                attach(41, crate::chat::ANTIGRAVITY_BYPASS),
+            );
+
+            let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            assert_eq!(
+                request.request,
+                ClientRequest::ChatRestartAntigravityAsking {
+                    source: Box::new(expected.clone()),
+                    idle_generation: 41,
+                }
+            );
+            let mode = if confirmed {
+                "default"
+            } else {
+                crate::chat::ANTIGRAVITY_BYPASS
+            };
+            handoff_reply(
+                &mut server,
+                &mut codec,
+                Some(request.request_id),
+                &proof,
+                attach(3, mode),
+            );
+
+            if confirmed {
+                let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+                handoff_handshake(&mut replacement_server, &mut codec);
+                let request: ClientEnvelope = codec.read(&mut replacement_server).unwrap().unwrap();
+                assert_eq!(
+                    request.request,
+                    ClientRequest::ChatAttach {
+                        session: expected.clone()
+                    }
+                );
+                handoff_reply(
+                    &mut replacement_server,
+                    &mut codec,
+                    Some(request.request_id),
+                    &proof,
+                    attach(3, "default"),
+                );
+            }
+        });
+        let current = ClientHandle::connect_on(
+            client,
+            source.clone(),
+            Intent::RestoreExisting,
+            None,
+            false,
+            None,
+            None,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let opened = current.restart_antigravity_asking_on(
+            41,
+            || {
+                assert!(confirmed, "an unconfirmed policy must not attach");
+                Ok(replacement.into())
+            },
+            |_| {},
+        );
+        if confirmed {
+            let reopened = opened.unwrap();
+            assert_eq!(reopened.session(), source);
+            assert_eq!(reopened.snapshot().generation, 3);
+            assert_eq!(
+                reopened.snapshot().permission_mode.as_deref(),
+                Some("default")
+            );
+        } else {
+            assert!(opened.err().unwrap().message.contains("did not confirm"));
+        }
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn active_model_sidechannel_survives_snapshots_patches_and_hidden_publications() {
     let publications = Publications::new(Snapshot {
         generation: 4,
