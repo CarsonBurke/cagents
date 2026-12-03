@@ -5,6 +5,7 @@
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
 use super::{Adapter, EmbeddedFrame, HeldStop, ProcessSpec, ServerIdentity, Step, TransportSpec};
 use crate::account::{self, LiveReport};
+use crate::chat::activity::NamedTurnBoundary;
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Answer, Attachment, Capabilities, ChangeKind, Choice, Command, CommandAction, Event,
@@ -533,8 +534,7 @@ fn create_inner(
             turn_pricing: Default::default(),
             turn: None,
             held_stop: HeldStop::None,
-            notification_turn: None,
-            observed_turn_start: None,
+            turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
             busy: false,
             compaction_starting: false,
@@ -930,8 +930,7 @@ struct Codex {
     held_stop: HeldStop,
     /// Exact live notice authority. Scalar status and paged history must not
     /// replace it; they can arrive after a newer turn's start.
-    notification_turn: Option<String>,
-    observed_turn_start: Option<String>,
+    turn_boundary: NamedTurnBoundary,
     notification_revision: u64,
     busy: bool,
     /// The server acknowledges submission before its turn starts. Keep
@@ -1111,10 +1110,9 @@ impl Codex {
     /// Announces `id`'s start once, whichever of its notification or RPC
     /// reply arrives first. Returns whether this step announced it.
     fn observe_turn_start(&mut self, id: &str, step: &mut Step) -> bool {
-        if self.observed_turn_start.as_deref() == Some(id) {
+        if !self.turn_boundary.confirm_start(id) {
             return false;
         }
-        self.observed_turn_start = Some(id.to_owned());
         step.events
             .extend([Event::TurnStarted, Event::TurnStartConfirmed]);
         true
@@ -2181,7 +2179,7 @@ impl Codex {
         }
         let earlier = cursor.is_some();
         let initial_notification_binding = (!self.history_initialized
-            && self.notification_turn.is_none())
+            && self.turn_boundary.current().is_none())
         .then_some((self.lifecycle_revision, self.notification_revision));
         let adoption_binding =
             (!earlier).then_some((self.lifecycle_revision, self.notification_revision));
@@ -2796,7 +2794,7 @@ impl Adapter for Codex {
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         // Only interrupt a named turn. The ordinary stop can wait for a
         // provider turn ID, which could name the next queued prompt.
-        if self.turn.is_some() && self.turn == self.observed_turn_start {
+        if self.turn.is_some() && self.turn.as_deref() == self.turn_boundary.last_started() {
             self.command(Command::Interrupt)
         } else {
             Ok(Step::default())
@@ -2839,7 +2837,7 @@ impl Adapter for Codex {
             && self.direct_input
             && self.busy
             && self.turn.is_some()
-            && self.turn == self.observed_turn_start
+            && self.turn.as_deref() == self.turn_boundary.last_started()
             && self.turn != self.courier_refused_turn
             && !self.courier_steer_pending()
             && self.courier_steer.is_none()
@@ -2988,7 +2986,7 @@ impl Adapter for Codex {
                         if self.selection_dirty { params["model"] = json!(self.selected); params["effort"] = json!(self.reasoning); }
                         self.notification_revision = self.notification_revision.wrapping_add(1);
                         self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new() })?;
-                        self.notification_turn = None;
+                        self.turn_boundary.retire();
                         step.notification_preview = Some(Default::default());
                         self.suggestion_turn = None;
                         self.prediction_turn = None;
@@ -3614,12 +3612,11 @@ impl Codex {
                         // an active history turn. Later pages are display data.
                         if self.lifecycle_revision == 0
                             && self.notification_revision == 0
-                            && self.notification_turn.is_none()
+                            && self.turn_boundary.current().is_none()
+                            && let Some(id) = self.turn.clone()
                         {
-                            self.notification_turn = self.turn.clone();
-                            if let Some(id) = self.notification_turn.clone() {
-                                self.bind_model_turn(&id);
-                            }
+                            self.bind_model_turn(&id);
+                            self.turn_boundary.adopt(id);
                         }
                     } else {
                         self.history(&mut step, None)?;
@@ -3884,13 +3881,12 @@ impl Codex {
                     }
                     if initial_notification_binding
                         == Some((self.lifecycle_revision, self.notification_revision))
-                        && self.notification_turn.is_none()
+                        && self.turn_boundary.current().is_none()
                         && self.busy
+                        && let Some(id) = self.turn.clone()
                     {
-                        self.notification_turn = self.turn.clone();
-                        if let Some(id) = self.notification_turn.clone() {
-                            self.bind_model_turn(&id);
-                        }
+                        self.bind_model_turn(&id);
+                        self.turn_boundary.adopt(id);
                     }
                     self.finish_history(&mut step)?;
                 }
@@ -3931,7 +3927,7 @@ impl Codex {
                     self.materialized = true;
                     let id = string(&result["turn"], "id")?;
                     let owns_current = notification_revision == self.notification_revision
-                        || self.notification_turn.as_deref() == Some(id);
+                        || self.turn_boundary.current() == Some(id);
                     let early_completion = early.remove(id);
                     // The answer names the very turn a stop given while it
                     // was unanswered was for, whichever lifecycle it now
@@ -3957,7 +3953,7 @@ impl Codex {
                     // cannot assign that lifecycle to its acknowledged turn.
                     let owns_lifecycle = owns_current
                         && (revision == self.lifecycle_revision
-                            || self.notification_turn.as_deref() == Some(id)
+                            || self.turn_boundary.current() == Some(id)
                             // Scalar idle can follow this early completion.
                             // It announces no newer work to protect from replay.
                             || (!self.busy
@@ -3979,10 +3975,7 @@ impl Codex {
                     self.remember_turn_pricing(id, model, tier);
                     // Notifications can finish this turn or start another before
                     // its RPC reply. An acknowledgement only fills missing state.
-                    let announced_start = owns_lifecycle && {
-                        self.notification_turn = Some(id.to_owned());
-                        self.observe_turn_start(id, &mut step)
-                    };
+                    let announced_start = owns_lifecycle && self.observe_turn_start(id, &mut step);
                     if announced_start {
                         self.latest_turn = Some(id.into());
                         self.latest_turn_evidence = self.next_id;
@@ -4023,7 +4016,6 @@ impl Codex {
                             // Preserve the original final frame's context, rather
                             // than sampling whatever the actor currently shows.
                             self.turn = Some(id.to_owned());
-                            self.notification_turn = Some(id.to_owned());
                             let mut replay = json!({
                                 "method":"turn/completed",
                                 "params":{"threadId":self.thread},
@@ -4223,13 +4215,12 @@ impl Codex {
                             // buffered live frames have not been replayed yet.
                             // Later history pages remain presentation only.
                             if child.notification_revision == 0
-                                && child.notification_turn.is_none()
+                                && child.turn_boundary.current().is_none()
                                 && child.busy
+                                && let Some(id) = child.turn.clone()
                             {
-                                child.notification_turn = child.turn.clone();
-                                if let Some(id) = child.notification_turn.clone() {
-                                    child.bind_model_turn(&id);
-                                }
+                                child.bind_model_turn(&id);
+                                child.turn_boundary.adopt(id);
                             }
                         } else {
                             for turn in result["thread"]["turns"].as_array().into_iter().flatten() {
@@ -4417,7 +4408,7 @@ impl Codex {
         if method != "turn/started"
             && notification_frame_turn
                 .as_deref()
-                .is_some_and(|turn| self.notification_turn.as_deref() != Some(turn))
+                .is_some_and(|turn| self.turn_boundary.current() != Some(turn))
         {
             step.suppress_current_notification = true;
         }
@@ -4529,8 +4520,7 @@ impl Codex {
                     if (self.recent_model_turns.iter().any(|id| id == turn_id) && !same_model_turn)
                         || (same_model_turn
                             && (self.model_turn_settled
-                                || (!self.busy
-                                    && self.notification_turn.as_deref() != Some(turn_id))))
+                                || (!self.busy && self.turn_boundary.current() != Some(turn_id))))
                     {
                         step.suppress_current_notification = true;
                         return Ok(step);
@@ -4561,7 +4551,7 @@ impl Codex {
                 // A completed ID is current only when a start, active attach,
                 // or exact accepted request reply has established ownership.
                 let current =
-                    method == "turn/started" || self.notification_turn.as_deref() == Some(turn_id);
+                    method == "turn/started" || self.turn_boundary.current() == Some(turn_id);
                 if !current {
                     step.suppress_current_notification = true;
                     if let Some(Pending::Turn { early, .. }) =
@@ -4598,7 +4588,6 @@ impl Codex {
                             context.preview_transferred = true;
                         }
                     self.notification_revision = self.notification_revision.wrapping_add(1);
-                    self.notification_turn = Some(turn_id.to_owned());
                     self.suggestion_turn = None;
                     self.observe_turn_start(turn_id, &mut step);
                     step.events
@@ -4752,7 +4741,7 @@ impl Codex {
                     self.finish_execution(turn, &mut step, false)?;
                     if current {
                         self.notification_revision = self.notification_revision.wrapping_add(1);
-                        self.notification_turn = None;
+                        self.turn_boundary.retire();
                     }
                     if current
                         && prediction_turn
@@ -5013,7 +5002,7 @@ impl Codex {
                 // Close revokes current notification ownership. Pending exact
                 // managed outcomes may still settle independently at their ACK.
                 self.notification_revision = self.notification_revision.wrapping_add(1);
-                self.notification_turn = None;
+                self.turn_boundary.retire();
                 self.ready = false;
                 self.attached = false;
                 self.subagent_waiting = false;
