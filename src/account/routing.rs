@@ -191,7 +191,9 @@ impl AntigravityPool {
             .iter()
             .filter(|window| Self::bucket(window).is_some_and(|(name, _)| name == group))
         {
-            if window_has_reset(snapshot, now, window) || !(0.0..=1.0).contains(&window.used) {
+            if window_reset_ms(window).is_some_and(|reset| reset <= now)
+                || !(0.0..=1.0).contains(&window.used)
+            {
                 complete = false;
                 continue;
             }
@@ -227,11 +229,15 @@ fn report_is_current(snapshot: &UsageSnapshot, now: u64) -> bool {
 }
 
 fn window_has_reset(snapshot: &UsageSnapshot, now: u64, window: &super::UsageWindow) -> bool {
+    window_reset_ms(window).is_some_and(|reset| reset > snapshot.observed_at && reset <= now)
+}
+
+fn window_reset_ms(window: &super::UsageWindow) -> Option<u64> {
     window
         .resets_at
         .and_then(|reset| u64::try_from(reset).ok())
+        .filter(|reset| *reset > 0)
         .map(|reset| reset.saturating_mul(1_000))
-        .is_some_and(|reset| reset > snapshot.observed_at && reset <= now)
 }
 
 #[cfg(test)]
@@ -637,6 +643,15 @@ mod tests {
             alternative.snapshot
         );
         assert_eq!(choose(Some("claude-sonnet"), None), preferred);
+
+        let mut already_reset = alternative.clone();
+        already_reset.snapshot.windows[1].resets_at = Some(1_999);
+        publish(&alternate, already_reset, true, &known);
+        assert_eq!(
+            choose(Some("claude-sonnet"), None),
+            preferred,
+            "a window that reset before observation needs fresh figures"
+        );
 
         let mut newer_incomplete = alternative.clone();
         newer_incomplete.snapshot.observed_at += 1;
