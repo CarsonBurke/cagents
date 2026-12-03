@@ -1583,6 +1583,13 @@ mod tests {
             first.starts_with(&format!("{preview}… · Working")),
             "{first}"
         );
+        // Where the name was cut, the whole task follows it.
+        for (name, ending) in [(first, "report"), (second, "fix")] {
+            assert!(
+                name.contains(&format!("Task: {opening} then {ending} the mismatches")),
+                "{name}"
+            );
+        }
         // The preview stays bounded: neither name carries the whole task as
         // its name.
         for name in [first, second] {
