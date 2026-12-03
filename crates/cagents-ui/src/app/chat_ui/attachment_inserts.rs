@@ -375,7 +375,10 @@ impl Runtime {
     ) -> Option<draft_input::Ready> {
         let id = receipt.id();
         let applying = self.attachment_inserts.admission.begin_apply(receipt)?;
-        let change = self.apply_attachment_insert(applying.caret(), text, attachments, carried);
+        // What the drop that started it left out is still true.
+        let change = self.completing(id, |runtime| {
+            runtime.apply_attachment_insert(applying.caret(), text, attachments, carried)
+        });
         let settled = self.attachment_inserts.admission.complete_apply(
             applying,
             Ok(change),
@@ -855,7 +858,14 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                if !runtime.accepts_draft_attachments() || runtime.choosing_attachments() {
+                if !runtime.accepts_draft_attachments() {
+                    return Task::none();
+                }
+                // The chooser can open behind another window.
+                if runtime.choosing_attachments() {
+                    runtime.note_attempt(
+                        "The file chooser is already open. Choose the files there, or cancel it.",
+                    );
                     return Task::none();
                 }
                 if runtime.attachment_inserts.count() >= 2 {
@@ -1018,9 +1028,11 @@ impl Cagents {
                     dropped => dropped,
                 };
                 let insertion = dropped.insertion(file_drop::Spelling::Plain);
-                if let Some(refusal) = insertion.refusal() {
-                    self.status = Some(TransientNotice::warning(refusal));
-                }
+                // What the drop left out is said where it was dropped.
+                let note = match (insertion.refusal(), note) {
+                    (Some(refusal), Some(note)) => Some(format!("{refusal} {note}")),
+                    (refusal, note) => refusal.or(note.map(str::to_owned)),
+                };
                 let has_dropped_text = !insertion.text.is_empty();
                 let edited = if !has_dropped_text {
                     Task::none()
@@ -1032,23 +1044,33 @@ impl Cagents {
                         ))),
                     ))
                 };
-                if let Some(note) = note
-                    && let Some(runtime) = self.chat_runtime_mut(target)
-                {
-                    runtime.note_attempt(note);
-                }
+                let staging = match self.chat_runtime_mut(target) {
+                    Some(runtime) => match staged {
+                        None => {
+                            if let Some(note) = note {
+                                runtime.note_attempt(note);
+                            }
+                            Task::none()
+                        }
+                        Some((id, files, lease)) => {
+                            // The same synchronous drop has already inserted
+                            // its prose. Capture its resulting caret before
+                            // any IO.
+                            let provider = runtime.session.launch.provider;
+                            let job = runtime.begin_dropped_attachments(id, lease);
+                            // The files land as part of the same drop, so
+                            // what it says outlasts them.
+                            if let Some(note) = note {
+                                runtime.note_inserting_attempt(note, job.input.id());
+                            }
+                            self.stage_chat_attachments(job, files, provider)
+                        }
+                    },
+                    None => Task::none(),
+                };
                 return Task::batch([
                     edited,
-                    staged.map_or_else(Task::none, |(id, files, lease)| {
-                        let Some(runtime) = self.chat_runtime_mut(target) else {
-                            return Task::none();
-                        };
-                        // The same synchronous drop has already inserted its
-                        // prose. Capture its resulting caret before any IO.
-                        let provider = runtime.session.launch.provider;
-                        let job = runtime.begin_dropped_attachments(id, lease);
-                        self.stage_chat_attachments(job, files, provider)
-                    }),
+                    staging,
                     cosmic::task::message(Message::FocusCard(target.card)),
                 ]);
             }

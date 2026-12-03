@@ -19,6 +19,9 @@ pub(super) struct Notes {
     /// Why the last thing tried here didn't happen, and the draft it
     /// answered.
     attempt: Option<(String, Answers)>,
+    /// The attachment insert the try started, which the note outlasts:
+    /// what lands answers the same try (see [`Runtime::completing`]).
+    insert: Option<draft_input::InputId>,
     /// A state of the pane that outlasts any one try.
     standing: Option<(Standing, String)>,
     /// The states whose notes the reader put away, one of each kind.
@@ -63,6 +66,27 @@ impl Runtime {
             .map(|(_, note)| note.as_str())
     }
 
+    /// Runs `finish`, the change to the draft that completes attachment
+    /// `insert`, and keeps a note about the try that started it, such as a
+    /// drop that left some items out: what lands answers that try rather
+    /// than making a new one. A note `finish` sets itself takes its place.
+    pub(super) fn completing<T>(
+        &mut self,
+        insert: draft_input::InputId,
+        finish: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let carried = self.attempt_note().is_some() && self.composer_notes.insert == Some(insert);
+        let before = self.composer_notes.attempt.clone();
+        let result = finish(self);
+        if carried
+            && self.composer_notes.attempt == before
+            && let Some((_, answers)) = &mut self.composer_notes.attempt
+        {
+            *answers = Answers::Revision(self.revision);
+        }
+        result
+    }
+
     /// The refusal of the last try, while the draft is still as it was tried.
     fn attempt_note(&self) -> Option<&str> {
         self.composer_notes
@@ -80,6 +104,18 @@ impl Runtime {
     /// change to the draft puts it away.
     pub(super) fn note_attempt(&mut self, note: impl Into<String>) {
         self.composer_notes.attempt = Some((note.into(), Answers::Settling));
+        self.composer_notes.insert = None;
+    }
+
+    /// [`Self::note_attempt`] for a try that also started attachment
+    /// `insert`, which the note outlasts.
+    pub(super) fn note_inserting_attempt(
+        &mut self,
+        note: impl Into<String>,
+        insert: draft_input::InputId,
+    ) {
+        self.note_attempt(note);
+        self.composer_notes.insert = Some(insert);
     }
 
     /// Ties a refusal said during an update to the draft that update left,

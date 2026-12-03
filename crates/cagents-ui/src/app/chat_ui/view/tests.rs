@@ -239,6 +239,8 @@ fn draft_send_shares_the_workspace_hold_between_the_view_and_dispatch() {
     )));
     let draft = chat_runtime(&app, target.card);
     assert_eq!(draft.composer.text(), original);
+    // Said where Send was pressed.
+    assert_eq!(draft.composer_note(), Some(WORKSPACE_REFUSAL));
     assert_eq!(draft.session, source);
     assert!(draft.workspace_holds_submission(true));
     assert!(draft.queued.is_none());

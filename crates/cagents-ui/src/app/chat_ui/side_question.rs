@@ -149,41 +149,57 @@ impl Thread {
     }
 }
 
-impl Cagents {
-    /// Asks the draft's `/btw` question, beside whatever the conversation is
-    /// doing. Nothing is queued: the answer does not wait for a turn.
-    pub(super) fn ask_side_question(&mut self, target: Target) -> Task<Message> {
-        let Some(runtime) = self.chat_runtime_mut(target) else {
-            return Task::none();
-        };
-        let draft = runtime.composer.text();
-        let Some(question) = invocation(&draft) else {
-            return Task::none();
-        };
-        let provider = runtime.session.launch.provider;
+/// Whether a send that failed with `reason` may still have reached the
+/// provider: its acknowledgement was lost, not refused.
+fn unconfirmed(reason: &str) -> bool {
+    // The client's and the daemon's own words for an acknowledgement that
+    // never came; neither says the request went unread. One whose
+    // conversation stopped meanwhile has no one left to answer it.
+    reason.ends_with("acknowledgement timed out; do not retry blindly")
+        || chat::failure::DeliveryOutcome::parse(reason)
+            .is_some_and(|outcome| outcome.unknown && outcome.notice)
+}
+
+impl Runtime {
+    /// Why `question`, the draft's `/btw` question, can't be asked now, or
+    /// `None` when it can. Enter and Send say it at the composer, and Send's
+    /// tooltip before it is pressed.
+    /// `fresh_available` is whether the pane may offer a fresh conversation
+    /// in place of this one, which changes the way back it shows.
+    pub(super) fn side_question_refusal(
+        &self,
+        question: &str,
+        fresh_available: bool,
+    ) -> Option<String> {
+        let provider = self.session.launch.provider;
         let label = provider.label();
         // A provider with no way to answer one is said first, since waiting
         // or reopening would not help. Whether this version of it can is
         // known only once it is running and has said so.
-        let refusal = if runtime.is_draft() {
+        if self.is_draft() {
             Some("Send a first message, then ask a side question.".into())
-        } else if runtime.start_blocked.is_some() || runtime.queued.is_some() {
+        } else if self.start_blocked.is_some() || self.queued.is_some() {
             Some("Wait for your first message to send, then ask a side question.".into())
         } else if !chat::SideQuestion::native(provider) {
             Some(chat::SideQuestion::unavailable(provider))
-        } else if runtime.snapshot.read_only_reason.is_some() {
+        } else if self.snapshot.read_only_reason.is_some() {
             Some("This conversation is read-only, so it can't answer a side question.".into())
-        } else if runtime.provider_stopped() {
-            Some(format!(
-                "{label} isn't running, so it can't answer a side question. Reopen the conversation, then ask again."
-            ))
-        } else if runtime.disconnected {
-            Some("This conversation isn't connected. Ask again once it reconnects.".into())
-        } else if !runtime.snapshot.ready {
+        } else if self.provider_stopped() || self.disconnected {
+            let why = if self.provider_stopped() {
+                format!("{label} isn't running, so it can't answer a side question.")
+            } else {
+                "This conversation isn't connected, so it can't answer a side question.".into()
+            };
+            // The pane's way back is the way back, as for a message.
+            Some(match self.way_back("ask again", fresh_available) {
+                Some(step) => format!("{why} {step}"),
+                None => format!("{why} The steps above say how to go on."),
+            })
+        } else if !self.snapshot.ready {
             Some(format!("{label} is still starting. Ask again in a moment."))
-        } else if !runtime.snapshot.capabilities.side_questions {
+        } else if !self.snapshot.capabilities.side_questions {
             Some(chat::SideQuestion::unavailable(provider))
-        } else if runtime
+        } else if self
             .side_question
             .as_ref()
             .is_some_and(|thread| matches!(thread.current.state, State::Asking))
@@ -194,14 +210,29 @@ impl Cagents {
             ))
         } else if question.is_empty() {
             Some("Write a question after /btw.".into())
-        } else if !runtime.attachments.is_empty() {
+        } else if !self.attachments.is_empty() {
             Some("A side question can't carry attachments. Remove them, or send a message.".into())
-        } else if runtime.attachment_inserts.count() > 0 {
+        } else if self.attachment_inserts.count() > 0 {
             Some("Wait for the paste to finish, then ask again.".into())
         } else {
             None
+        }
+    }
+}
+
+impl Cagents {
+    /// Asks the draft's `/btw` question, beside whatever the conversation is
+    /// doing. Nothing is queued: the answer does not wait for a turn.
+    pub(super) fn ask_side_question(&mut self, target: Target) -> Task<Message> {
+        let fresh_available = self.chat_offers_fresh_conversation(target.card);
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
         };
-        if let Some(refusal) = refusal {
+        let draft = runtime.composer.text();
+        let Some(question) = invocation(&draft) else {
+            return Task::none();
+        };
+        if let Some(refusal) = runtime.side_question_refusal(question, fresh_available) {
             runtime.note_attempt(refusal);
             return Task::none();
         }
@@ -236,13 +267,23 @@ impl Cagents {
         id: String,
         result: Result<(), String>,
     ) -> Task<Message> {
-        let Some(thread) = self
-            .chat_runtime_mut(target)
-            .and_then(|runtime| runtime.side_question.as_mut())
-        else {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let provider = runtime.session.launch.provider.label();
+        let Some(thread) = runtime.side_question.as_mut() else {
             return Task::none();
         };
         match result {
+            // The question may have reached the provider all the same, so
+            // its answer is still taken if it comes.
+            Err(reason) if unconfirmed(&reason) => {
+                thread.lose(
+                    Some(&id),
+                    format!("{provider} hasn't confirmed it got this question. If it answers, the answer shows here."),
+                );
+                Task::none()
+            }
             Err(reason) => {
                 thread.fail(Some(&id), reason);
                 Task::none()
@@ -639,5 +680,58 @@ mod tests {
         let thread = chat_runtime(&app, card).side_question.as_ref().unwrap();
         assert_eq!(thread.current.question, "first?");
         assert!(matches!(thread.current.state, State::Asking));
+    }
+
+    /// A question whose sending was never acknowledged may still have
+    /// reached the provider, so its answer is taken when it comes. One the
+    /// provider refused is not waited for.
+    #[test]
+    fn an_unacknowledged_question_still_takes_its_answer() {
+        use super::super::tests::{chat_runtime, live_chat_for_provider};
+        use crate::agent::Provider;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("btw"));
+        let ask = |app: &mut Cagents, sent: Result<(), String>| {
+            let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+                unreachable!()
+            };
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.ready = true;
+            snapshot.capabilities.side_questions = true;
+            runtime.side_question = None;
+            runtime.replace_draft(text_editor::Content::with_text("/btw why?"));
+            let target = runtime.target;
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            let id = chat_runtime(app, card)
+                .side_question
+                .as_ref()
+                .expect("asked")
+                .current
+                .id
+                .clone();
+            drop(app.handle_chat_ui(Action::SideQuestionSent(target, id.clone(), sent)));
+            (target, id)
+        };
+        for unconfirmed in [
+            "Chat request acknowledgement timed out; do not retry blindly",
+            "Provider command acknowledgement timed out; do not retry blindly",
+            chat::failure::delivery::UNACKNOWLEDGED_INPUT,
+        ] {
+            let (target, id) = ask(&mut app, Err(unconfirmed.into()));
+            let thread = chat_runtime(&app, card).side_question.as_ref().unwrap();
+            assert!(
+                matches!(&thread.current.state, State::Lost(reason) if reason.contains("hasn't confirmed")),
+                "{unconfirmed}"
+            );
+            app.side_answered(target, chat::SideAnswer::answered(id, "because"));
+            let thread = chat_runtime(&app, card).side_question.as_ref().unwrap();
+            assert_eq!(thread.answer_text().as_deref(), Some("because"));
+        }
+        let (target, id) = ask(&mut app, Err("Claude Code refused it".into()));
+        app.side_answered(target, chat::SideAnswer::answered(id, "late"));
+        let thread = chat_runtime(&app, card).side_question.as_ref().unwrap();
+        assert!(
+            matches!(&thread.current.state, State::Failed(reason) if reason == "Claude Code refused it")
+        );
     }
 }

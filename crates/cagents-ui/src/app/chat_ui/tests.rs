@@ -9363,6 +9363,257 @@ pub(super) fn composer_key_messages(
     messages
 }
 
+/// A conversation that can't take a message now says why when Enter or
+/// Send is pressed in its composer, where the draft stays as written. A
+/// `/btw` side question is answered the same way (#5237).
+#[test]
+fn enter_and_send_say_why_a_message_cannot_go_and_keep_it() {
+    use keyboard::key::Named;
+    let renderer = crate::app::tests::headless_renderer();
+    fn snapshot(runtime: &mut Runtime) -> &mut chat::Snapshot {
+        Arc::make_mut(&mut runtime.snapshot)
+    }
+    let disconnected = |runtime: &mut Runtime| runtime.disconnected = true;
+    let stopped = |runtime: &mut Runtime| snapshot(runtime).exited = true;
+    let cases: [(Provider, &str, &dyn Fn(&mut Runtime), &str); 11] = [
+        (
+            Provider::Claude,
+            "hello",
+            &disconnected,
+            "Press Reconnect above, then send. Your message is kept.",
+        ),
+        (
+            Provider::Claude,
+            "/btw why?",
+            &disconnected,
+            "isn't connected",
+        ),
+        (
+            Provider::Claude,
+            "hello",
+            &stopped,
+            "Claude Code stopped, and this tab can't start it again; the steps above say how to go on. Your message is kept.",
+        ),
+        (Provider::Claude, "/btw why?", &stopped, "isn't running"),
+        (
+            Provider::Claude,
+            "hello",
+            &|runtime| snapshot(runtime).ready = false,
+            "Claude Code is still starting. Try sending in a moment; your message is kept.",
+        ),
+        (
+            Provider::Claude,
+            "hello",
+            &|runtime| snapshot(runtime).read_only_reason = Some("fixture".into()),
+            "read-only",
+        ),
+        (
+            Provider::Claude,
+            "hello",
+            &|runtime| runtime.closed_elsewhere = true,
+            "closed in another window",
+        ),
+        (
+            Provider::Claude,
+            "hello",
+            &|runtime| {
+                runtime.disconnected = true;
+                runtime.capacity_refusal = Some("fixture capacity".into());
+                runtime.error = runtime.capacity_refusal.clone();
+            },
+            "Press Retry above, then send. Your message is kept.",
+        ),
+        // A side question points where a message does: at what the pane
+        // shows, not at a stopped pane's button it doesn't.
+        (
+            Provider::Claude,
+            "/btw why?",
+            &|runtime| {
+                runtime.disconnected = true;
+                runtime.capacity_refusal = Some("fixture capacity".into());
+                runtime.error = runtime.capacity_refusal.clone();
+            },
+            "Press Retry above, then ask again.",
+        ),
+        (
+            Provider::Codex,
+            "hello",
+            &|runtime| {
+                snapshot(runtime).exited = true;
+                runtime.error = Some("Codex RPC error: Not logged in".into());
+            },
+            "Follow the sign-in steps above, then send. Your message is kept.",
+        ),
+        (
+            Provider::Codex,
+            "/btw why?",
+            &|runtime| {
+                snapshot(runtime).exited = true;
+                runtime.error = Some("Codex RPC error: Not logged in".into());
+            },
+            "Follow the sign-in steps above, then ask again.",
+        ),
+    ];
+    for (provider, draft, prepare, said) in cases {
+        for press in ["Enter", "Send"] {
+            let (mut app, card, target) = live_app_for(provider, Some("refusals"));
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            prepare(runtime);
+            runtime.replace_draft(text_editor::Content::with_text(draft));
+            let error = runtime.error.clone();
+            let messages = if press == "Enter" {
+                composer_key_messages(
+                    &app,
+                    card,
+                    760.0,
+                    permission_key(Named::Enter, keyboard::Modifiers::empty()),
+                    &renderer,
+                )
+            } else {
+                super::blocked_recovery_tests::frame(
+                    app.card_view(card, true, false),
+                    1200.0,
+                    Some("Send message"),
+                )
+                .1
+            };
+            assert!(
+                !messages.is_empty(),
+                "{press} {draft} {said}: nothing pressed"
+            );
+            for message in messages {
+                drop(app.update(message));
+            }
+            let runtime = chat_runtime(&app, card);
+            assert!(
+                runtime
+                    .composer_note()
+                    .is_some_and(|note| note.contains(said)),
+                "{press} {draft}: {:?}, not {said}",
+                runtime.composer_note()
+            );
+            assert_eq!(runtime.composer.text().trim(), draft, "{press} {said}");
+            assert!(runtime.commands.is_idle(), "{press} {said}");
+            assert!(runtime.side_question.is_none(), "{press} {said}");
+            assert_eq!(
+                runtime.error, error,
+                "{press} {said}: not the conversation's error"
+            );
+        }
+    }
+    // Enter in an empty composer has nothing to explain.
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some("refusals"));
+    disconnected(app.chat_runtime_mut(target).unwrap());
+    for message in composer_key_messages(
+        &app,
+        card,
+        760.0,
+        permission_key(Named::Enter, keyboard::Modifiers::empty()),
+        &renderer,
+    ) {
+        drop(app.update(message));
+    }
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+}
+
+/// While a pane changes hands its composer holds the draft read-only, and
+/// Enter or Send there says what the change waits for rather than nothing.
+#[test]
+fn enter_while_a_pane_changes_says_what_it_waits_for() {
+    use keyboard::key::Named;
+    let renderer = crate::app::tests::headless_renderer();
+    let starting = |intent: chat::Intent| {
+        move |target: Target, session: &chat::Session| {
+            Phase::Starting(Box::new(Attempt {
+                target,
+                intent,
+                session: session.clone(),
+                recovery: None,
+                disconnect: None,
+                upgrade_committed: false,
+                resume_committed: false,
+                upgrade_admission: None,
+                reopening_admission: None,
+            }))
+        }
+    };
+    let reopening = starting(chat::Intent::Start);
+    let resuming = starting(chat::Intent::Resume);
+    let connecting = starting(chat::Intent::Restore);
+    let returning = |target: Target, _: &chat::Session| Phase::Returning {
+        target,
+        local: None,
+        close_requested: false,
+    };
+    let closing = |target: Target, _: &chat::Session| Phase::Closing {
+        target,
+        restart: None,
+    };
+    let starting_fresh = |target: Target, session: &chat::Session| Phase::Closing {
+        target,
+        restart: Some(session.clone()),
+    };
+    let cases: [(&dyn Fn(Target, &chat::Session) -> Phase, &str); 6] = [
+        (
+            &reopening,
+            "Starting this conversation. Try sending in a moment; your message is kept.",
+        ),
+        (
+            &returning,
+            "This conversation is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again.",
+        ),
+        (
+            &starting_fresh,
+            "A new conversation is starting with your message. Send it once it is ready.",
+        ),
+        (
+            &resuming,
+            "Claude Code is starting again on this conversation. Try sending in a moment; your message is kept.",
+        ),
+        (
+            &connecting,
+            "Connecting to this conversation. Try sending in a moment; your message is kept.",
+        ),
+        (
+            &closing,
+            "This conversation is closing, so it can't take messages.",
+        ),
+    ];
+    for (phase, said) in cases {
+        for press in ["Enter", "Send"] {
+            let (mut app, card, target) = live_app_for(Provider::Claude, Some("changing"));
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.replace_draft(text_editor::Content::with_text("hello"));
+            let session = runtime.session.clone();
+            app.chat_ui.phases.insert(card, phase(target, &session));
+            let messages = if press == "Enter" {
+                composer_key_messages(
+                    &app,
+                    card,
+                    760.0,
+                    permission_key(Named::Enter, keyboard::Modifiers::empty()),
+                    &renderer,
+                )
+            } else {
+                super::blocked_recovery_tests::frame(
+                    app.card_view(card, true, false),
+                    1200.0,
+                    Some("Send message"),
+                )
+                .1
+            };
+            assert!(!messages.is_empty(), "{press} {said}: nothing pressed");
+            for message in messages {
+                drop(app.update(message));
+            }
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer_note(), Some(said), "{press}");
+            assert_eq!(runtime.composer.text().trim(), "hello", "{press} {said}");
+            assert!(runtime.commands.is_idle(), "{press} {said}");
+        }
+    }
+}
+
 #[test]
 fn native_composer_up_crosses_wrapped_rows_before_history_and_restores_the_draft() {
     use keyboard::key::Named;
@@ -9633,6 +9884,88 @@ fn dropped_mentions_restart_completion_and_promote_the_recalled_prompt() {
     assert!(runtime.files.is_some());
     assert!(!runtime.history.is_browsing());
     assert_eq!(app.persistent_workspace().chat_drafts[&card], "@src");
+}
+
+/// What a drop leaves out is said at the composer it was dropped on, not
+/// in a notice elsewhere in the window, and stays past the drop's own text
+/// and the image it attaches when that is ready.
+#[test]
+fn a_drop_that_leaves_items_out_says_so_at_the_composer() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let (mut app, card, target) = draft_app();
+        Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+            .capabilities
+            .attachments = true;
+        let payload = format!(
+            "file:///tmp/caf%E9\n{}\nhttps://example.invalid/comparison\n",
+            Url::from_file_path(&image.path).unwrap()
+        );
+        drop(app.handle_chat_ui(Action::Dropped(
+            target,
+            file_drop::Payload::new("text/uri-list".into(), payload.into_bytes()),
+        )));
+        let skipped = |app: &Cagents| {
+            chat_runtime(app, card)
+                .composer_note()
+                .is_some_and(|note| note.starts_with("Skipped a dropped item"))
+        };
+        assert!(
+            skipped(&app),
+            "{:?}",
+            chat_runtime(&app, card).composer_note()
+        );
+        assert!(app.status.is_none(), "{:?}", app.status);
+        let runtime = chat_runtime(&app, card);
+        assert!(
+            runtime
+                .composer
+                .text()
+                .contains("https://example.invalid/comparison")
+        );
+        let ticket = attachment_inserts::Work::from_pending(
+            runtime
+                .attachment_inserts
+                .admission
+                .pending_files()
+                .expect("the image is staged"),
+        );
+        drop(app.handle_chat_ui(Action::AttachmentsPrepared(ticket, Ok(vec![image.clone()]))));
+        assert_eq!(chat_runtime(&app, card).attachments, [image.clone()]);
+        assert!(
+            skipped(&app),
+            "the image landing is the drop's own: {:?}",
+            chat_runtime(&app, card).composer_note()
+        );
+        // The next thing the reader writes moves on from it.
+        write(&mut app, card, " more");
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+    });
+}
+
+/// A second message written while the first is still being sent stays in
+/// the composer, which says why Send didn't take it.
+#[test]
+fn a_message_written_while_the_first_is_sent_says_why_it_waits() {
+    let (mut app, card, _) = draft_app();
+    write(&mut app, card, "First");
+    submit(&mut app, card);
+    assert!(chat_runtime(&app, card).queued.is_some());
+    let target = chat_runtime(&app, card).target;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Second"));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer_note(),
+        Some("Your first message is still being sent. Send this one after it.")
+    );
+    assert_eq!(runtime.composer.text(), "Second");
+    assert_eq!(
+        runtime.queued.as_ref().unwrap().prompt.source.text(),
+        "First"
+    );
 }
 
 #[test]
@@ -21510,6 +21843,11 @@ fn a_forgotten_antigravity_draft_can_relink_and_send_its_first_message() {
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.composer.text(), "Keep this draft");
     assert_eq!(runtime.attachments, [attachment.clone()]);
+    // Send says which button above comes first.
+    assert_eq!(
+        runtime.composer_note(),
+        Some("Press Relink original home above, then send. Your message is kept.")
+    );
 
     let key = link(&mut registry);
     drop(
@@ -21628,6 +21966,14 @@ fn an_antigravity_draft_keeps_restore_controls_when_its_cached_account_is_listed
         controls(&app)
             .iter()
             .any(|line| line == "Checking the account's sign-in…")
+    );
+    // Send says what it waits for, rather than nothing.
+    assert_eq!(
+        app.composer_send_refusal(chat_runtime(&app, card).target)
+            .as_deref(),
+        Some(
+            "The account's sign-in is being checked. Try sending in a moment; your message is kept."
+        )
     );
 
     let request = app.chat_ui.restorable_accounts[&card].request.unwrap();

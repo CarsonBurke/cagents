@@ -8,6 +8,13 @@
 
 use super::*;
 
+/// What Enter or Send says in a conversation closed in another window.
+pub(super) const CLOSED_ELSEWHERE_REFUSAL: &str = "This conversation was closed in another window, so it can't take messages here. Copy your draft, then send it from another conversation.";
+/// What Enter or Send says while the pane's button `label` is the way on.
+pub(super) fn kept_until(label: &str) -> String {
+    format!("Press {label} above, then send. Your message is kept.")
+}
+
 /// The recovery a stopped card offers, and the words around it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Stopped {
@@ -276,6 +283,76 @@ impl Runtime {
             secondary: None,
             primary_labels: &[],
         }
+    }
+
+    /// Why the composer can't send what it holds now, or `None` when it
+    /// can. Enter and Send say it at the composer, and Send's tooltip before
+    /// it is pressed, so it reads both ways. The draft stays as written, and
+    /// the words point at the pane's own way on above the composer, as the
+    /// pane shows it. `fresh_available`: the card offers Start a new
+    /// conversation.
+    pub(super) fn send_refusal(&self, fresh_available: bool) -> Option<String> {
+        let provider = self.session.launch.provider.label();
+        if self.closed_elsewhere {
+            return Some(CLOSED_ELSEWHERE_REFUSAL.into());
+        }
+        if self.queued.is_some() {
+            return Some("Your first message is still being sent. Send this one after it.".into());
+        }
+        if let Some(reopen) = self.start_blocked {
+            // Send is the pane's Send again once the update restore lets go
+            // (see `Cagents::handle_chat_action`). Otherwise as the empty
+            // box says it.
+            if self.update_restore_released() {
+                return None;
+            }
+            return Some(format!(
+                "{}. Your message is kept.",
+                reopen.unsendable(fresh_available).placeholder
+            ));
+        }
+        if self.is_draft() {
+            return None;
+        }
+        let stopped = self.disconnected || self.provider_stopped();
+        if stopped || self.capacity_refused() {
+            return Some(match self.way_back("send", fresh_available) {
+                Some(step) => format!("{step} Your message is kept."),
+                None => format!(
+                    "{provider} stopped, and this tab can't start it again; the steps above say how to go on. Your message is kept."
+                ),
+            });
+        }
+        if self.snapshot.read_only_reason.is_some() {
+            return Some(
+                "This conversation is read-only here, so it can't take messages. Your message is kept."
+                    .into(),
+            );
+        }
+        self.provider_coming_up().then(|| {
+            format!("{provider} is still starting. Try sending in a moment; your message is kept.")
+        })
+    }
+
+    /// The step the pane above shows as the way back to a provider that
+    /// can take `then` (a message, a side question), in the order it shows
+    /// them: Retry after a provider limit, then the sign-in steps, then the
+    /// stopped pane's first button. `None` when the pane offers no step.
+    pub(super) fn way_back(&self, then: &str, fresh_available: bool) -> Option<String> {
+        if self.capacity_refused() {
+            return Some(format!("Press Retry above, then {then}."));
+        }
+        if self.auth_error().is_some() {
+            return Some(format!("Follow the sign-in steps above, then {then}."));
+        }
+        let (label, _, enabled) = self
+            .stopped_with_offer(false, false, fresh_available)
+            .primary?;
+        Some(if enabled {
+            format!("Press {label} above, then {then}.")
+        } else {
+            format!("When {label} above becomes available, press it, then {then}.")
+        })
     }
 
     /// Whether the first recovery button is styled as the next step. Not

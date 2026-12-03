@@ -11,7 +11,9 @@ use iced_accessibility::{
 
 /// Dispatch the real accessibility action from the rendered control, rather
 /// than accepting a label on a disabled or unrelated widget as recovery.
-fn frame(
+/// Lays `element` out `width` wide and, with `click`, presses the one
+/// enabled button of that name, returning what it published.
+pub(super) fn frame(
     element: Element<'_, Message>,
     width: f32,
     click: Option<&str>,
@@ -557,7 +559,7 @@ fn blocked_saved_history_loading_keeps_enabled_close() {
 }
 
 #[test]
-fn blocked_first_message_disables_unchanged_send_and_close_requires_discard() {
+fn blocked_first_message_explains_unchanged_send_and_close_requires_discard() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.workspace.resize_viewport(1200.0);
     let card = tests::draft_chat(&mut app);
@@ -596,9 +598,12 @@ fn blocked_first_message_disables_unchanged_send_and_close_requires_discard() {
         })
         .collect::<Vec<_>>();
     assert_eq!(send.len(), 1);
-    assert!(send[0].node().is_disabled());
-    // Exercise the mounted editor's actual Enter bindings as well as the
-    // stale/forged Submit guard below. Editing remains independently usable.
+    assert!(
+        !send[0].node().is_disabled(),
+        "pressing Send says why it can't send"
+    );
+    // Exercise the mounted editor's actual Enter binding as well as the
+    // Submit guard below. Editing remains independently usable.
     {
         use iced::{
             advanced::{Layout, Shell, clipboard, layout, widget::Tree},
@@ -623,37 +628,38 @@ fn blocked_first_message_disables_unchanged_send_and_close_requires_discard() {
                 "chat-composer",
             )),
         );
-        for modifiers in [keyboard::Modifiers::empty(), keyboard::Modifiers::CTRL] {
-            let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
-                location: keyboard::Location::Standard,
-                modifiers,
-                text: None,
-                repeat: false,
-            });
-            let mut messages = Vec::new();
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                iced::mouse::Cursor::Unavailable,
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &viewport,
-            );
-            if modifiers.is_empty() {
-                assert!(messages.iter().any(|message| matches!(message,
-                    Message::ChatUi(Action::Composer(actual, text_editor::Action::Edit(text_editor::Edit::Enter))) if *actual == target)),
-                    "the focused editor receives Enter as an edit, without sending");
-            }
-            assert!(messages.iter().all(|message| !matches!(
-                message,
-                Message::ChatUi(Action::Submit(..) | Action::SubmitControl(..))
-            )));
-        }
+        let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        assert!(
+            messages.iter().any(|message| matches!(message,
+                Message::ChatUi(Action::Submit(actual, _)) if *actual == target)),
+            "Enter asks to send, which the composer refuses with a reason"
+        );
+        assert!(messages.iter().all(|message| !matches!(
+            message,
+            Message::ChatUi(Action::Composer(
+                _,
+                text_editor::Action::Edit(text_editor::Edit::Enter)
+            ))
+        )));
     }
     drop(app.handle_chat_ui(Action::Composer(
         target,
@@ -671,11 +677,18 @@ fn blocked_first_message_disables_unchanged_send_and_close_requires_discard() {
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
     assert!(
         app.chat_ui.attempt(card).is_none(),
-        "forged unchanged Send cannot restart"
+        "an unchanged Send cannot restart"
     );
     assert_eq!(
         chat_runtime(&app, card).composer.text(),
         "Keep this unsent note."
+    );
+    assert!(
+        chat_runtime(&app, card)
+            .composer_note()
+            .is_some_and(|note| note.ends_with("Your message is kept.")),
+        "the composer says why it sent nothing: {:?}",
+        chat_runtime(&app, card).composer_note()
     );
     drop(app.update(close.pop().unwrap()));
     assert!(app.chat_close_dialog_visible());
@@ -1577,8 +1590,9 @@ fn a_conversation_refused_by_the_update_restore_says_which_and_reopens_after_it(
 }
 
 /// A first message refused while the daemon restores an update stays in
-/// its box with no Send that would meet the same refusal, and gets its Send
-/// back, not sent on the reader's behalf, once the daemon says it is ready.
+/// its box, where Send says why it waits rather than meet the same refusal,
+/// and can go again, not sent on the reader's behalf, once the daemon says
+/// it is ready.
 #[test]
 fn a_first_message_refused_by_the_update_restore_waits_for_it() {
     use blocked_recovery::UPDATE_DRAFT_HEADLINE;
@@ -1626,14 +1640,25 @@ fn a_first_message_refused_by_the_update_restore_waits_for_it() {
         assert!(
             buttons(&app, card)
                 .iter()
-                .all(|(label, enabled)| label != "Send again"
-                    && !(label.starts_with("Send message") && *enabled)),
+                .all(|(label, _)| label != "Send again"),
             "{state}"
         );
         drop(app.handle_chat_ui(Action::SendAgain(target)));
         assert!(
             app.chat_ui.attempt(card).is_none(),
             "{state}: a forged Send again"
+        );
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(app.chat_ui.attempt(card).is_none(), "{state}: Send");
+        assert!(
+            chat_runtime(&app, card)
+                .composer_note()
+                .is_some_and(|note| note.ends_with("Your message is kept.")),
+            "{state}: Send says why it waits"
+        );
+        assert_eq!(
+            chat_runtime(&app, card).composer.text(),
+            "Keep this unsent note."
         );
     }
 
@@ -1681,6 +1706,8 @@ fn a_first_message_gets_its_send_back_once_the_update_restore_finishes() {
         "{:?}",
         buttons(&app, card)
     );
+    let target = chat_runtime(&app, card).target;
+    assert_eq!(app.composer_send_refusal(target), None, "Send sends again");
 }
 
 #[test]
@@ -1920,8 +1947,10 @@ fn a_conversation_the_update_stopped_offers_reopen_and_reopens_on_request() {
     }
 }
 
-/// A refused conversation keeps its message box for the unsent draft, but its
-/// disabled Send says why it sends nothing instead of naming a chord (#2905).
+/// A refused conversation keeps its message box for the unsent draft, and
+/// its Send says why it sends nothing instead of naming a chord (#2905).
+/// Pressing it says so at the composer and keeps the draft, whether the
+/// draft can still be edited or is held read-only (#5237).
 #[test]
 fn blocked_send_says_why_it_cannot_send() {
     for (reopen, named, valid_recipe, expected) in [
@@ -1957,7 +1986,7 @@ fn blocked_send_says_why_it_cannot_send() {
             blocked_recovery::UNSENDABLE_UNTIL_REOPENED,
         ),
     ] {
-        let (app, card) = blocked_app_with(named, valid_recipe, true, reopen);
+        let (mut app, card) = blocked_app_with(named, valid_recipe, true, reopen);
         assert_eq!(
             app.chat_offers_fresh_conversation(card),
             named && reopen.offers_fresh(),
@@ -1974,16 +2003,36 @@ fn blocked_send_says_why_it_cannot_send() {
             })
             .collect::<Vec<_>>();
         assert_eq!(send.len(), 1, "{reopen:?}");
-        assert!(send[0].node().is_disabled());
+        // Pressable even where the draft is read-only: pressed, it says why.
+        assert!(!send[0].node().is_disabled(), "{reopen:?}");
         assert_eq!(send[0].node().label(), Some("Send message"));
         // The reason it can't send is read with it, and no chord is offered.
         assert!(
             send[0]
                 .node()
                 .description()
-                .is_some_and(|description| description.to_lowercase().contains(expected.reason)),
+                .is_some_and(|description| description.contains(expected.placeholder)),
             "{:?}",
             send[0].node().description()
+        );
+        let draft = chat_runtime(&app, card).composer.text();
+        let (_, messages) = frame(
+            app.card_view(card, true, false),
+            1200.0,
+            Some("Send message"),
+        );
+        assert!(!messages.is_empty(), "{reopen:?}");
+        for message in messages {
+            drop(app.update(message));
+        }
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), draft, "{reopen:?}");
+        assert!(
+            runtime
+                .composer_note()
+                .is_some_and(|note| note.starts_with(expected.placeholder)),
+            "{reopen:?}: {:?}",
+            runtime.composer_note()
         );
     }
 }
