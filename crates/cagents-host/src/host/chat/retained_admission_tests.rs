@@ -245,7 +245,16 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
     )
     .unwrap();
     host.lock().unwrap().notifications = Some(notifications.handle());
-    let _wire = HostClientWire::start(&host, &proof);
+    let stopped_update = name == "named_claude_resume_stopped_update_recovers_original_successor";
+    let proc = stopped_update.then(|| {
+        let path = root.join("stopped-update-procs");
+        fs::create_dir(&path).unwrap();
+        path
+    });
+    let _process_table = proc
+        .as_deref()
+        .map(floor_history::ProcessRootGuard::install);
+    let _wire = HostClientWire::start_with_dispatch(&host, &proof, false, proc);
     let initial = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -318,7 +327,6 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
         },
     )
     .unwrap();
-    let stopped_update = name == "named_claude_resume_stopped_update_recovers_original_successor";
     let resume_source = if stopped_update {
         crate::upgrade::floor::Record::new(proof.clone(), vec![original.clone()], vec![])
             .save()
@@ -696,17 +704,18 @@ pub(super) struct HostClientWire {
 }
 
 impl HostClientWire {
-    pub(super) fn start(host: &SharedHost, proof: &HostSessionProof) -> Self {
-        Self::start_with_dispatch(host, proof, false)
-    }
-
     /// Full client registration and delivery are needed when a regression
     /// observes presentation hydration, rather than only ordered RPC replies.
     pub(super) fn start_native(host: &SharedHost, proof: &HostSessionProof) -> Self {
-        Self::start_with_dispatch(host, proof, true)
+        Self::start_with_dispatch(host, proof, true, None)
     }
 
-    fn start_with_dispatch(host: &SharedHost, proof: &HostSessionProof, native: bool) -> Self {
+    fn start_with_dispatch(
+        host: &SharedHost,
+        proof: &HostSessionProof,
+        native: bool,
+        resume_process_root: Option<PathBuf>,
+    ) -> Self {
         use crate::terminal_ipc::{
             ClientEnvelope, ServerEnvelope, ServerMessage, read_frame, write_frame,
         };
@@ -753,7 +762,11 @@ impl HostClientWire {
                     }));
                     continue;
                 }
+                let resume_process_root = resume_process_root.clone();
                 workers.push(thread::spawn(move || {
+                    let _process_table = resume_process_root
+                        .as_deref()
+                        .map(floor_history::ProcessRootGuard::install);
                     while !stopped.load(Ordering::Acquire) {
                         let envelope: ClientEnvelope = match read_frame(&mut stream) {
                             Ok(Some(envelope)) => envelope,

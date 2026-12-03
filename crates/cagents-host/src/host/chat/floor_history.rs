@@ -19,11 +19,11 @@ thread_local! {
 }
 
 #[cfg(test)]
-struct ProcessRootGuard(Option<std::path::PathBuf>);
+pub(super) struct ProcessRootGuard(Option<std::path::PathBuf>);
 
 #[cfg(test)]
 impl ProcessRootGuard {
-    fn install(root: &std::path::Path) -> Self {
+    pub(super) fn install(root: &std::path::Path) -> Self {
         Self(RESUME_PROCESS_ROOT.with(|slot| slot.replace(Some(root.to_owned()))))
     }
 }
