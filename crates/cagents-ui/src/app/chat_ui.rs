@@ -14485,6 +14485,20 @@ impl Cagents {
             ) {
                 return self.decline_send(target, "Choose a permission mode, then send again.");
             }
+            if mode != chat::ANTIGRAVITY_BYPASS {
+                // This also requires the daemon that starts the chat to
+                // understand the session review override. Older adapters
+                // reject it before starting a provider with ambient policy.
+                use crate::agent::antigravity::{
+                    TERMINAL_REVIEW_SETTINGS, permission_insertion_index,
+                };
+                let arguments = &mut candidate.launch.recipe.arguments;
+                let index = permission_insertion_index(arguments);
+                arguments.splice(
+                    index..index,
+                    ["--settings".into(), TERMINAL_REVIEW_SETTINGS.into()],
+                );
+            }
         }
         // The start names the chosen model and effort; the started chat's
         // launch, which identity checks compare, keeps no draft choice.

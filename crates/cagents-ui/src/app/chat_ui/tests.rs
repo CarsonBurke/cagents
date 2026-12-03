@@ -16813,6 +16813,12 @@ fn an_antigravity_first_send_pins_the_rendered_permission_through_settings_edits
         Some(ANTIGRAVITY_ASK)
     );
     assert!(!chat::antigravity_bypasses(&candidate.launch.recipe));
+    assert_eq!(
+        crate::agent::antigravity::terminal_settings_options(&candidate.launch.recipe.arguments)
+            .last()
+            .and_then(|(_, value)| value),
+        Some(crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS)
+    );
 }
 
 /// A device window uses the device request for its own account preview. The
