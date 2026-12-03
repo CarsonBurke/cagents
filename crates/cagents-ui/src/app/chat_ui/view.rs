@@ -5783,7 +5783,7 @@ impl Runtime {
     /// While a cancel that also stops background subagents waits for its
     /// second press, what that press stops.
     /// Whether the composer holds something to send: words or attachments.
-    fn composer_has_draft(&self) -> bool {
+    pub(super) fn composer_has_draft(&self) -> bool {
         !self.attachments.is_empty()
             || self
                 .composer
@@ -7959,7 +7959,7 @@ impl Runtime {
         provider_note: Option<String>,
         can_copy_draft: bool,
     ) -> Option<Element<'_, Message>> {
-        let (mut note, dismiss): (Cow<'_, str>, _) = match self.composer_note.as_deref() {
+        let (mut note, dismiss): (Cow<'_, str>, _) = match self.composer_note() {
             Some(note) => (note.into(), true),
             None => (provider_note?.into(), false),
         };

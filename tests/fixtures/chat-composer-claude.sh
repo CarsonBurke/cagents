@@ -814,6 +814,14 @@ handle_control() {
         side_question "$id" "$frame"
         return 0
     fi
+    # Optional: while fixture-keep-queued exists, every take-back is refused
+    # the way Claude Code refuses one for a message it has already picked up,
+    # and the message stays queued.
+    if [ "$subtype" = cancel_async_message ] && [ -e "$config/fixture-keep-queued" ]; then
+        jq -cn --arg id "$id" \
+            '{type:"control_response",response:{subtype:"error",request_id:$id,error:"Message not found in queue"}}'
+        return 0
+    fi
     if [ "$subtype" = interrupt ] && [ "$send_now" = 1 ] &&
         [ "$(printf '%s' "$frame" | jq -r '.request.send_now // false')" = true ]; then
         subtype=send_now

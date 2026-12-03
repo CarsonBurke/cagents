@@ -3404,6 +3404,10 @@ impl Codex {
                         removed: false,
                     }));
                     self.read_queue(&mut step)?;
+                    // That answers the reader's take-back or removal, which
+                    // says so where it was asked; the conversation did
+                    // nothing wrong.
+                    return Ok(step);
                 }
                 // The actor marks a submitted prompt busy before the server
                 // acknowledges it. A rejected start has no turn/completed

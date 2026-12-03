@@ -1816,7 +1816,7 @@ fn kept(peer: &Peer, text: &str) {
     let runtime = draft_runtime(&peer.app, peer.card);
     assert_eq!(runtime.composer.text().trim_end(), text);
     assert!(
-        runtime.composer_note.is_some(),
+        runtime.composer_note().is_some(),
         "a Send that does nothing says why"
     );
     assert!(!peer.app.chat_start_pending(peer.card));
@@ -1922,7 +1922,7 @@ fn sending_a_draft_started_out_of_view_does_not_offer_another_send() {
     drop(send(&mut peer));
 
     kept(&peer, "first prompt");
-    let note = draft_runtime(&peer.app, peer.card).composer_note.as_deref();
+    let note = draft_runtime(&peer.app, peer.card).composer_note();
     assert_eq!(note, Some(ALREADY_STARTED));
 }
 
@@ -2026,7 +2026,7 @@ fn a_moving_pane_keeps_its_cards_conversation_under_account_routing() {
     drop(send(&mut peer));
 
     kept(&peer, "first prompt");
-    let note = draft_runtime(&peer.app, peer.card).composer_note.as_deref();
+    let note = draft_runtime(&peer.app, peer.card).composer_note();
     assert_eq!(note, Some(PANE_MOVING));
     assert!(matches!(
         peer.app.card_state(peer.card).map(|state| &state.kind),

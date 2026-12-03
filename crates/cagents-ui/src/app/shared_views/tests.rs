@@ -8439,6 +8439,19 @@ fn refused_draft_publication_is_kept_without_claiming_another_client_closed_it()
             .map(String::as_str),
         Some("first message")
     );
+    // It stays true of the pane, so writing on doesn't put it away.
+    drop(
+        app.update(Message::ChatUi(super::super::chat_ui::Action::Composer(
+            target,
+            cosmic::widget::text_editor::Action::Edit(cosmic::widget::text_editor::Edit::Insert(
+                '!',
+            )),
+        ))),
+    );
+    assert!(
+        super::super::chat_ui::chat_composer_note_for_test(&app, card)
+            .is_some_and(|note| note.contains("could not be shared"))
+    );
     // The kept draft still sends, in this window only.
     let directory = tempfile::tempdir().unwrap();
     let (writer, _) = crate::session::SessionRuntime::open(
@@ -8454,6 +8467,11 @@ fn refused_draft_publication_is_kept_without_claiming_another_client_closed_it()
     let start = app.handle_chat_ui(first_start_save_completion(save));
     assert!(start.units() > 0);
     assert!(app.chat_start_pending(card));
+    // Sending is what the note said would happen here; it has.
+    assert_eq!(
+        super::super::chat_ui::chat_composer_note_for_test(&app, card),
+        None
+    );
     drop(start);
     drop(app.reconcile_shared_views());
     assert!(app.card_state(card).unwrap().existence.is_open());

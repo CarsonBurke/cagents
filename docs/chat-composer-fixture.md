@@ -425,6 +425,10 @@ with messages queued. A Stop in that gap is acknowledged with the messages
 still queued. The fixture then starts the queued turn and keeps it running
 so a second Stop can end it.
 
+Create `fixture-keep-queued` to have Claude refuse every take-back, as Claude
+Code does when it has already picked the message up. The message stays
+queued, and the composer says why it was not taken back.
+
 To have every turn take time, the first included, write a whole number of
 seconds to `home/.claude/fixture-turn-seconds`. Each turn then stays busy that
 long, unless it is interrupted first, and ends successfully, so prompts queued

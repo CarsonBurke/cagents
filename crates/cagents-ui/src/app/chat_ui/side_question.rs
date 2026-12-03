@@ -202,22 +202,21 @@ impl Cagents {
             None
         };
         if let Some(refusal) = refusal {
-            runtime.composer_note = Some(refusal);
+            runtime.note_attempt(refusal);
             return Task::none();
         }
         let Some(handle) = runtime.handle().cloned() else {
-            runtime.composer_note =
-                Some("This conversation isn't connected. Ask again once it reconnects.".into());
+            runtime
+                .note_attempt("This conversation isn't connected. Ask again once it reconnects.");
             return Task::none();
         };
         let (thread, request) = Thread::ask(runtime.side_question.as_ref(), question.to_owned());
         if let Err(refusal) = request.validate() {
-            runtime.composer_note = Some(refusal.into());
+            runtime.note_attempt(refusal);
             return Task::none();
         }
         runtime.side_question = Some(thread);
         runtime.replace_draft(text_editor::Content::new());
-        runtime.composer_note = None;
         let id = request.id.clone();
         cosmic::task::future(async move {
             let result =
@@ -554,13 +553,16 @@ mod tests {
                 unreachable!()
             };
             prepare(runtime);
-            runtime.composer_note = None;
+            runtime.drop_attempt_note();
             runtime.replace_draft(text_editor::Content::with_text("/btw why?"));
             let target = runtime.target;
             drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
             let runtime = chat_runtime(app, card);
             assert_eq!(runtime.composer.text().trim(), "/btw why?");
-            runtime.composer_note.clone().unwrap_or_default()
+            runtime
+                .composer_note()
+                .map(str::to_owned)
+                .unwrap_or_default()
         };
         // A provider with no way to answer one says so even once stopped.
         let omp = live_chat_for_provider(&mut app, Provider::Omp, Some("omp"));

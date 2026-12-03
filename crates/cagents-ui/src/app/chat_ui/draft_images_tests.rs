@@ -242,7 +242,7 @@ fn undoing_a_removal_at_the_attachment_limit_brings_back_the_image_it_removed() 
         caret_after(runtime, &draft);
         edit(runtime, text_editor::Edit::Paste(Arc::new(token(&waiting))));
         assert_eq!(runtime.attachments, images);
-        let note = runtime.composer_note.clone().unwrap();
+        let note = runtime.composer_note().map(str::to_owned).unwrap();
         assert!(note.contains(&waiting.label()), "{note}");
 
         // Removing a tile doesn't let the refused image in, so undoing the
@@ -252,7 +252,7 @@ fn undoing_a_removal_at_the_attachment_limit_brings_back_the_image_it_removed() 
         drop(app.handle_chat_ui(Action::ComposerUndo(target, false)));
         assert_eq!(chat_runtime(&app, card).attachments, images);
         assert_eq!(
-            chat_runtime(&app, card).composer_note,
+            chat_runtime(&app, card).composer_note(),
             None,
             "the reader has moved on from the refusal"
         );
@@ -1026,7 +1026,7 @@ fn an_image_a_full_draft_refused_from_a_paste_comes_back_with_its_reference_once
         let runtime = app.chat_runtime_mut(other).unwrap();
         assert_eq!(runtime.composer.text(), reference);
         assert_eq!(runtime.attachments.len(), limit);
-        let note = runtime.composer_note.clone().unwrap();
+        let note = runtime.composer_note().map(str::to_owned).unwrap();
         assert!(note.contains("attachment limit"), "{note}");
 
         // Removing a file is a step of its own: undo brings the file back
