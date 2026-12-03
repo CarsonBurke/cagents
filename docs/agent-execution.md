@@ -115,9 +115,10 @@ Daemon Stop confirmation counts background subagents, running or waiting on thei
 own background work, as well as hosted sessions. If those tasks change before
 confirmation is accepted, refresh the preview and confirm again. An update with
 **When idle** waits for background work to finish. A subagent waiting on its own
-background work, such as a dev server it started, may never finish while its
-conversation looks done, so the preview names it: stop it from its tab, or
-choose **Interrupt**, which previews which background tasks will stop. Automatic
+background work, such as a dev server it started, may never finish, and its
+conversation keeps reading as working until it does, so the preview names it:
+stop it from its tab, or choose **Interrupt**, which previews which background
+tasks will stop. Automatic
 cleanup of an automation's agent is refused for the same reason, naming the
 subagent. New affected
 tasks require fresh update confirmation.

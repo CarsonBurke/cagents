@@ -15987,6 +15987,30 @@ fn retained_shared_chat_close_queue_preserves_unasked_consent() {
     );
 }
 
+/// An agent waiting on its own background work, such as a test run, reports
+/// back when it ends, and closing the chat would end that work: the close
+/// asks first, as for a chat at work, and asks nothing once it is done.
+#[test]
+fn closing_a_chat_whose_agent_waits_on_its_background_work_asks_first() {
+    let (app, card, _) = live_app(Some(KNOWN_THREAD));
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    republish(&handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.subagents.push(chat::Subagent {
+            background: true,
+            ..subagent("toolu_tests", chat::ToolStatus::Waiting, Vec::new())
+        });
+    });
+    assert_eq!(
+        app.chat_working_session(card).map(|(_, certain)| certain),
+        Some(true)
+    );
+    republish(&handle, |snapshot| {
+        snapshot.subagents[0].status = chat::ToolStatus::Succeeded;
+    });
+    assert_eq!(app.chat_working_session(card), None);
+}
+
 #[test]
 fn failed_retained_native_close_keeps_saved_identity_until_exact_acknowledgment() {
     let (mut app, card) = failed_app();
