@@ -1814,24 +1814,32 @@ struct Chip {
 /// figure was read has been refilled, so its old figure does not lead; with
 /// every window refilled, none does.
 fn lead_window(snapshot: &UsageSnapshot, now: Millis) -> Option<&UsageWindow> {
-    let current = || {
-        snapshot
-            .windows
-            .iter()
-            .filter(|window| !window_reset_since(window, snapshot.observed_at, now))
-    };
-    account::tightest(current().filter(|window| window.kind != account::WindowKind::Scoped))
-        .or_else(|| account::tightest(current()))
+    account::tightest(
+        leading_windows(snapshot)
+            .filter(|window| !window_reset_since(window, snapshot.observed_at, now)),
+    )
 }
 
-/// Whether every window `snapshot` reports has reset since it was read, as
-/// of `now`: refilled, though only the next check can give the figures.
+/// The windows that can lead a summary of `snapshot`: the account-wide ones,
+/// or, for an account with nothing else, its models' own allowances.
+fn leading_windows(snapshot: &UsageSnapshot) -> impl Iterator<Item = &UsageWindow> + Clone {
+    let account_wide = snapshot
+        .windows
+        .iter()
+        .any(|window| window.kind != account::WindowKind::Scoped);
+    snapshot
+        .windows
+        .iter()
+        .filter(move |window| !account_wide || window.kind != account::WindowKind::Scoped)
+}
+
+/// Whether every window that could lead `snapshot` has reset since it was
+/// read, as of `now`: refilled, though only the next check can give the
+/// figures. One model's allowance still running does not hold the account.
 fn all_refilled(snapshot: &UsageSnapshot, now: Millis) -> bool {
-    !snapshot.windows.is_empty()
-        && snapshot
-            .windows
-            .iter()
-            .all(|window| window_reset_since(window, snapshot.observed_at, now))
+    let mut leading = leading_windows(snapshot).peekable();
+    leading.peek().is_some()
+        && leading.all(|window| window_reset_since(window, snapshot.observed_at, now))
 }
 
 /// Why a working account of a provider that always reports limits has none
@@ -2133,11 +2141,10 @@ fn chip_with_window(
             }
         }
         // A limit with no window to show, as for a login with no allowance at
-        // all, is still a limit. A window refilled since may have lifted it.
+        // all, is still a limit. A window that could lead and has refilled
+        // since may have lifted it; one model's allowance cannot.
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-            if !snapshot
-                .windows
-                .iter()
+            if !leading_windows(snapshot)
                 .any(|window| window_reset_since(window, snapshot.observed_at, now))
                 && (snapshot.ordinary_usage_allowed == Some(false)
                     || (snapshot.status == UsageStatus::Limited
@@ -2358,11 +2365,11 @@ fn account_gauge(
     let now_seconds = unix_seconds(now);
     let refilled = |window: &UsageWindow| window_reset_since(window, snapshot.observed_at, now);
     let lead = lead_window(snapshot, now);
-    let any_refilled = snapshot.windows.iter().any(refilled);
+    let any_refilled = leading_windows(snapshot).any(refilled);
     // As the status bar's chip reads it: a provider that says ordinary use is
     // not allowed, or a limit with no window to show, is limited whatever
-    // the figures say.
-    // A window refilled since then may have lifted either.
+    // the figures say. A window that could lead and has refilled since then
+    // may have lifted either.
     let limited = !any_refilled
         && (snapshot.ordinary_usage_allowed == Some(false)
             || (snapshot.status == UsageStatus::Limited && lead.is_none()));
@@ -9237,19 +9244,67 @@ mod tests {
         );
         assert!(!some.refilled(NOW));
 
-        let all = state_with(Some(snapshot(vec![refilled_session], read)));
+        let all = state_with(Some(snapshot(vec![refilled_session.clone()], read)));
         assert_eq!(all.headline(NOW), None);
         assert!(all.refilled(NOW));
         let gauge = account_gauge(&all, NOW, AccountUsageDisplay::Left).unwrap();
         assert_eq!(gauge.fraction, 1.0);
-        for summary in [
-            chip(&all, "Claude", NOW, AccountUsageDisplay::Left),
-            choice_chip(&all, NOW, AccountUsageDisplay::Left),
-        ] {
-            assert_eq!(summary.text, "Refilled");
-            assert_eq!(summary.usage_fraction, Some(1.0));
-            assert_eq!(summary.tone, ChipTone::Stale);
+        // One model's allowance still running does not stand in for the
+        // account's refilled windows.
+        let mut fable = window(0.6, Some(now + 86_400));
+        fable.key = "weekly_scoped:fable".into();
+        fable.kind = WindowKind::Scoped;
+        fable.label = "Weekly · Fable".into();
+        let mut refilled_weekly = window(0.5, Some(now - 30));
+        refilled_weekly.key = "weekly".into();
+        refilled_weekly.kind = WindowKind::Weekly;
+        let account_wide = state_with(Some(snapshot(
+            vec![refilled_session.clone(), refilled_weekly, fable.clone()],
+            read,
+        )));
+        for state in [&all, &account_wide] {
+            assert_eq!(state.headline(NOW), None);
+            assert!(state.refilled(NOW));
+            for summary in [
+                chip(state, "Claude", NOW, AccountUsageDisplay::Left),
+                choice_chip(state, NOW, AccountUsageDisplay::Left),
+            ] {
+                assert_eq!(summary.text, "Refilled");
+                assert_eq!(summary.usage_fraction, Some(1.0));
+                assert_eq!(summary.tone, ChipTone::Stale);
+            }
         }
+
+        // Nor does that allowance refilling lift a limit on the account.
+        let mut refilled_fable = fable;
+        refilled_fable.used = 1.0;
+        refilled_fable.resets_at = Some(now - 30);
+        let mut limited = snapshot(vec![window(0.2, Some(now + 3_600)), refilled_fable], read);
+        limited.ordinary_usage_allowed = Some(false);
+        let limited = state_with(Some(limited));
+        assert_eq!(
+            chip(&limited, "Claude", NOW, AccountUsageDisplay::Left).text,
+            "Limited"
+        );
+        assert_eq!(
+            account_gauge(&limited, NOW, AccountUsageDisplay::Left)
+                .unwrap()
+                .tone,
+            ChipTone::Exhausted
+        );
+        // A refilled window that could lead may have lifted it.
+        let mut lifted = snapshot(vec![refilled_session, window(0.2, Some(now + 3_600))], read);
+        lifted.ordinary_usage_allowed = Some(false);
+        assert_ne!(
+            chip(
+                &state_with(Some(lifted)),
+                "Claude",
+                NOW,
+                AccountUsageDisplay::Left
+            )
+            .text,
+            "Limited"
+        );
     }
 
     /// Claude marks one model's exhausted weekly allowance as the binding
