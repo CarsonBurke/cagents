@@ -2674,8 +2674,8 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     assert!(
         chat_runtime(&app, card).child_cache["finished"]
-            .open
-            .is_none()
+            .fences
+            .is_settled()
     );
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("running-child".into()))));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
