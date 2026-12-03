@@ -1591,6 +1591,15 @@ fn a_message_queued_during_a_turn_waits_in_the_adapter() {
     );
 }
 
+/// Simulate the actor applying the preceding step, then staging the
+/// successor writes and applying its events.
+fn stage_queued_turn(acp: &mut Acp) -> Step {
+    assert!(acp.queued_turn_pending());
+    let step = acp.prepare_queued_turn().unwrap();
+    acp.queued_turn_staged();
+    step
+}
+
 #[test]
 fn recovery_keeps_full_held_input_until_the_adapter_delivers_it() {
     let directory = tempfile::tempdir().unwrap();
@@ -1639,17 +1648,25 @@ fn recovery_keeps_full_held_input_until_the_adapter_delivers_it() {
         assert_eq!(queued[0].delivery, chat::QueueDelivery::NextTurn);
         assert!(queued[0].editable);
 
-        // Delivery transfers the input out of the held queue. A removal
-        // racing behind it cannot make that same input recoverable again.
-        let delivered = acp
+        // Settlement and preparing the successor both keep the full
+        // recovery input until the actor acknowledges local custody.
+        let settled = acp
             .receive(reply(&current, json!({"stopReason": "end_turn"})))
             .unwrap();
-        let next = delivered
+        assert_eq!(finished(&settled), Some(Kind::Succeeded));
+        assert_eq!(acp.recovery_queue().as_deref(), Some(queued.as_slice()));
+        assert!(acp.queued_turn_pending());
+        let next_step = acp.prepare_queued_turn().unwrap();
+        assert_eq!(acp.recovery_queue().as_deref(), Some(queued.as_slice()));
+        let next = next_step
             .writes
             .iter()
             .find(|frame| frame["method"] == "session/prompt")
             .unwrap();
         assert_eq!(prompt_texts(next), [text.as_str()]);
+        acp.queued_turn_staged();
+        // A removal racing behind staging cannot make the same input
+        // recoverable again.
         let removal = acp
             .command(Command::RemoveQueued {
                 id: queued[0].id.clone(),
@@ -1666,19 +1683,28 @@ fn recovery_keeps_full_held_input_until_the_adapter_delivers_it() {
 }
 
 #[test]
-fn the_prompt_reply_starts_everything_queued_in_the_same_step() {
+fn the_prompt_reply_settles_before_the_queued_successor_starts() {
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
     let request = prompt(&mut acp, "hold");
     acp.command(send("first", PromptMode::Queue)).unwrap();
     acp.command(send("second", PromptMode::Queue)).unwrap();
-    let step = acp
+    let ended = acp
         .receive(reply(&request, json!({"stopReason": "end_turn"})))
         .unwrap();
-    assert_eq!(finished(&step), Some(Kind::Succeeded));
-    // The finished turn settles, and the next starts before the step ends:
-    // the conversation is never idle in between, so nothing else can start
-    // a turn of its own first.
+    assert_eq!(finished(&ended), Some(Kind::Succeeded));
+    assert!(ended.events.contains(&Event::TurnSettled));
+    assert!(!ended.events.contains(&Event::TurnStarted));
+    assert!(
+        ended
+            .writes
+            .iter()
+            .all(|frame| frame["method"] != "session/prompt")
+    );
+    // The predecessor retains the previous busy projection until the
+    // successor's Working event. Neither step announces idle.
+    assert!(statuses(&ended).is_empty());
+    let step = stage_queued_turn(&mut acp);
     assert_eq!(statuses(&step), [(true, "Working")]);
     let next = step
         .writes
@@ -1687,17 +1713,7 @@ fn the_prompt_reply_starts_everything_queued_in_the_same_step() {
         .expect("the queued prompt");
     assert_eq!(next["params"]["sessionId"], session.as_str());
     assert_eq!(prompt_texts(next), ["first", "second"]);
-    let settled = step
-        .events
-        .iter()
-        .position(|event| *event == Event::TurnSettled)
-        .unwrap();
-    let started = step
-        .events
-        .iter()
-        .position(|event| *event == Event::TurnStarted)
-        .unwrap();
-    assert!(settled < started);
+    assert!(step.events.contains(&Event::TurnStarted));
     // Each message reaches the transcript as it was written.
     let shown = items(&step)
         .into_iter()
@@ -1757,9 +1773,9 @@ fn a_queued_message_can_be_removed_before_it_goes() {
                 removed: false,
             }))
     );
-    let step = acp
-        .receive(reply(&request, json!({"stopReason": "end_turn"})))
+    acp.receive(reply(&request, json!({"stopReason": "end_turn"})))
         .unwrap();
+    let step = stage_queued_turn(&mut acp);
     let next = step
         .writes
         .iter()
@@ -1782,6 +1798,7 @@ fn a_queue_waits_for_the_reader_after_a_refusal_to_work() {
         ))
         .unwrap();
     assert_eq!(statuses(&step), [(false, "Ready")]);
+    assert!(!acp.queued_turn_pending());
     assert!(
         step.writes
             .iter()
@@ -1815,6 +1832,7 @@ fn a_stopped_turn_holds_its_queue_until_the_reader_starts_it() {
         .unwrap();
     // Nothing starts on its own after a Stop.
     assert_eq!(finished(&step), Some(Kind::Cancelled));
+    assert!(!acp.queued_turn_pending());
     assert_eq!(statuses(&step), [(false, chat::TURN_INTERRUPTED)]);
     assert!(
         step.writes
@@ -1827,9 +1845,9 @@ fn a_stopped_turn_holds_its_queue_until_the_reader_starts_it() {
     assert_eq!(prompt_texts(&started), ["two"]);
     assert!(step.events.contains(&Event::TurnStarted));
     assert_eq!(queue_listing(&step).unwrap().len(), 2);
-    let step = acp
-        .receive(reply(&started, json!({"stopReason": "end_turn"})))
+    acp.receive(reply(&started, json!({"stopReason": "end_turn"})))
         .unwrap();
+    let step = stage_queued_turn(&mut acp);
     let next = step
         .writes
         .iter()
@@ -1891,9 +1909,9 @@ fn a_queued_message_moved_ahead_during_a_turn_goes_first() {
         listed.iter().map(|(_, text)| *text).collect::<Vec<_>>(),
         ["two", "one"]
     );
-    let step = acp
-        .receive(reply(&request, json!({"stopReason": "end_turn"})))
+    acp.receive(reply(&request, json!({"stopReason": "end_turn"})))
         .unwrap();
+    let step = stage_queued_turn(&mut acp);
     let next = step
         .writes
         .iter()
@@ -2287,15 +2305,133 @@ fn an_agent_that_does_not_steer_queues_but_never_takes_a_message_mid_turn() {
     assert!(acp.command(send("mid", PromptMode::Steer)).is_err());
     assert!(acp.command(Command::SendQueuedNow).is_err());
     acp.command(send("next", PromptMode::Queue)).unwrap();
-    let step = acp
-        .receive(reply(&request, json!({"stopReason": "end_turn"})))
+    acp.receive(reply(&request, json!({"stopReason": "end_turn"})))
         .unwrap();
+    let step = stage_queued_turn(&mut acp);
     let next = step
         .writes
         .iter()
         .find(|frame| frame["method"] == "session/prompt")
         .unwrap();
     assert_eq!(prompt_texts(next), ["next"]);
+}
+
+fn open_muse_with_settings(adapter: &mut dyn Adapter, settings: Value) -> Step {
+    let initialize = adapter.initialize().unwrap();
+    let opening = adapter
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    adapter
+        .receive(reply(only_write(&opening), settings))
+        .unwrap()
+}
+
+#[test]
+fn a_saved_muse_chat_keeps_its_loaded_model_and_effort_and_enforces_its_launch_mode() {
+    let mut loaded = muse_new();
+    let session = loaded["sessionId"].as_str().unwrap().to_owned();
+    loaded["configOptions"][0]["options"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"Ask before unmatched actions","value":"promptUnmatched"}));
+    loaded["configOptions"][1]["currentValue"] = json!("muse-spark-1.2");
+    loaded["configOptions"].as_array_mut().unwrap().push(json!({
+        "category":"thought_level", "type":"select", "id":"effort", "currentValue":"low",
+        "options":[{"name":"Low","value":"low"},{"name":"Extra high","value":"xhigh"}]
+    }));
+
+    let mut launch = launch(
+        &[
+            "--model",
+            "muse-wonder-full-1.0",
+            "--reasoning-effort",
+            "xhigh",
+            "--approval-mode",
+            "untrusted",
+        ],
+        Some(&session),
+    );
+    launch.provider = crate::agent::Provider::Muse;
+    let (_, mut adapter) = crate::chat::protocol::create_for_start(&launch).unwrap();
+    let opened = open_muse_with_settings(adapter.as_mut(), loaded.clone());
+    assert!(opened.events.iter().any(|event| matches!(
+        event,
+        Event::Models { selected: Some(model), reasoning: Some(effort), .. }
+            if model == "muse-spark-1.2" && effort == "low"
+    )));
+    let changes: Vec<_> = opened
+        .writes
+        .iter()
+        .filter(|frame| frame["method"] == "session/set_config_option")
+        .collect();
+    let [mode] = changes.as_slice() else {
+        panic!("{changes:?}")
+    };
+    assert_eq!(
+        mode["params"],
+        json!({"sessionId":session,"configId":"mode","value":"promptUnmatched"})
+    );
+    assert!(
+        adapter
+            .command(send("Follow up", PromptMode::Send))
+            .is_err()
+    );
+
+    loaded["configOptions"][0]["currentValue"] = json!("promptUnmatched");
+    let confirmed = adapter
+        .receive(reply(
+            mode,
+            json!({"configOptions":loaded["configOptions"]}),
+        ))
+        .unwrap();
+    assert!(confirmed.events.contains(&Event::Ready(true)));
+    assert!(
+        confirmed
+            .events
+            .contains(&Event::PermissionMode(Some("manual".into())))
+    );
+    assert!(confirmed.writes.is_empty(), "{:?}", confirmed.writes);
+    let first = adapter
+        .command(send("Follow up", PromptMode::Send))
+        .unwrap();
+    assert_eq!(only_write(&first)["params"]["sessionId"], session);
+}
+
+#[test]
+fn a_muse_launch_applies_its_model_for_fresh_chats_handoffs_and_unreported_saved_models() {
+    for (named, terminal_handoff) in [(false, false), (true, true), (true, false)] {
+        let mut loaded = muse_new();
+        let session = loaded["sessionId"].as_str().unwrap().to_owned();
+        // Fresh chats and live terminals carry an explicit model choice.
+        // A saved chat falls back to that choice if Muse cannot confirm one.
+        loaded["configOptions"][1]["currentValue"] = if named && !terminal_handoff {
+            json!("not-offered")
+        } else {
+            json!("muse-spark-1.2")
+        };
+        let mut launch = launch(
+            &["--model", "muse-wonder-full-1.0"],
+            named.then_some(session.as_str()),
+        );
+        launch.provider = crate::agent::Provider::Muse;
+        launch.recipe.program = "/opt/fixture/muse-upstream".into();
+        let (_, mut adapter) = if terminal_handoff {
+            crate::chat::protocol::create_for_terminal_handoff(&launch)
+        } else {
+            crate::chat::protocol::create_for_start(&launch)
+        }
+        .unwrap();
+        let opened = open_muse_with_settings(adapter.as_mut(), loaded);
+        let choice = opened
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "session/set_config_option")
+            .expect("the launch choice reaches Muse");
+        assert_eq!(
+            choice["params"],
+            json!({"sessionId":session,"configId":"model","value":"muse-wonder-full-1.0"})
+        );
+    }
 }
 
 #[test]
@@ -3049,9 +3185,11 @@ fn muse_reads_the_saved_title_and_prefers_later_title_notifications() {
         [titled("Saved conversation")]
     );
     let sent = prompt(&mut acp, "Continue the investigation");
+    assert!(!acp.expendable_write(&sent));
     let ended = acp
         .receive(reply(&sent, json!({"stopReason": "end_turn"})))
         .unwrap();
+    assert!(acp.expendable_write(only_write(&ended)));
     let notification = |session: &str, title: &str| {
         update(
             session,
@@ -3207,6 +3345,7 @@ fn a_correlated_runs_turn_is_never_steered() {
         .receive(reply(&request, json!({"stopReason": "end_turn"})))
         .unwrap();
     assert_eq!(steering(&ended), Some((true, true)));
+    stage_queued_turn(&mut acp);
     assert!(acp.turn.as_ref().is_some_and(|turn| turn.run.is_none()));
 }
 
@@ -5966,6 +6105,24 @@ fn mode_choices(acp: &Acp) -> Vec<String> {
     }
 }
 
+#[test]
+fn stopped_antigravity_ignores_early_mode_reports_and_refuses_unconfirmed_live_changes() {
+    let mut acp = Acp::new(&antigravity::PROFILE);
+    acp.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
+        mode: "plan".into(),
+        pinned: None,
+    });
+    acp.config.learn(&agy_new());
+    assert_eq!(acp.config.current_mode(), Some("default"));
+    assert_eq!(acp.stopped_antigravity_policy().unwrap().mode(), "plan");
+
+    acp.config.mode_changed("plan");
+    acp.become_ready(&mut Step::default());
+    assert_eq!(acp.stopped_antigravity_policy().unwrap().mode(), "plan");
+    acp.config.mode_changed("auto");
+    assert!(acp.stopped_antigravity_policy().is_none());
+}
+
 /// Antigravity's ACP server reports `default` whether or not it was told to
 /// approve everything, so that a conversation which does is not shown, and
 /// never offered, as one that asks.
@@ -6122,6 +6279,9 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
         resume(&saved, &records, true),
         (false, Some("default".into()))
     );
+
+    assert!(records.save_permission_mode(&session, "plan").unwrap());
+    assert_eq!(resume(&saved, &records, true), (false, Some("plan".into())));
 
     assert!(records.save_permission_mode(&session, BYPASS).unwrap());
     assert_eq!(resume(&saved, &records, true), (false, Some("auto".into())));

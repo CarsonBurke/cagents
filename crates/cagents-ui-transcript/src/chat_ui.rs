@@ -24,6 +24,7 @@ pub mod reasoning;
 pub mod retained;
 pub mod revised;
 pub mod row_owners;
+pub mod syntax_fences;
 pub mod text_copy;
 pub mod tool_title;
 pub mod unloaded;

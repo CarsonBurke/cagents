@@ -129,15 +129,21 @@ fn reopening_watch_requires_an_explicit_reply() {
         });
         let (tx, rx) = async_channel::unbounded();
         let proof = client.proof().clone();
-        assert!(observe_with_client(&tx, &mut client).is_err());
+        let mut carry = None;
+        let observed = WorkspaceObservation::start(&mut client, &tx, None, &mut carry).unwrap();
+        assert_eq!(
+            matches!(observed, Some(WorkspaceWatch::Reopening)),
+            watch == Watch::Reopening
+        );
+        assert!(carry.is_none());
         drop(client);
         server.join().unwrap();
         if watch == Watch::Reopening {
             assert!(
-                matches!(rx.try_recv().unwrap(), ModelUpdate::AgentLabels(labels) if labels == vec![expected_label])
+                matches!(rx.try_recv().unwrap(), ModelUpdate::ConnectedReopening { model, proof: owner, .. } if model.identity == identity && owner == proof)
             );
             assert!(
-                matches!(rx.try_recv().unwrap(), ModelUpdate::ConnectedReopening { model, proof: owner, .. } if model.identity == identity && owner == proof)
+                matches!(rx.try_recv().unwrap(), ModelUpdate::AgentLabels(labels) if labels == vec![expected_label])
             );
         }
         assert!(rx.try_recv().is_err());
@@ -920,7 +926,17 @@ fn agent_and_rank_edges_carry_canonical_rows_without_full_reads() {
             );
         });
         let (tx, rx) = async_channel::unbounded();
-        assert!(observe_with_client(&tx, &mut client).is_err());
+        assert!(
+            observe_with_client(
+                Some(&tx),
+                None,
+                &mut client,
+                Duration::from_secs(1),
+                None,
+                None
+            )
+            .is_err()
+        );
         drop(client);
         server.join().unwrap();
         let updates: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -1133,7 +1149,17 @@ fn a_view_edge_applies_to_the_held_view_and_reads_only_the_scope_it_cannot() {
     });
     let mut client = ControlClient::from_stream(stream).unwrap();
     let (tx, rx) = async_channel::unbounded();
-    assert!(observe_with_client(&tx, &mut client).is_err());
+    assert!(
+        observe_with_client(
+            Some(&tx),
+            None,
+            &mut client,
+            Duration::from_secs(1),
+            None,
+            None
+        )
+        .is_err()
+    );
     server.join().unwrap();
     let updates = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
     assert!(matches!(&updates[0], ModelUpdate::ConnectedClosed { .. }));

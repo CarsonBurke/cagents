@@ -2,63 +2,9 @@ use super::*;
 use crate::control::{ControlClient, ControlError};
 use crate::terminal::ipc::{ProtocolErrorCode, TERMINAL_INVENTORY_CHANGED, TerminalDescriptor};
 
-/// How long the observer waits before reconnecting.
-///
-/// A window can open before any daemon exists, and the daemon can be replaced
-/// under it. Neither is an error, so the observer retries rather than giving up -
-/// and it retries slowly, because the only thing it can miss in the meantime
-/// is an inventory it re-reads in full on the next connection.
-const RECONNECT_DELAY: Duration = Duration::from_secs(2);
-
 pub(super) enum InventoryObservation {
     Snapshot(Vec<TerminalDescriptor>),
     Created(Vec<TerminalDescriptor>),
-}
-
-/// Watches the daemon for terminals this window does not own. A reconnection
-/// sends the full inventory before further creation edges.
-pub(super) fn observe_hosted_inventory(sender: async_channel::Sender<InventoryObservation>) {
-    let observer = std::thread::Builder::new()
-        .name("cagents-terminal-inventory".into())
-        .spawn(move || {
-            while !sender.is_closed() {
-                if let Err(error) = observe_inventory(&sender) {
-                    tracing::debug!(%error, "terminal inventory observation ended");
-                }
-                std::thread::sleep(RECONNECT_DELAY);
-            }
-        });
-    if let Err(error) = observer {
-        tracing::warn!(
-            %error,
-            "could not start the terminal inventory observer; terminals created by other clients \
-             will only be adopted when this window is restarted"
-        );
-    }
-}
-
-fn observe_inventory(sender: &async_channel::Sender<InventoryObservation>) -> Result<(), String> {
-    // Never start a daemon merely to watch it: with no daemon there is nothing
-    // to adopt, and the window starts one itself as soon as it hosts a terminal.
-    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-    let mut client = ControlClient::connect(&socket).map_err(|error| error.to_string())?;
-    client
-        .watch_terminals()
-        .map_err(|error| error.to_string())?;
-    // Subscribe first, then list. A terminal created between the two arrives as
-    // a buffered edge; listing first would lose it.
-    let listed = client.list().map_err(|error| error.to_string())?;
-    sender
-        .send_blocking(InventoryObservation::Snapshot(listed))
-        .map_err(|error| error.to_string())?;
-    loop {
-        let created = client
-            .next_created_terminal()
-            .map_err(|error| error.to_string())?;
-        sender
-            .send_blocking(InventoryObservation::Created(vec![created]))
-            .map_err(|error| error.to_string())?;
-    }
 }
 
 fn read_observed_lineage(

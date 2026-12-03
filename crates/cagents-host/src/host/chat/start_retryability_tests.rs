@@ -1128,7 +1128,7 @@ fn publication_retries_transient_changes_and_blocks_a_lost_reservation() {
     state.register_client(1);
     state.chat_spawning.insert(source.id, source.clone());
     let refusal = |state: &HostState, proof: &HostSessionProof| {
-        publication_refusal(state, &source, proof, source.id, &source)
+        publication_refusal(state, &source, proof, source.id, &source, None)
     };
     let retryable = |refusal: Option<ProtocolError>, case: &str| {
         let refusal = refusal.unwrap_or_else(|| panic!("{case} must refuse publication"));

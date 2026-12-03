@@ -1,4 +1,6 @@
 //! Paired provider contracts, using the production Store on both sides.
+mod lifecycle;
+
 use super::*;
 use crate::chat::Snapshot;
 use std::{collections::BTreeMap, sync::Arc};

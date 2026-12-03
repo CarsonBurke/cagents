@@ -27,7 +27,7 @@ pub(super) mod mailbox;
 mod ownership;
 pub(super) mod prompt_cache;
 mod resume;
-pub(super) use resume::resume_after_boot;
+pub(super) use resume::{resume_after_boot, stage_stopped_login_prompt};
 pub(super) mod terminals;
 mod transcript;
 pub(super) use transcript::Rollouts;
@@ -285,7 +285,7 @@ fn accept(
     request: Submit,
     interrupt: bool,
 ) -> Result<(Accepted, Result<StartDecision, String>), crate::agent_execution::AcceptanceError> {
-    accept_with_acknowledgment(host, authority, request, interrupt, None)
+    accept_with_acknowledgment(host, authority, request, interrupt, None, None)
 }
 
 /// Accepts `request` and starts it. A follow-up that could not start is
@@ -296,6 +296,7 @@ fn accept_with_acknowledgment(
     request: Submit,
     interrupt: bool,
     acknowledge_interrupted: Option<RunId>,
+    login_retry: Option<&resume::InitialLoginRetry>,
 ) -> Result<(Accepted, Result<StartDecision, String>), crate::agent_execution::AcceptanceError> {
     request.validate_client()?;
     let origin = origin(host, authority)?;
@@ -410,17 +411,22 @@ fn accept_with_acknowledgment(
             let _guard = gate
                 .as_ref()
                 .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .submit_agent_with_spec(
-                    &origin,
-                    &request,
-                    selected.as_ref(),
-                    recorded,
-                    acknowledge_interrupted,
-                    now(),
-                )
+            let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(retry) = login_retry
+                && store
+                    .previous_agent_acceptance(&origin, &request)?
+                    .is_none()
+            {
+                retry.require_current(host, &store, &origin)?;
+            }
+            store.submit_agent_with_spec(
+                &origin,
+                &request,
+                selected.as_ref(),
+                recorded,
+                acknowledge_interrupted,
+                now(),
+            )
         };
         match accepted {
             Err(crate::agent_execution::AcceptanceError::Invalid(error))
@@ -885,13 +891,20 @@ fn usage_limit(
     else {
         return Ok(None);
     };
+    Ok(current_chat_limit(provider, &handle))
+}
+
+pub(super) fn current_chat_limit(
+    provider: crate::agent::Provider,
+    handle: &chat::runtime::Handle,
+) -> Option<crate::agent_execution::directory::UsageLimit> {
     let now = now();
-    Ok(directory::chat_limit(
+    directory::chat_limit(
         provider,
-        &handle,
-        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, &handle)),
+        handle,
+        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
         now,
-    ))
+    )
 }
 
 /// Refuses a follow-up run for an agent whose conversation a usage limit stops
@@ -2656,8 +2669,14 @@ pub(super) fn process_request(
             if !matches!(request.destination, Destination::Existing(_)) {
                 return Err("Only an existing agent can continue an interrupted run".into());
             }
-            let (accepted, decision) =
-                accept_with_acknowledgment(host, &authority, request, false, Some(interrupted))?;
+            let (accepted, decision) = accept_with_acknowledgment(
+                host,
+                &authority,
+                request,
+                false,
+                Some(interrupted),
+                None,
+            )?;
             let (start, _) = decision.map_err(|error| unstarted(host, &accepted, error))?;
             Ok(crate::agent_execution::Reply::Prompted { accepted, start })
         }

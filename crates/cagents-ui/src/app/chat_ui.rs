@@ -85,9 +85,9 @@ macro_rules! application_atomic {
 pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
     artifacts, attachment_draft, attachment_tile, clipboard_image, draft_choice, draft_images,
-    find, fold, hover, layout, markdown, markdown_source, monospace, prose_document,
-    pull_request_links, reader_source, reasoning, retained, revised, row_owners, tool_title,
-    unloaded, virtualized,
+    find, fold, hover, layout, markdown, markdown_source, prose_document, pull_request_links,
+    reader_source, reasoning, retained, revised, row_owners, syntax_fences, tool_title, unloaded,
+    virtualized,
 };
 mod attachment_inserts;
 mod auth_recovery;
@@ -2626,17 +2626,7 @@ struct CachedItem {
     reader_context: Option<String>,
     /// The conversation's Markdown images, which this item's images draw from.
     figures: images::figure::Shared,
-    /// Each fenced block the Markdown parsed, ready to draw, keyed by the
-    /// block's language and text: what a frame looks a block up by. The
-    /// palette is the runtime's, applied when the block is highlighted, so a
-    /// change of syntax theme rehighlights rather than restyles.
-    blocks: HashMap<u64, prose::CodeBlock>,
-    palette_views: Option<prose::Palettes>,
-    /// The key of the last fence the Markdown held when its blocks were last
-    /// prepared. Only that fence can still be growing, and its key changes
-    /// with every byte it gains, so this is how the next pass finds the block
-    /// to continue.
-    open: Option<u64>,
+    fences: syntax_fences::Fences,
     /// A step's trailing metadata — exit status and duration — formed once per
     /// change rather than once per frame.
     detail: Option<String>,
@@ -2671,7 +2661,7 @@ impl Drop for CachedItem {
     fn drop(&mut self) {
         if self.markdown.has_retained_allocations()
             || self.source.retained_capacity() != 0
-            || !self.blocks.is_empty()
+            || !self.fences.is_empty()
             || self.prepared_tools.is_some()
             || self.prompt.is_some()
         {
@@ -2680,8 +2670,7 @@ impl Drop for CachedItem {
                     source: std::mem::take(&mut self.source),
                     markdown: std::mem::take(&mut self.markdown),
                 },
-                blocks: std::mem::take(&mut self.blocks),
-                palettes: self.palette_views.take(),
+                fences: std::mem::take(&mut self.fences),
                 item: self.item.take(),
                 prepared_tools: self.prepared_tools.take(),
                 prompt: self.prompt.take(),
@@ -2851,11 +2840,7 @@ impl CachedItem {
                 .map_or(0, |prompt| prompt.retained_bytes())
             + self.flow_cache.retained_bytes()
             + self.source.retained_capacity()
-            + self
-                .blocks
-                .values()
-                .map(prose::CodeBlock::retained_bytes)
-                .sum::<usize>()
+            + self.fences.retained_bytes()
             + self
                 .reasoning
                 .as_ref()
@@ -2949,15 +2934,15 @@ impl CachedItem {
                     && cached.coordination.is_some()
             })
             .map(|cached| {
+                cached.fences.settle();
                 (
                     cached.coordination.take(),
-                    std::mem::take(&mut cached.blocks),
-                    cached.palette_views.take(),
+                    std::mem::take(&mut cached.fences),
                     // The kept card still shows the labels of these links.
                     std::mem::take(&mut cached.pull_request_links),
                 )
             });
-        let (retained_coordination, retained_blocks, retained_palettes, retained_links) =
+        let (retained_coordination, retained_fences, retained_links) =
             retained_coordination.unwrap_or_default();
         let item = previous.as_ref().and_then(|cached| cached.item.clone());
         let stamp = previous.as_ref().and_then(|cached| cached.stamp.clone());
@@ -3134,9 +3119,7 @@ impl CachedItem {
             reader_memory,
             reader_context,
             figures,
-            blocks: retained_blocks,
-            palette_views: retained_palettes,
-            open: None,
+            fences: retained_fences,
             detail: None,
             stamp,
             image,
@@ -3167,8 +3150,8 @@ impl CachedItem {
             cached.prepared_tools = Some(Arc::new(tool_text::PreparedSources::retained(&cached)));
         }
         if fresh_coordination {
-            cached.highlight(theme);
-            cached.settle_blocks();
+            cached.highlight_fences(theme, syntax_fences::InlineEdit::Update);
+            cached.fences.settle();
         }
         match content {
             ItemContent::Text { .. } | ItemContent::Delivery { .. } => {
@@ -3295,7 +3278,7 @@ impl CachedItem {
             &self.markdown,
             preparation::retire_document,
         ));
-        self.highlight(theme);
+        self.highlight_fences(theme, syntax_fences::InlineEdit::Update);
         if !growing {
             self.suspend_continuations();
         }
@@ -3319,133 +3302,36 @@ impl CachedItem {
     fn suspend_continuations(&mut self) {
         self.source.suspend();
         self.markdown.discard_continuation();
-        self.settle_blocks();
+        self.fences.settle();
     }
 
-    /// A fence larger than this is drawn plain: a syntect pass over it would
-    /// stall the frame it is cached on, and a block that size is a file the
-    /// agent pasted rather than a snippet it is showing.
-    const HIGHLIGHT_LIMIT: usize = 64 * 1024;
+    const HIGHLIGHT_LIMIT: usize = syntax_fences::MAX_BYTES;
 
-    /// Prepares every fenced block the Markdown now holds, keeping the blocks
-    /// that are unchanged since the last pass. A streamed block changes on
-    /// every refresh until its fence closes, so it is the one block a
-    /// refresh usually prepares again, and it is continued from its last
-    /// whole line rather than highlighted from its first.
-    fn highlight(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    fn highlight_fences(
+        &mut self,
+        theme: crate::settings::EditorSyntaxTheme,
+        edit: syntax_fences::InlineEdit,
+    ) {
         let _stage = chat_stage::scope(Stage::Highlight);
-        self.palette_views = None;
-        let mut previous = std::mem::take(&mut self.blocks);
-        let mut open = self.open.take();
-        let mut blocks = HashMap::new();
-        let mut last = None;
         let coordinated = self
             .coordination
             .iter()
             .flat_map(|coordinated| coordinated.contents())
             .flat_map(markdown::Content::items);
-        for_each_fence(
-            self.markdown.items().iter().chain(coordinated),
-            &mut |language, code| {
-                // Above the syntax budget, raw bounded visible chunks are
-                // prepared by prose. Do not hash/copy the full growing fence.
-                if code.len() > Self::HIGHLIGHT_LIMIT {
-                    return;
-                }
-                let key = fence_key(language.unwrap_or_default(), code);
-                last = Some(key);
-                if blocks.contains_key(&key) {
-                    return;
-                }
-                let block = previous
-                    .remove(&key)
-                    .or_else(|| {
-                        let mut block = previous.remove(&open.take()?)?;
-                        block
-                            .extend(language.and_then(prose::fence_language), code)
-                            .then_some(block)
-                    })
-                    .unwrap_or_else(|| {
-                        prose::CodeBlock::open(
-                            language.and_then(prose::fence_language),
-                            code,
-                            theme,
-                        )
-                    });
-                blocks.insert(key, block);
-            },
-        );
-        for (key, block) in &mut blocks {
-            if Some(*key) != last {
-                block.settle();
-            }
-        }
-        self.blocks = blocks;
-        self.open = last;
-    }
-
-    /// Gives up what the last fence would be continued from, once nothing is
-    /// streaming into the item.
-    fn settle_blocks(&mut self) {
-        if let Some(block) = self.open.take().and_then(|key| self.blocks.get_mut(&key)) {
-            block.settle();
-        }
+        self.fences
+            .inline(self.markdown.items().iter().chain(coordinated), theme, edit);
     }
 
     /// Discards the highlighting and does it again in `theme`.
     fn rehighlight(&mut self, theme: crate::settings::EditorSyntaxTheme) {
-        let continuing = self.open.is_some();
         self.preview.rehighlight(theme);
-        self.blocks.clear();
-        self.open = None;
-        self.highlight(theme);
-        if !continuing {
-            self.settle_blocks();
-        }
+        self.highlight_fences(theme, syntax_fences::InlineEdit::Recolour);
     }
 
-    /// The fence whose info string is `language` and whose text is `code`,
-    /// where the cache holds it.
     #[cfg(test)]
     fn block(&self, language: Option<&str>, code: &str) -> Option<&prose::CodeBlock> {
-        if code.len() > Self::HIGHLIGHT_LIMIT {
-            return None;
-        }
-        self.blocks
-            .get(&fence_key(language.unwrap_or_default(), code))
+        self.fences.block(language, code)
     }
-}
-
-/// Visits every fenced block among `items`, in the order the Markdown draws
-/// them, descending into lists and quotes the way the drawing does.
-fn for_each_fence<'a>(
-    items: impl IntoIterator<Item = &'a markdown::Item>,
-    visit: &mut impl FnMut(Option<&'a str>, &'a str),
-) {
-    for item in items {
-        match item {
-            markdown::Item::CodeBlock { language, code, .. } => visit(language.as_deref(), code),
-            markdown::Item::List { bullets, .. } => {
-                for bullet in bullets {
-                    let (markdown::Bullet::Point { items } | markdown::Bullet::Task { items, .. }) =
-                        bullet;
-                    for_each_fence(items, visit);
-                }
-            }
-            markdown::Item::Quote(items) => for_each_fence(items, visit),
-            _ => {}
-        }
-    }
-}
-
-/// The identity of a fenced block, as its highlighting is looked up by: the
-/// language it declares and the text it holds.
-fn fence_key(language: &str, code: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = crate::fingerprint::hasher();
-    language.hash(&mut hasher);
-    code.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// Provider snapshots also cover restored chats and prompts sent through the
@@ -6699,11 +6585,7 @@ impl Runtime {
             }) {
                 // Keep logical text/selection while the new palette is
                 // prepared, without highlighting all historical fences here.
-                preparation::retire_styles(
-                    std::mem::take(&mut cached.blocks),
-                    cached.palette_views.take(),
-                );
-                cached.open = None;
+                preparation::retire_styles(std::mem::take(&mut cached.fences));
                 cached.preparing = true;
                 cached.revision = CachedItem::next_revision();
             } else {
@@ -7232,15 +7114,9 @@ impl Runtime {
                         theme,
                         |old, new| known_append(handle.as_ref(), &self.logical_prose, old, new),
                         || {
-                            current
-                                .into_iter()
-                                .flat_map(|cached| {
-                                    cached.blocks.iter().filter(|(key, block)| {
-                                        block.is_settled() && Some(**key) != cached.open
-                                    })
-                                })
-                                .map(|(key, block)| (*key, block.settled_clone()))
-                                .collect()
+                            current.map_or_else(syntax_fences::WorkerFences::default, |cached| {
+                                cached.fences.reusable()
+                            })
                         },
                     );
                     // The answer being written, then the rows the reader

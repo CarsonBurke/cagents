@@ -46,6 +46,8 @@ class Case:
 
 # This is deliberately an explicit inventory: a new executable cannot silently
 # inherit an exemption or escape the dynamic refusal contracts.
+ACP_QUEUE_CUSTODY = Case("acp-queue-custody.py", "HOME", "acp-queue-custody")
+
 CASES = (
     Case("automation-claude.sh", "CLAUDE_CONFIG_DIR"),
     Case("automation-establishment-claude.sh", "CLAUDE_CONFIG_DIR"),
@@ -71,6 +73,7 @@ CASES = (
     Case("rehearsal-codex.py", "CODEX_HOME", "version"),
     Case("terminal-escape-codex.py", "CODEX_HOME", "version"),
     Case("fake-acp-agent.py", "HOME"),
+    ACP_QUEUE_CUSTODY,
     Case("omp-child-errors.py", "HOME"),
     Case("provider-stdout-noise.py", "HOME", "omp-pipe", name="stdout_noise_omp_home"),
     Case("provider-stdout-noise.py", "CODEX_HOME", "codex-pipe", name="stdout_noise_codex_config"),
@@ -375,6 +378,16 @@ class Home(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
         elif mode == "continuity":
             command = [sys.executable, "-I", "-B", str(self.install_claude_continuity()), "--version"]
+        elif mode == "acp-queue-custody":
+            scripts = self.home / "scripts"
+            scripts.mkdir()
+            shutil.copy2(PYTHON_HELPER, scripts)
+            provider = shutil.copy2(script, self.home / "agy")
+            command = [sys.executable, "-I", "-B", str(provider)]
+            self.env.update(
+                CAGENTS_ACP_QUEUE_CUSTODY_GATE=str(self.home / "gate"),
+                CAGENTS_ACP_QUEUE_CUSTODY_PROMPTS=str(self.home / "prompts.jsonl"),
+            )
         return command
 
 
@@ -1392,6 +1405,8 @@ class NewWriterContracts(Home):
 
 SECONDARY_CASES = (
     (Case("fake-acp-agent.py", "HOME"), "FAKE_ACP_STATE", False),
+    (ACP_QUEUE_CUSTODY, "CAGENTS_ACP_QUEUE_CUSTODY_GATE", False),
+    (ACP_QUEUE_CUSTODY, "CAGENTS_ACP_QUEUE_CUSTODY_PROMPTS", False),
     (Case("fixture-acp.sh", "HOME", "acp", "agy"), "FAKE_ACP_STATE", True),
     (Case("linear-curl.sh", "HOME", "linear", "curl"), "LINEAR_FIXTURE", False),
     (Case("automation-establishment-claude.sh", "CLAUDE_CONFIG_DIR"),

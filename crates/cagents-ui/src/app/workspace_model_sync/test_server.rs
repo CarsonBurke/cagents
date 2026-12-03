@@ -137,7 +137,17 @@ fn observe_fixture(
     });
     let (updates, received) = async_channel::unbounded();
     // The fixture ends the subscription once its scripted replies are sent.
-    assert!(observe_with_client(&updates, &mut client).is_err());
+    assert!(
+        observe_with_client(
+            Some(&updates),
+            None,
+            &mut client,
+            Duration::from_secs(1),
+            None,
+            None
+        )
+        .is_err()
+    );
     drop(client);
     server.join().unwrap();
     std::iter::from_fn(|| received.try_recv().ok()).collect()
