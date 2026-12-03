@@ -15652,6 +15652,59 @@ fn a_refused_stop_and_a_compaction_each_end_on_the_turns_own_status() {
     );
 }
 
+/// Claude Code reports a change of permission mode with a `null` status
+/// of its own, which ends no compaction; a Stop refused after a compaction
+/// failed brings back the turn at work rather than the failure.
+#[test]
+fn a_compaction_ends_only_on_its_own_report() {
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        async_input: true,
+        ..Default::default()
+    };
+    adapter.confirmed_start_generation = Some(adapter.attention_generation);
+    adapter.started_generation = Some(adapter.attention_generation);
+    let compacting = || json!({"type":"system","subtype":"status","status":"compacting"});
+    let failed = || {
+        json!({"type":"system","subtype":"status","status":null,
+            "compact_result":"failed","compact_error":"aborted"})
+    };
+
+    adapter.receive(compacting()).unwrap();
+    let mode = adapter
+        .receive(json!({"type":"system","subtype":"status","status":null,
+            "permissionMode":"plan"}))
+        .unwrap();
+    assert!(
+        mode.events
+            .iter()
+            .any(|event| matches!(event, Event::PermissionMode(Some(mode)) if mode == "plan"))
+    );
+    assert_eq!(last_status(&mode), None);
+    assert!(adapter.compacting);
+    assert_eq!(
+        last_status(&adapter.receive(failed()).unwrap()),
+        Some((true, COMPACTION_FAILED))
+    );
+
+    // Stopped while compacting; the compaction fails, then the Stop is
+    // refused.
+    adapter.receive(compacting()).unwrap();
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    assert_eq!(
+        last_status(&adapter.receive(failed()).unwrap()),
+        Some((true, chat::TURN_STOPPING))
+    );
+    let refused = adapter
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"error",
+            "request_id":stop.writes[0]["request_id"],"error":"Not now"}}),
+        )
+        .unwrap();
+    assert_eq!(last_status(&refused), Some((true, WORKING)));
+}
+
 fn last_status(step: &Step) -> Option<(bool, &str)> {
     step.events.iter().rev().find_map(|event| match event {
         Event::Status { busy, detail } => Some((*busy, detail.as_str())),
