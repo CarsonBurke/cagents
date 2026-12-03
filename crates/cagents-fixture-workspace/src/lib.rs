@@ -20,12 +20,16 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::model::{
+const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
+
+cagents::test_binary_setup!();
+
+use cagents::model::{
     BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, ChannelId,
     ChannelTitleSource, Existence, LaunchRecipe, ProjectId, PullRequestView, RepositoryView,
     TerminalContinuity, TerminalId, TerminalSession, Tombstone, WorkspaceId, WorktreeId,
 };
-use crate::workspace_model::views::Scope;
+use cagents::workspace_model::views::Scope;
 
 #[cfg(any(debug_assertions, feature = "development"))]
 pub mod destination;
@@ -242,7 +246,7 @@ const FIXTURE_HOMES: [&str; 7] = [
 /// What else the app's own environment may carry that reaches the person's
 /// accounts or desktop: forge tokens, the SSH agent, askpass helpers and the
 /// session bus, beside the graphical session's display, desktop and agent
-/// variables ([`crate::instance::GRAPHICAL_SESSION_VARIABLES`]).
+/// variables ([`cagents::instance::GRAPHICAL_SESSION_VARIABLES`]).
 const PERSONAL: [&str; 8] = [
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -259,13 +263,13 @@ const PERSONAL: [&str; 8] = [
 /// [`PERSONAL`] and the graphical session's.
 fn unset_personal() -> std::collections::BTreeSet<String> {
     [
-        crate::agent::Provider::Claude,
-        crate::agent::Provider::Codex,
+        cagents::agent::Provider::Claude,
+        cagents::agent::Provider::Codex,
     ]
     .into_iter()
-    .flat_map(crate::account::credential_overrides)
+    .flat_map(cagents::account::credential_overrides)
     .chain(PERSONAL.iter())
-    .chain(crate::instance::GRAPHICAL_SESSION_VARIABLES.iter())
+    .chain(cagents::instance::GRAPHICAL_SESSION_VARIABLES.iter())
     .map(|variable| (*variable).to_owned())
     .collect()
 }
@@ -409,12 +413,12 @@ impl Plan {
                 program,
                 arguments,
                 environment,
-            } => CardKind::Chat(crate::chat::Session {
+            } => CardKind::Chat(cagents::chat::Session {
                 id: *terminal_id,
-                launch: crate::chat::Launch {
+                launch: cagents::chat::Launch {
                     provider: match provider.as_str() {
-                        "claude" => crate::agent::Provider::Claude,
-                        "codex" => crate::agent::Provider::Codex,
+                        "claude" => cagents::agent::Provider::Claude,
+                        "codex" => cagents::agent::Provider::Codex,
                         other => return Err(format!("Unknown chat provider {other} in the plan")),
                     },
                     recipe: self.recipe(program, arguments, cwd, environment)?,
@@ -440,7 +444,7 @@ impl Plan {
                     recovery_origin: None,
                     predecessor: None,
                     // Where the app keeps a terminal's scrollback.
-                    transcript_path: crate::instance::project_dirs().map(|dirs| {
+                    transcript_path: cagents::instance::project_dirs().map(|dirs| {
                         dirs.data_dir()
                             .join("transcripts")
                             .join(format!("{terminal_id}.log"))
@@ -523,7 +527,7 @@ pub mod test_support {
     pub fn small(directory: &std::path::Path) -> Plan {
         let root = directory.join("workspace");
         let generator =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fixture-workspace");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fixture-workspace");
         let output = std::process::Command::new(&generator)
             .args([
                 "generate",

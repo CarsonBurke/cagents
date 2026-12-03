@@ -1283,7 +1283,7 @@ class LaneSelectionTests(unittest.TestCase):
                           "--features", "cagents-ui/browser-protocol-fixture"])
         self.assertNotIn("cagents-ui-settings",
                          sentinel.present(lane, before_splits | {"cagents-git-watch"}))
-        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-ui-settings"}),
+        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-ui-settings", "cagents-fixture-workspace"}),
                          lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)

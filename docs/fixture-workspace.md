@@ -255,7 +255,7 @@ with Retry and Close, and a chat with a connection error and Reconnect.
 - An edge case gets a name and description in `EDGE_CASES`, is written exactly
   once, and is recorded in `plan.json`'s `edge_cases`, so a test can find it.
 - A change the Rust appliers must understand bumps `PLAN_FORMAT` in
-  `scripts/fixture_workspace/generate.py` and `src/fixture_workspace.rs` in
+  `scripts/fixture_workspace/generate.py` and `crates/cagents-fixture-workspace/src/lib.rs` in
   the same commit.
 - Streams are named (`Streams(seed)`), so adding randomness to one part of the
   plan leaves the rest of a seed's workspace as it was.

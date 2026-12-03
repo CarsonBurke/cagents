@@ -36,7 +36,7 @@ fn command() -> clap::Command {
         .arg(
             // Development fixtures only; see docs/fixture-workspace.md.
             clap::Arg::new("development-seed-workspace")
-                .long(cagents::fixture_workspace::SEED_FLAG.trim_start_matches("--"))
+                .long(cagents_fixture_workspace::SEED_FLAG.trim_start_matches("--"))
                 .value_name("PLAN")
                 .value_parser(clap::value_parser!(std::path::PathBuf))
                 .hide(true),

@@ -101,7 +101,7 @@ class Generated(unittest.TestCase):
         self.assertEqual(self.plan["format"], PLAN_FORMAT)
 
     def test_rust_reads_the_same_plan_format(self):
-        source = (REPOSITORY / "src" / "fixture_workspace.rs").read_text()
+        source = (REPOSITORY / "crates/cagents-fixture-workspace/src/lib.rs").read_text()
         self.assertIn(f"pub const PLAN_FORMAT: u32 = {PLAN_FORMAT};", source)
 
     def test_everything_stays_under_the_root(self):

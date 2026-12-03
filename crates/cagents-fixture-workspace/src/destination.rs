@@ -64,14 +64,14 @@ pub struct Directories {
 impl Directories {
     /// This executable's instance.
     pub fn current() -> Result<Self, String> {
-        let dirs = crate::instance::project_dirs()
+        let dirs = cagents::instance::project_dirs()
             .ok_or("this instance's data directory is unavailable")?;
         Ok(Self {
             data: dirs.data_dir().to_owned(),
             config: dirs.config_dir().to_owned(),
             cache: dirs.cache_dir().to_owned(),
-            runtime: crate::instance::runtime_base().map_err(|error| error.to_string())?,
-            instance: crate::instance::development_instance().map(str::to_owned),
+            runtime: cagents::instance::runtime_base().map_err(|error| error.to_string())?,
+            instance: cagents::instance::development_instance().map(str::to_owned),
         })
     }
 }
@@ -108,7 +108,7 @@ pub struct Instance {
     /// The data directory, locked exclusively: the ledger is read, checked and
     /// rewritten under this lock. It is released when the instance is dropped,
     /// even if a concurrent fork still holds a copy of its descriptor.
-    _lock: crate::instance::OwnedLock,
+    _lock: cagents::instance::OwnedLock,
 }
 
 impl Instance {
@@ -122,7 +122,7 @@ impl Instance {
             .map_err(|error| format!("Cannot create {}: {error}", directories.data.display()))?;
         let lock = File::open(&directories.data)
             .map_err(|error| format!("Cannot open {}: {error}", directories.data.display()))?;
-        let lock = crate::instance::owned_file_lock(lock, libc::LOCK_EX | libc::LOCK_NB).map_err(
+        let lock = cagents::instance::owned_file_lock(lock, libc::LOCK_EX | libc::LOCK_NB).map_err(
             |error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     format!(
@@ -339,7 +339,7 @@ impl Destination {
 
     /// Refuses a data directory that differs in any way from what earlier
     /// seeds of this plan left: any state of a used instance, including every
-    /// window's session store ([`crate::instance::window_database_paths`]), and
+    /// window's session store ([`cagents::instance::window_database_paths`]), and
     /// any store a seeded instance's daemon or window has since opened.
     fn refuse_changed(&self) -> Result<(), String> {
         let data = self.data();
@@ -400,7 +400,7 @@ fn entries(data: &Path) -> Result<BTreeMap<PathBuf, Entry>, String> {
                 item.map_err(|error| format!("Cannot read {}: {error}", directory.display()))?;
             let path = relative.join(item.file_name());
             if path == Path::new(LEDGER)
-                || path == Path::new(crate::instance::state_claim::CLAIMS_DIRECTORY)
+                || path == Path::new(cagents::instance::state_claim::CLAIMS_DIRECTORY)
             {
                 continue;
             }
@@ -492,7 +492,7 @@ fn resolved(path: &Path) -> PathBuf {
 fn store_path(data: &Path, part: &Part) -> PathBuf {
     match part {
         Part::Daemon => data.join(DAEMON_STORE),
-        Part::Window(slot) if slot == crate::instance::PRIMARY_WINDOW => data.join(PRIMARY_STORE),
+        Part::Window(slot) if slot == cagents::instance::PRIMARY_WINDOW => data.join(PRIMARY_STORE),
         Part::Window(slot) => data.join("windows").join(slot).join(PRIMARY_STORE),
     }
 }
@@ -512,7 +512,7 @@ fn remove_store(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture_workspace::test_support;
+    use crate::test_support;
 
     fn directories(root: &Path, instance: Option<&str>) -> Directories {
         Directories {
@@ -588,7 +588,7 @@ mod tests {
         seed(&plan, Part::Daemon, &dirs).unwrap();
         let claims = dirs
             .data
-            .join(crate::instance::state_claim::CLAIMS_DIRECTORY);
+            .join(cagents::instance::state_claim::CLAIMS_DIRECTORY);
         std::fs::create_dir_all(&claims).unwrap();
         std::fs::write(claims.join("window.primary.lock"), b"{}").unwrap();
         seed(&plan, window("primary"), &dirs).unwrap();
