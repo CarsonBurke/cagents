@@ -136,16 +136,11 @@ fn stale_callbacks_cannot_overwrite_resumed_run_or_add_intent_to_unsettled_rows(
             .to_string()
             .contains("stale setup intent")
     );
-    let row = store
-        .journaled_worktree_operation(request.operation_id)
+    let saved = service
+        .worktree_setup_creation(&store, request.operation_id)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        serde_json::from_value::<CreateWorktreeRequest>(row.payload["request"].clone())
-            .unwrap()
-            .setup_intent,
-        Some(resumed)
-    );
+    assert_eq!(saved.request.unwrap().setup_intent, Some(resumed));
     let mut pending_request = request.clone();
     pending_request.operation_id = OperationId::new();
     pending_request.destination = pending_request.managed_root.join("other");
