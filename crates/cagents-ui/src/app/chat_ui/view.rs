@@ -2181,7 +2181,7 @@ impl Cagents {
                     ),
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
-                    self.antigravity_recovery_home(card).is_some(),
+                    self.antigravity_account_recovery_required(card),
                     self.chat_provider_available(current),
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),

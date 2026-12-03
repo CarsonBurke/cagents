@@ -295,7 +295,11 @@ done
         assert_eq!(
             expected.code,
             if matches!(target, Target::Removed) {
-                ProtocolErrorCode::AccountRemoved
+                ProtocolErrorCode::ManagedAccountRemoved(crate::terminal_ipc::RemovedAccount {
+                    provider: Provider::Claude,
+                    key,
+                    restorable_home: false,
+                })
             } else {
                 ProtocolErrorCode::TerminalUnavailable
             }

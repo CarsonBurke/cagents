@@ -140,7 +140,8 @@ fn start_failure(error: ipc::ProtocolError) -> StartFailure {
 
     let class = error.failure_class();
     let recovery = match class.reason {
-        ProtocolErrorCode::AccountRemoved => Recovery::Account,
+        ProtocolErrorCode::AccountRemoved => Recovery::Account(None),
+        ProtocolErrorCode::ManagedAccountRemoved(removed) => Recovery::Account(Some(removed)),
         ProtocolErrorCode::ChatCapacity => Recovery::Capacity,
         ProtocolErrorCode::DaemonBusy if class.is_daemon_busy() => Recovery::Busy,
         ProtocolErrorCode::NotAdmitted => Recovery::NotAdmitted,
