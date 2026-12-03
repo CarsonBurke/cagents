@@ -20,6 +20,7 @@
 use super::*;
 use std::{collections::BTreeMap, os::unix::net::UnixStream};
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) struct VerifiedAssets {
     pub installer: File,
     pub archive: File,
@@ -336,6 +337,7 @@ impl Feed {
 
     /// Download one exact release and check that its installer and the signed
     /// metadata agree on the archive before returning any installation input.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(super) fn verified_assets(
         &self,
         release: &Release,
@@ -361,6 +363,7 @@ impl Feed {
 
     /// One of `release`'s assets, sealed, after its size and SHA-256 match
     /// what the signed metadata says.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(super) fn download(
         &self,
         release: &Release,

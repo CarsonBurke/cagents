@@ -842,6 +842,7 @@ pub fn retire_completed_checkpoint() -> Result<(), UpdateError> {
 /// Continue selection only when the same claimant durably verified the
 /// restored inventory before exiting. The caller holds updater, account,
 /// launch, and runtime custody and rechecks the original selector.
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) fn verify_completed_preselection(
     layout: &InstallLayout,
     state: &Path,
@@ -907,11 +908,13 @@ pub(super) fn has_restored_checkpoint_receipt(
     }
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) struct SelectedRestart {
     cli: PathBuf,
     intent: Intent,
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) fn restart_after_worker(
     installation: &Installation,
     state: &Path,
@@ -971,6 +974,7 @@ pub(super) fn selected_start_failure(
     Ok((failed.intent_digest == intent.pending_digest()?).then_some(failed.message))
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 impl SelectedRestart {
     /// The caller has closed the worker and handoff descriptions before this
     /// ordinary launch can obtain its own runtime and saved-data leases.

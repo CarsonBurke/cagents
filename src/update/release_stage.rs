@@ -1,5 +1,6 @@
 //! Stage a verified Darwin release and transfer the same job to its matched CLI.
 use super::*;
+#[cfg(any(test, feature = "update-worker"))]
 use std::os::unix::fs::PermissionsExt;
 
 use super::installed::PROGRAMS;
@@ -39,6 +40,7 @@ fn read_stage(state: &Path, job: &str) -> Result<Stage, UpdateError> {
     )?)?)
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn extraction_directory(state: &Path) -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .prefix(retention::RELEASE_STAGE_PREFIX)
@@ -47,6 +49,7 @@ fn extraction_directory(state: &Path) -> io::Result<tempfile::TempDir> {
         .tempdir_in(state)
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) fn resume(
     installation: &Installation,
     state: &Path,
@@ -107,6 +110,7 @@ pub(super) fn verify_interrupted_candidate(
     .digest()
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) fn extract_and_exec(
     installation: &Installation,
     state: &Path,
@@ -227,6 +231,7 @@ fn programs_digest(root: &Path) -> Result<String, UpdateError> {
     installed::digest(root, PROGRAMS)
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn extract(
     prefix: &Path,
     directory: &Path,
@@ -262,6 +267,7 @@ fn extract(
     Ok(())
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn promote(
     installation: &Installation,
     stage: &Path,
@@ -315,6 +321,7 @@ fn promote(
     Ok(root)
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn save(state: &Path, stage: &Stage) -> Result<(), UpdateError> {
     let mut temporary = tempfile::NamedTempFile::new_in(state)?;
     serde_json::to_writer(&mut temporary, stage)?;

@@ -23,7 +23,9 @@ use crate::instance::UiUpdateGuard;
 
 mod companions;
 pub use companions::EditorCompanion;
-pub(crate) use companions::{editor_companions, trusted_executable_owner};
+#[cfg(any(test, feature = "update-worker"))]
+pub(crate) use companions::editor_companions;
+pub(crate) use companions::trusted_executable_owner;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -49,6 +49,7 @@ class LaneIsolationTests(unittest.TestCase):
             self.package(f"markers/{marker}", marker)
         self.package(".", "cagents", features={
             "host": ["dep:ghostty-vt-sys", "dep:rusqlite"],
+            "update-worker": [],
             "ui": ["dep:libcosmic", "dep:rusqlite"],
         }, dependencies={
             "ghostty-vt-sys": '{ path = "markers/ghostty-vt-sys", optional = true }',
@@ -64,7 +65,7 @@ class LaneIsolationTests(unittest.TestCase):
             "browser-host": '{ path = "../browser-host", default-features = false, optional = true }',
         })
         self.package("crates/cagents-cli", "cagents-cli", dependencies={
-            "cagents": '{ path = "../..", default-features = false }',
+            "cagents": '{ path = "../..", default-features = false, features = ["update-worker"] }',
         })
         self.package("crates/cagents-host", "cagents-host", dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["host"] }',
@@ -156,6 +157,22 @@ class LaneIsolationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("the host lane resolves CLI execution (cagents-cli), through:", result.stderr)
         self.assertIn("cagents-host v0.1.0", result.stderr)
+
+    def test_update_worker_feature_must_be_enabled_by_the_cli(self):
+        manifest = self.root / "crates/cagents-cli/Cargo.toml"
+        manifest.write_text(manifest.read_text().replace(', features = ["update-worker"]', ''))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the cli lane does not resolve the cagents/update-worker feature", result.stderr)
+
+    def test_an_update_worker_feature_via_a_dev_dependency_is_rejected(self):
+        manifest = self.root / "crates/cagents-host/Cargo.toml"
+        manifest.write_text(manifest.read_text() + '\n[dev-dependencies]\n'
+                            'cagents = { path = "../..", features = ["update-worker"] }\n')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the host lane resolves the CLI-only cagents/update-worker feature", result.stderr)
+        self.assertNotIn("the cli lane", result.stderr)
 
     def test_a_host_lane_that_resolves_the_ui_toolkit_fails(self):
         self.write_vars(dict(VARS, host=VARS["host"] + ",cagents/ui"))

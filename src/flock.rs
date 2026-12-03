@@ -221,7 +221,7 @@ pub(crate) fn process_owns_lock(
 /// `/proc/locks` is an inode index, not a file identity proof: Btrfs prints
 /// the superblock device there, while stat reports the subvolume device.
 /// Disambiguate candidates with fdinfo and stat of the same descriptor.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(test, feature = "update-worker")))]
 pub(crate) fn holder_pid(proc_root: &Path, expected: &fs::Metadata) -> io::Result<Option<u32>> {
     // This index is advisory contender discovery. Losing procfs visibility is
     // not proof of an owner and must not abort a requested shutdown; flock on
@@ -248,7 +248,7 @@ pub(crate) fn holder_pid(proc_root: &Path, expected: &fs::Metadata) -> io::Resul
 /// locks and there is no lock index. Discovery is advisory, and a missing
 /// index is already "no proven owner", so this answers that; flock on the
 /// caller's own validated file remains the authoritative reservation.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(test, feature = "update-worker")))]
 pub(crate) fn holder_pid(_proc_root: &Path, _expected: &fs::Metadata) -> io::Result<Option<u32>> {
     Ok(None)
 }

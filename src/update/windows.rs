@@ -1,19 +1,26 @@
 //! Prove native presentation before changing daemon ownership, and retain the
 //! window slots separately from daemon recovery.
 use super::*;
+#[cfg(all(target_os = "linux", any(test, feature = "update-worker")))]
+use crate::instance::WindowDisplay;
 #[cfg(target_os = "linux")]
-use crate::instance::{UiUpdateGuard, WindowDisplay, WindowDisplays, WindowRestorePolicy};
+use crate::instance::{UiUpdateGuard, WindowDisplays};
 use crate::model::HostSessionProof;
+#[cfg(any(test, feature = "update-worker"))]
 use std::os::unix::fs::PermissionsExt;
 
+#[cfg(any(test, feature = "ui", feature = "update-worker"))]
 pub const PROBE_ARGUMENT: &str = "--internal-first-frame-probe";
+#[cfg(any(test, feature = "ui", feature = "update-worker"))]
 pub const PROBE_RECEIPT: &str = "first-frame-v1\n";
+#[cfg(any(test, feature = "update-worker"))]
 const PROBE_LIMIT: u64 = 512 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 pub(super) fn recovery_window_fence_timeout() -> Duration {
     crate::install_guard::daemon_start_timeout().unwrap_or(Duration::from_secs(60))
 }
 
+#[cfg(any(test, feature = "ui", feature = "update-worker"))]
 pub(super) const PRIVATE_PATHS: &[(&str, &str)] = &[
     ("HOME", "home"),
     ("XDG_RUNTIME_DIR", "runtime"),
@@ -42,6 +49,7 @@ struct SavedWindows {
     displays: Option<WindowDisplays>,
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) fn verify_candidate(
     state: &Path,
     job: &mut UpdateJob,
@@ -81,6 +89,7 @@ pub(super) fn verify_candidate(
     Ok(true)
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) fn remember_slots(
     state: &Path,
     job: &UpdateJob,
@@ -109,6 +118,7 @@ pub(super) fn remember_slots(
     )
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn probe(
     state: &Path,
     executable: impl FnOnce() -> Result<File, UpdateError>,
@@ -178,6 +188,7 @@ fn probe(
     )
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn probe_at(
     ui: &Path,
     root: &Path,
@@ -233,6 +244,7 @@ fn probe_at(
     Ok(())
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 #[cfg(target_os = "linux")]
 fn configure_display(command: &mut Command) -> io::Result<()> {
     if let Some(display) = std::env::var_os("WAYLAND_DISPLAY").filter(|name| !name.is_empty()) {
@@ -370,6 +382,7 @@ pub(super) fn unrecorded_reopen_failure(error: impl std::fmt::Display) -> Update
 
 /// A launcher can time out before its child records its lease owner. The
 /// selected candidate and a requested start are enough to wait for its fence.
+#[cfg(any(test, feature = "update-worker"))]
 #[cfg(target_os = "linux")]
 pub(super) fn successor_may_hold_launch_fence(
     prefix: &Path,
@@ -386,6 +399,7 @@ pub(super) fn successor_may_hold_launch_fence(
 /// A live target is not necessarily ready to admit windows. Leave its exact
 /// inherited lock alone and check what is serving once the launch fence can
 /// be taken independently. This also works across target wire versions.
+#[cfg(any(test, feature = "update-worker"))]
 #[cfg(target_os = "linux")]
 pub(super) fn reopen_failed_successor(
     state: &Path,
@@ -471,10 +485,13 @@ pub(super) fn reopen_failed_successor(
     Err(error)
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 #[cfg(target_os = "linux")]
 fn restore_policy(
     verified: &recovery::Receipt,
 ) -> Result<(&HostSessionProof, crate::instance::WindowRestorePolicy), UpdateError> {
+    use crate::instance::WindowRestorePolicy;
+
     use crate::terminal_ipc::StartupState;
     match &verified.outcome {
         recovery::Outcome::Usable { serving, .. } => Ok((serving, WindowRestorePolicy::Ordinary)),

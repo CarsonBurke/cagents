@@ -1882,6 +1882,7 @@ const SAVED_WINDOW_TERMINATE_GRACE: Duration = Duration::from_secs(5);
 /// SIGKILL cannot be refused; this only bounds the kernel's teardown.
 const SAVED_WINDOW_KILL_REAP: Duration = Duration::from_secs(5);
 /// How often recovery reports a window it is still waiting for.
+#[cfg(any(test, feature = "update-worker"))]
 const UNPROVEN_WINDOW_PROGRESS: Duration = Duration::from_secs(15);
 
 /// A lingering window that cannot be proven to have saved since closing.
@@ -2180,6 +2181,7 @@ impl UiUpdateGuard {
     /// fence already excludes a legacy exclusive UI owner, so absence of
     /// window leases means no windows; probing legacy exclusivity again would
     /// conflict with the guard's own fence.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn verified_windows(&self) -> io::Result<Vec<VerifiedWindow>> {
         verified_window_lease_owners_in(&self.runtime, Path::new("/proc"))
     }
@@ -2230,6 +2232,7 @@ impl UiUpdateGuard {
         self.running_window_slots().map(|slots| !slots.is_empty())
     }
 
+    #[cfg(any(test, feature = "update-worker"))]
     #[cfg(target_os = "linux")]
     pub(crate) fn capture_window_displays(&mut self) -> io::Result<()> {
         let mut slots = BTreeMap::new();
@@ -2270,6 +2273,7 @@ impl UiUpdateGuard {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "update-worker"))]
     #[cfg(target_os = "linux")]
     pub(crate) fn window_displays(&self) -> Option<&WindowDisplays> {
         self.close.displays.as_ref()
@@ -2339,6 +2343,7 @@ impl UiUpdateGuard {
     /// Leave the successor's inherited description locked, then wait under
     /// the ordinary window admission contract. The caller reports errors
     /// explicitly, so an early return must never launch windows from Drop.
+    #[cfg(any(test, feature = "update-worker"))]
     #[cfg(target_os = "linux")]
     pub(crate) fn wait_after_successor(
         mut self,
@@ -2511,6 +2516,7 @@ impl UiUpdateGuard {
     }
 
     /// Finish draining the windows this update prepared, if any.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn close_remaining_prepared_windows(
         &mut self,
         timeout: Duration,
@@ -2668,6 +2674,7 @@ impl UiUpdateGuard {
     /// ends that wait, with Interrupted. Windows that never acknowledged, or
     /// whose slot another process now holds, may be healthy live windows the
     /// daemon admits: they are left alone and the restart proceeds.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn settle_committed_windows(&self) -> io::Result<()> {
         // Only a signal to this worker ends the wait: a daemon started beside
         // a window that holds its slot can only be refused.
@@ -2681,6 +2688,7 @@ impl UiUpdateGuard {
         )
     }
 
+    #[cfg(any(test, feature = "update-worker"))]
     fn settle_committed_windows_with(
         &self,
         timeout: Duration,
@@ -2814,6 +2822,7 @@ impl UiUpdateGuard {
     /// The windows [`Self::relaunch_closed_windows`] reopens itself: every
     /// closed one, unless some prepared window never closed, in which case
     /// Drop reopens them instead.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn reopened_slots(&self) -> Vec<String> {
         if self.prepared.is_empty() {
             self.closed.clone()
@@ -2830,6 +2839,7 @@ impl UiUpdateGuard {
     /// Finish a staged update without reopening windows that never closed.
     /// On a partial close, Drop cancels the remaining prepared windows and waits
     /// for committed windows to exit before reopening only those slots.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn relaunch_closed_windows(
         mut self,
         executable: &Path,

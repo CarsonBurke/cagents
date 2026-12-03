@@ -1,5 +1,7 @@
 //! Informational census of editors sharing this application's terminal service.
+#[cfg(any(test, feature = "update-worker"))]
 use super::*;
+#[cfg(any(test, feature = "update-worker"))]
 use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -11,6 +13,7 @@ pub struct EditorCompanion {
     pub pid: u32,
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 struct CompanionIdentity {
     instance: String,
     version: Option<String>,
@@ -19,6 +22,7 @@ struct CompanionIdentity {
 
 /// Missing or changing process evidence cannot veto an update. Unknown
 /// companion details remain unknown rather than implying compatibility.
+#[cfg(any(test, feature = "update-worker"))]
 pub(crate) fn editor_companions() -> Vec<EditorCompanion> {
     let Ok(runtime) = crate::instance::runtime_directory() else {
         return Vec::new();
@@ -39,6 +43,7 @@ pub(crate) fn editor_companions() -> Vec<EditorCompanion> {
     })
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn editors_in(
     proc_root: &Path,
     runtime: &Path,
@@ -141,6 +146,7 @@ fn editors_in(
     editors
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn verify_editor_identity(process: &Path, before: &str, executable: &Path) -> io::Result<()> {
     let after = std::fs::read_to_string(process.join("stat"))?;
     let current = std::fs::read_link(process.join("exe"))?;
@@ -157,6 +163,7 @@ pub(crate) fn trusted_executable_owner(owner: u32) -> bool {
     owner == 0 || owner == unsafe { libc::geteuid() }
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn companion_stamp(metadata: &std::fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64, u32, u32) {
     (
         metadata.dev(),
@@ -171,12 +178,14 @@ fn companion_stamp(metadata: &std::fs::Metadata) -> (u64, u64, u64, i64, i64, i6
     )
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn same_namespace(left: &Path, right: &Path) -> io::Result<bool> {
     let left = std::fs::metadata(left)?;
     let right = std::fs::metadata(right)?;
     Ok(left.dev() == right.dev() && left.ino() == right.ino())
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn process_start(stat: &str) -> Option<&str> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(19)
 }

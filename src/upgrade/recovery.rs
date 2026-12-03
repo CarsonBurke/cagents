@@ -60,6 +60,7 @@ pub(crate) const RECEIPT_DESCRIPTORS: [i32; 5] =
 pub(crate) const STANDBY_RECEIPT_DESCRIPTORS: usize = 3;
 #[cfg(target_os = "macos")]
 pub(crate) const STANDBY_RECEIPT_LIMIT: usize = LIMIT as usize;
+#[cfg(any(test, feature = "update-worker"))]
 const ORIGINAL_WORKER_FD: i32 = 198;
 const LIMIT: u64 = 16 * 1024 * 1024;
 const SNAPSHOT_LIMIT: usize = 8 * 1024 * 1024;
@@ -315,6 +316,7 @@ impl Census {
     /// receipt. Each page keeps its newest entries within a fair share of
     /// what the identity and ownership evidence leaves, and says when it lost
     /// older ones. Only that evidence, which is never shortened, can refuse.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn fit_pages(
         &mut self,
         source: &HostSessionProof,
@@ -343,6 +345,7 @@ impl Census {
     /// is measured beside evidence already retained for this source, as
     /// recovery saves it; saving shortens pages around it, so it limits the
     /// identity evidence here, never the room left for pages.
+    #[cfg(any(test, feature = "update-worker"))]
     fn identity_bounds(
         &self,
         source: &HostSessionProof,
@@ -375,6 +378,7 @@ impl Census {
     /// from the same bound measured without any chat. Several bounds can
     /// fail at once, each with its own share per chat: the advice follows
     /// the one that needs the most chats closed, so following it is enough.
+    #[cfg(any(test, feature = "update-worker"))]
     fn refusal(
         &self,
         bounds: &[Bound; 4],
@@ -827,6 +831,7 @@ const PATH_RESERVE: usize = 4096;
 impl Authority {
     /// The receipt a preparation of `census` would write, with every path at
     /// its largest. Only its encoded size is used, to fit pages beforehand.
+    #[cfg(any(test, feature = "update-worker"))]
     fn provisional(
         source: &HostSessionProof,
         reviewed: &DaemonImpact,
@@ -860,6 +865,7 @@ impl Authority {
 
 /// One fixed limit on evidence that carries the census: what its identity
 /// and ownership part needs with every transcript page empty.
+#[cfg(any(test, feature = "update-worker"))]
 #[derive(Clone, Copy, Debug)]
 struct Bound {
     needed: usize,
@@ -868,6 +874,7 @@ struct Bound {
     carries_pages: bool,
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 impl Bound {
     fn pages(needed: usize, limit: usize) -> Self {
         Self {
@@ -941,6 +948,7 @@ pub fn proof_terminal_descriptor(
     descriptor
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(crate) struct Preparation {
     authority: Authority,
     worker: File,
@@ -948,6 +956,7 @@ pub(crate) struct Preparation {
     legacy: File,
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(crate) struct CapturedPreparation(Preparation);
 
 #[cfg(target_os = "macos")]
@@ -1163,6 +1172,7 @@ pub(crate) const EARLIER_CHECKPOINT_PRESENT: &str = "An earlier upgrade checkpoi
 /// present, evidence that cannot be retained or is too large, or a missing
 /// request. It writes no capture; as the capture itself would, it completes
 /// a checkpoint archival an interrupted helper left unfinished.
+#[cfg(any(test, feature = "update-worker"))]
 pub(crate) fn preflight_capture(
     source: &HostSessionProof,
     census: &Census,
@@ -1181,6 +1191,7 @@ pub(crate) fn preflight_capture(
     )
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn preflight_capture_at(
     checkpoint: &Path,
     source: &HostSessionProof,
@@ -1194,6 +1205,7 @@ fn preflight_capture_at(
 }
 
 /// The capture [`capture_before_floor`] retains, once nothing refuses it.
+#[cfg(any(test, feature = "update-worker"))]
 fn floor_capture(
     checkpoint: &Path,
     source: &HostSessionProof,
@@ -1221,6 +1233,7 @@ fn floor_capture(
 
 /// Durable full original scope before either legacy floor closure or prepare.
 /// This grants no automatic recovery authority and never changes a checkpoint.
+#[cfg(any(test, feature = "update-worker"))]
 pub(crate) fn capture_before_floor(
     source: &HostSessionProof,
     census: &Census,
@@ -1703,6 +1716,7 @@ impl PendingRecovery {
     }
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 impl Preparation {
     /// The caller obtains the census and sends prepare on the authenticated
     /// exact source connection. A preexisting checkpoint has no causal link to
@@ -1870,6 +1884,7 @@ impl Preparation {
     }
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 impl CapturedPreparation {
     /// The source has exited and the caller holds its daemon lease handoff.
     /// A Ready checkpoint follows normal restoration; only byte-identical
@@ -2500,6 +2515,7 @@ impl Receipt {
 
     /// The original, exact Ready bytes still precede any provider restore.
     /// A changed phase or even a byte change removes the retry authority.
+    #[cfg(any(test, feature = "update-worker"))]
     #[cfg(target_os = "macos")]
     pub(crate) fn ready_before_restore(&self) -> Result<bool, String> {
         let StandbyCheckpoint::Ready(original) = &self.checkpoint else {
@@ -2530,6 +2546,7 @@ impl Receipt {
 
     /// Evidence from the original open checkpoint, before any standby receives
     /// permission to use the saved store.
+    #[cfg(any(test, feature = "update-worker"))]
     #[cfg(target_os = "macos")]
     pub(crate) fn ready_plan_evidence(&self) -> Result<ReadyPlanEvidence<'_>, String> {
         if !self.ready_before_restore()? {
@@ -2540,6 +2557,7 @@ impl Receipt {
 
     /// Only the original installed worker calls this after settling its child.
     /// It still holds the exact OFD offered to the claimant at activation.
+    #[cfg(any(test, feature = "update-worker"))]
     #[cfg(target_os = "macos")]
     pub(crate) fn can_retry_continuously(&self, exited_pid: u32) -> Result<bool, String> {
         if !ready_evidence_exists(&self.authority, "claim")? {
@@ -2560,6 +2578,7 @@ impl Receipt {
         Ok(true)
     }
 
+    #[cfg(any(test, feature = "update-worker"))]
     #[cfg(target_os = "macos")]
     fn acknowledged_ready_plan(&self) -> Result<ReadyPlanEvidence<'_>, String> {
         let StandbyCheckpoint::Ready(checkpoint) = &self.checkpoint else {
@@ -3242,6 +3261,7 @@ fn same_authority_path(left: &Path, right: &Path) -> bool {
         .is_some_and(|(left, right)| left == right)
 }
 
+#[cfg(any(test, target_os = "linux", feature = "update-worker"))]
 fn clone_descriptor(fd: i32) -> io::Result<File> {
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
         return Err(io::Error::last_os_error());

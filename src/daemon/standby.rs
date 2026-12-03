@@ -39,6 +39,7 @@ pub const ARGUMENT: &str = "--await-update-handoff";
 const LOCAL_PREVIOUS_CURRENT: &str = "CAGENTS_UPDATE_PREVIOUS_CURRENT";
 const FRAME_LIMIT: usize = 4096;
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(test, feature = "update-worker"))]
 const STARTUP_EXIT_SETTLEMENT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
 const DESCRIPTOR_LIMIT: usize = 1 + RECEIPT_DESCRIPTORS.len();
@@ -293,6 +294,7 @@ impl Parked {
 
     /// A transport failure may leave a running custodian. An admission
     /// refusal should also be reported as such instead of attempted again.
+    #[cfg(any(test, feature = "update-worker"))]
     #[cfg(target_os = "macos")]
     pub(crate) fn exited_during_start(&mut self, error: &io::Error) -> bool {
         if error
@@ -318,6 +320,7 @@ impl Parked {
 
     /// The prior child is reaped. Keep the same account publication
     /// description and every caller-owned fence across the new launch.
+    #[cfg(any(test, feature = "update-worker"))]
     #[cfg(target_os = "macos")]
     pub(crate) fn retry_exited(
         &mut self,
@@ -472,6 +475,7 @@ impl Parked {
 
     /// The failed daemon may close its status channel while it is still
     /// unwinding. Give its exact child a bounded chance to release custody.
+    #[cfg(any(test, feature = "update-worker"))]
     #[cfg(target_os = "linux")]
     pub(crate) fn settle_failed_activation(&mut self) {
         if self.may_own_runtime()
