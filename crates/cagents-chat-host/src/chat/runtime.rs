@@ -20,7 +20,7 @@ use std::{
     },
     process::{Child, Command as Process, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -620,7 +620,7 @@ struct Inner {
     preserve_native: Arc<AtomicBool>,
     release_native: Arc<AtomicBool>,
     retain_cleanup_receipt: Arc<AtomicBool>,
-    asking_restart_armed: Arc<OnceLock<u64>>,
+    asking_restart_armed: Arc<AtomicBool>,
     /// What closing does with the work the provider already detached, once
     /// its owner decides. See [`DetachedDecision`].
     detached_work: Arc<DetachedDecision>,
@@ -1020,7 +1020,7 @@ impl LocalHandle {
         let preserve_native = Arc::new(AtomicBool::new(false));
         let release_native = Arc::new(AtomicBool::new(false));
         let retain_cleanup_receipt = Arc::new(AtomicBool::new(false));
-        let asking_restart_armed = Arc::new(OnceLock::new());
+        let asking_restart_armed = Arc::new(AtomicBool::new(false));
         let detached_work = Arc::new(DetachedDecision::default());
         #[cfg(target_os = "macos")]
         let completed_descendants = Arc::new(Mutex::new(None));
@@ -1815,14 +1815,15 @@ impl LocalHandle {
         detached: DetachedWork,
     ) -> Result<(), String> {
         // The exact actor may have recorded the downgrade and begun
-        // stopping before its acknowledgement reached the daemon.
-        if self.0.asking_restart_armed.get() == Some(&generation) {
+        // stopping before its acknowledgement reached the daemon. A newer
+        // exit snapshot can finish that close on this same handle.
+        if self.0.asking_restart_armed.load(Ordering::Acquire) {
             return self.close();
         }
         match self.claim_idle_close(generation, IdleClose::AskingRestart(detached)) {
             Ok(true) => self.close(),
             Ok(false) => Err("Antigravity changed before the permission restart".into()),
-            Err(_) if self.0.asking_restart_armed.get() == Some(&generation) => self.close(),
+            Err(_) if self.0.asking_restart_armed.load(Ordering::Acquire) => self.close(),
             Err(error) => Err(error),
         }
     }
@@ -3418,7 +3419,7 @@ struct Actor {
     /// What teardown leaves running; see [`ActorCommand::CloseIfIdle`].
     detached_work: Arc<DetachedDecision>,
     retain_cleanup_receipt: Arc<AtomicBool>,
-    asking_restart_armed: Arc<OnceLock<u64>>,
+    asking_restart_armed: Arc<AtomicBool>,
     incoming: crossbeam_channel::Receiver<CommandRequest>,
     wake: UnixStream,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
@@ -4625,7 +4626,7 @@ impl Actor {
                         }
                         self.stop.store(true, Ordering::Release);
                         if asking_restart {
-                            let _ = self.asking_restart_armed.set(generation);
+                            self.asking_restart_armed.store(true, Ordering::Release);
                         }
                     }
                     let _ = closed.send(unchanged);

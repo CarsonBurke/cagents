@@ -136,21 +136,16 @@ pub(super) fn startup_for_chat(
     let mut startup = (PROFILE.launch)(launch)?;
     let named_mode = startup.settings.mode.is_some() || startup.bypass;
     if let Some((records, id)) = records.zip(launch.session_id.as_deref())
-        && records.asking_restart(id).map_err(|error| {
+        && let Some(mode) = records.asking_restart(id).map_err(|error| {
             format!("Cannot verify Antigravity's saved permission downgrade: {error}")
         })?
     {
-        // After a downgrade, even the originally explicit bypass launch can
-        // only reopen under a mode the running ACP session can acknowledge.
-        // A later live change may have recorded another non-bypass mode.
-        startup.bypass = false;
-        if startup.settings.mode.is_none() {
-            let mode = records
-                .permission_mode(id)
-                .filter(|mode| mode != chat::ANTIGRAVITY_BYPASS)
-                .unwrap_or_else(|| "default".into());
+        // A saved bypass launch may also contain an unused mode. The
+        // downgrade's receipt takes priority over that original selection.
+        if startup.bypass || startup.settings.mode.is_none() {
             startup.settings.mode = Some(PROFILE.own_mode(&mode).into());
         }
+        startup.bypass = false;
         return Ok(startup);
     }
     if named_mode && !restore_confirmed {
@@ -353,28 +348,35 @@ mod tests {
         let facts = tempfile::tempdir().unwrap();
         let session = "eec05109-6f99-47f4-90d3-bcb0ecc46eb0";
         let mut launch = launch_of(
-            &[BYPASS_SWITCH, "--gemini_dir", home.path().to_str().unwrap()],
+            &[
+                BYPASS_SWITCH,
+                "--mode",
+                "auto",
+                "--gemini_dir",
+                home.path().to_str().unwrap(),
+            ],
             Some(session),
         );
         let settings = home.path().join("antigravity-cli/settings.json");
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
         std::fs::write(&settings, br#"{"toolPermission":"always-proceed"}"#).unwrap();
         let records = Records::for_launch_at(facts.path().into(), &launch.recipe).unwrap();
-        records
-            .save_permission_mode(session, chat::ANTIGRAVITY_BYPASS)
-            .unwrap();
+        records.save_permission_mode(session, "auto").unwrap();
         assert!(
             startup_for_chat(&launch, Some(&records), false)
                 .unwrap()
                 .bypass
         );
 
-        // A daemon dying at this point leaves the old mode report intact,
-        // and a saved pane still holds the original bypass command line.
+        // A daemon dying at this point leaves the earlier Auto report
+        // and the original bypass command line intact.
         records.arm_asking_restart(session).unwrap();
-        assert_eq!(
-            records.permission_mode(session).as_deref(),
-            Some(chat::ANTIGRAVITY_BYPASS)
+        assert_eq!(records.permission_mode(session).as_deref(), Some("default"));
+        assert!(
+            !records
+                .save_permission_mode(session, chat::ANTIGRAVITY_BYPASS)
+                .unwrap(),
+            "the retiring process cannot overwrite the downgrade"
         );
         for restore_confirmed in [false, true] {
             let startup = startup_for_chat(&launch, Some(&records), restore_confirmed).unwrap();
