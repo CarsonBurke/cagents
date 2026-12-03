@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    agent_execution::{MAX_RESULT_BYTES, ResultSummary, State, Update},
+    agent_execution::{MAX_DIAGNOSTIC_BYTES, MAX_RESULT_BYTES, ResultSummary, State, Update},
     chat::{Event, ItemContent, Phase, Role, Usage},
     model::RunId,
     notifications::Kind,
@@ -113,13 +113,23 @@ impl Tracker {
     }
 
     pub fn observe(&mut self, run: RunId, event: &Event) {
-        let Some(capture) = self
-            .runs
-            .get_mut(&run)
-            .filter(|capture| capture.result.is_none())
-        else {
+        let Some(capture) = self.runs.get_mut(&run) else {
             return;
         };
+        if let Some(result) = &mut capture.result {
+            // An exact deferred outcome can supply a missing reason after
+            // the run's text and usage have frozen.
+            if result.diagnostic.is_none()
+                && let Event::Error {
+                    message,
+                    fatal: false,
+                } = event
+            {
+                let message = bounded(message, MAX_DIAGNOSTIC_BYTES);
+                result.diagnostic = (!message.trim().is_empty()).then(|| message.to_owned());
+            }
+            return;
+        }
         match event {
             Event::Item(item) if item.role == Role::Assistant => match &item.content {
                 // The agent's progress notes between steps are not its
@@ -150,8 +160,7 @@ impl Tracker {
                 }
             }
             Event::Error { message, .. } => {
-                capture.diagnostic =
-                    Some(bounded(message, crate::agent_execution::MAX_DIAGNOSTIC_BYTES).to_owned());
+                capture.diagnostic = Some(bounded(message, MAX_DIAGNOSTIC_BYTES).to_owned());
             }
             _ => {}
         }
@@ -436,6 +445,41 @@ mod tests {
         };
         assert_eq!(result.text, "Next answer");
         assert_eq!(result.usage.output_tokens, 7);
+    }
+
+    #[test]
+    fn a_frozen_result_keeps_its_first_nonblank_diagnostic() {
+        let error = |message: &str| Event::Error {
+            message: message.into(),
+            fatal: false,
+        };
+        let first_reason = "The receipt's exact reason";
+        for earlier_reason in [None, Some("The turn's existing reason")] {
+            let mut tracker = Tracker::default();
+            let run = RunId::new();
+            tracker.start(run, "provider-request".into()).unwrap();
+            if let Some(reason) = earlier_reason {
+                tracker.observe(run, &error(reason));
+            }
+            tracker.settle(run, Usage::default()).unwrap();
+
+            let blank_prefix = format!(
+                "{}A reason beyond the diagnostic limit",
+                " ".repeat(MAX_DIAGNOSTIC_BYTES)
+            );
+            tracker.observe(run, &error(&blank_prefix));
+            tracker.observe(run, &error(first_reason));
+            tracker.observe(run, &error("A later reason"));
+            let Update::Finished { state, result } = tracker.finish(run, Kind::Failed).unwrap()
+            else {
+                panic!("expected result")
+            };
+            assert_eq!(state, State::Failed);
+            assert_eq!(
+                result.diagnostic.as_deref(),
+                earlier_reason.or(Some(first_reason))
+            );
+        }
     }
 
     #[test]
