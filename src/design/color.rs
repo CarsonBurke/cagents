@@ -340,10 +340,10 @@ pub fn secondary_text(theme: &Theme) -> text::Style {
     ink(muted_icon_color(theme))
 }
 
-/// An agent's notes between its steps: a clear step behind its answer, drawn
-/// at full strength, so the answer is what a reader finds, yet at the
-/// contrast of ordinary body text, so the notes still read as paragraphs.
-/// The faint step: the qualifier step reads almost as strong as the answer.
+/// An agent's notes between its steps: the faint step, a clear step behind
+/// the answer drawn at full strength, so the answer is what a reader finds,
+/// yet at the contrast of ordinary body text, so the notes still read as
+/// paragraphs. The muted step reads almost as strong as the answer.
 pub fn narration_color(theme: &Theme) -> Color {
     faint_color(theme)
 }
