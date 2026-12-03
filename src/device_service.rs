@@ -7,6 +7,8 @@ pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
 /// Leave room for the response envelope without increasing the IPC frame cap.
 pub const MAX_DEVICE_IMAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES - 4096;
 pub mod image_upload;
+#[cfg(feature = "host")]
+pub mod provider_conversations;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
     Home,
@@ -112,6 +114,11 @@ pub enum Operation {
     /// every check has let its pane go. Appended wire tag.
     CloseTerminalProof(Box<crate::close_proof::CloseProofRequest>),
     CloseTerminalRetained(Box<crate::close_proof::RetainedCloseRequest>),
+    /// A device window's Resume picker asks the provider that owns the
+    /// account. The device resolves the account and paths. Appended wire tag.
+    AccountConversations {
+        account: crate::account::AccountId,
+    },
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -233,6 +240,7 @@ pub enum Reply {
     /// wire tag.
     TerminalCloseProof(crate::close_proof::CloseProofReply),
     TerminalRetainedClosed,
+    AccountConversations(crate::account::conversations::DeviceListing),
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -291,6 +299,9 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
     use std::fs;
     match operation {
         Operation::CloseSessions(_) => Err("Session closure requires daemon admission".into()),
+        Operation::AccountConversations { .. } => {
+            Err("Conversation discovery requires daemon admission".into())
+        }
         Operation::CloseTerminalProof(_) | Operation::CloseTerminalRetained(_) => {
             Err("A terminal's absence is proven under daemon admission".into())
         }
@@ -3511,6 +3522,35 @@ mod wire_tests {
             environment: [("CODEX_HOME".into(), "/remote/managed".into())].into(),
             unset_environment: ["OPENAI_API_KEY".into()].into(),
         }));
+    }
+
+    #[test]
+    fn provider_discovery_requests_and_replies_roundtrip() {
+        use crate::account::conversations::{DeviceConversation, DeviceListing, Listed, Unlisted};
+
+        roundtrip(&Operation::AccountConversations {
+            account: Account::system(Provider::Muse).id(),
+        });
+        for conversations in [
+            Ok(Some(vec![DeviceConversation {
+                conversation: Listed {
+                    id: "conversation".into(),
+                    directory: "/device/project".into(),
+                    title: Some("Device conversation".into()),
+                    updated_at_unix_ms: Some(1_795_050_706_000),
+                },
+                held: true,
+                directory_missing: false,
+            }])),
+            Ok(None),
+            Err(Unlisted::SignedOut),
+        ] {
+            roundtrip(&Reply::AccountConversations(DeviceListing {
+                conversations,
+                history_home: Some("/device/muse".into()),
+                truncated: false,
+            }));
+        }
     }
 }
 

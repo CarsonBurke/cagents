@@ -651,6 +651,14 @@ pub async fn search_path() -> Option<OsString> {
     current_search_path()
 }
 
+/// Use the private fixture's provider binaries without reading login startup.
+#[cfg(all(feature = "host", feature = "test-support"))]
+pub fn fixture_search_path(path: OsString) {
+    SHELL_PATH
+        .set(Some(path))
+        .expect("the fixture sets its search path before any provider probes");
+}
+
 /// What [`search_path`] would answer now, without waiting for the shell:
 /// this process's own `PATH` until the shell has been asked.
 pub fn current_search_path() -> Option<OsString> {

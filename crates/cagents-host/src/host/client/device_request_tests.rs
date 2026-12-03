@@ -34,6 +34,225 @@ fn fixture() -> SharedHost {
     Arc::new(HostLock::new(state))
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn provider_discovery_uses_device_accounts_and_never_opens_a_session() {
+    use crate::{
+        account::{
+            Account, AccountId,
+            conversations::DeviceListing,
+            registry::{Registered, Store},
+        },
+        agent::Provider,
+        host::fixture_test,
+        process::CommandSpec,
+    };
+    use serde_json::{Value, json};
+    use std::{
+        ffi::OsString,
+        fs,
+        os::{
+            fd::AsRawFd as _,
+            unix::{
+                ffi::OsStringExt as _,
+                fs::{PermissionsExt as _, symlink},
+            },
+        },
+    };
+
+    const ROOT: &str = "CAGENTS_TEST_DEVICE_PROVIDER_DISCOVERY_ROOT";
+    let Some(root) = std::env::var_os(ROOT) else {
+        let directory = fixture_test::root("device-provider-discovery-", &std::env::temp_dir());
+        let root = directory.path();
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::create_dir(root.join("state")).unwrap();
+        let name = fixture_test::libtest_name(concat!(
+            module_path!(),
+            "::provider_discovery_uses_device_accounts_and_never_opens_a_session"
+        ));
+        let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+        let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+        let command = fixture_test::private_paths(command, root, &root.join("run"))
+            .env(ROOT, root)
+            .env("PATH", root.join("bin"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .timeout(Duration::from_secs(30));
+        fixture_test::run(&command);
+        return;
+    };
+    let root = PathBuf::from(root);
+    crate::account::probe::fixture_search_path(root.join("bin").into_os_string());
+    fs::write(root.join(".cagents-fixture-root"), b"").unwrap();
+    fs::create_dir(root.join("scripts")).unwrap();
+    fs::write(
+        root.join("scripts/fixture_home.py"),
+        include_bytes!("../../../../../scripts/fixture_home.py"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("fake-acp-agent.py"),
+        include_bytes!("../../../../../tests/fixtures/fake-acp-agent.py"),
+    )
+    .unwrap();
+    let install = |name: &str, shape: &str, no_update: &str, expected: &str, state: &Path| {
+        let path = root.join("bin").join(name);
+        fs::create_dir_all(state).unwrap();
+        let script = format!(
+            "#!/bin/sh\n[ \"${{{no_update}:-}}\" = '{expected}' ] || exit 1\n\
+             export FAKE_ACP_SHAPE='{shape}' FAKE_ACP_STATE='{}' FAKE_ACP_LIST_PAGE=1\n\
+             export FAKE_ACP_LOG='{}'\nexec /usr/bin/python3 '{}' \"$@\"\n",
+            state.display(),
+            state.join("frames.log").display(),
+            root.join("fake-acp-agent.py").display(),
+        );
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let system = root.join("system-agy");
+    install("agy", "agy", "AGY_CLI_DISABLE_AUTO_UPDATE", "true", &system);
+    let muse_root = root.join("data/muse");
+    let muse_storage = root.join(OsString::from_vec(b"muse-history-\xff".to_vec()));
+    fs::create_dir(&muse_storage).unwrap();
+    symlink(&muse_storage, &muse_root).unwrap();
+    install(
+        "muse-upstream",
+        "muse",
+        "MUSE_NO_AUTO_UPDATE",
+        "1",
+        &muse_root,
+    );
+    let muse_wrapper = root.join("bin/muse");
+    fs::write(&muse_wrapper, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(muse_wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let linked = root.join("linked-agy");
+    let linked_state = linked.join("fixture");
+    let linked_history = linked.join("antigravity-cli");
+    let directory = root.join("project");
+    let missing = root.join("gone");
+    fs::create_dir(&directory).unwrap();
+    let seed = |state: &Path, title: &str, cwd: &Path, include_older: bool| {
+        fs::create_dir_all(state).unwrap();
+        let mut index = json!({
+            "conversation": {
+                "cwd": cwd, "title": title, "updatedAt": "2026-11-19T09:00:00Z",
+            },
+        });
+        if include_older {
+            index["older"] = json!({
+                "cwd": missing, "title": "Older", "updatedAt": "2026-11-18T09:00:00Z",
+            });
+        }
+        fs::write(state.join("index.json"), index.to_string()).unwrap();
+    };
+    seed(&linked_state, "Linked", &directory, true);
+    seed(&system, "System", &directory, false);
+    seed(&muse_root, "Muse", &directory, false);
+    let presence = linked_history.join("presence");
+    fs::create_dir_all(&presence).unwrap();
+    let lock = fs::File::create(presence.join("conversation.lock")).unwrap();
+    let muse_session = muse_root.join("sessions/2026/11/19/conversation");
+    fs::create_dir_all(&muse_session).unwrap();
+    let muse_lock = fs::File::create(muse_session.join(".session.lock")).unwrap();
+    for held in [&lock, &muse_lock] {
+        // SAFETY: this fixture owns the files and keeps their descriptors open.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    }
+
+    let key = uuid::Uuid::new_v4();
+    Store::installation()
+        .unwrap()
+        .update(|registry| {
+            registry.register(
+                Registered {
+                    key,
+                    provider: Provider::Antigravity,
+                    linked_home: Some(linked.clone()),
+                    label: None,
+                    email: None,
+                    organization: None,
+                    added_at: 1,
+                },
+                &[],
+            )
+        })
+        .unwrap()
+        .1
+        .unwrap();
+    let host = fixture();
+    let discover = |account: AccountId| ClientRequest::DeviceOperation {
+        operation: Operation::AccountConversations { account },
+    };
+    let linked_id = Account::linked(Provider::Antigravity, key, linked).id();
+    let error = process_request(&host, AGENT, discover(linked_id.clone())).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert!(!linked_state.join("frames.log").exists());
+    let unknown = Account::managed(Provider::Antigravity, uuid::Uuid::new_v4(), root.clone()).id();
+    assert!(process_request(&host, USER, discover(unknown)).is_err());
+    let request = |id| {
+        let (response, _, _) = process_request(&host, USER, discover(id)).unwrap();
+        let ServerResponse::DeviceOperation {
+            reply: Reply::AccountConversations(listing),
+        } = response
+        else {
+            panic!("expected the provider listing, received {response:?}");
+        };
+        postcard::to_allocvec(&listing).expect("encodable device paths");
+        listing
+    };
+    let assert_frames = |state: &Path, expected: &[&str]| {
+        let frames = fs::read_to_string(state.join("frames.log")).unwrap();
+        let received = frames
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["method"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(received, expected);
+    };
+
+    let DeviceListing {
+        history_home,
+        conversations,
+        truncated,
+    } = request(linked_id);
+    assert_eq!(history_home.as_deref(), Some(linked_history.as_path()));
+    assert!(!truncated);
+    let rows = conversations.unwrap().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].conversation.title.as_deref(), Some("Linked"));
+    assert_eq!(rows[0].conversation.directory, directory);
+    assert!(rows[0].held);
+    assert!(!rows[0].directory_missing);
+    assert!(!rows[1].held);
+    assert!(rows[1].directory_missing);
+    assert_frames(
+        &linked_state,
+        &["initialize", "session/list", "session/list"],
+    );
+
+    for (provider, expected_home, expected_title, state, held) in [
+        (
+            Provider::Antigravity,
+            root.join("home/.gemini/antigravity-cli"),
+            "System",
+            system,
+            false,
+        ),
+        (Provider::Muse, muse_root.clone(), "Muse", muse_root, true),
+    ] {
+        let listing = request(Account::system(provider).id());
+        assert_eq!(listing.history_home, Some(expected_home));
+        let rows = listing.conversations.unwrap().unwrap();
+        assert_eq!(rows[0].conversation.title.as_deref(), Some(expected_title));
+        assert_eq!(rows[0].held, held);
+        assert_frames(&state, &["initialize", "session/list"]);
+    }
+}
+
 fn invalid_removal(root: &Path) -> ClientRequest {
     let source = GitHubRepoKey::new("github.com", None, "fixture", "repository").unwrap();
     ClientRequest::DeviceOperation {

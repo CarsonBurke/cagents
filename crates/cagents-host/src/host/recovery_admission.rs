@@ -322,6 +322,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::AccountLogin { .. }
         | O::AccountProbe { .. }
         | O::AccountProbeAfterLogin { .. }
+        | O::AccountConversations { .. }
         | O::Discover { .. }
         | O::List { .. }
         | O::Read { .. }
