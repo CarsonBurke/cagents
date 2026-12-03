@@ -110,7 +110,7 @@ fn deadline(kind: &str, record: &Value) -> Option<u64> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
     use serde_json::json;

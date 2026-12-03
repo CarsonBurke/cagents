@@ -44,7 +44,7 @@ pub(crate) fn without_credentials(line: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
 

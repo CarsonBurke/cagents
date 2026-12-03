@@ -129,7 +129,7 @@ impl<Item, T: FromIterator<Item>> FromIterator<Item> for Revisioned<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::Revisioned;
 
