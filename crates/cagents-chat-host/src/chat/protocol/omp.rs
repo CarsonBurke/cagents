@@ -1,5 +1,6 @@
 use super::{Adapter, EmbeddedFrame, ProcessSpec, Step};
 use crate::agent_execution::CompactionOutcome;
+use crate::chat::activity::{ActivityStamp, ParentActivity};
 use crate::chat::{
     self, Answer, ChangeKind, Choice, Command, CommandAction, Event, Field, FileChange, Item,
     ItemContent, Launch, Model, Phase, PromptMode, Request, Role, ToolStatus,
@@ -142,13 +143,12 @@ struct Omp {
     /// changed sessions is not ready again until the new one loads, but it
     /// is running and is not ended for a reply that failed meanwhile.
     started: bool,
-    busy: bool,
+    activity: ParentActivity,
     turn_outcome: Option<crate::notifications::Kind>,
     turn_error: TurnError,
-    agent_turn_active: bool,
     expected_session: Option<String>,
     session_id: Option<String>,
-    state_request: Option<String>,
+    state_request: Option<StateRequest>,
     history_request: Option<String>,
     /// The failure that ended the latest exchange across history pages. A live
     /// turn invalidates the outer option so a late page cannot restore an older
@@ -182,6 +182,12 @@ struct Omp {
     configured_reasoning: Option<String>,
     active_model: Option<chat::ActiveModel>,
 }
+
+struct StateRequest {
+    id: String,
+    activity: ActivityStamp,
+}
+
 #[derive(Default)]
 struct TurnError {
     reply: Option<AssistantError>,
@@ -332,7 +338,10 @@ impl Omp {
         self.sequence = self.sequence.wrapping_add(1);
         let id = format!("cagents-{}", self.sequence);
         if kind == "get_state" {
-            self.state_request = Some(id.clone());
+            self.state_request = Some(StateRequest {
+                id: id.clone(),
+                activity: self.activity.stamp(),
+            });
             if let Some((probe, _)) = self
                 .execution
                 .as_mut()
@@ -349,6 +358,22 @@ impl Omp {
         }
         json!({"id":id,"type":kind})
     }
+
+    fn activity_status(&self) -> Event {
+        let busy = self.activity.is_busy();
+        let detail = if self.activity.is_compacting() {
+            "Compacting"
+        } else if busy {
+            "Working"
+        } else {
+            "Ready"
+        };
+        Event::Status {
+            busy,
+            detail: detail.into(),
+        }
+    }
+
     fn refresh(&mut self) -> Step {
         let mut step = Step::default();
         if !self.subscribed && self.subscription_request.is_none() {
@@ -844,7 +869,7 @@ impl Omp {
                 }));
             }
             "setStatus" => step.events.push(Event::Status {
-                busy: self.busy,
+                busy: self.activity.is_busy(),
                 detail: text(frame, "statusText").into(),
             }),
             "setWidget" => {
@@ -908,7 +933,7 @@ impl Adapter for Omp {
         run: crate::model::RunId,
         command: Command,
     ) -> Result<Step, String> {
-        if self.busy
+        if self.activity.is_busy()
             || self.execution.is_some()
             || !matches!(
                 &command,
@@ -968,7 +993,7 @@ impl Adapter for Omp {
         let mut step = Step::default();
         match command {
             Command::Prompt{text:message,attachments,mode} => {
-                if self.busy && mode == PromptMode::Send {
+                if self.activity.is_busy() && mode == PromptMode::Send {
                     return Err("OMP is busy; steer or queue instead of sending another prompt".into());
                 }
                 let kind=match mode {PromptMode::Send=>"prompt",PromptMode::Steer=>"steer",PromptMode::Queue=>"follow_up"};
@@ -1041,7 +1066,7 @@ impl Adapter for Omp {
             Command::RemoveQueued { .. } | Command::StartQueued { .. } | Command::SendQueuedNow => return Err("This OMP protocol does not support queue mutation".into()),
             Command::ListBranches => step.writes.push(self.request("get_branch_messages")),
             Command::Branch { id } => {
-                if self.busy { return Err("Branch requires an idle OMP conversation".into()); }
+                if self.activity.is_busy() { return Err("Branch requires an idle OMP conversation".into()); }
                 let mut request = self.request("branch");
                 request["entryId"] = id.ok_or("Choose the prompt to branch before")?.into();
                 step.writes.push(request);
@@ -1124,8 +1149,18 @@ impl Adapter for Omp {
                 // Replies may arrive after a local extension has switched sessions.
                 // Only the current state request and current page may mutate the view.
                 let command = text(&frame, "command");
+                let state_request = if command == "get_state" {
+                    let Some(request) = self
+                        .state_request
+                        .take_if(|request| frame["id"].as_str() == Some(request.id.as_str()))
+                    else {
+                        return Ok(step);
+                    };
+                    Some(request)
+                } else {
+                    None
+                };
                 let pending = match command {
-                    "get_state" => Some(&mut self.state_request),
                     "get_messages_page" => Some(&mut self.history_request),
                     "get_subagents" => Some(&mut self.children_request),
                     "set_subagent_subscription" => Some(&mut self.subscription_request),
@@ -1171,11 +1206,8 @@ impl Adapter for Omp {
                     });
                     // A refused prompt started no turn, so the conversation is
                     // idle again rather than waiting for one.
-                    if command == "prompt" && !self.busy {
-                        step.events.push(Event::Status {
-                            busy: false,
-                            detail: "Ready".into(),
-                        });
+                    if command == "prompt" && !self.activity.is_busy() {
+                        step.events.push(self.activity_status());
                     }
                     self.finish_execution(
                         text(&frame, "id"),
@@ -1198,6 +1230,10 @@ impl Adapter for Omp {
                         step.writes.push(self.request("get_state"));
                     }
                     "get_state" => {
+                        let Some(request) = state_request else {
+                            return Ok(step);
+                        };
+                        let mut requested_at = Some(request.activity);
                         let id = text(data, "sessionId");
                         if id.is_empty() {
                             return Err("OMP did not identify its conversation.".into());
@@ -1218,10 +1254,12 @@ impl Adapter for Omp {
                             .as_deref()
                             .is_some_and(|previous| previous != id)
                         {
+                            requested_at = self.activity.switch_conversation(request.activity);
                             self.ready = false;
                             self.history_request = None;
                             self.history_error = None;
                             self.history_opening = None;
+                            self.turn_outcome = None;
                             self.turn_error = TurnError::default();
                             self.requests.clear();
                             self.calls.clear();
@@ -1263,25 +1301,32 @@ impl Adapter for Omp {
                                     .collect(),
                             ));
                         }
-                        self.busy = data["isStreaming"].as_bool().unwrap_or(false)
-                            || data["isCompacting"].as_bool().unwrap_or(false);
-                        if !self.ready && !self.busy && self.history_request.is_none() {
+                        if let Some(requested_at) = requested_at {
+                            self.activity.observe_snapshot(
+                                requested_at,
+                                data["isStreaming"].as_bool(),
+                                data["isCompacting"].as_bool(),
+                            );
+                        }
+                        if self.activity.awaits_snapshot() {
+                            step.writes.push(self.request("get_state"));
+                        } else if !self.ready
+                            && !self.activity.is_busy()
+                            && self.history_request.is_none()
+                        {
                             step.writes.push(self.history_page(None));
                         }
                         step.events.push(Event::Session {
                             id: id.into(),
                             title: session_title(&data["sessionName"]),
                         });
-                        step.events.push(Event::Status {
-                            busy: self.busy,
-                            detail: if !self.ready {
-                                "Loading conversation"
-                            } else if self.busy {
-                                "Working"
-                            } else {
-                                "Ready"
+                        step.events.push(if self.ready {
+                            self.activity_status()
+                        } else {
+                            Event::Status {
+                                busy: self.activity.is_busy(),
+                                detail: "Loading conversation".into(),
                             }
-                            .into(),
                         });
                         step.events.push(Event::Capabilities(chat::Capabilities {
                             steer: true,
@@ -1453,7 +1498,7 @@ impl Adapter for Omp {
                                 step.events.push(Event::OpeningHistoryComplete);
                             }
                             let error = self.history_error.take().flatten();
-                            if !self.busy
+                            if !self.activity.is_busy()
                                 && let Some(message) = error
                             {
                                 step.events.push(Event::Error {
@@ -1464,10 +1509,7 @@ impl Adapter for Omp {
                             self.ready = true;
                             self.started = true;
                             step.events.push(Event::Ready(true));
-                            step.events.push(Event::Status {
-                                busy: self.busy,
-                                detail: if self.busy { "Working" } else { "Ready" }.into(),
-                            });
+                            step.events.push(self.activity_status());
                         }
                     }
                     "get_session_stats" => {
@@ -1630,60 +1672,48 @@ impl Adapter for Omp {
                         .push(Event::ActiveModel(self.active_model.clone()));
                 }
             }
-            "agent_start" | "auto_compaction_start" => {
-                if text(&frame, "type") == "agent_start" {
-                    step.events.push(Event::TurnStarted);
-                    if !self.agent_turn_active {
-                        step.events.push(Event::TurnStartConfirmed);
-                    }
-                    self.turn_outcome = None;
-                    self.turn_error = TurnError::default();
-                    self.history_error = None;
-                    self.agent_turn_active = true;
-                    if let Some(execution) = &mut self.execution {
-                        // An old idle reply cannot finish a run after a newer
-                        // autonomous/extension turn has begun.
-                        execution.completion_probe = None;
-                    }
-                    if let Some(execution) = self
-                        .execution
-                        .as_mut()
-                        .filter(|execution| !execution.settled)
-                    {
-                        execution.observing = true;
-                        execution.acknowledged_start = execution.accepted;
-                    }
+            "agent_start" => {
+                step.events.push(Event::TurnStarted);
+                if self.activity.start_turn() {
+                    step.events.push(Event::TurnStartConfirmed);
                 }
-                self.busy = true;
-                step.events.push(Event::Status {
-                    busy: true,
-                    detail: if text(&frame, "type") == "agent_start" {
-                        "Working"
-                    } else {
-                        "Compacting"
-                    }
-                    .into(),
-                });
+                self.turn_outcome = None;
+                self.turn_error = TurnError::default();
+                self.history_error = None;
+                if let Some(execution) = &mut self.execution {
+                    // An old idle reply cannot finish a run after a newer
+                    // autonomous/extension turn has begun.
+                    execution.completion_probe = None;
+                }
+                if let Some(execution) = self
+                    .execution
+                    .as_mut()
+                    .filter(|execution| !execution.settled)
+                {
+                    execution.observing = true;
+                    execution.acknowledged_start = execution.accepted;
+                }
+                step.events.push(self.activity_status());
+            }
+            "auto_compaction_start" => {
+                self.activity.set_compacting(true);
+                step.events.push(self.activity_status());
+            }
+            "auto_compaction_end" => {
+                self.activity.set_compacting(false);
+                step = self.refresh();
+                step.events.push(self.activity_status());
             }
             "agent_end" if agent_continues(&frame) => {
                 // OMP can yield for maintenance or asynchronous delivery and
                 // resume the same run. Older runtimes omit this field, so only
                 // an explicit false excludes the terminal boundary below.
-                self.busy = true;
-                step.events.push(Event::Status {
-                    busy: true,
-                    detail: "Working".into(),
-                });
+                self.activity.continue_turn();
+                step.events.push(self.activity_status());
             }
-            "agent_end" | "auto_compaction_end" => {
-                let finished = text(&frame, "type") == "agent_end" && self.agent_turn_active;
-                let outcome = if finished {
-                    self.agent_turn_active = false;
-                    self.turn_outcome.take()
-                } else {
-                    None
-                };
-                self.busy = false;
+            "agent_end" => {
+                let finished = self.activity.end_turn();
+                let outcome = finished.then(|| self.turn_outcome.take()).flatten();
                 step = self.refresh();
                 // A failed assistant reply may be retried within the turn.
                 // Show its reason only once the final outcome is known.
@@ -1740,12 +1770,9 @@ impl Adapter for Omp {
                     && let Some(outcome) = execution.completion_outcome
                     && let Some(probe) = &self.state_request
                 {
-                    execution.completion_probe = Some((probe.clone(), outcome));
+                    execution.completion_probe = Some((probe.id.clone(), outcome));
                 }
-                step.events.push(Event::Status {
-                    busy: false,
-                    detail: "Ready".into(),
-                });
+                step.events.push(self.activity_status());
             }
             "extension_ui_request" => return self.extension(&frame),
             "available_commands_update" => step.events.extend(commands(&frame)),
@@ -2573,7 +2600,7 @@ mod tests {
             .unwrap();
         assert_eq!(timing.writes[0]["type"], "set_interrupt_mode");
         assert_eq!(timing.writes[0]["mode"], "wait");
-        adapter.busy = true;
+        adapter.activity.start_turn();
         let prompt = |mode| Command::Prompt {
             text: "next".into(),
             attachments: Vec::new(),
@@ -2591,7 +2618,7 @@ mod tests {
                 })
                 .is_err()
         );
-        adapter.busy = false;
+        adapter.activity.end_turn();
         let branch = adapter
             .command(Command::Branch {
                 id: Some("entry-exact".into()),
@@ -2630,9 +2657,9 @@ mod tests {
     fn a_background_job_is_neither_stopped_by_abort_nor_stoppable_alone() {
         let mut adapter = Omp {
             ready: true,
-            busy: true,
             ..Default::default()
         };
+        adapter.activity.start_turn();
         let interrupt = adapter.command(Command::Interrupt).unwrap();
         assert_eq!(interrupt.writes[0]["type"], "abort");
         let started = adapter.receive(json!({"type":"subagent_lifecycle","payload":{"id":"child","status":"started","detached":true,"progress":{"id":"child","status":"running"}}})).unwrap();
@@ -2710,10 +2737,10 @@ mod tests {
         const PACKET: usize = 256;
         let mut adapter = Omp {
             ready: true,
-            busy: true,
             chunks: chunks::Reader::with_limits(2048, PACKET, 512),
             ..Default::default()
         };
+        adapter.activity.start_turn();
         let metadata = adapter.receive(json!({"type":"subagent_lifecycle","payload":{"progress":{"id":"child","status":"running"},"task":"review"}})).unwrap();
         let request_id = metadata.writes[0]["id"].as_str().unwrap();
         let data = json!({"messages": [
@@ -4115,6 +4142,174 @@ mod tests {
     }
 
     #[test]
+    fn ending_auto_compaction_keeps_a_continuing_turn_busy() {
+        let mut adapter = Omp {
+            ready: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        let prompt = || Command::Prompt {
+            text: "Another prompt".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        };
+
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":false,"yielded":false}))
+            .unwrap();
+        adapter
+            .receive(json!({"type":"auto_compaction_start","reason":"overflow"}))
+            .unwrap();
+        let compacted = adapter
+            .receive(json!({"type":"auto_compaction_end","aborted":false,"willRetry":true}))
+            .unwrap();
+        assert!(compacted.events.contains(&Event::Status {
+            busy: true,
+            detail: "Working".into(),
+        }));
+        assert!(adapter.command(prompt()).is_err());
+        assert!(
+            !compacted
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+        );
+        let request = compacted
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap();
+        // The provider may have no active stream until it starts the retry.
+        let snapshot = adapter.receive(state_reply(request, "session")).unwrap();
+        assert!(snapshot.events.contains(&Event::Status {
+            busy: true,
+            detail: "Working".into(),
+        }));
+        assert!(adapter.command(prompt()).is_err());
+
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+        let finished = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true,"yielded":true}))
+            .unwrap();
+        assert!(finished.events.contains(&Event::TurnSettled));
+        assert!(finished.events.contains(&Event::Status {
+            busy: false,
+            detail: "Ready".into(),
+        }));
+        assert!(adapter.command(prompt()).is_ok());
+    }
+
+    #[test]
+    fn an_idle_compaction_returns_to_ready_without_settling_a_turn() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Omp::default()
+        };
+
+        let compacting = adapter
+            .receive(json!({"type":"auto_compaction_start","reason":"idle"}))
+            .unwrap();
+        assert!(compacting.events.contains(&Event::Status {
+            busy: true,
+            detail: "Compacting".into(),
+        }));
+        let compacted = adapter
+            .receive(json!({"type":"auto_compaction_end","aborted":false,"willRetry":false}))
+            .unwrap();
+        assert!(compacted.events.contains(&Event::Status {
+            busy: false,
+            detail: "Ready".into(),
+        }));
+        assert!(
+            !compacted
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+        );
+    }
+
+    #[test]
+    fn a_state_reply_from_before_a_turn_keeps_its_activity_and_updates_metadata() {
+        let mut adapter = Omp {
+            ready: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        let request = adapter.request("get_state");
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+
+        let mut reply = state_reply(&request, "session");
+        reply["data"]["sessionName"] = "Updated session name".into();
+        reply["data"]["interruptMode"] = "wait".into();
+        let step = adapter.receive(reply).unwrap();
+
+        assert!(step.events.contains(&Event::Status {
+            busy: true,
+            detail: "Working".into(),
+        }));
+        assert!(step.events.contains(&Event::Session {
+            id: "session".into(),
+            title: Some("Updated session name".into()),
+        }));
+        assert!(step.events.contains(&Event::InterruptMode("wait".into())));
+    }
+
+    #[test]
+    fn switching_sessions_rechecks_unscoped_activity_before_loading_history() {
+        for turn_in_new_session in [false, true] {
+            let mut adapter = Omp {
+                ready: true,
+                session_id: Some("old".into()),
+                ..Omp::default()
+            };
+            let request = adapter.request("get_state");
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+
+            let switched = adapter.receive(state_reply(&request, "new")).unwrap();
+            assert_eq!(adapter.session_id.as_deref(), Some("new"));
+            assert!(switched.events.contains(&Event::Ready(false)));
+            assert!(switched.events.contains(&Event::Status {
+                busy: true,
+                detail: "Loading conversation".into(),
+            }));
+            assert_eq!(switched.writes.len(), 1);
+            assert_eq!(switched.writes[0]["type"], "get_state");
+            assert_ne!(switched.writes[0]["id"], request["id"]);
+
+            if turn_in_new_session {
+                // The start arrived after the new session was confirmed.
+                let started = adapter.receive(json!({"type":"agent_start"})).unwrap();
+                assert!(started.events.contains(&Event::TurnStartConfirmed));
+            }
+            let mut loaded = adapter
+                .receive(state_reply(&switched.writes[0], "new"))
+                .unwrap();
+            if turn_in_new_session {
+                assert!(loaded.writes.is_empty());
+                assert!(adapter.activity.is_busy());
+                let ended = adapter
+                    .receive(json!({"type":"agent_end","isTerminal":true}))
+                    .unwrap();
+                assert!(ended.events.contains(&Event::TurnSettled));
+                let request = ended
+                    .writes
+                    .iter()
+                    .find(|frame| frame["type"] == "get_state")
+                    .unwrap();
+                loaded = adapter.receive(state_reply(request, "new")).unwrap();
+            }
+            assert_eq!(loaded.writes.len(), 1);
+            assert_eq!(loaded.writes[0]["type"], "get_messages_page");
+            assert!(!adapter.activity.is_busy());
+            let history = adapter
+                .receive(page_reply(&loaded.writes[0], "New history", None))
+                .unwrap();
+            assert!(history.events.contains(&Event::Ready(true)));
+        }
+    }
+
+    #[test]
     fn intermediate_agent_end_does_not_announce_or_settle_the_run() {
         let mut adapter = Omp::default();
         adapter.receive(json!({"type":"agent_start"})).unwrap();
@@ -4128,7 +4323,7 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::TurnFinished { .. } | Event::TurnSettled))
         );
-        assert!(adapter.busy);
+        assert!(adapter.activity.is_busy());
         let terminal = adapter
             .receive(json!({"type":"agent_end","isTerminal":true}))
             .unwrap();
@@ -4804,12 +4999,12 @@ mod tests {
         for started in [false, true] {
             let mut adapter = Omp {
                 started,
-                state_request: Some("state".into()),
                 ..Default::default()
             };
             assert_eq!(adapter.initialization_pending(), !started);
+            let state = adapter.request("get_state");
             let failure = adapter
-                .receive(json!({"type":"response","id":"state","command":"get_state","success":false,"error":"No session"}))
+                .receive(json!({"type":"response","id":state["id"],"command":"get_state","success":false,"error":"No session"}))
                 .unwrap();
             assert!(
                 matches!(&failure.events[0], Event::Error { message, fatal } if message == "No session" && *fatal != started),
