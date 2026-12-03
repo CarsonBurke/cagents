@@ -167,6 +167,10 @@ pub trait LaunchCleanup: Send + Sync {
     fn startup_ended_uninstalled(&self) -> bool {
         false
     }
+
+    fn startup_reaped(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -353,6 +357,17 @@ impl ExecutionContext {
             .owner
             .as_ref()
             .is_some_and(|owner| owner.startup_ended_uninstalled())
+    }
+
+    /// The original Child.wait finished. This proves process reaping only;
+    /// callers still need the exact semantic retirement or private outcome.
+    pub fn startup_reaped(&self) -> bool {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.startup_reaped())
     }
 
     pub fn remember_startup_census(

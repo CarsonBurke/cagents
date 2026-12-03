@@ -495,6 +495,7 @@ struct StartupProgress {
     outcome: chat::protocol::LaunchOutcome,
     ordinary_exit: bool,
     exit: Option<HelperExit>,
+    reaped: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1434,11 +1435,14 @@ impl RemoteActor {
                         let waited = status.as_ref().copied().map_err(ToString::to_string);
                         let _ = observed.try_send(startup_observation::Event::Reaped(waited));
                     }
-                    if let Some(exit) = status.ok().and_then(HelperExit::from_status) {
+                    if let Ok(status) = status {
                         let mut progress =
                             watcher.progress.lock().unwrap_or_else(|p| p.into_inner());
-                        progress.exit = Some(exit);
-                        progress.outcome = chat::protocol::LaunchOutcome::TeardownProved;
+                        progress.reaped = true;
+                        progress.exit = HelperExit::from_status(status);
+                        if progress.exit.is_some() {
+                            progress.outcome = chat::protocol::LaunchOutcome::TeardownProved;
+                        }
                         drop(progress);
                         crate::daemon::wake();
                     }
@@ -3317,6 +3321,22 @@ impl chat::protocol::LaunchCleanup for RemoteActor {
     fn startup_ended_uninstalled(&self) -> bool {
         has_frame_capability(&self.0.identity.record, STARTUP_EXIT_CAPABILITY)
             && self.original_startup_exit() == Some(HelperExit::PrivateStartup)
+    }
+
+    fn startup_reaped(&self) -> bool {
+        self.0
+            .startup
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|startup| {
+                startup
+                    .owner
+                    .progress
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .reaped
+            })
     }
 
     fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {

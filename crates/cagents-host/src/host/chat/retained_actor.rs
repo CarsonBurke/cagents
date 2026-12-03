@@ -230,7 +230,12 @@ fn settle_startup_for_exit(
         )?;
         *phase = ExitStartup::Retired;
     }
-    if !startup.context.settle_cancelled_startup(false) {
+    let settled = if matches!(phase, ExitStartup::Retired) {
+        startup.context.startup_reaped()
+    } else {
+        startup.context.settle_cancelled_startup(false)
+    };
+    if !settled {
         return Ok(false);
     }
     if let Some((agent, source)) = &managed {
@@ -292,7 +297,7 @@ fn installed_source_for_exit(
         }
         Ok(observation) if &observation.identity == identity && !committed => return Ok(None),
         Ok(_) => return Err("Native shutdown cleanup lost its original retained actor".into()),
-        Err(_) if !committed => {
+        Err(_) if !committed && !startup.context.startup_reaped() => {
             // A still-private helper can leave on EOF while we inspect it.
             return Ok(None);
         }

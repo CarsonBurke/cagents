@@ -2699,6 +2699,12 @@ fn a_failed_fresh_installation_retains_the_exact_reaper_and_allows_cancellation(
         let proved = committed && !superseded;
         assert_eq!(result.is_ok(), proved, "{result:?}");
         assert_eq!(actor.state().installed, proved);
+        owner.progress.lock().unwrap().reaped = true;
+        assert!(chat::protocol::LaunchCleanup::startup_reaped(&actor));
+        assert_eq!(
+            chat::protocol::LaunchCleanup::startup_cleanup_proof(&actor),
+            Some(chat::protocol::LaunchOutcome::Uncertain),
+        );
         owner.progress.lock().unwrap().outcome = chat::protocol::LaunchOutcome::TeardownProved;
         assert_eq!(
             chat::protocol::LaunchCleanup::startup_cleanup_proof(&actor),
