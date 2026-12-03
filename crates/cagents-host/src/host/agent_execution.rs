@@ -203,7 +203,7 @@ pub(super) fn selected_account(spec: &Spec) -> Result<Account, String> {
                 .as_millis()
                 .min(u64::MAX as u128) as u64;
             let entries = crate::account::cache::Cache::installation()
-                .map(|cache| cache.load(now))
+                .map(|cache| cache.load_for_routing(now))
                 .unwrap_or_default();
             Ok(crate::account::routing::select_cached(
                 &accounts,
@@ -211,6 +211,7 @@ pub(super) fn selected_account(spec: &Spec) -> Result<Account, String> {
                 preferred,
                 &entries,
                 now,
+                spec.model.as_deref(),
             ))
         }
     }

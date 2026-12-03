@@ -82,6 +82,26 @@ impl Entry {
     }
 }
 
+/// Usage plus the models that account offered alongside complete quota.
+pub struct RoutingEntry {
+    pub(super) entry: Entry,
+    pub(super) antigravity_models: Option<BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CompleteAntigravityQuota {
+    observed_at: u64,
+    models: BTreeSet<String>,
+}
+
+fn model_ids(catalog: &CatalogObservation) -> BTreeSet<String> {
+    catalog
+        .models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect()
+}
+
 /// The models a provider last listed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Catalog {
@@ -256,6 +276,14 @@ fn reasoning_stamp(
 struct Document {
     version: u32,
     entries: BTreeMap<String, Entry>,
+    /// Evidence from complete Antigravity reports and their own sessions.
+    /// Earlier caches have usage figures but no evidence of completeness.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "readable_complete_antigravity_quota"
+    )]
+    complete_antigravity_quota: BTreeMap<String, CompleteAntigravityQuota>,
     /// Added after the first version, which the version does not count: a
     /// build that predates it reads the rest, and drops it when it writes.
     #[serde(default, deserialize_with = "readable_catalogs")]
@@ -358,6 +386,7 @@ impl Document {
                 self.inputs.remove(key);
             }
         }
+        self.complete_antigravity_quota.remove(key);
         self.entries.insert(key.to_owned(), entry);
         true
     }
@@ -456,13 +485,29 @@ fn readable_plan_profiles<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
+fn readable_complete_antigravity_quota<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, CompleteAntigravityQuota>, D::Error> {
+    let serde_json::Value::Object(records) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(records
+        .into_iter()
+        .filter_map(|(key, value)| {
+            CompleteAntigravityQuota::deserialize(value)
+                .ok()
+                .map(|record| (key, record))
+        })
+        .collect())
+}
+
 fn readable_plan_epochs<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, u64>, D::Error> {
-    let serde_json::Value::Object(epochs) = serde_json::Value::deserialize(deserializer)? else {
+    let serde_json::Value::Object(stamps) = serde_json::Value::deserialize(deserializer)? else {
         return Ok(BTreeMap::new());
     };
-    Ok(epochs
+    Ok(stamps
         .into_iter()
         .filter_map(|(key, value)| value.as_u64().map(|value| (key, value)))
         .collect())
@@ -550,17 +595,40 @@ impl Cache {
     /// stamped in the future is left out: the cache only ever saves a probe,
     /// so losing it costs one.
     pub fn load(&self, now: u64) -> BTreeMap<String, Entry> {
-        read_document(&self.path())
-            .map(|document| {
-                document
-                    .entries
-                    .into_iter()
-                    .filter(|(_, entry)| {
-                        entry.snapshot.observed_at <= now.saturating_add(CLOCK_SLACK)
-                    })
-                    .collect()
+        self.current_document(now).entries
+    }
+
+    /// Reads usage and completeness from the same atomic cache snapshot.
+    pub fn load_for_routing(&self, now: u64) -> BTreeMap<String, RoutingEntry> {
+        let Document {
+            entries,
+            mut complete_antigravity_quota,
+            ..
+        } = self.current_document(now);
+        entries
+            .into_iter()
+            .map(|(key, entry)| {
+                let antigravity_models = complete_antigravity_quota
+                    .remove(&key)
+                    .filter(|quota| quota.observed_at == entry.snapshot.observed_at)
+                    .map(|quota| quota.models);
+                (
+                    key,
+                    RoutingEntry {
+                        entry,
+                        antigravity_models,
+                    },
+                )
             })
-            .unwrap_or_default()
+            .collect()
+    }
+
+    fn current_document(&self, now: u64) -> Document {
+        let mut document = read_document(&self.path()).unwrap_or_default();
+        document
+            .entries
+            .retain(|_, entry| entry.snapshot.observed_at <= now.saturating_add(CLOCK_SLACK));
+        document
     }
 
     /// Remembers `entry` for `key`, unless another writer already stored a
@@ -593,18 +661,41 @@ impl Cache {
         fingerprint: Option<String>,
         provider: Provider,
         catalog: Option<CatalogObservation>,
+        antigravity_quota_complete: bool,
     ) {
+        let observed_at = entry.snapshot.observed_at;
+        let quota = (provider == Provider::Antigravity && antigravity_quota_complete).then(|| {
+            CompleteAntigravityQuota {
+                observed_at,
+                models: catalog.as_ref().map(model_ids).unwrap_or_default(),
+            }
+        });
+        let record_entry = |document: &mut Document, entry: Entry, fingerprint, now| {
+            let changed = document.record_entry(key, entry, fingerprint, now);
+            if changed
+                && let Some(quota) = &quota
+                && document
+                    .entries
+                    .get(key)
+                    .is_some_and(|entry| entry.snapshot.observed_at == observed_at)
+            {
+                document
+                    .complete_antigravity_quota
+                    .insert(key.to_owned(), quota.clone());
+            }
+            changed
+        };
         let Some(catalog) = catalog else {
-            let _ = self.store_observed(key, entry, fingerprint);
+            let _ = self.publish(|document, now| record_entry(document, entry, fingerprint, now));
             return;
         };
         let result = self.publish(|document, now| {
-            let entry_changed = document.record_entry(key, entry.clone(), fingerprint.clone(), now);
+            let entry_changed = record_entry(document, entry.clone(), fingerprint.clone(), now);
             let catalog_changed = document.record_catalog(provider, catalog.clone(), now);
             entry_changed || catalog_changed
         });
         if result.is_err() {
-            let _ = self.store_observed(key, entry, fingerprint);
+            let _ = self.publish(|document, now| record_entry(document, entry, fingerprint, now));
             let _ = self.store_catalog(provider, catalog);
         }
     }
@@ -644,6 +735,15 @@ impl Cache {
                 }
             }
             if let Some(catalog) = catalog.clone() {
+                let quota_at = entry.snapshot.observed_at;
+                if let Some(quota) = document.complete_antigravity_quota.get_mut(key)
+                    && quota.observed_at == quota_at
+                    && catalog.observed_at >= quota_at
+                {
+                    let models = model_ids(&catalog);
+                    changed |= quota.models != models;
+                    quota.models = models;
+                }
                 changed |= document.record_catalog(Provider::Antigravity, catalog, now);
             }
             changed
@@ -927,6 +1027,9 @@ impl Cache {
             .settled
             .retain(|key, _| keep.contains(key) || entries.contains_key(key));
         document.inputs.retain(|key, _| entries.contains_key(key));
+        document
+            .complete_antigravity_quota
+            .retain(|key, _| entries.contains_key(key));
         document.plan_profiles.retain(|key, profile| {
             keep.contains(key)
                 || profile.observed_at <= now.saturating_add(CLOCK_SLACK)
@@ -1712,6 +1815,7 @@ mod tests {
             fingerprint,
             Provider::Codex,
             Some(models.into()),
+            false,
         );
 
         assert_eq!(
@@ -1737,6 +1841,7 @@ mod tests {
             Some("current".into()),
             Provider::Codex,
             Some(known.into()),
+            false,
         );
         cache.store_probe(
             key,
@@ -1744,6 +1849,7 @@ mod tests {
             Some("older".into()),
             Provider::Codex,
             Some(catalog(40, "model").into()),
+            false,
         );
 
         assert_eq!(cache.unchanged(key, "current", 100, 100), Some(usage));
@@ -1758,6 +1864,7 @@ mod tests {
             Some("newer".into()),
             Provider::Codex,
             Some(catalog(20, "older model").into()),
+            false,
         );
         assert_eq!(cache.unchanged(key, "newer", 100, 100), Some(usage));
         assert_eq!(cache.catalogs(100)[&Provider::Codex], models);
@@ -1778,6 +1885,7 @@ mod tests {
             None,
             Provider::Codex,
             Some(models.into()),
+            false,
         );
         assert_eq!(cache.load(100)[key], usage);
         assert!(cache.catalogs(100).is_empty());
@@ -1789,6 +1897,7 @@ mod tests {
             None,
             Provider::Codex,
             Some(models.clone().into()),
+            false,
         );
         assert_eq!(cache.load(100)[key], usage);
         assert_eq!(cache.catalogs(100)[&Provider::Codex], models);

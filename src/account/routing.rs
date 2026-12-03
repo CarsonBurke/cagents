@@ -64,12 +64,32 @@ pub fn select_cached(
     registry: &super::registry::Registry,
     homes: Option<&super::home::Homes>,
     preferred: super::Account,
-    entries: &std::collections::BTreeMap<String, super::cache::Entry>,
+    entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
     now: u64,
+    model: Option<&str>,
 ) -> super::Account {
+    let pool = match (preferred.provider, model) {
+        (crate::agent::Provider::Antigravity, Some(model)) => {
+            let Some(pool) = AntigravityPool::for_model(model) else {
+                return preferred;
+            };
+            Some((pool, model))
+        }
+        _ => None,
+    };
     let entry = |account: &super::Account| account.cache_key().and_then(|key| entries.get(&key));
-    if !entry(&preferred).is_some_and(|entry| needs_alternate_for(&preferred, &entry.snapshot, now))
-    {
+    if !entry(&preferred).is_some_and(|reading| {
+        let snapshot = &reading.entry.snapshot;
+        if let Some((pool, _)) = pool {
+            // An account-wide Limited status only summarizes the pools the
+            // probe could read. The requested pool needs its own evidence.
+            (snapshot.status != UsageStatus::Limited
+                && needs_alternate_for(&preferred, snapshot, now))
+                || pool.remaining(reading, now) == Some(0.0)
+        } else {
+            needs_alternate_for(&preferred, snapshot, now)
+        }
+    }) {
         return preferred;
     }
     registry
@@ -78,43 +98,139 @@ pub fn select_cached(
         .filter(|candidate| {
             candidate.provider == preferred.provider && candidate.id() != preferred.id()
         })
-        .filter(|candidate| {
-            entry(candidate).is_some_and(|entry| {
-                available(&entry.snapshot, now)
-                    && candidate
-                        .registry_key()
-                        .and_then(|key| registry.find(key))
-                        .is_none_or(|registered| {
-                            entry
-                                .identity
-                                .as_ref()
-                                .is_some_and(|identity| !registered.conflicts_with(identity))
-                        })
-            })
+        .filter_map(|candidate| {
+            let reading = entry(&candidate)?;
+            let snapshot = &reading.entry.snapshot;
+            let allowance = match pool {
+                Some((pool, model))
+                    if matches!(snapshot.status, UsageStatus::Ok | UsageStatus::Warning)
+                        && snapshot.ordinary_usage_allowed != Some(false)
+                        && reading
+                            .antigravity_models
+                            .as_ref()
+                            .is_some_and(|models| models.contains(model)) =>
+                {
+                    pool.remaining(reading, now).filter(|left| *left > 0.0)
+                }
+                Some(_) => None,
+                None => available(snapshot, now).then(|| {
+                    snapshot
+                        .binding_window()
+                        .map_or(1.0, super::UsageWindow::left)
+                }),
+            }?;
+            candidate
+                .registry_key()
+                .and_then(|key| registry.find(key))
+                .is_none_or(|registered| {
+                    reading
+                        .entry
+                        .identity
+                        .as_ref()
+                        .is_some_and(|identity| !registered.conflicts_with(identity))
+                })
+                .then_some((candidate, allowance))
         })
-        .max_by(|left, right| {
-            let allowance = |account: &super::Account| {
-                entry(account)
-                    .and_then(|entry| entry.snapshot.binding_window())
-                    .map_or(1.0, super::UsageWindow::left)
-            };
-            allowance(left)
-                .total_cmp(&allowance(right))
+        .max_by(|(left, left_allowance), (right, right_allowance)| {
+            left_allowance
+                .total_cmp(right_allowance)
                 .then_with(|| right.id().cmp(&left.id()))
         })
+        .map(|(account, _)| account)
         .unwrap_or(preferred)
 }
 
+#[cfg(any(feature = "ui", feature = "host"))]
+#[derive(Clone, Copy)]
+enum AntigravityPool {
+    Gemini,
+    ClaudeAndGpt,
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
+impl AntigravityPool {
+    fn for_model(model: &str) -> Option<Self> {
+        if model.starts_with("gemini-") {
+            Some(Self::Gemini)
+        } else if model.starts_with("claude-") || model.starts_with("gpt-oss-") {
+            Some(Self::ClaudeAndGpt)
+        } else {
+            None
+        }
+    }
+
+    fn remaining(self, reading: &super::cache::RoutingEntry, now: u64) -> Option<f32> {
+        let snapshot = &reading.entry.snapshot;
+        if reading.antigravity_models.is_none() || !report_is_current(snapshot, now) {
+            return None;
+        }
+        // The provider's bucket IDs identify the group. All windows in
+        // that group apply, including periods added by the provider.
+        let mut groups =
+            snapshot
+                .windows
+                .iter()
+                .filter_map(Self::bucket)
+                .filter_map(|(group, id)| {
+                    matches!(
+                        (self, id),
+                        (Self::Gemini, "gemini-5h" | "gemini-weekly")
+                            | (Self::ClaudeAndGpt, "3p-5h" | "3p-weekly")
+                    )
+                    .then_some(group)
+                });
+        let group = groups.next()?;
+        if groups.any(|other| other != group) {
+            return None;
+        }
+        let mut remaining: f32 = 1.0;
+        let mut complete = true;
+        for window in snapshot
+            .windows
+            .iter()
+            .filter(|window| Self::bucket(window).is_some_and(|(name, _)| name == group))
+        {
+            if window_has_reset(snapshot, now, window) || !(0.0..=1.0).contains(&window.used) {
+                complete = false;
+                continue;
+            }
+            // A still-current zero blocks the pool even when another
+            // window has reset. To offer an alternate, all must be current.
+            if window.left() == 0.0 {
+                return Some(0.0);
+            }
+            remaining = remaining.min(window.left());
+        }
+        complete.then_some(remaining)
+    }
+
+    fn bucket(window: &super::UsageWindow) -> Option<(&str, &str)> {
+        if window.kind != WindowKind::Scoped {
+            return None;
+        }
+        window.key.strip_prefix("agy:")?.rsplit_once(':')
+    }
+}
+
 fn fresh(snapshot: &UsageSnapshot, now: u64) -> bool {
+    report_is_current(snapshot, now)
+        && !snapshot
+            .windows
+            .iter()
+            .any(|window| window_has_reset(snapshot, now, window))
+}
+
+fn report_is_current(snapshot: &UsageSnapshot, now: u64) -> bool {
     snapshot.observed_at <= now.saturating_add(schedule::CLOCK_SLACK)
         && now.saturating_sub(snapshot.observed_at) <= schedule::DISPLAY_STALE_AFTER
-        && !snapshot.windows.iter().any(|window| {
-            window
-                .resets_at
-                .and_then(|reset| u64::try_from(reset).ok())
-                .map(|reset| reset.saturating_mul(1_000))
-                .is_some_and(|reset| reset > snapshot.observed_at && reset <= now)
-        })
+}
+
+fn window_has_reset(snapshot: &UsageSnapshot, now: u64, window: &super::UsageWindow) -> bool {
+    window
+        .resets_at
+        .and_then(|reset| u64::try_from(reset).ok())
+        .map(|reset| reset.saturating_mul(1_000))
+        .is_some_and(|reset| reset > snapshot.observed_at && reset <= now)
 }
 
 #[cfg(test)]
@@ -334,7 +450,14 @@ mod tests {
                 let restored = &entries[&alternate.cache_key().unwrap()].snapshot;
                 assert_eq!(restored, &snapshot);
                 assert_eq!(available(restored, now), expected);
-                let selected = select_cached(&registry, None, preferred.clone(), &entries, now);
+                let selected = select_cached(
+                    &registry,
+                    None,
+                    preferred.clone(),
+                    &cache.load_for_routing(now),
+                    now,
+                    None,
+                );
                 assert_eq!(
                     selected,
                     if expected {
@@ -350,6 +473,155 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn antigravity_routes_explicit_models_using_complete_current_pool_reports() {
+        use crate::{
+            account::{Account, AccountHome, Identity, cache, registry},
+            agent::Provider,
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let preferred_home = fixture.path().join("preferred");
+        let alternate_home = fixture.path().join("alternate");
+        std::fs::create_dir(&preferred_home).unwrap();
+        std::fs::create_dir(&alternate_home).unwrap();
+        let provider = Provider::Antigravity;
+        let observed_at = 2_000_000;
+        let now = observed_at + 2_000;
+        let preferred = Account {
+            provider,
+            home: AccountHome::SystemAt {
+                path: preferred_home,
+            },
+        };
+        let key = uuid::Uuid::from_u128(4031);
+        let mut registry = registry::Registry::default();
+        registry
+            .register(
+                registry::Registered {
+                    key,
+                    provider,
+                    linked_home: Some(alternate_home.clone()),
+                    label: None,
+                    email: None,
+                    organization: None,
+                    added_at: now,
+                },
+                &[],
+            )
+            .unwrap();
+        let alternate = Account::linked(provider, key, alternate_home);
+        let cache = cache::Cache::at(fixture.path().join("cache"));
+        let window = |group: &str, id: &str, used, resets_at| UsageWindow {
+            key: format!("agy:{group}:{id}"),
+            kind: WindowKind::Scoped,
+            label: "Fixture window".into(),
+            used,
+            resets_at,
+            span_secs: None,
+            binding: false,
+        };
+        let reading = |windows| cache::Entry {
+            identity: Some(Identity::default()),
+            snapshot: UsageSnapshot {
+                windows,
+                ordinary_usage_allowed: Some(true),
+                ..UsageSnapshot::state(UsageStatus::Ok, "", observed_at)
+            },
+            inventory_observed_at: Some(observed_at),
+        };
+        let publish = |account: &Account, entry: cache::Entry, complete, models: &[&str]| {
+            let catalog = cache::Catalog {
+                models: models
+                    .iter()
+                    .map(|&model| crate::chat::Model {
+                        id: model.into(),
+                        label: model.into(),
+                        reasoning: vec![],
+                    })
+                    .collect(),
+                observed_at: entry.snapshot.observed_at,
+                default_model: None,
+                reasoning_defaults: Default::default(),
+            };
+            cache.store_probe(
+                &account.cache_key().unwrap(),
+                entry,
+                None,
+                provider,
+                Some(catalog.into()),
+                complete,
+            );
+        };
+        let known = ["claude-sonnet", "gpt-oss-120b-medium", "gemini-flash"];
+        let choose = |model| {
+            select_cached(
+                &registry,
+                None,
+                preferred.clone(),
+                &cache.load_for_routing(now),
+                now,
+                model,
+            )
+        };
+        publish(
+            &preferred,
+            reading(vec![
+                window("group-1", "gemini-weekly", 0.5, None),
+                window("group-2", "3p-5h", 1.0, Some(2_001)),
+                window("group-2", "3p-weekly", 1.0, None),
+            ]),
+            true,
+            &known,
+        );
+        let alternative = reading(vec![
+            window("group-1", "gemini-5h", 0.2, Some(2_001)),
+            window("group-2", "3p-weekly", 0.3, None),
+        ]);
+
+        // An old observation without completeness cannot authorize an account.
+        cache
+            .store(&alternate.cache_key().unwrap(), alternative.clone())
+            .unwrap();
+        assert_eq!(choose(Some("claude-sonnet")), preferred);
+        publish(&alternate, alternative.clone(), true, &["gemini-flash"]);
+        assert_eq!(
+            choose(Some("claude-sonnet")),
+            preferred,
+            "quota alone cannot authorize a model missing from that account's list"
+        );
+        publish(&alternate, alternative.clone(), true, &known);
+        // The preferred weekly limit still binds after its five-hour reset.
+        // The alternate's unrelated Gemini reset does not block Claude.
+        assert_eq!(choose(Some("claude-sonnet")), alternate);
+        assert_eq!(choose(Some("gpt-oss-120b-medium")), alternate);
+        assert_eq!(choose(Some("gemini-flash")), preferred);
+        assert_eq!(choose(Some("unknown-model")), preferred);
+
+        let mut newer_incomplete = alternative.clone();
+        newer_incomplete.snapshot.observed_at += 1;
+        publish(&alternate, newer_incomplete, false, &known);
+        publish(&alternate, alternative.clone(), true, &known);
+        assert_eq!(
+            choose(Some("claude-sonnet")),
+            preferred,
+            "an old complete probe cannot attest to newer figures"
+        );
+
+        let mut monthly = alternative;
+        monthly.snapshot.observed_at += 1;
+        monthly
+            .snapshot
+            .windows
+            .push(window("group-2", "monthly", 1.0, None));
+        publish(&alternate, monthly, true, &known);
+        assert_eq!(
+            choose(Some("claude-sonnet")),
+            preferred,
+            "a new period within the same pool can bind it"
+        );
     }
 
     #[cfg(any(feature = "ui", feature = "host"))]

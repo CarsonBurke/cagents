@@ -271,6 +271,9 @@ async fn run_reading(
         }
     };
     let quota_error = result.as_ref().ok().and_then(|probed| probed.quota_error);
+    let antigravity_quota_complete = result
+        .as_ref()
+        .is_ok_and(|probed| probed.antigravity_quota_complete);
     let mut outcome = completed_probe(result);
     if let (
         Outcome::Answered {
@@ -343,7 +346,14 @@ async fn run_reading(
                 )
             });
             if retained_error.is_none() {
-                cache.store_probe(&key, entry, fingerprint, provider, catalog);
+                cache.store_probe(
+                    &key,
+                    entry,
+                    fingerprint,
+                    provider,
+                    catalog,
+                    antigravity_quota_complete,
+                );
             }
             drop(lock);
             retained_error
@@ -482,6 +492,7 @@ struct Probed {
     /// A model response has its own observation, independent of quota.
     catalog: Option<CatalogObservation>,
     quota_error: Option<antigravity_usage::ReadError>,
+    antigravity_quota_complete: bool,
 }
 
 impl Probed {
@@ -497,6 +508,7 @@ impl Probed {
             plan_metadata: Default::default(),
             catalog,
             quota_error: None,
+            antigravity_quota_complete: false,
         }
     }
 
@@ -1865,6 +1877,7 @@ fn finish_claude_probe(
         plan_metadata,
         catalog,
         quota_error: None,
+        antigravity_quota_complete: false,
     })
 }
 
@@ -2117,6 +2130,7 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, St
         plan_metadata: Default::default(),
         catalog,
         quota_error: None,
+        antigravity_quota_complete: false,
     })
 }
 

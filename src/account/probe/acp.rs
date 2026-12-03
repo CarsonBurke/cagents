@@ -311,6 +311,7 @@ fn probed(opened: Opened, observed_at: u64, quota: Result<Observed<Quota>, ReadE
     // so a quota that could not be read leaves a working account whose
     // detail says why it has no figures.
     let quota_error = quota.as_ref().err().copied();
+    let antigravity_quota_complete = quota.as_ref().is_ok_and(|quota| quota.value.complete);
     let mut snapshot = match quota {
         Ok(Observed {
             value: quota,
@@ -346,6 +347,7 @@ fn probed(opened: Opened, observed_at: u64, quota: Result<Observed<Quota>, ReadE
         plan_metadata: Default::default(),
         catalog: opened.catalog,
         quota_error,
+        antigravity_quota_complete,
     }
 }
 
@@ -576,6 +578,7 @@ mod tests {
                     value: Quota {
                         windows: vec![pool(used)],
                         exhausted,
+                        complete: true,
                     },
                     observed_at: 1,
                 }),

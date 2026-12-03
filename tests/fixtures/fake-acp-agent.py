@@ -121,6 +121,8 @@ Files under FAKE_ACP_STATE switch states that last across processes:
                   returns an empty settings response
   quota-unavailable  Antigravity's `/usage` reports no summary for the account
   quota-hangs        Antigravity's `/usage` stalls until the probe times out
+  quota-gemini-exhausted      Antigravity's Gemini pool has reached its limit
+  quota-third-party-exhausted Antigravity's Claude and GPT pool has reached its limit
 
 Run with `--app-data-dir DIR`, as cagents' Antigravity probe runs `agy acp`,
 it saves each new session's files under ~/.gemini/DIR the way agy does
@@ -1393,13 +1395,15 @@ def antigravity_usage():
                 "remaining_fraction": remaining,
                 "reset_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset))}
 
+    gemini = 0.0 if marked("quota-gemini-exhausted") else 0.81
+    third_party = 0.0 if marked("quota-third-party-exhausted") else 0.42
     groups = [
         {"name": "Gemini Models", "buckets": [
-            bucket("gemini", "weekly", 0.81, 4 * 86400),
+            bucket("gemini", "weekly", gemini, 4 * 86400),
             bucket("gemini", "5h", 0.65, 2 * 3600),
         ]},
         {"name": "Claude and GPT models", "buckets": [
-            bucket("3p", "weekly", 0.42, 5 * 86400),
+            bucket("3p", "weekly", third_party, 5 * 86400),
             bucket("3p", "5h", 0.14, 3 * 3600),
         ]},
     ]
