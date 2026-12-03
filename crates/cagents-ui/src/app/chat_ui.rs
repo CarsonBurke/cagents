@@ -15574,9 +15574,7 @@ impl Cagents {
         if self.chat_start_pending(target.card) || self.chat_closed_elsewhere(target.card) {
             return None;
         }
-        let Some(runtime) = self.chat_runtime_mut(target) else {
-            return None;
-        };
+        let runtime = self.chat_runtime_mut(target)?;
         // The last snapshot can still advertise provider controls after a
         // failed resume. Keep local draft edits and history navigation
         // available without sending work to the stopped actor.
@@ -15607,9 +15605,7 @@ impl Cagents {
         {
             return None;
         }
-        let Some(handle) = runtime.handle().cloned() else {
-            return None;
-        };
+        let handle = runtime.handle().cloned()?;
         if let Command::Answer {
             request_id, action, ..
         } = &command
