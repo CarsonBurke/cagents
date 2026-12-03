@@ -340,12 +340,14 @@ pub fn secondary_text(theme: &Theme) -> text::Style {
     ink(muted_icon_color(theme))
 }
 
-/// An agent's notes between its steps: the faint step, a clear step behind
-/// the answer drawn at full strength, so the answer is what a reader finds,
-/// yet at the contrast of ordinary body text, so the notes still read as
-/// paragraphs. The muted step reads almost as strong as the answer.
+/// An agent's notes between its steps: a clear step behind the answer drawn
+/// at full strength, so the answer is what a reader finds, yet still body
+/// text: it keeps ordinary text contrast (4.5:1), with a margin, both on
+/// the pane and for inline code on its chip, which takes the note's ink. The
+/// faint step falls under that on the light theme's chip, and the muted step
+/// reads almost as strong as the answer.
 pub fn narration_color(theme: &Theme) -> Color {
-    faint_color(theme)
+    mix(base(theme), theme.current_container().on.into(), 0.72)
 }
 
 /// Text that reports a failure the reader is expected to act on.
@@ -448,7 +450,8 @@ mod tests {
     use super::*;
 
     /// Narration recedes behind the answer on the surface both are drawn
-    /// on, and stays body text, at the 4.5:1 of ordinary text.
+    /// on, and stays body text, at the 4.5:1 of ordinary text, inline code
+    /// on its chip included.
     #[test]
     fn narration_recedes_but_stays_readable() {
         let luminance = |color: Color| {
@@ -470,6 +473,9 @@ mod tests {
             let answer = contrast(theme.current_container().on.into(), surface);
             let narration = contrast(narration_color(&theme), surface);
             assert!(narration >= 4.5, "{narration}");
+            // Inline code in a note keeps the note's ink, on its chip.
+            let on_chip = contrast(narration_color(&theme), code_chip(&theme));
+            assert!(on_chip >= 4.5, "{on_chip} on the code chip");
             // A step a reader sees at a glance, not a shade.
             assert!(narration < answer * 0.6, "{narration} against {answer}");
         }
