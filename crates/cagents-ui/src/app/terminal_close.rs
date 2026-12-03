@@ -1047,7 +1047,16 @@ impl Cagents {
         }
         let reservation = match self.workspace.pending_close() {
             Some(handoff) if handoff.unmounting == card => Ok(handoff),
-            _ => self.workspace.request_close(card),
+            // An application page such as Settings is a visit: closing it
+            // takes the user back to the pane they came to it from.
+            _ => {
+                let back = self
+                    .card_state(card)
+                    .is_some_and(|state| state.kind.is_utility())
+                    .then(|| self.workspace.arrived_from(card))
+                    .flatten();
+                self.workspace.request_close_returning_to(card, back)
+            }
         };
         match reservation {
             Ok(handoff) => {
