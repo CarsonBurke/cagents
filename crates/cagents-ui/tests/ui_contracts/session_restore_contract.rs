@@ -13,9 +13,9 @@ use cagents::{
         ProjectChannel, ProjectId, ProjectState, RepositoryView, TerminalContinuity, TerminalId,
         TerminalSession, WorkspaceId, WorkspaceState, WorktreeId, WorktreeState,
     },
-    persistence::StateStore,
 };
 use cagents_ui::session::SessionRuntime;
+use cagents_window_store::persistence::StateStore;
 use tempfile::tempdir;
 use url::Url;
 
@@ -539,7 +539,7 @@ fn browser_focus_and_navigation_only_snapshots_survive_restart_without_cards() {
 /// all have to come back.
 ///
 /// Storage spells this state exactly the way the build before the channel
-/// rename did - `cagents::persistence` pins those field names against the
+/// rename did - `cagents_window_store` pins those field names against the
 /// on-disk format - so this is equally the restore path for a workspace an
 /// older installation saved.
 #[test]

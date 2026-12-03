@@ -99,8 +99,11 @@ pub mod notifications;
 #[doc(hidden)]
 pub mod path_watch;
 pub mod performance;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub mod persistence;
+// Unit tests that exercise private repository and recovery paths use the
+// window store source directly to avoid a dependency back to this crate.
+#[cfg(all(test, any(feature = "ui", feature = "host")))]
+#[path = "persistence_fixture.rs"]
+mod persistence;
 pub mod pinned_process;
 pub mod process;
 pub mod project_location;

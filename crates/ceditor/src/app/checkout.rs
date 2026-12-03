@@ -1,7 +1,7 @@
+use cagents_window_store::StateStore;
 use super::*;
 use cagents::{
     model::OperationId,
-    persistence::StateStore,
     repository::{
         CreateWorktreeRequest, PrCheckoutDisposition, VerifiedPrCheckout, WorktreeInput,
         WorktreeOperationReport, WorktreeOperationState,
@@ -102,7 +102,7 @@ impl Editor {
                     .map_err(|error| format!("failed to read Linux boot identifier: {error}"))?;
                 let store = Arc::new(StateStore::open(path, boot).map_err(|e| e.to_string())?);
                 let reports = RepositoryService::system("git")
-                    .rehydrate_worktree_operations(&store)
+                    .rehydrate_worktree_operations(store.as_ref())
                     .map_err(|e| e.to_string())?;
                 Ok((Journal(store), reports))
             })
@@ -568,7 +568,7 @@ impl Editor {
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         cagents_ui_kit::pull_request_review::checkout::create(
-                            &journal.0,
+                            journal.0.as_ref(),
                             &request,
                             consent.as_ref(),
                             &cancellation,

@@ -588,7 +588,8 @@ impl ControlClient {
     /// Verify a replacement against an outstanding receipt. This leaves the
     /// receipt available for replay and the separate durable acknowledgement.
     #[cfg(feature = "ui")]
-    pub(crate) fn verify_chat_terminal_handoff(
+    #[doc(hidden)]
+    pub fn verify_chat_terminal_handoff(
         &mut self,
         card: crate::model::CardId,
         source: TerminalId,

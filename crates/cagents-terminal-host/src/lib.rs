@@ -11,6 +11,8 @@
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 use cagents::*;
+#[cfg(test)]
+use cagents_window_store as persistence;
 
 pub mod terminal {
     pub use cagents::terminal::*;
