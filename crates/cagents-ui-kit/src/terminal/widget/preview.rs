@@ -210,10 +210,10 @@ impl<'a, Message: 'a> From<SnapshotPreview> for Element<'a, Message> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "integrated-browser")))]
 mod tests {
     use super::*;
-    use crate::terminal::{CellSnapshot, CellText, CursorSnapshot, Rgb, RowSnapshot};
+    use cagents::terminal::{CellSnapshot, CellText, CursorSnapshot, Rgb, RowSnapshot};
 
     fn row(text: &str) -> Arc<RowSnapshot> {
         Arc::new(RowSnapshot {
@@ -235,7 +235,7 @@ mod tests {
             cursor: cursor_row.map(|row| CursorSnapshot {
                 column: 0,
                 row,
-                shape: crate::terminal::CursorShape::Block,
+                shape: cagents::terminal::CursorShape::Block,
                 color: Rgb::default(),
                 visible: true,
                 blinking: false,

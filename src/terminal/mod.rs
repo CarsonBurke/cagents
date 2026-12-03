@@ -10,12 +10,6 @@ mod surface;
 mod theme;
 mod types;
 pub use theme::{TerminalPalette, TerminalTheme, ThemeColor};
-#[cfg(feature = "ui")]
-mod widget;
-#[cfg(feature = "ui")]
-pub use widget::SnapshotPreview;
-#[cfg(feature = "ui")]
-pub use widget::{drop_faces_without_advances, monospace_font};
 
 /// Raw PTY bytes retained per terminal transcript. Full-screen apps repaint
 /// constantly, so an unbounded log turns one animated pane into endless writes.
@@ -49,7 +43,3 @@ pub use types::{
     KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton, MouseInput, PasteOrigin,
     TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalWake,
 };
-#[cfg(feature = "ui")]
-pub use widget::ReviewInputBarrier;
-#[cfg(feature = "ui")]
-pub use widget::{CellMetrics, TerminalWidget};
