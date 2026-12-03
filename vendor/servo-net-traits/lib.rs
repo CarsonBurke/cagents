@@ -357,9 +357,21 @@ impl FetchTaskTarget for IpcSender<FetchResponseMsg> {
     }
 
     fn process_response(&mut self, request: &Request, response: &Response) {
+        let metadata = response.metadata().map(|mut metadata| {
+            let original = match &mut metadata {
+                FetchMetadata::Unfiltered(original) |
+                FetchMetadata::Filtered { unsafe_: original, .. } => original,
+            };
+            if request.mode == request::RequestMode::Navigate &&
+                request.current_url() == original.final_url
+            {
+                original.navigation_cookies = Some(NavigationCookieContext::from_request(request));
+            }
+            metadata
+        });
         let _ = self.send(FetchResponseMsg::ProcessResponse(
             request.id,
-            response.metadata(),
+            metadata,
         ));
     }
 
@@ -1074,6 +1086,46 @@ impl ResourceFetchTiming {
     }
 }
 
+/// Which restricted cookies the original navigation permitted on a GET.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum RefetchCookieScope {
+    #[default]
+    UnrestrictedOnly,
+    TopLevelGet,
+    SameSite,
+}
+
+impl RefetchCookieScope {
+    pub fn allows(self, cookie: Option<cookie::SameSite>) -> bool {
+        match cookie {
+            Some(cookie::SameSite::Strict) => self == Self::SameSite,
+            Some(cookie::SameSite::Lax) => self != Self::UnrestrictedOnly,
+            Some(cookie::SameSite::None) | None => true,
+        }
+    }
+}
+
+/// The final navigation request's cookie policy, without any cookie values.
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct NavigationCookieContext {
+    pub same_site: bool,
+    pub refetch: RefetchCookieScope,
+}
+
+impl NavigationCookieContext {
+    pub fn from_request(request: &Request) -> Self {
+        let same_site = request.is_same_site_for_cookies();
+        let refetch = if request.method != http::Method::GET || !request.is_top_level_navigation() {
+            RefetchCookieScope::UnrestrictedOnly
+        } else if same_site {
+            RefetchCookieScope::SameSite
+        } else {
+            RefetchCookieScope::TopLevelGet
+        };
+        Self { same_site, refetch }
+    }
+}
+
 /// Metadata about a loaded resource, such as is obtained from HTTP headers.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct Metadata {
@@ -1109,6 +1161,8 @@ pub struct Metadata {
     pub timing: Option<ResourceFetchTiming>,
     /// True if the request comes from a redirection
     pub redirected: bool,
+    /// Cookie policy of the original network navigation, when known.
+    pub navigation_cookies: Option<NavigationCookieContext>,
     /// Detailed TLS metadata associated with the response, if any.
     pub tls_security_info: Option<TlsSecurityInfo>,
 }
@@ -1128,6 +1182,7 @@ impl Metadata {
             referrer_policy: ReferrerPolicy::EmptyString,
             timing: None,
             redirected: false,
+            navigation_cookies: None,
             tls_security_info: None,
         }
     }

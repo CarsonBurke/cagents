@@ -3615,6 +3615,7 @@ impl ScriptThread {
         );
 
         document.set_https_state(metadata.https_state);
+        document.set_navigation_cookies(metadata.navigation_cookies);
         document.set_navigation_start(incomplete.navigation_start);
 
         if is_html_document == IsHTMLDocument::NonHTMLDocument {

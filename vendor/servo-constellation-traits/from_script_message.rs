@@ -21,7 +21,7 @@ use ipc_channel::ipc::IpcSender;
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{Destination, InsecureRequestsPolicy, Referrer, RequestBody};
-use net_traits::{ReferrerPolicy, ResourceThreads};
+use net_traits::{ReferrerPolicy, RefetchCookieScope, ResourceThreads};
 use paint_api::CrossProcessPaintApi;
 use profile_traits::mem::MemoryReportResult;
 use profile_traits::{mem, time as profile_time};
@@ -78,6 +78,16 @@ pub enum LoadOrigin {
     WebDriver,
     /// A load originating in script.
     Script(OriginSnapshot),
+}
+
+/// A top-level navigation whose response Servo replaced with a stand-in.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UnrenderableNavigation {
+    pub webview_id: WebViewId,
+    pub pipeline_id: PipelineId,
+    pub url: ServoUrl,
+    pub content_type: String,
+    pub refetch_cookies: RefetchCookieScope,
 }
 
 /// can be passed to `LoadUrl` to load a page with GET/POST
@@ -644,6 +654,8 @@ pub enum ScriptToConstellationMessage {
     /// All pending loads are complete, and the `load` event for this pipeline
     /// has been dispatched.
     LoadComplete,
+    /// Report a response that cannot be rendered by the active document.
+    UnrenderableNavigation(UnrenderableNavigation),
     /// A new load has been requested, with an option to replace the current entry once loaded
     /// instead of adding a new entry.
     LoadUrl(LoadData, NavigationHistoryBehavior, TargetSnapshotParams),

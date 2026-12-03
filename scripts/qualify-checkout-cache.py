@@ -35,7 +35,7 @@ VENDOR_SOURCE_HOOKS = (
     "vendor/smithay-clipboard",
     "vendor/iced-graphics", "vendor/cryoglyph", "vendor/iced-futures",
     "vendor/cosmic-config", "vendor/servo-net", "vendor/servo-net-traits",
-    "vendor/servo-constellation-traits",
+    "vendor/servo", "vendor/servo-constellation", "vendor/servo-constellation-traits",
 )
 ENV_WATCH = f'println!("cargo:rerun-if-env-changed={IDENTITY}");'
 

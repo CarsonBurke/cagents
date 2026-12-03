@@ -981,9 +981,9 @@ impl Card {
         // URL change is already reported; a finding for the page left behind
         // would cover the new one.
         if let Some(unrenderable) = session.unrenderable.take()
-            && session.webview.url().as_ref() == Some(&unrenderable.url)
+            && session.webview.displays_document(&unrenderable)
         {
-            let document = unrenderable.into_document(cookies.clone());
+            let document = super::UnrenderableDocument::servo(unrenderable, cookies.clone());
             self.events.semantic(BrowserEvent::Unrenderable(document));
         }
         if session.restore_scroll_ready.replace(false) {
@@ -1003,20 +1003,23 @@ fn read_document_cookies(servo: &servo::Servo, request: CookieRequest) {
     if request.reply.is_closed() {
         return;
     }
+    let scope = match &request.navigation {
+        Some(navigation)
+            if servo.displays_document(navigation)
+                && navigation.url.as_url().origin() == request.url.origin() =>
+        {
+            navigation.refetch_cookies
+        }
+        Some(_) => return,
+        None => net_traits::RefetchCookieScope::UnrestrictedOnly,
+    };
     let _recovered = crate::instance::recovered_panic_scope();
     match std::panic::catch_unwind(AssertUnwindSafe(|| {
         servo
             .site_data_manager()
             .cookies_for_url(request.url, net_traits::CookieSource::HTTP)
             .iter()
-            // The file fetch knows the destination alone. It cannot establish
-            // the site or method of the navigation that reached this URL.
-            .filter(|cookie| {
-                !matches!(
-                    cookie.same_site(),
-                    Some(cookie::SameSite::Lax | cookie::SameSite::Strict)
-                )
-            })
+            .filter(|cookie| scope.allows(cookie.same_site()))
             .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
             .collect::<Vec<_>>()
             .join("; ")
@@ -1381,17 +1384,33 @@ impl servo::WebViewDelegate for BrowserDelegate {
         self.guard(|| self.animating.set(animating));
     }
 
-    fn notify_load_status_changed(&self, webview: servo::WebView, status: servo::LoadStatus) {
+    fn notify_load_status_changed(&self, _webview: servo::WebView, status: servo::LoadStatus) {
         self.guard(|| {
             self.events
                 .semantic(BrowserEvent::LoadStateChanged(format!("{status:?}")));
-            if status == servo::LoadStatus::Complete {
-                super::content::probe(&webview, &self.unrenderable);
-            }
             if status == servo::LoadStatus::Complete
                 && self.navigation.borrow_mut().take_restore_scroll()
             {
                 self.restore_scroll_ready.set(true);
+            }
+        });
+    }
+
+    fn notify_active_document_changed(&self, _webview: servo::WebView) {
+        self.guard(|| {
+            self.unrenderable.take();
+            self.events.semantic(BrowserEvent::ActiveDocumentChanged);
+        });
+    }
+
+    fn notify_unrenderable_navigation(
+        &self,
+        _webview: servo::WebView,
+        document: servo::UnrenderableNavigation,
+    ) {
+        self.guard(|| {
+            if matches!(document.url.scheme(), "http" | "https" | "file") {
+                self.unrenderable.replace(Some(document));
             }
         });
     }
@@ -2283,8 +2302,7 @@ mod tests {
             "a page Servo rendered is not offered as a file"
         );
 
-        // A PDF loads as Servo's one-line stand-in, which the load probe
-        // finds; a text file Servo shows itself is left alone.
+        // Servo reports its PDF stand-in and leaves ordinary text inline.
         std::fs::write(directory.join("paper.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
         std::fs::write(directory.join("notes.txt"), "Notes").unwrap();
         let paper = Url::from_file_path(directory.join("paper.pdf")).unwrap();
@@ -2302,28 +2320,21 @@ mod tests {
             }
         };
         navigate_webview(&webview, &navigation, paper.clone());
-        spin_for("the PDF's probe", &|| unrenderable.borrow().is_some());
-        assert_eq!(
-            unrenderable.take(),
-            Some(super::super::content::Unrenderable {
-                url: paper,
-                content_type: "application/pdf".to_owned(),
-            })
-        );
+        spin_for("the PDF stand-in", &|| unrenderable.borrow().is_some());
+        let offered = unrenderable.take().unwrap();
+        assert_eq!(offered.url.as_url(), &paper);
+        assert_eq!(offered.content_type, "application/pdf");
         navigate_webview(&webview, &navigation, notes.clone());
-        spin_for("the text file", &|| webview.url() == Some(notes.clone()));
-        // The probe answers after the load completes; a page with a real
-        // origin answers too, and must leave the slot empty.
-        let settle = std::time::Instant::now() + Duration::from_secs(2);
-        spin_for("the text file's probe", &|| {
-            std::time::Instant::now() >= settle
+        spin_for("the text file", &|| {
+            webview.url() == Some(notes.clone())
+                && webview.load_status() == servo::LoadStatus::Complete
         });
         assert_eq!(*unrenderable.borrow(), None);
 
-        // Over HTTP the window keeps the site's origin even for the
-        // stand-in, so the probe must tell it apart by the document alone.
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let site = Url::parse(&format!("http://{}/", server.local_addr().unwrap())).unwrap();
+        let served_paper = site.join("files/paper.pdf").unwrap();
+        let redirected_paper = served_paper.clone();
         std::thread::spawn(move || {
             use std::io::{BufRead, Write};
             for stream in server.incoming() {
@@ -2335,7 +2346,15 @@ mod tests {
                 while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
                     line.clear();
                 }
-                let (kind, body) = if request.contains("/paper.pdf") {
+                let path = request.split_whitespace().nth(1).unwrap_or_default();
+                if path == "/redirect" {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 302 Found\r\nLocation: {redirected_paper}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let (kind, body) = if path == "/files/paper.pdf" {
                     ("application/pdf", "%PDF-1.4\n%%EOF\n")
                 } else {
                     ("text/html", "<!DOCTYPE html>Page")
@@ -2351,27 +2370,10 @@ mod tests {
         navigate_webview(&webview, &navigation, served_page.clone());
         spin_for("the served page", &|| {
             webview.url() == Some(served_page.clone())
-        });
-        let settle = std::time::Instant::now() + Duration::from_secs(2);
-        spin_for("the served page's probe", &|| {
-            std::time::Instant::now() >= settle
+                && webview.load_status() == servo::LoadStatus::Complete
         });
         assert_eq!(*unrenderable.borrow(), None, "a served page is shown");
-        let served_paper = site.join("paper.pdf").unwrap();
-        navigate_webview(&webview, &navigation, served_paper.clone());
-        spin_for("the served PDF's probe", &|| {
-            unrenderable.borrow().is_some()
-        });
-        assert_eq!(
-            unrenderable.take(),
-            Some(super::super::content::Unrenderable {
-                url: served_paper,
-                content_type: "application/pdf".to_owned(),
-            })
-        );
 
-        // The downloader asks Servo itself, including for HTTP-only cookies
-        // and for the path-component boundary at the end of a cookie's Path.
         servo.site_data_manager().set_cookie_for_url(
             site.clone(),
             cookie::Cookie::build(("session", "files"))
@@ -2402,19 +2404,83 @@ mod tests {
                 .len(),
             3,
         );
-        for (path, expected) in [
-            ("files/paper.pdf", Some("session=files")),
-            ("files-old/paper.pdf", None),
-        ] {
+        let file_navigation = |reason: &str| {
+            spin_for(reason, &|| unrenderable.borrow().is_some());
+            let current = unrenderable.take().unwrap();
+            assert_eq!(current.url.as_url(), &served_paper);
+            assert_eq!(current.content_type, "application/pdf");
+            current
+        };
+        let refetch = |navigation: &servo::UnrenderableNavigation, url: Url| {
             let (reply, mut result) = tokio::sync::oneshot::channel();
             read_document_cookies(
                 &servo,
                 CookieRequest {
-                    url: site.join(path).unwrap(),
+                    url,
+                    navigation: Some(navigation.clone()),
                     reply,
                 },
             );
-            assert_eq!(result.try_recv().unwrap().as_deref(), expected);
-        }
+            result.try_recv().map(|header| {
+                let mut cookies: Vec<_> = header
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(|header| header.split("; "))
+                    .map(str::to_owned)
+                    .collect();
+                cookies.sort();
+                cookies
+            })
+        };
+
+        webview.evaluate_javascript("location.href = '/files/paper.pdf'", |_| {});
+        let first_party = file_navigation("the same-site PDF");
+        let all = ["lax=site-only", "session=files", "strict=site-only"];
+        let lax = ["lax=site-only", "session=files"];
+        assert_eq!(refetch(&first_party, served_paper.clone()).unwrap(), all);
+        assert!(
+            refetch(&first_party, site.join("files-old/paper.pdf").unwrap())
+                .unwrap()
+                .is_empty()
+        );
+
+        webview.reload();
+        let first_party_reload = file_navigation("the same-site PDF reload");
+        assert_eq!(
+            refetch(&first_party_reload, served_paper.clone()).unwrap(),
+            all
+        );
+        assert!(
+            refetch(&first_party, served_paper.clone()).is_err(),
+            "same URL, stale document"
+        );
+
+        webview.load_with_opaque_cookie_site(served_paper.clone());
+        let unknown = file_navigation("the PDF opened from an unknown site");
+        assert_eq!(refetch(&unknown, served_paper.clone()).unwrap(), lax);
+
+        let mut redirect = site.join("redirect").unwrap();
+        redirect.set_host(Some("localhost")).unwrap();
+        webview.load(redirect);
+        let redirected = file_navigation("the PDF after a cross-site redirect");
+        assert_eq!(refetch(&redirected, served_paper.clone()).unwrap(), lax);
+        assert!(
+            refetch(
+                &redirected,
+                Url::parse("http://localhost/files/paper.pdf").unwrap()
+            )
+            .is_err()
+        );
+
+        webview.reload();
+        let cross_site_reload = file_navigation("the cross-site PDF reload");
+        assert_eq!(
+            refetch(&cross_site_reload, served_paper.clone()).unwrap(),
+            lax
+        );
+
+        webview.load(served_paper.clone());
+        let typed = file_navigation("the PDF opened directly from the address bar");
+        assert_eq!(refetch(&typed, served_paper).unwrap(), all);
     }
 }

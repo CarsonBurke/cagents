@@ -386,6 +386,8 @@ pub enum BrowserEvent {
     Delegate(DelegateRequest),
     LifecycleChanged(BrowserLifecycle),
     ClosedByContent,
+    /// A different top-level document became active, even at the same URL.
+    ActiveDocumentChanged,
     /// The page loaded is one Servo cannot show, such as a PDF.
     Unrenderable(super::UnrenderableDocument),
     /// The person asked an agent's page to go to, or open a window at, an

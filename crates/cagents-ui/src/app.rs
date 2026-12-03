@@ -11517,6 +11517,11 @@ impl Cagents {
         let mut tasks = Vec::new();
         let mut durable_changed = false;
         match event {
+            BrowserEvent::ActiveDocumentChanged => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.document = None;
+                }
+            }
             BrowserEvent::UrlChanged(url) => {
                 self.browser_document_left(id, &url);
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {

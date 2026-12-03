@@ -81,10 +81,10 @@ cookies without Secure are skipped. Partitioned cookies and Firefox container
 cookies are also skipped to preserve their scope. The import reports unsupported
 and expired cookies as skipped and unsupported encryption as a profile error.
 
-Opening or saving a file that the browser cannot render starts a separate
-request. That request omits Lax and Strict cookies because it has no record of
-the site that initiated the navigation. Files that require such a cookie may
-need to be opened in the original browser.
+Opening or saving a file that Servo cannot render starts a separate request.
+It can reuse Lax or Strict cookies on the original origin when Servo confirmed
+that the original document's GET navigation permitted them. The application
+discards that permission when the document changes.
 
 The browserless build contains no importer and preserves saved browser cards.
 

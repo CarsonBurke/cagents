@@ -368,6 +368,8 @@ smithay-clipboard = { path = "vendor/smithay-clipboard" }
 
 # Enforce SameSite cookies in the embedded browser; see vendor/servo-net/README.cagents.md.
 [patch."https://github.com/servo/servo.git"]
+servo = { path = "vendor/servo" }
+servo-constellation = { path = "vendor/servo-constellation" }
 servo-constellation-traits = { path = "vendor/servo-constellation-traits" }
 servo-net = { path = "vendor/servo-net" }
 servo-net-traits = { path = "vendor/servo-net-traits" }

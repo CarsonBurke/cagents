@@ -218,15 +218,10 @@ impl InProgressLoad {
     /// Browser-initiated top-level navigations use the initial URL's site.
     /// <https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-document-based-requests>
     fn site_for_cookies(&self) -> ImmutableOrigin {
-        let initiator = match self.load_data.load_origin {
-            LoadOrigin::Script(_) => Some(
-                self.load_data
-                    .site_for_cookies
-                    .clone()
-                    .unwrap_or_else(ImmutableOrigin::new_opaque),
-            ),
-            LoadOrigin::Constellation | LoadOrigin::WebDriver => None,
-        };
+        let initiator = self.load_data.site_for_cookies.clone().or_else(|| {
+            matches!(self.load_data.load_origin, LoadOrigin::Script(_))
+                .then(ImmutableOrigin::new_opaque)
+        });
         let Some(parent) = self.parent_info else {
             return initiator.unwrap_or_else(|| self.url_list[0].origin());
         };

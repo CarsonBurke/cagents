@@ -140,6 +140,10 @@ impl Location {
             NavigationType::ReloadByScript | NavigationType::ReloadByConstellation => true,
             NavigationType::Normal => false,
         };
+        let site_for_cookies = match navigation_type {
+            NavigationType::ReloadByConstellation => source_document.site_for_reload_cookies(),
+            _ => source_document.site_for_cookies(),
+        };
 
         // Initiate navigation
         // TODO: rethrow exceptions, set exceptions enabled flag.
@@ -155,7 +159,7 @@ impl Location {
             source_document.has_trustworthy_ancestor_origin(),
             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         )
-        .with_site_for_cookies(source_document.site_for_cookies());
+        .with_site_for_cookies(site_for_cookies);
         navigate(
             cx,
             &self.window,

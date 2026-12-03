@@ -37,7 +37,7 @@ use layout_api::{
 use metrics::{InteractiveFlag, InteractiveWindow, ProgressiveWebMetrics};
 use net_traits::CookieSource::NonHTTP;
 use net_traits::CoreResourceMsg::{GetCookieStringForUrl, SetCookiesForUrl};
-use net_traits::ReferrerPolicy;
+use net_traits::{NavigationCookieContext, ReferrerPolicy};
 use net_traits::policy_container::PolicyContainer;
 use net_traits::pub_domains::{is_pub_domain, is_same_site};
 use net_traits::request::{
@@ -58,7 +58,9 @@ use servo_base::generic_channel::GenericSend;
 use servo_base::id::WebViewId;
 use servo_base::{Epoch, generic_channel};
 use servo_config::pref;
-use servo_constellation_traits::{NavigationHistoryBehavior, ScriptToConstellationMessage};
+use servo_constellation_traits::{
+    NavigationHistoryBehavior, ScriptToConstellationMessage, UnrenderableNavigation,
+};
 use servo_media::{ClientContextId, ServoMedia};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::attr::AttrValue;
@@ -470,6 +472,8 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#concept-document-https-state>
     #[no_trace]
     https_state: Cell<HttpsState>,
+    #[no_trace]
+    navigation_cookies: Cell<Option<NavigationCookieContext>>,
     /// The document's origin.
     #[no_trace]
     origin: DomRefCell<MutableOrigin>,
@@ -872,6 +876,33 @@ impl Document {
 
     pub(crate) fn set_https_state(&self, https_state: HttpsState) {
         self.https_state.set(https_state);
+    }
+
+    pub(crate) fn set_navigation_cookies(&self, cookies: Option<NavigationCookieContext>) {
+        self.navigation_cookies.set(cookies);
+    }
+
+    pub(crate) fn site_for_reload_cookies(&self) -> ImmutableOrigin {
+        if self.navigation_cookies.get().is_some_and(|cookies| cookies.same_site) {
+            self.url().origin()
+        } else {
+            ImmutableOrigin::new_opaque()
+        }
+    }
+
+    pub(crate) fn report_unrenderable_navigation(&self, content_type: String) {
+        if !self.window().is_top_level() {
+            return;
+        }
+        let document = UnrenderableNavigation {
+            webview_id: self.webview_id(),
+            pipeline_id: self.window().pipeline_id(),
+            url: self.url(),
+            content_type,
+            refetch_cookies: self.navigation_cookies.get().map(|cookies| cookies.refetch).unwrap_or_default(),
+        };
+        self.window()
+            .send_to_constellation(ScriptToConstellationMessage::UnrenderableNavigation(document));
     }
 
     pub(crate) fn is_fully_active(&self) -> bool {
@@ -4021,6 +4052,7 @@ impl Document {
             unload_event_start: Cell::new(Default::default()),
             unload_event_end: Cell::new(Default::default()),
             https_state: Cell::new(HttpsState::None),
+            navigation_cookies: Cell::new(None),
             origin: DomRefCell::new(origin),
             referrer,
             target_element: MutNullableDom::new(None),

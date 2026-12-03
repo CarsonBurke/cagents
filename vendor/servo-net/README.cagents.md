@@ -1,6 +1,6 @@
 # SameSite cookie enforcement
 
-The vendored crates come from `components/net`, `components/shared/net`, `components/shared/constellation` and `components/script` at the application's [pinned Servo revision](https://github.com/servo/servo/tree/5c14ac9428d8d95c2f6c2f0300fe248d3929f282). Each includes the upstream MPL-2.0 license. The standalone manifests keep Servo's dependency graph at that revision. The root lockfile redirects just these four crates to the vendored copies. Their library roots or build scripts carry the shared-checkout anchor.
+The six vendored crates come from Servo's network, script, constellation and embedder layers at the application's [pinned revision](https://github.com/servo/servo/tree/5c14ac9428d8d95c2f6c2f0300fe248d3929f282). Each includes the upstream MPL-2.0 license. The standalone manifests keep Servo's dependency graph at that revision. Their library roots or build scripts carry the shared-checkout anchor.
 
 The pinned Servo, like upstream `main` at the time of writing (servo/servo#25600), parses and stores a cookie's `SameSite` attribute but never applies it, so every cookie behaves as `SameSite=None`. This patch enforces `Lax` and `Strict` as RFC 6265bis describes:
 
@@ -14,11 +14,8 @@ The pinned Servo, like upstream `main` at the time of writing (servo/servo#25600
 - **Storing** (`permits_storage`). A `Lax` or `Strict` cookie in the response to a cross-site request is ignored unless the request is a top-level navigation. `SameSite=None` without `Secure` is rejected (step 19).
 - **`document.cookie`** sends the document's site for cookies with `GetCookieStringForUrl` and `SetCookiesForUrl`. A document whose site for cookies is cross-site, such as a frame under another site, neither sees nor sets `Lax` and `Strict` cookies, as in Chromium.
 - **HTTP cache.** A cached response may only serve another request with the same outgoing Cookie header. This applies to normal reads, range reads and 304 revalidation even when the server omits `Vary: Cookie`.
+- **Reload and file previews.** A toolbar reload keeps its active document's original same-site determination. A file preview can reuse restricted cookies only on the file's origin and within the allowance of its original top-level GET. Servo reports that allowance and the document identity when it replaces a response with a stand-in. Cookie values stay in the existing cookie lookup path.
 - **Unchanged.** Cookies without a `SameSite` attribute stay unrestricted (Servo isn't lax-by-default). The embedder's cookie APIs see every cookie. So does the Cookie Store API, which Servo disables by default (`dom_cookiestore_enabled`).
-
-Known gaps where the patch is no stricter than before:
-
-- The application's own reloads (history, restore) are browser-initiated, so they count as same-site with their URL, as in Chromium's session restore.
 
 Known gaps where the patch is stricter than other browsers:
 
