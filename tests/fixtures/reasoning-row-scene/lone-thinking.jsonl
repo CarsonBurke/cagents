@@ -10,3 +10,4 @@
 {"type":"stream_event","event":{"type":"message_stop"}}
 {"type":"assistant","uuid":"lone-answer-@TURN@","message":{"id":"lone-answer-@TURN@","role":"assistant","content":[{"type":"text","text":"The fixture is verified."}]}}
 {"type":"result","uuid":"lone-result-@TURN@","subtype":"success","is_error":false}
+{"_end":true}
