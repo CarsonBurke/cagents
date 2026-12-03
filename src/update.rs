@@ -7044,6 +7044,13 @@ finally:
                             complete: true,
                         },
                         ClientRequest::ChatList => ServerResponse::ChatListed { sessions: vec![] },
+                        ClientRequest::ReadWorkspaceMetadata {
+                            query: crate::workspace_model::metadata::Query::Identity,
+                        } => ServerResponse::WorkspaceMetadata(
+                            crate::workspace_model::metadata::Reply::Identity(
+                                uuid::Uuid::from_u128(1),
+                            ),
+                        ),
                         _ => panic!("unexpected verification request"),
                     };
                     if write_frame(
