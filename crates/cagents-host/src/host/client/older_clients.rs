@@ -433,5 +433,3 @@ impl Serializer for VariantIndex {
 mod tests;
 #[cfg(test)]
 mod wire_format_tests;
-#[cfg(test)]
-mod wire_shape;

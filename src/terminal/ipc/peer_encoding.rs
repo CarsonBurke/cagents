@@ -12,11 +12,11 @@ pub const WAITING_TOOL_STATUS: u16 = 166;
 pub const ENDED_TOOL_STATUS: u16 = 177;
 
 /// Earlier clients receive retryable Internal errors for store contention.
-pub const STORE_BUSY_ERROR: u16 = 179;
+pub(super) const STORE_BUSY_ERROR: u16 = 179;
 
 /// Earlier clients receive `InvalidRequest`, with the same sentence and
 /// retryability, for a refusal that came before anything changed.
-pub const NOT_ADMITTED_ERROR: u16 = 188;
+pub(super) const NOT_ADMITTED_ERROR: u16 = 188;
 
 /// The first protocol whose `Provider` names Antigravity and Muse. A daemon
 /// before it recognised neither, so its clients were never told of them; a

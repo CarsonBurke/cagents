@@ -47,7 +47,7 @@ def problems_from(
     if protocol not in recordings:
         found.append(
             f"{RECORDINGS}/{protocol}.json is missing: record protocol {protocol} with "
-            "CAGENTS_RECORD_WIRE_FORMAT=1 (see wire_format_tests.rs)"
+            "CAGENTS_RECORD_WIRE_FORMAT=1 (see src/terminal/ipc/wire_contract/tests.rs)"
         )
     elif recordings[-1] != protocol:
         found.append(

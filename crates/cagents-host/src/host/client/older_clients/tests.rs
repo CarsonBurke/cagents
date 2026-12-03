@@ -37,7 +37,7 @@ fn a_device_reply_after_the_older_protocol_is_refused() {
 }
 
 #[test]
-fn active_model_sidechannel_round_trips_without_changing_snapshot_encoding() {
+fn an_active_model_detail_is_withheld_from_the_candidate_cli() {
     let model = crate::chat::ActiveModel {
         id: "claude-opus-5-5".into(),
         label: "Opus 5.5".into(),
@@ -45,19 +45,11 @@ fn active_model_sidechannel_round_trips_without_changing_snapshot_encoding() {
         default_reasoning: None,
         aliases: vec!["opusplan".into()],
     };
-    let mut snapshot = crate::chat::Snapshot::default();
-    let before = postcard::to_allocvec(&snapshot).unwrap();
-    snapshot.active_model = Some(model.clone());
-    snapshot.active_model_revision = 3;
-    assert_eq!(postcard::to_allocvec(&snapshot).unwrap(), before);
     let message = ServerMessage::ChatActiveModel {
         chat_id: TerminalId::new(),
         revision: 3,
         model: Some(model),
     };
-    let encoded = postcard::to_allocvec(&message).unwrap();
-    let decoded: ServerMessage = postcard::from_bytes(&encoded).unwrap();
-    assert_eq!(decoded, message);
     assert!(
         !older_client(CANDIDATE_LINE_PROTOCOL)
             .unwrap()

@@ -506,14 +506,9 @@ pub use peer_encoding::{
     before_send_queued_now, before_side_questions, decoding_before, decoding_from, encoding_before,
     encoding_for,
 };
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub mod wire_test_support {
-    pub use super::failure::{
-        ACCOUNT_SWITCH_SOURCE_CLOSED, TERMINAL_HANDOFF_SOURCE_CLOSED, TYPED_REFUSALS,
-    };
-    pub use super::peer_encoding::{NOT_ADMITTED_ERROR, STORE_BUSY_ERROR};
-}
+pub mod wire_contract;
 
 /// Postcard encodes an 80x24 grid in roughly 20 KiB and a typical single-row
 /// delta in a few hundred bytes, but a full repaint of a very large grid after
