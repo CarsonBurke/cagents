@@ -25,427 +25,7 @@ fn link(target: Target, uri: markdown::Uri) -> Message {
     action(Action::OpenSharedDocument(target, uri))
 }
 
-/// A fenced block ready to draw: its highlighting in each palette, in the
-/// order [`crate::diff_view::SyntaxLines`] uses.
-///
-/// Built once when the block's text changes, so a frame costs a reference
-/// count rather than a pass over the block's lines. The highlighting is kept
-/// as [runs](Highlight) over the block's text rather than as spans: an answer
-/// holds every fence it has for as long as it is open, while only the rows on
-/// screen draw one. A block opened to be [extended](Self::extend) keeps where
-/// its last whole line left the highlighter, so the fence an answer is still
-/// writing costs a refresh the lines that arrived in it rather than every
-/// line it has.
-pub(super) struct CodeBlock {
-    palettes: [Highlight; 2],
-    /// Where the block resumes if its text grows, for as long as it may.
-    tail: Option<Tail>,
-}
-
-/// A block as its last whole line left it. Anything after that line is drawn
-/// provisionally and done again when more of it arrives.
-struct Tail {
-    /// The fence's info string, which chooses the grammar.
-    language: Option<String>,
-    /// The grammar's state after the whole lines; `None` for a block drawn
-    /// plain.
-    highlighter: Option<crate::diff_view::SnippetHighlighter>,
-    /// The whole lines a highlighted block was continued from, which more of
-    /// the same fence starts with. Empty for a plain block, whose drawing
-    /// depends on nothing but the text it is given.
-    text: String,
-    /// How many of each palette's runs draw them.
-    runs: [usize; 2],
-}
-
-/// One palette's highlighting of a block: where each token of its text ends
-/// and the style it is set in, without the text itself.
-///
-/// A token costs a few bytes here rather than a span and a copy of its text
-/// (#1072). [`Self::spans`] turns a range of the block's text back into the
-/// spans the block always drew, for the rows that are being drawn. Line
-/// endings are not tokens: a run's text starts where the one before it ended,
-/// and spans are cut at each line. A plain block keeps no runs at all.
-#[derive(Clone, Debug, Default)]
-pub(super) struct Highlight(Arc<Runs>);
-
-#[derive(Debug, Default)]
-struct Runs {
-    /// Whether the block is highlighted at all: an empty highlighted line
-    /// draws nothing but its ending, where a plain one draws an empty span.
-    highlighted: bool,
-    runs: Box<[Run]>,
-    styles: Box<[Style]>,
-    /// The whole block drawn, for as long as a row drawing it holds it. A
-    /// block short enough to be one paragraph is drawn whole every time its
-    /// row is built, and a paragraph shapes again whenever its spans are new
-    /// ones; a row scrolled away lets them go.
-    all: std::sync::Mutex<Option<std::sync::Weak<[Span<'static, markdown::Uri>]>>>,
-}
-
-/// Runs draw the same where they end at the same bytes in the same styles,
-/// whatever order a block streamed in pieces first met those styles in.
-impl PartialEq for Runs {
-    fn eq(&self, other: &Self) -> bool {
-        self.highlighted == other.highlighted
-            && self.runs.len() == other.runs.len()
-            && self.runs.iter().zip(&other.runs).all(|(run, theirs)| {
-                run.end == theirs.end
-                    && self.styles[usize::from(run.style)]
-                        == other.styles[usize::from(theirs.style)]
-            })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Run {
-    end: u32,
-    style: u16,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Style {
-    color: Option<iced::Color>,
-    font: Option<iced::Font>,
-}
-
-impl PartialEq for Highlight {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
-    }
-}
-
-impl Highlight {
-    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
-    /// Whether this highlighting is still held anywhere, asked later.
-    #[cfg(test)]
-    pub(super) fn watch(&self) -> impl Fn() -> bool + use<> {
-        let weak = Arc::downgrade(&self.0);
-        move || weak.strong_count() > 0
-    }
-
-    fn retained_bytes(&self) -> usize {
-        std::mem::size_of_val(&*self.0.runs) + std::mem::size_of_val(&*self.0.styles)
-    }
-
-    /// The spans that draw all of `text`, the block this highlights; the
-    /// same ones each time for a block short enough to be [one
-    /// paragraph](CodeBlock::PARAGRAPH).
-    pub(super) fn all(&self, text: &str) -> Arc<[Span<'static, markdown::Uri>]> {
-        if text.len() > CodeBlock::PARAGRAPH {
-            return self.spans(text, 0..text.len());
-        }
-        let mut all = self
-            .0
-            .all
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(drawn) = all.as_ref().and_then(std::sync::Weak::upgrade) {
-            debug_assert_eq!(
-                drawn.iter().map(|span| span.text.len()).sum::<usize>(),
-                text.len(),
-                "a highlight draws the one block it was made for"
-            );
-            return drawn;
-        }
-        let drawn = self.spans(text, 0..text.len());
-        *all = Some(Arc::downgrade(&drawn));
-        drawn
-    }
-
-    /// The spans that draw `range` of `text`, the block this highlights:
-    /// each line's tokens in their styles, then its ending on its own. A line
-    /// the monospace face covers names that face, so shaping does not rank
-    /// every installed face for it. `range` starts and ends at lines.
-    pub(super) fn spans(
-        &self,
-        text: &str,
-        range: std::ops::Range<usize>,
-    ) -> Arc<[Span<'static, markdown::Uri>]> {
-        let Runs {
-            highlighted,
-            runs,
-            styles,
-            ..
-        } = &*self.0;
-        let mut spans = Vec::new();
-        let mut run = runs.partition_point(|run| (run.end as usize) <= range.start);
-        let mut start = range.start;
-        for source in text[range].split_inclusive('\n') {
-            let (line, ending) = if let Some(line) = source.strip_suffix("\r\n") {
-                (line, "\r\n")
-            } else if let Some(line) = source.strip_suffix('\n') {
-                (line, "\n")
-            } else {
-                (source, "")
-            };
-            let first = spans.len();
-            if !highlighted {
-                spans.push(Span::new(line.to_owned()));
-            } else {
-                let end = start + line.len();
-                let mut at = start;
-                while at < end {
-                    while runs.get(run).is_some_and(|run| (run.end as usize) <= at) {
-                        run += 1;
-                    }
-                    let (until, style) = runs.get(run).map_or((end, Style::default()), |run| {
-                        ((run.end as usize).min(end), styles[usize::from(run.style)])
-                    });
-                    let mut span = Span::new(text[at..until].to_owned());
-                    span.color = style.color;
-                    span.font = style.font;
-                    spans.push(span);
-                    at = until;
-                }
-            }
-            if monospace::covers(line) {
-                for span in &mut spans[first..] {
-                    span.font = Some(monospace::concrete(span.font.unwrap_or(CodeBlock::FONT)));
-                }
-            }
-            if !ending.is_empty() {
-                spans.push(Span::new(ending));
-            }
-            start += source.len();
-        }
-        spans.into()
-    }
-}
-
-/// A palette's runs as a block is written: the runs and the styles they
-/// name, each style once.
-#[derive(Default)]
-struct Writer {
-    runs: Vec<Run>,
-    styles: Vec<Style>,
-}
-
-impl Writer {
-    fn resume(highlight: &Highlight, runs: usize) -> Self {
-        Self {
-            runs: highlight.0.runs[..runs].to_vec(),
-            styles: highlight.0.styles.to_vec(),
-        }
-    }
-
-    /// Ends the run `span` starts at `end`, a byte of the block.
-    fn push(&mut self, end: usize, span: &Span<'_>) {
-        let style = Style {
-            color: span.color,
-            font: span.font,
-        };
-        let index = self
-            .styles
-            .iter()
-            .position(|known| *known == style)
-            .unwrap_or_else(|| {
-                self.styles.push(style);
-                self.styles.len() - 1
-            });
-        self.runs.push(Run {
-            end: u32::try_from(end).expect("a highlighted block is within the highlight limit"),
-            style: u16::try_from(index).expect("a theme has fewer styles than a block has bytes"),
-        });
-    }
-
-    fn finish(self) -> Highlight {
-        Highlight(Arc::new(Runs {
-            highlighted: true,
-            runs: self.runs.into(),
-            styles: self.styles.into(),
-            all: Default::default(),
-        }))
-    }
-}
-
-impl CodeBlock {
-    /// Owned highlighting storage. A plain block's palettes share one
-    /// backing; count it once. Highlighter state is not estimated.
-    pub(super) fn retained_bytes(&self) -> usize {
-        self.palettes[0].retained_bytes()
-            + if self.palettes[0].ptr_eq(&self.palettes[1]) {
-                0
-            } else {
-                self.palettes[1].retained_bytes()
-            }
-            + self.tail.as_ref().map_or(0, |tail| tail.text.capacity())
-    }
-
-    /// Share immutable prepared palettes across worker snapshots. Streaming
-    /// highlighter continuations are never cloned or transferred this way.
-    pub(super) fn settled_clone(&self) -> Self {
-        Self {
-            palettes: self.palettes.clone(),
-            tail: None,
-        }
-    }
-
-    pub(super) fn is_settled(&self) -> bool {
-        self.tail.is_none()
-    }
-
-    /// The font a block's paragraph is set in. Its spans name their own only
-    /// where highlighting or [`monospace`] chose one, relative to this.
-    pub(super) const FONT: iced::Font = iced::Font::MONOSPACE;
-
-    /// The most bytes of a block drawn as one paragraph; a longer one is drawn
-    /// a row per line.
-    pub(super) const PARAGRAPH: usize = prose_document::INLINE_CODE_BYTES;
-
-    /// A block that will not change.
-    pub(super) fn new(
-        language: Option<&str>,
-        code: &str,
-        theme: crate::settings::EditorSyntaxTheme,
-    ) -> Self {
-        let mut block = Self::open(language, code, theme);
-        block.settle();
-        block
-    }
-
-    /// A block that more text may be [added to](Self::extend).
-    pub(super) fn open(
-        language: Option<&str>,
-        code: &str,
-        theme: crate::settings::EditorSyntaxTheme,
-    ) -> Self {
-        let mut block = Self {
-            palettes: Default::default(),
-            tail: Some(Tail {
-                language: language.map(str::to_owned),
-                highlighter: language
-                    .filter(|_| Self::highlighted(code))
-                    .map(|language| crate::diff_view::SnippetHighlighter::new(language, theme)),
-                text: String::new(),
-                runs: [0; 2],
-            }),
-        };
-        block.write(code);
-        block
-    }
-
-    /// Whether a block holding `code` is small enough to highlight.
-    fn highlighted(code: &str) -> bool {
-        code.len() <= CachedItem::HIGHLIGHT_LIMIT
-    }
-
-    /// Makes this the block for `code`, and says whether it could: `code` has
-    /// to be the same fence with the same whole lines and anything at all
-    /// after them. A block that could not is left as it was.
-    ///
-    /// The lines are compared rather than assumed, because the caller only
-    /// knows that this was the last fence it saw, not that the Markdown still
-    /// reads the same text into it.
-    pub(super) fn extend(&mut self, language: Option<&str>, code: &str) -> bool {
-        let Some(tail) = &self.tail else {
-            return false;
-        };
-        let wanted = language.is_some() && Self::highlighted(code);
-        if tail.language.as_deref() != language
-            || tail.highlighter.is_some() != wanted
-            || !code.starts_with(tail.text.as_str())
-        {
-            return false;
-        }
-        self.write(code);
-        true
-    }
-
-    /// Gives up the state a block is extended from, once it will not be.
-    pub(super) fn settle(&mut self) {
-        self.tail = None;
-    }
-
-    /// Highlights everything in `code` past the block's whole lines.
-    fn write(&mut self, code: &str) {
-        let Some(tail) = &mut self.tail else {
-            return;
-        };
-        let Some(highlighter) = &mut tail.highlighter else {
-            // A plain block has no runs in either palette, but what it drew
-            // whole was its old text.
-            self.palettes = Default::default();
-            return;
-        };
-        let mut palettes =
-            [0, 1].map(|index| Writer::resume(&self.palettes[index], tail.runs[index]));
-        let mut start = tail.text.len();
-        for source in code[start..].split_inclusive('\n') {
-            let whole = source.ends_with('\n');
-            let syntax = if whole {
-                highlighter.line(source)
-            } else {
-                highlighter.unfinished(source)
-            };
-            let line = source
-                .strip_suffix("\r\n")
-                .or_else(|| source.strip_suffix('\n'))
-                .unwrap_or(source);
-            for (writer, syntax) in palettes.iter_mut().zip(&syntax) {
-                let mut end = start;
-                for span in crate::diff_view::syntax_spans(line, syntax) {
-                    end += span.text.len();
-                    writer.push(end, &span);
-                }
-            }
-            start += source.len();
-            if whole {
-                tail.text.push_str(source);
-                tail.runs = [palettes[0].runs.len(), palettes[1].runs.len()];
-            }
-        }
-        self.palettes = palettes.map(Writer::finish);
-    }
-
-    /// The block's highlighting in the palette the current appearance uses.
-    pub(super) fn highlight(&self, dark: bool) -> &Highlight {
-        &self.palettes[usize::from(dark)]
-    }
-
-    /// All of `code` drawn in each palette, for text short enough to keep
-    /// drawn rather than draw from its runs every time it is shown.
-    pub(super) fn drawn(
-        language: Option<&str>,
-        code: &str,
-        theme: crate::settings::EditorSyntaxTheme,
-    ) -> [Arc<[Span<'static, markdown::Uri>]>; 2] {
-        let block = Self::new(language, code, theme);
-        let light = block.highlight(false).all(code);
-        // A plain block is the same in both palettes.
-        let dark = if block.highlight(true).0.highlighted {
-            block.highlight(true).all(code)
-        } else {
-            light.clone()
-        };
-        [light, dark]
-    }
-}
-
-/// The language a fence's info string names: its first word.
-///
-/// What follows the language is for whatever runs the block - `rust,ignore`,
-/// `ts title="x.ts"` - and is neither a grammar to look up nor a caption.
-pub(super) fn fence_language(info: &str) -> Option<&str> {
-    info.split(|character: char| character == ',' || character.is_whitespace())
-        .find(|word| !word.is_empty())
-}
-
-pub(super) type PaletteMap = HashMap<u64, Highlight>;
-pub(super) type Palettes = [Arc<PaletteMap>; 2];
-pub(super) fn palettes(blocks: &HashMap<u64, CodeBlock>) -> Palettes {
-    std::array::from_fn(|dark| {
-        Arc::new(
-            blocks
-                .iter()
-                .map(|(key, block)| (*key, block.highlight(dark != 0).clone()))
-                .collect(),
-        )
-    })
-}
+pub(super) use syntax_fences::{CodeBlock, Highlight};
 
 /// The theme's colours that Markdown settings carry into what they build.
 ///
@@ -466,22 +46,6 @@ pub(super) fn inks(style: &markdown::Style) -> impl std::hash::Hash + use<> {
     )
 }
 
-fn palette(cached: &CachedItem, dark: bool) -> Arc<PaletteMap> {
-    cached
-        .palette_views
-        .as_ref()
-        .map(|palettes| palettes[usize::from(dark)].clone())
-        .unwrap_or_else(|| {
-            Arc::new(
-                cached
-                    .blocks
-                    .iter()
-                    .map(|(key, block)| (*key, block.highlight(dark).clone()))
-                    .collect(),
-            )
-        })
-}
-
 /// An item's parsed Markdown as an element that owns what it draws.
 pub(super) fn view(
     cached: &CachedItem,
@@ -496,7 +60,7 @@ pub(super) fn view(
         document: cached.document.clone().expect("prepared prose document"),
         root_path: 1,
         target,
-        blocks: palette(cached, cosmic::theme::is_dark()),
+        palette: cached.fences.palette(cosmic::theme::is_dark()),
         revision: cached.revision,
         flow_cache: cached.flow_cache.clone(),
         reader_memory: cached.reader_memory.clone(),
@@ -536,7 +100,7 @@ pub(super) fn content_view(
             .clone(),
         root_path: 2,
         target,
-        blocks: palette(cached, cosmic::theme::is_dark()),
+        palette: cached.fences.palette(cosmic::theme::is_dark()),
         revision: cached.revision,
         flow_cache: cached.flow_cache.clone(),
         reader_memory: cached.reader_memory.clone(),
@@ -586,7 +150,7 @@ fn renderer_for_test(cached: &CachedItem, items: &[markdown::Item], target: Targ
         document: prose_document::Document::from_items(items, preparation::retire_document),
         root_path: 1,
         target,
-        blocks: palette(cached, cosmic::theme::is_dark()),
+        palette: cached.fences.palette(cosmic::theme::is_dark()),
         revision: cached.revision,
         flow_cache: cached.flow_cache.clone(),
         reader_memory: cached.reader_memory.clone(),
@@ -618,7 +182,7 @@ struct Renderer {
     path: Vec<u32>,
     find: Option<u64>,
     target: Target,
-    blocks: Arc<PaletteMap>,
+    palette: syntax_fences::Palette,
     revision: u64,
     dark: bool,
 }
@@ -652,7 +216,7 @@ impl Renderer {
             reader_memory: self.reader_memory.clone(),
             reader_context: self.reader_context.clone(),
             figures: self.figures.clone(),
-            blocks: self.blocks.clone(),
+            palette: self.palette.clone(),
             revision: self.revision,
             dark: self.dark,
         }
@@ -1047,13 +611,7 @@ impl Renderer {
         source: &Arc<str>,
         reader_source: &super::reader_source::Source,
     ) -> Element<'static, Message> {
-        let highlight = (code.len() <= CachedItem::HIGHLIGHT_LIMIT)
-            .then(|| {
-                self.blocks
-                    .get(&fence_key(language.unwrap_or_default(), code))
-            })
-            .flatten()
-            .cloned();
+        let highlight = self.palette.get(language, code).cloned();
         let text = code_text_with_lines(
             source.clone(),
             self.document.code_lines(&self.path[self.root_path..]),
@@ -1092,7 +650,7 @@ impl Renderer {
             ),
             Some(
                 language
-                    .and_then(fence_language)
+                    .and_then(syntax_fences::fence_language)
                     .unwrap_or("Code")
                     .to_owned(),
             ),
@@ -1455,14 +1013,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_block_is_settled_and_an_open_one_is_not() {
-        let theme = crate::settings::EditorSyntaxTheme::Mocha;
-        let code = "let value = 1;";
-        assert!(CodeBlock::new(Some("rust"), code, theme).is_settled());
-        assert!(!CodeBlock::open(Some("rust"), code, theme).is_settled());
-    }
-
-    #[test]
     fn ordered_tasks_keep_native_numbers_checked_state_and_copied_markers() {
         use iced::advanced::{Layout, layout, widget::Tree};
         use iced_accessibility::accesskit::Role;
@@ -1751,33 +1301,34 @@ mod tests {
     #[test]
     fn prepared_palette_maps_are_shared_across_views_in_both_appearances() {
         let theme = crate::settings::EditorSyntaxTheme::Auto;
-        let blocks = (0..200)
-            .map(|key| (key, CodeBlock::new(Some("rust"), "let value = 1;", theme)))
-            .collect();
-        let prepared = palettes(&blocks);
+        let body = (0..200)
+            .map(|index| format!("```rust\nlet value = {index};\n```\n\n"))
+            .collect::<String>();
         let mut cached = CachedItem::new(
             &ItemContent::Text {
-                text: "body".into(),
+                text: body,
                 thinking: false,
                 phase: chat::Phase::Final,
             },
             theme,
         );
-        cached.blocks = blocks;
-        cached.palette_views = Some(prepared.clone());
+        cached.fences = cached.fences.reusable().publish();
+        let prepared = [cached.fences.palette(false), cached.fences.palette(true)];
         for _ in 0..1000 {
             for dark in [false, true] {
-                assert!(Arc::ptr_eq(
-                    &palette(&cached, dark),
-                    &prepared[usize::from(dark)]
-                ));
+                assert!(
+                    cached
+                        .fences
+                        .palette(dark)
+                        .ptr_eq(&prepared[usize::from(dark)])
+                );
             }
         }
-        let weak = Arc::downgrade(&prepared[0]);
+        let retained = prepared[0].watch();
         drop(prepared);
         drop(cached);
         preparation::retirement_barrier();
-        assert!(weak.upgrade().is_none());
+        assert!(!retained());
     }
     #[test]
     fn huge_inline_paragraph_does_not_materialize_presentation_on_ui_layout() {
@@ -2765,11 +2316,6 @@ mod tests {
         assert!(actual.ends_with("trailing\n"));
     }
 
-    const THEMES: [crate::settings::EditorSyntaxTheme; 2] = [
-        crate::settings::EditorSyntaxTheme::Auto,
-        crate::settings::EditorSyntaxTheme::SolarizedDark,
-    ];
-
     /// Every heading level is told from body text by its size or its weight.
     #[test]
     fn every_heading_level_differs_from_a_paragraph() {
@@ -2792,389 +2338,5 @@ mod tests {
             assert_eq!(style.font.family, settings.style.font.family);
             assert_eq!(style.link_color, settings.style.link_color);
         }
-    }
-
-    #[test]
-    fn code_selection_preserves_source_line_endings_and_trailing_newlines() {
-        for code in ["", "line", "line\n", "first\r\nsecond\r\n", "\n\n"] {
-            for language in [None, Some("rust")] {
-                let block =
-                    CodeBlock::new(language, code, crate::settings::EditorSyntaxTheme::Auto);
-                for dark in [false, true] {
-                    let rendered = block
-                        .highlight(dark)
-                        .all(code)
-                        .iter()
-                        .map(|span| span.text.as_ref())
-                        .collect::<String>();
-                    assert_eq!(rendered, code);
-                }
-            }
-        }
-    }
-
-    /// A block highlighted the way it was before it could be continued: the
-    /// whole text through [`crate::diff_view::highlight_snippet`], a palette
-    /// at a time. The fonts are then named where [`line`] names them, which
-    /// is the one thing it adds.
-    fn reference(
-        language: Option<&str>,
-        code: &str,
-        theme: crate::settings::EditorSyntaxTheme,
-    ) -> [Vec<Span<'static, markdown::Uri>>; 2] {
-        let syntax = language
-            .filter(|_| code.len() <= CachedItem::HIGHLIGHT_LIMIT)
-            .map(|language| crate::diff_view::highlight_snippet(code, language, theme));
-        [0, 1].map(|index| {
-            let mut spans = Vec::new();
-            for (number, source) in code.split_inclusive('\n').enumerate() {
-                let line = source
-                    .strip_suffix("\r\n")
-                    .or_else(|| source.strip_suffix('\n'))
-                    .unwrap_or(source);
-                let start = spans.len();
-                match &syntax {
-                    Some(lines) => spans.extend(
-                        crate::diff_view::syntax_spans(
-                            line,
-                            lines[index].get(number).map_or(&[][..], Vec::as_slice),
-                        )
-                        .into_iter()
-                        .map(|span| {
-                            let mut owned = Span::new(span.text.into_owned());
-                            owned.font = span.font;
-                            owned.color = span.color;
-                            owned
-                        }),
-                    ),
-                    None => spans.push(Span::new(line.to_owned())),
-                }
-                if monospace::covers(line) {
-                    for span in &mut spans[start..] {
-                        span.font = Some(monospace::concrete(span.font.unwrap_or(CodeBlock::FONT)));
-                    }
-                }
-                if source.len() > line.len() {
-                    spans.push(Span::new(source[line.len()..].to_owned()));
-                }
-            }
-            spans
-        })
-    }
-
-    fn assert_draws(
-        block: &CodeBlock,
-        code: &str,
-        expected: &[Vec<Span<'static, markdown::Uri>>; 2],
-        case: &str,
-    ) {
-        for dark in [false, true] {
-            assert_eq!(
-                block.highlight(dark).all(code).as_ref(),
-                expected[usize::from(dark)].as_slice(),
-                "{case}, dark: {dark}"
-            );
-        }
-    }
-
-    /// Text whose highlighting depends on the lines before it: a comment and
-    /// a string that each run over several lines, so a block continued from
-    /// the wrong state colors what follows them wrongly.
-    const STATEFUL: &str = "/* a comment\n   that runs on */ fn main() {\n    let text = \"a string\n        over two lines\";\n    // caf\u{e9} \u{2192} done\n\tlet tabbed = 1;\n}\n\n/* open";
-
-    fn sources() -> Vec<(&'static str, String)> {
-        vec![
-            ("stateful", STATEFUL.to_owned()),
-            ("crlf", STATEFUL.replace('\n', "\r\n")),
-            ("no final newline", "fn main() {}\nlet x = 1;".to_owned()),
-            ("blank lines", "\n\nfn a() {}\n\n\n".to_owned()),
-            (
-                "a very long line",
-                format!(
-                    "let long = \"{}\";\nlet next = {}1;\n",
-                    "x".repeat(3_000),
-                    "1 + ".repeat(300)
-                ),
-            ),
-        ]
-    }
-
-    /// Whether a source is short enough to cut finely and check at every
-    /// piece; an unfinished line is highlighted again for each piece of it.
-    fn short(code: &str) -> bool {
-        code.len() < 512
-    }
-
-    /// The ways of cutting `code` into the pieces a stream delivers: where a
-    /// fixed sequence scatters the cuts, in frames of a set size, and for a
-    /// short source a character at a time.
-    fn splits(code: &str) -> Vec<Vec<usize>> {
-        let boundaries: Vec<usize> = (1..=code.len())
-            .filter(|end| code.is_char_boundary(*end))
-            .collect();
-        let every = |step: usize| -> Vec<usize> {
-            boundaries
-                .iter()
-                .copied()
-                .filter(|end| end % step == 0 || *end == code.len())
-                .collect()
-        };
-        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-        let sparse = if short(code) { 61 } else { 56 };
-        let scattered = boundaries
-            .iter()
-            .copied()
-            .filter(|end| {
-                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                seed >> sparse == 0 || *end == code.len()
-            })
-            .collect();
-        if short(code) {
-            vec![boundaries.clone(), every(7), every(48), scattered]
-        } else {
-            vec![every(251), scattered]
-        }
-    }
-
-    /// A fence streamed in any pieces is the fence highlighted in one go, in
-    /// both palettes, at every point on the way.
-    #[test]
-    fn a_block_continued_in_pieces_draws_what_the_whole_block_does() {
-        for theme in THEMES {
-            for (name, code) in sources() {
-                for language in [Some("rust"), Some("no-such-language"), None] {
-                    for ends in splits(&code) {
-                        let mut block = CodeBlock::open(language, "", theme);
-                        for end in ends {
-                            let prefix = &code[..end];
-                            assert!(block.extend(language, prefix), "{name} at {end}");
-                            if short(&code) || end == code.len() {
-                                assert_draws(
-                                    &block,
-                                    prefix,
-                                    &reference(language, prefix, theme),
-                                    &format!("{name} {language:?} at {end}"),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Built in one go, a block is what it was before blocks could be
-    /// continued.
-    #[test]
-    fn a_whole_block_draws_what_it_always_did() {
-        for theme in THEMES {
-            for (name, code) in sources() {
-                for language in [Some("rust"), Some("sh"), None] {
-                    assert_draws(
-                        &CodeBlock::new(language, &code, theme),
-                        &code,
-                        &reference(language, &code, theme),
-                        name,
-                    );
-                }
-            }
-        }
-    }
-
-    /// The last line of an open fence is whatever the stream has written of
-    /// it, including the start of the fence that will close it. When the
-    /// rest arrives that line leaves the block, which goes back to its last
-    /// whole line rather than starting again.
-    #[test]
-    fn a_fence_that_closes_mid_piece_gives_back_its_unfinished_line() {
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
-        let mut block = CodeBlock::open(Some("rust"), "let a = 1;\n/* open\n``", theme);
-        assert!(block.extend(Some("rust"), "let a = 1;\n/* open\n"));
-        assert_draws(
-            &block,
-            "let a = 1;\n/* open\n",
-            &reference(Some("rust"), "let a = 1;\n/* open\n", theme),
-            "the closed fence",
-        );
-        assert!(block.extend(Some("rust"), "let a = 1;\n/* open\nstill */ b();\n"));
-        assert_draws(
-            &block,
-            "let a = 1;\n/* open\nstill */ b();\n",
-            &reference(Some("rust"), "let a = 1;\n/* open\nstill */ b();\n", theme),
-            "a fence that carried on instead",
-        );
-    }
-
-    /// Anything other than more of the same fence is refused, and refusing
-    /// leaves the block drawing what it drew.
-    #[test]
-    fn a_block_is_only_continued_by_its_own_text() {
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
-        let code = "fn main() {\n    let x = 1;\n";
-        let mut block = CodeBlock::open(Some("rust"), code, theme);
-        for (language, other) in [
-            (Some("rust"), "fn main() {\n    let y = 1;\n}\n"),
-            (Some("rust"), "fn main() {\n"),
-            (Some("python"), "fn main() {\n    let x = 1;\n}\n"),
-            (None, "fn main() {\n    let x = 1;\n}\n"),
-        ] {
-            assert!(!block.extend(language, other), "{language:?} {other:?}");
-            assert_draws(
-                &block,
-                code,
-                &reference(Some("rust"), code, theme),
-                "refused",
-            );
-        }
-        let mut settled = CodeBlock::new(Some("rust"), code, theme);
-        assert!(!settled.extend(Some("rust"), "fn main() {\n    let x = 1;\n}\n"));
-    }
-
-    /// A fence that outgrows what is highlighted is drawn plain from its
-    /// first line, as one that arrived that large is.
-    #[test]
-    fn a_block_that_outgrows_highlighting_starts_again_plain() {
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
-        let line = "let value = cache.get(&key).map(|entry| entry.len());\n";
-        let small = line.repeat(CachedItem::HIGHLIGHT_LIMIT / line.len());
-        let large = format!("{small}{line}");
-        assert!(small.len() <= CachedItem::HIGHLIGHT_LIMIT && large.len() > small.len());
-        let mut block = CodeBlock::open(Some("rust"), &small[..small.len() / 2], theme);
-        assert!(block.extend(Some("rust"), &small));
-        assert!(
-            block
-                .highlight(true)
-                .all(&small)
-                .iter()
-                .any(|span| span.color.is_some())
-        );
-        assert!(!block.extend(Some("rust"), &large));
-        let mut plain = CodeBlock::open(Some("rust"), &large, theme);
-        assert_draws(
-            &plain,
-            &large,
-            &reference(Some("rust"), &large, theme),
-            "over the limit",
-        );
-        assert!(
-            plain
-                .highlight(true)
-                .all(&large)
-                .iter()
-                .all(|span| span.color.is_none())
-        );
-        let larger = format!("{large}{line}let tail");
-        assert!(plain.extend(Some("rust"), &larger));
-        assert_draws(
-            &plain,
-            &larger,
-            &reference(Some("rust"), &larger, theme),
-            "and growing",
-        );
-    }
-
-    /// A row draws a line of a block from the block's runs alone. Every line
-    /// drawn that way is what the whole block draws for it.
-    #[test]
-    fn each_line_of_a_block_draws_what_the_whole_block_draws_for_it() {
-        for theme in THEMES {
-            for (name, code) in sources() {
-                for language in [Some("rust"), None] {
-                    let block = CodeBlock::new(language, &code, theme);
-                    for dark in [false, true] {
-                        let highlight = block.highlight(dark);
-                        let mut lines = Vec::new();
-                        let mut start = 0;
-                        for line in code.split_inclusive('\n') {
-                            lines.extend(
-                                highlight
-                                    .spans(&code, start..start + line.len())
-                                    .iter()
-                                    .cloned(),
-                            );
-                            start += line.len();
-                        }
-                        assert_eq!(
-                            lines.as_slice(),
-                            highlight.all(&code).as_ref(),
-                            "{name} {language:?} dark: {dark}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// A paragraph shapes again whenever its spans are new ones, so a short
-    /// block draws whole from the same spans each time its row is built, for
-    /// as long as a row holds them, and from new ones once its text grows.
-    #[test]
-    fn a_block_draws_whole_from_the_same_spans_until_it_grows() {
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
-        for language in [Some("rust"), None] {
-            let code = "let a = 1;\n";
-            let mut block = CodeBlock::open(language, code, theme);
-            for dark in [false, true] {
-                let first = block.highlight(dark).all(code);
-                assert!(
-                    Arc::ptr_eq(&first, &block.highlight(dark).all(code)),
-                    "{language:?} dark: {dark}"
-                );
-                assert!(
-                    Arc::ptr_eq(&first, &block.highlight(dark).clone().all(code)),
-                    "{language:?} dark: {dark}, shared"
-                );
-                let drawn = Arc::downgrade(&first);
-                drop(first);
-                assert!(
-                    drawn.upgrade().is_none(),
-                    "{language:?} dark: {dark}, kept by no row"
-                );
-            }
-            let grown = "let a = 1;\nlet b = 2;\n";
-            assert!(block.extend(language, grown));
-            for dark in [false, true] {
-                let drawn = block
-                    .highlight(dark)
-                    .all(grown)
-                    .iter()
-                    .map(|span| span.text.as_ref())
-                    .collect::<String>();
-                assert_eq!(drawn, grown, "{language:?} dark: {dark}");
-            }
-        }
-    }
-
-    /// An open answer keeps every fence it has, so a fence's highlighting
-    /// costs a few bytes for each byte of code rather than a span and a copy
-    /// of the text for every token (#1072). Spans exist only for the rows
-    /// being drawn.
-    #[test]
-    fn a_fence_keeps_both_palettes_for_less_than_drawing_one() {
-        let code = (0..1_000)
-            .map(|line| {
-                format!("fn block_{line}(x: u64) -> u64 {{ x.wrapping_mul({line}) ^ 7 }}\n")
-            })
-            .collect::<String>();
-        assert!(code.len() <= CachedItem::HIGHLIGHT_LIMIT);
-        let block = CodeBlock::new(
-            Some("rust"),
-            &code,
-            crate::settings::EditorSyntaxTheme::Auto,
-        );
-        let spans = block.highlight(true).all(&code).len();
-        assert!(
-            spans > 10 * 1_000,
-            "the fence is highlighted token by token"
-        );
-        // What one palette held as spans before #1072, not counting the copy
-        // of each token's text they owned.
-        let drawn = spans * std::mem::size_of::<Span<'static, markdown::Uri>>();
-        assert!(
-            4 * block.retained_bytes() <= drawn,
-            "{} bytes kept for {} bytes of code; {drawn} bytes drawn in {spans} spans",
-            block.retained_bytes(),
-            code.len()
-        );
     }
 }

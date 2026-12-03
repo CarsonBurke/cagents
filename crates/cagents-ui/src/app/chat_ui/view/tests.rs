@@ -9640,7 +9640,7 @@ fn refresh_reparses_tail_colliding_rewrites_and_invalidates_retained_turns() {
     assert_ne!(before, fingerprints(&runtime, true));
     let codes = |runtime: &Runtime| {
         let mut codes = Vec::new();
-        super::super::for_each_fence(runtime.cache["answer"].markdown.items(), &mut |_, code| {
+        syntax_fences::for_each_fence(runtime.cache["answer"].markdown.items(), &mut |_, code| {
             codes.push(code.to_owned());
         });
         codes
@@ -10025,7 +10025,7 @@ fn every_markdown_block_is_drawn() {
         crate::settings::EditorSyntaxTheme::Auto,
     );
     assert_eq!(
-        cached.blocks.len(),
+        cached.fences.len(),
         2,
         "the quoted fence and the top-level one"
     );

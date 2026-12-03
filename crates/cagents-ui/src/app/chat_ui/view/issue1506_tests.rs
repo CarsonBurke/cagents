@@ -327,7 +327,7 @@ fn large_diagnostic_preview_and_find_are_bounded_while_full_copy_keeps_exact_sou
     let cached = &runtime.cache["error"];
     assert!(cached.diagnostic);
     assert!(cached.markdown.items().is_empty());
-    assert!(cached.blocks.is_empty());
+    assert!(cached.fences.is_empty());
     let revision = cached.revision;
     let original = runtime.snapshot.items[0].clone();
     let mut snapshot = runtime.snapshot.as_ref().clone();
@@ -1804,7 +1804,7 @@ fn task_reports_hide_short_and_huge_bodies_without_losing_outcome_or_exact_copy(
         );
         let cached = &runtime.cache["task-report"];
         assert!(cached.markdown.items().is_empty());
-        assert!(cached.blocks.is_empty());
+        assert!(cached.fences.is_empty());
         assert!(!cached.source.provisional());
         assert_eq!(cached.source.retained_tail_capacity(), 0);
         let surface = report_surface(&runtime, "task-report");
@@ -1995,7 +1995,7 @@ fn report_details_and_late_find_prepare_original_markdown_and_restore_disclosure
                 "explicit disclosure must prepare original Markdown"
             );
             assert!(
-                !cached.blocks.is_empty(),
+                !cached.fences.is_empty(),
                 "the original fenced code block is prepared too"
             );
             assert!(!cached.source.provisional());
@@ -2049,7 +2049,7 @@ fn report_details_and_late_find_prepare_original_markdown_and_restore_disclosure
                 cached.markdown.items().is_empty(),
                 "collapse releases parsed report Markdown"
             );
-            assert!(cached.blocks.is_empty());
+            assert!(cached.fences.is_empty());
             assert!(!cached.source.provisional());
             assert_eq!(cached.source.retained_tail_capacity(), 0);
             let collapsed = report_surface(live, "disclosed-report");
@@ -2363,7 +2363,7 @@ fn report_async_disclosure_closes_without_resurrection_from_queued_preparation()
         preparation::drain_fixture(live);
         let cached = &live.presentation_cache()["queued-report"];
         assert!(cached.markdown.items().is_empty());
-        assert!(cached.blocks.is_empty());
+        assert!(cached.fences.is_empty());
         assert_eq!(cached.report_expanded, Some(false));
         assert!(!live.preparation.contains("queued-report"));
     }
@@ -2372,7 +2372,7 @@ fn report_async_disclosure_closes_without_resurrection_from_queued_preparation()
     preparation::drain_fixture(live);
     let cached = &live.presentation_cache()["queued-report"];
     assert!(!cached.placeholder && !cached.markdown.items().is_empty());
-    assert!(!cached.blocks.is_empty());
+    assert!(!cached.fences.is_empty());
     assert_eq!(cached.report_expanded, Some(true));
     assert_eq!(
         live.item_copy_text(CopyPart::Text, &report.content),
@@ -2423,11 +2423,10 @@ fn busy_report_ready_and_collapse_release_actual_worker_canonical_and_palette() 
             let cached = &live.presentation_cache()["busy-report"];
             assert!(!cached.placeholder && !cached.markdown.items().is_empty());
             let palette = cached
-                .blocks
-                .values()
-                .next()
+                .fences
+                .palette(false)
+                .get(Some("rust"), "let actual = true;\n")
                 .unwrap()
-                .highlight(false)
                 .watch();
             assert!(palette());
             assert!(
@@ -2446,7 +2445,7 @@ fn busy_report_ready_and_collapse_release_actual_worker_canonical_and_palette() 
                 .items()
                 .is_empty()
         );
-        assert!(live.presentation_cache()["busy-report"].blocks.is_empty());
+        assert!(live.presentation_cache()["busy-report"].fences.is_empty());
         assert!(!live.preparation.contains("busy-report"));
         assert!(
             !palette(),

@@ -10747,10 +10747,7 @@ mod prepared_disclosure_tests {
         let cached = &live.cache["prepared-thought"];
         let revision = cached.revision;
         let item = cached.item.clone().expect("prepared item owner");
-        let palettes = cached
-            .palette_views
-            .clone()
-            .expect("worker prepared syntax palettes");
+        let palettes = [cached.fences.palette(false), cached.fences.palette(true)];
         app.cards
             .insert(target.card, CardRuntime::Chat(Box::new(live)));
         for expanded in [true, false, true] {
@@ -10765,9 +10762,8 @@ mod prepared_disclosure_tests {
                 "disclosure must not rebuild prepared prose"
             );
             assert!(Arc::ptr_eq(cached.item.as_ref().unwrap(), &item));
-            let current = cached.palette_views.as_ref().unwrap();
-            assert!(Arc::ptr_eq(&current[0], &palettes[0]));
-            assert!(Arc::ptr_eq(&current[1], &palettes[1]));
+            assert!(cached.fences.palette(false).ptr_eq(&palettes[0]));
+            assert!(cached.fences.palette(true).ptr_eq(&palettes[1]));
         }
     }
 }
