@@ -27,6 +27,7 @@
 //! Antigravity's subagents are listed apart from the parent, with the steps
 //! of theirs that reach its session; see [`subagents`].
 use super::{Adapter, MetadataWake, ProcessSpec, QueuedInput, Step};
+use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Capabilities, Choice, Command, Event, Item, ItemContent, Launch, PlanState, PlanStep,
     PromptMode, Request, RequestKind, Role, SkillReach, SlashCommand, ToolStatus,
@@ -1117,7 +1118,7 @@ impl Acp {
     ) -> Result<Step, String> {
         let bytes = blocks
             .iter()
-            .map(|block| serde_json::to_vec(block).map_or(0, |encoded| encoded.len()))
+            .map(|block| encoded_len(block, usize::MAX).unwrap_or_default())
             .sum::<usize>();
         let held = self.queued.iter().map(|queued| queued.bytes).sum::<usize>();
         if self.queued.len() >= MAX_QUEUED || held + bytes > MAX_QUEUED_BYTES {

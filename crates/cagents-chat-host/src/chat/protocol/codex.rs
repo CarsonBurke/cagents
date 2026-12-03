@@ -5,6 +5,7 @@
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
 use super::{Adapter, EmbeddedFrame, HeldStop, ProcessSpec, ServerIdentity, Step, TransportSpec};
 use crate::account::{self, LiveReport};
+use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Answer, Attachment, Capabilities, ChangeKind, Choice, Command, CommandAction, Event,
     Field, FileChange, Item, ItemContent, Launch, Model, Phase, PlanState, PlanStep, PromptMode,
@@ -59,6 +60,7 @@ fn skill_source<'a>(path: &str, others: impl Iterator<Item = &'a str>) -> String
 }
 
 const MAX_PENDING: usize = 128;
+const MAX_EARLY_TURNS: usize = 8;
 const MAX_MODELS: usize = 512;
 const MAX_ACTIVE_ITEMS: usize = 128;
 const MAX_CHILD_HYDRATION_FRAMES: usize = 128;
@@ -729,7 +731,6 @@ enum Pending {
         /// Completion can precede this exact request's acknowledgement.
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
-        early_bytes: usize,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
@@ -1032,25 +1033,9 @@ impl ChildFrameBuffer {
             return None;
         }
 
-        let mut count = ChildFrameBytes(self.encoded_bytes);
-        serde_json::to_writer(&mut count, frame).ok()?;
-        Some(count.0)
-    }
-}
-
-struct ChildFrameBytes(usize);
-
-impl std::io::Write for ChildFrameBytes {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > MAX_CHILD_HYDRATION_BYTES - self.0 {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        let available = MAX_CHILD_HYDRATION_BYTES - self.encoded_bytes;
+        let bytes = encoded_len(frame, available).ok()?;
+        Some(self.encoded_bytes + bytes)
     }
 }
 
@@ -1090,9 +1075,15 @@ struct TurnDiff {
     shown: bool,
 }
 
+#[derive(Clone)]
+struct EarlyCompletion {
+    turn: Value,
+    encoded_bytes: usize,
+}
+
 #[derive(Clone, Default)]
 struct EarlyNotification {
-    completed: Option<Value>,
+    completed: Option<EarlyCompletion>,
     /// Later activity cannot be undone by an old RPC reply after scalar idle.
     superseded: bool,
     preview: crate::chat::notification::Preview,
@@ -1758,10 +1749,8 @@ impl Codex {
         };
         let id = string(turn, "id")?;
         if execution.turn.is_none() {
-            let bytes = serde_json::to_vec(turn)
-                .map_err(|error| error.to_string())?
-                .len();
-            if execution.early.len() >= 8
+            let bytes = encoded_len(turn, usize::MAX).map_err(|error| error.to_string())?;
+            if execution.early.len() >= MAX_EARLY_TURNS
                 || execution.early_bytes.saturating_add(bytes)
                     > crate::agent_execution::MAX_RESULT_BYTES
             {
@@ -2998,7 +2987,7 @@ impl Adapter for Codex {
                         let mut params = json!({"threadId":self.thread,"input":input});
                         if self.selection_dirty { params["model"] = json!(self.selected); params["effort"] = json!(self.reasoning); }
                         self.notification_revision = self.notification_revision.wrapping_add(1);
-                        self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new(), early_bytes: 0 })?;
+                        self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new() })?;
                         self.notification_turn = None;
                         step.notification_preview = Some(Default::default());
                         self.suggestion_turn = None;
@@ -4036,7 +4025,7 @@ impl Codex {
                             self.turn = Some(id.to_owned());
                             self.notification_turn = Some(id.to_owned());
                             let completion = self.receive(json!({"method":"turn/completed",
-                            "params":{"threadId":self.thread,"turn":completed}}))?;
+                            "params":{"threadId":self.thread,"turn":completed.turn}}))?;
                             step.events.extend(completion.events);
                             step.writes.extend(completion.writes);
                         }
@@ -4570,21 +4559,26 @@ impl Codex {
                     method == "turn/started" || self.notification_turn.as_deref() == Some(turn_id);
                 if !current {
                     step.suppress_current_notification = true;
-                    if let Some(Pending::Turn { early, early_bytes, .. }) =
+                    if let Some(Pending::Turn { early, .. }) =
                         self.pending.values_mut().find(|pending| matches!(pending,
                             Pending::Turn { notification_revision, .. } if *notification_revision == self.notification_revision))
                     {
-                        let bytes = serde_json::to_vec(turn).map_err(|error| error.to_string())?.len();
-                        let previous = early.get(turn_id).and_then(|entry| entry.completed.as_ref()).map(serde_json::to_vec)
-                            .transpose().map_err(|error| error.to_string())?.map_or(0, |value| value.len());
-                        let next_bytes = early_bytes.saturating_sub(previous).saturating_add(bytes);
-                        if (!early.contains_key(turn_id) && early.len() >= 8)
-                            || next_bytes > crate::agent_execution::MAX_RESULT_BYTES
-                        {
-                            return Err("Codex notification completion exceeded pending request correlation capacity".into());
+                        let limit_error = "Codex notification completion exceeded pending request correlation capacity";
+                        if early.len() >= MAX_EARLY_TURNS && !early.contains_key(turn_id) {
+                            return Err(limit_error.into());
                         }
-                        *early_bytes = next_bytes;
-                        early.entry(turn_id.to_owned()).or_default().completed = Some(turn.clone());
+                        let retained_bytes: usize = early
+                            .iter()
+                            .filter(|(id, _)| id.as_str() != turn_id)
+                            .filter_map(|(_, entry)| entry.completed.as_ref())
+                            .map(|completed| completed.encoded_bytes)
+                            .sum();
+                        let available = crate::agent_execution::MAX_RESULT_BYTES - retained_bytes;
+                        let encoded_bytes = encoded_len(turn, available).map_err(|_| limit_error.to_owned())?;
+                        early.entry(turn_id.to_owned()).or_default().completed = Some(EarlyCompletion {
+                            turn: turn.clone(),
+                            encoded_bytes,
+                        });
                     }
                 }
                 if method == "turn/started" {
@@ -5148,7 +5142,7 @@ impl Codex {
                 && let Some(Pending::Turn { early, .. }) = self.pending.values_mut().find(|pending|
                     matches!(pending, Pending::Turn { notification_revision, .. } if *notification_revision == self.notification_revision))
                 {
-                    if !early.contains_key(&turn) && early.len() >= 8 {
+                    if !early.contains_key(&turn) && early.len() >= MAX_EARLY_TURNS {
                         return Err("Codex notification context exceeded pending request correlation capacity".into());
                     }
                     let context = early.entry(turn).or_default();

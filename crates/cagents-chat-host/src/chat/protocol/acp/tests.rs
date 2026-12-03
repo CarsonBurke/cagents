@@ -1534,6 +1534,30 @@ fn statuses(step: &Step) -> Vec<(bool, &str)> {
 }
 
 #[test]
+fn queued_byte_budget_counts_each_compact_block() {
+    let mut acp = adapter(&[], None);
+    let blocks = vec![
+        json!({"type":"text","text":"Interpret \"café\".\n"}),
+        json!({"type":"image","mimeType":"image/png","data":"AAECAwQF"}),
+    ];
+    let block_bytes: usize = blocks.iter().map(|block| block.to_string().len()).sum();
+    acp.queue("first".into(), vec![], blocks.clone(), vec![])
+        .unwrap();
+    assert_eq!(acp.queued[0].bytes, block_bytes);
+
+    // Account for earlier queued data without allocating a full size fixture.
+    acp.queued[0].bytes = MAX_QUEUED_BYTES - block_bytes;
+    acp.queue("fills budget".into(), vec![], blocks.clone(), vec![])
+        .unwrap();
+    assert_eq!(acp.queued[1].bytes, block_bytes);
+    assert!(
+        acp.queue("over budget".into(), vec![], blocks, vec![])
+            .is_err()
+    );
+    assert_eq!(acp.queued.len(), 2);
+}
+
+#[test]
 fn a_message_queued_during_a_turn_waits_in_the_adapter() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);

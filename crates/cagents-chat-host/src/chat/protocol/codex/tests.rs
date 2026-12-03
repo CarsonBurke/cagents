@@ -1757,22 +1757,45 @@ fn notification_early_completion_buffer_is_bounded_and_replay_replaces_in_place(
     for _ in 0..32 {
         adapter.receive(frame("same-old-turn")).unwrap();
     }
-    let (count, bytes) = adapter
+    let mut full = frame("same-old-turn");
+    let turn = &mut full["params"]["turn"];
+    let text = "\"café\"\n";
+    // Keep each item within its own limit while filling the turn budget.
+    turn["items"] = json!([
+        {"id":"first","type":"agentMessage","text":text},
+        {"id":"second","type":"agentMessage","text":text},
+        {"id":"third","type":"agentMessage","text":text},
+    ]);
+    let padding = crate::agent_execution::MAX_RESULT_BYTES - turn.to_string().len();
+    for (index, item) in turn["items"].as_array_mut().unwrap().iter_mut().enumerate() {
+        let bytes = padding / 3 + usize::from(index < padding % 3);
+        item["text"] = json!(format!("{text}{}", "x".repeat(bytes)));
+    }
+    adapter.receive(full.clone()).unwrap();
+    let early = adapter
         .pending
         .values()
         .find_map(|pending| match pending {
-            Pending::Turn {
-                early, early_bytes, ..
-            } => Some((early.len(), *early_bytes)),
+            Pending::Turn { early, .. } => Some(early),
             _ => None,
         })
         .unwrap();
-    assert_eq!(count, 1);
-    let raw = frame("same-old-turn");
+    assert_eq!(early.len(), 1);
+    let completed = early["same-old-turn"].completed.as_ref().unwrap();
     assert_eq!(
-        bytes,
-        serde_json::to_vec(&raw["params"]["turn"]).unwrap().len()
+        completed.encoded_bytes,
+        crate::agent_execution::MAX_RESULT_BYTES
     );
+    assert_eq!(completed.turn, full["params"]["turn"]);
+    assert!(
+        adapter
+            .receive(frame("over-byte-budget"))
+            .unwrap_err()
+            .contains("correlation capacity")
+    );
+
+    // Replacing the large result with a smaller one releases its byte charge.
+    adapter.receive(frame("same-old-turn")).unwrap();
     for index in 0..7 {
         adapter
             .receive(frame(&format!("unrelated-{index}")))
