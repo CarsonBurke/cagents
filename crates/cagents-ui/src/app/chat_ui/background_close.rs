@@ -561,7 +561,10 @@ impl Cagents {
                     return Ok((Vec::new(), false));
                 }
                 let count = releasable.len();
-                let mut client = connect_close_daemon(false)?;
+                let socket = crate::terminal::ipc::daemon_socket_path()
+                    .map_err(|error| error.to_string())?;
+                let mut client =
+                    ControlClient::connect(&socket).map_err(|error| error.to_string())?;
                 let mut acknowledged = Vec::new();
                 for receipt in releasable {
                     match client.acknowledge_chat_close(receipt) {
