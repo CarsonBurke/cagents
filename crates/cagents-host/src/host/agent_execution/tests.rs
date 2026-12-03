@@ -1806,7 +1806,10 @@ fn only_an_unattended_agent_stops_its_detached_work_on_close() {
     )
     .unwrap();
     private.proof = Some(host.lock().unwrap().proof().clone());
-    let launch = (accepted.agent.id, HostedSession::Chat(private));
+    let launch = (accepted.agent.id, HostedSession::Chat(private.clone()));
+    private.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    private.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let projected = HostedSession::Chat(private);
     {
         let registry = registry(&host).unwrap();
         registry
@@ -1814,15 +1817,20 @@ fn only_an_unattended_agent_stops_its_detached_work_on_close() {
             .unwrap()
             .reserve_agent_launch(launch.0, &launch.1)
             .unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .adopt_authenticated_agent_session(std::slice::from_ref(&launch.1), &projected)
+            .unwrap();
         assert_eq!(
             detached_work_on_startup_close(&host, launch.1.id(), Some(&launch)),
             DetachedWork::Stop,
-            "the exact private launch belongs to the unattended agent",
+            "the updated private launch still belongs to the unattended agent",
         );
         registry
             .lock()
             .unwrap()
-            .clear_quiescent_agent_launch(launch.0, &launch.1)
+            .clear_quiescent_agent_launch(launch.0, &projected)
             .unwrap();
     }
     dispatch_accepted(&host, accepted.clone()).unwrap();

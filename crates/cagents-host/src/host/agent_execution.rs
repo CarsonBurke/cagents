@@ -2302,8 +2302,15 @@ pub(super) fn detached_work_on_startup_close(
     let agent = registry.agent_for_session(session).and_then(|agent| {
         if agent.is_none()
             && let Some((id, source)) = pending
-            && registry.pending_agent_launch(*id)?.as_ref() == Some(source)
         {
+            let durable = registry.pending_agent_launch(*id)?;
+            if !source.has_complete_proof()
+                || !durable
+                    .as_ref()
+                    .is_some_and(|durable| durable.same_process(source))
+            {
+                return Err("The pending managed launch changed its exact process".into());
+            }
             return registry.agent(*id).map(Some);
         }
         Ok(agent)
