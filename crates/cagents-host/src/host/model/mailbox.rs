@@ -100,6 +100,13 @@ const ELIGIBLE_PENDING: &str = "m.state = 'pending'
     AND NOT EXISTS(SELECT 1 FROM messages asked WHERE asked.id = m.reply_to
         AND asked.wait_until_ms > :now)";
 
+fn prepare_delivery_claim(db: &Connection) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
+    db.prepare_cached(&format!(
+        "UPDATE messages AS m SET state = 'delivered', delivered_session = :session,
+             settled_ms = :now WHERE m.id = :id AND {ELIGIBLE_PENDING}"
+    ))
+}
+
 /// Whether a message to `agent`'s conversation waits to be delivered. A
 /// follow-up given to that agent then goes behind it, so messages and
 /// prompts reach the agent in the order they were accepted.
@@ -143,8 +150,8 @@ fn earlier_message_waits(db: &Connection, id: MessageId, now: u64) -> Result<boo
 pub(crate) enum MessageHandoff {
     /// The message is settled and `Accepted` is the run it became.
     Accepted(Box<crate::agent_execution::Accepted>),
-    /// It was already settled, by another delivery or its recipient.
-    Settled,
+    /// The message is already settled or still held for a waiting asker.
+    Unavailable,
     /// An earlier message to the same recipient has not reached it yet.
     Behind,
     /// Every agent slot is taken.
@@ -673,10 +680,8 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    /// Settles each of `ids` as given to `session`, together: either every
-    /// one still pending is settled or none is. Returns those it settled, in
-    /// the order given; the rest were already settled, by another delivery
-    /// or by their recipient reading them.
+    /// Atomically claims all eligible `ids` for `session` and returns them
+    /// in the order given. A reply held for a waiting asker stays pending.
     pub(crate) fn deliver_messages(
         &mut self,
         ids: &[MessageId],
@@ -689,15 +694,13 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let mut settled = Vec::with_capacity(ids.len());
         {
-            let mut update = tx
-                .prepare_cached(
-                    "UPDATE messages SET state = 'delivered', delivered_session = ?2, settled_ms = ?3
-                     WHERE id = ?1 AND state = 'pending'",
-                )
-                .map_err(|error| error.to_string())?;
+            let mut update = prepare_delivery_claim(&tx).map_err(|error| error.to_string())?;
+            let session = session.to_string();
             for id in ids {
                 if update
-                    .execute(params![id.to_string(), session.to_string(), now as i64])
+                    .execute(rusqlite::named_params! {
+                        ":id": id.to_string(), ":session": session, ":now": now as i64,
+                    })
                     .map_err(|error| error.to_string())?
                     == 1
                 {
@@ -759,16 +762,16 @@ impl Registry {
         if earlier_message_waits(&tx, id, now)? {
             return Ok(MessageHandoff::Behind);
         }
-        let claimed = tx
-            .execute(
-                "UPDATE messages SET state = 'delivered', delivered_session = ?2, settled_ms = ?3
-                 WHERE id = ?1 AND state = 'pending'",
-                params![id.to_string(), session.to_string(), now as i64],
-            )
+        let claimed = prepare_delivery_claim(&tx)
+            .and_then(|mut update| {
+                update.execute(rusqlite::named_params! {
+                    ":id": id.to_string(), ":session": session.to_string(), ":now": now as i64,
+                })
+            })
             .map_err(|error| error.to_string())?
             == 1;
         if !claimed {
-            return Ok(MessageHandoff::Settled);
+            return Ok(MessageHandoff::Unavailable);
         }
         // Dropping the transaction returns a message that cannot become a run
         // yet to its queue.
@@ -1991,6 +1994,9 @@ mod tests {
             [question.id]
         );
         assert_eq!(released, Some(100));
+        // An immediate courier handover cannot claim a reply before its
+        // asker has had a chance to read it.
+        assert!(!registry.deliver_message(reply.id, a.0, 50).unwrap());
         // An unrelated read leaves the reply for its asker...
         let replies = Inbox {
             all: false,
@@ -2021,6 +2027,7 @@ mod tests {
         };
         assert!(!ids(99).contains(&late.id));
         assert!(ids(100).contains(&late.id));
+        assert!(registry.deliver_message(late.id, a.0, 100).unwrap());
     }
 
     #[test]

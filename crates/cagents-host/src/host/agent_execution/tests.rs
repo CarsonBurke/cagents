@@ -6331,7 +6331,7 @@ fn sessions_message_their_parent_peers_and_the_user_and_replies_find_their_asker
         return;
     }
     let (host, request, _) = fixture();
-    let _courier = mailbox::Courier::start(&host).unwrap();
+    let courier = mailbox::Courier::start(&host).unwrap();
     let session_of = |agent: AgentId| {
         registry(&host)
             .unwrap()
@@ -6533,25 +6533,32 @@ fn sessions_message_their_parent_peers_and_the_user_and_replies_find_their_asker
         assert!(refused.is_err(), "{refused:?}");
     }
 
-    // A reply to a waiting asker is held for it, not given to its conversation.
+    // The reply command requests immediate delivery. An active ask still
+    // gets first access to its answer.
     let question = send(&child_authority, To::Parent, "Which branch?", Some(60_000)).unwrap();
     delivered(&question.message);
-    let answer = send(
-        &parent_authority,
-        To::Sender(question.message.id.to_string()),
-        "main",
-        None,
+    let Reply::Handed(answer) = process(
+        &host,
+        parent_authority.clone(),
+        Operation::Deliver(Outgoing {
+            to: To::Sender(question.message.id.to_string()),
+            body: "main".into(),
+            wait_ms: None,
+        }),
     )
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(stored(&answer.message).state, Delivery::Pending);
+    .unwrap() else {
+        panic!("expected a handed receipt");
+    };
+    let answer = answer.delivery.sent.message;
+    courier.wake_and_wait_for_scan();
+    assert_eq!(stored(&answer).state, Delivery::Pending);
     assert!(read(&parent_authority, Some(question.message.id)).is_empty());
     let answers = read(&child_authority, Some(question.message.id));
     assert_eq!(
         answers.iter().map(|m| m.id).collect::<Vec<_>>(),
-        [answer.message.id]
+        [answer.id]
     );
-    assert_eq!(stored(&answer.message).state, Delivery::Read);
+    assert_eq!(stored(&answer).state, Delivery::Read);
 
     close(&host, &parent_authority, child.agent.id).unwrap();
     close(&host, &Authority::default(), parent.agent.id).unwrap();
