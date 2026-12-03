@@ -119,7 +119,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
             working_directory: cwd.clone(),
             directory_fd: None,
             directory_identity: None,
-        prepared_account: None,
+            prepared_account: None,
             mailbox_recognition: None,
             mailbox_recipients: Vec::new(),
             mailbox_batches: 0,
