@@ -40,7 +40,8 @@ impl Cagents {
     /// The task is the read, when one starts.
     pub(super) fn request_opening_name(&mut self, target: Target) -> Option<Task<Message>> {
         // The transcript is on the device, which a remote window cannot read.
-        if crate::device::is_remote()
+        if self.shared_views.reopening.is_some()
+            || crate::device::is_remote()
             || self
                 .chat_ui
                 .channel_names

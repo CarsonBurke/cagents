@@ -21801,6 +21801,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                 upgrade_committed: false,
                 resume_committed: false,
                 upgrade_admission: None,
+                reopening_admission: None,
             })),
         );
         app.cards.remove(&card);
@@ -21861,6 +21862,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                     upgrade_committed: false,
                     resume_committed: false,
                     upgrade_admission: None,
+                    reopening_admission: None,
                 })),
             );
             let _ = app.update(receipt);
@@ -27706,6 +27708,7 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
                 upgrade_committed: false,
                 resume_committed: false,
                 upgrade_admission: None,
+                reopening_admission: None,
             })),
             "return" => Phase::Returning {
                 target,
@@ -27725,6 +27728,7 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
                     upgrade_committed: false,
                     resume_committed: false,
                     upgrade_admission: None,
+                    reopening_admission: None,
                 }))
             }
             _ => Phase::Closing {
@@ -28013,6 +28017,7 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
                 upgrade_committed: false,
                 resume_committed: false,
                 upgrade_admission: None,
+                reopening_admission: None,
             })),
         );
         app.cards.remove(&card);
@@ -28093,6 +28098,7 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
                     upgrade_committed: false,
                     resume_committed: false,
                     upgrade_admission: None,
+                    reopening_admission: None,
                 })),
             );
             let _ = app.update(receipt);

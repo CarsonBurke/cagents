@@ -87,6 +87,7 @@ fn current_owner(pane: &mut Pane) -> Session {
 struct ScriptedDaemon {
     providers: Arc<Mutex<Vec<Session>>>,
     resolutions: Arc<Mutex<Vec<Session>>>,
+    commands: Arc<Mutex<Vec<(TerminalId, crate::chat::Command)>>>,
     connections: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>>,
     stopped: Arc<AtomicBool>,
     visibility_cancellations: Arc<AtomicUsize>,
@@ -116,12 +117,21 @@ impl ScriptedDaemon {
     }
 
     fn with_attachment(upgrade: Option<UpgradeScript>, refuse_attachment: bool) -> Self {
+        Self::with_workspace(upgrade, refuse_attachment, false)
+    }
+
+    fn with_workspace(
+        upgrade: Option<UpgradeScript>,
+        refuse_attachment: bool,
+        reopening: bool,
+    ) -> Self {
         let socket = crate::terminal_ipc::daemon_socket_path().unwrap();
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let listener = UnixListener::bind(socket).unwrap();
         listener.set_nonblocking(true).unwrap();
         let providers = Arc::new(Mutex::new(Vec::new()));
         let resolutions = Arc::new(Mutex::new(Vec::new()));
+        let commands = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(Mutex::new(Vec::new()));
         let stopped = Arc::new(AtomicBool::new(false));
         let visibility_cancellations = Arc::new(AtomicUsize::new(0));
@@ -129,6 +139,7 @@ impl ScriptedDaemon {
         let cancellations = visibility_cancellations.clone();
         let recorded = providers.clone();
         let resolved = resolutions.clone();
+        let sent = commands.clone();
         let sockets = connections.clone();
         let stop = stopped.clone();
         let worker = std::thread::spawn(move || {
@@ -155,6 +166,7 @@ impl ScriptedDaemon {
                 drop(held);
                 let recorded = recorded.clone();
                 let resolved = resolved.clone();
+                let sent = sent.clone();
                 let proof = proof.clone();
                 let upgrade = upgrade.clone();
                 let stop = stop.clone();
@@ -188,6 +200,13 @@ impl ScriptedDaemon {
                                     crate::terminal_ipc::StartupState::Ready,
                                 ),
                             },
+                            ClientRequest::ReadWorkspaceMetadata {
+                                query: crate::workspace_model::metadata::Query::Identity,
+                            } if reopening => ServerMessage::Error(ProtocolError::new(
+                                ProtocolErrorCode::StoreBusy,
+                                "The replacement is reopening the shared workspace and its writers",
+                                true,
+                            )),
                             ClientRequest::ResolveUpgradeChat { source } => {
                                 resolved.lock().unwrap().push(source.clone());
                                 if let Some(script) = &upgrade {
@@ -275,6 +294,14 @@ impl ScriptedDaemon {
                                     response: ServerResponse::Accepted,
                                 }
                             }
+                            ClientRequest::ChatCommand { chat_id, command }
+                            | ClientRequest::ChatDeliver { chat_id, command, .. }
+                                if reopening =>
+                            {
+                                assert_eq!(chat_id, upgrade.as_ref().unwrap().canonical.id);
+                                sent.lock().unwrap().push((chat_id, command));
+                                ServerMessage::Response { response: ServerResponse::Accepted }
+                            }
                             other => panic!("unexpected startup request: {other:?}"),
                         };
                         if let Err(error) = write_frame(
@@ -312,6 +339,7 @@ impl ScriptedDaemon {
         Self {
             providers,
             resolutions,
+            commands,
             connections,
             stopped,
             visibility_cancellations,
@@ -1685,6 +1713,203 @@ fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
         assert!(loaded.pending_chat_admissions.is_empty());
     }
     assert!(app.card_state(pane.id).unwrap().existence.is_open());
+}
+
+fn exercise_reopening_attachment(change_while_attaching: bool) {
+    let (mut app, active, hidden, mut pane, identity) = cached_chat();
+    let CardKind::Chat(source) = &mut pane.kind else {
+        unreachable!()
+    };
+    source.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let source = source.clone();
+    let mut canonical = source.clone();
+    let proof = scripted_proof();
+    canonical.proof = Some(proof.clone());
+    let daemon = ScriptedDaemon::with_workspace(
+        Some(UpgradeScript {
+            source: source.clone(),
+            canonical: canonical.clone(),
+            refuse_lineage: false,
+            attachable: Vec::new(),
+        }),
+        false,
+        true,
+    );
+    let text = "Continue in the same conversation";
+    app.chat_ui = chat_ui::State::with_drafts(HashMap::from([(pane.id, text.into())]));
+    app.card_state_mut(pane.id).unwrap().kind = CardKind::Chat(source.clone());
+    Arc::make_mut(&mut app.durable).active_channel = Some(hidden);
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    app.startup_gate.initial_panes.capture(
+        crate::instance::WindowRestorePolicy::ExistingOnly,
+        app.durable.cards.iter(),
+    );
+    let disk = tempfile::tempdir().unwrap();
+    let database = disk.path().join("reopening.sqlite");
+    let boot = crate::model::BootId::new("boot");
+    let (writer, _) = crate::session::SessionRuntime::open(&database, boot.clone()).unwrap();
+    app.session = Some(writer);
+    app.persist();
+    app.session
+        .as_ref()
+        .unwrap()
+        .flush(Duration::from_secs(5))
+        .unwrap();
+    let startup = app.initialize_runtimes();
+    settle(&mut app, startup);
+    assert!(app.chat_awaiting_admission(pane.id));
+
+    // Presentation differs from the last committed view. This still needs a
+    // SeedView, although the exact chat's identity and placement agree.
+    pane.title = "The committed title".into();
+    let mut view = View::empty(hidden);
+    view.panes.push(pane.clone());
+    let mut shared = model(identity, active, hidden, view);
+    // A completed transfer retires the old membership only. The one pane
+    // matching the saved destination remains the exact owner.
+    let mut former_view = View::empty(active);
+    former_view.retired.push(pane.id);
+    shared.views.push(former_view);
+    let scope = Scope::Channel(hidden);
+    let (tx, requests) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let connected = app.apply_workspace_model_update(ModelUpdate::ConnectedReopening {
+        model: shared.clone(),
+        closed: vec![],
+        proof: proof.clone(),
+    });
+    let mut changed = false;
+    settle_observing(&mut app, connected, |app, message| {
+        if change_while_attaching
+            && !changed
+            && matches!(
+                &message,
+                Message::ChatUi(chat_ui::Action::ReopeningReady(..))
+            )
+        {
+            changed = true;
+            let mut foreign = shared.clone();
+            foreign.identity = uuid::Uuid::new_v4();
+            let task = app.apply_workspace_model_update(ModelUpdate::ConnectedReopening {
+                model: foreign,
+                closed: vec![],
+                proof: proof.clone(),
+            });
+            drop(task);
+        }
+        Some(message)
+    });
+    assert!(!app.shared_views.initialized.contains(&scope));
+    assert!(queued_seed_requests(&requests).is_empty());
+    assert_eq!(
+        app.durable.pending_chat_admissions.get(&pane.id),
+        Some(&source)
+    );
+    assert_eq!(daemon.resolutions(), vec![source.clone(), source.clone()]);
+    assert_eq!(daemon.requests(), vec![canonical.clone()]);
+
+    let (ready, target) = match app.cards.get(&pane.id).unwrap() {
+        CardRuntime::Chat(runtime) => (runtime.startup_host_proof(), runtime.target),
+        _ => panic!("saved chat missing"),
+    };
+    if change_while_attaching {
+        assert!(changed);
+        assert!(ready.is_none());
+        assert!(app.chat_awaiting_admission(pane.id));
+        assert_eq!(
+            app.card_state(pane.id).unwrap().kind,
+            CardKind::Chat(source)
+        );
+        assert!(daemon.commands.lock().unwrap().is_empty());
+        return;
+    }
+
+    assert_eq!(ready, Some(proof.clone()));
+    assert!(!app.chat_awaiting_admission(pane.id));
+    assert_eq!(
+        app.card_state(pane.id).unwrap().kind,
+        CardKind::Chat(source.clone())
+    );
+    let sent = app.handle_chat_ui(chat_ui::Action::Submit(
+        target,
+        crate::chat::PromptMode::Send,
+    ));
+    settle(&mut app, sent);
+    assert!(daemon.commands.lock().unwrap().iter().any(|(id, command)| {
+        *id == canonical.id
+            && matches!(command, crate::chat::Command::Prompt { text: submitted, .. } if submitted == text)
+    }));
+    assert!(queued_seed_requests(&requests).is_empty());
+    assert_eq!(
+        app.durable.pending_chat_admissions.get(&pane.id),
+        Some(&source)
+    );
+    app.persist();
+    let mut writer = app.session.take().unwrap();
+    writer.flush(Duration::from_secs(5)).unwrap();
+    writer.shutdown();
+    drop(writer);
+    let (writer, restored) = crate::session::SessionRuntime::open(&database, boot).unwrap();
+    let restored = restored.unwrap();
+    assert_eq!(
+        restored.pending_chat_admissions.get(&pane.id),
+        Some(&source)
+    );
+    assert!(
+        restored
+            .cards
+            .iter()
+            .any(|card| { card.id == pane.id && card.kind == CardKind::Chat(source.clone()) })
+    );
+
+    app.session = Some(writer);
+    let mut writable = shared;
+    writable.sequence += 1;
+    writable.views[0].panes[0].kind = CardKind::Chat(canonical.clone());
+    let connected = app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+        model: writable.clone(),
+        closed: vec![],
+        proof: Some(proof.clone()),
+    });
+    settle(&mut app, connected);
+    assert!(app.chat_has_reopening_attachment(pane.id));
+    let seed = queued_seed_requests(&requests)
+        .remove(&scope)
+        .expect("migration can begin once the writer returns");
+    let admission = app.apply_workspace_model_update(seeded_view(seed, &writable, &writable));
+    settle(&mut app, admission);
+    assert!(app.shared_views.initialized.contains(&scope));
+    assert!(!app.chat_has_reopening_attachment(pane.id));
+    assert!(!app.durable.pending_chat_admissions.contains_key(&pane.id));
+    assert_eq!(
+        app.card_state(pane.id).unwrap().kind,
+        CardKind::Chat(canonical)
+    );
+    assert_eq!(
+        daemon.commands.lock().unwrap().len(),
+        1,
+        "migration must not resend"
+    );
+    match app.cards.get(&pane.id).unwrap() {
+        CardRuntime::Chat(runtime) => assert_eq!(runtime.startup_host_proof(), Some(proof)),
+        _ => panic!("canonical chat missing"),
+    }
+}
+
+#[test]
+fn reopening_workspace_attaches_exact_retained_chat_and_leaves_migration_pending() {
+    if isolated("reopening_workspace_attaches_exact_retained_chat_and_leaves_migration_pending") {
+        return;
+    }
+    exercise_reopening_attachment(false);
+}
+
+#[test]
+fn reopening_workspace_rejects_late_attachment_after_registry_mismatch() {
+    if isolated("reopening_workspace_rejects_late_attachment_after_registry_mismatch") {
+        return;
+    }
+    exercise_reopening_attachment(true);
 }
 
 #[test]

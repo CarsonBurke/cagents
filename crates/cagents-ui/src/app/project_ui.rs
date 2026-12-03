@@ -3480,6 +3480,7 @@ pub(in crate::app) mod tests {
         };
         drop(app.apply_workspace_model_update(
             super::super::workspace_model_sync::ModelUpdate::ConnectedClosed {
+                proof: None,
                 model,
                 closed: vec![],
             },

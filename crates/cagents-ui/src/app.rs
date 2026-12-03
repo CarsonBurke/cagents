@@ -8032,6 +8032,9 @@ impl Cagents {
     }
 
     fn commit_chat_session(&mut self, card: CardId, session: crate::chat::Session) {
+        if self.chat_has_reopening_attachment(card) {
+            return;
+        }
         match self.install_chat_session(card, session) {
             Some(true) => {
                 let saved = self.shared_window_snapshot();
@@ -8598,9 +8601,10 @@ impl Cagents {
     /// Storing it would blank the card header, the card's accessible name and
     /// the window title all at once, so the card keeps the name it already had.
     fn apply_reported_title(&mut self, id: CardId, title: String) -> bool {
-        if self
-            .card_state(id)
-            .is_some_and(|card| self.managed_agent_title(card).is_some())
+        if self.shared_views.reopening.is_some()
+            || self
+                .card_state(id)
+                .is_some_and(|card| self.managed_agent_title(card).is_some())
         {
             return false;
         }

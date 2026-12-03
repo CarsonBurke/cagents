@@ -381,6 +381,21 @@ fn view_scope_hold<'a>(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WorkspaceReopening {
+    Observed(HostSessionProof),
+    Unverified,
+}
+
+impl WorkspaceReopening {
+    pub(super) fn proof(&self) -> Option<&HostSessionProof> {
+        match self {
+            Self::Observed(proof) => Some(proof),
+            Self::Unverified => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) removals: HashMap<CardId, Option<removal::RemovalSource>>,
@@ -440,6 +455,10 @@ pub(super) struct State {
     held_descriptor_clones: std::cell::Cell<usize>,
     /// The daemon answered this window without a shared model to give.
     pub(super) registry_unavailable: bool,
+    /// The authenticated successor can observe the committed model, but its
+    /// shared writer is not available yet.
+    pub(super) reopening: Option<WorkspaceReopening>,
+    reopening_chats: HashSet<CardId>,
     /// This window joined the registry and has not yet told it which projects
     /// it has open; the next complete reconciliation does.
     pub(super) unintroduced_projects: bool,
@@ -693,6 +712,8 @@ impl State {
             order_rewrites: _,
             held_descriptor_clones: _,
             registry_unavailable,
+            reopening,
+            reopening_chats,
             unintroduced_projects,
             project_order_offered,
             project_moves_in_flight,
@@ -740,6 +761,8 @@ impl State {
             metadata_revisions: metadata_revisions.clone(),
             closed: closed.clone(),
             registry_unavailable: *registry_unavailable,
+            reopening: reopening.clone(),
+            reopening_chats: reopening_chats.clone(),
             unintroduced_projects: *unintroduced_projects,
             project_order_offered: *project_order_offered,
             project_moves_in_flight: *project_moves_in_flight,
@@ -2626,6 +2649,7 @@ impl Cagents {
 
     pub(super) fn publish_view_changes(&mut self) {
         if self.shared_views.applying
+            || self.shared_views.reopening.is_some()
             || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
             return;
@@ -2669,6 +2693,9 @@ impl Cagents {
         projection: ViewProjection<'_>,
         projected_scopes: Vec<Scope>,
     ) -> bool {
+        if self.shared_views.reopening.is_some() {
+            return false;
+        }
         let mut phase = WorkspaceProjectionTiming::new(matches!(projection, ViewProjection::All));
         for scope in projected_scopes {
             // Its baseline already lists exactly its panes, none of them yet
@@ -3619,7 +3646,9 @@ impl Cagents {
         &mut self,
         repository: Option<(&[&Path], &HashSet<Scope>)>,
     ) -> Task<Message> {
-        self.publish_unpublished_local_chats();
+        if self.shared_views.reopening.is_none() {
+            self.publish_unpublished_local_chats();
+        }
         // A watcher snapshot can announce the destination before the explicit
         // transfer response arrives. Rebase before selecting either owner.
         self.retarget_transferred_pane_updates(None);
@@ -3643,6 +3672,114 @@ impl Cagents {
                 .as_ref()
                 .map_or(ViewProjection::All, ViewProjection::Structural),
             Some(&topology),
+        )
+    }
+
+    pub(super) fn set_workspace_reopening(&mut self, status: Option<WorkspaceReopening>) {
+        if self.shared_views.reopening != status {
+            self.shared_views.reopening = status;
+            self.shared_views.reopening_chats.clear();
+            self.forget_reopening_chat_starts();
+        }
+    }
+
+    pub(super) fn reopening_chat_scope(
+        &self,
+        card: CardId,
+        source: &crate::chat::Session,
+    ) -> Option<&Scope> {
+        let proof = self.shared_views.reopening.as_ref()?.proof()?;
+        if self.durable.workspace_model_identity != Some(self.workspace_model.identity)
+            || !matches!(
+                source.native_continuity,
+                crate::chat::NativeContinuity::RetainedClaudeActor { .. }
+            )
+            || !source.has_valid_native_continuity()
+            || source
+                .launch
+                .session_id
+                .as_ref()
+                .is_none_or(String::is_empty)
+            || source.proof.as_ref().is_none_or(|old| {
+                !old.is_complete() || old == proof || old.boot_id != proof.boot_id
+            })
+            || !self
+                .startup_gate
+                .initial_panes
+                .existing_only(card, source.id)
+            || self.durable.pending_chat_admissions.get(&card) != Some(source)
+            || !self.shared_views.attached.contains(&card)
+            || self.durable.local_only_cards.contains(&card)
+            || self.shared_views.quarantined.contains(&card)
+            || self.shared_views.closed.contains(&card)
+            || self.pane_close_owned(card)
+            || self.pane_transfer_pending(card)
+            || self
+                .shared_views
+                .pending
+                .iter()
+                .any(|(_, _, change)| change.pane_id() == card)
+            || !self.card_state(card).is_some_and(|state| {
+                state.existence.is_open()
+                    && matches!(&state.kind, CardKind::Chat(local) if local == source)
+            })
+        {
+            return None;
+        }
+        let mut listed = self.workspace_model.views.iter().flat_map(|view| {
+            view.panes
+                .iter()
+                .filter(move |pane| pane.id == card)
+                .map(move |pane| (view, pane))
+        });
+        let (view, pane) = listed.next()?;
+        if listed.next().is_some()
+            || view.retired.contains(&card)
+            || !matches!(&pane.kind, CardKind::Chat(canonical) if canonical == source)
+            || pane.scope.as_ref() != self.durable.card_scopes.get(&card)
+            || self.shared_views.blocked.contains(&view.scope)
+            || self.shared_views.seed_failures.contains_key(&view.scope)
+            || matches!(&view.scope, Scope::Channel(id)
+                if self.channel_ui.is_deleting(*id) || self.channel_ui.was_deleted(*id))
+            || self.local_scopes_listing(card).as_slice() != std::slice::from_ref(&view.scope)
+        {
+            return None;
+        }
+        Some(&view.scope)
+    }
+
+    fn attach_reopening_chats(&mut self) -> Task<Message> {
+        let Some(proof) = self
+            .shared_views
+            .reopening
+            .as_ref()
+            .and_then(WorkspaceReopening::proof)
+        else {
+            return Task::none();
+        };
+        let candidates = self
+            .durable
+            .pending_chat_admissions
+            .iter()
+            .filter_map(|(&card, source)| {
+                if self.shared_views.reopening_chats.contains(&card)
+                    || !self.chat_awaiting_admission(card)
+                    || self.chat_start_pending(card)
+                {
+                    return None;
+                }
+                let scope = self.reopening_chat_scope(card, source)?;
+                Some((card, source.clone(), scope.clone(), proof.clone()))
+            })
+            .collect::<Vec<_>>();
+        Task::batch(
+            candidates
+                .into_iter()
+                .map(|(card, source, scope, proof)| {
+                    self.shared_views.reopening_chats.insert(card);
+                    self.attach_reopening_chat(card, source, scope, proof)
+                })
+                .collect::<Vec<_>>(),
         )
     }
 
@@ -3738,6 +3875,9 @@ impl Cagents {
         }
         self.shared_views.applying = true;
         let mut tasks = Vec::new();
+        if !presentation {
+            tasks.push(self.attach_reopening_chats());
+        }
         // The first authoritative snapshot of an original scope still belongs
         // to startup even if the gate already reported incomplete recovery.
         // Capture before optimistic edits or alias projection add local panes.
@@ -4587,6 +4727,11 @@ impl Cagents {
         }
         current.extend(retained_upgrades);
         for shared in &view.panes {
+            // The committed snapshot can name a retained actor without
+            // admitting the view's migration or other chat effects.
+            if self.shared_views.reopening.is_some() && matches!(shared.kind, CardKind::Chat(_)) {
+                continue;
+            }
             if self.shared_views.quarantined.contains(&shared.id) {
                 // A new terminal its view accepted and fences waits for no
                 // Insert: the view holds it. It shows as a fenced pane, whose
@@ -4695,6 +4840,7 @@ impl Cagents {
                 tasks.push(pending);
                 current.extend(saved_copy);
             }
+            self.return_to_shared_chat_admission(pane.id);
             self.prepare_shared_chat_upgrade(pane);
             if self.chat_awaiting_admission(pane.id) {
                 let (task, saved_copy) = self.admit_shared_chat(pane);

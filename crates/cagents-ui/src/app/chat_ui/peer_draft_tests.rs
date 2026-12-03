@@ -255,6 +255,7 @@ fn a_window_starting_the_draft_itself_keeps_its_own_start() {
             disconnect: None,
             upgrade_committed: false,
             upgrade_admission: None,
+            reopening_admission: None,
             resume_committed: false,
         })),
     );

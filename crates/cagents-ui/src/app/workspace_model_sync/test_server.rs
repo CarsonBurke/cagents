@@ -26,6 +26,28 @@ pub(super) fn publisher_reply(
     .unwrap();
 }
 
+pub(super) fn reply_to_identity(
+    peer: &mut std::os::unix::net::UnixStream,
+    proof: &crate::model::HostSessionProof,
+    identity: uuid::Uuid,
+) {
+    let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+    assert_eq!(
+        request.request,
+        ClientRequest::ReadWorkspaceMetadata {
+            query: Query::Identity
+        }
+    );
+    publisher_reply(
+        peer,
+        proof,
+        request.request_id,
+        ServerMessage::Response {
+            response: ServerResponse::WorkspaceMetadata(Reply::Identity(identity)),
+        },
+    );
+}
+
 pub(super) fn publisher_connection(
     serve: impl FnOnce(&mut std::os::unix::net::UnixStream, &crate::model::HostSessionProof)
     + Send
@@ -83,6 +105,7 @@ fn observe_fixture(
                 response: ServerResponse::WorkspaceSnapshot { model, closed },
             },
         );
+        reply_to_identity(peer, proof, identity);
         let send_labels = |peer: &mut std::os::unix::net::UnixStream| {
             let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
             assert_eq!(

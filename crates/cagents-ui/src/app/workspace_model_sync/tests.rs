@@ -21,6 +21,7 @@ fn receipt_response(model: WorkspaceModel) -> ServerResponse {
 
 use super::test_server::{
     connected, connected_with_closed, observed, published, publisher_connection, publisher_reply,
+    reply_to_identity,
 };
 
 #[test]
@@ -721,6 +722,7 @@ fn agent_and_rank_edges_carry_canonical_rows_without_full_reads() {
                     },
                 },
             );
+            reply_to_identity(peer, proof, identity);
             if removed {
                 labels(peer);
             }
@@ -966,6 +968,7 @@ fn a_view_edge_applies_to_the_held_view_and_reads_only_the_scope_it_cannot() {
         );
         let watch: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
         assert_eq!(watch.request, ClientRequest::WatchWorkspaceModel);
+        let identity = watched.identity;
         send(
             &mut peer,
             Some(watch.request_id),
@@ -976,6 +979,7 @@ fn a_view_edge_applies_to_the_held_view_and_reads_only_the_scope_it_cannot() {
                 },
             },
         );
+        reply_to_identity(&mut peer, &proof, identity);
         for (sequence, ((edit, effects), read)) in (1..).zip(edges.into_iter().zip(reads)) {
             send(
                 &mut peer,
@@ -3336,6 +3340,7 @@ fn closed_identity_survives_deleted_scope_reconnect_until_registry_changes() {
     }];
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: baseline.clone(),
             closed: vec![],
         }),
@@ -3362,6 +3367,7 @@ fn closed_identity_survives_deleted_scope_reconnect_until_registry_changes() {
     // the already observed close across a connection loss.
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: baseline.clone(),
             closed: vec![],
         }),
@@ -3371,6 +3377,7 @@ fn closed_identity_survives_deleted_scope_reconnect_until_registry_changes() {
     baseline.identity = uuid::Uuid::new_v4();
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: baseline,
             closed: vec![],
         }),
@@ -3408,6 +3415,7 @@ fn absent_close_survives_scope_deletion_and_blocks_a_delayed_agent_arrival() {
         app.workspace_model_tx = sent;
         drop(
             app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                proof: None,
                 model: baseline,
                 closed: vec![],
             }),
@@ -3540,6 +3548,7 @@ fn baseline_closed_identities_fence_adoption_before_reconciliation() {
     assert!(!app.durable.cards.iter().any(|card| card.id == pane.id));
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: replacement,
             closed: vec![pane.id],
         }),
@@ -3710,6 +3719,7 @@ fn publisher_waits_for_observer_identity_and_acknowledges_every_baseline() {
     let old = registry(vec![shared(channel, &repository, "Old", 0)]);
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: old.clone(),
             closed: vec![],
         }),
@@ -3731,6 +3741,7 @@ fn publisher_waits_for_observer_identity_and_acknowledges_every_baseline() {
     assert_eq!(app.workspace_model.identity, old.identity);
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: replacement.clone(),
             closed: vec![],
         }),
@@ -3781,6 +3792,7 @@ fn delayed_observer_edge_cannot_mutate_a_replacement_registry() {
     let original = registry(vec![shared(channel, &repository, "Old registry", 0)]);
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: original.clone(),
             closed: vec![],
         }),
@@ -3790,6 +3802,7 @@ fn delayed_observer_edge_cannot_mutate_a_replacement_registry() {
     replacement.channels[0].title = "Replacement registry".into();
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: replacement.clone(),
             closed: vec![],
         }),
@@ -5554,6 +5567,7 @@ fn a_closed_identity_baseline_runs_the_restore_ready_empty_channel_sweep() {
     };
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model,
             closed: vec![],
         }),
@@ -6450,6 +6464,7 @@ fn a_connection_while_loads_wait_reconciles_them_first() {
 
     drop(app.update(Message::WorkspaceModelObserved(
         ModelUpdate::ConnectedClosed {
+            proof: None,
             model,
             closed: Vec::new(),
         },
@@ -7746,6 +7761,7 @@ fn a_reconnection_in_a_run_meets_the_window_reconciled_and_leaves_nothing_owed()
         .channels
         .push(shared(created, &repository, "Spawned", 1));
     edges.push(ModelUpdate::ConnectedClosed {
+        proof: None,
         model: connected,
         closed: Vec::new(),
     });

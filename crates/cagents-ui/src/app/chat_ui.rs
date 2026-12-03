@@ -462,6 +462,7 @@ pub enum Action {
     RetryRefusedView(Target),
     Switch(CardId),
     Ready(Target, Ready),
+    ReopeningReady(Target, Ready),
     ReadyAfterExitedQueue(Target, TerminalId, Arc<Vec<chat::QueuedMessage>>, Ready),
     AccountCommitted(Target, Ready, Result<(), String>),
     UpgradeCommitted(Target, Ready, Result<(), String>),
@@ -1117,6 +1118,7 @@ impl Action {
             Self::RetryRefusedView(..) => "RetryRefusedView",
             Self::Switch(..) => "Switch",
             Self::Ready(..) => "Ready",
+            Self::ReopeningReady(..) => "ReopeningReady",
             Self::ReadyAfterExitedQueue(..) => "ReadyAfterExitedQueue",
             Self::AccountCommitted(..) => "AccountCommitted",
             Self::UpgradeCommitted(..) => "UpgradeCommitted",
@@ -1322,6 +1324,7 @@ impl Action {
         matches!(
             self,
             Self::Ready(..)
+                | Self::ReopeningReady(..)
                 | Self::ReadyAfterExitedQueue(..)
                 | Self::DraftStartCheckpointed(..)
                 | Self::DraftPermissionResolved(..)
@@ -1513,6 +1516,8 @@ struct Attempt {
     resume_committed: bool,
     /// Exact authoritative target; only authenticated upgrade resolution may bind its draft.
     upgrade_admission: Option<chat::Session>,
+    /// Scope and observer proof for an attach that does not admit the view.
+    reopening_admission: Option<(crate::workspace_model::views::Scope, HostSessionProof)>,
 }
 
 struct LocalReturn {
@@ -4063,6 +4068,7 @@ pub(super) struct Runtime {
     pub(super) target: Target,
     pub(super) session: chat::Session,
     connection: Connection,
+    reopening: Option<(crate::workspace_model::views::Scope, chat::Session)>,
     /// Set only by exact shared-view retirement, independently of transport failure.
     closed_elsewhere: bool,
     /// The usage limit stopping the conversation, as the daemon judges it.
@@ -5786,6 +5792,7 @@ impl Runtime {
             status: Default::default(),
             finished_stamp: None,
             connection,
+            reopening: None,
             closed_elsewhere: false,
             usage_limit: None,
             limit_refresh_pending: false,
@@ -10474,6 +10481,7 @@ impl Cagents {
                 upgrade_committed: false,
                 resume_committed: false,
                 upgrade_admission: None,
+                reopening_admission: None,
                 recovery: Some(AccountRecovery {
                     source: source.clone(),
                     committed: false,
@@ -11458,6 +11466,9 @@ impl Cagents {
     /// is still the one shown. Its shared panes, if any, are on the strip by
     /// now, so the pane appears only when the scope proved to be empty.
     pub(super) fn run_deferred_default_pane(&mut self) -> Task<Message> {
+        if self.shared_views.reopening.is_some() {
+            return Task::none();
+        }
         let Some((scope, path)) = self.shared_views.deferred_default.take() else {
             return Task::none();
         };
@@ -11493,11 +11504,12 @@ impl Cagents {
         }
         // A daemon without a shared model never admits the scope, so its
         // windows keep offering the pane at once, as before.
-        if wait_for_shared
-            && let Some(scope) = self.default_pane_scope(&directory)
-            && (self.shared_registry_connecting()
-                || (self.workspace_model.identity != crate::workspace_model::NO_REGISTRY
-                    && !self.shared_views.scope_settled(&scope)))
+        if let Some(scope) = self.default_pane_scope(&directory)
+            && (self.shared_views.reopening.is_some()
+                || wait_for_shared
+                    && (self.shared_registry_connecting()
+                        || (self.workspace_model.identity != crate::workspace_model::NO_REGISTRY
+                            && !self.shared_views.scope_settled(&scope))))
         {
             self.shared_views.deferred_default = Some((scope, directory));
             return Task::none();
@@ -12819,9 +12831,11 @@ impl Cagents {
         // leaves in the daemon is given up when it answers, as for a close.
         match self.chat_ui.phases.remove(&card) {
             Some(Phase::Starting(attempt)) => {
-                self.chat_ui
-                    .abandoned
-                    .insert(attempt.target, attempt.session);
+                if attempt.reopening_admission.is_none() {
+                    self.chat_ui
+                        .abandoned
+                        .insert(attempt.target, attempt.session);
+                }
             }
             Some(Phase::Closing { target, .. }) => {
                 if let Some(session) = self.chat_return_session(card) {
@@ -13850,6 +13864,9 @@ impl Cagents {
         upgrade_admission: Option<chat::Session>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
     ) -> Task<Message> {
+        if self.shared_views.reopening.is_some() {
+            return Task::none();
+        }
         // A fenced pane's saved session is unconfirmed: reconnecting or
         // resuming it could act for an agent that is no longer this pane's.
         if self.shared_views.quarantined.contains(&card) {
@@ -13900,6 +13917,7 @@ impl Cagents {
                 upgrade_committed: false,
                 resume_committed: false,
                 upgrade_admission: upgrade_admission.clone(),
+                reopening_admission: None,
             })),
         );
         let sender = self.chat_ui.sender.clone();
@@ -14059,6 +14077,9 @@ impl Cagents {
         title: String,
         source: crate::model::ChannelTitleSource,
     ) {
+        if self.shared_views.reopening.is_some() {
+            return;
+        }
         let proof = self
             .workspace_model
             .views
@@ -14352,7 +14373,8 @@ impl Cagents {
     /// The conversation starts under a new identity, so it never meets
     /// anything an earlier start of this card may have left in the daemon.
     fn start_chat_draft(&mut self, target: Target) -> Task<Message> {
-        if self.chat_start_pending(target.card)
+        if self.shared_views.reopening.is_some()
+            || self.chat_start_pending(target.card)
             || self.antigravity_recovery_home(target.card).is_some()
             || self
                 .card_state(target.card)
@@ -14784,7 +14806,7 @@ impl Cagents {
             }
             return self.restore_failed_draft_start_focus(target, &source);
         }
-        if !message_matches || self.modal_is_open() {
+        if self.shared_views.reopening.is_some() || !message_matches || self.modal_is_open() {
             self.release_draft_start_capture(target.card);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.error = Some("The draft or its workspace changed while saving. Nothing was started; review it and send again.".into());
@@ -15459,7 +15481,9 @@ impl Cagents {
         if runtime.is_draft() {
             runtime.unqueue();
             self.chat_ui.admission_holds.remove(&target.card);
-            if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.remove(&target.card) {
+            if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.remove(&target.card)
+                && attempt.reopening_admission.is_none()
+            {
                 self.chat_ui
                     .abandoned
                     .insert(attempt.target, attempt.session);
@@ -16061,6 +16085,9 @@ impl Cagents {
     }
 
     pub(super) fn handle_chat_ui(&mut self, action: Action) -> Task<Message> {
+        if matches!(action, Action::ReopeningReady(..)) {
+            return self.handle_chat_ui_inner(action);
+        }
         // A queued click on a retired child cannot select Main or move focus.
         if let Action::SelectSubagent(target, Some(id)) = &action
             && self.chat_runtime_mut(*target).is_none_or(|runtime| {
@@ -16223,7 +16250,9 @@ impl Cagents {
             return Task::none();
         }
         if let Some(card) = action.starts_session()
-            && (self.chat_awaiting_admission(card)
+            && (self.shared_views.reopening.is_some()
+                || self.chat_has_reopening_attachment(card)
+                || self.chat_awaiting_admission(card)
                 || self.chat_closed_elsewhere(card)
                 || self.refuse_for_deleting_card(card))
         {
@@ -16809,6 +16838,12 @@ impl Cagents {
                     _ => Task::none(),
                 };
                 return Task::batch([cleanup, self.handle_chat_ui(Action::Ready(target, ready))]);
+            }
+            Action::ReopeningReady(target, ready) => {
+                let result = ready.0.lock().ok().and_then(|mut ready| ready.take());
+                return result.map_or_else(Task::none, |result| {
+                    self.finish_reopening_chat(target, result)
+                });
             }
             Action::Ready(target, ready) => {
                 let result = ready.0.lock().ok().and_then(|mut ready| ready.take());
@@ -17984,6 +18019,14 @@ impl Cagents {
                 let Some(handle) = runtime.handle().cloned() else {
                     return Task::none();
                 };
+                if runtime.reopening.is_some()
+                    && (matches!(wake, Wake::Disconnected(_))
+                        || handle.session() != runtime.session)
+                {
+                    // Losing an attach-only reader cannot authorize a new actor.
+                    runtime.end_reopening_attachment();
+                    return Task::none();
+                }
                 runtime.refresh_session();
                 let lost = matches!(wake, Wake::Disconnected(_));
                 match wake {
@@ -18548,11 +18591,14 @@ impl Cagents {
                 if runtime.is_draft() && self.pane_transfer_pending(target.card) {
                     return self.decline_send(target, PANE_MOVING);
                 }
-                if let Some(stored) = self.replaced_draft(target) {
+                let workspace_admitted = self.shared_views.reopening.is_none()
+                    && !self.chat_has_reopening_attachment(target.card);
+                if workspace_admitted && let Some(stored) = self.replaced_draft(target) {
                     return self.resume_replaced_draft(target, stored);
                 }
-                if let Some((account, generation, revision)) =
-                    self.automatic_chat_account(target, mode)
+                if workspace_admitted
+                    && let Some((account, generation, revision)) =
+                        self.automatic_chat_account(target, mode)
                 {
                     if generation.is_none() {
                         let Some(changed) = self.select_chat_draft_account(target, &account, true)
@@ -19001,6 +19047,12 @@ impl Cagents {
                 return self.follow_into_history(target, sought);
             }
             Action::Command(target, command) => {
+                if matches!(command, Command::Branch { .. })
+                    && (self.shared_views.reopening.is_some()
+                        || self.chat_has_reopening_attachment(target.card))
+                {
+                    return Task::none();
+                }
                 if matches!(command, Command::Compact | Command::Branch { .. })
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {

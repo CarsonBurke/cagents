@@ -618,7 +618,7 @@ impl Cagents {
     /// make, which also lifts a startup restore's attach-only rule for this
     /// pane. The provider starts on the conversation with nothing sent.
     pub(super) fn reopen_stopped(&mut self, card: CardId) -> Task<Message> {
-        if self.chat_start_pending(card) {
+        if self.shared_views.reopening.is_some() || self.chat_start_pending(card) {
             return Task::none();
         }
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {

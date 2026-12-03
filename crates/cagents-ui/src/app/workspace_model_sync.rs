@@ -148,6 +148,14 @@ pub enum ModelUpdate {
     ConnectedClosed {
         model: WorkspaceModel,
         closed: Vec<CardId>,
+        proof: Option<crate::model::HostSessionProof>,
+    },
+    /// The authenticated watcher can read the committed model while the
+    /// managed successor is still reopening its writer.
+    ConnectedReopening {
+        model: WorkspaceModel,
+        closed: Vec<CardId>,
+        proof: crate::model::HostSessionProof,
     },
     /// The publisher waits until the observer establishes this registry before
     /// draining edits. Its reconnect snapshot remains private to its mirror.
@@ -468,12 +476,41 @@ fn observe_with_client(
         }
         Err(error) => return Err(error.to_string()),
     };
-    let mut mirror = Mirror::for_model(&model);
     let identity = model.identity;
+    let reopening = match client.workspace_registry_identity() {
+        Ok(registry) if registry == identity => None,
+        Ok(_) => return Err("The workspace registry changed while subscribing".into()),
+        Err(ControlError::Remote {
+            code: crate::terminal_ipc::ProtocolErrorCode::StoreBusy,
+            retryable: true,
+            ..
+        }) => Some(client.proof().clone()),
+        Err(error) => return Err(error.to_string()),
+    };
     let mut labelled = HashSet::new();
     read_new_agent_labels(client, sender, identity, &model.agents, &mut labelled)?;
+    if let Some(proof) = reopening {
+        sender
+            .send_blocking(ModelUpdate::ConnectedReopening {
+                model,
+                closed,
+                proof,
+            })
+            .map_err(|error| error.to_string())?;
+        // The host ends this observation when it publishes the writer. Its
+        // reconcile is visible in the next snapshot, not as edges here.
+        return match client.next_workspace_model_edit() {
+            Err(error) => Err(error.to_string()),
+            Ok(_) => Err("A reopening workspace published an unexpected edit".into()),
+        };
+    }
+    let mut mirror = Mirror::for_model(&model);
     sender
-        .send_blocking(ModelUpdate::ConnectedClosed { model, closed })
+        .send_blocking(ModelUpdate::ConnectedClosed {
+            model,
+            closed,
+            proof: Some(client.proof().clone()),
+        })
         .map_err(|error| error.to_string())?;
     loop {
         let ModelEdge {
@@ -1997,24 +2034,52 @@ impl Cagents {
             ModelUpdate::SeedCommitted { .. } => {
                 unreachable!("seed receipts are fenced before projection")
             }
-            ModelUpdate::ConnectedClosed { model, closed } => {
+            ModelUpdate::ConnectedClosed {
+                model,
+                closed,
+                proof,
+            } => {
                 if model.identity == self.workspace_model.identity
                     && model.sequence < self.shared_views.snapshot_sequence
                 {
                     return Task::none();
                 }
-                self.shared_views.registry_unavailable = false;
-                self.browser_agents.reconnected();
-                self.join_workspace_model(model.identity);
-                self.install_workspace_model_snapshot(model);
-                self.shared_views.closed.extend(closed);
-                let closed = self.apply_closed_project_tombstones();
-                let reconciled = self.reconcile_workspace_model();
+                self.set_workspace_reopening(None);
+                let reconciled = self.apply_connected_model(model, closed, proof.as_ref());
                 self.sweep_empty_channels();
-                Task::batch([closed, reconciled])
+                reconciled
+            }
+            ModelUpdate::ConnectedReopening {
+                model,
+                closed,
+                proof,
+            } => {
+                if self.durable.workspace_model_identity != Some(model.identity)
+                    || (model.identity == self.workspace_model.identity
+                        && (model.sequence < self.workspace_model.sequence
+                            || model.sequence < self.shared_views.snapshot_sequence
+                            || self
+                                .shared_views
+                                .view_sequences
+                                .values()
+                                .chain(self.shared_views.scope_absences.values())
+                                .any(|sequence| *sequence > model.sequence)))
+                {
+                    self.set_workspace_reopening(Some(
+                        super::shared_views::WorkspaceReopening::Unverified,
+                    ));
+                    self.validate_reopening_chat_attachments(&model, &closed, None);
+                    return Task::none();
+                }
+                self.set_workspace_reopening(Some(
+                    super::shared_views::WorkspaceReopening::Observed(proof.clone()),
+                ));
+                self.apply_connected_model(model, closed, Some(&proof))
             }
             ModelUpdate::PublisherConnected { identity, ready } => {
-                let _ = ready.send(self.workspace_model.observes_registry(identity));
+                let matches = self.shared_views.reopening.is_none()
+                    && self.workspace_model.observes_registry(identity);
+                let _ = ready.send(matches);
                 Task::none()
             }
             ModelUpdate::Committed {
@@ -2214,6 +2279,14 @@ impl Cagents {
                 Task::none()
             }
             ModelUpdate::Unavailable(error) => {
+                if self.shared_views.reopening.is_some() {
+                    self.set_workspace_reopening(Some(
+                        super::shared_views::WorkspaceReopening::Unverified,
+                    ));
+                    let model = self.workspace_model.clone();
+                    self.validate_reopening_chat_attachments(&model, &[], None);
+                    return Task::none();
+                }
                 tracing::debug!(%error, "this daemon has no shared workspace model");
                 self.shared_views.registry_unavailable = true;
                 let attach = self.attach_next_restored_agent();
@@ -2251,6 +2324,22 @@ impl Cagents {
                 unreachable!("a changed edge is applied with its own projection")
             }
         }
+    }
+
+    fn apply_connected_model(
+        &mut self,
+        model: WorkspaceModel,
+        closed: Vec<CardId>,
+        proof: Option<&crate::model::HostSessionProof>,
+    ) -> Task<Message> {
+        self.validate_reopening_chat_attachments(&model, &closed, proof);
+        self.shared_views.registry_unavailable = false;
+        self.browser_agents.reconnected();
+        self.join_workspace_model(model.identity);
+        self.install_workspace_model_snapshot(model);
+        self.shared_views.closed.extend(closed);
+        let closed = self.apply_closed_project_tombstones();
+        Task::batch([closed, self.reconcile_workspace_model()])
     }
 
     /// Installs one observed change and projects it once. A publishing window

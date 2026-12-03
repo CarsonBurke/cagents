@@ -34,6 +34,13 @@ impl Runtime {
         matches!(self.connection, Connection::AwaitingAdmission)
     }
 
+    pub(super) fn end_reopening_attachment(&mut self) {
+        if let Some((_, source)) = self.reopening.take() {
+            self.connection = Connection::AwaitingAdmission;
+            self.session = source;
+        }
+    }
+
     /// Whether the unsent draft holds anything worth keeping: text other
     /// than whitespace, or an attachment.
     pub(super) fn has_unsent_words_or_attachments(&self) -> bool {
@@ -157,6 +164,209 @@ impl Runtime {
 }
 
 impl Cagents {
+    pub(in crate::app) fn attach_reopening_chat(
+        &mut self,
+        card: CardId,
+        source: chat::Session,
+        scope: crate::workspace_model::views::Scope,
+        proof: HostSessionProof,
+    ) -> Task<Message> {
+        if self.holds_reopen(card)
+            || self.shared_chat_close(card, &source).is_some()
+            || self.durable.pending_chat_pane_removals.contains_key(&card)
+            || !self.chat_awaiting_admission(card)
+            || self.chat_ui.phases.contains_key(&card)
+        {
+            return Task::none();
+        }
+        let target = self.chat_ui.next_target(card);
+        self.chat_ui.phases.insert(
+            card,
+            Phase::Starting(Box::new(Attempt {
+                target,
+                intent: chat::Intent::RestoreExisting,
+                session: source.clone(),
+                recovery: None,
+                disconnect: None,
+                upgrade_committed: false,
+                resume_committed: false,
+                upgrade_admission: None,
+                reopening_admission: Some((scope, proof.clone())),
+            })),
+        );
+        let sender = self.chat_ui.sender.clone();
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let socket = crate::terminal::existing_daemon_socket_path()
+                    .map_err(|error| chat::StartFailure::retry(error.to_string()))?;
+                let mut client = crate::control::ControlClient::connect(&socket)
+                    .map_err(|error| chat::StartFailure::retry(error.to_string()))?;
+                if client.proof() != &proof {
+                    return Err("The workspace observer's daemon changed".into());
+                }
+                if !matches!(
+                    client.workspace_registry_identity(),
+                    Err(crate::control::ControlError::Remote {
+                        code: crate::terminal_ipc::ProtocolErrorCode::StoreBusy,
+                        retryable: true,
+                        ..
+                    })
+                ) {
+                    return Err("The workspace is no longer reopening".into());
+                }
+                let resolved = client
+                    .resolve_upgrade_chat(source.clone())
+                    .map_err(|error| chat::StartFailure::retry(error.to_string()))?;
+                if !exact_reopening_successor(&source, &resolved, &proof) {
+                    return Err("The retained actor no longer matches the saved pane".into());
+                }
+                // The attachment obtains its own resolution grant for this
+                // exact pair. A different daemon or actor cannot use it.
+                ClientHandle::connect_upgrade_with_intent(
+                    source,
+                    resolved,
+                    chat::Intent::RestoreExisting,
+                    move |wake| {
+                        let _ = sender.try_send((target, wake));
+                    },
+                )
+                .map(Arc::new)
+            })
+            .await
+            .map_err(|error| chat::StartFailure::retry(error.to_string()))
+            .and_then(|result| result);
+            Message::ChatUi(Action::ReopeningReady(
+                target,
+                Ready(Arc::new(Mutex::new(Some(result)))),
+            ))
+        })
+    }
+
+    pub(super) fn finish_reopening_chat(
+        &mut self,
+        target: Target,
+        result: Result<Arc<ClientHandle>, chat::StartFailure>,
+    ) -> Task<Message> {
+        let Some(Phase::Starting(attempt)) = self
+            .chat_ui
+            .finish(target, |phase| matches!(phase, Phase::Starting(_)))
+        else {
+            return Task::none();
+        };
+        let (Some((scope, proof)), Ok(handle)) = (attempt.reopening_admission, result) else {
+            return Task::none();
+        };
+        let card = target.card;
+        let source = attempt.session;
+        if self.reopening_chat_scope(card, &source) != Some(&scope)
+            || self
+                .shared_views
+                .reopening
+                .as_ref()
+                .and_then(|state| state.proof())
+                != Some(&proof)
+            || self.holds_reopen(card)
+            || self.durable.pending_chat_pane_removals.contains_key(&card)
+            || self.shared_chat_close(card, &source).is_some()
+            || !handle.is_connected()
+            || handle.snapshot().exited
+        {
+            return Task::none();
+        }
+        let Some(recovery) = handle.authenticated_upgrade_recovery().filter(|recovery| {
+            recovery.source() == &source
+                && exact_reopening_successor(&source, recovery.replacement(), &proof)
+                && handle.session() == *recovery.replacement()
+        }) else {
+            return Task::none();
+        };
+        let replacement = recovery.replacement().clone();
+        let activity = Activity {
+            provider: replacement.launch.provider,
+            state: handle.take_activity(),
+        };
+        let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        if !runtime.awaiting_admission() {
+            return Task::none();
+        }
+        // Let this window use the retained actor while its saved predecessor
+        // and pending admission still match the committed workspace. Normal
+        // shared admission owns the durable rebind after the writer returns.
+        runtime.retarget(target);
+        runtime.session = replacement;
+        runtime.reopening = Some((scope, source));
+        runtime.connection = Connection::Live(handle);
+        runtime.disconnected = false;
+        runtime.error = None;
+        runtime.warm = None;
+        runtime.release_transcript_caches();
+        runtime.show(visible);
+        runtime.refresh();
+        self.lifecycle.remove(card);
+        self.set_residency(card, Residency::Hot);
+        self.resolve_notice(NoticeKey::ChatAttach(card));
+        self.observe_agent_activity_for_card(card, Some(activity));
+        Task::none()
+    }
+
+    pub(in crate::app) fn chat_has_reopening_attachment(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.reopening.is_some())
+    }
+
+    pub(in crate::app) fn return_to_shared_chat_admission(&mut self, card: CardId) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            runtime.end_reopening_attachment();
+        }
+    }
+
+    pub(in crate::app) fn forget_reopening_chat_starts(&mut self) {
+        self.chat_ui.phases.retain(|_, phase| {
+            !matches!(phase, Phase::Starting(attempt) if attempt.reopening_admission.is_some())
+        });
+    }
+
+    pub(in crate::app) fn validate_reopening_chat_attachments(
+        &mut self,
+        model: &crate::workspace_model::WorkspaceModel,
+        closed: &[CardId],
+        proof: Option<&HostSessionProof>,
+    ) {
+        let read_only = self.shared_views.reopening.is_some();
+        for (&card, runtime) in &mut self.cards {
+            let CardRuntime::Chat(runtime) = runtime else {
+                continue;
+            };
+            let Some((scope, source)) = runtime.reopening.as_ref() else {
+                continue;
+            };
+            let expected = if read_only { source } else { &runtime.session };
+            let mut panes = model.views.iter().flat_map(|view| {
+                view.panes
+                    .iter()
+                    .filter(move |pane| pane.id == card)
+                    .map(move |pane| (view, pane))
+            });
+            if self.durable.workspace_model_identity == Some(model.identity)
+                && proof.is_some()
+                && runtime.session.proof.as_ref() == proof
+                && !closed.contains(&card)
+                && panes.next().is_some_and(|(view, pane)| {
+                    &view.scope == scope
+                        && !view.retired.contains(&card)
+                        && pane.scope.as_ref() == self.durable.card_scopes.get(&card)
+                        && matches!(&pane.kind, CardKind::Chat(session) if session == expected)
+                })
+                && panes.next().is_none()
+            {
+                continue;
+            }
+            runtime.end_reopening_attachment();
+        }
+    }
+
     pub(in crate::app) fn chat_awaiting_admission(&self, card: CardId) -> bool {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.awaiting_admission())
     }
@@ -598,6 +808,25 @@ impl Cagents {
         };
         (Task::batch([task, presentation]), saved_copy)
     }
+}
+
+fn exact_reopening_successor(
+    source: &chat::Session,
+    successor: &chat::Session,
+    proof: &HostSessionProof,
+) -> bool {
+    // Even a reset on the same holder must wait for ordinary admission. The
+    // excepted actor has the exact saved configuration and conversation.
+    successor.proof.as_ref() == Some(proof)
+        && source
+            .proof
+            .as_ref()
+            .is_some_and(|old| old != proof && old.boot_id == proof.boot_id)
+        && source.id == successor.id
+        && source.launch == successor.launch
+        && source.native_continuity == successor.native_continuity
+        && source.terminal == successor.terminal
+        && source.owned_codex_listener == successor.owned_codex_listener
 }
 
 #[cfg(test)]
