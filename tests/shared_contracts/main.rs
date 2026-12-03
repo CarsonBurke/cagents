@@ -10,7 +10,11 @@ mod test_name;
 
 // `support/isolated_git.rs`, which the library also includes, names the
 // process module from its crate's root.
-#[cfg(all(any(feature = "host", feature = "ui"), target_os = "linux"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "ui",
+    not(feature = "integrated-browser")
+))]
 use cagents::process;
 
 mod account_cache_contract;
