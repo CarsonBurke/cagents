@@ -2784,7 +2784,7 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::ReadWorkspaceMetadata { query } => {
-            let metadata = super::workspace::metadata(host, query)?;
+            let metadata = super::workspace::metadata(host, Some(client_id), query)?;
             Ok((
                 ServerResponse::WorkspaceMetadata(metadata),
                 Vec::new(),

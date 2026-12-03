@@ -789,6 +789,14 @@ fn a_locked_managed_workspace_admits_prepare_and_confirmed_shutdown() {
     let lock = open_workspace();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let (candidate, mut client) = start_successor(guard, &paths, source_pid);
+    let mut observer = ControlClient::connect(&paths.socket).unwrap();
+    assert!(
+        observer
+            .watch_workspace_with_reopening()
+            .unwrap()
+            .reopening_labels
+            .is_some()
+    );
     assert_adopted_terminal(&mut client, terminal);
     terminal_exchange(&mut client, terminal, "before re-preparing");
     assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
@@ -800,8 +808,20 @@ fn a_locked_managed_workspace_admits_prepare_and_confirmed_shutdown() {
     let guard = UiUpdateGuard::acquire().unwrap();
     let source_pid = prepare_replacement(client, &paths, terminal, 1);
     drop(candidate);
+    assert!(matches!(
+        observer.next_workspace_model_edit(),
+        Err(ControlError::ConnectionClosed)
+    ));
 
     let (_candidate, mut client) = start_successor(guard, &paths, source_pid);
+    let mut observer = ControlClient::connect(&paths.socket).unwrap();
+    assert!(
+        observer
+            .watch_workspace_with_reopening()
+            .unwrap()
+            .reopening_labels
+            .is_some()
+    );
     assert_adopted_terminal(&mut client, terminal);
     terminal_exchange(&mut client, terminal, "before confirmed shutdown");
     assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
@@ -825,6 +845,10 @@ fn a_locked_managed_workspace_admits_prepare_and_confirmed_shutdown() {
         serving.wait_for_exit(WAIT).unwrap(),
         "confirmed shutdown did not release the locked successor"
     );
+    assert!(matches!(
+        observer.next_workspace_model_edit(),
+        Err(ControlError::ConnectionClosed)
+    ));
     assert!(
         provider.root.exited(),
         "confirmed shutdown left Claude running\n{}",
@@ -901,6 +925,32 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     let candidate_proof = client.proof().clone();
     assert_ne!(candidate_proof, source_proof);
     assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
+    let mut observer = ControlClient::connect(&paths.socket).unwrap();
+    assert!(matches!(
+        observer.watch_workspace_state(),
+        Err(ControlError::Remote { code: ProtocolErrorCode::Internal, message, retryable: false })
+            if message == cagents::workspace_model::WORKSPACE_WRITER_UNAVAILABLE
+    ));
+    assert!(observer.read_agent_labels().is_err());
+    let observed = observer.watch_workspace_with_reopening().unwrap();
+    let committed = observed.model;
+    assert_eq!(committed.identity, identity);
+    assert!(
+        committed
+            .projects
+            .iter()
+            .any(|project| project.repository == saved_project)
+    );
+    assert!(
+        observed
+            .reopening_labels
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == agent.id)
+    );
+    // A window can observe the committed model, while a publisher still
+    // has no baseline from which to make shared workspace changes.
+    assert!(client.read_workspace_state().is_err());
     let workspace_edit = ModelEdit::OpenProject {
         repository: root.clone(),
         name: "Fixture folder".into(),
@@ -940,6 +990,12 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     lock.execute_batch("ROLLBACK").unwrap();
     wait_for_workspace(&mut client, identity);
     assert_eq!(client.proof(), &candidate_proof);
+    assert!(
+        observer.read_agent_labels().is_err(),
+        "the read-only observer must obtain a fresh snapshot after the writer opens"
+    );
+    let mut observer = ControlClient::connect(&paths.socket).unwrap();
+    assert_eq!(observer.watch_workspace_model().unwrap().identity, identity);
     let model = client.edit_workspace_model(workspace_edit).unwrap();
     assert!(
         model

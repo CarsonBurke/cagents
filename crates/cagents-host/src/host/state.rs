@@ -67,6 +67,14 @@ fn model_unavailable(error: String) -> ProtocolError {
 }
 
 pub(crate) type ClientId = u64;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReopeningModelWatch {
+    Offered,
+    Accepted,
+    Observing,
+}
 /// The lock every host user serializes on; see [`super::lock`].
 pub(crate) type HostLock = super::lock::HostMutex<HostState>;
 pub(crate) type SharedHost = Arc<HostLock>;
@@ -369,6 +377,10 @@ pub(crate) struct HostState {
     /// independent subscriptions with independent clients - the CLI reads the
     /// model without subscribing at all.
     model_watchers: BTreeSet<ClientId>,
+    /// Observers reading the last committed registry while its writer opens.
+    /// They reconnect for a baseline that includes startup reconciliation.
+    #[cfg(target_os = "linux")]
+    reopening_model_watchers: BTreeMap<ClientId, ReopeningModelWatch>,
     client_peers: BTreeMap<ClientId, ClientPeer>,
     pub(super) notifications: Option<super::notifications::Handle>,
     pub(super) mobile_relay: Option<super::notifications::mobile_relay::Handle>,
@@ -612,6 +624,8 @@ impl HostState {
             chat_work_instances: BTreeMap::new(),
             execution_startups: BTreeMap::new(),
             model_watchers: BTreeSet::new(),
+            #[cfg(target_os = "linux")]
+            reopening_model_watchers: BTreeMap::new(),
             client_peers: BTreeMap::new(),
             notifications: None,
             mobile_relay: None,
@@ -738,6 +752,8 @@ impl HostState {
         self.client_peers.remove(&client_id);
         self.watchers.remove(&client_id);
         self.model_watchers.remove(&client_id);
+        #[cfg(target_os = "linux")]
+        self.forget_reopening_model(client_id);
         self.agent_clients.remove(&client_id);
         self.agent_client_authorities.remove(&client_id);
         self.peers.disconnect(client_id);
@@ -760,6 +776,14 @@ impl HostState {
         self.execution_registry = workspace.execution;
         self.mailbox_seal = workspace.mailbox_seal;
         self.delivered_frames = workspace.delivered_frames;
+        #[cfg(target_os = "linux")]
+        for (&client, &watch) in &self.reopening_model_watchers {
+            if watch != ReopeningModelWatch::Offered
+                && let Some(delivery) = self.clients.get(&client)
+            {
+                delivery.close_after_drain();
+            }
+        }
         durable
     }
 
@@ -1094,6 +1118,48 @@ impl HostState {
 
     pub(super) fn subscribe_model(&mut self, client_id: ClientId) {
         self.model_watchers.insert(client_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn subscribe_reopening_model(&mut self, client_id: ClientId) -> bool {
+        let watch = self
+            .reopening_model_watchers
+            .entry(client_id)
+            .or_insert(ReopeningModelWatch::Offered);
+        if *watch == ReopeningModelWatch::Offered {
+            return false;
+        }
+        *watch = ReopeningModelWatch::Observing;
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn accept_reopening_model(&mut self, client_id: ClientId) -> bool {
+        let Some(watch) = self.reopening_model_watchers.get_mut(&client_id) else {
+            return false;
+        };
+        if *watch == ReopeningModelWatch::Offered {
+            *watch = ReopeningModelWatch::Accepted;
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn reopening_model_accepted(&self, client_id: ClientId) -> bool {
+        matches!(
+            self.reopening_model_watchers.get(&client_id),
+            Some(ReopeningModelWatch::Accepted | ReopeningModelWatch::Observing)
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn observing_reopening_model(&self, client_id: ClientId) -> bool {
+        self.reopening_model_watchers.get(&client_id) == Some(&ReopeningModelWatch::Observing)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn forget_reopening_model(&mut self, client_id: ClientId) {
+        self.reopening_model_watchers.remove(&client_id);
     }
 
     /// Subscribes `client_id` to shared-model edges and returns the model.
@@ -1452,6 +1518,8 @@ impl HostState {
         self.client_peers.remove(&client_id);
         self.watchers.remove(&client_id);
         self.model_watchers.remove(&client_id);
+        #[cfg(target_os = "linux")]
+        self.forget_reopening_model(client_id);
         self.agent_clients.remove(&client_id);
         self.agent_client_authorities.remove(&client_id);
         self.peers.disconnect(client_id);

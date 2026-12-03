@@ -62,7 +62,7 @@ pub(super) fn close(
     }
     crate::host::chat::close_retained_from_pane(host, conversation).map_err(unavailable)?;
     let metadata::Reply::Agents { agents, .. } =
-        crate::host::workspace::metadata(host, metadata::Query::Agents)?
+        crate::host::workspace::metadata(host, None, metadata::Query::Agents)?
     else {
         unreachable!("the agent query returns agent metadata");
     };
