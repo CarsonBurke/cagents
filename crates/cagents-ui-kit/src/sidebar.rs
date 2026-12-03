@@ -688,37 +688,53 @@ impl SidebarChannel {
     /// What the row's tooltip and accessible name say, rebuilt from the row's
     /// own fields whenever one of them is set, so no builder's text depends
     /// on which ran first.
+    ///
+    /// A channel with someone in it is described by who is there, the
+    /// members its mark's badge counts, with the chats no agent is running
+    /// added after them, so the row never shows one count and says another
+    /// (#3593). A channel with nobody in it says how many chats it holds.
     fn describe(&mut self) {
-        let contents = match self.chats {
+        let chats = |count: usize| match count {
             1 => "1 chat".to_owned(),
             other => format!("{other} chats"),
         };
-        let checkout = if self.main_checkout {
-            " · main checkout"
+        // The row is the checkout's only while its title is the checkout's
+        // branch, which the row already shows, so the tip names the checkout
+        // in its place rather than saying "main · main checkout". The name
+        // keeps the row's label first.
+        let mut tooltip = if self.main_checkout {
+            "Main checkout".to_owned()
         } else {
-            ""
+            self.title.clone()
         };
-        let mut tooltip = format!("{}{checkout} · {contents}", self.title);
-        let mut name = format!(
-            "Open channel {}{}, {contents}{}{}",
-            self.title,
-            if self.main_checkout {
-                ", main checkout"
-            } else {
-                ""
-            },
-            if self.has_panes {
-                ""
-            } else {
-                ", no open panes"
-            },
-            if self.unread {
-                ", unread agent update"
-            } else {
-                ""
+        let mut name = format!("Open channel {}", self.title);
+        if self.main_checkout {
+            name.push_str(", main checkout");
+        }
+        let members = if self.members.is_empty() {
+            let contents = chats(self.chats);
+            tooltip.push_str(" · ");
+            tooltip.push_str(&contents);
+            name.push_str(", ");
+            name.push_str(&contents);
+            String::new()
+        } else {
+            let mut members = self.members.description();
+            // Every agent is one of the chats; the rest have no one running.
+            let quiet = self.chats.saturating_sub(self.members.agents());
+            if quiet != 0 {
+                members.push_str("; ");
+                members.push_str(&chats(quiet));
+                members.push_str(" not running");
             }
-        );
-        let members = self.members.description();
+            members
+        };
+        if !self.has_panes {
+            name.push_str(", no open panes");
+        }
+        if self.unread {
+            name.push_str(", unread agent update");
+        }
         // The members already say who is working, waiting or stopped by a
         // usage limit, so the attention line adds only what they don't:
         // unread news, a failure, or an agent the members leave out.
