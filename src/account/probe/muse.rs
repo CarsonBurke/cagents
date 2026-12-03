@@ -8,10 +8,14 @@
 //! model catalog cache.
 use std::{
     ffi::OsStr,
+    fs::{self, OpenOptions},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Stdio,
+    time::UNIX_EPOCH,
 };
 
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
@@ -65,7 +69,13 @@ pub(super) async fn probe_muse(
     let result = after_close(read.await, group.finish()).await;
     let (output, complaint) = result?;
     let observed_at = now_ms();
-    let catalog = catalog(&data_home(&|name| std::env::var(name).ok()), observed_at);
+    let catalog = tokio::task::spawn_blocking(move || {
+        let data = data_home(&|name| std::env::var(name).ok())?;
+        catalog(&data, observed_at)
+    })
+    .await
+    .ok()
+    .flatten();
     usage(&output, &complaint, observed_at, catalog)
 }
 
@@ -118,31 +128,67 @@ pub(super) fn data_home(environment: &dyn Fn(&str) -> Option<String>) -> Option<
 }
 
 /// The models Muse's own pickers offer, from the catalog it last fetched:
-/// its newest cache, of the layout this reads. Hidden and contributor models
-/// are left out, as a Muse chat leaves them out. Their reasoning levels are
-/// left for the conversation, which offers fewer than the catalog lists.
-fn catalog(data: &Option<PathBuf>, observed_at: u64) -> Option<CatalogObservation> {
-    let directory = data.as_ref()?.join("model-catalog");
-    let newest = std::fs::read_dir(directory)
+/// its newest readable cache with a known layout.
+fn catalog(data: &Path, observed_at: u64) -> Option<CatalogObservation> {
+    let directory = data.join("model-catalog");
+    let mut candidates = fs::read_dir(directory)
         .ok()?
         .filter_map(Result::ok)
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .filter_map(|entry| {
             let metadata = entry.metadata().ok()?;
-            (metadata.is_file() && metadata.len() <= CATALOG_LIMIT)
+            metadata
+                .is_file()
                 .then(|| (metadata.modified().ok(), entry.path()))
         })
-        .max()?
-        .1;
-    parse_catalog(&std::fs::read(newest).ok()?, observed_at)
+        .collect::<Vec<_>>();
+    candidates.sort_unstable();
+    let (index, modified, cache) = candidates
+        .into_iter()
+        .rev()
+        .enumerate()
+        .find_map(|(index, (modified, path))| Some((index, modified, read_catalog(&path)?)))?;
+    // A fallback keeps its file's age. An unknown stamp or one ahead of the
+    // probe's clock can seed an empty cache without replacing a live reading.
+    let catalog_at = if index == 0 {
+        observed_at
+    } else {
+        modified
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+            .filter(|at| *at <= observed_at)
+            .unwrap_or_default()
+    };
+    observe_catalog(&cache.rows, catalog_at)
 }
 
-fn parse_catalog(bytes: &[u8], observed_at: u64) -> Option<CatalogObservation> {
-    let cache: Value = serde_json::from_slice(bytes).ok()?;
-    if cache["schema_version"].as_u64() != Some(CATALOG_SCHEMA) {
+#[derive(Deserialize)]
+struct CachedCatalog {
+    schema_version: u64,
+    rows: Vec<Value>,
+}
+
+fn read_catalog(path: &Path) -> Option<CachedCatalog> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > CATALOG_LIMIT {
         return None;
     }
-    let rows = cache["rows"].as_array()?;
+    let bytes = crate::fs_safety::read_bounded(&mut file, CATALOG_LIMIT).ok()?;
+    if bytes.len() as u64 > CATALOG_LIMIT {
+        return None;
+    }
+    let cache: CachedCatalog = serde_json::from_slice(&bytes).ok()?;
+    (cache.schema_version == CATALOG_SCHEMA).then_some(cache)
+}
+
+/// Hidden and contributor models are left out, as a Muse chat leaves them
+/// out. The conversation offers its model's reasoning levels itself.
+fn observe_catalog(rows: &[Value], observed_at: u64) -> Option<CatalogObservation> {
     let offered = |row: &&Value| {
         row["visibility"] == "visible"
             && row["model_id"]
@@ -181,6 +227,15 @@ fn parse_catalog(bytes: &[u8], observed_at: u64) -> Option<CatalogObservation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs::FileTimes, time::Duration};
+
+    fn save_catalog(path: &Path, seconds: u64, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+            .unwrap();
+    }
 
     #[test]
     fn a_login_without_allowance_is_limited_and_a_missing_one_needs_signing_in() {
@@ -214,7 +269,8 @@ mod tests {
             {"model_id":"muse-spark-1.2-contributor","visibility":"visible","is_default":false},
             {"model_id":"muse-image-1.0","display_label":"Muse Image","visibility":"hidden"},
             {"model_id":"muse-spark-1.2","visibility":"visible"}]}"#;
-        let catalog = parse_catalog(cache, 9).unwrap();
+        let cache: CachedCatalog = serde_json::from_slice(cache).unwrap();
+        let catalog = observe_catalog(&cache.rows, 9).unwrap();
         let ids: Vec<_> = catalog
             .models
             .iter()
@@ -228,7 +284,65 @@ mod tests {
                 .iter()
                 .all(|model| model.reasoning.is_empty())
         );
-        assert!(parse_catalog(br#"{"schema_version":4,"rows":[]}"#, 9).is_none());
+    }
+
+    #[test]
+    fn unreadable_catalogs_fall_back_to_the_latest_compatible_cache_at_its_file_age() {
+        let data = tempfile::tempdir().unwrap();
+        let directory = data.path().join("model-catalog");
+        fs::create_dir(&directory).unwrap();
+        let save =
+            |name, seconds, bytes: &[u8]| save_catalog(&directory.join(name), seconds, bytes);
+        save(
+            "spark.json",
+            1,
+            br#"{"schema_version":3,"rows":[{"model_id":"muse-spark-1.2","visibility":"visible"}]}"#,
+        );
+        save(
+            "wonder.json",
+            2,
+            br#"{"schema_version":3,"rows":[{"model_id":"muse-wonder-1.0","visibility":"visible"}]}"#,
+        );
+        save("unsupported.json", 3, br#"{"schema_version":4,"rows":[]}"#);
+        save("truncated.json", 4, br#"{"schema_version":3,"rows":["#);
+        let reading = catalog(data.path(), 5_000).unwrap();
+        assert_eq!(reading.models[0].id, "muse-wonder-1.0");
+        assert_eq!(reading.observed_at, 2_000);
+
+        // An empty compatible cache describes the current catalog and must
+        // not resurrect models from a file it replaced.
+        save("empty.json", 5, br#"{"schema_version":3,"rows":[]}"#);
+        assert!(catalog(data.path(), 6_000).is_none());
+    }
+
+    #[test]
+    fn a_fallback_dated_before_a_clock_rollback_cannot_replace_live_models() {
+        let data = tempfile::tempdir().unwrap();
+        let directory = data.path().join("model-catalog");
+        fs::create_dir(&directory).unwrap();
+        save_catalog(
+            &directory.join("before-rollback.json"),
+            6,
+            br#"{"schema_version":3,"rows":[{"model_id":"muse-spark-1.2","visibility":"visible"}]}"#,
+        );
+        save_catalog(&directory.join("truncated.json"), 8, b"{");
+
+        let now = 5_000;
+        let fallback = catalog(data.path(), now).unwrap();
+        assert_eq!(fallback.observed_at, 0);
+        let live = observe_catalog(
+            &[serde_json::json!({"model_id":"muse-wonder-1.0","visibility":"visible"})],
+            4_000,
+        )
+        .unwrap();
+        let mut catalogs = [(Provider::Muse, live)].into();
+        assert!(!CatalogObservation::record(
+            &mut catalogs,
+            Provider::Muse,
+            fallback,
+            now,
+        ));
+        assert_eq!(catalogs[&Provider::Muse].models[0].id, "muse-wonder-1.0");
     }
 
     #[test]
