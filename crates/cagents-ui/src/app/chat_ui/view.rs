@@ -4843,7 +4843,12 @@ impl Runtime {
             .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
                 composer_editor_style,
             )));
-        let editor: Element<'_, Message> = if read_only {
+        let editor: Element<'_, Message> = if read_only && self.composer.is_empty() {
+            // An empty box that takes no typing has nothing to select or
+            // copy, so it takes no focus either: a caret there would invite
+            // typing that goes nowhere (#3478).
+            editor.read_only().into()
+        } else if read_only {
             // While the conversation changes hands the draft stays in place
             // and can still be scrolled, selected and copied, but not edited.
             // It is the same editor rather than a text copy of the draft,

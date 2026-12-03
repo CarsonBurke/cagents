@@ -59,11 +59,11 @@ impl UpdateWait {
     /// The caption under a refusal that waits on the update.
     pub(super) fn guidance(self, draft: bool) -> &'static str {
         match (self, draft) {
-            (Self::Restoring, false) => {
-                "cagents is still reopening conversations after the update. This one reopens here when that finishes, with any unsent message."
-            }
+            // The pane's notice already says it is reopening after the
+            // update, and the message box why nothing can be sent yet.
+            (Self::Restoring, false) => "",
             (Self::Restoring, true) => {
-                "cagents is still reopening conversations after the update. Your message is kept here, and you can send it when that finishes."
+                "Your message is kept here, and you can send it once that finishes."
             }
             (Self::Held, false) => {
                 "The update couldn't reopen every conversation, so cagents is holding this one as it was. Nothing was closed or deleted, and any unsent message is kept here. New conversations can start meanwhile. To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" and reopen cagents."
