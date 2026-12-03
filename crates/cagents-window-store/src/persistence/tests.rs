@@ -10,6 +10,11 @@ use url::Url;
 
 use super::*;
 
+#[cfg(feature = "host")]
+#[path = "../../../../tests/support/cleared_claude_recovery.rs"]
+mod cleared_claude_recovery;
+mod worktree_setup;
+
 /// The refusal storage attributed to `card`: within a failed snapshot, or
 /// within one that committed the rest of the window around that card.
 fn card_refusal(result: Result<WorkspaceCommit>, card: CardId) -> StoreError {
@@ -7054,6 +7059,77 @@ fn omitted_cards_become_tombstones_and_cannot_resurrect() {
     resurrection.cards.push(old_card);
     let error = lane.save(&store, &resurrection).unwrap_err();
     assert!(matches!(error, StoreError::InvalidState(_)));
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn reboot_does_not_reauthorize_the_conversation_cleared_by_claude() {
+    use crate::model::agent_recovery::picker_recipe;
+    use cleared_claude_recovery::{launch, recognized_hint};
+
+    let directory = tempdir().unwrap();
+    let recipe = launch(directory.path());
+    let hint = recognized_hint(&recipe);
+    let boot = BootId::new("before-reboot");
+    let card = CardState {
+        id: CardId::new(),
+        generation: 0,
+        title: "Claude".into(),
+        width_fraction: 0.6,
+        existence: Existence::Open,
+        kind: CardKind::Terminal(TerminalSession {
+            id: TerminalId::new(),
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            launch: recipe.clone(),
+            transcript_path: None,
+            resume_hint: Some(hint.clone()),
+            continuity: TerminalContinuity::Live {
+                host_session_id: HostSessionId::new("old-host"),
+                boot_id: boot.clone(),
+                host_incarnation: HostIncarnation::new("old-incarnation"),
+            },
+        }),
+    };
+    let workspace = WorkspaceState {
+        focused: Some(card.id),
+        cards: vec![card].into(),
+        ..WorkspaceState::default()
+    };
+    let path = directory.path().join("state.sqlite3");
+    {
+        let store = StateStore::open(&path, boot).unwrap();
+        store
+            .save_workspace(
+                &workspace,
+                SnapshotBase {
+                    workspace: 0,
+                    cards: &BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        store.shutdown().unwrap();
+    }
+    let store = StateStore::open(&path, BootId::new("after-reboot")).unwrap();
+    assert!(store.recovery_report().boot_changed);
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    let CardKind::Terminal(session) = &restored.cards[0].kind else {
+        panic!("saved terminal expected");
+    };
+    assert!(matches!(
+        &session.continuity,
+        TerminalContinuity::RelaunchAvailable { recipe: saved, .. } if saved == &recipe
+    ));
+    assert_eq!(session.resume_hint.as_ref(), Some(&hint));
+    assert_eq!(session.agent_resume_recipe(), None);
+    assert_eq!(
+        crate::upgrade::recovery_plan(session).unwrap(),
+        (
+            picker_recipe(&recipe).unwrap(),
+            crate::upgrade::RecoveryKind::Picker
+        )
+    );
 }
 
 #[test]

@@ -52,6 +52,8 @@ mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_fixture {
+    #[cfg(feature = "test-support")]
+    pub use super::worktree_setup_intent::settled_setup_creation_fixture;
     pub mod git;
     pub use crate::test_fixture::isolated_case::isolated_fixture_case;
 }
@@ -63,7 +65,7 @@ pub use pr_creation::PrWorktreeCreationConsent;
 
 use crate::fs_safety;
 use crate::model::{OperationId, WorktreeId};
-#[cfg(test)]
+#[cfg(all(test, feature = "ui"))]
 use crate::persistence::StateStore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
