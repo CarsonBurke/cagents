@@ -933,7 +933,11 @@ even the switch's connection waits. Remove the file to
 free the daemon. Release builds and any other home ignore it.
 [`tests/fixtures/account-switch-busy-scene.sh`](../tests/fixtures/account-switch-busy-scene.sh)
 prepares both accounts and plays the refused switch, sending again once the
-daemon is free; see the script for its seed and the exit variant.
+daemon is free; see the script for its seed and the exit variant. With
+`CANCEL=1` the scene cancels the waiting send instead, checks that the message
+is still in the composer with nothing reported, frees the daemon and sends it
+again. With the `exclusive` marker that cancel lands before the switch reached
+the daemon; otherwise the daemon withdraws the switch it was holding.
 
 A switch the daemon refuses for a reason of its own needs no hold. Its
 `diverged` variant writes a different copy of each rollout under the second

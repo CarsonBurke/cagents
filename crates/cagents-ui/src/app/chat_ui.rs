@@ -3,7 +3,7 @@ use super::*;
 use crate::account::{Account, AccountId};
 use crate::agent::{Activity, Provider};
 use crate::app::account_ui::ChatAccounts;
-use crate::chat::client::{ClientHandle, Wake};
+use crate::chat::client::{Cancelled, ClientHandle, SwitchCancel, Wake};
 use crate::chat::{self, Attachment, Command, ItemContent, PromptMode, Snapshot};
 use crate::file_drop;
 use crate::model::{
@@ -559,6 +559,9 @@ pub enum Action {
     Interrupt(Target),
     /// Lets a cancel waiting for its second press lapse, if it is that one.
     DisarmInterrupt(Target, Instant),
+    /// Takes back the message waiting for an automatic account switch to
+    /// send it, keeping it in the composer.
+    CancelAutomaticSend(CardId),
     CommandFinished(Target, u64, Result<(), String>),
     /// Sends again the message whose outcome was never confirmed under its
     /// key, which delivers it at most once.
@@ -1165,6 +1168,7 @@ impl Action {
             Self::Command(..) => "Command",
             Self::Interrupt(..) => "Interrupt",
             Self::DisarmInterrupt(..) => "DisarmInterrupt",
+            Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
             Self::RetryUnconfirmed(..) => "RetryUnconfirmed",
             Self::DismissUnconfirmed(..) => "DismissUnconfirmed",
@@ -1482,7 +1486,18 @@ struct AccountRecovery {
     committed: bool,
     /// Only a composer submission that has never reached a provider can be
     /// sent after handoff. An exhausted/failed provider turn is never replayed.
-    submit: Option<(u64, PromptMode)>,
+    submit: Option<AutomaticSend>,
+}
+
+/// The send that asked for an automatic account switch. It goes once the
+/// conversation is on the other account, unless the person cancels it first.
+struct AutomaticSend {
+    /// The composer revision that was sent; an edit since then sends nothing.
+    revision: u64,
+    mode: PromptMode,
+    cancel: SwitchCancel,
+    /// How far the switch had gone when the person cancelled the send.
+    cancelled: Option<Cancelled>,
 }
 
 struct Attempt {
@@ -10614,6 +10629,7 @@ impl Cagents {
             runtime.error = None;
         }
         let target = self.chat_ui.next_target(card);
+        let cancel = SwitchCancel::default();
         self.chat_ui.phases.insert(
             card,
             Phase::Starting(Box::new(Attempt {
@@ -10627,7 +10643,12 @@ impl Cagents {
                 recovery: Some(AccountRecovery {
                     source: source.clone(),
                     committed: false,
-                    submit,
+                    submit: submit.map(|(revision, mode)| AutomaticSend {
+                        revision,
+                        mode,
+                        cancel: cancel.clone(),
+                        cancelled: None,
+                    }),
                 }),
             })),
         );
@@ -10640,9 +10661,13 @@ impl Cagents {
                             let _ = sender.try_send((target, wake));
                         };
                         match generation {
-                            Some(generation) => {
-                                ClientHandle::switch_account(source, replacement, generation, wake)
-                            }
+                            Some(generation) => ClientHandle::switch_account(
+                                source,
+                                replacement,
+                                generation,
+                                cancel,
+                                wake,
+                            ),
                             None => ClientHandle::recover_account(source, replacement, wake),
                         }
                         .map(Arc::new)
@@ -10657,6 +10682,87 @@ impl Cagents {
                 Ready(Arc::new(Mutex::new(Some(result)))),
             ))
         })
+    }
+
+    /// Leaves a conversation whose automatic account switch was never
+    /// admitted exactly as it was: still on its own account, with the
+    /// message that asked for the switch in its composer. The candidate
+    /// never started, so there is nothing to retire and no account to
+    /// restore. While still connected, it says why the send did nothing when
+    /// the daemon `refused` it; one that lost its connection during the wait
+    /// keeps that reason and its own reconnect instead of advice to send
+    /// again.
+    fn keep_unswitched_conversation(&mut self, card: CardId, refused: Option<&chat::StartFailure>) {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return;
+        };
+        // Wakes for the original connection go unread while a switch is
+        // pending, so what happened to it during the wait is read from the
+        // connection itself.
+        if let Some(handle) = runtime.handle().cloned() {
+            runtime.refresh();
+            if !handle.is_connected() {
+                runtime.disconnected = true;
+            }
+        }
+        if let Some(failure) = refused
+            && !runtime.disconnected
+            && !runtime.snapshot.exited
+        {
+            runtime.error = Some(match failure.recovery {
+                chat::Recovery::Busy => chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
+                chat::Recovery::Unresponsive => {
+                    chat::failure::delivery::ACCOUNT_SWITCH_UNANSWERED.to_owned()
+                }
+                chat::Recovery::NotAdmitted => {
+                    chat::failure::account_switch_refused(&failure.message)
+                }
+                _ => chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED.to_owned(),
+            });
+        }
+        // As a wake read now would have left it.
+        let session = runtime.session.clone();
+        self.commit_chat_session(card, session);
+        self.observe_agent_activity_for_card(card, None);
+    }
+
+    /// Whether `card`'s conversation is moving to another account.
+    pub(super) fn chat_account_move_pending(&self, card: CardId) -> bool {
+        matches!(self.chat_ui.phases.get(&card),
+            Some(Phase::Starting(attempt)) if attempt.recovery.is_some())
+    }
+
+    /// The person takes back the message whose send is waiting for an
+    /// automatic account switch. A switch not yet asked of the daemon ends
+    /// here, with the conversation and its draft as they were; one the
+    /// daemon was asked for ends with its answer, which either withdraws it
+    /// or, if it had already gone ahead, keeps the conversation where it
+    /// moved without sending.
+    fn cancel_automatic_send(&mut self, card: CardId) {
+        let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get_mut(&card) else {
+            return;
+        };
+        let target = attempt.target;
+        let Some(send) = attempt
+            .recovery
+            .as_mut()
+            .and_then(|recovery| recovery.submit.as_mut())
+            .filter(|send| send.cancelled.is_none())
+        else {
+            return;
+        };
+        let cancelled = send.cancel.cancel();
+        send.cancelled = Some(cancelled);
+        tracing::info!(%card, ?cancelled, "the person cancelled a send waiting for an account switch");
+        if cancelled != Cancelled::BeforeAsking {
+            return;
+        }
+        // Nothing was asked, so nothing will answer that matters: the
+        // switch's thread finds the cancel before writing its request.
+        self.materialize_replica_snapshot();
+        self.chat_ui
+            .finish(target, |phase| matches!(phase, Phase::Starting(_)));
+        self.keep_unswitched_conversation(card, None);
     }
 
     /// The Antigravity home refused at start still needs to be linked before
@@ -16944,11 +17050,13 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                let recovery = attempt.recovery.take();
-                let automatic_submit = recovery.as_ref().and_then(|recovery| recovery.submit);
-                let account_committed =
-                    recovery.as_ref().is_some_and(|recovery| recovery.committed);
-                let account_source = recovery.map(|recovery| recovery.source);
+                let (account_source, account_committed, automatic_submit) = match attempt
+                    .recovery
+                    .take()
+                {
+                    Some(recovery) => (Some(recovery.source), recovery.committed, recovery.submit),
+                    None => (None, false, None),
+                };
                 let upgrade_source = result
                     .as_ref()
                     .ok()
@@ -17443,28 +17551,54 @@ impl Cagents {
                         let limits = self.refresh_chat_limit_accounts();
                         // Reports that raced the attachment woke nothing.
                         let usage = self.take_chat_account_usage(target);
-                        let disconnect = attempt.disconnect.or_else(|| {
+                        let cancelled = automatic_submit.as_ref().and_then(|send| send.cancelled);
+                        // Cancelling while the switch waited closed this
+                        // connection's sending side, so the daemon ends it
+                        // after this answer. The conversation is attached
+                        // again over a new one, as Reconnect would, rather
+                        // than reported as a lost connection.
+                        let reattach = cancelled == Some(Cancelled::WhileWaiting);
+                        let disconnect = attempt.disconnect.filter(|_| !reattach).or_else(|| {
                             let handle = self.chat_runtime_mut(target)?.handle()?;
-                            (!handle.is_connected())
+                            (!reattach && !handle.is_connected())
                                 .then(|| "Conversation connection closed".into())
                         });
                         // Use the ordinary disconnect path after installing
                         // the handle and any complete queue receipts, before
                         // trying to send the draft on that handle.
-                        let disconnected = disconnect.is_some();
+                        let disconnected = disconnect.is_some() || reattach;
                         let disconnect_task = disconnect.map_or_else(Task::none, |error| {
                             self.handle_chat_ui_inner(Action::Wake(
                                 target,
                                 Wake::Disconnected(error),
                             ))
                         });
+                        if cancelled.is_some() {
+                            // The switch went ahead before the person's
+                            // cancel reached it. The conversation stays on
+                            // the account that now holds it; only the send
+                            // is taken back.
+                            let account = self
+                                .chat_account_name(
+                                    attempt.session.launch.provider,
+                                    &attempt.session.launch.recipe,
+                                )
+                                .unwrap_or("another account")
+                                .to_owned();
+                            if let Some(runtime) = self.chat_runtime_mut(target) {
+                                runtime.composer_note = Some(format!(
+                                    "Your message wasn’t sent, but this conversation had already moved to {account}."
+                                ));
+                            }
+                        }
                         let submitted = automatic_submit
-                            .filter(|_| !disconnected)
-                            .and_then(|(revision, mode)| match self.cards.get(&target.card) {
+                            .filter(|send| !disconnected && send.cancelled.is_none())
+                            .and_then(|send| match self.cards.get(&target.card) {
                                 Some(CardRuntime::Chat(runtime))
-                                    if runtime.target == target && runtime.revision == revision =>
+                                    if runtime.target == target
+                                        && runtime.revision == send.revision =>
                                 {
-                                    Some(mode)
+                                    Some(send.mode)
                                 }
                                 _ => None,
                             })
@@ -17479,6 +17613,48 @@ impl Cagents {
                             self.keyboard_owed = Some(target.card);
                         }
                         let restored_queue = self.check_saved_reopened_queue_scope(target.card);
+                        if reattach {
+                            // What would go over this connection goes over
+                            // the next one, once it is attached.
+                            let session = match self.cards.get(&target.card) {
+                                Some(CardRuntime::Chat(runtime)) => Some(runtime.session.clone()),
+                                _ => None,
+                            };
+                            let attach = session.map_or_else(Task::none, |session| {
+                                self.start_chat(
+                                    target.card,
+                                    session,
+                                    chat::Intent::Restore,
+                                    None,
+                                    false,
+                                )
+                            });
+                            // A pane held for a reopen attaches with it.
+                            // Any other that can't attach now is left to
+                            // the window's own reconnecting, as after any
+                            // lost connection.
+                            let lost = if self.chat_start_pending(target.card)
+                                || self.holds_reopen(target.card)
+                            {
+                                Task::none()
+                            } else {
+                                self.handle_chat_ui_inner(Action::Wake(
+                                    target,
+                                    Wake::Disconnected("Conversation connection closed".into()),
+                                ))
+                            };
+                            return Task::batch([
+                                self.observe_update_resume_advance(target.card),
+                                self.check_update_resume_history(),
+                                usage,
+                                limits,
+                                opening_name,
+                                restored_queue,
+                                queue_cleanup,
+                                attach,
+                                lost,
+                            ]);
+                        }
                         return Task::batch([
                             self.observe_update_resume_advance(target.card),
                             self.check_update_resume_history(),
@@ -17579,44 +17755,17 @@ impl Cagents {
                         // The daemon never admitted the automatic switch, so
                         // nothing moved: the conversation is still on its own
                         // account and the candidate never started, so there
-                        // is nothing to retire and no account to restore. The
-                        // card stays exactly as it was. While it is still
-                        // connected it says why the send did nothing; one
-                        // that lost its connection during the wait keeps that
-                        // reason and its own reconnect instead of advice to
-                        // send again.
+                        // is nothing to retire and no account to restore.
+                        // A send the person cancelled was withdrawn as they
+                        // asked, and needs no explanation.
                         tracing::info!(card = %target.card, recovery = ?failure.recovery, reason = %failure.message, "the daemon did not admit an automatic account switch");
-                        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card)
-                        else {
-                            return Task::none();
-                        };
-                        // Wakes for the original connection go unread while a
-                        // switch is pending, so what happened to it during
-                        // the wait is read from the connection itself.
-                        if let Some(handle) = runtime.handle().cloned() {
-                            runtime.refresh();
-                            if !handle.is_connected() {
-                                runtime.disconnected = true;
-                            }
-                        }
-                        if !runtime.disconnected && !runtime.snapshot.exited {
-                            runtime.error = Some(match failure.recovery {
-                                chat::Recovery::Busy => {
-                                    chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned()
-                                }
-                                chat::Recovery::Unresponsive => {
-                                    chat::failure::delivery::ACCOUNT_SWITCH_UNANSWERED.to_owned()
-                                }
-                                chat::Recovery::NotAdmitted => {
-                                    chat::failure::account_switch_refused(&failure.message)
-                                }
-                                _ => chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED.to_owned(),
-                            });
-                        }
-                        // As a wake read now would have left it.
-                        let session = runtime.session.clone();
-                        self.commit_chat_session(target.card, session);
-                        self.observe_agent_activity_for_card(target.card, None);
+                        let cancelled = automatic_submit
+                            .as_ref()
+                            .is_some_and(|send| send.cancelled.is_some());
+                        self.keep_unswitched_conversation(
+                            target.card,
+                            (!cancelled).then_some(&failure),
+                        );
                         return Task::none();
                     }
                     Err(failure)
@@ -19334,6 +19483,14 @@ impl Cagents {
                     return Task::none();
                 }
                 return self.chat_send(target, Command::SendQueuedNow, false);
+            }
+            Action::CancelAutomaticSend(card) => {
+                self.cancel_automatic_send(card);
+                // The message is the person's to edit again, where they were.
+                if self.workspace.focused() == Some(card) {
+                    return iced::widget::operation::focus(card_control_id(card, "chat-composer"))
+                        .map(cosmic::Action::App);
+                }
             }
             Action::DisarmInterrupt(target, at) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)

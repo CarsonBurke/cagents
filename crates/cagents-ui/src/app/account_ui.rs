@@ -7405,6 +7405,17 @@ impl Cagents {
             )
     }
 
+    /// What the reader calls the account a conversation launched as `recipe`
+    /// runs on, as its composer's account picker names it.
+    pub(super) fn chat_account_name(
+        &self,
+        provider: Provider,
+        recipe: &LaunchRecipe,
+    ) -> Option<&str> {
+        self.running_account(provider, recipe)
+            .map(|account| account.label.as_str())
+    }
+
     /// The account a conversation launched as `recipe` runs on, by the home
     /// its recipe points the provider's CLI at, if it is one cagents knows.
     fn running_account(&self, provider: Provider, recipe: &LaunchRecipe) -> Option<&Choice> {

@@ -2,15 +2,35 @@ use super::coordination::Coordinated;
 use super::*;
 
 #[derive(Clone, Copy)]
-enum ViewTransition {
+enum ViewTransition<'a> {
     Idle,
     FirstStart,
     /// A new provider is starting on the conversation of one that stopped.
     Resuming,
+    /// The conversation is moving to another account, named where known.
+    MovingAccount {
+        account: Option<&'a str>,
+        /// The message in the composer that asked for the move, which is
+        /// sent once it is done.
+        send: Option<PendingSend>,
+    },
+    /// Attaching to the conversation again.
+    Connecting,
+    /// The conversation is going back to its terminal.
+    Returning,
+    Closing,
     SessionChange,
 }
 
-impl From<Option<&Phase>> for ViewTransition {
+/// A message waiting for its conversation to move to another account.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingSend {
+    Waiting,
+    /// The person cancelled it; the move may still answer that it went ahead.
+    Cancelling,
+}
+
+impl From<Option<&Phase>> for ViewTransition<'_> {
     fn from(phase: Option<&Phase>) -> Self {
         match phase {
             None => Self::Idle,
@@ -18,12 +38,36 @@ impl From<Option<&Phase>> for ViewTransition {
             Some(Phase::Starting(attempt)) if attempt.intent == chat::Intent::Resume => {
                 Self::Resuming
             }
-            Some(_) => Self::SessionChange,
+            Some(Phase::Starting(attempt)) if attempt.recovery.is_some() => Self::MovingAccount {
+                account: None,
+                send: attempt
+                    .recovery
+                    .as_ref()
+                    .and_then(|recovery| recovery.submit.as_ref())
+                    .map(|send| {
+                        if send.cancelled.is_some() {
+                            PendingSend::Cancelling
+                        } else {
+                            PendingSend::Waiting
+                        }
+                    }),
+            },
+            Some(Phase::Starting(attempt))
+                if matches!(
+                    attempt.intent,
+                    chat::Intent::Start | chat::Intent::RetryStart
+                ) =>
+            {
+                Self::FirstStart
+            }
+            Some(Phase::Starting(_)) => Self::Connecting,
+            Some(Phase::Returning { .. }) => Self::Returning,
+            Some(Phase::Closing { .. }) => Self::Closing,
         }
     }
 }
 
-impl From<bool> for ViewTransition {
+impl From<bool> for ViewTransition<'_> {
     fn from(transitioning: bool) -> Self {
         if transitioning {
             Self::SessionChange
@@ -31,6 +75,56 @@ impl From<bool> for ViewTransition {
             Self::Idle
         }
     }
+}
+
+/// What a pane in the middle of `transition` says it is doing. A message
+/// waiting for its conversation to move to another account can be taken
+/// back until the move is done.
+fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'static, Message> {
+    let text = match transition {
+        ViewTransition::FirstStart => "Starting this conversation…".into(),
+        ViewTransition::MovingAccount {
+            send: Some(PendingSend::Cancelling),
+            ..
+        } => "Cancelling…".into(),
+        ViewTransition::MovingAccount { account, send } => format!(
+            "Moving this conversation to {}{}…",
+            account.unwrap_or("another account"),
+            if send.is_some() {
+                " before sending your message"
+            } else {
+                ""
+            },
+        ),
+        ViewTransition::Connecting => "Connecting to this conversation…".into(),
+        ViewTransition::Returning => "Returning this conversation to its terminal…".into(),
+        ViewTransition::Closing => "Closing this conversation…".into(),
+        _ => "Updating this conversation…".into(),
+    };
+    let ViewTransition::MovingAccount {
+        send: Some(send), ..
+    } = transition
+    else {
+        return body(text);
+    };
+    let mut row = widget::row::with_capacity(3)
+        .push(crate::ui_controls::activity_spinner(
+            f32::from(design::ROW_ICON_SIZE),
+            design::accent_color,
+        ))
+        .push(
+            design::body(text)
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill),
+        );
+    // Once cancelled, the move's answer is all that is left to wait for.
+    if send == PendingSend::Waiting {
+        row = row.push(
+            crate::ui_controls::button::secondary("Cancel")
+                .on_press(action(Action::CancelAutomaticSend(card))),
+        );
+    }
+    row.spacing(step::GAP_S).align_y(Alignment::Center).into()
 }
 
 /// Bind a link to the surface that rendered it, before another pane, project,
@@ -1971,6 +2065,25 @@ fn model_hits<'a>(models: &'a [chat::Model], query: &str) -> Vec<&'a chat::Model
 }
 
 impl Cagents {
+    /// What `card`'s pane says it is in the middle of, naming the account
+    /// a conversation is moving to.
+    fn chat_view_transition(&self, card: CardId) -> ViewTransition<'_> {
+        let phase = self.chat_ui.phases.get(&card);
+        match ViewTransition::from(phase) {
+            ViewTransition::MovingAccount { send, .. } => ViewTransition::MovingAccount {
+                account: match phase {
+                    Some(Phase::Starting(attempt)) => self.chat_account_name(
+                        attempt.session.launch.provider,
+                        &attempt.session.launch.recipe,
+                    ),
+                    _ => None,
+                },
+                send,
+            },
+            transition => transition,
+        }
+    }
+
     /// The branch the conversation works on; its channel and project are
     /// already named in the tabs and sidebar.
     fn chat_place(&self, directory: &Path) -> Place {
@@ -2034,7 +2147,7 @@ impl Cagents {
                 };
                 let view = runtime.view_with_resets(
                     self.chat_auth_recovery(runtime),
-                    self.chat_ui.phases.get(&card),
+                    self.chat_view_transition(card),
                     self.settings.chat_enter_sends,
                     self.settings.context_usage_display,
                     &self.settings.keyboard_shortcuts,
@@ -3729,7 +3842,7 @@ impl Runtime {
     fn view<'a>(
         &'a self,
         recovery: Option<auth_recovery::Recovery>,
-        transition: impl Into<ViewTransition>,
+        transition: impl Into<ViewTransition<'a>>,
         enter_sends: bool,
         shortcuts: &crate::settings::KeyboardShortcuts,
         content_width: f32,
@@ -3765,7 +3878,7 @@ impl Runtime {
     fn view_with_resets<'a>(
         &'a self,
         recovery: Option<auth_recovery::Recovery>,
-        transition: impl Into<ViewTransition>,
+        transition: impl Into<ViewTransition<'a>>,
         enter_sends: bool,
         context_display: crate::settings::AccountUsageDisplay,
         shortcuts: &crate::settings::KeyboardShortcuts,
@@ -4499,10 +4612,7 @@ impl Runtime {
         // A resume says so on its own control, beside what it is resuming.
         if transitioning && self.queued.is_none() && !matches!(transition, ViewTransition::Resuming)
         {
-            content.push(body(match transition {
-                ViewTransition::FirstStart => "Starting this conversation… Editing and session controls are disabled. You can still read and copy the conversation.",
-                _ => "Switching or closing this session… Editing and session controls are disabled. You can still read and copy the conversation.",
-            }));
+            content.push(transition_status(transition, target.card));
         }
         if let Some(refusal) = self.close_refusal_view() {
             content.push(refusal);
@@ -4849,9 +4959,28 @@ impl Runtime {
             // It is the same editor rather than a text copy of the draft,
             // which would shape all of a long draft at once on the UI thread
             // (#2973).
+            // Escape takes back a message waiting for its conversation to
+            // move to another account, as the Cancel beside that wait does.
+            let cancels_send = matches!(
+                transition,
+                ViewTransition::MovingAccount {
+                    send: Some(PendingSend::Waiting),
+                    ..
+                }
+            );
             editor
                 .read_only()
                 .on_action(move |event| action(Action::ReadComposer(target, event)))
+                .key_binding(move |press| {
+                    if cancels_send
+                        && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::CancelAutomaticSend(target.card),
+                        )));
+                    }
+                    text_editor::Binding::from_key_press(press)
+                })
                 .into()
         } else {
             // Up first asks the native editor to resolve its rendered rows.
