@@ -714,6 +714,10 @@ case "$*" in
     [ "$FIXTURE_TERMINALS" = 0 ] || exit 3
     rm "$FIXTURE_RUNNING"
     ;;
+  'daemon start --help')
+    [ "$CLI" = new ] && [ "$#" -eq 3 ] || exit 98
+    printf 'Usage: cagents daemon start\n'
+    ;;
   'daemon start')
     [ "$#" -eq 2 ] || exit 98
     printf '%s:start\n' "$CLI" >> "$FIXTURE_ACTIONS"
