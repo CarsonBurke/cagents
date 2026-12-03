@@ -752,17 +752,7 @@ impl EditBuffer for Buffer<'_> {
             // One paste of these bytes would read their line endings again
             // and could join a recorded LF and CR into one break; each line's
             // fragment goes in on its own, as the repository editor does.
-            let mut previous = 0;
-            for end in replacement_breaks
-                .iter()
-                .copied()
-                .chain(std::iter::once(replacement.len()))
-            {
-                if end > previous {
-                    paste(self.0, &replacement[previous..end]);
-                }
-                previous = end;
-            }
+            super::attachment_draft::paste_chunks(self.0, replacement, replacement_breaks);
         }
         true
     }

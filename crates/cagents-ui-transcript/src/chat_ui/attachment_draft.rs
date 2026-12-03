@@ -12,6 +12,20 @@ pub fn move_to(content: &mut Content, cursor: Cursor) {
     content.move_to(cursor);
 }
 
+/// Paste text in separate chunks at sorted UTF-8 offsets. Native line endings
+/// on opposite sides of a split cannot merge during parsing.
+pub fn paste_chunks(content: &mut Content, text: &str, cuts: &[usize]) {
+    let mut start = 0;
+    for end in cuts.iter().copied().chain(std::iter::once(text.len())) {
+        if end > start {
+            content.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                std::sync::Arc::new(text[start..end].to_owned()),
+            )));
+        }
+        start = end;
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Bookmark {
     pub cursor: Cursor,

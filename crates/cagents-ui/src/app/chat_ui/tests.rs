@@ -27816,6 +27816,347 @@ fn assert_draft_kept_without_copy(f: &mut LiveSharedRecovery, canonical: &chat::
     );
 }
 
+fn retry_selection_in_isolated_child(name: &str) -> bool {
+    use std::{os::unix::fs::PermissionsExt, process::Stdio, time::Instant};
+
+    const CHILD: &str = "CAGENTS_DRAFT_RECOVERY_RETRY_TEST";
+    const CHILD_BUDGET: Duration = Duration::from_secs(40);
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    struct OwnedChild(std::process::Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    // Retry's real Task discovers the daemon using process-wide paths.
+    let root =
+        cagents::test_fixture::try_tempdir_in(Path::new("/var/tmp"), "cagents-draft-").unwrap();
+    let stdout = root.path().join("stdout");
+    let stderr = root.path().join("stderr");
+    let case = format!("app::chat_ui::tests::{name}");
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", &case, "--nocapture", "--test-threads=1"])
+        .env_clear()
+        .env(CHILD, name)
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(root.path())
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&stdout).unwrap())
+        .stderr(std::fs::File::create(&stderr).unwrap());
+    for (variable, leaf) in [
+        ("HOME", "home"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_RUNTIME_DIR", "run"),
+        ("TMPDIR", "tmp"),
+    ] {
+        let directory = root.path().join(leaf);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        command.env(variable, directory);
+    }
+    // Keep the deadline outside the child so a blocked runtime cannot hold
+    // the test harness open. Files preserve output without pipe backpressure.
+    let deadline = Instant::now() + CHILD_BUDGET;
+    let mut child = OwnedChild(command.spawn().unwrap());
+    let status = loop {
+        match child.0.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(error) => break Err(format!("could not wait for the test child: {error}")),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let kill = child.0.kill();
+            let reap = child.0.wait();
+            break Err(format!(
+                "timed out after {CHILD_BUDGET:?} (kill {kill:?}, wait {reap:?})"
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    };
+    drop(child);
+    let stdout = std::fs::read(stdout).unwrap();
+    let stderr = std::fs::read(stderr).unwrap();
+    let stdout = String::from_utf8_lossy(&stdout);
+    let stderr = String::from_utf8_lossy(&stderr);
+    let status = status.unwrap_or_else(|error| panic!("{case}: {error}\n{stdout}\n{stderr}"));
+    assert!(
+        status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{case}: {status}\n{stdout}\n{stderr}"
+    );
+    true
+}
+
+fn exact_retry_peer(
+    session: chat::Session,
+    snapshot: Snapshot,
+) -> (
+    PathBuf,
+    std::thread::JoinHandle<std::os::unix::net::UnixStream>,
+) {
+    use crate::terminal_ipc::{
+        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+        ServerResponse, daemon_socket_path, read_frame, write_frame,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let socket = daemon_socket_path().unwrap();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let worker = std::thread::spawn(move || {
+        let proof = session.proof.clone().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let reply = |stream: &mut _, request_id, response| {
+            write_frame(
+                stream,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response { response },
+                },
+            )
+            .unwrap();
+        };
+        let hello = read_frame::<ClientEnvelope>(&mut stream).unwrap().unwrap();
+        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+        reply(
+            &mut stream,
+            hello.request_id,
+            ServerResponse::Connected {
+                proof: proof.clone(),
+                resumed: Vec::new(),
+            },
+        );
+        let attach = read_frame::<ClientEnvelope>(&mut stream).unwrap().unwrap();
+        assert_eq!(attach.proof.as_ref(), Some(&proof));
+        assert_eq!(
+            attach.request,
+            ClientRequest::ChatAttach {
+                session: session.clone()
+            }
+        );
+        reply(
+            &mut stream,
+            attach.request_id,
+            ServerResponse::ChatAttached { session, snapshot },
+        );
+        // Keep the accepted socket alive while Ready and the writer settle.
+        stream
+    });
+    (socket, worker)
+}
+
+fn retry_ready_reply(task: Task<Message>) -> Message {
+    use cosmic::iced::futures::StreamExt;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut stream = cosmic::iced::runtime::task::into_stream(task).unwrap();
+                while let Some(action) = stream.next().await {
+                    if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(
+                        message @ Message::ChatUi(Action::Ready(..)),
+                    )) = action
+                    {
+                        return message;
+                    }
+                }
+                panic!("Retry produced no Ready message");
+            })
+            .await
+            .expect("Retry must attach to the private peer promptly")
+        })
+}
+
+#[test]
+fn retained_live_model_upgrade_retry_restores_composer_selection() {
+    if retry_selection_in_isolated_child(
+        "retained_live_model_upgrade_retry_restores_composer_selection",
+    ) {
+        return;
+    }
+    for returned in [
+        "none",
+        "before stash",
+        "without a runtime",
+        "at Ready",
+        "files only",
+    ] {
+        let mut f = live_shared_recovery_fixture();
+        exercise_retry_selection(&mut f, returned);
+    }
+}
+
+#[test]
+fn retained_live_model_upgrade_retry_preserves_selection_at_adjacent_line_endings() {
+    if retry_selection_in_isolated_child(
+        "retained_live_model_upgrade_retry_preserves_selection_at_adjacent_line_endings",
+    ) {
+        return;
+    }
+    for returned in ["without a runtime", "at Ready"] {
+        let mut f = live_shared_recovery_fixture();
+        f.draft = "\rGreek λ".into();
+        let runtime = f.app.chat_runtime_mut(f.target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text(&f.draft));
+        runtime.composer.move_to(text_editor::Cursor {
+            position: text_editor::Position {
+                line: 1,
+                column: "Greek λ".len(),
+            },
+            selection: Some(text_editor::Position { line: 0, column: 0 }),
+        });
+        f.cursor = runtime.composer.cursor();
+        f.selection = runtime.composer.selection();
+        assert_eq!(f.selection.as_deref(), Some("\nGreek λ"));
+        exercise_retry_selection(&mut f, returned);
+    }
+}
+
+fn exercise_retry_selection(f: &mut LiveSharedRecovery, returned: &str) {
+    let target = project_live_shared_recovery(f);
+    let fault = rusqlite::Connection::open(f._directory.path().join("state.sqlite3")).unwrap();
+    fault.execute_batch("CREATE TRIGGER refuse_recovery BEFORE UPDATE OF content_json ON cards WHEN NEW.content_json != OLD.content_json BEGIN SELECT RAISE(ABORT, 'fixture refused recovery'); END;").unwrap();
+    let handle = live_shared_recovery_handle(f);
+    let checkpoint = f.app.update(Message::ChatUi(Action::Ready(
+        target,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    let receipt = account_commit_reply(checkpoint);
+    assert!(matches!(
+        &receipt,
+        Message::ChatUi(Action::UpgradeCommitted(_, _, Err(error)))
+            if error.contains("fixture refused recovery")
+    ));
+    let store = f.app.session.as_ref().unwrap().operation_store();
+    assert_eq!(
+        store.load_card(f.card, None).unwrap().unwrap().kind,
+        CardKind::Chat(f.source.clone())
+    );
+    fault
+        .execute_batch("DROP TRIGGER refuse_recovery;")
+        .unwrap();
+    let mut queue = saved_queue();
+    queue[0].text = "Then run\rthe tests".into();
+    let (prefix, lines) = match returned {
+        "none" => ("", 0),
+        "files only" => {
+            queue.truncate(1);
+            queue[0].text.clear();
+            ("", 0)
+        }
+        _ => ("Then run\rthe tests\nAnd summarize\n", 3),
+    };
+    if returned == "before stash" {
+        let runtime = f.app.chat_runtime_mut(f.target).unwrap();
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.exited = true;
+        snapshot.queued_messages.clone_from(&queue);
+    }
+    drop(f.app.update(receipt));
+    assert!(matches!(
+        f.app.cards.get(&f.card),
+        Some(CardRuntime::Failed(_))
+    ));
+    let canonical = f.canonical.clone();
+    assert!(f.app.durable.local_only_cards.is_empty());
+    if returned == "without a runtime" {
+        f.app.restore_saved_exit_queue(f.card, canonical.id, &queue);
+    }
+
+    let (socket, peer) = exact_retry_peer(
+        canonical.clone(),
+        Snapshot {
+            session_id: canonical.launch.session_id.clone(),
+            ready: true,
+            exited: matches!(returned, "at Ready" | "files only"),
+            queued_messages: if matches!(returned, "at Ready" | "files only") {
+                queue
+            } else {
+                Vec::new()
+            },
+            ..Snapshot::default()
+        },
+    );
+    let retry_task = f.app.update(Message::RetryCard(f.card));
+    let attempt = f
+        .app
+        .chat_ui
+        .attempt(f.card)
+        .expect("Retry attaches the chat");
+    assert_eq!(attempt.intent, chat::Intent::Restore);
+    // Failure stashes the draft under the projected canonical pane. Retry
+    // now attaches that exact descriptor using the recovered daemon's proof.
+    assert_eq!(attempt.session, canonical);
+    assert!(attempt.upgrade_admission.is_none());
+    let retry = attempt.target;
+    let message = retry_ready_reply(retry_task);
+    let Message::ChatUi(Action::Ready(target, ready)) = &message else {
+        unreachable!();
+    };
+    assert_eq!(*target, retry);
+    {
+        let result = ready.0.lock().unwrap();
+        let handle = result
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .expect("exact Retry attach");
+        assert_eq!(handle.proof(), canonical.proof);
+    }
+    let _peer = peer.join().unwrap();
+    std::fs::remove_file(socket).unwrap();
+    drop(f.app.update(message));
+    flush_session(&f.app);
+    assert_eq!(
+        store.load_card(f.card, None).unwrap().unwrap().kind,
+        CardKind::Chat(canonical.clone())
+    );
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.connected());
+    assert_eq!(runtime.session, canonical);
+    assert_eq!(
+        runtime.composer.text(),
+        format!("{prefix}{}", f.draft),
+        "{returned}"
+    );
+    let mut cursor = f.cursor;
+    cursor.position.line += lines;
+    if let Some(anchor) = &mut cursor.selection {
+        anchor.line += lines;
+    }
+    assert_eq!(runtime.composer.cursor(), cursor, "{returned}");
+    assert_eq!(runtime.composer.selection(), f.selection, "{returned}");
+    if returned != "none" {
+        assert_eq!(
+            runtime.attachments,
+            [Attachment::file("/project/notes.txt")],
+            "{returned}"
+        );
+    }
+    assert!(runtime.queued.is_none() && runtime.followups.is_empty());
+}
+
 #[test]
 fn retained_live_model_upgrade_first_identity_and_bound_reset_require_the_same_exact_checkpoint() {
     for first_identity in [true, false] {

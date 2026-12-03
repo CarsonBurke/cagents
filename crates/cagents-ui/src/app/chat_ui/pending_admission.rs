@@ -11,6 +11,224 @@ pub(in crate::app) fn same_conversation(a: &chat::Session, b: &chat::Session) ->
         && a.launch.session_id == b.launch.session_id
 }
 
+/// Offsets into the editor's text, including its native line endings.
+struct DraftOffsets {
+    caret: usize,
+    anchor: Option<usize>,
+    /// Native boundaries a whole-string paste could merge with their neighbors.
+    line_splits: Vec<usize>,
+}
+
+impl DraftOffsets {
+    fn from_editor(
+        composer: &text_editor::Content,
+        text: &crate::editor_history::Excerpt,
+    ) -> Option<Self> {
+        let cursor = composer.selection_span();
+        let line_splits = (1..composer.line_count())
+            .filter_map(|line| text.offset(text_editor::Position { line, column: 0 }))
+            .filter(|&offset| needs_split(text.text(), offset))
+            .collect();
+        Some(Self {
+            caret: text.offset(cursor.position)?,
+            anchor: match cursor.selection {
+                Some(anchor) => Some(text.offset(anchor)?),
+                None => None,
+            },
+            line_splits,
+        })
+    }
+
+    fn shift_for_insert(&mut self, at: usize, bytes: usize, draft: &str) {
+        if bytes == 0 {
+            return;
+        }
+        // A selection's earlier endpoint stays with the following text. Its
+        // later endpoint stays with the preceding text.
+        let shift = |point, follows| {
+            if point > at || (point == at && follows) {
+                point + bytes
+            } else {
+                point
+            }
+        };
+        let caret = self.caret;
+        self.caret = shift(
+            caret,
+            self.anchor
+                .map_or(at < draft.len() - bytes, |anchor| caret < anchor),
+        );
+        self.anchor = self.anchor.map(|anchor| shift(anchor, anchor < caret));
+
+        for split in &mut self.line_splits {
+            if *split >= at {
+                *split += bytes;
+            }
+        }
+        // The insertion may also put opposite endings from different chunks
+        // next to each other at either of its joins.
+        self.line_splits
+            .retain(|&offset| needs_split(draft, offset));
+        self.line_splits.extend(
+            [at, at + bytes]
+                .into_iter()
+                .filter(|&offset| needs_split(draft, offset)),
+        );
+    }
+
+    fn cursor(&self, text: &crate::editor_history::Excerpt) -> Option<text_editor::Cursor> {
+        let position = |offset| {
+            let point = text.position(offset);
+            (text.offset(point) == Some(offset) && text.text().is_char_boundary(offset))
+                .then_some(point)
+        };
+        Some(text_editor::Cursor {
+            position: position(self.caret)?,
+            selection: match self.anchor {
+                Some(anchor) => Some(position(anchor)?),
+                None => None,
+            },
+        })
+    }
+
+    fn restore(
+        mut self,
+        composer: &mut text_editor::Content,
+        text: &crate::editor_history::Excerpt,
+    ) {
+        let holds_splits = |text: &crate::editor_history::Excerpt, splits: &[usize]| {
+            splits
+                .iter()
+                .all(|&offset| text.offset(text.position(offset)) == Some(offset))
+        };
+        if let Some(cursor) = self.cursor(text)
+            && holds_splits(text, &self.line_splits)
+        {
+            attachment_draft::move_to(composer, cursor);
+            return;
+        }
+        let raw = text.text();
+        if self.line_splits.is_empty() {
+            return;
+        }
+        self.line_splits.sort_unstable();
+        self.line_splits.dedup();
+        let mut rebuilt = text_editor::Content::new();
+        attachment_draft::paste_chunks(&mut rebuilt, raw, &self.line_splits);
+        let rebuilt_text = editor_text(&rebuilt);
+        if rebuilt_text.text() == raw
+            && holds_splits(&rebuilt_text, &self.line_splits)
+            && let Some(cursor) = self.cursor(&rebuilt_text)
+        {
+            attachment_draft::move_to(&mut rebuilt, cursor);
+            *composer = rebuilt;
+        }
+    }
+}
+
+fn needs_split(text: &str, offset: usize) -> bool {
+    offset > 0
+        && offset < text.len()
+        && matches!(&text.as_bytes()[offset - 1..=offset], b"\r\n" | b"\n\r")
+}
+
+fn editor_text(composer: &text_editor::Content) -> crate::editor_history::Excerpt {
+    attachment_draft::excerpt(composer, 0, composer.line_count().saturating_sub(1))
+}
+
+/// Keeps placement on the original draft as an automatic queue receipt adds text.
+pub(super) fn keep_selection_after_insert(
+    old: &text_editor::Content,
+    new: &mut text_editor::Content,
+    at: usize,
+) {
+    let before = editor_text(old);
+    let after = editor_text(new);
+    let Some(inserted_bytes) = after.text().len().checked_sub(before.text().len()) else {
+        return;
+    };
+    let Some((prefix, suffix)) = before.text().split_at_checked(at) else {
+        return;
+    };
+    if after.text().starts_with(prefix)
+        && after.text().get(at + inserted_bytes..) == Some(suffix)
+        && let Some(mut offsets) = DraftOffsets::from_editor(old, &before)
+    {
+        offsets.shift_for_insert(at, inserted_bytes, after.text());
+        offsets.restore(new, &after);
+    }
+}
+
+/// Editor placement that can survive a retry while the conversation has no runtime.
+pub(super) struct RecoveredDraftSelection {
+    terminal: TerminalId,
+    provider: Provider,
+    session_id: Option<String>,
+    text_digest: [u8; 32],
+    offsets: DraftOffsets,
+}
+
+impl RecoveredDraftSelection {
+    fn capture(runtime: &Runtime, canonical: &chat::Session, draft: &str) -> Option<Self> {
+        let composer = runtime.unsent_composer();
+        let text = editor_text(composer);
+        let prefix = draft.strip_suffix(text.text())?;
+        // The stash puts any still-unsent messages on their own lines before
+        // the composition. Keep the selection in the reader's original text.
+        if text.text().is_empty() || (!prefix.is_empty() && !prefix.ends_with('\n')) {
+            return None;
+        }
+        let mut offsets = DraftOffsets::from_editor(composer, &text)?;
+        offsets.shift_for_insert(0, prefix.len(), draft);
+        Some(Self {
+            terminal: canonical.id,
+            provider: canonical.launch.provider,
+            session_id: canonical.launch.session_id.clone(),
+            text_digest: Self::digest(draft),
+            offsets,
+        })
+    }
+
+    pub(super) fn restore_for_draft(
+        self,
+        session: &chat::Session,
+        draft: &str,
+        composer: &mut text_editor::Content,
+    ) {
+        if self.terminal == session.id
+            && self.provider == session.launch.provider
+            && self.session_id == session.launch.session_id
+            && self.text_digest == Self::digest(draft)
+        {
+            let text = editor_text(composer);
+            if text.text() == draft {
+                self.offsets.restore(composer, &text);
+            }
+        }
+    }
+
+    pub(super) fn with_prefix(
+        mut self,
+        source: TerminalId,
+        before: &str,
+        after: &str,
+    ) -> Option<Self> {
+        let prefix = after.strip_suffix(before)?;
+        if self.terminal != source || before.is_empty() || self.text_digest != Self::digest(before)
+        {
+            return None;
+        }
+        self.offsets.shift_for_insert(0, prefix.len(), after);
+        self.text_digest = Self::digest(after);
+        Some(self)
+    }
+
+    fn digest(draft: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(draft.as_bytes()).into()
+    }
+}
+
 /// Why a saved pane shows only its saved draft.
 #[derive(Clone, Copy)]
 pub(super) enum PendingPane {
@@ -771,12 +989,20 @@ impl Cagents {
             runtime.connection = Connection::Connecting;
             self.cards.insert(pane.id, CardRuntime::Chat(runtime));
         } else if same_conversation {
-            // Only what the reader typed carries over: the runtime that opens
-            // for the daemon's descriptor restores it from the saved draft.
-            // Nothing the old runtime held in flight is replayed.
+            // The new runtime restores the draft and its selection. Nothing
+            // the old runtime held in flight is replayed.
             self.cards.insert(pane.id, CardRuntime::Chat(runtime));
             self.stash_unsent_chat(pane.id);
-            self.cards.remove(&pane.id);
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.remove(&pane.id)
+                && let (CardKind::Chat(canonical), Some(draft)) =
+                    (&pane.kind, self.chat_ui.drafts.get(&pane.id))
+                && let Some(selection) =
+                    RecoveredDraftSelection::capture(&runtime, canonical, draft)
+            {
+                self.chat_ui
+                    .recovered_draft_selections
+                    .insert(pane.id, selection);
+            }
         }
         if let (Some(CardKind::Chat(saved)), CardKind::Chat(canonical)) = (
             self.card_state(pane.id).map(|card| card.kind.clone()),
@@ -854,6 +1080,62 @@ fn exact_reopening_successor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_native_selection_preserves_both_line_breaks_inside_it() {
+        let mut original = text_editor::Content::new();
+        for piece in ["a", "\r", "\n", "z"] {
+            original.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                Arc::new(piece.to_owned()),
+            )));
+        }
+        let cursor = text_editor::Cursor {
+            position: text_editor::Position { line: 2, column: 0 },
+            selection: Some(text_editor::Position { line: 0, column: 1 }),
+        };
+        attachment_draft::move_to(&mut original, cursor);
+        assert_eq!(original.selection().as_deref(), Some("\n\n"));
+
+        let original_text = editor_text(&original);
+        let offsets = DraftOffsets::from_editor(&original, &original_text).unwrap();
+        let mut rebuilt = text_editor::Content::with_text(original_text.text());
+        let rebuilt_text = editor_text(&rebuilt);
+        assert!(offsets.cursor(&rebuilt_text).is_some());
+        offsets.restore(&mut rebuilt, &rebuilt_text);
+        assert_eq!(rebuilt.cursor(), cursor);
+        assert_eq!(rebuilt.selection(), original.selection());
+        assert_eq!(editor_text(&rebuilt).text(), original_text.text());
+
+        let queued = format!("returned\n{}", original_text.text());
+        let mut combined = text_editor::Content::with_text(&queued);
+        keep_selection_after_insert(&original, &mut combined, 0);
+        assert_eq!(combined.selection(), original.selection());
+        assert_eq!(combined.cursor().position.line, 3);
+        assert_eq!(editor_text(&combined).text(), queued);
+    }
+
+    #[test]
+    fn restoring_one_native_line_break_keeps_both_selection_endpoints() {
+        let draft = "a\n\r\nz";
+        let mut composer = text_editor::Content::with_text(draft);
+        let text = editor_text(&composer);
+        let offsets = DraftOffsets {
+            caret: 3,
+            anchor: Some(2),
+            line_splits: vec![2, 3],
+        };
+        assert!(offsets.cursor(&text).is_none());
+        offsets.restore(&mut composer, &text);
+        assert_eq!(editor_text(&composer).text(), draft);
+        assert_eq!(composer.selection().as_deref(), Some("\n"));
+        assert_eq!(
+            composer.cursor(),
+            text_editor::Cursor {
+                position: text_editor::Position { line: 2, column: 0 },
+                selection: Some(text_editor::Position { line: 1, column: 0 }),
+            }
+        );
+    }
 
     #[test]
     fn admission_keeps_image_only_draft_and_rehomes_its_exact_source_metadata() {
