@@ -163,6 +163,15 @@ pub struct WorktreeRecord {
     pub prunable_reason: Option<String>,
 }
 
+/// Filesystem creation evidence for a checkout, when the filesystem supplies it.
+pub fn worktree_birth_time(metadata: &std::fs::Metadata) -> Option<i64> {
+    metadata
+        .created()
+        .ok()
+        .and_then(|created| created.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+}
+
 /// Keep worktrees that Git would remove along with their registered parent.
 /// A prunable registration can still have files on disk, so only confirmed
 /// absence makes it safe to ignore.
@@ -4630,10 +4639,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             Ok(mut worktrees) => {
                 for worktree in &mut worktrees {
                     worktree.created_at_unix_ms = std::fs::metadata(&worktree.path)
-                        .and_then(|metadata| metadata.created())
                         .ok()
-                        .and_then(|created| created.duration_since(std::time::UNIX_EPOCH).ok())
-                        .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+                        .and_then(|metadata| worktree_birth_time(&metadata));
                 }
                 Ok(worktrees)
             }

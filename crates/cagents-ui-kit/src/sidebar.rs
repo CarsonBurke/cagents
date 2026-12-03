@@ -1157,6 +1157,8 @@ pub struct SidebarWorktree {
     pub ahead: Option<u64>,
     pub behind: Option<u64>,
     pub created_at_unix_ms: Option<i64>,
+    /// Actual filesystem evidence, independent of report timestamps used for ordering.
+    checkout_birth_time: Option<i64>,
     pub pull_request_state: Option<WorktreePullRequestState>,
     archived_pull_request: bool,
     /// Held by the application rather than read from the checkout, and
@@ -1218,12 +1220,17 @@ impl SidebarWorktree {
             ahead,
             behind,
             created_at_unix_ms: None,
+            checkout_birth_time: None,
             head_repository: None,
             pull_request_state: None,
             archived_pull_request: false,
             deletion: None,
             chrome,
         }
+    }
+
+    pub fn checkout_birth_time(&self) -> Option<i64> {
+        self.checkout_birth_time
     }
 
     /// The literal branch name, or the directory for a detached worktree.
@@ -1262,6 +1269,7 @@ impl SidebarWorktree {
         row.untracked_omitted = status.is_some_and(|status| status.untracked_omitted);
         row.refresh_status_chrome();
         row.created_at_unix_ms = record.created_at_unix_ms;
+        row.checkout_birth_time = record.created_at_unix_ms;
         row
     }
 
@@ -1287,6 +1295,7 @@ impl SidebarWorktree {
         }
         self.locked = record.lock.locked;
         self.created_at_unix_ms = record.created_at_unix_ms;
+        self.checkout_birth_time = record.created_at_unix_ms;
         if let Some(status) = status {
             let changes = inspected
                 .filter(|inspected| status.untracked_omitted && !inspected.untracked_omitted)

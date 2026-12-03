@@ -38,6 +38,7 @@ enum Member {
     Worktree {
         path: PathBuf,
         created: Option<i64>,
+        birth: Option<i64>,
     },
     Channel {
         ordinal: u32,
@@ -242,6 +243,7 @@ impl<'a> Current<'a> {
             Self::Worktree(_, worktree) => Member::Worktree {
                 path: worktree.path.clone(),
                 created: worktree.created_at_unix_ms,
+                birth: worktree.checkout_birth_time(),
             },
             Self::Channel(project, channel) => Member::Channel {
                 ordinal: channel.ordinal,
@@ -270,9 +272,17 @@ impl Destination {
             (Member::Project { kind, checkout }, Current::Project(project)) => {
                 project.kind == *kind && project.folder() == checkout
             }
-            (Member::Worktree { path, created }, Current::Worktree(_, worktree)) => {
+            (
+                Member::Worktree {
+                    path,
+                    created,
+                    birth,
+                },
+                Current::Worktree(_, worktree),
+            ) => {
                 &worktree.path == path
                     && created.is_none_or(|seen| worktree.created_at_unix_ms == Some(seen))
+                    && birth.is_none_or(|seen| worktree.checkout_birth_time() == Some(seen))
             }
             (
                 Member::Channel {

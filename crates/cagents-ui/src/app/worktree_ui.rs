@@ -386,7 +386,7 @@ impl<'a> IntoIterator for &'a KnownWorktreeRoots {
 #[derive(Default)]
 pub(super) struct WorktreePathIndex {
     /// What the maps were built from, in the order `path_sources` yields it.
-    built_from: Vec<(PathSource, PathBuf)>,
+    built_from: Vec<(PathSource, PathBuf, Option<i64>)>,
     /// The known roots and every worktree row's path.
     roots: HashSet<PathBuf>,
     /// The first loaded row at each path, which attention is filed under.
@@ -431,7 +431,7 @@ fn path_sources<'a>(
             .into_iter()
             .chain(project.worktrees.iter().map(|worktree| {
                 (
-                    PathSource::Worktree(project.id, worktree.id, worktree.created_at_unix_ms),
+                    PathSource::Worktree(project.id, worktree.id, worktree.checkout_birth_time()),
                     worktree.path.as_path(),
                 )
             }))
@@ -449,7 +449,7 @@ impl WorktreePathIndex {
         let unchanged = self
             .built_from
             .iter()
-            .map(|(source, path)| (*source, path.as_os_str()))
+            .map(|(source, path, _)| (*source, path.as_os_str()))
             .eq(path_sources(known, projects).map(|(source, path)| (source, path.as_os_str())));
         if unchanged {
             return HashSet::new();
@@ -458,30 +458,31 @@ impl WorktreePathIndex {
         let previous = std::mem::take(&mut self.built_from);
         let previous_rows: HashMap<_, _> = previous
             .iter()
-            .filter_map(|(source, path)| {
-                let (project, worktree, created) = source.checkout()?;
-                Some(((project, worktree, path.as_path()), created))
+            .filter_map(|(source, path, last_positive)| {
+                let (project, worktree, _) = source.checkout()?;
+                Some(((project, worktree, path.as_path()), *last_positive))
             })
             .collect();
         let mut changed = HashSet::new();
         self.built_from = path_sources(known, projects)
             .map(|(source, path)| {
-                if let Some((project, worktree, created)) = source.checkout()
-                    && previous_rows
-                        .get(&(project, worktree, path))
-                        .is_none_or(|seen| {
-                            seen.zip(created).is_some_and(|(seen, live)| seen != live)
-                        })
-                {
-                    changed.insert(path.to_owned());
+                let mut last_positive = None;
+                if let Some((project, worktree, created)) = source.checkout() {
+                    let previous = previous_rows.get(&(project, worktree, path));
+                    if previous.is_none_or(|seen| {
+                        seen.zip(created).is_some_and(|(seen, live)| seen != live)
+                    }) {
+                        changed.insert(path.to_owned());
+                    }
+                    last_positive = created.or(previous.copied().flatten());
                 }
-                (source, path.to_owned())
+                (source, path.to_owned(), last_positive)
             })
             .collect();
         self.roots.clear();
         self.first_row.clear();
         self.rows.clear();
-        for (source, path) in &self.built_from {
+        for (source, path, _) in &self.built_from {
             match *source {
                 PathSource::Known => {
                     self.roots.insert(path.clone());
@@ -1023,6 +1024,16 @@ impl Cagents {
     /// describe that checkout, even if another alias wins root selection.
     pub(super) fn resolve_sidebar_checkout(&mut self, selected: &Path) -> Option<PathBuf> {
         self.refresh_worktree_owners_matching(Some(selected), true)
+    }
+
+    /// Resolve the aliases that could supply one registered channel checkout.
+    pub(super) fn resolve_channel_checkout_aliases(&mut self, project: ProjectId) {
+        if let Some(project) = self.sidebar_model.project(project) {
+            self.known_worktree_roots
+                .extend_from_paths(project.worktrees.iter().map(|row| row.path.as_path()));
+        }
+        self.refresh_worktree_paths();
+        self.known_worktree_roots.resolve_new(&self.worktree_paths);
     }
 
     fn refresh_worktree_owners_matching(

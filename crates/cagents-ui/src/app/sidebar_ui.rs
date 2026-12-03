@@ -12,6 +12,7 @@ enum OpenRow {
         row: SelectionRow,
         project: ProjectId,
         directory: PathBuf,
+        birth: Option<i64>,
     },
     Channel {
         id: ChannelId,
@@ -21,8 +22,10 @@ enum OpenRow {
 }
 
 struct LinkedCheckout {
+    project: ProjectId,
     repository: PathBuf,
     checkout: PathBuf,
+    was_listed: bool,
 }
 
 impl OpenRow {
@@ -32,17 +35,21 @@ impl OpenRow {
                 row: current.row(),
                 project: current.project().id,
                 directory: Cagents::sidebar_checkout_directory(current).expect("a checkout row"),
+                birth: match current {
+                    Current::Worktree(_, worktree) => worktree.checkout_birth_time(),
+                    _ => None,
+                },
             },
             Current::Channel(project, channel) => Self::Channel {
                 id: channel.id,
-                linked: channel
-                    .navigation_binding()
-                    .filter(|binding| binding.checkout_listed)
-                    .and_then(|binding| binding.checkout.clone())
-                    .map(|checkout| LinkedCheckout {
+                linked: channel.navigation_binding().and_then(|binding| {
+                    Some(LinkedCheckout {
+                        project: project.id,
                         repository: project.repository.clone(),
-                        checkout,
-                    }),
+                        checkout: binding.checkout.clone()?,
+                        was_listed: binding.checkout_listed,
+                    })
+                }),
             },
             Current::Card(_, card) => Self::Card(card.id),
         }
@@ -84,12 +91,7 @@ impl Cagents {
                         && live.ordinal == binding.incarnation.creation_ordinal
                         && live.project_id == project.id
                         && live.checkout == binding.checkout
-                })
-                || binding.checkout_listed
-                    != binding.checkout.as_deref().is_some_and(|checkout| {
-                        worktree_ui::listed_worktree(project, &self.known_worktree_roots, checkout)
-                            .is_some()
-                    }))
+                }))
         {
             return None;
         }
@@ -125,11 +127,12 @@ impl Cagents {
                 row,
                 project,
                 directory,
+                birth,
             } => {
                 if self.refuse_in_deleting_worktree(&directory) {
                     return (false, Task::none());
                 }
-                let (accepted, task) = self.open_sidebar_checkout(project, directory);
+                let (accepted, task) = self.open_sidebar_checkout(project, directory, birth);
                 if accepted {
                     if let SelectionRow::Worktree(project, worktree) = row
                         && let Some(project) = self.sidebar_model.project(project)
@@ -181,8 +184,31 @@ impl Cagents {
         (accepted, task)
     }
 
-    fn sidebar_channel_checkout_matches(&self, id: ChannelId, expected: &LinkedCheckout) -> bool {
+    fn sidebar_channel_checkout_matches(
+        &mut self,
+        id: ChannelId,
+        expected: &LinkedCheckout,
+    ) -> bool {
         use crate::workspace_model::{canonical_checkout, canonical_repository};
+
+        let listed = |app: &Cagents| {
+            app.sidebar_model
+                .project(expected.project)
+                .is_some_and(|project| {
+                    worktree_ui::listed_worktree(
+                        project,
+                        &app.known_worktree_roots,
+                        &expected.checkout,
+                    )
+                    .is_some()
+                })
+        };
+        if !listed(self) {
+            self.resolve_channel_checkout_aliases(expected.project);
+            if !listed(self) {
+                return !expected.was_listed;
+            }
+        }
         if crate::device::is_remote() {
             return true;
         }
