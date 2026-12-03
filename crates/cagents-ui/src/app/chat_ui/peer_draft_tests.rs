@@ -2021,3 +2021,41 @@ fn a_send_under_a_dialog_says_so() {
 
     kept(&peer, "first prompt");
 }
+
+#[test]
+fn a_moving_pane_keeps_its_cards_conversation_under_account_routing() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let mut replacement = peer.draft.clone();
+    replacement.id = TerminalId::new();
+    store(&mut peer, CardKind::Chat(replacement.clone()));
+    peer.app.mark_pane_moving(peer.card);
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+    let note = draft_runtime(&peer.app, peer.card).composer_note.as_deref();
+    assert_eq!(note, Some(PANE_MOVING));
+    assert!(matches!(
+        peer.app.card_state(peer.card).map(|state| &state.kind),
+        Some(CardKind::Chat(stored)) if stored == &replacement
+    ));
+}
+
+#[test]
+fn a_turned_away_send_says_its_message_was_kept_once_the_conversation_attaches() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let accepted = started(&peer.draft);
+    store(&mut peer, CardKind::Chat(accepted.clone()));
+    drop(send(&mut peer));
+    assert!(peer.app.status.is_none());
+
+    // The shared view catches up later, as when a paste had held it back.
+    assert!(
+        peer.app
+            .release_draft_started_elsewhere(peer.card, &accepted)
+    );
+
+    assert!(peer.app.status.is_some());
+}

@@ -1534,6 +1534,8 @@ impl Phase {
 
 const REPLACED_DRAFT: &str = "This draft changed in another window. Nothing was started; your draft is retained, so review it and send again.";
 
+const PANE_MOVING: &str = "This pane is still moving to another channel. Nothing was started; your draft is retained, so send it again once the pane has moved.";
+
 const ALREADY_STARTED: &str = "This conversation has already started, so it can't start again here. Copy your draft into a new chat and send it there.";
 
 /// The save intent is private until this exact writer accepts it. Neither
@@ -10729,8 +10731,17 @@ impl Cagents {
             return false;
         }
         // A first message whose start was given up is unsent writing again.
+        let mut declined = false;
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.unqueue();
+            declined = runtime.composer_note.as_deref() == Some(ALREADY_STARTED);
+        }
+        // Attaching replaces the composer a turned away Send's reason is
+        // beside, and lets its message be sent after all.
+        if declined {
+            self.status = Some(TransientNotice::warning(
+                "Another window already started this conversation. Your message is kept in its composer and was not sent.",
+            ));
         }
         self.carry_unsent_chat(card, true);
         self.cards.remove(&card);
@@ -14062,10 +14073,7 @@ impl Cagents {
             return Task::none();
         }
         if self.pane_transfer_pending(target.card) {
-            return self.decline_send(
-                target,
-                "This pane is still moving to another channel. Nothing was started; your draft is retained, so send it again once the pane has moved.",
-            );
+            return self.decline_send(target, PANE_MOVING);
         }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
             return Task::none();
@@ -14214,7 +14222,6 @@ impl Cagents {
             || !runtime.is_draft()
             || !runtime.choosing()
             || self.chat_start_pending(target.card)
-            || self.pane_transfer_pending(target.card)
         {
             return None;
         }
@@ -14235,12 +14242,6 @@ impl Cagents {
             // Nothing is attached until the shared view holds the started
             // conversation too, so the notice mustn't promise another Send.
             let attached = self.attach_draft_started_elsewhere(card, &stored);
-            // Attaching replaces the composer the notice was beside.
-            if !self.chat_is_draft(card) {
-                self.status = Some(TransientNotice::warning(
-                    "Another window already started this conversation. Your message is kept in its composer and was not sent.",
-                ));
-            }
             return Task::batch([declined, attached]);
         }
         let declined = self.decline_send(target, REPLACED_DRAFT);
@@ -18277,7 +18278,8 @@ impl Cagents {
                     ),
                     _ => (false, false),
                 };
-                if self.resume_ui.open || !composer {
+                // A rename Send went past keeps the keyboard.
+                if self.resume_ui.open || !composer || self.chrome_ui.is_open() {
                     return submitted;
                 }
                 let focus = if viewing {
@@ -18318,7 +18320,11 @@ impl Cagents {
                     return Task::none();
                 }
                 // Routing an account writes the composer's conversation over
-                // the card's, so one the card has left is caught up first.
+                // the card's, so a pane on its way elsewhere is left alone and
+                // a conversation the card has left is caught up first.
+                if runtime.is_draft() && self.pane_transfer_pending(target.card) {
+                    return self.decline_send(target, PANE_MOVING);
+                }
                 if let Some(stored) = self.replaced_draft(target) {
                     return self.resume_replaced_draft(target, stored);
                 }
