@@ -377,21 +377,6 @@ fn a_completed_tail_from_disk_and_live_has_one_row_in_either_order() {
 }
 
 #[test]
-fn a_tail_retry_stays_pending_while_a_new_turn_is_busy() {
-    check_busy_tail_retry(BusyTailDelivery::Disk);
-}
-
-#[test]
-fn a_late_live_answer_moves_to_its_saved_position_after_the_busy_turn() {
-    check_busy_tail_retry(BusyTailDelivery::Live);
-}
-
-#[test]
-fn a_saved_tail_recovers_the_live_rows_position_after_carrier_eviction() {
-    check_busy_tail_retry(BusyTailDelivery::Evicted);
-}
-
-#[test]
 fn a_late_live_copy_of_the_saved_tail_keeps_its_block_ids_after_carrier_eviction() {
     let mut fixture = PausedTranscript::new(true);
     let mut reader = fixture.indexed_reader();
@@ -477,129 +462,152 @@ fn evict_tail_carrier(reader: &mut Claude) {
     assert!(!reader.carrier_offsets.contains_key("last"));
 }
 
+#[derive(Debug)]
 enum BusyTailDelivery {
     Disk,
     Live,
     Evicted,
 }
 
-fn check_busy_tail_retry(delivery: BusyTailDelivery) {
-    let mut fixture = PausedTranscript::new(false);
-    let mut reader = fixture.indexed_reader();
-    let mut resident = HistoryHarness::default();
-    resident.apply_step(reader.initialize().unwrap());
-    assert!(reader.metadata_wake().unwrap().retry_at.is_some());
-    let prompt = reader
-        .command(Command::Prompt {
-            text: "Next prompt".into(),
-            attachments: vec![],
-            mode: PromptMode::Send,
-        })
-        .unwrap();
-    let prompt_row = format!("{}:0", prompt.writes[0]["uuid"].as_str().unwrap());
-    resident.apply_step(prompt);
-    reader
-        .history
-        .as_mut()
-        .unwrap()
-        .tail
-        .as_mut()
-        .unwrap()
-        .retry_at = Some(Instant::now());
-    let live_first = !matches!(delivery, BusyTailDelivery::Disk);
-    if live_first {
-        resident.apply_step(
-            reader
-                .receive(serde_json::from_str(&fixture.answer).unwrap())
-                .unwrap(),
-        );
-    }
-    if matches!(delivery, BusyTailDelivery::Evicted) {
-        evict_tail_carrier(&mut reader);
-    }
-    fixture.finish();
-    assert!(reader.metadata_wake().is_none());
-    assert!(reader.refresh_metadata().is_none());
-    assert_eq!(resident.items().len(), 3 + usize::from(live_first));
-
-    let result = reader
-        .receive(json!({"type":"result","subtype":"success"}))
-        .unwrap();
-    resident.apply_step(result);
-    assert!(reader.metadata_wake().unwrap().retry_at.is_some());
-    resident.apply_step(reader.refresh_metadata().unwrap());
-    let items = resident.items();
-    assert_completed_tail(&items[..3]);
-    assert_eq!(items.len(), 4);
-    assert_eq!(items[3].id, prompt_row);
-}
-
 #[test]
-fn a_completed_saved_tool_result_settles_its_existing_call() {
-    check_saved_tool_result(ToolStatus::Succeeded, "passed");
-}
-
-#[test]
-fn a_completed_saved_tool_result_recovers_a_stopped_call_and_its_output() {
-    check_saved_tool_result(
-        ToolStatus::Stopped,
-        "[Tool call interrupted by user] partial output",
-    );
-}
-
-fn check_saved_tool_result(status: ToolStatus, output: &str) {
-    for history_only in [true, false] {
-        let mut writer = tempfile::tempfile().unwrap();
-        let call = claude_line("call", None, "assistant", "", "Run tests");
-        let mut call: Value = serde_json::from_str(&call).unwrap();
-        call["message"]["content"] = json!([{
-            "type": "tool_use", "id": "test-call", "name": "Bash",
-            "input": {"command": "cargo test"}
-        }]);
-        let id = call["sessionId"].as_str().unwrap();
-        writeln!(writer, "{call}").unwrap();
-        writeln!(
-            writer,
-            "{}",
-            claude_line("between", Some("call"), "assistant", "", "While tests run")
-        )
-        .unwrap();
-        write!(writer, r#"{{"parentUuid":"between","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"test-call","content":{},"#, json!(output)).unwrap();
-
-        let open = |writer: &File| {
-            let mut file = writer.try_clone().unwrap();
-            file.rewind().unwrap();
-            Claude {
-                session_id: Some(id.into()),
-                history: Some(History::index(file, id).unwrap()),
-                history_only,
-                ..Default::default()
-            }
-        };
-        let mut reader = open(&writer);
+fn a_saved_tail_returns_to_its_position_after_the_busy_turn() {
+    for delivery in [
+        BusyTailDelivery::Disk,
+        BusyTailDelivery::Live,
+        BusyTailDelivery::Evicted,
+    ] {
+        let mut fixture = PausedTranscript::new(false);
+        let mut reader = fixture.indexed_reader();
         let mut resident = HistoryHarness::default();
         resident.apply_step(reader.initialize().unwrap());
-        assert_eq!(resident.items().len(), 2);
-        assert_eq!(
-            resident.items()[0].content.status(),
-            Some(if history_only {
-                ToolStatus::Running
-            } else {
-                ToolStatus::Stopped
+        assert!(
+            reader.metadata_wake().unwrap().retry_at.is_some(),
+            "{delivery:?}"
+        );
+        let prompt = reader
+            .command(Command::Prompt {
+                text: "Next prompt".into(),
+                attachments: vec![],
+                mode: PromptMode::Send,
             })
+            .unwrap();
+        let prompt_row = format!("{}:0", prompt.writes[0]["uuid"].as_str().unwrap());
+        resident.apply_step(prompt);
+        reader
+            .history
+            .as_mut()
+            .unwrap()
+            .tail
+            .as_mut()
+            .unwrap()
+            .retry_at = Some(Instant::now());
+        let live_first = !matches!(delivery, BusyTailDelivery::Disk);
+        if live_first {
+            resident.apply_step(
+                reader
+                    .receive(serde_json::from_str(&fixture.answer).unwrap())
+                    .unwrap(),
+            );
+        }
+        if matches!(delivery, BusyTailDelivery::Evicted) {
+            evict_tail_carrier(&mut reader);
+        }
+        fixture.finish();
+        assert!(reader.metadata_wake().is_none(), "{delivery:?}");
+        assert!(reader.refresh_metadata().is_none(), "{delivery:?}");
+        assert_eq!(
+            resident.items().len(),
+            3 + usize::from(live_first),
+            "{delivery:?}"
         );
 
-        writer.seek(SeekFrom::End(0)).unwrap();
-        writeln!(writer, r#""is_error":{}}},{{"type":"text","text":"Continue"}}]}},"type":"user","uuid":"result","sessionId":{}}}"#, status == ToolStatus::Stopped, json!(id)).unwrap();
+        let result = reader
+            .receive(json!({"type":"result","subtype":"success"}))
+            .unwrap();
+        resident.apply_step(result);
+        assert!(
+            reader.metadata_wake().unwrap().retry_at.is_some(),
+            "{delivery:?}"
+        );
         resident.apply_step(reader.refresh_metadata().unwrap());
-        let mut reopened = HistoryHarness::default();
-        reopened.apply_step(open(&writer).initialize().unwrap());
         let items = resident.items();
-        assert_eq!(items, reopened.items());
-        assert!(matches!(&items[0].content, ItemContent::Command {
-            status: actual, output: actual_output, ..
-        } if *actual == status && actual_output == output));
+        assert_eq!(items.len(), 4, "{delivery:?}");
+        assert_completed_tail(&items[..3]);
+        assert_eq!(items[3].id, prompt_row, "{delivery:?}");
     }
+}
+
+#[test]
+fn a_completed_saved_tool_result_recovers_the_call_status_and_output() {
+    for (status, output) in [
+        (ToolStatus::Succeeded, "passed"),
+        (
+            ToolStatus::Stopped,
+            "[Tool call interrupted by user] partial output",
+        ),
+    ] {
+        for history_only in [true, false] {
+            assert_saved_tool_result(status, output, history_only);
+        }
+    }
+}
+
+fn assert_saved_tool_result(status: ToolStatus, output: &str, history_only: bool) {
+    let case = format!("{status:?} result, history only: {history_only}");
+    let mut writer = tempfile::tempfile().unwrap();
+    let call = claude_line("call", None, "assistant", "", "Run tests");
+    let mut call: Value = serde_json::from_str(&call).unwrap();
+    call["message"]["content"] = json!([{
+        "type": "tool_use", "id": "test-call", "name": "Bash",
+        "input": {"command": "cargo test"}
+    }]);
+    let id = call["sessionId"].as_str().unwrap();
+    writeln!(writer, "{call}").unwrap();
+    writeln!(
+        writer,
+        "{}",
+        claude_line("between", Some("call"), "assistant", "", "While tests run")
+    )
+    .unwrap();
+    write!(writer, r#"{{"parentUuid":"between","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"test-call","content":{},"#, json!(output)).unwrap();
+
+    let open = |writer: &File| {
+        let mut file = writer.try_clone().unwrap();
+        file.rewind().unwrap();
+        Claude {
+            session_id: Some(id.into()),
+            history: Some(History::index(file, id).unwrap()),
+            history_only,
+            ..Default::default()
+        }
+    };
+    let mut reader = open(&writer);
+    let mut resident = HistoryHarness::default();
+    resident.apply_step(reader.initialize().unwrap());
+    assert_eq!(resident.items().len(), 2, "{case}");
+    assert_eq!(
+        resident.items()[0].content.status(),
+        Some(if history_only {
+            ToolStatus::Running
+        } else {
+            ToolStatus::Stopped
+        }),
+        "{case}"
+    );
+
+    writer.seek(SeekFrom::End(0)).unwrap();
+    writeln!(writer, r#""is_error":{}}},{{"type":"text","text":"Continue"}}]}},"type":"user","uuid":"result","sessionId":{}}}"#, status == ToolStatus::Stopped, json!(id)).unwrap();
+    resident.apply_step(reader.refresh_metadata().unwrap());
+    let mut reopened = HistoryHarness::default();
+    reopened.apply_step(open(&writer).initialize().unwrap());
+    let items = resident.items();
+    assert_eq!(items, reopened.items(), "{case}");
+    assert!(
+        matches!(&items[0].content, ItemContent::Command {
+        status: actual, output: actual_output, ..
+    } if *actual == status && actual_output == output),
+        "{case}"
+    );
 }
 
 /// Each record's uuid, or what a gap in its place skipped.
