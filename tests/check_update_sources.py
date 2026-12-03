@@ -97,6 +97,14 @@ class UpdateSourceDecisions(unittest.TestCase):
         (problem,) = checker.published_problems(source, 265, [("v0.2.6", 253)])
         self.assertIn("v0.2.6 published protocol 253, which this release does not qualify", problem)
 
+    def test_a_conditional_pin_cannot_qualify_a_published_protocol(self):
+        root = self.tree(265, [253], [], [128, 253, 265])
+        source = (root / checker.SOURCES).read_text().replace(
+            "    ReleasedSource {", "    #[cfg(test)]\n    ReleasedSource {"
+        )
+        (problem,) = checker.published_problems(source, 265, [("v0.2.6", 253)])
+        self.assertIn("unconditional RELEASED_SOURCES", problem)
+
     def test_moved_source_lists_fail(self):
         root = self.tree(175, [156], [], [156, 175])
         (root / "src/update/source.rs").unlink()

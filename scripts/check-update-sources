@@ -57,7 +57,8 @@ def source_decisions(text: str) -> tuple[list[int], set[int]] | None:
         return None
     released = array_tokens(tokens, "RELEASED_SOURCES")
     retired = array_tokens(tokens, "RETIRED_SOURCES")
-    if released is None or retired is None:
+    if released is None or retired is None or "#" in released or "#" in retired:
+        # An entry conditional on cfg can be absent from the release build.
         return None
     return (
         [int(value) for field, colon, value, comma in zip(released, released[1:], released[2:], released[3:])
@@ -72,13 +73,13 @@ def published_problems(
 ) -> list[str]:
     decisions = source_decisions(text)
     if decisions is None:
-        return [f"{SOURCES}: RELEASED_SOURCES or RETIRED_SOURCES not found in the release source"]
+        return [f"{SOURCES}: literal, unconditional RELEASED_SOURCES or RETIRED_SOURCES not found in the release source"]
     released, retired = decisions
     found = []
     for tag, value in published:
         if value in retired:
             found.append(f"{tag} published protocol {value}, which is retired in this release")
-        elif value != protocol and value not in released:
+        elif value > protocol or (value < protocol and value not in released):
             found.append(f"{tag} published protocol {value}, which this release does not qualify")
     return found
 

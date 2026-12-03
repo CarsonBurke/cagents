@@ -400,9 +400,11 @@ accepted provider commands, so a queued prompt cannot masquerade as idle.
 `daemon upgrade` uses the served candidate's worker and this same confirmation.
 The candidate uses a frozen set of lifecycle requests to update from the
 matched current protocol and from the builds pinned in `RELEASED_SOURCES`
-(`src/update/source.rs`). To retire a pinned source, record the protocol and
-reason in `RETIRED_SOURCES`. `scripts/check-update-sources` requires a decision
-for each historical protocol recorded since live-update qualification began.
+(`src/update/source.rs`). Record the protocol and reason for a retired build in
+`RETIRED_SOURCES`. `scripts/check-update-sources` requires a decision for each
+historical protocol recorded since live-update qualification began. Publication
+checks the tagged source against earlier published releases and refuses a
+release that drops one of their daemon protocols.
 `OLDER_CLIENTS` records the separate set of older CLIs the daemon can serve.
 Every other source protocol, including 160, 165, 174, 176, the candidate
 line's 128, and the intermediate protocols 180 to 186 (superseded without
