@@ -940,7 +940,7 @@ fn collection_forgets_one_bounded_batch_at_a_time() {
         for index in 0..PRUNE_BATCH + 1 {
             tx.execute(
                 "INSERT INTO view_operations(operation, scope, applied_at_unix_ms) VALUES (?1, ?2, ?3)",
-                params![Uuid::new_v4().to_string(), id, old - index],
+                params![Uuid::new_v4().to_string(), (index % 2 == 0).then_some(id), old - index],
             )
             .unwrap();
         }

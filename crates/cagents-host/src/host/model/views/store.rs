@@ -84,12 +84,17 @@ pub(in crate::host::model) const RETIRED_PANES: &str = "CREATE TABLE retired_pan
 ) STRICT, WITHOUT ROWID";
 pub(in crate::host::model) const RETIRED_PANES_BY_ID: &str =
     "CREATE INDEX retired_panes_by_id ON retired_panes(pane)";
-pub(in crate::host::model) const VIEW_OPERATIONS: &str = "CREATE TABLE view_operations(
+const VIEW_OPERATIONS_42: &str = "CREATE TABLE view_operations(
     operation TEXT PRIMARY KEY,
     scope INTEGER NOT NULL REFERENCES view_scopes(id) ON DELETE CASCADE,
     applied_at_unix_ms INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID";
-pub(in crate::host::model) const VIEW_OPERATIONS_BY_AGE: &str =
+const VIEW_OPERATIONS: &str = "CREATE TABLE view_operations(
+    operation TEXT PRIMARY KEY,
+    scope INTEGER REFERENCES view_scopes(id) ON DELETE SET NULL,
+    applied_at_unix_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID";
+const VIEW_OPERATIONS_BY_AGE: &str =
     "CREATE INDEX view_operations_by_age ON view_operations(applied_at_unix_ms)";
 /// Pane-owned rows that schema 23 points at `panes` instead of the ownership
 /// index. Their columns are unchanged.
@@ -877,6 +882,54 @@ pub(in crate::host::model) fn worktree_exists(
     .map_err(sql)
 }
 
+/// A committed operation can be replayed after its original scope is deleted
+/// and the same channel identity is opened again. Keep its deduplication row
+/// until ordinary collection, even when the foreign key no longer has a scope.
+pub(in crate::host::model) fn migrate_operation_retention(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(), String> {
+    rebuild_operation_table(tx, VIEW_OPERATIONS)
+}
+
+pub(in crate::host::model) fn downgrade_operation_retention(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(), String> {
+    let retained = tx
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM view_operations
+                 WHERE scope IS NULL AND applied_at_unix_ms >= ?1
+             )",
+            [operation_retention_horizon()],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if retained {
+        return Err(
+            "Recent workspace edits outlive deleted scopes. Keep the current installation until their replay protection expires."
+                .into(),
+        );
+    }
+    rebuild_operation_table(tx, VIEW_OPERATIONS_42)
+}
+
+fn rebuild_operation_table(tx: &rusqlite::Transaction<'_>, definition: &str) -> Result<(), String> {
+    tx.execute_batch(&format!(
+        "ALTER TABLE view_operations RENAME TO previous_view_operations;
+         {definition};
+         INSERT INTO view_operations(operation,scope,applied_at_unix_ms)
+         SELECT operation,scope,applied_at_unix_ms FROM previous_view_operations
+         WHERE scope IS NOT NULL;
+         DROP TABLE previous_view_operations;
+         {VIEW_OPERATIONS_BY_AGE};",
+    ))
+    .map_err(sql)
+}
+
+pub(in crate::host::model) fn operation_retention_horizon() -> i64 {
+    now_unix_ms().saturating_sub(OPERATION_RETENTION.as_millis() as i64)
+}
+
 pub(in crate::host::model) fn operation_seen(
     db: &Connection,
     operation: Uuid,
@@ -1241,7 +1294,7 @@ fn rebuild_pane_owned(
 pub(in crate::host::model) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(&format!(
         "{VIEW_SCOPES}; {VIEW_REVISION_CLOCK}; {PANES}; {PANES_BY_SCOPE}; {RETIRED_PANES};
-         {VIEW_OPERATIONS}; {VIEW_OPERATIONS_BY_AGE};
+         {VIEW_OPERATIONS_42}; {VIEW_OPERATIONS_BY_AGE};
          CREATE TEMP TABLE converted_scopes(key TEXT PRIMARY KEY, id INTEGER NOT NULL) STRICT;"
     ))
     .map_err(sql)?;

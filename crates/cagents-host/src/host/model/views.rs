@@ -649,6 +649,34 @@ pub(super) fn apply_with_resumed_chat(
         }
         return Ok(false);
     }
+    if let ModelEdit::ChangeView {
+        operation, change, ..
+    } = edit
+    {
+        if let Change::RemoveSource {
+            registry,
+            repository,
+            ..
+        } = change
+        {
+            let identity: String = transaction
+                .query_row("SELECT identity FROM metadata WHERE key=0", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|error| error.to_string())?;
+            if *registry == crate::workspace_model::NO_REGISTRY
+                || identity != registry.to_string()
+                || project(transaction, scope)? != *repository
+            {
+                return Err(EditError::RemovalConflict);
+            }
+        }
+        // A replay can name a recreated channel that has no view. Do not
+        // register a revision-zero view without publishing it.
+        if operation_seen(transaction, *operation)? {
+            return Ok(false);
+        }
+    }
     // Even an empty seed creates an authoritative view, so another client sees
     // emptiness rather than an uninitialized migration.
     let existed = store::scope_id(transaction, scope)?.is_some();
@@ -693,27 +721,6 @@ pub(super) fn apply_with_resumed_chat(
             change,
             ..
         } => {
-            if let Change::RemoveSource {
-                registry,
-                repository,
-                ..
-            } = change
-            {
-                let identity: String = transaction
-                    .query_row("SELECT identity FROM metadata WHERE key=0", [], |row| {
-                        row.get(0)
-                    })
-                    .map_err(|error| error.to_string())?;
-                if *registry == crate::workspace_model::NO_REGISTRY
-                    || identity != registry.to_string()
-                    || project(transaction, scope)? != *repository
-                {
-                    return Err(EditError::RemovalConflict);
-                }
-            }
-            if operation_seen(transaction, *operation)? {
-                return Ok(false);
-            }
             if view.revision != *expected_revision {
                 return Err(EditError::RevisionConflict);
             }
@@ -1069,9 +1076,7 @@ impl Registry {
     /// bounded batch per call keeps the writer lock short; the collector's
     /// interval drains a backlog well inside the retention period.
     pub(crate) fn collect_view_operations(&self) -> Result<usize, String> {
-        self.collect_view_operations_before(
-            store::now_unix_ms().saturating_sub(store::OPERATION_RETENTION.as_millis() as i64),
-        )
+        self.collect_view_operations_before(store::operation_retention_horizon())
     }
 
     fn collect_view_operations_before(&self, horizon_unix_ms: i64) -> Result<usize, String> {
