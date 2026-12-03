@@ -149,6 +149,7 @@ struct Omp {
     expected_session: Option<String>,
     session_id: Option<String>,
     state_request: Option<StateRequest>,
+    legacy_continuation: Option<LegacyContinuation>,
     history_request: Option<String>,
     /// The failure that ended the latest exchange across history pages. A live
     /// turn invalidates the outer option so a late page cannot restore an older
@@ -186,6 +187,14 @@ struct Omp {
 struct StateRequest {
     id: String,
     activity: ActivityStamp,
+}
+
+/// Old OMP can stop between loops without emitting a terminal agent_end.
+/// Parent boundaries and session changes retire any pending stop proof.
+enum LegacyContinuation {
+    Paused,
+    Aborting(String),
+    AwaitingIdle,
 }
 
 #[derive(Default)]
@@ -1051,7 +1060,14 @@ impl Adapter for Omp {
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
                 step.writes.push(request);
             }
-            Command::Interrupt => step.writes.push(self.request("abort")),
+            Command::Interrupt => {
+                let request = self.request("abort");
+                // The conversation-level ACK has no managed prompt outcome.
+                if self.legacy_continuation.is_some() && self.execution.is_none() {
+                    self.legacy_continuation = Some(LegacyContinuation::Aborting(text(&request, "id").into()));
+                }
+                step.writes.push(request);
+            }
             // OMP cancels one background job only through the model's own
             // `hub` tool; its RPC offers no command that stops one subagent.
             Command::StopSubagent { .. } => return Err("This OMP protocol cannot stop a single subagent".into()),
@@ -1176,6 +1192,12 @@ impl Adapter for Omp {
                 }
                 let tracked_compaction =
                     command == "compact" && std::mem::take(&mut self.track_compaction);
+                let continuation_abort = command == "abort"
+                    && matches!(&self.legacy_continuation, Some(LegacyContinuation::Aborting(id))
+                        if frame["id"].as_str() == Some(id.as_str()));
+                if continuation_abort {
+                    self.legacy_continuation = Some(LegacyContinuation::Paused);
+                }
                 let success = frame["success"].as_bool();
                 if success != Some(true) {
                     let error = text(&frame, "error");
@@ -1226,6 +1248,10 @@ impl Adapter for Omp {
                 }
                 match command {
                     "negotiate_protocol" => step = self.refresh(),
+                    "abort" if continuation_abort => {
+                        self.legacy_continuation = Some(LegacyContinuation::AwaitingIdle);
+                        step.writes.push(self.request("get_state"));
+                    }
                     "follow_up" => {
                         step.writes.push(self.request("get_state"));
                     }
@@ -1255,6 +1281,7 @@ impl Adapter for Omp {
                             .is_some_and(|previous| previous != id)
                         {
                             requested_at = self.activity.switch_conversation(request.activity);
+                            self.legacy_continuation = None;
                             self.ready = false;
                             self.history_request = None;
                             self.history_error = None;
@@ -1301,12 +1328,24 @@ impl Adapter for Omp {
                                     .collect(),
                             ));
                         }
+                        let streaming = data["isStreaming"].as_bool();
+                        let compacting = data["isCompacting"].as_bool();
+                        let idle = streaming == Some(false) && compacting == Some(false);
                         if let Some(requested_at) = requested_at {
-                            self.activity.observe_snapshot(
-                                requested_at,
-                                data["isStreaming"].as_bool(),
-                                data["isCompacting"].as_bool(),
-                            );
+                            let stopped = idle
+                                && self.activity.stamp() == requested_at
+                                && matches!(
+                                    self.legacy_continuation,
+                                    Some(LegacyContinuation::AwaitingIdle)
+                                );
+                            self.activity
+                                .observe_snapshot(requested_at, streaming, compacting);
+                            if stopped {
+                                self.legacy_continuation = None;
+                                if self.activity.end_turn() {
+                                    step.events.push(Event::TurnSettled);
+                                }
+                            }
                         }
                         if self.activity.awaits_snapshot() {
                             step.writes.push(self.request("get_state"));
@@ -1366,8 +1405,7 @@ impl Adapter for Omp {
                         self.usage.context_tokens = usage["tokens"].as_u64().unwrap_or(0);
                         self.usage.context_limit = usage["contextWindow"].as_u64().unwrap_or(0);
                         step.events.push(Event::Usage(self.usage.clone()));
-                        if data["isStreaming"].as_bool() == Some(false)
-                            && data["isCompacting"].as_bool() == Some(false)
+                        if idle
                             && let Some((request, outcome)) =
                                 self.execution.as_ref().and_then(|execution| {
                                     let (probe, outcome) = execution.completion_probe.as_ref()?;
@@ -1673,6 +1711,7 @@ impl Adapter for Omp {
                 }
             }
             "agent_start" => {
+                self.legacy_continuation = None;
                 step.events.push(Event::TurnStarted);
                 if self.activity.start_turn() {
                     step.events.push(Event::TurnStartConfirmed);
@@ -1709,9 +1748,14 @@ impl Adapter for Omp {
                 // resume the same run. Older runtimes omit this field, so only
                 // an explicit false excludes the terminal boundary below.
                 self.activity.continue_turn();
+                self.legacy_continuation = frame
+                    .get("yielded")
+                    .is_none()
+                    .then_some(LegacyContinuation::Paused);
                 step.events.push(self.activity_status());
             }
             "agent_end" => {
+                self.legacy_continuation = None;
                 let finished = self.activity.end_turn();
                 let outcome = finished.then(|| self.turn_outcome.take()).flatten();
                 step = self.refresh();
@@ -4201,6 +4245,146 @@ mod tests {
     }
 
     #[test]
+    fn an_old_abort_recovers_after_a_paused_turn_stops_without_a_terminal_event() {
+        let mut adapter = Omp {
+            ready: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":false}))
+            .unwrap();
+
+        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        let abort = &interrupt.writes[0];
+        adapter
+            .receive(json!({"type":"auto_compaction_start","reason":"overflow"}))
+            .unwrap();
+        let maintenance = adapter
+            .receive(json!({"type":"auto_compaction_end","aborted":true,"willRetry":false}))
+            .unwrap();
+        let old_state = maintenance
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap();
+        adapter.receive(state_reply(old_state, "session")).unwrap();
+        assert!(adapter.activity.is_busy());
+
+        let wrong_abort = json!({"id":"different-abort"});
+        assert!(
+            adapter
+                .receive(abort_reply(&wrong_abort))
+                .unwrap()
+                .writes
+                .is_empty()
+        );
+        let acknowledged = adapter.receive(abort_reply(abort)).unwrap();
+        let probe = &acknowledged.writes[0];
+        assert_eq!(probe["type"], "get_state");
+        assert!(adapter.activity.is_busy());
+
+        let stopped = adapter.receive(state_reply(probe, "session")).unwrap();
+        assert!(stopped.events.contains(&Event::Status {
+            busy: false,
+            detail: "Ready".into(),
+        }));
+        assert!(stopped.events.contains(&Event::TurnSettled));
+        assert!(
+            !stopped
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Execution { .. } | Event::TurnFinished { .. }))
+        );
+        assert!(
+            adapter
+                .command(Command::Prompt {
+                    text: "A new prompt".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                })
+                .is_ok()
+        );
+        assert!(
+            adapter
+                .receive(abort_reply(abort))
+                .unwrap()
+                .writes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_old_abort_reply_or_idle_probe_cannot_retire_a_newer_turn() {
+        for acknowledge_before_start in [false, true] {
+            let mut adapter = Omp {
+                ready: true,
+                session_id: Some("session".into()),
+                ..Omp::default()
+            };
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+            adapter
+                .receive(json!({"type":"agent_end","isTerminal":false}))
+                .unwrap();
+            let interrupt = adapter.command(Command::Interrupt).unwrap();
+            let abort = &interrupt.writes[0];
+            let probe = acknowledge_before_start.then(|| {
+                adapter
+                    .receive(abort_reply(abort))
+                    .unwrap()
+                    .writes
+                    .remove(0)
+            });
+
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+            let stale = if let Some(probe) = probe {
+                adapter.receive(state_reply(&probe, "session")).unwrap()
+            } else {
+                adapter.receive(abort_reply(abort)).unwrap()
+            };
+            assert!(stale.writes.is_empty());
+            assert!(!stale.events.iter().any(|event| matches!(
+                event,
+                Event::Status { busy: false, .. } | Event::TurnSettled | Event::TurnFinished { .. }
+            )));
+            assert!(adapter.activity.is_busy());
+            let finished = adapter
+                .receive(json!({"type":"agent_end","isTerminal":true}))
+                .unwrap();
+            assert!(finished.events.contains(&Event::TurnSettled));
+            assert!(!adapter.activity.is_busy());
+        }
+    }
+
+    #[test]
+    fn an_abort_ack_does_not_replace_a_managed_runs_exact_outcome() {
+        let (mut adapter, run, _) = captured_legacy_run(true, "stop");
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":false}))
+            .unwrap();
+        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        let acknowledged = adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
+        assert!(acknowledged.writes.is_empty());
+        let probe = adapter.request("get_state");
+        let session = adapter.session_id.clone().unwrap();
+        let idle = adapter.receive(state_reply(&probe, &session)).unwrap();
+        assert!(adapter.activity.is_busy());
+        assert!(!idle.events.iter().any(|event| matches!(
+            event,
+            Event::Execution { .. } | Event::TurnSettled | Event::TurnFinished { .. }
+        )));
+        assert!(
+            adapter
+                .execution
+                .as_ref()
+                .is_some_and(|execution| execution.run == run
+                    && execution.observing
+                    && !execution.settled)
+        );
+    }
+
+    #[test]
     fn an_idle_compaction_returns_to_ready_without_settling_a_turn() {
         let mut adapter = Omp {
             ready: true,
@@ -4770,6 +4954,10 @@ mod tests {
 
     fn state_reply(request: &Value, id: &str) -> Value {
         json!({"type":"response","id":request["id"],"command":"get_state","success":true,"data":{"sessionId":id,"isStreaming":false,"isCompacting":false}})
+    }
+
+    fn abort_reply(request: &Value) -> Value {
+        json!({"type":"response","id":request["id"],"command":"abort","success":true})
     }
 
     fn page_reply(request: &Value, message: &str, cursor: Option<&str>) -> Value {
