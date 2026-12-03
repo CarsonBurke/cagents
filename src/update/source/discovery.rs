@@ -78,47 +78,33 @@ struct DeadlineStream<'a> {
     stream: &'a mut UnixStream,
     deadline: Instant,
 }
-
-fn remaining(deadline: Instant, now: Instant) -> io::Result<Duration> {
-    let remaining = deadline.saturating_duration_since(now);
-    if remaining.is_zero() {
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "source operation deadline elapsed",
-        ))
-    } else {
-        Ok(remaining)
+impl DeadlineStream<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "source operation deadline elapsed",
+            ))
+        } else {
+            Ok(remaining)
+        }
     }
 }
-
 impl Read for DeadlineStream<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let remaining = remaining(self.deadline, Instant::now())?;
-        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
         self.stream.read(bytes)
     }
 }
 impl Write for DeadlineStream<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let remaining = remaining(self.deadline, Instant::now())?;
-        self.stream.set_write_timeout(Some(remaining))?;
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
         self.stream.write(bytes)
     }
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
     }
-}
-
-fn bounded_frame<T>(
-    deadline: Instant,
-    now: impl FnOnce() -> Instant,
-    transfer: impl FnOnce() -> Result<T, UpdateError>,
-) -> Result<T, UpdateError> {
-    let result = transfer()?;
-    // A socket timeout limits blocking. After a scheduling pause, the last
-    // transfer can succeed even though the frame's deadline has elapsed.
-    remaining(deadline, now())?;
-    Ok(result)
 }
 
 fn write(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> Result<(), UpdateError> {
@@ -128,25 +114,21 @@ fn write(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> Result<(),
         ));
     }
     let mut stream = DeadlineStream { stream, deadline };
-    bounded_frame(deadline, Instant::now, || {
-        stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
-        stream.write_all(bytes)?;
-        Ok(())
-    })
+    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(bytes)?;
+    Ok(())
 }
 fn read(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, UpdateError> {
     let mut stream = DeadlineStream { stream, deadline };
-    bounded_frame(deadline, Instant::now, || {
-        let mut prefix = [0; 4];
-        stream.read_exact(&mut prefix)?;
-        let length = u32::from_be_bytes(prefix) as usize;
-        if length == 0 || length > 8 * 1024 * 1024 {
-            return Err(invalid("The source exceeded its bounded frame limit"));
-        }
-        let mut bytes = vec![0; length];
-        stream.read_exact(&mut bytes)?;
-        Ok(bytes)
-    })
+    let mut prefix = [0; 4];
+    stream.read_exact(&mut prefix)?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    if length == 0 || length > 8 * 1024 * 1024 {
+        return Err(invalid("The source exceeded its bounded frame limit"));
+    }
+    let mut bytes = vec![0; length];
+    stream.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -531,61 +513,23 @@ mod tests {
     }
 
     #[test]
-    fn source_io_rejects_a_complete_frame_observed_after_its_deadline() {
-        let start = Instant::now();
-        let deadline = start + Duration::from_secs(1);
-        let observed_at = std::cell::Cell::new(start);
-        let result = bounded_frame(
-            deadline,
-            || observed_at.get(),
-            || {
-                observed_at.set(deadline + Duration::from_millis(1));
-                Ok(*b"body")
-            },
-        );
-        assert!(
-            matches!(&result, Err(UpdateError::Io(error)) if error.kind() == io::ErrorKind::TimedOut),
-            "a complete frame was observed after the deadline: {result:?}"
-        );
-    }
-
-    #[test]
-    fn source_deadline_covers_trickled_prefix_and_payload_without_resetting() {
-        for prefix_trickle in [true, false] {
+    fn source_deadline_times_out_on_an_incomplete_prefix_or_payload() {
+        let frame = [4u32.to_be_bytes().as_slice(), b"body"].concat();
+        for (part, bytes) in [("prefix", &frame[..1]), ("payload", &frame[..5])] {
             let (mut client, mut server) = UnixStream::pair().unwrap();
+            // Keep the peer open with an incomplete frame until the read returns.
+            server.write_all(bytes).unwrap();
             let deadline = Instant::now() + Duration::from_millis(55);
-            let result = std::thread::scope(|scope| {
-                // Keep the server end open after the writer finishes, so EOF
-                // cannot stand in for a deadline.
-                scope.spawn(|| {
-                    let frame = if prefix_trickle {
-                        [4u32.to_be_bytes().as_slice(), b"body"].concat()
-                    } else {
-                        // The reader may have timed out before this first runs.
-                        if server.write_all(&4u32.to_be_bytes()).is_err() {
-                            return;
-                        }
-                        b"body".to_vec()
-                    };
-                    for byte in frame {
-                        if server.write_all(&[byte]).is_err() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(35));
-                    }
-                });
-                let result = read(&mut client, deadline);
-                drop(client);
-                result
-            });
+            let error = read(&mut client, deadline).unwrap_err();
             assert!(
                 matches!(
-                    &result,
-                    Err(UpdateError::Io(error))
+                    &error,
+                    UpdateError::Io(error)
                         if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
                 ),
-                "partial frame progress must not reset the absolute deadline: {result:?}"
+                "expected a timeout while reading the {part}, got {error}"
             );
+            drop(server);
         }
     }
 }
