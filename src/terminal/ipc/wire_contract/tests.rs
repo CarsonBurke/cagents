@@ -158,7 +158,8 @@ fn workspace_delta_requests_and_receipts_round_trip_as_framed_messages() {
 
 #[test]
 fn asking_restart_appends_a_request_without_changing_direct_resume() {
-    let previous = recorded(266);
+    // Protocol 253 is a live-update source and already had direct resume.
+    let previous = recorded(253);
     let previous_shape = &previous.containers["cagents::terminal::ipc::ClientRequest"];
     let Container::Enum(previous_requests) = previous_shape else {
         panic!("ClientRequest was recorded as an enum");
@@ -172,7 +173,8 @@ fn asking_restart_appends_a_request_without_changing_direct_resume() {
         .iter()
         .position(|(name, _)| name == "ChatRestartAntigravityAsking")
         .expect("the draft records the asking restart");
-    assert!(restart >= previous_requests.len());
+    // Protocol 266's request variants occupy indices 0 through 118.
+    assert_eq!(restart, 119);
     let resume = previous_requests
         .iter()
         .position(|(name, _)| name == "ChatResumeDirect")
