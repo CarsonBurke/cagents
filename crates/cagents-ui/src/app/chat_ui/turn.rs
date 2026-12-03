@@ -459,15 +459,16 @@ pub(super) fn command_outcome(heading: &str) -> Option<(&str, &str)> {
     known.then_some((title, outcome))
 }
 
-/// Whether `items[index]` is the notice that a background command ended,
-/// launched since the reader last wrote, whose row already shows how it
-/// ended. The notice names the command by what was run, or by its
-/// description when the chat host knew no more.
+/// Whether `items[index]` is the notice that a background command ended
+/// whose launch is among `open`'s steps, with a row that already shows the
+/// same ending. The notice names the command by what was run, or by its
+/// description when the chat host knew no more; the latest launch so named
+/// is the one it is taken to settle.
 ///
 /// While a turn goes on, Claude Code can tell of one command ending twice:
 /// as it ends, and again as the news reaches the model. Drawn, the notice
 /// then appeared twice between the steps it split apart.
-fn settles_drawn_launch<T: Borrow<Item>>(items: &[T], index: usize) -> bool {
+fn settles_launch_in<T: Borrow<Item>>(open: &Turn, items: &[T], index: usize) -> bool {
     let ItemContent::Delivery {
         kind: chat::DeliveryKind::Notice,
         from,
@@ -479,31 +480,45 @@ fn settles_drawn_launch<T: Borrow<Item>>(items: &[T], index: usize) -> bool {
         return false;
     };
     let ran = body.trim();
-    if !from.is_empty() || ran.is_empty() || command_outcome(summary).is_none() {
+    let Some((_, outcome)) = command_outcome(summary) else {
+        return false;
+    };
+    if !from.is_empty() || ran.is_empty() {
         return false;
     }
-    items[..index]
+    open.steps
         .iter()
         .rev()
-        .map(Borrow::borrow)
-        .take_while(|item| {
-            item.role != Role::User
-                || item.content.is_step()
-                || matches!(item.content, ItemContent::Delivery { .. })
+        .find_map(|step| match &items[step.index].borrow().content {
+            ItemContent::Command {
+                action: chat::CommandAction::Run,
+                command,
+                label,
+                status,
+                exit_code,
+                ..
+            } if command.trim() == ran || label.trim() == ran => Some((*status, *exit_code)),
+            _ => None,
         })
-        .any(|item| {
-            matches!(
-                &item.content,
-                ItemContent::Command {
-                    action: chat::CommandAction::Run,
-                    command,
-                    label,
-                    status,
-                    ..
-                } if *status != ToolStatus::Running
-                    && (command.trim() == ran || label.trim() == ran)
-            )
-        })
+        .is_some_and(|(status, exit_code)| shows_outcome(outcome, status, exit_code))
+}
+
+/// Whether a command row with `status` and `exit_code` says what a notice's
+/// `outcome` does. A row that ended some other way, or with no outcome, leaves
+/// the notice as the only record of how the command ended.
+fn shows_outcome(outcome: &str, status: ToolStatus, exit_code: Option<i32>) -> bool {
+    match outcome {
+        "finished" => status == ToolStatus::Succeeded,
+        "stopped" => status == ToolStatus::Stopped,
+        "failed" => status == ToolStatus::Failed,
+        failed => {
+            let code = failed
+                .strip_prefix("failed (exit ")
+                .and_then(|code| code.strip_suffix(')'))
+                .and_then(|code| code.parse::<i32>().ok());
+            status == ToolStatus::Failed && code.is_some() && code == exit_code
+        }
+    }
 }
 
 /// Whether a group is still taking steps, and if not, what closed it.
@@ -582,14 +597,17 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     // The group a hidden thought at the very end was counted toward.
     let mut thinking_in = None;
     for (index, item) in items.iter().map(Borrow::borrow).enumerate() {
-        // A background command that finishes while the agent works on says
-        // nothing its launch's row does not show by then, so it is neither
-        // drawn nor treated as a message that starts other work. Once the
-        // agent has handed back, the notice is what it resumed for, and opens
-        // that work as any message does.
+        // A background command that ends while the agent works on, launched
+        // among the steps of the group it lands in, says nothing that row
+        // does not show by then, so it is neither drawn nor treated as a
+        // message that starts other work. Once the agent has handed back,
+        // the notice is what it resumed for, and opens that work as any
+        // message does.
         if state == Open::Taking
             && !asked_after.contains(item.id.as_str())
-            && settles_drawn_launch(items, index)
+            && turns
+                .last()
+                .is_some_and(|open| settles_launch_in(open, items, index))
         {
             continue;
         }
@@ -1504,6 +1522,15 @@ mod tests {
         item
     }
 
+    /// A command row that ended with `code`.
+    fn exited(mut item: Item, code: i32) -> Item {
+        let ItemContent::Command { exit_code, .. } = &mut item.content else {
+            unreachable!()
+        };
+        *exit_code = Some(code);
+        item
+    }
+
     /// The chat host's notice that a background command ended.
     fn ended(id: &str, summary: &str, body: &str) -> Item {
         Item {
@@ -1551,11 +1578,20 @@ mod tests {
         // command by what its summary quoted, the description or the command.
         for body in [described, tests] {
             items[3] = ended("live-notice", "Background command finished", body);
-            items[4] = ended("recorded-notice", "Background command failed", body);
+            items[4] = ended("recorded-notice", "Background command finished", body);
             let turns = group(&items, &unasked(), plain);
             assert_eq!(turns.len(), 1, "{body}: {turns:#?}");
             assert_eq!(steps(&turns[0]), [1, 2, 5, 6, 7, 8], "{body}");
         }
+
+        // A failure the row shows, down to its exit code.
+        let heading = format!("{described} · failed (exit 2)");
+        items[2] = exited(launched("bg", tests, described, ToolStatus::Failed), 2);
+        items[3] = ended("live-notice", &heading, tests);
+        items[4] = ended("recorded-notice", &heading, tests);
+        let turns = group(&items, &unasked(), plain);
+        assert_eq!(turns.len(), 1, "{turns:#?}");
+        assert_eq!(steps(&turns[0]), [1, 2, 5, 6, 7, 8]);
     }
 
     /// A notice still stands where the launch's row does not already show how
@@ -1576,7 +1612,7 @@ mod tests {
         opens_group(
             &[
                 text("u1", Role::User, Phase::Final, false),
-                launched("bg", tests, "Run tests", ToolStatus::Failed),
+                exited(launched("bg", tests, "Run tests", ToolStatus::Failed), 2),
                 text("a1", Role::Assistant, Phase::Final, false),
                 notice(),
                 command("c1", ToolStatus::Succeeded),
@@ -1597,7 +1633,7 @@ mod tests {
         opens_group(
             &[
                 text("u1", Role::User, Phase::Final, false),
-                launched("bg", tests, "Run tests", ToolStatus::Failed),
+                exited(launched("bg", tests, "Run tests", ToolStatus::Failed), 2),
                 text("a1", Role::Assistant, Phase::Final, false),
                 text("u2", Role::User, Phase::Final, false),
                 command("c1", ToolStatus::Succeeded),
@@ -1610,11 +1646,74 @@ mod tests {
         opens_group(
             &[
                 text("u1", Role::User, Phase::Final, false),
-                launched("bg", "make docs", "Build docs", ToolStatus::Succeeded),
+                exited(
+                    launched("bg", "make docs", "Build docs", ToolStatus::Failed),
+                    2,
+                ),
                 notice(),
                 command("c1", ToolStatus::Succeeded),
             ],
             "a different command",
+        );
+        // The row ended some other way, or with no outcome to show.
+        for (status, code) in [
+            (ToolStatus::Ended, None),
+            (ToolStatus::Stopped, None),
+            (ToolStatus::Failed, None),
+            (ToolStatus::Failed, Some(1)),
+            (ToolStatus::Succeeded, Some(0)),
+        ] {
+            let mut launch = launched("bg", tests, "Run tests", status);
+            if let Some(code) = code {
+                launch = exited(launch, code);
+            }
+            opens_group(
+                &[
+                    text("u1", Role::User, Phase::Final, false),
+                    launch,
+                    notice(),
+                    command("c1", ToolStatus::Succeeded),
+                ],
+                &format!("the row says {status:?} {code:?}"),
+            );
+        }
+        // The same command started again, and still running: the notice is
+        // taken to be about the latest launch.
+        opens_group(
+            &[
+                text("u1", Role::User, Phase::Final, false),
+                exited(launched("bg1", tests, "Run tests", ToolStatus::Failed), 2),
+                launched("bg2", tests, "Run tests", ToolStatus::Running),
+                notice(),
+                command("c1", ToolStatus::Succeeded),
+            ],
+            "a later launch still running",
+        );
+        // Launched for the same message, but before the agent last spoke:
+        // its row is in a group further up.
+        opens_group(
+            &[
+                text("u1", Role::User, Phase::Final, false),
+                exited(launched("bg", tests, "Run tests", ToolStatus::Failed), 2),
+                text("a1", Role::Assistant, Phase::Final, false),
+                command("c1", ToolStatus::Succeeded),
+                notice(),
+                command("c2", ToolStatus::Succeeded),
+            ],
+            "launched in an earlier group",
+        );
+        // The agent asked the reader something after it.
+        let items = [
+            text("u1", Role::User, Phase::Final, false),
+            exited(launched("bg", tests, "Run tests", ToolStatus::Failed), 2),
+            notice(),
+        ];
+        let at = items.len() - 1;
+        let asked = HashSet::from(["notice".to_owned()]);
+        let turns = group(&items, &asked, plain);
+        assert!(
+            turns.iter().any(|turn| turn.prompt.contains(&at)),
+            "asked after: {turns:#?}"
         );
     }
 
