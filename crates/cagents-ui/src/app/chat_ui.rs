@@ -7640,7 +7640,7 @@ impl Runtime {
         // items after it rather than at its end.
         let held_activity = self.window_held
             && snapshot.has_later
-            && snapshot.history.after > self.snapshot.history.after;
+            && view::later_history(&snapshot) > view::later_history(&self.snapshot);
         if !self.parent_scroll().at_bottom()
             && (held_activity
                 || !snapshot.has_later
@@ -15499,6 +15499,25 @@ impl Cagents {
             // still waiting there resumes it.
             None if runtime.scroll_memory.edge(None) == Some(scroll::Edge::Start) => {
                 HistoryNavigation::Seek
+            }
+            // A reader can come to rest at the end of a held window without a
+            // gesture saying so, when a page or a narrower layout brings it
+            // to them. That end is the conversation's, as they were last
+            // shown it, even where what arrived since was left out of a full
+            // window. The next change they are told of has them follow it
+            // again, so what arrived is loaded below them rather than left
+            // as space to scroll into. A reader whose view is mostly the
+            // space for earlier history, beside a window of a few short rows,
+            // is going there instead.
+            None if runtime.window_held
+                && runtime.sought.is_none()
+                && runtime.parent_scroll().at_bottom()
+                && matches!(
+                    runtime.history_index(runtime.parent_scroll()),
+                    None | Some(view::Sought::Latest)
+                ) =>
+            {
+                return self.chat_send(target, Command::Refresh, false);
             }
             None => return Task::none(),
         };

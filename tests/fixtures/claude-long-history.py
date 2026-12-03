@@ -46,6 +46,8 @@ parser.add_argument("--varied", action="store_true",
                     help="mix tool calls, code blocks, lists and images into the exchanges")
 parser.add_argument("--working", type=int, default=0, metavar="N",
                     help="run N commands per exchange, each with its hook records")
+parser.add_argument("--final-bytes", type=int, default=0, metavar="N",
+                    help="make the last answer N bytes of numbered lines")
 args = parser.parse_args()
 home = require_fixture_home("HOME")
 config = require_fixture_home("CLAUDE_CONFIG_DIR", home / ".claude")
@@ -57,6 +59,8 @@ if args.tool_bytes < 0:
     parser.error("tool bytes must not be negative")
 if args.working < 0:
     parser.error("working commands must not be negative")
+if args.final_bytes < 0:
+    parser.error("final bytes must not be negative")
 
 
 
@@ -189,10 +193,21 @@ with path.open("w") as transcript:
                                f"checkpoint {turn:03d} log line {line:06d}: verification passed\n"
                                for line in range(args.tool_bytes // 52 + 1))[:args.tool_bytes]}]),
             ])
+        answer = (f"Checkpoint {turn:03d} is complete.\n\n{details}\n\n"
+                  + "".join(f"{part}\n\n" for part in prose))
+        if args.final_bytes and turn == args.turns:
+            # One answer longer than the transcript keeps loaded at once,
+            # numbered so a reader can tell where in it they are.
+            line = 0
+            lines = []
+            size = 0
+            while size < args.final_bytes:
+                lines.append(f"Final report line {line:06d}: every check passed.\n\n")
+                size += len(lines[-1])
+                line += 1
+            answer += "".join(lines)
         messages.append(("assistant", [{"type": "text", "text":
-                         f"Checkpoint {turn:03d} is complete.\n\n{details}\n\n"
-                         + "".join(f"{part}\n\n" for part in prose) +
-                         f"Verification marker: checkpoint-{turn:03d}."}]))
+                         answer + f"Verification marker: checkpoint-{turn:03d}."}]))
         for index, (role, content) in enumerate(messages):
             uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session}:{turn}:{index}:{role}"))
             record = {
