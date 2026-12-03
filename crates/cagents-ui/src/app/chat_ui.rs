@@ -1799,6 +1799,7 @@ pub(super) struct State {
     /// workspace snapshot saves this stash across a restart.
     drafts: HashMap<CardId, String>,
     draft_attachments: HashMap<CardId, Vec<Attachment>>,
+    recovered_draft_selections: HashMap<CardId, pending_admission::RecoveredDraftSelection>,
     restored_draft_queues: HashMap<CardId, RestoredWaiting>,
     /// The model and effort of drafts whose runtime has been dropped, and what
     /// the saved window held, until their draft opens again.
@@ -1904,6 +1905,7 @@ impl Default for State {
             hidden_returns: HashSet::new(),
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
+            recovered_draft_selections: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
             peer_started: HashMap::new(),
@@ -5050,9 +5052,23 @@ impl Runtime {
     /// Puts `text` in the composer ahead of whatever is typed there, with the
     /// caret at its end, and adds `attachments` before the draft's own.
     fn prepend_to_draft(&mut self, text: &str, attachments: Vec<Attachment>) {
+        self.prepend_to_draft_with_selection(text, attachments, false);
+    }
+
+    fn prepend_to_draft_with_selection(
+        &mut self,
+        text: &str,
+        attachments: Vec<Attachment>,
+        keep_selection: bool,
+    ) {
         let text = text.trim_end();
         let draft = self.unsent_text();
-        let combined = match (text.is_empty(), draft.trim().is_empty()) {
+        let draft_empty = if keep_selection {
+            draft.is_empty()
+        } else {
+            draft.trim().is_empty()
+        };
+        let combined = match (text.is_empty(), draft_empty) {
             (_, true) => text.to_owned(),
             (true, false) => draft,
             (false, false) => format!("{text}\n{draft}"),
@@ -5068,6 +5084,13 @@ impl Runtime {
             },
             selection: None,
         });
+        if keep_selection && !draft_empty {
+            pending_admission::keep_selection_after_insert(
+                self.unsent_composer(),
+                &mut composer,
+                0,
+            );
+        }
         self.replace_draft(composer);
         // The draft a walk through sent messages set aside is in `combined`,
         // and its attachments rather than the recalled message's follow it.
@@ -5169,7 +5192,7 @@ impl Runtime {
         }
         let (bytes, files) = if matches!(self.queue_draft_position, QueueDraftPosition::Beginning) {
             let boundary = (text.len(), attachments.len());
-            self.prepend_to_draft(text, attachments);
+            self.prepend_to_draft_with_selection(text, attachments, true);
             boundary
         } else {
             let mut draft = self.unsent_text();
@@ -5210,6 +5233,11 @@ impl Runtime {
                 },
                 selection: None,
             });
+            pending_admission::keep_selection_after_insert(
+                self.unsent_composer(),
+                &mut composer,
+                offset,
+            );
             self.replace_edited_draft(composer);
             let previous_count = existing.len();
             self.replace_attachments(existing);
@@ -5230,7 +5258,7 @@ impl Runtime {
     /// started on any of them before it went, so the reader decides.
     fn restore_waiting(&mut self, messages: Vec<chat::QueuedMessage>) {
         if let Some((text, attachments, notice)) = RestoredWaiting::collect(&messages) {
-            self.prepend_to_draft(&text, attachments);
+            self.prepend_to_draft_with_selection(&text, attachments, true);
             self.restored_waiting = Some(notice.including(self.restored_waiting));
         }
     }
@@ -12325,11 +12353,21 @@ impl Cagents {
         }
         if !text.is_empty() {
             let draft = self.chat_ui.drafts.entry(card).or_default();
-            *draft = if draft.trim().is_empty() {
+            let combined = if draft.trim().is_empty()
+                && !self.chat_ui.recovered_draft_selections.contains_key(&card)
+            {
                 text
             } else {
                 format!("{text}\n{draft}")
             };
+            if let Some(selection) = self.chat_ui.recovered_draft_selections.remove(&card)
+                && let Some(selection) = selection.with_prefix(source, draft, &combined)
+            {
+                self.chat_ui
+                    .recovered_draft_selections
+                    .insert(card, selection);
+            }
+            *draft = combined;
         }
         if !attachments.is_empty() {
             let draft = self.chat_ui.draft_attachments.entry(card).or_default();
@@ -12386,10 +12424,15 @@ impl Cagents {
                         .is_some_and(|text| delivery.matches_draft(text))
             });
 
+        let selection = self.chat_ui.recovered_draft_selections.remove(&card);
         if let Some(draft) = self.chat_ui.drafts.remove(&card)
             && !draft.is_empty()
         {
-            runtime.replace_draft(text_editor::Content::with_text(&draft));
+            let mut composer = text_editor::Content::with_text(&draft);
+            if let Some(selection) = selection {
+                selection.restore_for_draft(&runtime.session, &draft, &mut composer);
+            }
+            runtime.replace_draft(composer);
         }
         if let Some(attachments) = self.chat_ui.draft_attachments.remove(&card) {
             runtime.replace_attachments(attachments);
@@ -12511,12 +12554,14 @@ impl Cagents {
         self.chat_ui.draft_deliveries.remove(&card);
         self.chat_ui.drafts.remove(&card);
         self.chat_ui.draft_attachments.remove(&card);
+        self.chat_ui.recovered_draft_selections.remove(&card);
     }
 
     /// Moves the unsent text and attachments of chat `from`, about to be
     /// retired, to chat `to`, whose own draft is empty.
     pub(super) fn move_unsent_chat(&mut self, from: CardId, to: CardId) {
         self.stash_unsent_chat(from);
+        self.chat_ui.recovered_draft_selections.remove(&from);
         if let Some(held) = self.chat_ui.held_for_update.remove(&from) {
             self.chat_ui
                 .held_for_update
@@ -12544,6 +12589,7 @@ impl Cagents {
         }
         if let Some(text) = text {
             self.chat_ui.draft_deliveries.remove(&to);
+            self.chat_ui.recovered_draft_selections.remove(&to);
             if let Some(delivery) = delivery {
                 self.chat_ui.draft_deliveries.insert(to, delivery);
             }
@@ -12609,6 +12655,7 @@ impl Cagents {
     /// card builds next opens with them rather than losing them.
     pub(super) fn stash_unsent_chat(&mut self, card: CardId) {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            self.chat_ui.recovered_draft_selections.remove(&card);
             runtime.restore_exited_queue();
             if let Some(receipt) = &runtime.restored_queue {
                 self.chat_ui.restored_queues.insert(card, receipt.clone());

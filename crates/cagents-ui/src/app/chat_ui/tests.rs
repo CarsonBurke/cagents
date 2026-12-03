@@ -27547,11 +27547,44 @@ fn assert_draft_kept_without_copy(f: &mut LiveSharedRecovery, canonical: &chat::
 
 #[test]
 fn retained_live_model_upgrade_retry_restores_composer_selection() {
-    let mut f = live_shared_recovery_fixture();
-    let target = project_live_shared_recovery(&mut f);
+    for returned in [
+        "none",
+        "before stash",
+        "without a runtime",
+        "at Ready",
+        "files only",
+    ] {
+        let mut f = live_shared_recovery_fixture();
+        exercise_retry_selection(&mut f, returned);
+    }
+}
+
+#[test]
+fn retained_live_model_upgrade_retry_preserves_selection_at_adjacent_line_endings() {
+    for returned in ["without a runtime", "at Ready"] {
+        let mut f = live_shared_recovery_fixture();
+        f.draft = "\rGreek λ".into();
+        let runtime = f.app.chat_runtime_mut(f.target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text(&f.draft));
+        runtime.composer.move_to(text_editor::Cursor {
+            position: text_editor::Position {
+                line: 1,
+                column: "Greek λ".len(),
+            },
+            selection: Some(text_editor::Position { line: 0, column: 0 }),
+        });
+        f.cursor = runtime.composer.cursor();
+        f.selection = runtime.composer.selection();
+        assert_eq!(f.selection.as_deref(), Some("\nGreek λ"));
+        exercise_retry_selection(&mut f, returned);
+    }
+}
+
+fn exercise_retry_selection(f: &mut LiveSharedRecovery, returned: &str) {
+    let target = project_live_shared_recovery(f);
     let fault = rusqlite::Connection::open(f._directory.path().join("state.sqlite3")).unwrap();
     fault.execute_batch("CREATE TRIGGER refuse_recovery BEFORE UPDATE OF content_json ON cards WHEN NEW.content_json != OLD.content_json BEGIN SELECT RAISE(ABORT, 'fixture refused recovery'); END;").unwrap();
-    let handle = live_shared_recovery_handle(&f);
+    let handle = live_shared_recovery_handle(f);
     let checkpoint = f.app.update(Message::ChatUi(Action::Ready(
         target,
         Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
@@ -27565,13 +27598,33 @@ fn retained_live_model_upgrade_retry_restores_composer_selection() {
     fault
         .execute_batch("DROP TRIGGER refuse_recovery;")
         .unwrap();
+    let mut queue = saved_queue();
+    queue[0].text = "Then run\rthe tests".into();
+    let (prefix, lines) = match returned {
+        "none" => ("", 0),
+        "files only" => {
+            queue.truncate(1);
+            queue[0].text.clear();
+            ("", 0)
+        }
+        _ => ("Then run\rthe tests\nAnd summarize\n", 3),
+    };
+    if returned == "before stash" {
+        let runtime = f.app.chat_runtime_mut(f.target).unwrap();
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.exited = true;
+        snapshot.queued_messages.clone_from(&queue);
+    }
     drop(f.app.update(receipt));
     assert!(matches!(
         f.app.cards.get(&f.card),
         Some(CardRuntime::Failed(_))
     ));
     let canonical = f.canonical.clone();
-    assert_draft_kept_without_copy(&mut f, &canonical);
+    assert!(f.app.durable.local_only_cards.is_empty());
+    if returned == "without a runtime" {
+        f.app.restore_saved_exit_queue(f.card, canonical.id, &queue);
+    }
 
     drop(f.app.update(Message::RetryCard(f.card)));
     let attempt = f
@@ -27586,6 +27639,12 @@ fn retained_live_model_upgrade_retry_restores_composer_selection() {
         Snapshot {
             session_id: canonical.launch.session_id.clone(),
             ready: true,
+            exited: matches!(returned, "at Ready" | "files only"),
+            queued_messages: if matches!(returned, "at Ready" | "files only") {
+                queue
+            } else {
+                Vec::new()
+            },
             ..Snapshot::default()
         },
     ));
@@ -27593,9 +27652,25 @@ fn retained_live_model_upgrade_retry_restores_composer_selection() {
     let runtime = chat_runtime(&f.app, f.card);
     assert!(runtime.connected());
     assert_eq!(runtime.session, canonical);
-    assert_eq!(runtime.composer.text(), f.draft);
-    assert_eq!(runtime.composer.cursor(), f.cursor);
-    assert_eq!(runtime.composer.selection(), f.selection);
+    assert_eq!(
+        runtime.composer.text(),
+        format!("{prefix}{}", f.draft),
+        "{returned}"
+    );
+    let mut cursor = f.cursor;
+    cursor.position.line += lines;
+    if let Some(anchor) = &mut cursor.selection {
+        anchor.line += lines;
+    }
+    assert_eq!(runtime.composer.cursor(), cursor, "{returned}");
+    assert_eq!(runtime.composer.selection(), f.selection, "{returned}");
+    if returned != "none" {
+        assert_eq!(
+            runtime.attachments,
+            [Attachment::file("/project/notes.txt")],
+            "{returned}"
+        );
+    }
     assert!(runtime.queued.is_none() && runtime.followups.is_empty());
 }
 
