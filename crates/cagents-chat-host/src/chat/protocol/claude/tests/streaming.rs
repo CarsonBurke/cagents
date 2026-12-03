@@ -1,5 +1,47 @@
 use super::*;
 
+fn stream_block_counts(adapter: &Claude) -> (usize, usize) {
+    let mut known = 0;
+    let mut future = 0;
+    for slot in adapter
+        .streams
+        .by_parent
+        .values()
+        .flat_map(|message| message.blocks.values())
+    {
+        if slot.is_some() {
+            known += 1;
+        } else {
+            future += 1;
+        }
+    }
+    assert_eq!(adapter.streams.block_count, known + future);
+    (known, future)
+}
+
+#[test]
+fn sparse_open_messages_release_their_block_tables() {
+    let mut streams = ActiveMessages::default();
+    for parent in ["child-a", "child-b"] {
+        streams.start(parent, Ok("same-message")).unwrap();
+        for index in 0..64 {
+            assert!(matches!(
+                streams.start_block(parent, Some(index), |_, _| None),
+                Ok(BlockStart::Stored(None))
+            ));
+        }
+        let dense_capacity = streams.by_parent[parent].blocks.capacity();
+        for index in 1..64 {
+            streams.stop_block(parent, Some(index)).unwrap();
+        }
+        let blocks = &streams.by_parent[parent].blocks;
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks.contains_key(&0));
+        assert!(blocks.capacity() < dense_capacity / 2);
+    }
+    assert_eq!(streams.block_count, 2);
+}
+
 #[test]
 fn malformed_nested_discriminants_are_not_future_protocol_variants() {
     for value in [
@@ -46,10 +88,10 @@ fn malformed_nested_discriminants_are_not_future_protocol_variants() {
             "content_block":tagged("type")})))
                 .is_err()
         );
-        assert_eq!(adapter.blocks.len(), 1);
-        assert!(adapter.ignored_blocks.is_empty());
+        assert_eq!(stream_block_counts(&adapter).0, 1);
+        assert!(stream_block_counts(&adapter).1 == 0);
         assert!(matches!(
-            &adapter.blocks[&(ScopedId::new(None, "m"), 0)].item.content,
+            &adapter.streams.by_parent[""].blocks[&0].as_ref().unwrap().item.content,
             ItemContent::Text { text, .. } if text == "retained"
         ));
 
@@ -90,7 +132,7 @@ fn malformed_nested_discriminants_are_not_future_protocol_variants() {
             .is_err(),
         "a full block budget must not hide a missing type"
     );
-    assert_eq!(adapter.ignored_blocks.len(), MAX_TOOLS);
+    assert_eq!(stream_block_counts(&adapter).1, MAX_TOOLS);
 }
 
 fn message_with_blocks(count: usize, block: Value) -> Claude {
@@ -151,8 +193,8 @@ fn known_stream_tool_metadata_is_validated_before_the_block_budget() {
                         Some(format!("Claude protocol frame is missing {field}")),
                         "accepted {block_type} with {field}={value:?} after {count} {retained_type} blocks"
                     );
-                    assert_eq!(adapter.blocks.len() + adapter.ignored_blocks.len(), count);
-                    assert!(!adapter.streams[""].truncated);
+                    assert_eq!(adapter.streams.block_count, count);
+                    assert!(!adapter.streams.by_parent[""].truncated);
                 }
             }
         }
@@ -175,10 +217,7 @@ fn valid_stream_tools_still_overflow_the_block_budget_nonfatally() {
                             .unwrap()
                             .events,
                     );
-                    assert_eq!(
-                        adapter.blocks.len() + adapter.ignored_blocks.len(),
-                        MAX_TOOLS
-                    );
+                    assert_eq!(adapter.streams.block_count, MAX_TOOLS);
                 }
                 assert_eq!(errors(&events).len(), 1);
                 assert!(events.iter().any(|event| matches!(event,
@@ -192,7 +231,7 @@ fn valid_stream_tools_still_overflow_the_block_budget_nonfatally() {
                         .count(),
                     MAX_TOOLS - count
                 );
-                assert!(adapter.busy && adapter.streams[""].truncated);
+                assert!(adapter.busy && adapter.streams.by_parent[""].truncated);
             }
         }
     }
@@ -211,7 +250,7 @@ fn known_stream_delta_payloads_are_validated_before_the_block_budget() {
             adapter
                 .receive(known_block_start(count, block_type))
                 .unwrap();
-            assert_eq!(adapter.streams[""].truncated, count == MAX_TOOLS);
+            assert_eq!(adapter.streams.by_parent[""].truncated, count == MAX_TOOLS);
             for payload in [
                 None,
                 Some(Value::Null),
@@ -239,11 +278,8 @@ fn known_stream_delta_payloads_are_validated_before_the_block_budget() {
                     ),
                     "accepted {delta_type} with {field}={payload:?} after {count} future blocks"
                 );
-                assert_eq!(
-                    adapter.blocks.len() + adapter.ignored_blocks.len(),
-                    MAX_TOOLS
-                );
-                assert_eq!(adapter.streams[""].truncated, count == MAX_TOOLS);
+                assert_eq!(adapter.streams.block_count, MAX_TOOLS);
+                assert_eq!(adapter.streams.by_parent[""].truncated, count == MAX_TOOLS);
             }
         }
     }
@@ -317,10 +353,7 @@ fn valid_stream_delta_overflow_keeps_unknown_indices_and_next_text_usable() {
                 Event::TextDelta { delta, .. } if delta == "next valid answer"
             )));
             assert!(errors(&resumed.events).is_empty());
-            assert_eq!(
-                adapter.blocks.len() + adapter.ignored_blocks.len(),
-                MAX_TOOLS
-            );
+            assert_eq!(adapter.streams.block_count, MAX_TOOLS);
         }
     }
 }
@@ -503,7 +536,7 @@ fn unknown_stream_blocks_own_scoped_indices_until_stop_or_settlement() {
     )
     .unwrap();
     assert!(event(&mut adapter, "", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"must not append to old"}})).unwrap().events.is_empty());
-    assert!(!adapter.blocks.contains_key(&(ScopedId::new(None, "m"), 0)));
+    assert!(adapter.streams.by_parent[""].blocks[&0].is_none());
     event(&mut adapter, "", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"fresh"}})).unwrap();
     let delta = event(&mut adapter, "", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" answer"}})).unwrap();
     assert!(
@@ -518,7 +551,7 @@ fn unknown_stream_blocks_own_scoped_indices_until_stop_or_settlement() {
         json!({"type":"content_block_stop","index":1}),
     )
     .unwrap();
-    assert!(adapter.ignored_blocks.is_empty());
+    assert!(stream_block_counts(&adapter).1 == 0);
     assert!(event(&mut adapter, "", json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"after stop"}})).is_err());
     event(
         &mut adapter,
@@ -533,10 +566,10 @@ fn unknown_stream_blocks_own_scoped_indices_until_stop_or_settlement() {
     )
     .unwrap();
     assert!(
-        adapter.ignored_blocks.is_empty(),
+        stream_block_counts(&adapter).1 == 0,
         "a new message settles the abandoned stream"
     );
-    assert!(adapter.blocks.is_empty());
+    assert!(stream_block_counts(&adapter).0 == 0);
 }
 
 #[test]
@@ -550,20 +583,17 @@ fn unknown_stream_blocks_share_the_existing_block_budget_and_clear_on_reset() {
     for index in 0..MAX_TOOLS {
         adapter.receive(json!({"type":"stream_event","event":{"type":"content_block_start","index":index,"content_block":{"type":"future_content"}}})).unwrap();
     }
-    assert_eq!(adapter.ignored_blocks.len(), MAX_TOOLS);
+    assert_eq!(stream_block_counts(&adapter).1, MAX_TOOLS);
     // Replacement at a full budget releases only that exact index.
     adapter.receive(json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"known"}}})).unwrap();
-    assert_eq!(adapter.blocks.len(), 1);
-    assert_eq!(adapter.ignored_blocks.len(), MAX_TOOLS - 1);
+    assert_eq!(stream_block_counts(&adapter).0, 1);
+    assert_eq!(stream_block_counts(&adapter).1, MAX_TOOLS - 1);
     adapter.receive(json!({"type":"stream_event","event":{"type":"content_block_start","index":MAX_TOOLS,"content_block":{"type":"future_content"}}})).unwrap();
-    assert_eq!(
-        adapter.blocks.len() + adapter.ignored_blocks.len(),
-        MAX_TOOLS
-    );
+    assert_eq!(adapter.streams.block_count, MAX_TOOLS);
     adapter
         .receive(json!({"type":"conversation_reset"}))
         .unwrap();
-    assert!(adapter.blocks.is_empty() && adapter.ignored_blocks.is_empty());
+    assert!(stream_block_counts(&adapter) == (0, 0));
 }
 
 #[test]
@@ -703,6 +733,202 @@ fn completed_carriers_upsert_each_streamed_block_not_message_zero() {
     );
 }
 
+#[test]
+fn duplicate_active_starts_preserve_stopped_blocks_in_their_original_scope() {
+    let mut adapter = Claude::default();
+    let frame = |parent: Option<&str>, event: Value| json!({"type":"stream_event","parent_tool_use_id":parent,"event":event});
+    let start = json!({"type":"message_start","message":{"id":"shared"}});
+    let scopes = [(None, 2), (Some("worker"), 0)];
+    for (parent, index) in scopes {
+        adapter.receive(frame(parent, start.clone())).unwrap();
+        adapter
+            .receive(frame(
+                parent,
+                json!({"type":"content_block_start","index":index,
+            "content_block":{"type":"text","text":""}}),
+            ))
+            .unwrap();
+        adapter
+            .receive(frame(
+                parent,
+                json!({"type":"content_block_delta","index":index,
+            "delta":{"type":"text_delta","text":"Shared"}}),
+            ))
+            .unwrap();
+    }
+    for (parent, index) in scopes {
+        adapter.receive(frame(parent, start.clone())).unwrap();
+        adapter
+            .receive(frame(
+                parent,
+                json!({"type":"content_block_delta","index":index,
+            "delta":{"type":"text_delta","text":" reply"}}),
+            ))
+            .unwrap();
+        adapter
+            .receive(frame(
+                parent,
+                json!({"type":"content_block_stop","index":index}),
+            ))
+            .unwrap();
+    }
+    // Identical text in the other scope must never win the carrier's search
+    // for the block it completed, even when that scope has a lower index.
+    for (parent, index) in scopes {
+        let carrier = adapter
+            .receive(json!({"type":"assistant","uuid":format!("carrier-{index}"),
+            "parent_tool_use_id":parent,"message":{"id":"shared",
+            "content":[{"type":"text","text":"Shared reply"}]}}))
+            .unwrap();
+        assert!(matches!(
+            &scoped_item(&carrier, parent, &format!("shared:{index}")).content,
+            ItemContent::Text { text, .. } if text == "Shared reply"
+        ));
+    }
+}
+
+#[test]
+fn releasing_an_index_or_scope_returns_only_its_share_of_the_block_budget() {
+    let mut adapter = Claude::default();
+    let start = |index, block| {
+        stream(json!({"type":"content_block_start","index":index,"content_block":block}))
+    };
+    let text = |index| start(index, json!({"type":"text","text":"Root"}));
+    let child = |event| json!({"type":"stream_event","parent_tool_use_id":"worker","event":event});
+    let opening = json!({"type":"message_start","message":{"id":"shared"}});
+    adapter.receive(stream(opening.clone())).unwrap();
+    adapter.receive(child(opening)).unwrap();
+    for index in 0..MAX_TOOLS - 3 {
+        adapter
+            .receive(start(index, json!({"type":"future_content"})))
+            .unwrap();
+    }
+    let root = MAX_TOOLS - 3;
+    adapter.receive(text(root)).unwrap();
+    for (index, text) in ["Child kept", "Child retracted"].into_iter().enumerate() {
+        adapter
+            .receive(child(json!({"type":"content_block_start","index":index,
+            "content_block":{"type":"text","text":text}})))
+            .unwrap();
+    }
+    let refused = adapter.receive(text(MAX_TOOLS - 2)).unwrap();
+    assert!(refused.events.iter().any(|event| matches!(
+        event, Event::Error { message, fatal: false } if message.contains("too many streaming blocks")
+    )));
+    assert!(
+        !refused
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Item(_)))
+    );
+
+    adapter
+        .receive(stream(json!({"type":"content_block_stop","index":0})))
+        .unwrap();
+    let reusing = adapter.receive(text(MAX_TOOLS - 2)).unwrap();
+    scoped_item(&reusing, None, &format!("shared:{}", MAX_TOOLS - 2));
+    let refused = adapter.receive(text(MAX_TOOLS - 1)).unwrap();
+    assert!(refused.events.is_empty());
+
+    let carrier = adapter
+        .receive(json!({"type":"assistant","uuid":"worker-block",
+        "parent_tool_use_id":"worker","message":{"id":"shared",
+        "content":[{"type":"text","text":"Child retracted"}]}}))
+        .unwrap();
+    scoped_item(&carrier, Some("worker"), "shared:1");
+    let retracted = adapter
+        .receive(json!({"type":"assistant","uuid":"replacement",
+        "supersedes":["worker-block"],"message":{"content":"Correction"}}))
+        .unwrap();
+    assert!(retracted.events.iter().any(|event| matches!(
+        event, Event::SubagentItemsRemoved { id, ids } if id == "worker" && ids == &["shared:1"]
+    )));
+    let reusing = adapter.receive(text(MAX_TOOLS - 1)).unwrap();
+    scoped_item(&reusing, None, &format!("shared:{}", MAX_TOOLS - 1));
+    let refused = adapter.receive(text(MAX_TOOLS)).unwrap();
+    assert!(refused.events.is_empty());
+
+    adapter
+        .receive(child(json!({"type":"message_stop"})))
+        .unwrap();
+    let reusing = adapter.receive(text(MAX_TOOLS)).unwrap();
+    scoped_item(&reusing, None, &format!("shared:{MAX_TOOLS}"));
+    let refused = adapter.receive(text(MAX_TOOLS + 1)).unwrap();
+    assert!(refused.events.is_empty());
+    let continued = adapter
+        .receive(stream(json!({"type":"content_block_delta","index":root,
+        "delta":{"type":"text_delta","text":" still open"}})))
+        .unwrap();
+    assert!(continued.events.iter().any(|event| matches!(
+        event, Event::TextDelta { id, delta, .. }
+            if id == &format!("shared:{root}") && delta == " still open"
+    )));
+}
+
+#[test]
+fn streamed_split_carriers_keep_their_item_ids_and_settlement_on_saved_replay() {
+    let mut adapter = Claude::default();
+    let mut live = HistoryHarness::default();
+    let prompt =
+        json!({"type":"user","uuid":"stream-prompt","message":{"content":"Find the answer"}});
+    live.apply(adapter.receive(prompt.clone()).unwrap().events);
+    let blocks = [
+        json!({"type":"thinking","thinking":"Choose a lookup."}),
+        json!({"type":"text","text":"Checking the source."}),
+        json!({"type":"tool_use","id":"stream-tool","name":"mcp__fixture__lookup","input":{"query":"answer"}}),
+    ];
+    live.apply(stream_message(&mut adapter, None, "stream-model", &blocks));
+    let mut saved_frames = vec![prompt];
+    saved_frames.extend(blocks.iter().enumerate().map(|(index, block)| {
+        json!({"type":"assistant","uuid":format!("stream-model-{index}"),
+            "message":{"id":"stream-model","content":[block]}})
+    }));
+    for frame in [
+        json!({"type":"user","uuid":"stream-tool-result","message":{"content":[
+            {"type":"tool_result","tool_use_id":"stream-tool","content":"Found the source."}
+        ]}}),
+        json!({"type":"assistant","uuid":"stream-answer","message":{"id":"answer",
+            "content":[{"type":"text","text":"The answer is ready."}]}}),
+    ] {
+        live.apply(adapter.receive(frame.clone()).unwrap().events);
+        saved_frames.push(frame);
+    }
+    live.apply(
+        adapter
+            .receive(json!({"type":"result","uuid":"stream-finished",
+        "subtype":"success","is_error":false}))
+            .unwrap()
+            .events,
+    );
+    assert!(matches!(
+        live.completions.as_slice(),
+        [Event::TurnFinished {
+            outcome: crate::notifications::Kind::Succeeded,
+            ..
+        }]
+    ));
+    let mut saved_adapter = Claude {
+        history: Some(correlation_history(saved_frames)),
+        ..Claude::default()
+    };
+    let mut saved = HistoryHarness::default();
+    saved.apply_step(saved_adapter.initialize().unwrap());
+    assert_eq!(
+        live.items()
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "stream-prompt:0",
+            "stream-model:0",
+            "stream-model:1",
+            "stream-tool",
+            "answer:0"
+        ]
+    );
+    live.assert_matches(&mut saved);
+}
+
 /// One turn runs one API call per tool round trip, and the turn's
 /// `result` is the only frame that used to release their blocks, so a
 /// long agentic turn ended the conversation (#262).
@@ -736,9 +962,9 @@ fn a_long_turn_streams_more_blocks_than_one_message_may_hold() {
             [format!("{id}:0"), format!("{id}:1"), tool.clone()].into()
         );
         adapter.receive(json!({"type":"user","uuid":format!("result-{call}"),"message":{"id":format!("user-{call}"),"content":[{"type":"tool_result","tool_use_id":tool,"content":"ok"}]}})).unwrap();
-        assert!(adapter.blocks.is_empty());
+        assert!(stream_block_counts(&adapter).0 == 0);
     }
-    assert!(adapter.streams.is_empty());
+    assert!(adapter.streams.by_parent.is_empty());
 }
 
 /// Streams stay independent per parent tool use, and a stream that has
@@ -765,7 +991,7 @@ fn stopped_parent_streams_leave_an_open_stream_intact() {
             |e| matches!(e, Event::SubagentTextDelta { id, item_id, .. } if *id == format!("task-{task}") && *item_id == format!("sub-{task}:0"))
         ));
     }
-    assert_eq!(adapter.streams.len(), 1);
+    assert_eq!(adapter.streams.by_parent.len(), 1);
     let delta = adapter.receive(stream(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done"}}))).unwrap();
     assert!(delta.events.iter().any(
         |e| matches!(e, Event::TextDelta { id, delta, .. } if id == "main:0" && delta == "Done")
@@ -794,8 +1020,8 @@ fn a_parent_result_preserves_background_child_streams() {
     adapter
         .receive(child(json!({"type":"message_stop"})))
         .unwrap();
-    assert!(adapter.streams.is_empty());
-    assert!(adapter.blocks.is_empty());
+    assert!(adapter.streams.by_parent.is_empty());
+    assert!(stream_block_counts(&adapter).0 == 0);
     assert!(!adapter.busy);
 }
 
@@ -825,7 +1051,7 @@ fn an_unstopped_message_is_released_by_the_next_message_start() {
             json!({"type":"message_start","message":{"id":"msg-2"}}),
         ))
         .unwrap();
-    assert!(adapter.blocks.is_empty());
+    assert!(stream_block_counts(&adapter).0 == 0);
     let events = stream_message(
         &mut adapter,
         None,
@@ -833,7 +1059,7 @@ fn an_unstopped_message_is_released_by_the_next_message_start() {
         &[json!({"type":"text","text":"Retried"})],
     );
     assert_eq!(errors(&events), Vec::<&str>::new());
-    assert!(adapter.blocks.is_empty() && adapter.streams.is_empty());
+    assert!(stream_block_counts(&adapter).0 == 0 && adapter.streams.by_parent.is_empty());
 }
 
 /// A retried request closes the failed attempt with a synthetic stop for
@@ -871,7 +1097,7 @@ fn a_retried_request_closes_its_partial_attempt() {
             .iter()
             .any(|e| matches!(e, Event::ItemsRemoved { ids } if *ids == ["tool-1"]))
     );
-    assert!(adapter.blocks.is_empty() && adapter.streams.is_empty());
+    assert!(stream_block_counts(&adapter).0 == 0 && adapter.streams.by_parent.is_empty());
     let events = stream_message(
         &mut adapter,
         None,
@@ -879,7 +1105,7 @@ fn a_retried_request_closes_its_partial_attempt() {
         &[json!({"type":"tool_use","id":"tool-2","name":"Bash","input":{"command":"ls"}})],
     );
     assert_eq!(errors(&events), Vec::<&str>::new());
-    assert!(adapter.blocks.is_empty());
+    assert!(stream_block_counts(&adapter).0 == 0);
 }
 
 /// A message with more blocks than the bound degrades to whole blocks
@@ -909,7 +1135,7 @@ fn a_runaway_message_stops_streaming_without_ending_the_conversation() {
         );
     }
     assert_eq!(errors(&events).len(), 1);
-    assert_eq!(adapter.blocks.len(), MAX_TOOLS);
+    assert_eq!(stream_block_counts(&adapter).0, MAX_TOOLS);
     // The blocks past the bound still arrive whole with their frames.
     let last = format!("msg-1:{}", MAX_TOOLS + 7);
     assert!(
@@ -920,7 +1146,7 @@ fn a_runaway_message_stops_streaming_without_ending_the_conversation() {
     adapter
         .receive(stream(json!({"type":"message_stop"})))
         .unwrap();
-    assert!(adapter.blocks.is_empty());
+    assert!(stream_block_counts(&adapter).0 == 0);
     let next = stream_message(
         &mut adapter,
         None,

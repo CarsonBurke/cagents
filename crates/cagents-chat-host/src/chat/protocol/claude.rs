@@ -681,14 +681,6 @@ impl NestedIds {
     }
 }
 
-/// The API message one stream is delivering, keyed by parent tool use.
-struct Stream {
-    message: String,
-    /// Set once the live blocks reach their bound. The message's remaining
-    /// blocks then appear whole with their assistant frames, not streamed.
-    truncated: bool,
-}
-
 struct Submission {
     input: QueuedInput,
     mode: PromptMode,
@@ -790,6 +782,141 @@ impl TaskOutcome {
 struct Block {
     item: Item,
     input: StreamedInput,
+}
+
+/// One API message per parent scope. A future block owns its index without
+/// a renderable body. Known blocks stay available after their block_stop
+/// for the assistant carriers that upsert them.
+struct ActiveMessage {
+    id: String,
+    blocks: HashMap<u64, Option<Block>>,
+    /// Whether this message has reported exhausting the shared block budget.
+    truncated: bool,
+}
+
+impl ActiveMessage {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            blocks: HashMap::new(),
+            truncated: false,
+        }
+    }
+
+    fn shrink_sparse_blocks(&mut self) {
+        // Open streams share the block limit. A stream that has released most
+        // indices should also release its table before other streams grow.
+        self.blocks.shrink_to((self.blocks.len() * 2).max(16));
+    }
+}
+
+enum BlockStart<'a> {
+    Stored(Option<&'a Block>),
+    Truncated { warn: bool },
+}
+
+#[derive(Default)]
+struct ActiveMessages {
+    by_parent: HashMap<String, ActiveMessage>,
+    block_count: usize,
+}
+
+impl ActiveMessages {
+    fn start<'a>(&mut self, parent: &str, id: Result<&'a str, String>) -> Result<&'a str, String> {
+        if self.by_parent.len() >= MAX_PENDING && !self.by_parent.contains_key(parent) {
+            return Err("Too many simultaneous Claude streams".into());
+        }
+        let id = id?;
+        if let Some(message) = self.by_parent.get_mut(parent) {
+            // A duplicate start leaves its existing indices intact.
+            if message.id != id {
+                self.block_count -= message.blocks.len();
+                *message = ActiveMessage::new(id);
+            }
+        } else {
+            self.by_parent.insert(parent.into(), ActiveMessage::new(id));
+        }
+        Ok(id)
+    }
+
+    fn start_block(
+        &mut self,
+        parent: &str,
+        index: Option<u64>,
+        build: impl FnOnce(&str, u64) -> Option<Block>,
+    ) -> Result<BlockStart<'_>, &'static str> {
+        use std::collections::hash_map::Entry;
+
+        let message = self
+            .by_parent
+            .get_mut(parent)
+            .ok_or("Claude block arrived before message_start")?;
+        let index = index.ok_or("Claude block has no index")?;
+        let slot = match message.blocks.entry(index) {
+            // A replacement already owns one unit of the budget.
+            Entry::Occupied(mut entry) => {
+                entry.insert(build(&message.id, index));
+                entry.into_mut()
+            }
+            Entry::Vacant(entry) if self.block_count < MAX_TOOLS => {
+                self.block_count += 1;
+                entry.insert(build(&message.id, index))
+            }
+            Entry::Vacant(_) => {
+                let warn = !std::mem::replace(&mut message.truncated, true);
+                return Ok(BlockStart::Truncated { warn });
+            }
+        };
+        Ok(BlockStart::Stored(slot.as_ref()))
+    }
+
+    fn stop_block(
+        &mut self,
+        parent: &str,
+        index: Option<u64>,
+    ) -> Result<Option<&Block>, &'static str> {
+        let message = self
+            .by_parent
+            .get_mut(parent)
+            .ok_or("Claude block stop arrived before message_start")?;
+        let index = index.ok_or("Claude block stop has no index")?;
+        if message.blocks.get(&index).is_some_and(Option::is_none) {
+            message.blocks.remove(&index);
+            self.block_count -= 1;
+            message.shrink_sparse_blocks();
+            return Ok(None);
+        }
+        Ok(message.blocks.get(&index).and_then(Option::as_ref))
+    }
+
+    fn stop(&mut self, parent: &str) {
+        if let Some(message) = self.by_parent.remove(parent) {
+            self.block_count -= message.blocks.len();
+        }
+    }
+
+    fn remove_items(&mut self, parent: &str, ids: &[String]) {
+        if !ids.is_empty()
+            && let Some(message) = self.by_parent.get_mut(parent)
+        {
+            let before = message.blocks.len();
+            message.blocks.retain(|_, block| {
+                block
+                    .as_ref()
+                    .is_none_or(|block| !ids.contains(&block.item.id))
+            });
+            let removed = before - message.blocks.len();
+            if removed != 0 {
+                self.block_count -= removed;
+                message.shrink_sparse_blocks();
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_parent.clear();
+        self.block_count = 0;
+    }
 }
 
 struct ManualCompaction {
@@ -1122,14 +1249,7 @@ struct Claude {
     retired: VecDeque<String>,
     controls: HashMap<String, Value>,
     unknown_frames: HashSet<String>,
-    streams: HashMap<String, Stream>,
-    /// Blocks of the messages still streaming. Claude emits each block's
-    /// assistant frame before that block stops, so a message's blocks are
-    /// dropped at its `message_stop`, or when its stream starts another message.
-    blocks: HashMap<(ScopedId, u64), Block>,
-    /// Unknown block types still own their stream index. Their later deltas
-    /// must not mutate an older block or look like an orphan known block.
-    ignored_blocks: HashSet<(ScopedId, u64)>,
+    streams: ActiveMessages,
     stream_events: VecDeque<String>,
     carrier_offsets: HashMap<String, usize>,
     message_offsets: HashMap<ScopedId, usize>,
@@ -2194,8 +2314,8 @@ impl Claude {
         self.tool(child, &item);
         step.events.push(Event::Item(item));
     }
-    fn completed_tool(&self, parent: Option<&str>, id: &str) -> bool {
-        self.tools
+    fn completed_tool(tools: &HashMap<ScopedId, Tool>, parent: Option<&str>, id: &str) -> bool {
+        tools
             .get(&ScopedId::new(parent, id))
             .and_then(|old| old.status)
             .is_some_and(|status| status != ToolStatus::Running)
@@ -3258,11 +3378,15 @@ impl Claude {
                 let stopped = indexed.is_some_and(|record| record.stopped_tools.contains(&index));
                 let position = index;
                 let index = self
-                    .blocks
-                    .iter()
-                    .filter(|((message, block_index), Block { item, .. })| {
-                        message == &message_key
-                            && *block_index >= base as u64
+                    .streams
+                    .by_parent
+                    .get(child.unwrap_or(""))
+                    .filter(|message| message.id == id)
+                    .into_iter()
+                    .flat_map(|message| &message.blocks)
+                    .filter_map(|(&index, block)| block.as_ref().map(|block| (index, &block.item)))
+                    .filter(|(index, item)| {
+                        *index >= base as u64
                             && match (&item.content, string(block, "type")) {
                                 (
                                     ItemContent::Text {
@@ -3290,7 +3414,7 @@ impl Claude {
                                 _ => false,
                             }
                     })
-                    .map(|((_, index), _)| *index as usize)
+                    .map(|(index, _)| index as usize)
                     .min()
                     .unwrap_or(base + index);
                 let block_type = string(block, "type");
@@ -3370,7 +3494,7 @@ impl Claude {
                             }
                         }
                         // Replayed assistant envelopes must not reset a completed tool result.
-                        if !self.completed_tool(child, &item.id) {
+                        if !Self::completed_tool(&self.tools, child, &item.id) {
                             if cache_input {
                                 self.remember_tool_input(child, &tool_id, input);
                             }
@@ -4886,10 +5010,8 @@ impl Claude {
             for id in removed {
                 let key = ScopedId::new(parent, id);
                 self.forget_tool(&key);
-                self.blocks.retain(|(message, _), block| {
-                    message.parent.as_deref() != parent || &block.item.id != id
-                });
             }
+            self.streams.remove_items(parent.unwrap_or(""), removed);
         }
         if !ids.is_empty() {
             step.events.push(Event::ItemsRemoved { ids });
@@ -5859,8 +5981,6 @@ impl Claude {
                 self.pending.clear();
                 self.retired.clear();
                 self.streams.clear();
-                self.blocks.clear();
-                self.ignored_blocks.clear();
                 self.carrier_offsets.clear();
                 self.message_offsets.clear();
                 self.message_order.clear();
@@ -6358,9 +6478,7 @@ impl Claude {
                         self.tasks.retain(|running| running != &task);
                         self.task_ended(&task, status);
                     }
-                    if let Some(stream) = self.streams.remove(parent) {
-                        self.settle(Some(parent), &stream.message);
-                    }
+                    self.streams.stop(parent);
                     if frame["is_error"].as_bool() == Some(true) && !detail.is_empty() {
                         step.events.push(Event::SubagentItem {
                             id: parent.into(),
@@ -6577,9 +6695,7 @@ impl Claude {
                     },
                     &mut step,
                 );
-                if let Some(stream) = self.streams.remove("") {
-                    self.settle(None, &stream.message);
-                }
+                self.streams.stop("");
                 // Result input totals span multiple API calls; they are not the
                 // context occupancy of the last individual model call.
                 if let Some(tokens) = frame["usage"]["input_tokens"].as_u64() {
@@ -9199,30 +9315,14 @@ fn encoded_len(value: &impl serde::Serialize) -> Result<usize, String> {
 impl Claude {
     fn stream(&mut self, frame: &Value, step: &mut Step) -> Result<(), String> {
         let event = &frame["event"];
-        let parent = string(frame, "parent_tool_use_id").to_owned();
+        let parent = string(frame, "parent_tool_use_id");
         match required(event, "type")? {
             "message_start" => {
-                if self.streams.len() >= MAX_PENDING && !self.streams.contains_key(&parent) {
-                    return Err("Too many simultaneous Claude streams".into());
-                }
-                let id = required(&event["message"], "id")?.to_owned();
-                if self
+                let id = self
                     .streams
-                    .get(&parent)
-                    .is_none_or(|stream| stream.message != id)
-                {
-                    let stream = Stream {
-                        message: id.clone(),
-                        truncated: false,
-                    };
-                    // A message interrupted before its `message_stop` is
-                    // abandoned once its stream moves on.
-                    if let Some(abandoned) = self.streams.insert(parent.clone(), stream) {
-                        self.settle(Some(&parent), &abandoned.message);
-                    }
-                }
+                    .start(parent, required(&event["message"], "id"))?;
                 if parent.is_empty() {
-                    self.confirm_root_message(frame, &id, step);
+                    self.confirm_root_message(frame, id, step);
                     self.update_usage(&event["message"]["usage"], step);
                     self.observe_request(&event["message"]["usage"], step);
                     self.status(true, "Claude is working", step);
@@ -9230,12 +9330,12 @@ impl Claude {
                     // Only actual new child API activity clears a retryable
                     // child failure; an unrelated background notice cannot.
                     step.events.push(Event::Subagent {
-                        id: parent.clone(),
+                        id: parent.into(),
                         kind: String::new(),
                         description: String::new(),
                         status: self
                             .unconfirmed_agents
-                            .remove(&parent)
+                            .remove(parent)
                             .then_some(ToolStatus::Running),
                         background: None,
                         model: None,
@@ -9252,93 +9352,87 @@ impl Claude {
                     required(block, "id")?;
                     required(block, "name")?;
                 }
-                let stream = self
-                    .streams
-                    .get_mut(&parent)
-                    .ok_or("Claude block arrived before message_start")?;
-                let message = stream.message.clone();
-                let index = event["index"].as_u64().ok_or("Claude block has no index")?;
-                let key = (ScopedId::new(Some(&parent), &message), index);
-                self.blocks.remove(&key);
-                self.ignored_blocks.remove(&key);
-                if self.blocks.len() + self.ignored_blocks.len() >= MAX_TOOLS {
-                    if !stream.truncated {
-                        stream.truncated = true;
-                        step.events.push(Event::Error {
-                            message: "Claude message has too many streaming blocks; its remaining blocks appear as each completes".into(),
-                            fatal: false,
-                        });
-                    }
-                    return Ok(());
-                }
-                let item = match block_type {
-                    "text" => text_item(
-                        format!("{message}:{index}"),
-                        Role::Assistant,
-                        string(block, "text").into(),
-                        false,
-                    ),
-                    "thinking" => text_item(
-                        format!("{message}:{index}"),
-                        Role::Assistant,
-                        string(block, "thinking").into(),
-                        true,
-                    ),
-                    "redacted_thinking" => text_item(
-                        format!("{message}:{index}"),
-                        Role::Assistant,
-                        "[Redacted thinking]".into(),
-                        true,
-                    ),
-                    "tool_use" | "server_tool_use" => Item {
-                        id: required(block, "id")?.into(),
-                        role: Role::Assistant,
-                        content: ItemContent::Tool {
-                            name: required(block, "name")?.into(),
-                            input: String::new(),
-                            output: String::new(),
-                            status: ToolStatus::Running,
+                let index = event["index"].as_u64();
+                match self.streams.start_block(parent, index, |message, index| {
+                    let item = match block_type {
+                        "text" => text_item(
+                            format!("{message}:{index}"),
+                            Role::Assistant,
+                            string(block, "text").into(),
+                            false,
+                        ),
+                        "thinking" => text_item(
+                            format!("{message}:{index}"),
+                            Role::Assistant,
+                            string(block, "thinking").into(),
+                            true,
+                        ),
+                        "redacted_thinking" => text_item(
+                            format!("{message}:{index}"),
+                            Role::Assistant,
+                            "[Redacted thinking]".into(),
+                            true,
+                        ),
+                        "tool_use" | "server_tool_use" => Item {
+                            id: string(block, "id").into(),
+                            role: Role::Assistant,
+                            content: ItemContent::Tool {
+                                name: string(block, "name").into(),
+                                input: String::new(),
+                                output: String::new(),
+                                status: ToolStatus::Running,
+                            },
+                            started_at: None,
+                            at: None,
                         },
-                        started_at: None,
-                        at: None,
-                    },
-                    other => {
-                        self.ignored_blocks.insert(key);
-                        self.warn_unknown("stream content", other);
+                        _ => return None,
+                    };
+                    Some(Block {
+                        item,
+                        input: StreamedInput::default(),
+                    })
+                })? {
+                    BlockStart::Truncated { warn } => {
+                        if warn {
+                            step.events.push(Event::Error {
+                                message: "Claude message has too many streaming blocks; its remaining blocks appear as each completes".into(),
+                                fatal: false,
+                            });
+                        }
+                    }
+                    BlockStart::Stored(None) => {
+                        self.warn_unknown("stream content", block_type);
                         if parent.is_empty() {
                             self.turn_unsupported_content = true;
                         }
-                        return Ok(());
                     }
-                };
-                if parent.is_empty() {
-                    self.turn_visible_content = true;
+                    BlockStart::Stored(Some(block)) => {
+                        if parent.is_empty() {
+                            self.turn_visible_content = true;
+                        }
+                        if !matches!(&block.item.content, ItemContent::Tool { .. })
+                            || !Self::completed_tool(&self.tools, Some(parent), &block.item.id)
+                        {
+                            step.events.push(Event::Item(streamed(
+                                &block.item,
+                                &block.input,
+                                &self.cwd,
+                            )));
+                        }
+                    }
                 }
-                let block = Block {
-                    item,
-                    input: StreamedInput::default(),
-                };
-                if !matches!(&block.item.content, ItemContent::Tool { .. })
-                    || !self.completed_tool(Some(&parent), &block.item.id)
-                {
-                    step.events
-                        .push(Event::Item(streamed(&block.item, &block.input, &self.cwd)));
-                }
-                self.blocks
-                    .insert((ScopedId::new(Some(&parent), &message), index), block);
             }
             "content_block_delta" => {
                 let stream = self
                     .streams
-                    .get(&parent)
+                    .by_parent
+                    .get_mut(parent)
                     .ok_or("Claude delta arrived before message_start")?;
                 let index = event["index"].as_u64().ok_or("Claude delta has no index")?;
                 let delta = &event["delta"];
                 let delta_type = required(delta, "type")?;
-                if self
-                    .ignored_blocks
-                    .contains(&(ScopedId::new(Some(&parent), &stream.message), index))
-                {
+                let block = stream.blocks.get_mut(&index);
+                if matches!(block, Some(None)) {
                     return Ok(());
                 }
                 if matches!(delta_type, "signature_delta" | "citations_delta") {
@@ -9364,12 +9458,10 @@ impl Claude {
                     }
                     .into());
                 }
-                let Some(Block {
+                let Some(Some(Block {
                     item,
                     input: streamed_input,
-                }) = self
-                    .blocks
-                    .get_mut(&(ScopedId::new(Some(&parent), &stream.message), index))
+                })) = block
                 else {
                     if stream.truncated {
                         return Ok(());
@@ -9377,11 +9469,7 @@ impl Claude {
                     return Err("Claude delta arrived without its content block".into());
                 };
                 if matches!(&item.content, ItemContent::Tool { .. })
-                    && self
-                        .tools
-                        .get(&ScopedId::new(Some(&parent), &item.id))
-                        .and_then(|old| old.status)
-                        .is_some_and(|status| status != ToolStatus::Running)
+                    && Self::completed_tool(&self.tools, Some(parent), &item.id)
                 {
                     return Ok(());
                 }
@@ -9420,66 +9508,46 @@ impl Claude {
                 }
             }
             "content_block_stop" => {
-                let message = self
-                    .streams
-                    .get(&parent)
-                    .ok_or("Claude block stop arrived before message_start")?
-                    .message
-                    .clone();
-                let index = event["index"]
-                    .as_u64()
-                    .ok_or("Claude block stop has no index")?;
-                if self
-                    .ignored_blocks
-                    .remove(&(ScopedId::new(Some(&parent), &message), index))
-                {
+                let Some(block) = self.streams.stop_block(parent, event["index"].as_u64())? else {
+                    return Ok(());
+                };
+                let mut item = block.item.clone();
+                if Self::completed_tool(&self.tools, Some(parent), &item.id) {
                     return Ok(());
                 }
-                let key = (ScopedId::new(Some(&parent), &message), index);
-                if let Some(mut item) = self.blocks.get(&key).map(|block| block.item.clone()) {
-                    if self.completed_tool(Some(&parent), &item.id) {
+                if let ItemContent::Tool { name, input, .. } = &item.content {
+                    let parsed = if input.is_empty() {
+                        Value::Null
+                    } else if let Ok(parsed) = serde_json::from_str::<Value>(input) {
+                        parsed
+                    } else {
+                        // Claude Code closes a block cut off by a retried
+                        // request with a synthetic stop. Its call was
+                        // discarded, never run, so it leaves the transcript.
+                        let key = ScopedId::new(Some(parent), &item.id);
+                        self.forget_tool(&key);
+                        step.events.push(Event::ItemsRemoved {
+                            ids: vec![item.id.clone()],
+                        });
                         return Ok(());
+                    };
+                    // Classification needs the whole input, so the fragments
+                    // had accumulated as a plain tool call. Compare with the
+                    // projection the view last saw while the call streamed.
+                    let content = tool_content(name, &parsed, &self.cwd);
+                    let shown = streamed(&block.item, &block.input, &self.cwd).content;
+                    if cacheable_tool_input(&parsed)? {
+                        self.remember_tool_input(Some(parent), &item.id, &parsed);
                     }
-                    if let ItemContent::Tool { name, input, .. } = &item.content {
-                        let parsed = if input.is_empty() {
-                            Value::Null
-                        } else if let Ok(parsed) = serde_json::from_str::<Value>(input) {
-                            parsed
-                        } else {
-                            // Claude Code closes a block cut off by a retried
-                            // request with a synthetic stop. Its call was
-                            // discarded, never run, so it leaves the transcript.
-                            let key = ScopedId::new(Some(&parent), &item.id);
-                            self.forget_tool(&key);
-                            step.events.push(Event::ItemsRemoved {
-                                ids: vec![item.id.clone()],
-                            });
-                            return Ok(());
-                        };
-                        // Classifying a tool needs its whole input, which only
-                        // exists once the block has stopped, so the fragments
-                        // accumulate as a plain tool call and the richer
-                        // mapping happens here rather than against a prefix.
-                        let content = tool_content(name, &parsed, &self.cwd);
-                        if cacheable_tool_input(&parsed)? {
-                            self.remember_tool_input(Some(&parent), &item.id, &parsed);
-                        }
-                        if matches!(content, ItemContent::Changes { .. }) {
-                            self.edit_tools
-                                .insert(ScopedId::new(Some(&parent), &item.id), name.clone());
-                        }
-                        // The view last saw the call as it streamed, which a
-                        // plain tool call already matches.
-                        let shown = self
-                            .blocks
-                            .get(&key)
-                            .map(|block| streamed(&block.item, &block.input, &self.cwd).content);
-                        item.content = content;
-                        if shown.as_ref() != Some(&item.content) {
-                            step.events.push(Event::Item(item.clone()));
-                        }
-                        self.tool(Some(&parent), &item);
+                    if matches!(content, ItemContent::Changes { .. }) {
+                        self.edit_tools
+                            .insert(ScopedId::new(Some(parent), &item.id), name.clone());
                     }
+                    item.content = content;
+                    if shown != item.content {
+                        step.events.push(Event::Item(item.clone()));
+                    }
+                    self.tool(Some(parent), &item);
                 }
             }
             "message_delta" => {
@@ -9487,11 +9555,7 @@ impl Claude {
                     self.update_usage(&event["usage"], step);
                 }
             }
-            "message_stop" => {
-                if let Some(stream) = self.streams.remove(&parent) {
-                    self.settle(Some(&parent), &stream.message);
-                }
-            }
+            "message_stop" => self.streams.stop(parent),
             "ping" => {}
             "error" => {
                 let message = content_text(&event["error"]);
@@ -9514,13 +9578,6 @@ impl Claude {
         }
         Ok(())
     }
-    /// Forget a message that will stream no further blocks.
-    fn settle(&mut self, parent: Option<&str>, message: &str) {
-        let key = ScopedId::new(parent, message);
-        self.blocks.retain(|(id, _), _| id != &key);
-        self.ignored_blocks.retain(|(id, _)| id != &key);
-    }
-
     fn permission_denied(
         &mut self,
         parent: Option<&str>,
