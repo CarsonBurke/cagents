@@ -841,16 +841,20 @@ struct Fact {
 
 impl Labels {
     /// What is known of `id`: what a project lists, before what the inspector
-    /// last listed, and the state of the first that still knows one.
+    /// last listed, and the state of the first that still knows one, or
+    /// merged when any says so.
     fn fact(&self, id: &Id) -> Option<Known<'_>> {
         let listed = self.board.iter().filter_map(|facts| facts.get(id));
         let conversation = self.conversation.get(id);
         let first = listed.clone().chain(conversation).next()?;
-        let glyph = listed.filter_map(|fact| fact.glyph).next().or_else(|| {
-            conversation?
-                .glyph
-                .filter(|state| self.watched || *state == WorktreePullRequestState::Merged)
-        });
+        let merged = |state: &WorktreePullRequestState| *state == WorktreePullRequestState::Merged;
+        let mut states = listed.filter_map(|fact| fact.glyph).chain(
+            conversation
+                .and_then(|fact| fact.glyph)
+                .filter(|state| self.watched || merged(state)),
+        );
+        // A merge is final, so no read that missed it outranks one that saw it.
+        let glyph = states.clone().find(merged).or_else(|| states.next());
         Some(Known {
             title: &first.title,
             glyph,
@@ -925,8 +929,11 @@ impl Labels {
         for (index, (mine, theirs)) in sources.enumerate() {
             let watched_alike = index < self.board.len() || shared_conversation;
             if watched_alike && Arc::ptr_eq(mine, theirs) {
-                // One that knows no state leaves it to the sources after.
-                if mine.get(id).is_some_and(|fact| fact.glyph.is_some()) {
+                // Short of a merge, a source after can still change the state.
+                if mine
+                    .get(id)
+                    .is_some_and(|fact| fact.glyph == Some(WorktreePullRequestState::Merged))
+                {
                     return true;
                 }
             } else if mine.get(id).is_some() || theirs.get(id).is_some() {
@@ -1850,7 +1857,7 @@ mod tests {
                 .chain(listing(
                     "widgets",
                     second,
-                    &[(20, WorktreePullRequestState::Merged)],
+                    &[(20, WorktreePullRequestState::Closed)],
                 ))
                 .collect(),
         );
@@ -2010,15 +2017,15 @@ mod tests {
 
         // While the window's poll is behind, the daemon's fresher read of one
         // shows, until it too is old.
-        let mut row = row(
+        let mut open = row(
             "acme",
             "widgets",
             20,
             Some(("Named elsewhere", PullRequestState::Open, false)),
         );
-        row.observed_at_unix_ms = Some(lapse);
+        open.observed_at_unix_ms = Some(lapse);
         let list = Arc::new(ConversationPullRequests {
-            pull_requests: vec![row],
+            pull_requests: vec![open],
             ..fixture_list()
         });
         let mut inspected = Inspected::default();
@@ -2037,6 +2044,23 @@ mod tests {
         // The poll succeeding again confirms the same rows.
         assert!(board.refresh(&projects, |_| None, |_| Some(lapse), lapse));
         assert_eq!(shown(&board, &inspected)[0], Some(Open));
+
+        // A merge the poll has not seen yet shows at once, and stays.
+        let polled = board.labels(None, &inspected, &Tooled::default(), true);
+        let merged = row(
+            "acme",
+            "widgets",
+            20,
+            Some(("Named elsewhere", PullRequestState::Merged, false)),
+        );
+        let list = Arc::new(ConversationPullRequests {
+            pull_requests: vec![merged],
+            ..fixture_list()
+        });
+        assert!(inspected.accept(CONVERSATION, &list, lapse));
+        assert_eq!(shown(&board, &inspected)[0], Some(Merged));
+        let seen = board.labels(None, &inspected, &Tooled::default(), true);
+        assert!(!polled.reads_alike(&seen, &link), "drawn again");
     }
 
     #[test]
