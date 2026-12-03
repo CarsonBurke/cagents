@@ -218,8 +218,20 @@ fn quiet_chat_transport(
         fn command(&mut self, _: chat::Command) -> Result<Step, String> {
             Err("no provider work in this fixture".into())
         }
-        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
-            Ok(Step::default())
+        fn receive(&mut self, frame: serde_json::Value) -> Result<Step, String> {
+            let id = frame["sessionId"]
+                .as_str()
+                .ok_or("The fixture peer did not answer its identity handshake")?;
+            Ok(Step {
+                events: vec![
+                    chat::Event::Session {
+                        id: id.to_owned(),
+                        title: None,
+                    },
+                    chat::Event::Ready(true),
+                ],
+                ..Step::default()
+            })
         }
     }
     fixture_chat(root, transport, Quiet, session_id)
@@ -245,14 +257,12 @@ fn fixture_chat(
     };
     let mut initial = Step::default();
     if let Some(id) = &session_id {
-        initial.events.push(chat::Event::Session {
-            id: id.clone(),
-            title: None,
-        });
-        initial.events.push(chat::Event::Ready(true));
+        // The cat peer echoes the handshake on stdout. Only an event from
+        // that response, rather than a startup event, confirms identity.
+        initial.writes.push(serde_json::json!({ "sessionId": id }));
     }
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    let (updates, received) = std::sync::mpsc::sync_channel(1);
+    let (ready, received) = std::sync::mpsc::sync_channel(1);
     let expected = session_id.clone();
     let handle = Handle::start(
         spec,
@@ -260,18 +270,18 @@ fn fixture_chat(
         initial,
         store,
         session_id,
-        move |_| {
-            let _ = updates.try_send(());
+        move |update| {
+            if matches!(update, chat::runtime::Update::Ready) {
+                let _ = ready.try_send(());
+            }
         },
     )
     .unwrap();
     if let Some(expected) = expected {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while handle.confirmed_session_id().as_deref() != Some(expected.as_str()) {
-            received
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("the fixture publishes its confirmed conversation");
-        }
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the fixture provider is ready");
+        assert_eq!(handle.confirmed_session_id(), Some(expected));
     }
     handle
 }
