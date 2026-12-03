@@ -25,6 +25,8 @@ use thiserror::Error;
 
 use super::{FrameCodec, FrameError};
 
+#[cfg(any(feature = "host", feature = "ui"))]
+pub mod driver;
 pub mod negotiation;
 
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
@@ -422,6 +424,11 @@ impl Flow {
             self.credit_or_cancel.push_back(chunk.stream);
         }
         stream.pending_credit += chunk.amount;
+    }
+
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn has_pending_frames(&self) -> bool {
+        !(self.credit_or_cancel.is_empty() && self.control.is_empty() && self.bulk.is_empty())
     }
 
     /// Select one frame. The driver must complete its write or discard the
