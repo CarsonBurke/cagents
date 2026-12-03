@@ -2639,6 +2639,9 @@ fn start_publishing(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
     }
+    if login_resume && super::agent_execution::mailbox::defers_for_update(host) {
+        return Err(retryable_unavailable(super::agent_execution::NEW_WORK_HELD));
+    }
     let login_registry = direct_resume
         .filter(|(_, resume)| resume.login_refusal && resume.source.launch.session_id.is_none())
         .map(|_| super::agent_execution::registry(host).map_err(setup_error))
