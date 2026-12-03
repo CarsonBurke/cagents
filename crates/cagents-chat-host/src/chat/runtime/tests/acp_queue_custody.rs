@@ -1,4 +1,4 @@
-use super::{LocalHandle, Update, preflight, prepare_python_provider_fixture, until};
+use super::{LocalHandle, Store, Update, preflight, prepare_python_provider_fixture, until};
 use crate::{
     agent::Provider,
     agent_execution::{State, Update as RunUpdate},
@@ -14,14 +14,29 @@ use std::{
     fs,
     io::Write as _,
     os::unix::{fs::PermissionsExt, net::UnixListener},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 const PROMPT: &str = "Record the first result";
 const REPLY: &str = "The first prompt completed.";
 
+#[derive(Clone, Copy)]
+enum SuccessorRefusal {
+    MovedWorktree,
+    ReadOnlyStore,
+}
+
 #[test]
 fn a_moved_acp_worktree_preserves_completed_run_and_unsent_queue() {
+    assert_successor_refusal(SuccessorRefusal::MovedWorktree);
+}
+
+#[test]
+fn an_acp_projection_failure_preserves_completed_run_and_unsent_queue() {
+    assert_successor_refusal(SuccessorRefusal::ReadOnlyStore);
+}
+
+fn assert_successor_refusal(refusal: SuccessorRefusal) {
     let fixture = crate::test_fixture::tempdir().unwrap();
     let root = fixture.path();
     prepare_python_provider_fixture(root);
@@ -72,12 +87,28 @@ fn a_moved_acp_worktree_preserves_completed_run_and_unsent_queue() {
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let (send, receive) = crossbeam_channel::unbounded();
+    let store_fault = Arc::new(OnceLock::<Arc<Mutex<Store>>>::new());
+    let notify_store = store_fault.clone();
     let handle = LocalHandle::start(spec, adapter, initial, store, None, move |update| {
         if let Update::Execution { run, update } = update {
+            if matches!(refusal, SuccessorRefusal::ReadOnlyStore)
+                && matches!(&update, RunUpdate::Finished { .. })
+            {
+                // The actor has stored the predecessor while holding the
+                // successor. Refuse its first transcript write after staging.
+                notify_store
+                    .get()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .read_only_for_test()
+                    .unwrap();
+            }
             let _ = send.send((run, update));
         }
     })
     .unwrap();
+    assert!(store_fault.set(handle.0.store.clone()).is_ok());
     execution.installed();
     until(&handle, |snapshot| snapshot.ready);
 
@@ -132,7 +163,9 @@ fn a_moved_acp_worktree_preserves_completed_run_and_unsent_queue() {
         delivery: QueueDelivery::NextTurn,
         attachments,
     };
-    fs::rename(&worktree, root.join("moved-worktree")).unwrap();
+    if matches!(refusal, SuccessorRefusal::MovedWorktree) {
+        fs::rename(&worktree, root.join("moved-worktree")).unwrap();
+    }
     release.write_all(b"1").unwrap();
     drop(release);
 
@@ -141,6 +174,15 @@ fn a_moved_acp_worktree_preserves_completed_run_and_unsent_queue() {
         .unwrap();
     handle.close().unwrap();
     assert!(handle.is_completed());
+    if matches!(refusal, SuccessorRefusal::ReadOnlyStore) {
+        let failure = handle.failure();
+        assert!(
+            failure
+                .as_deref()
+                .is_some_and(|error| error.contains("readonly")),
+            "expected the successor projection to fail on the read-only store, got {failure:?}",
+        );
+    }
     assert!(
         receive.try_iter().next().is_none(),
         "the tracked run settled twice"
@@ -153,7 +195,7 @@ fn a_moved_acp_worktree_preserves_completed_run_and_unsent_queue() {
     assert_eq!(
         prompts.len(),
         1,
-        "the removed worktree must prevent the successor write"
+        "the local refusal must prevent the successor write"
     );
     assert_eq!(prompts[0]["params"]["prompt"][0]["text"], PROMPT);
     let exact_success = completed_run == run

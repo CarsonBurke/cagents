@@ -14,11 +14,11 @@
 //! options; only then does it take prompts. Each prompt is one
 //! `session/prompt` request whose reply ends the turn.
 //!
-//! A message queued while a turn runs waits in this adapter, and the next
-//! turn starts with everything queued as soon as the running one ends, in
-//! the same step, so nothing else can start a turn in between. A turn the
-//! reader stopped, or one the agent refused to work on at all, leaves the
-//! queue for the reader to start: their next message goes after it. An agent
+//! A message queued while a turn runs waits in this adapter. After applying
+//! that turn's settlement, the actor stages the queued inputs as the next
+//! prompt without admitting other work in between. A turn the reader stopped,
+//! or one the agent refused to work on at all, leaves the queue for the reader
+//! to start: their next message goes after it. An agent
 //! whose profile [steers](Profile::steers) also takes a message mid-turn:
 //! Antigravity 1.5.17 answers the running `session/prompt` at once, as
 //! `end_turn`, and carries on with its work, background commands included,
@@ -404,6 +404,11 @@ struct Queued {
     bytes: usize,
 }
 
+enum QueuedTurn {
+    AfterSettlement,
+    Staging(Vec<QueuedInput>),
+}
+
 /// A text stream being written into one item.
 struct Segment {
     role: Role,
@@ -536,6 +541,7 @@ struct Acp {
     next_permission: u64,
     usage: chat::Usage,
     queued: Vec<Queued>,
+    queued_turn: Option<QueuedTurn>,
     next_queued: u64,
     /// Names this adapter's queued messages apart from those of the one
     /// before it, whose queue went with its process: removing one of those
@@ -583,6 +589,7 @@ impl Acp {
             next_permission: 0,
             usage: chat::Usage::default(),
             queued: Vec::new(),
+            queued_turn: None,
             next_queued: 0,
             queue_tag: uuid::Uuid::new_v4().simple().to_string()[..8].to_owned(),
         }
@@ -1550,20 +1557,16 @@ impl Acp {
             });
         }
         step.events.push(Event::TurnSettled);
-        // What was queued starts the next turn in this same step, so the
-        // conversation never looks idle to whatever would start one of its
-        // own in between, such as a message from another session. After a
-        // refusal to work at all, or the reader's Stop, it waits for the
-        // reader instead: their next message, Send now or starting one
-        // queued message.
+        // Keep the busy projection while a queued turn waits behind this
+        // settlement. The actor cannot admit other work in that gap.
+        // A refusal to work or a cancelled turn leaves the queue for the
+        // reader's next message or an explicit queue action.
         let refused = outcome
             .is_err_and(|error| (self.profile.sign_in_required)(error) || no_allowance(error));
-        let next = if refused || kind == Kind::Cancelled {
-            None
+        let follows = !refused && kind != Kind::Cancelled && !self.queued.is_empty();
+        if follows {
+            self.queued_turn = Some(QueuedTurn::AfterSettlement);
         } else {
-            self.take_queued(step)
-        };
-        if next.is_none() {
             step.events.push(Event::Status {
                 busy: false,
                 detail: if kind == Kind::Cancelled {
@@ -1591,10 +1594,9 @@ impl Acp {
             key: Some(turn.key),
             outcome: kind,
         });
-        if let Some((blocks, items)) = next {
-            self.begin_turn(blocks, items, step);
+        if !follows {
+            self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, step);
         }
-        self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, step);
     }
 
     fn respond(&mut self, id: u64, outcome: Result<&Value, &Value>, step: &mut Step) {
@@ -2627,11 +2629,46 @@ impl Adapter for Acp {
         self.command(Command::Interrupt)
     }
 
+    fn queued_turn_pending(&self) -> bool {
+        matches!(self.queued_turn, Some(QueuedTurn::AfterSettlement))
+    }
+
+    fn prepare_queued_turn(&mut self) -> Result<Step, String> {
+        if !self.queued_turn_pending() || self.queued.is_empty() {
+            return Err("ACP has no reserved queued turn to prepare".into());
+        }
+        self.accepts_turn()?;
+        let (mut blocks, mut items) = (Vec::new(), Vec::new());
+        let mut staged = Vec::with_capacity(self.queued.len());
+        for queued in std::mem::take(&mut self.queued) {
+            blocks.extend(queued.blocks);
+            items.extend(queued.items);
+            staged.push(queued.input);
+        }
+        self.queued_turn = Some(QueuedTurn::Staging(staged));
+
+        let mut step = Step::default();
+        self.queue_changed(&mut step);
+        self.begin_turn(blocks, items, &mut step);
+        self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, &mut step);
+        Ok(step)
+    }
+
+    fn queued_turn_staged(&mut self) {
+        debug_assert!(matches!(self.queued_turn, Some(QueuedTurn::Staging(_))));
+        self.queued_turn = None;
+    }
+
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
+        let staged = match &self.queued_turn {
+            Some(QueuedTurn::Staging(inputs)) => inputs.as_slice(),
+            _ => &[],
+        };
         Some(
-            self.queued
+            staged
                 .iter()
-                .map(|queued| queued.input.recovery())
+                .chain(self.queued.iter().map(|queued| &queued.input))
+                .map(QueuedInput::recovery)
                 .collect(),
         )
     }

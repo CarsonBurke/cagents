@@ -750,6 +750,19 @@ pub trait Adapter: Send {
         Err("This provider transport does not support correlated agent runs".into())
     }
     fn receive(&mut self, frame: Value) -> Result<Step, String>;
+    /// The decoded frame settled its parent and reserved a queued successor.
+    /// The actor applies all of that frame's events before preparing the next
+    /// prompt. The adapter keeps the exact input recoverable until the actor
+    /// stages the writes and applies the successor's events.
+    fn queued_turn_pending(&self) -> bool {
+        false
+    }
+    fn prepare_queued_turn(&mut self) -> Result<Step, String> {
+        Err("Provider has no queued turn to prepare".into())
+    }
+    /// The actor has staged all successor writes and applied its events.
+    /// This acknowledges local custody, independent of provider consumption.
+    fn queued_turn_staged(&mut self) {}
     /// Optional provider work that may start when a conversation is shown.
     fn refresh_visible_context(&mut self, _observed: &dyn Fn() -> bool) -> Option<Step> {
         None
