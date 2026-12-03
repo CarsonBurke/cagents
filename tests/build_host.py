@@ -805,12 +805,11 @@ class Probing(BuildHostFixture):
         self.others = [self.hold(self.share(index)) for index in range(self.slots)]
 
     def queued(self, build):
-        """Waits until `build` is in the queue for shares and has stayed
-        there, past the moment a probe would have run."""
-        queue = f"{self.lock}.queue"
-        self.wait_for(lambda: self.is_locked(queue), "the build to queue")
-        time.sleep(0.5)
-        self.assertTrue(self.is_locked(queue) and build.poll() is None, "the build left the queue")
+        """Waits for the blocking admission after any probe has finished."""
+        ready, _, _ = select.select([build.stderr], [], [], HANG_GUARD)
+        self.assertTrue(ready, "timed out waiting for the build to queue")
+        self.assertIn(f"waiting for 1 of the {self.slots} build memory shares", build.stderr.readline())
+        self.assertTrue(self.is_locked(f"{self.lock}.queue") and build.poll() is None, "the build left the queue")
 
     def free_shares(self):
         for holder in self.others:
@@ -845,20 +844,19 @@ class Probing(BuildHostFixture):
     def test_a_build_that_compiles_waits_for_its_shares_and_builds_again(self):
         build = self.start("cargo", "--", str(self.cargo), "build",
                            env=self.env | {"FIXTURE_COMPILE": "1", "FIXTURE_SAY": "built"})
-        self.wait_for(lambda: len(self.calls()) == 1, "the probe")
         self.queued(build)
         [probe] = self.calls()
         self.assertIsNotNone(probe["environment"]["CAGENTS_BUILD_PROBE_DIRECTORY"])
-        self.free_shares()
+        # The queued build can acquire only the first share. The fixture still holds the second.
+        self.others[0].close()
         status, stdout, stderr = self.finish(build)
         self.assertEqual(status, 0, stderr)
         [_, admitted] = self.calls()
-        self.assertEqual(admitted["held"], [0])
+        self.assertEqual(admitted["held"], [0, 1])
         self.assertIsNone(admitted["environment"]["CAGENTS_BUILD_PROBE_DIRECTORY"])
         self.assertIsNone(admitted["environment"]["RUSTC_WRAPPER"])
         # Only the admitted build's output shows.
         self.assertEqual(stdout, "out built\n")
-        self.assertIn("waiting for 1 of the 2 build memory shares", stderr)
         self.assertEqual(stderr.count("err built"), 1)
 
     def test_queries_reach_the_compiler_through_the_callers_wrapper(self):
@@ -896,10 +894,11 @@ class Probing(BuildHostFixture):
         build = self.start("cargo", "--", str(self.cargo), "check")
         self.queued(build)
         self.assertEqual(self.calls(), [])
-        self.free_shares()
+        self.others[0].close()
         status, _stdout, stderr = self.finish(build)
         self.assertEqual(status, 0, stderr)
-        self.assertEqual(self.calls()[0]["held"], [0])
+        [admitted] = self.calls()
+        self.assertEqual(admitted["held"], [0, 1])
 
     def test_probing_can_be_turned_off(self):
         build = self.start("cargo", "--", str(self.cargo), "check", env=self.env | {"CAGENTS_BUILD_PROBE": "0"})
