@@ -6,8 +6,8 @@ use cagents::{
         BootId, BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState,
         Existence, WorkspaceState,
     },
-    persistence::{SnapshotBase, StateStore},
 };
+use cagents_storage::persistence::{SnapshotBase, StateStore};
 use cagents_ui::capability::{BrowserCapability, BrowserRestoreAction, browser_restore_action};
 use url::Url;
 

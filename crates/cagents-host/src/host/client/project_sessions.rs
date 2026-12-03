@@ -1,12 +1,13 @@
 //! A device window asks once. Its daemon resolves ownership and closes exact
 //! resident sources without making the displaying computer attach to them.
 use super::{ClientRequest, ProtocolError, ProtocolErrorCode, ServerResponse, SharedHost};
+use crate::persistence::add_saved_owners;
 use crate::{
     device_service::{PreparedWorktreeRemoval, Reply, SessionCloseScope},
     host::{chat, state::ClientId, workspace, worktree_removal::Reservation},
     model::{ProjectKind, TerminalContinuity},
     project_sessions::{
-        ProjectSessionClosure, ProjectSessionOwnership, ProjectSessionScope, add_saved_owners,
+        ProjectSessionClosure, ProjectSessionOwnership, ProjectSessionScope,
         shared_project_session_scope,
     },
     repository::{CancellationToken, RepositoryService},

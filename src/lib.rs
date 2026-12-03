@@ -10,6 +10,9 @@
 #[doc(hidden)]
 pub mod runtime_state;
 include!("modules.rs");
+#[cfg(any(feature = "ui", feature = "host"))]
+#[doc(hidden)]
+pub mod storage_contract;
 #[doc(hidden)]
 pub mod test_binary;
 mod version_stamp;

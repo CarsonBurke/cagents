@@ -19,7 +19,6 @@ use cagents::{
         CardId, CardKind, CardState, Existence, LaunchRecipe, TerminalId, WorkspaceState,
         current_boot_id,
     },
-    persistence::{SnapshotBase, StateStore},
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
@@ -27,6 +26,7 @@ use cagents::{
     terminal::TerminalSpawnOptions,
     terminal_ipc::{SOCKET_FILE_NAME, StartupState, TerminalDescriptor},
 };
+use cagents_storage::persistence::{SnapshotBase, StateStore};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{

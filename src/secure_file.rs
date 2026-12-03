@@ -190,7 +190,8 @@ pub fn migrate_existing_private_file(path: &Path) -> io::Result<bool> {
     }
 }
 
-pub(crate) fn validate_and_privatize_open_file(path: &Path, file: &File) -> io::Result<()> {
+#[doc(hidden)]
+pub fn validate_and_privatize_open_file(path: &Path, file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
     validate_owned_regular_file(path, &metadata)?;
     file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))

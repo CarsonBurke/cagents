@@ -125,7 +125,7 @@ if phase == "cargo-run":
     key = "target.'cfg(all())'.runner="
     runners = [json.loads(value[len(key):]) for value in settings if value.startswith(key)]
     package = options[options.index("--package") + 1]
-    manifest = root / "crates" / package if package in ("cagents-cli", "cagents-chat-host", "cagents-terminal-host", "cagents-host", "cagents-ui", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript") else root
+    manifest = root / "crates" / package if package in ("cagents-cli", "cagents-chat-host", "cagents-terminal-host", "cagents-host", "cagents-storage", "cagents-ui", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript") else root
     variant = config.get("artifact", "valid")
     environment = dict(os.environ, CARGO_PKG_NAME=package, CARGO_MANIFEST_DIR=str(manifest))
     environment.update(config.get("cargo_environment", {}))
@@ -204,6 +204,7 @@ class TestLib(unittest.TestCase):
         (self.root / "crates/cagents-ui").mkdir(parents=True)
         (self.root / "crates/cagents-ui-kit").mkdir(parents=True)
         (self.root / "crates/cagents-ui-settings").mkdir(parents=True)
+        (self.root / "crates/cagents-storage").mkdir(parents=True)
         (self.root / "crates/cagents-ui-transcript").mkdir(parents=True)
         (self.root / "crates/cagents-host").mkdir(parents=True)
         (self.root / "crates/cagents-chat-host").mkdir(parents=True)
@@ -610,18 +611,19 @@ class TestLib(unittest.TestCase):
         # build check, of every target, says otherwise.
         lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-cli"],
                  "host": ["--locked", "--no-default-features", "--package", "cagents",
-                          "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-git-watch", "--package", "cagents-fixture-workspace", "--package", "cagents-host", "--package", "ghostty-vt",
+                          "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-git-watch", "--package", "cagents-fixture-workspace", "--package", "cagents-storage", "--package", "cagents-host", "--package", "ghostty-vt",
                           "--features", "cagents/host"],
                  "shared-ui": ["--locked", "--no-default-features", "--package", "cagents",
                                "--package", "cagents-ui", "--package", "cagents-ui-kit",
-                               "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-fixture-workspace", "--features", "cagents/ui"]}
+                               "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-fixture-workspace", "--package", "cagents-storage", "--features", "cagents/ui"]}
         lanes["shared-cli"] = lanes["cli"]
         lanes["shared-host"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
-        lanes["ui"] = lanes["ui-kit"] = lanes["shared-ui"]
+        lanes["ui"] = lanes["ui-kit"] = lanes["storage-ui"] = lanes["shared-ui"]
+        lanes["storage-host"] = lanes["host"]
         lanes["ui-settings"] = ["--locked", "--no-default-features", "--package", "cagents-ui-settings"]
         lanes["ui-transcript"] = ["--locked", "--no-default-features", "--package", "cagents-ui-transcript"]
         lanes["browser"] = ["--locked", "--no-default-features", "--package", "cagents-ui",
-                            "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-fixture-workspace", "--features",
+                            "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-fixture-workspace", "--package", "cagents-storage", "--features",
                             "cagents-ui/browser-protocol-fixture"]
         for lane, selection in lanes.items():
             with self.subTest(lane=lane):

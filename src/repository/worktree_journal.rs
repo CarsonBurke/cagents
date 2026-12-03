@@ -23,9 +23,13 @@ use super::{
     ValidatedBranchName, WorktreeCreationOutcome, bytes_to_path, canonical_future_path, is_hex_oid,
     parse_path_line, process_failure, trim_one_line_ending,
 };
+#[cfg(all(test, feature = "ui"))]
+use crate::persistence::StateStore;
 use crate::{
     model::OperationId,
-    persistence::{PendingOperation, PendingOperationStatus, StateStore, StoreError},
+    storage_contract::{
+        PendingOperation, PendingOperationStatus, StoreError, WorktreeJournalStore,
+    },
 };
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "ui")]
@@ -187,7 +191,7 @@ fn missing_registration_at(common_dir: &Path, destination: &Path) -> Option<Remo
 ///
 /// Every matching creation is attempted; the failures are returned.
 pub fn release_deleted_worktree_creations(
-    store: &StateStore,
+    store: &impl WorktreeJournalStore,
     removed: &RemovedWorktree,
 ) -> Result<(), Vec<StoreError>> {
     let mut failures = Vec::new();
@@ -205,7 +209,7 @@ pub fn release_deleted_worktree_creations(
 }
 
 fn applied_worktree_creations(
-    store: &StateStore,
+    store: &impl WorktreeJournalStore,
     removed: &RemovedWorktree,
 ) -> Result<Vec<PendingOperation>, StoreError> {
     Ok(store
@@ -367,7 +371,7 @@ impl WorktreeJournal {
 
     fn persist(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeJournalStore,
         prior: &serde_json::Value,
     ) -> Result<serde_json::Value, StoreError> {
         let payload = serde_json::to_value(self)?;
@@ -391,7 +395,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     #[cfg(feature = "ui")]
     pub fn create_worktree_journaled(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeJournalStore,
         request: &CreateWorktreeRequest,
         generation: u64,
         cancellation: &CancellationToken,
@@ -412,7 +416,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     #[cfg(feature = "ui")]
     pub fn create_worktree_journaled_for_pr(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeJournalStore,
         request: &CreateWorktreeRequest,
         consent: &PrWorktreeCreationConsent,
         generation: u64,
@@ -432,7 +436,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     #[cfg(feature = "ui")]
     fn create_worktree_journaled_with_pr_consent(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeJournalStore,
         request: &CreateWorktreeRequest,
         consent: Option<&PrWorktreeCreationConsent>,
         generation: u64,
@@ -522,7 +526,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 store.begin_operation_replacing_worktree_creations(&operation, &creations)
             })
         } else {
-            store.begin_operation(&operation)
+            store.begin_operation_replacing_worktree_creations(&operation, &[])
         };
         if let Err(error) = admission {
             emit(WorktreeProgressStage::Finished);
@@ -1259,7 +1263,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// unresolved well-formed rows are inspected; nothing is ever replayed.
     pub fn rehydrate_worktree_operations(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeJournalStore,
     ) -> Result<Vec<WorktreeOperationReport>, StoreError> {
         let mut reports = Vec::new();
         for operation in store.journaled_worktree_operations()? {
@@ -1373,7 +1377,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 }
 
 fn finish_worktree_journal(
-    store: &StateStore,
+    store: &impl WorktreeJournalStore,
     journal: &WorktreeJournal,
     prior: &serde_json::Value,
     created: i64,

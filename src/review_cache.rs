@@ -54,7 +54,13 @@ impl WriteOrder {
             .ok_or_else(|| "Review-cache clock is outside its supported range".into())
     }
 
-    pub(crate) fn superseded_by(&self, epoch: &str, tick: u64) -> bool {
+    #[doc(hidden)]
+    pub fn stored_clock(&self) -> (&str, u64) {
+        (&self.epoch, self.tick)
+    }
+
+    #[doc(hidden)]
+    pub fn superseded_by(&self, epoch: &str, tick: u64) -> bool {
         epoch == self.epoch && tick >= self.tick
     }
 
@@ -137,7 +143,8 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn merge_drafts(&mut self, previous: &Self) -> Result<(), String> {
+    #[doc(hidden)]
+    pub fn merge_drafts(&mut self, previous: &Self) -> Result<(), String> {
         if self.drafts_changed
             && self.drafts_owner != previous.drafts_owner
             && (previous.drafts.is_some() || previous.drafts_version.is_some())
@@ -765,8 +772,9 @@ mod draft_durability_tests {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn assert_draft_protection(store: &dyn Store) {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn assert_draft_protection(store: &dyn Store) {
     fn local(snapshot: &mut Snapshot, owner: &str, version: &str, basis: Option<&str>, body: &str) {
         snapshot.drafts = Some(Drafts {
             composer: None,

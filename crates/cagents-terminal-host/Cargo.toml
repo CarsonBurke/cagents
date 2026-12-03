@@ -46,6 +46,7 @@ uuid = { version = "1.18", features = ["serde", "v4"] }
 [dev-dependencies]
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["host", "test-support"] }
+cagents-storage = { path = "../cagents-storage", default-features = false, features = ["host"] }
 directories = "6.0"
 tempfile = "3.21"
 tokio = { version = "1.47", features = ["test-util"] }

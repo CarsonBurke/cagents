@@ -128,7 +128,7 @@ const CHECK_BYTES: usize = 160;
 
 impl Check {
     /// Only storage names a rule; it makes one from a
-    /// [`crate::persistence::RefusedCheck`], which never holds content.
+    /// [`crate::storage_contract::RefusedCheck`], which never holds content.
     pub fn new(rule: &str) -> Self {
         Self(bounded(rule))
     }

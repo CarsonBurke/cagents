@@ -76,19 +76,18 @@ impl fmt::Display for Violation {
 #[macro_export]
 macro_rules! invalid_state {
     ($check:literal $(,)?) => {
-        $crate::persistence::StoreError::InvalidState($crate::persistence::Violation::new(
+        $crate::storage_contract::StoreError::InvalidState($crate::storage_contract::Violation::new(
             $check,
             format!($check),
         ))
     };
     ($check:literal, $($argument:tt)+) => {
-        $crate::persistence::StoreError::InvalidState($crate::persistence::Violation::new(
+        $crate::storage_contract::StoreError::InvalidState($crate::storage_contract::Violation::new(
             $check,
             format!($check, $($argument)+),
         ))
     };
 }
-pub(crate) use invalid_state;
 
 /// The rule a write storage refused by construction broke.
 ///

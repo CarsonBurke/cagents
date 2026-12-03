@@ -1443,6 +1443,7 @@ dependencies = [
  "cagents-chat-host",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-storage",
  "cagents-terminal-host",
  "clap",
  "crossbeam-channel",
@@ -1497,12 +1498,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-storage"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cagents-terminal-host"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
  "cagents",
+ "cagents-storage",
  "crossbeam-channel",
  "directories",
  "ghostty-vt",
@@ -1535,6 +1554,7 @@ dependencies = [
  "cagents-dictate",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-storage",
  "cagents-ui-kit",
  "cagents-ui-settings",
  "cagents-ui-transcript",
@@ -1600,6 +1620,7 @@ dependencies = [
  "blake3",
  "cagents",
  "cagents-dictate",
+ "cagents-storage",
  "directories",
  "foldhash 0.2.0",
  "glob",
@@ -1746,6 +1767,7 @@ name = "ceditor"
 version = "0.2.7"
 dependencies = [
  "cagents",
+ "cagents-storage",
  "cagents-ui-kit",
  "clap",
  "directories",

@@ -132,10 +132,11 @@ impl Store for StateStore {
         let recency = latest
             .checked_add(1)
             .ok_or("Review-cache recency is exhausted")?;
+        let (write_epoch, write_order) = order.stored_clock();
         tx.execute(
             "INSERT INTO review_cache(rowid, repository, number, head, viewer, record, saved_ms, write_epoch, write_order, byte_size)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![recency, repository, snapshot.key.number, snapshot.range.head.as_str(), snapshot.viewer, record, snapshot.saved_ms, order.epoch.as_str(), order.tick, byte_size],
+            params![recency, repository, snapshot.key.number, snapshot.range.head.as_str(), snapshot.viewer, record, snapshot.saved_ms, write_epoch, write_order, byte_size],
         ).map_err(|error| error.to_string())?;
         {
             let mut insert = tx.prepare(

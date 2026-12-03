@@ -65,6 +65,7 @@ required-features = ["hot-reload"]
 [dependencies]
 cagents-fixture-workspace = { path = "../cagents-fixture-workspace" }
 cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-storage = { path = "../cagents-storage", default-features = false, features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }
 cagents-git-watch = { path = "../cagents-git-watch" }
 # The widgets and views the application composes; see crates/cagents-ui-kit.

@@ -4,7 +4,7 @@
 //! writes, and time the store's hot paths at that size when run explicitly:
 //!
 //! ```sh
-//! scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --lib \
+//! scripts/cargo-gate test --locked --no-default-features -p cagents-storage --features ui --lib \
 //!     persistence::history_scale -- --ignored --nocapture
 //! ```
 use super::*;
@@ -521,7 +521,7 @@ fn time_store_paths_at_long_lived_size() {
 ///
 /// ```sh
 /// CAGENTS_HISTORY_SCALE_STORE=/path/to/copy/sessions.sqlite3 \
-///     <ui lib test binary> persistence::history_scale::time_flushes_on_a_store_copy \
+///     <storage UI lib test binary> persistence::history_scale::time_flushes_on_a_store_copy \
 ///     --ignored --nocapture
 /// ```
 #[test]

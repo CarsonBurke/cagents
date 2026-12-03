@@ -7,6 +7,7 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 use cagents::*;
 use cagents_fixture_workspace as fixture_workspace;
 use cagents_git_watch as git_watch;
+use cagents_storage::persistence;
 
 pub mod app;
 #[cfg(feature = "integrated-browser")]

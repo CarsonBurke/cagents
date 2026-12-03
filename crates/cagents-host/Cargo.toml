@@ -40,6 +40,7 @@ required-features = ["qualification"]
 [dependencies]
 cagents-fixture-workspace = { path = "../cagents-fixture-workspace" }
 cagents = { path = "../..", default-features = false, features = ["host"] }
+cagents-storage = { path = "../cagents-storage", default-features = false, features = ["host"] }
 cagents-chat-host = { path = "../cagents-chat-host", default-features = false }
 cagents-git-watch = { path = "../cagents-git-watch" }
 cagents-terminal-host = { path = "../cagents-terminal-host", default-features = false }

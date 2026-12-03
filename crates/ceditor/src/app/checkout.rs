@@ -1,12 +1,12 @@
 use super::*;
 use cagents::{
     model::OperationId,
-    persistence::StateStore,
     repository::{
         CreateWorktreeRequest, PrCheckoutDisposition, VerifiedPrCheckout, WorktreeInput,
         WorktreeOperationReport, WorktreeOperationState,
     },
 };
+use cagents_storage::persistence::StateStore;
 use cagents_ui_kit::pull_request_review::CheckoutTarget;
 
 #[derive(Clone)]

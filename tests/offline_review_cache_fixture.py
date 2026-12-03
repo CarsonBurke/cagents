@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Contracts for the cached and live pull request review fixtures.
 
-The stand-in store has the review cache tables exactly as src/persistence.rs
+The stand-in store has the review cache tables exactly as crates/cagents-storage/src/persistence/schema.rs
 creates them. Whether the app reads the record back is shown natively: the
 review opens with the cached files and the restored draft.
 """
@@ -24,10 +24,10 @@ SELECTOR = "github.com/octo-org/fixture-app"
 
 def review_cache_schema():
     """The CREATE TABLE statements for review_cache and review_cache_files."""
-    source = (ROOT / "src" / "persistence.rs").read_text()
+    source = (ROOT / "crates/cagents-storage/src/persistence/schema.rs").read_text()
     match = re.search(r'"(CREATE TABLE review_cache \(.*?\) STRICT;\s*CREATE TABLE review_cache_files \(.*?\) STRICT;)"',
                       source, re.DOTALL)
-    assert match, "src/persistence.rs no longer creates the review cache tables in one batch"
+    assert match, "crates/cagents-storage/src/persistence/schema.rs no longer creates the review cache tables in one batch"
     return match.group(1)
 
 

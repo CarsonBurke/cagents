@@ -2,13 +2,14 @@
 //! shared Pane, database path, boot_id, workspace id and expected generations.
 //! Offline recipe changes also verify the daemon's current view and inventories.
 //! It never starts actors or reconciles store startup.
+use cagents_storage::persistence::{SnapshotBase, StateStore};
+
 use cagents::{
     control::ControlClient,
     model::{
         BootId, CardId, CardKind, CardState, Existence, LaunchRecipe, TerminalContinuity,
         WorkspaceId,
     },
-    persistence::{SnapshotBase, StateStore},
     workspace_model::views::{Pane, Scope},
 };
 use serde::Deserialize;

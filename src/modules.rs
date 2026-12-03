@@ -99,8 +99,9 @@ pub mod notifications;
 #[doc(hidden)]
 pub mod path_watch;
 pub mod performance;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub mod persistence;
+#[cfg(all(test, any(feature = "ui", feature = "host")))]
+#[path = "persistence_test_support.rs"]
+mod persistence;
 pub mod pinned_process;
 pub mod process;
 pub mod project_location;

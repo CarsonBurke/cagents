@@ -689,7 +689,7 @@ evidence shot offline-review
 
 The button appears once the app has read the project's GitHub remote.
 `tests/offline_review_cache_fixture.py` checks the rows the
-script writes against the tables `src/persistence.rs` creates, and that the
+script writes against the tables `crates/cagents-storage/src/persistence/schema.rs` creates, and that the
 forge lists #57 at the cached head; the native review is what shows the app
 reads them.
 

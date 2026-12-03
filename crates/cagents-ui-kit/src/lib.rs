@@ -18,6 +18,7 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 // These modules name the shared library's modules from this crate's root, as
 // they did when they and the application were one crate.
 use cagents::*;
+use cagents_storage::persistence;
 
 pub mod automation_ui;
 pub mod capability;

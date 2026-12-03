@@ -209,6 +209,51 @@ impl Fixture {
 /// Deleting a created worktree in the app frees its identity, so the same
 /// worktree can be created again on the branch the deletion kept (#269).
 #[test]
+fn journaled_creation_resolves_a_configured_slash_remote() {
+    let fixture = Fixture::new();
+    let remote = Fixture::new();
+    remote.git(&["commit", "--allow-empty", "-m", "remote tip"]);
+    let remote_tip = remote.git(&["rev-parse", "HEAD"]);
+    fixture.add_remote("te/am", &remote);
+    fixture.git(&["fetch", "te/am"]);
+    fixture.git(&["branch", "--set-upstream-to=te/am/main", "main"]);
+
+    let cancellation = CancellationToken::new();
+    let request = fixture
+        .service
+        .resolve_worktree_request(&fixture.input("new-topic"), &cancellation)
+        .unwrap();
+    assert_eq!(
+        request.base,
+        BaseRevision::remote_ref("refs/remotes/te/am/main").unwrap()
+    );
+
+    let (progress, _receiver) = async_channel::bounded(8);
+    let report = fixture.service.create_worktree_journaled(
+        &fixture.store,
+        &request,
+        1,
+        &cancellation,
+        &progress,
+    );
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::Created,
+        "{}",
+        report.detail
+    );
+    assert_eq!(
+        fixture.git(&[
+            "-C",
+            request.destination.to_str().unwrap(),
+            "rev-parse",
+            "HEAD"
+        ]),
+        remote_tip
+    );
+}
+
+#[test]
 fn a_deleted_worktree_can_be_created_again_on_its_kept_branch() {
     let mut fixture = Fixture::new();
     fixture.resolve(fixture.input("foo"));

@@ -4,14 +4,17 @@ use super::{
     WorktreeJournal, WorktreeOperationReport, WorktreeOperationState,
     destination_within_managed_root, journal_identity,
 };
+#[cfg(test)]
+use crate::persistence::StateStore;
 use crate::{
+    invalid_state,
     model::OperationId,
-    persistence::{
-        PendingOperation, PendingOperationStatus, StateStore, StoreError, Violation, invalid_state,
-    },
     repository::{
         ProcessExecutor, RepositoryService, ValidatedBranchName, WorktreeCreationOutcome,
         is_hex_oid,
+    },
+    storage_contract::{
+        PendingOperation, PendingOperationStatus, StoreError, Violation, WorktreeJournalStore,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -101,7 +104,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// closed. Callers still verify current checkout identity before resuming.
     pub fn worktree_setup_creation(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeJournalStore,
         creation_id: OperationId,
     ) -> Result<Option<WorktreeOperationReport>, StoreError> {
         let Some(operation) = store.journaled_worktree_operation(creation_id)? else {
@@ -123,7 +126,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// callbacks from an older setup run after an explicit resume.
     pub fn update_worktree_setup_intent(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeJournalStore,
         creation_id: OperationId,
         expected: Option<&WorktreeSetupIntent>,
         updated: WorktreeSetupIntent,

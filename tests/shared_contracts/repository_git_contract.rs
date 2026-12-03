@@ -5946,24 +5946,6 @@ fn configured_slash_remotes_support_publish_upstream_and_ref_lookup() {
         intent.base,
         cagents::repository::BaseRevision::remote_ref("refs/remotes/te/am/main").unwrap()
     );
-    let store = cagents::persistence::StateStore::open(
-        fixture.root.path().join("state.sqlite3"),
-        cagents::model::BootId::new("slash-remote-test"),
-    )
-    .unwrap();
-    let (progress, _receiver) = async_channel::bounded(8);
-    let report = service.create_worktree_journaled(&store, &intent, 1, &cancellation, &progress);
-    assert_eq!(
-        report.state,
-        cagents::repository::WorktreeOperationState::Created,
-        "{}",
-        report.detail
-    );
-    let created_head = fixture.run(&intent.destination, &["rev-parse", "HEAD"]);
-    assert_eq!(
-        String::from_utf8(created_head).unwrap().trim(),
-        second.as_str()
-    );
 }
 
 #[test]
