@@ -73,7 +73,7 @@ impl Runtime {
         }
         let idle = !transitioning
             && self.commands.is_idle()
-            && self.attachment_chooser_pending.is_none()
+            && !self.choosing_attachments()
             && self.attachment_inserts.count() == 0;
         if self.capacity_refused() {
             return if idle {
@@ -121,7 +121,7 @@ impl Runtime {
         let saved_history = self.has_connected_saved_history(snapshot);
         let enabled = !transitioning
             && self.commands.is_idle()
-            && self.attachment_chooser_pending.is_none()
+            && !self.choosing_attachments()
             && self.attachment_inserts.count() == 0
             && (!saved_history || !snapshot.history_loading);
         if let Some(reopen) = self.start_blocked {

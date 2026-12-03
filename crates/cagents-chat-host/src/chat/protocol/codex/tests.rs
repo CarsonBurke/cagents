@@ -1438,9 +1438,11 @@ fn notification_exact_early_ack_restores_streamed_context_without_reappending_de
     assert_eq!(callbacks[0].1.conversation, "Review B migration");
     assert_eq!(callbacks[0].1.preview, "Exact streamed B response.");
     assert_eq!(
-        state
-            .notification_content(crate::notifications::Kind::Succeeded)
-            .preview,
+        crate::chat::notification::notification_content(
+            &state,
+            crate::notifications::Kind::Succeeded,
+        )
+        .preview,
         "Exact streamed B response."
     );
 }
@@ -1480,9 +1482,11 @@ fn notification_observed_start_transfers_early_context_before_live_deltas_and_ac
     assert_eq!(callbacks[0].1.conversation, "Review B migration");
     assert_eq!(callbacks[0].1.preview, "First part. Second part.");
     assert_eq!(
-        state
-            .notification_content(crate::notifications::Kind::Succeeded)
-            .preview,
+        crate::chat::notification::notification_content(
+            &state,
+            crate::notifications::Kind::Succeeded,
+        )
+        .preview,
         "First part. Second part."
     );
 }
@@ -5162,7 +5166,7 @@ fn child_model_and_waiting_state_follow_its_own_thread_lifecycle() {
             .any(|event| matches!(event, Event::Subagent { model: None, .. }))
     );
     let attached = parent.receive(json!({"id":discovered.writes[0]["id"],"result":{"model":"gpt-child","thread":{"id":"child","status":{"type":"active","activeFlags":["waitingOnApproval"]}},"initialTurnsPage":{"data":[],"nextCursor":null}}})).unwrap();
-    assert!(attached.events.iter().any(|event| matches!(event, Event::Subagent { model:Some(model), waiting:Some(true), detail:Some(detail), .. } if model == "gpt-child" && detail == "Waiting for your approval")));
+    assert!(attached.events.iter().any(|event| matches!(event, Event::Subagent { model:Some(model), waiting:Some(true), detail:Some(detail), .. } if model == "gpt-child" && detail == "Waiting for your permission")));
     parent.receive(json!({"method":"turn/started","params":{"threadId":"child","turn":{"id":"latest","status":"inProgress","items":[]}}})).unwrap();
     let answered = parent.receive(json!({"method":"thread/status/changed","params":{"threadId":"child","status":{"type":"active","activeFlags":[]}}})).unwrap();
     assert!(answered.events.iter().any(|event| matches!(event, Event::Subagent { model:Some(model), waiting:Some(false), detail:Some(detail), status:Some(ToolStatus::Running), .. } if model == "gpt-child" && detail.is_empty())));

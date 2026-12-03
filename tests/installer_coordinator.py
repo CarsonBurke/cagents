@@ -235,8 +235,14 @@ elif args == ['daemon', 'stop', '--require-empty']:
             record('update-started')
         except BlockingIOError:
             record('update-busy')
+elif args == ['daemon', 'start', '--help']:
+    if os.environ.get('FIXTURE_WORKSPACE_START_PROBE_FAILS'):
+        sys.exit(75)
+    if not os.environ.get('FIXTURE_LEGACY_WORKSPACE_START'):
+        print('Installer handoff: CAGENTS_INSTALL_CANDIDATE_DAEMON')
 elif args == ['daemon', 'start']:
-    record('daemon-start-fixture', executable=str(pathlib.Path(sys.argv[0]).resolve()))
+    record('daemon-start-fixture', executable=str(pathlib.Path(sys.argv[0]).resolve()),
+           workspace_candidate=os.environ.get('CAGENTS_INSTALL_CANDIDATE_DAEMON'))
     starts = sum(json.loads(line)['event'] == 'daemon-start-fixture' for line in log.read_text().splitlines())
     if os.environ.get('FIXTURE_DAEMON_START_FAILS') and (not os.environ.get('FIXTURE_FAIL_FIRST_DAEMON_START') or starts == 1):
         sys.exit(1)
@@ -1537,6 +1543,35 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.environment["FIXTURE_DAEMON_START_FAILS"] = "1"
         self.assert_files_installed_for_login(self.install())
 
+    def test_legacy_candidate_starts_without_the_workspace_marker(self):
+        self.environment.update(
+            FIXTURE_LEGACY_WORKSPACE_START='1',
+            CAGENTS_INSTALL_CANDIDATE_DAEMON='/stale/cagentsd',
+        )
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        starts = [e for e in self.events() if e['event'] == 'daemon-start-fixture']
+        self.assertEqual(len(starts), 1)
+        self.assertIsNone(starts[0]['workspace_candidate'])
+
+    def test_candidate_starts_unmarked_when_the_workspace_marker_probe_fails(self):
+        self.environment.update(
+            FIXTURE_WORKSPACE_START_PROBE_FAILS='1',
+            CAGENTS_INSTALL_CANDIDATE_DAEMON='/stale/cagentsd',
+        )
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        starts = [event for event in self.events() if event['event'] == 'daemon-start-fixture']
+        self.assertEqual(len(starts), 1)
+        self.assertIsNone(starts[0]['workspace_candidate'])
+        self.assertIn('managed daemon startup support check failed', result.stderr)
+        self.assertIn('usable', [event['state'] for event in self.events()
+                                 if event['event'] == 'census-verify'])
+
     def test_absent_source_install_keeps_files_and_login_autostart_when_daemon_start_fails(self):
         self.installed_cli(guarded=True)
         self.environment["FIXTURE_DAEMON_START_FAILS"] = "1"
@@ -1573,6 +1608,9 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertNotIn(f"'{cli}' daemon start", result.stderr)
         starts = [e['executable'] for e in self.events() if e['event'] == 'daemon-start-fixture']
         self.assertEqual(starts, [str(cli), str(cli)], 'a completed target start must not be retried or replaced')
+        workspace_candidates = [e['workspace_candidate'] for e in self.events()
+                                if e['event'] == 'daemon-start-fixture']
+        self.assertEqual(workspace_candidates, [str(cli.with_name('cagentsd'))] * 2)
         self.assertTrue(Path(self.environment['FIXTURE_DAEMON_STATE']).exists())
         self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
         paths = list(self.downloads.glob('*/update-outcome.json'))

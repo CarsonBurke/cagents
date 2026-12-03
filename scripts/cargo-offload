@@ -643,8 +643,10 @@ def real_cargo(environment):
 # What runs a build on the build host, sent with each command: build-host and
 # the helpers beside it, including the compiler wrapper of its probes. The host test helper and its artifact reader travel
 # when this checkout has them.
-TOOLS = ("build-host", "memory-capped", "cargo-gate-rustc-guard", "cargo-incremental-retry.py")
+TOOLS = ("build-host", "memory-capped", "cargo-gate-rustc-guard", "cargo-incremental-retry.py",
+         "cargo_lease_timing.py")
 OPTIONAL_TOOLS = ("cargo-host-test-helper.py", "cargo_artifacts.py")
+TIMED_LEASE = "test:2:run"
 
 
 LEASE_PROOF = r'''
@@ -898,6 +900,7 @@ LOCAL_DIGESTS = "cagents-offload-digests"
 # read-only layout adapter with the agent, as with the Git ancestry check.
 _companion = Path(__file__).resolve().with_name
 _layout_source = _companion("cargo_build_layout.py").read_text(encoding="utf-8")
+_timing_source = _companion("cargo_lease_timing.py").read_text(encoding="utf-8")
 # Starts the agent and arguments `remote_command` encodes; the agent starts
 # itself this way too, so its source is AGENT_SOURCE.
 BOOTSTRAP_CODE = ("import base64, json, sys, zlib; AGENT_SOURCE, sys.argv[1:] = "
@@ -909,7 +912,11 @@ from pathlib import Path
 layout = types.ModuleType("cargo_build_layout")
 sys.modules[layout.__name__] = layout
 exec(compile({_layout_source!r}, "cargo_build_layout.py", "exec"), layout.__dict__)
+timing = types.ModuleType("cargo_lease_timing")
+sys.modules[timing.__name__] = timing
+exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
+TIMED_LEASE = {TIMED_LEASE!r}
 ''' + r'''
 import base64, fcntl, glob, hashlib, json, marshal, os, pwd, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
@@ -1034,8 +1041,9 @@ GIB = 2**30
 # floor the host keeps free, before one is made. The variable is for tests
 # standing in for the build host; ssh does not pass it on.
 SLOT_DISK = int(os.environ.get("CAGENTS_OFFLOAD_SLOT_DISK_BYTES") or 50 * GIB)
-# The most the record of leases, leases.log in each repository's slots, holds.
+# The size at which the records rotate. Holds carry optional test phase data.
 LEASE_RECORD_BYTES = 1 << 20
+HOLD_RECORD_BYTES = 8 << 20
 # A lease whose checkout's own slot is busy, as with another of its commands,
 # waits for it while the time that command is expected still to take, by how
 # long the slots' recent leases lasted, is less than what a lease that moved
@@ -1591,11 +1599,11 @@ def trim_free(base, budget, floor, mine=None):
     return trimmed
 
 
-def record_line(path, entry):
+def record_line(path, entry, limit=LEASE_RECORD_BYTES):
     """Adds `entry` to the record at `path`, one line each, the older half
     dropped past a bound."""
     try:
-        if os.path.exists(path) and os.path.getsize(path) > LEASE_RECORD_BYTES:
+        if os.path.exists(path) and os.path.getsize(path) > limit:
             with open(path) as file:
                 kept = file.readlines()
             temporary = f"{path}.{os.getpid()}.new"
@@ -1604,6 +1612,17 @@ def record_line(path, entry):
             os.replace(temporary, path)
         with open(path, "a") as file:
             file.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
+def record_hold(base, entry):
+    path = os.path.join(base, "holds.log")
+    # Releases from different slots can otherwise race the file rotation.
+    try:
+        with open(path + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            record_line(path, entry, HOLD_RECORD_BYTES)
     except OSError:
         pass
 
@@ -1811,8 +1830,17 @@ def recent_holds(base):
     """How long the latest leases of the repository's slots were held, in
     seconds, whether each was its checkout's own slot, and its kind."""
     try:
-        with open(os.path.join(base, "holds.log")) as file:
-            lines = file.readlines()[-HOLDS_CONSIDERED:]
+        with open(os.path.join(base, "holds.log"), "rb") as file:
+            end = file.seek(0, os.SEEK_END)
+            blocks, newlines = [], 0
+            while end > 0 and newlines <= HOLDS_CONSIDERED:
+                length = min(end, 64 * 1024)
+                end -= length
+                file.seek(end)
+                block = file.read(length)
+                blocks.append(block)
+                newlines += block.count(b"\n")
+            lines = b"".join(reversed(blocks)).splitlines()[-HOLDS_CONSIDERED:]
     except OSError:
         return []
     holds = []
@@ -2070,6 +2098,7 @@ if command == "lease":
     # When and how the slot was leased, for the record of how long it was held.
     granted = None
     generation = None
+    phase_log = None
     def release():
         # Revoke new admission before waiting for already-admitted work.
         # Keep proof_gate through exit so startup cannot publish afterwards.
@@ -2102,8 +2131,16 @@ if command == "lease":
                 # A record is no reason to keep the slot.
                 pass
             if granted is not None:
-                record_line(os.path.join(base, "holds.log"),
-                            dict(granted, held=round(time.time() - granted["time"], 1)))
+                phases = timing.summarize(phase_log) if phase_log is not None else None
+                if phase_log is not None:
+                    try:
+                        phase_log.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                handoff = dict(granted, held=round(time.time() - granted["time"], 1))
+                if phases:
+                    handoff["phases"] = phases
+                record_hold(base, handoff)
             try:
                 # Should this end between the trim and its removal.
                 remove_evicted(leases[:1])
@@ -2432,6 +2469,8 @@ if command == "lease":
     # drops its flock, even if it leaves the file behind.
     with proof_gate:
         generation = os.urandom(16).hex()
+        if kind == TIMED_LEASE:
+            phase_log = timing.open_lease(slot, generation)
         proof_path = os.path.join(slot, "lease-live")
         lease_proof = open(proof_path + ".new", "w")
         fcntl.flock(lease_proof, fcntl.LOCK_EX)
@@ -2666,11 +2705,24 @@ elif command in ("run", "run-client"):
     running = open(os.path.join(base, "running"), "a")
     fcntl.flock(running, fcntl.LOCK_EX)
     require_generation(base, request.get("generation"), request.get("operation"))
+    prepare_started = time.monotonic_ns()
     # Its lease's trim of the build output ends before Cargo starts.
     with open(os.path.join(base, TRIMMING), "a") as trimming:
         fcntl.flock(trimming, fcntl.LOCK_SH)
     os.chdir(os.path.join(base, "src", directory))
     environment = dict(os.environ, **environment)
+    environment.pop(timing.ENV, None)
+    phase_log = None
+    sync_ms = request.get("phase_sync_ms")
+    if type(sync_ms) is int and not request.get("operation"):
+        try:
+            path = timing.path_for(base, request.get("generation"))
+            if path.is_file():
+                phase_log = path
+                timing.record(phase_log, "sync_ms", sync_ms)
+                environment[timing.ENV] = str(phase_log)
+        except (OSError, ValueError):
+            pass
     # The slot runs one command at a time. Tests require scratch storage
     # outside the account home with enough room for nested Unix sockets.
     try:
@@ -2782,11 +2834,13 @@ elif command in ("run", "run-client"):
     # could alias a later same-size source update within one timestamp tick.
     arguments = [sys.executable, "-I", "-B", os.path.join(tools, "build-host"), "cargo",
                  *admission, "--", *arguments]
+    timing.record(phase_log, "prepare_ms", (time.monotonic_ns() - prepare_started) // 1_000_000)
     started = time.time()
     build = start(arguments, env=environment, stdin=subprocess.DEVNULL)
     if command != "run-client":
         until_closed(cancel)
     os.waitid(os.P_PID, build.pid, os.WEXITED | os.WNOWAIT)
+    timing.record(phase_log, "run_finished_ns", time.monotonic_ns())
     with launch_gate:
         # The exited supervisor still reserves its group number. End any
         # leftovers holding SSH open before reaping it and clearing the
@@ -2795,6 +2849,7 @@ elif command in ("run", "run-client"):
         signal_group(build, signal.SIGKILL)
         status = build.wait()
         child = None
+    timing.record(phase_log, "status", status)
     try:
         # How the build for this operation ended, for a hold's lease.
         with open(os.path.join(base, LAST_BUILD + ".new"), "w") as file:
@@ -3624,9 +3679,11 @@ class Offload:
         root = next((package for package in metadata.get("packages", [])
                      if os.path.dirname(os.path.realpath(package["manifest_path"])) == workspace),
                     None)
+        sync_started = time.monotonic_ns()
         sent, inputs, stamp, status = self.local(
             self.sync_sources, slot, top, local_target, remote_target, shell,
             root["version"] if root else "", admitting=True)
+        sync_ms = (time.monotonic_ns() - sync_started) // 1_000_000
         if self.cancelled:
             return 128 + self.cancelled
         if status:
@@ -3663,6 +3720,8 @@ class Offload:
                    "outputs": sorted({remote_target, *(remote for remote, _ in directories.values())}),
                    "tools": self.tools, "shares": self.shares,
                    "compiles": self.compile_identity(os.path.relpath(os.path.realpath(os.getcwd()), top))}
+        if self.lease_kind() == TIMED_LEASE and self.held_operation is None:
+            request["phase_sync_ms"] = sync_ms
         command, status = self.start_command(slot, os.path.relpath(cwd, top), arguments, request)
         if command is None:
             return status

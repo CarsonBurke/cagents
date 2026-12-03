@@ -92,8 +92,13 @@ pub(super) enum Mark {
     Stopped,
     WaitingOnBackgroundWork,
     Denied,
-    /// Waiting on the person: a still dot in the warning colour.
+    /// Something for the person to look at, such as a message not yet
+    /// confirmed: a still dot in the warning colour.
     Attention,
+    /// An agent, or a plan, waiting on the person: the mark every other
+    /// surface gives that state, so a narrow row that keeps only its mark
+    /// still says it waits, in shape as well as colour (#3633).
+    Waiting(crate::sidebar::AttentionState),
 }
 
 impl Mark {
@@ -117,7 +122,8 @@ impl Mark {
             Self::Stopped => "stopped",
             Self::WaitingOnBackgroundWork => "waiting on background work",
             Self::Denied => "denied",
-            Self::Attention => "waiting",
+            Self::Attention => "needs attention",
+            Self::Waiting(_) => "waiting",
         }
     }
 
@@ -143,6 +149,7 @@ impl Mark {
             }
             Self::Working => centred(state_dot(design::accent_color)),
             Self::Attention => centred(state_dot(design::warning_color)),
+            Self::Waiting(state) => crate::sidebar::attention_mark(state, size),
             Self::Finished => crate::ui_controls::passive_icon(Icon::Check, size),
             Self::Stopped => crate::ui_controls::passive_icon(Icon::Ended, size),
             Self::WaitingOnBackgroundWork => {

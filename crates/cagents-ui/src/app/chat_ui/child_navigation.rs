@@ -86,9 +86,18 @@ fn finished(child: &chat::Subagent) -> bool {
     rank(child) == FINISHED
 }
 
-fn child_icon(child: &chat::Subagent) -> Icon {
+fn child_icon(child: &chat::Subagent, provider: Provider) -> Icon {
     if child.unloaded().is_some() {
         return Icon::History;
+    }
+    // Stopped by a usage limit, whether it failed on it or waits it out: the
+    // limit's own mark, as its conversation's tab and its transcript say.
+    if (child.status == chat::ToolStatus::Failed
+        || (child.status == chat::ToolStatus::Running && child.waiting))
+        && chat::failure::Failure::parse(provider, &child.detail)
+            .is_some_and(|failure| failure.kind == chat::failure::FailureKind::AccountLimit)
+    {
+        return Icon::UsageLimit;
     }
     match child.status {
         chat::ToolStatus::Waiting => Icon::AgentBackground,
@@ -107,8 +116,8 @@ fn child_icon(child: &chat::Subagent) -> Icon {
 /// The small mark beside a child's name. Work in progress moves, the way the
 /// Main tab's own mark does; every other state is a still glyph, in
 /// its attention tone when it is a failure or asks something of the reader.
-pub(super) fn status_mark<'a>(child: &chat::Subagent) -> Element<'a, Message> {
-    crate::sidebar::status_glyph(child_icon(child), design::COMPACT_ICON_SIZE)
+pub(super) fn status_mark<'a>(child: &chat::Subagent, provider: Provider) -> Element<'a, Message> {
+    crate::sidebar::status_glyph(child_icon(child, provider), design::COMPACT_ICON_SIZE)
 }
 
 /// The tabs a strip showed, in order, when the pointer came over it.
@@ -805,7 +814,7 @@ impl Runtime {
                             Some(child.id.clone()),
                         ))),
                     },
-                    Some(status_mark(child)),
+                    Some(status_mark(child, self.session.launch.provider)),
                     end,
                 );
                 (child_key(&child.id), tab)
@@ -1236,7 +1245,7 @@ impl Runtime {
         };
         let title = crate::ui_controls::fade_text(label.into_owned());
         let mut parts = vec![
-            widget::container(status_mark(child))
+            widget::container(status_mark(child, self.session.launch.provider))
                 .width(Length::Fixed(f32::from(design::COMPACT_ICON_SIZE)))
                 .into(),
             widget::column::with_children(vec![
@@ -1300,7 +1309,7 @@ mod tests {
         child.detail = chat::UNLOADED_CHILD_RUNNING.into();
         assert_eq!(Section::of(&child), Section::Earlier);
         assert_eq!(row_time(&child, None, 60_000), None);
-        assert_eq!(child_icon(&child), Icon::History);
+        assert_eq!(child_icon(&child, Provider::Claude), Icon::History);
         let children = [child.clone()];
         assert!(direct_tabs(&children, None, None, None).is_empty());
         assert_eq!(
@@ -1332,7 +1341,7 @@ mod tests {
         let mut child = child("earlier", chat::ToolStatus::Succeeded, false);
         child.detail = chat::UNLOADED_CHILD.into();
         assert_eq!(Section::of(&child), Section::Earlier);
-        assert_eq!(child_icon(&child), Icon::History);
+        assert_eq!(child_icon(&child, Provider::Claude), Icon::History);
         assert!(direct_tabs(std::slice::from_ref(&child), None, None, None).is_empty());
         let (runtime, _) = super::super::view::prepared_runtime_for_test(&[]);
         assert_eq!(runtime.child_activity(&child, None), chat::UNLOADED_CHILD);
@@ -1984,13 +1993,44 @@ mod tests {
     #[test]
     fn only_a_failed_child_is_marked_as_failing() {
         use chat::ToolStatus::*;
-        assert_eq!(child_icon(&child("failed", Failed, false)), Icon::Error);
-        assert_eq!(child_icon(&child("stopped", Stopped, false)), Icon::Ended);
-        assert_eq!(child_icon(&child("ended", Ended, false)), Icon::Ended);
         assert_eq!(
-            child_icon(&child("finished", Succeeded, false)),
+            child_icon(&child("failed", Failed, false), Provider::Claude),
+            Icon::Error
+        );
+        assert_eq!(
+            child_icon(&child("stopped", Stopped, false), Provider::Claude),
+            Icon::Ended
+        );
+        assert_eq!(
+            child_icon(&child("ended", Ended, false), Provider::Claude),
+            Icon::Ended
+        );
+        assert_eq!(
+            child_icon(&child("finished", Succeeded, false), Provider::Claude),
             Icon::Check
         );
+    }
+
+    /// A subagent a usage limit stopped carries the limit's mark, as its
+    /// parent's tab does, whether it failed on the limit or waits it out; any
+    /// other failure keeps the error mark.
+    #[test]
+    fn a_child_stopped_by_a_usage_limit_carries_the_limits_mark() {
+        use chat::ToolStatus::*;
+        let limit = "You've hit your limit · resets 6pm";
+        let mut failed = child("failed", Failed, false);
+        failed.detail = limit.into();
+        assert_eq!(child_icon(&failed, Provider::Claude), Icon::UsageLimit);
+        let mut waiting = child("waiting", Running, true);
+        waiting.detail = limit.into();
+        assert_eq!(child_icon(&waiting, Provider::Claude), Icon::UsageLimit);
+        let mut other = child("other", Failed, false);
+        other.detail = "connection reset by peer".into();
+        assert_eq!(child_icon(&other, Provider::Claude), Icon::Error);
+        // Finished work that once mentioned a limit is finished.
+        let mut finished = child("finished", Succeeded, false);
+        finished.detail = limit.into();
+        assert_eq!(child_icon(&finished, Provider::Claude), Icon::Check);
     }
 
     #[test]
@@ -2000,7 +2040,10 @@ mod tests {
         assert_eq!(rank(&waiting), rank(&child("working", Running, false)));
         assert!(!needs_attention(&waiting));
         // Its own glyph: the one for waiting on the reader would ask for them.
-        assert_eq!(child_icon(&waiting), Icon::AgentBackground);
+        assert_eq!(
+            child_icon(&waiting, Provider::Claude),
+            Icon::AgentBackground
+        );
         assert!(needs_attention(&child("asking", Running, true)));
         assert!(needs_attention(&child("failed", Failed, false)));
         let children = vec![

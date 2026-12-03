@@ -2,7 +2,7 @@
 //! receives them.
 use super::accessibility_tests::{Peer, renderer};
 use super::*;
-use crate::terminal::{KeyAction, TerminalKey, ipc::ClientRequest};
+use cagents::terminal::{KeyAction, TerminalKey, ipc::ClientRequest};
 
 /// A focused widget with no shortcuts, so every key is the child's.
 fn widget(peer: &Peer) -> TerminalWidget<()> {

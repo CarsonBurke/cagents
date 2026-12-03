@@ -1,6 +1,6 @@
 //! The assistive view is a bounded projection of the displayed grid. It never
 //! reads history, a transcript, or a terminal command channel.
-use super::super::RenderSnapshot;
+use cagents::terminal::RenderSnapshot;
 use cosmic::iced::{
     Event,
     advanced::{mouse, widget::Id},
@@ -160,7 +160,7 @@ impl ReviewInputBarrier {
 
 #[derive(Default)]
 pub(super) struct State {
-    identity: Option<(Id, crate::model::TerminalId)>,
+    identity: Option<(Id, cagents::model::TerminalId)>,
     pub projection: Option<Projection>,
     pub row_ids: Vec<Id>,
     pub control_id: Option<Id>,
@@ -172,7 +172,7 @@ pub(super) struct State {
     pub barrier: ReviewInputBarrier,
 }
 impl State {
-    pub fn bind(&mut self, parent: &Id, terminal: crate::model::TerminalId) {
+    pub fn bind(&mut self, parent: &Id, terminal: cagents::model::TerminalId) {
         if self
             .identity
             .as_ref()
@@ -416,10 +416,10 @@ impl State {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "integrated-browser")))]
 mod tests {
-    use super::super::super::{CellSnapshot, CellText, RowSnapshot};
     use super::*;
+    use cagents::terminal::{CellSnapshot, CellText, RowSnapshot};
     fn frame(text: &str, generation: u64) -> Arc<RenderSnapshot> {
         Arc::new(RenderSnapshot {
             generation,
@@ -555,7 +555,7 @@ mod tests {
         let now = Instant::now();
         let mut state = State::default();
         let card = Id::new("card-one");
-        let terminal = crate::model::TerminalId::new();
+        let terminal = cagents::model::TerminalId::new();
         state.bind(&card, terminal);
         state.refresh(&frame("old", 1), view(), now, true);
         state.ensure_ids(&card);
@@ -566,7 +566,7 @@ mod tests {
         state.bind(&Id::new("card-one"), terminal);
         assert!(state.review);
         assert_eq!(state.row_ids, old);
-        let replacement = crate::model::TerminalId::new();
+        let replacement = cagents::model::TerminalId::new();
         state.bind(&card, replacement);
         assert!(!state.review);
         assert!(state.projection.is_none());
@@ -629,7 +629,7 @@ mod tests {
         let now = Instant::now();
         let mut state = State::default();
         let parent = Id::new("card");
-        state.bind(&parent, crate::model::TerminalId::new());
+        state.bind(&parent, cagents::model::TerminalId::new());
         state.refresh(&frame("visible", 1), view(), now, true);
         state.ensure_ids(&parent);
         state.review = true;
@@ -680,7 +680,7 @@ mod tests {
             keyboard::key::Code::Escape,
             keyboard::Modifiers::empty()
         )));
-        state.bind(&Id::new("new-card"), crate::model::TerminalId::new());
+        state.bind(&Id::new("new-card"), cagents::model::TerminalId::new());
         assert!(!state.review);
         assert!(state.projection.is_none());
         assert!(state.review_input(&release(escape, keyboard::key::Code::Escape)));

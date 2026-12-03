@@ -200,6 +200,10 @@ pub const NO_REGISTRY: Uuid = Uuid::nil();
 /// for the model. Clients compare it to tell a daemon without a registry from
 /// one whose registry failed a single read.
 pub const REGISTRY_UNAVAILABLE: &str = "the shared workspace model store is unavailable";
+pub const WORKSPACE_WRITER_UNAVAILABLE: &str = "The workspace model writer is unavailable";
+/// An observer can repeat its rejected watch on this connection for a read-only snapshot.
+pub const REOPENING_WATCH_AVAILABLE: &str =
+    "The replacement is reopening the shared workspace and can serve a read-only observation";
 
 /// Stable identities in a project's manually arranged navigation list.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

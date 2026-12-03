@@ -1,3 +1,5 @@
+mod login_recovery;
+
 #[test]
 fn notification_frame_fixture_preserves_busy_capture_and_acknowledges_teardown() {
     struct Waiting;
@@ -1424,6 +1426,11 @@ fn completion_time_waits_for_provider_settlement_and_background_work() {
         items: Vec::new(),
     });
     assert!(!attention.finish(&mut state, Some(30)));
+    state.subagents[0].status = crate::chat::ToolStatus::Waiting;
+    assert!(
+        !attention.finish(&mut state, Some(35)),
+        "a subagent waiting on its own background work has not finished"
+    );
     state.subagents[0].status = crate::chat::ToolStatus::Succeeded;
     state.waiting = true;
     assert!(
@@ -2225,7 +2232,7 @@ fn the_provider_exiting_closes_an_agent_waiting_on_its_background_work() {
 }
 
 #[test]
-fn a_waiting_agent_outlives_the_finished_stamp_and_is_counted_as_background_work() {
+fn a_waiting_agent_keeps_its_conversation_at_work_and_is_counted_as_background_work() {
     let mut state = Snapshot::default();
     let mut indices = Default::default();
     apply_event(
@@ -2242,7 +2249,7 @@ fn a_waiting_agent_outlives_the_finished_stamp_and_is_counted_as_background_work
             detail: None,
         },
     );
-    assert_eq!(state.activity(), ActivityState::Idle);
+    assert_eq!(state.activity(), ActivityState::Working);
     assert!(state.subagents[0].status.is_live());
 }
 
@@ -2748,7 +2755,7 @@ fn child_metadata_survives_sparse_updates_and_completion_clears_waiting() {
             background: Some(true),
             model: Some("gpt-child".into()),
             waiting: Some(true),
-            detail: Some("Waiting for your approval".into()),
+            detail: Some("Waiting for your permission".into()),
         },
     );
     assert_eq!(state.activity(), ActivityState::Waiting);

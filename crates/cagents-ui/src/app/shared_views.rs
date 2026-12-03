@@ -1,6 +1,7 @@
 //! A client projection of daemon-owned scope views. Pending local intentions
 //! are layered over snapshots until acknowledged; snapshots never erase them.
 mod discovery;
+mod projection_view_facts;
 pub(super) mod seed_refusal;
 mod settled_publication;
 mod settlement;
@@ -156,9 +157,18 @@ fn projection_resource(kind: &CardKind) -> Option<ProjectionResource> {
 struct CardWorktrees {
     paths: HashMap<CardId, PathBuf>,
     cards: HashMap<PathBuf, HashSet<CardId>>,
+    /// During a warm projection, changes when a path gains its first card or loses its last.
+    occupancy_revision: Option<usize>,
 }
 
 impl CardWorktrees {
+    fn new(track_occupancy: bool) -> Self {
+        Self {
+            occupancy_revision: track_occupancy.then_some(0),
+            ..Self::default()
+        }
+    }
+
     fn holds(&self, path: &Path) -> bool {
         self.cards.contains_key(path)
     }
@@ -168,9 +178,19 @@ impl CardWorktrees {
         self.cards.get(path).into_iter().flatten().copied()
     }
 
-    fn insert(&mut self, card: CardId, path: PathBuf) {
+    fn insert(&mut self, card: CardId, path: &Path) {
+        if self.occupancy_revision.is_some()
+            && self.paths.get(&card).is_some_and(|held| held == path)
+        {
+            return;
+        }
         self.remove(card);
+        let path = path.to_owned();
+        let occupied = self.cards.len();
         self.cards.entry(path.clone()).or_default().insert(card);
+        if let Some(revision) = &mut self.occupancy_revision {
+            *revision += usize::from(self.cards.len() != occupied);
+        }
         self.paths.insert(card, path);
     }
 
@@ -182,6 +202,9 @@ impl CardWorktrees {
             cards.remove(&card);
             if cards.is_empty() {
                 self.cards.remove(&path);
+                if let Some(revision) = &mut self.occupancy_revision {
+                    *revision += 1;
+                }
             }
         }
     }
@@ -491,6 +514,7 @@ pub(super) struct State {
     discovery: discovery::ViewDiscovery,
     /// Where each scope's view is in the model, kept between publications.
     view_index: view_index::ViewIndex,
+    projection_view_facts: projection_view_facts::ProjectionViewFacts,
     settled_publication: Option<settled_publication::Inputs>,
 }
 
@@ -704,6 +728,7 @@ impl State {
             restoration_requests,
             discovery: _,
             view_index: _,
+            projection_view_facts: _,
             settled_publication: _,
         } = self;
         Self {
@@ -1140,8 +1165,12 @@ impl Cagents {
     }
 
     pub(super) fn retain_local_pane(&mut self, id: CardId) {
-        self.shared_views.retained.insert(id);
-        Arc::make_mut(&mut self.durable).local_only_cards.insert(id);
+        if !self.shared_views.retained.contains(&id) {
+            self.shared_views.retained.insert(id);
+        }
+        if !self.durable.local_only_cards.contains(&id) {
+            Arc::make_mut(&mut self.durable).local_only_cards.insert(id);
+        }
     }
 
     pub(super) fn reserve_terminal_creation(&mut self, id: CardId) {
@@ -2639,7 +2668,8 @@ impl Cagents {
         projected: LocalViews,
         projection: ViewProjection<'_>,
         projected_scopes: Vec<Scope>,
-    ) {
+    ) -> bool {
+        let mut phase = WorkspaceProjectionTiming::new(matches!(projection, ViewProjection::All));
         for scope in projected_scopes {
             // Its baseline already lists exactly its panes, none of them yet
             // to be published.
@@ -2653,7 +2683,8 @@ impl Cagents {
             panes.retain(|pane| !self.unpublished_pane(pane.id));
             self.shared_views.baseline.insert(scope, panes);
         }
-        self.publish_projected_view_changes(projected, projection);
+        phase.mark("save_rebase_baselines");
+        self.publish_projected_view_changes(projected, projection)
     }
 
     fn publish_projected_view_changes(
@@ -3711,6 +3742,14 @@ impl Cagents {
         // to startup even if the gate already reported incomplete recovery.
         // Capture before optimistic edits or alias projection add local panes.
         // A selected pass changed only its scopes; the rest were seen before.
+        // Keep the first complete pass for a changed view revision live. A
+        // later complete pass at that revision can warm the canonical rows.
+        let canonical_rows = (matches!(projection, ViewProjection::All)
+            && self
+                .shared_views
+                .projection_view_facts
+                .observe_revision(self.workspace_model.views_revision()))
+        .then(|| self.workspace_model.views.len());
         let mut views = match projection {
             ViewProjection::All | ViewProjection::Structural(_) => {
                 self.workspace_model.views.clone()
@@ -3840,7 +3879,7 @@ impl Cagents {
                 &unindexed
             }
         };
-        let mut local_worktrees = CardWorktrees::default();
+        let mut local_worktrees = CardWorktrees::new(canonical_rows.is_some());
         if !presentation {
             for card in self
                 .durable
@@ -3849,7 +3888,7 @@ impl Cagents {
                 .filter(|card| card.existence.is_open())
             {
                 if let Some(path) = self.unchanneled_card_worktree_indexed(card, roots) {
-                    local_worktrees.insert(card.id, path.to_owned());
+                    local_worktrees.insert(card.id, path);
                 }
             }
         }
@@ -3857,15 +3896,27 @@ impl Cagents {
         // Whether the registry lists a pane, read once for every pane this
         // pass projects rather than by a walk of every view for each.
         let listed = self.registry_listed_panes();
+        // A full overlay leaves existing views in canonical order. A pending
+        // transfer can append a scope, which uses the live checks.
+        let mut facts = canonical_rows.map(|count| {
+            let mut facts = std::mem::take(&mut self.shared_views.projection_view_facts);
+            facts.begin(count, &self.shared_views.initialized, &local_worktrees);
+            facts
+        });
         let mut projected_scopes = Vec::new();
-        for view in views {
+        for (view_index, view) in views.into_iter().enumerate() {
             if selected.is_some_and(|selected| !selected.contains(&view.scope)) {
                 continue;
             }
             if self.shared_views.blocked.contains(&view.scope) {
                 continue;
             }
-            if !self.shared_views.initialized.contains(&view.scope)
+            let initialized = &self.shared_views.initialized;
+            let initialized = match &mut facts {
+                Some(facts) => facts.initialized(view_index, &view.scope, initialized),
+                None => initialized.contains(&view.scope),
+            };
+            if !initialized
                 || self.shared_views.seeding.contains(&view.scope)
                 || self.shared_views.seed_failures.contains_key(&view.scope)
             {
@@ -3873,9 +3924,18 @@ impl Cagents {
             }
             let current = match &view.scope {
                 Scope::Channel(_) => self.local_view_cards(&view.scope),
-                // Most views are historical: no card resolves to them at all.
-                Scope::Worktree { path, .. } if !local_worktrees.holds(path) => Vec::new(),
-                Scope::Worktree { path, .. } => self.worktree_strip_cards(&local_worktrees, path),
+                Scope::Worktree { path, .. } => {
+                    let occupied = match &mut facts {
+                        Some(facts) => facts.occupied(view_index, path, &local_worktrees),
+                        None => local_worktrees.holds(path),
+                    };
+                    // Most views are historical: no card resolves to them.
+                    if occupied {
+                        self.worktree_strip_cards(&local_worktrees, path)
+                    } else {
+                        Vec::new()
+                    }
+                }
             };
             #[cfg(test)]
             self.shared_views
@@ -3903,13 +3963,16 @@ impl Cagents {
                         .card_state(pane.id)
                         .and_then(|card| self.unchanneled_card_worktree_indexed(card, roots))
                     {
-                        local_worktrees.insert(pane.id, path.to_owned());
+                        local_worktrees.insert(pane.id, path);
                     } else {
                         local_worktrees.remove(pane.id);
                     }
                 }
             }
             projected_scopes.push(view.scope);
+        }
+        if let Some(facts) = facts {
+            self.shared_views.projection_view_facts = facts;
         }
         if !presentation {
             phase.mark("shared_project");
@@ -3923,6 +3986,13 @@ impl Cagents {
         // Held reported titles stay held: publishing them on every view
         // acknowledgment would publish each title again as its own echo.
         self.save_projected_workspace(presentation, |app| {
+            let revision =
+                matches!(projection, ViewProjection::All).then(|| app.view_topology_revision());
+            if revision.is_some_and(|revision| app.reconciled_publication_still_holds(revision)) {
+                tracing::debug!(target: "cagents::workspace_pipeline", stage = "publish_reconciled_unchanged",
+                    "Reused a settled reconciled shared-view publication");
+                return;
+            }
             // A complete pass discovers through what the last pass kept and
             // settles the scopes whose panes it left unchanged, rather than
             // copying and comparing every scope's panes again.
@@ -3933,7 +4003,12 @@ impl Cagents {
                 }
                 _ => app.local_views_for(projection),
             };
-            app.publish_reconciled_views(projected, projection, projected_scopes);
+            let settled = app.publish_reconciled_views(projected, projection, projected_scopes);
+            if let Some(revision) = revision {
+                app.shared_views.settled_publication = (settled
+                    && app.can_reuse_reconciled_publication())
+                .then(|| settled_publication::Inputs::capture(app, revision).reconciled());
+            }
         });
         phase.mark(stage("selected_save", "shared_save"));
         tasks.push(self.run_deferred_default_pane());
@@ -4101,6 +4176,9 @@ impl Cagents {
                 continue;
             }
             if move_draft {
+                if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&shared.id) {
+                    runtime.restore_unsent_after_recall();
+                }
                 self.move_unsent_chat(alias, shared.id);
             }
             if let CardKind::Terminal(session) = &shared.kind {
@@ -4533,7 +4611,9 @@ impl Cagents {
                 if projected.scope.as_ref() != Some(path) {
                     projected.to_mut().scope = Some(path.clone());
                 }
-                self.worktree_owners.insert(projected.id, path.clone());
+                if self.worktree_owners.get(&projected.id) != Some(path) {
+                    self.worktree_owners.insert(projected.id, path.clone());
+                }
                 self.remove_shared_channel_member(projected.id);
             }
 
@@ -4582,7 +4662,11 @@ impl Cagents {
             let pane: &Pane = &projected;
             let accepted_default = listed.contains(&pane.id);
             if accepted_default {
-                let automatic = self.shared_views.defaults.remove(&pane.id);
+                let automatic = if self.shared_views.defaults.contains_key(&pane.id) {
+                    self.shared_views.defaults.remove(&pane.id)
+                } else {
+                    None
+                };
                 self.shared_views.default_requests.remove(&pane.id);
                 self.shared_views.sent_creations.remove(&pane.id);
                 let explicit = self.durable.pending_terminal_creations.contains(&pane.id)
@@ -4601,7 +4685,9 @@ impl Cagents {
             // is opened as a project. Shared, it may only attach, so it leaves
             // the saved presentation, which no longer owns it, and hydrates on
             // the attach-only path instead of loading with nothing to start it.
-            self.shared_views.attached.insert(pane.id);
+            if !self.shared_views.attached.contains(&pane.id) {
+                self.shared_views.attached.insert(pane.id);
+            }
             let leaves_saved = matches!(pane.kind, CardKind::Terminal(_))
                 && self.saved_terminals.entries.remove(&pane.id).is_some();
             if self.shared_upgrade_target_changed(pane) {
@@ -4617,17 +4703,22 @@ impl Cagents {
             }
             let keep_live = self.observe_terminal_save(pane);
             if !keep_live {
-                user_titles_changed |=
+                let title_changed =
                     self.chrome_ui.user_titles.get(&pane.id) != pane.user_title.as_ref();
-                match &pane.user_title {
-                    Some(title) => {
-                        // A user's name takes precedence over a reported title,
-                        // which must not be published back with it.
-                        self.reported_title_save.cards.remove(&pane.id);
-                        self.chrome_ui.user_titles.insert(pane.id, title.clone());
-                    }
-                    None => {
-                        self.chrome_ui.user_titles.remove(&pane.id);
+                user_titles_changed |= title_changed;
+                // A user's name takes precedence over a reported title,
+                // which must not be published back with it.
+                if pane.user_title.is_some() {
+                    self.reported_title_save.cards.remove(&pane.id);
+                }
+                if title_changed {
+                    match &pane.user_title {
+                        Some(title) => {
+                            self.chrome_ui.user_titles.insert(pane.id, title.clone());
+                        }
+                        None => {
+                            self.chrome_ui.user_titles.remove(&pane.id);
+                        }
                     }
                 }
             }

@@ -3082,9 +3082,12 @@ impl Snapshot {
     pub fn stopping(&self) -> bool {
         self.busy && self.detail == TURN_STOPPING
     }
-    /// Parent prompt controls use `busy`; card activity includes delegated work.
+    /// Parent prompt controls use `busy`; card activity includes delegated
+    /// work. A subagent waiting on its own background work, such as a test
+    /// run or a server it started, is still at work: it reports back when
+    /// that work ends, so the conversation it serves has not finished.
     pub fn is_working(&self) -> bool {
-        self.busy || self.subagents.iter().any(Subagent::is_running)
+        self.busy || self.subagents.iter().any(Subagent::is_live)
     }
     pub fn activity(&self) -> ActivityState {
         if self.exited {
@@ -3694,9 +3697,10 @@ pub enum ToolStatus {
     /// work that started it, or cut short because its provider stopped.
     Stopped,
     /// A delegated agent that stopped with background work of its own still
-    /// running. It's alive and what it has reported may be interim, but it
-    /// isn't doing anything itself and may never report again, so it neither
-    /// counts as working nor as finished. A later notice settles it, any sign
+    /// running. It's alive and what it has reported may be interim: it
+    /// reports again when that work ends, which, for a server it started,
+    /// may be never. Its conversation reads as working, not finished, though
+    /// nothing is asked of the person. A later notice settles it, any sign
     /// of life returns it to `Running`, and a Stop or the provider exiting
     /// ends it as `Stopped`. Its parent's turn ending doesn't change it.
     Waiting,
@@ -5811,7 +5815,8 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_waiting_on_its_background_work_neither_works_nor_asks_for_the_user() {
+    fn an_agent_waiting_on_its_background_work_keeps_its_conversation_working_without_asking_for_the_user()
+     {
         let mut snapshot = Snapshot::default();
         snapshot.subagents.push(Subagent {
             id: "tool".into(),
@@ -5824,12 +5829,14 @@ mod tests {
             background: true,
             items: Vec::new(),
         });
-        assert!(!snapshot.is_working());
         // Closing the conversation would end it, so an update or a cleanup
         // that waits for idle waits for it too.
         assert!(snapshot.holds_work());
         // `Waiting` means the person is needed, and nothing here needs them.
-        assert_eq!(snapshot.activity(), crate::agent::ActivityState::Idle);
+        // Nor has the conversation finished: the agent reports back when its
+        // work ends, so its row, tab and card read as work under way.
+        assert!(snapshot.is_working());
+        assert_eq!(snapshot.activity(), crate::agent::ActivityState::Working);
         // An interrupt kills it, as recorded from Claude Code, so a person is
         // warned as for running work.
         let capabilities = Capabilities {
@@ -5837,6 +5844,9 @@ mod tests {
             ..Capabilities::default()
         };
         assert!(snapshot.subagents[0].stopped_by_interrupt(&capabilities));
+        // Its work ended and it reported back: the conversation has finished.
+        snapshot.subagents[0].status = ToolStatus::Succeeded;
+        assert_eq!(snapshot.activity(), crate::agent::ActivityState::Idle);
         snapshot.exited = true;
         assert_eq!(snapshot.activity(), crate::agent::ActivityState::Unknown);
     }

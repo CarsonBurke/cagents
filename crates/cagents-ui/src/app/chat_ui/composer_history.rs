@@ -174,6 +174,14 @@ impl Runtime {
         self.refresh_reference_counts();
     }
 
+    /// Restores the draft so incoming content replaces it rather than the
+    /// sent prompt temporarily shown in the editor.
+    pub(in crate::app) fn restore_unsent_after_recall(&mut self) {
+        if let Some(browse) = self.history.browse.take() {
+            self.restore_history_draft(browse.draft);
+        }
+    }
+
     /// Makes the prompt now shown the unsent draft.
     pub(super) fn end_history_walk(&mut self) {
         self.history.browse = None;
@@ -230,9 +238,8 @@ impl Runtime {
             (Some(browse), false) if browse.index + 1 < self.history.entries.len() => {
                 browse.index += 1;
             }
-            (browse @ Some(_), false) => {
-                let draft = browse.take().unwrap().draft;
-                self.restore_history_draft(draft);
+            (Some(_), false) => {
+                self.restore_unsent_after_recall();
                 return;
             }
         }
@@ -275,5 +282,132 @@ impl Runtime {
         self.history
             .draft()
             .map_or(&self.attachments, |draft| &draft.attachments)
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+    use crate::{
+        app::{chat_ui::tests as chat_tests, tests::context_inspector_test_app},
+        model::{ChannelId, ProjectChannel, ProjectId},
+        workspace_model::{
+            ModelChannel, ModelProject,
+            views::{Pane, Scope, View},
+        },
+    };
+
+    #[test]
+    fn an_adopted_draft_replaces_the_recalled_prompt_and_survives_down() {
+        let recalled_attachment = Attachment::file("/fixture/recalled.png");
+        let attachment = Attachment::file("/fixture/adopted.png");
+        for (text, attachments) in [
+            ("Adopted draft", vec![]),
+            ("", vec![attachment.clone()]),
+            ("Adopted draft with attachment", vec![attachment]),
+        ] {
+            let mut app = context_inspector_test_app(false);
+            let card = chat_tests::live_chat(&mut app, Some("fixture-thread"));
+            let mut saved_alias = app.card_state(card).unwrap().clone();
+            let pane = Pane::from_card(&saved_alias, None).unwrap();
+            let alias = CardId::new();
+            saved_alias.id = alias;
+            let CardKind::Chat(alias_source) = &mut saved_alias.kind else {
+                panic!("the retained copy holds the same chat");
+            };
+            alias_source.proof.as_mut().unwrap().host_incarnation = "older-fixture-daemon".into();
+            let alias_source = alias_source.clone();
+            let channel = ChannelId::new();
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.channels.push(ProjectChannel {
+                id: channel,
+                project_id: ProjectId::new(),
+                title: "Fixture".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                shared: true,
+                cards: vec![card, alias],
+                focused: Some(card),
+                checkout: None,
+            });
+            durable.active_channel = Some(channel);
+            durable.cards.push(saved_alias);
+            app.shared_views
+                .initialize(Scope::Channel(channel), vec![pane.clone()]);
+            app.workspace_model.identity = uuid::Uuid::new_v4();
+            app.workspace_model.projects.push(ModelProject {
+                repository: "/fixture/.git".into(),
+                name: "Fixture".into(),
+                kind: Default::default(),
+                ordinal: 1,
+            });
+            app.workspace_model.channels.push(ModelChannel {
+                id: channel,
+                repository: "/fixture/.git".into(),
+                title: "Fixture".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                checkout: None,
+            });
+            app.workspace_model.views = vec![View {
+                revision: 1,
+                panes: vec![pane],
+                ..View::empty(channel)
+            }];
+            if !text.is_empty() {
+                app.chat_ui.drafts.insert(alias, text.into());
+            }
+            if !attachments.is_empty() {
+                app.chat_ui
+                    .draft_attachments
+                    .insert(alias, attachments.clone());
+            }
+            // An older window kept this draft locally when the daemon
+            // reissued its conversation proof. The copy cannot publish a new
+            // pane before this pass compares its source with the canonical one.
+            app.retain_local_pane(alias);
+            app.await_shared_chat_admission(alias, alias_source);
+            assert!(app.is_retained_chat_copy(alias));
+            assert!(app.shared_chat_has_local_work(alias));
+            assert!(!app.chat_alias_busy(alias));
+
+            let runtime = chat_tests::chat_runtime_mut(&mut app, card);
+            let target = runtime.target;
+            runtime.remember_with_attachments(
+                "Previous sent prompt".into(),
+                vec![recalled_attachment.clone()],
+            );
+            runtime.recall(true);
+            assert_eq!(runtime.composer.text(), "Previous sent prompt");
+            assert_eq!(runtime.attachments, [recalled_attachment.clone()]);
+            assert!(!app.shared_chat_has_local_work(card));
+
+            drop(app.reconcile_shared_views());
+            assert!(
+                !app.card_state(alias)
+                    .is_some_and(|state| state.existence.is_open())
+            );
+            let saved = app.persistent_workspace();
+            assert_eq!(
+                saved.chat_drafts.get(&card).map_or("", String::as_str),
+                text,
+            );
+            assert_eq!(
+                saved
+                    .chat_draft_attachments
+                    .get(&card)
+                    .map_or(&[][..], Vec::as_slice),
+                attachments,
+            );
+            let runtime = chat_tests::chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), text);
+            assert_eq!(runtime.attachments, attachments);
+
+            drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+            let runtime = chat_tests::chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), text);
+            assert_eq!(runtime.attachments, attachments);
+            assert!(!runtime.history.is_browsing());
+        }
     }
 }

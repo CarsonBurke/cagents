@@ -403,6 +403,10 @@ pub enum DaemonCommand {
         multiplex: bool,
     },
     /// Start the daemon if it is not already running.
+    #[cfg_attr(
+        target_os = "linux",
+        command(after_help = crate::install_guard::INSTALL_CANDIDATE_DAEMON_HELP)
+    )]
     Start,
     /// Start the daemon when this computer boots, before anyone logs in.
     #[command(

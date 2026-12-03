@@ -75,6 +75,8 @@ use crate::{
 };
 pub(super) use native_cleanup::{NativeClose, close_retained as close_retained_native};
 pub(super) use native_recovery::AdoptionFailures;
+#[cfg(target_os = "linux")]
+pub(in crate::host) use native_recovery::reconcile_reopened_authority;
 pub(super) use native_recovery::restore_orphaned_native;
 pub(super) use native_recovery::restore_orphaned_native_preserving;
 use std::{
@@ -5359,9 +5361,70 @@ pub(super) fn process(
     client: ClientId,
     request: ClientRequest,
 ) -> Result<ServerResponse, ProtocolError> {
+    #[cfg(target_os = "linux")]
+    if let ClientRequest::ChatCommand { chat_id, command }
+    | ClientRequest::ChatDeliver {
+        chat_id, command, ..
+    } = &request
+        && defer_interactive_claim(host, client, *chat_id, command)
+    {
+        return process_inner(host, client, request);
+    }
     super::agent_execution::interactive(host, client, request, |request| {
         process_inner(host, client, request)
     })
+}
+
+#[cfg(target_os = "linux")]
+fn defer_interactive_claim(
+    host: &SharedHost,
+    client: ClientId,
+    chat: TerminalId,
+    command: &crate::chat::Command,
+) -> bool {
+    let (instance, handle, provider) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !input_has_deferred_authority(&state, client, chat) {
+            return false;
+        }
+        let record = &state.chats[&chat];
+        (
+            record.execution_instance,
+            record.handle.clone(),
+            record.session.launch.provider,
+        )
+    };
+    if !super::agent_execution::claims_deferred_interaction(host, &handle, provider, command) {
+        return true;
+    }
+    // The normal path claims before sending. This one records that same
+    // intention against the exact attachment, without queueing the command.
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if !input_has_deferred_authority(&state, client, chat)
+        || state.workspace_deferred_native.get(&chat) != Some(&instance)
+    {
+        return false;
+    }
+    state.workspace_deferred_interaction.insert(chat, instance);
+    true
+}
+
+fn input_has_deferred_authority(state: &HostState, client: ClientId, chat: TerminalId) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        client != super::agent_execution::EXECUTION_CLIENT
+            && !state.agent_clients.contains_key(&client)
+            && state.chats.get(&chat).is_some_and(|record| {
+                state.workspace_deferred_native.get(&chat) == Some(&record.execution_instance)
+                    && record.subscribers.contains_key(&client)
+                    && record.session.proof.as_ref() == Some(state.proof())
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, client, chat);
+        false
+    }
 }
 
 pub(super) fn read_presentation(
@@ -5424,16 +5487,19 @@ fn chat_command(
 ) -> Result<ServerResponse, ProtocolError> {
     let gives_work = command.gives_work();
     let delivery = delivery.filter(|_| gives_work);
-    let (handle, deliveries, registry) = {
+    let (handle, deliveries, registry, reopening) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down {
             return Err(unavailable("Daemon is shutting down"));
         }
         let handle = attached(&state, client, chat_id)?.handle.clone();
         let deliveries = delivery.and_then(|_| state.chat_deliveries.clone());
+        let reopening = input_has_deferred_authority(&state, client, chat_id);
         let registry = delivery.and_then(|_| state.execution_registry.clone());
-        (handle, deliveries, registry)
+        (handle, deliveries, registry, reopening)
     };
+    #[cfg(not(target_os = "linux"))]
+    let _ = reopening;
     if let crate::chat::Command::ReadTextCopy { source, offset } = &command {
         let page = handle.text_copy(source, *offset).map_err(unavailable)?;
         return Ok(ServerResponse::ChatTextCopy { chat_id, page });
@@ -5458,16 +5524,24 @@ fn chat_command(
         let deliveries = deliveries.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
         // Explicit resume can allocate a new chat ID for the same lineage.
         // Look it up outside the host lock, just like the ledger writes.
-        let registry = registry.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
-        let lineage = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session_lineage(chat_id)
-            .map_err(|error| {
-                tracing::error!(%chat_id, %error, "cannot read the message delivery lineage");
-                unavailable(DELIVERY_NOT_SENT)
-            })?
-            .map_or(chat_id, |lineage| lineage.0);
+        let lineage = match registry {
+            Some(registry) => registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .session_lineage(chat_id),
+            // Preserve the delivery key's canonical lineage across reopen.
+            // Falling back to the pane ID would replay previously sent input.
+            #[cfg(target_os = "linux")]
+            None if reopening => super::model::Registry::read_reopening_workspace(|registry| {
+                registry.session_lineage(chat_id)
+            }),
+            None => return Err(unavailable(DELIVERY_NOT_SENT)),
+        }
+        .map_err(|error| {
+            tracing::error!(%chat_id, %error, "cannot read the message delivery lineage");
+            unavailable(DELIVERY_NOT_SENT)
+        })?
+        .map_or(chat_id, |lineage| lineage.0);
         handle.deliver(&deliveries, lineage, command, key, || {
             let work = super::agent_execution::begin_work(host, chat_id, &handle);
             move |accepted| work.finish(accepted)

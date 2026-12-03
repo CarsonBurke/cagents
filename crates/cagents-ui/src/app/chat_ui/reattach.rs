@@ -526,7 +526,7 @@ impl Cagents {
         // replace the daemon.
         if self.update_prepared
             || !runtime.commands.is_idle()
-            || runtime.attachment_chooser_pending.is_some()
+            || runtime.choosing_attachments()
             || runtime.attachment_inserts.count() > 0
         {
             return Readiness::Later;
@@ -1023,7 +1023,7 @@ mod tests {
         assert!(chat_runtime(&app, card).reattaching);
         app.chat_runtime_mut(target)
             .unwrap()
-            .cancel_attachment_insert(ticket.id, None);
+            .cancel_attachment_insert(ticket.id(), None);
         make_attempt(&mut app, card);
     }
 

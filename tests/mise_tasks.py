@@ -26,8 +26,8 @@ LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "browser": {"browser-prot
          "dictate": {"engine"}}
 # The UI lanes select the application and its view packages. The CLI, host
 # and browserless UI lanes also select their shared library tests.
-PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-composer", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-fixture-workspace", "cagents-window-store"},
-            "browser": {"cagents-ui", "cagents-ui-composer", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-fixture-workspace"},
+PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-source-control", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-fixture-workspace", "cagents-window-store"},
+            "browser": {"cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-fixture-workspace"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
 
@@ -128,7 +128,7 @@ class Structure(unittest.TestCase):
                 self.assertLessEqual(features(arguments), features(selection))
 
     def test_lane_and_aggregate_tasks_repeat_one_usage_spec(self):
-        for name in ("check:cli", "check:host", "check:ui", "check:composer", "check:settings", "check:browser", "test:cli", "test:host", "test:ui"):
+        for name in ("check:cli", "check:host", "check:ui", "check:accounts", "check:composer", "check:settings", "check:browser", "test:cli", "test:host", "test:ui"):
             with self.subTest(task=name):
                 self.assertEqual(self.tasks[name].get("usage"), ALL_TARGETS)
         for name in ("check", "test", "ci"):
@@ -312,6 +312,14 @@ class Behavior(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [[*host, "--bin", "cagentsd"]])
 
+    def test_accounts_check_selects_only_the_renderer_free_owner(self):
+        result = self.mise_run("check:accounts", "--", "--lib")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [
+            ["cargo-lane", "clippy", "--locked", "--no-default-features",
+             "--package", "cagents-ui-accounts", "--lib"],
+        ])
+
     def test_the_ui_check_also_lints_the_opt_in_measurements(self):
         ui = ["cargo-lane", "clippy", *load()["vars"]["ui"].split()]
         result = self.mise_run("check:ui")
@@ -322,7 +330,7 @@ class Behavior(unittest.TestCase):
         result = self.mise_run("test:ui", "--", "--lib", "app::chat ui", "--", "--exact")
         self.assertEqual(result.returncode, 0, result.stderr)
         lane = ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-ui",
-                "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--features", "cagents/ui"]
+                "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--features", "cagents/ui"]
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", *lane, "--lib", "app::chat ui", "--", "--exact"],
             # Narrowed, it then lints what its tests' build may have hidden.
@@ -335,7 +343,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("test:host").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-chat-host", "--package", "cagents-terminal-host",
-             "--package", "cagents-git-watch", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
+             "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
         ])
         self.log.unlink()
         # Failing tests are the news; the check waits for them.
@@ -363,7 +371,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("check:editor").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents-ui",
-             "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-fixture-workspace",
+             "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace",
              "--features", "cagents-ui/browser-protocol-fixture",
              "--all-targets"],
             ["cargo-lane", "clippy", "--locked", "--package", "ceditor", "--bin=ceditor"],

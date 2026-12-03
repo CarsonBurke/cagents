@@ -11,7 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/check-lane-isolation"
 # Stand-ins named like the real graphs' marker packages.
-MARKERS = ("libcosmic", "ghostty-vt-sys", "servo", "rusqlite", "cef-dll-sys")
+MARKERS = ("libcosmic", "ghostty-vt-sys", "servo", "rusqlite", "cef-dll-sys", "iced_renderer")
 VARS = {
     "cli": "--no-default-features --package cagents --package cagents-cli",
     "host": "--no-default-features --package cagents --package cagents-host --features cagents/host",
@@ -20,6 +20,7 @@ VARS = {
     "editor": "--package editor",
     "transcript": "--no-default-features --package cagents-ui-transcript",
     "settings": "--no-default-features --package settings",
+    "accounts": "--no-default-features --package cagents-ui-accounts",
     "composer": "--no-default-features --package composer",
     "dictate": "--no-default-features --package dictate",
     "cef": "--no-default-features --package browser-host --features engine",
@@ -78,6 +79,9 @@ class LaneIsolationTests(unittest.TestCase):
         self.package("crates/settings", "settings", dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
         })
+        self.package("crates/accounts", "cagents-ui-accounts", dependencies={
+            "cagents": '{ path = "../..", default-features = false }',
+        })
         self.package("crates/composer", "composer", dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
         })
@@ -92,7 +96,7 @@ class LaneIsolationTests(unittest.TestCase):
         (path / "src/lib.rs").write_text("")
         manifest = ""
         if workspace:
-            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/settings", "crates/composer", "crates/transcript", "crates/browser-host"]\n'
+            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/settings", "crates/accounts", "crates/composer", "crates/transcript", "crates/browser-host"]\n'
                          'resolver = "3"\n\n')
         manifest += f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n'
         if features is not None:
@@ -120,7 +124,7 @@ class LaneIsolationTests(unittest.TestCase):
     def test_lanes_that_resolve_only_their_own_graphs_pass(self):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("10 lanes resolve only their own graphs", result.stdout)
+        self.assertIn(f"{len(VARS)} lanes resolve only their own graphs", result.stdout)
 
     def test_a_ui_lane_that_resolves_ghostty_fails_and_says_through_what(self):
         # A crate split that reunifies the host's graph with the UI's.
@@ -181,7 +185,7 @@ class LaneIsolationTests(unittest.TestCase):
 
     def test_isolated_ui_packages_must_not_test_through_the_application(self):
         # A dev-dependency can pull the application into a narrow test lane.
-        for lane in ("settings", "transcript", "composer"):
+        for lane in ("settings", "transcript", "accounts", "composer"):
             with self.subTest(lane=lane):
                 manifest = self.root / f"crates/{lane}/Cargo.toml"
                 original = manifest.read_text()
@@ -192,6 +196,14 @@ class LaneIsolationTests(unittest.TestCase):
                     self.assertIn(f"the {lane} lane resolves the application (cagents-ui)", result.stderr)
                 finally:
                     manifest.write_text(original)
+
+    def test_accounts_also_reject_a_direct_renderer_dev_dependency(self):
+        manifest = self.root / "crates/accounts/Cargo.toml"
+        manifest.write_text(manifest.read_text() +
+                            '\n[dev-dependencies]\niced_renderer = { path = "../../markers/iced_renderer" }\n')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the accounts lane resolves Iced's renderer (iced_renderer)", result.stderr)
 
     def test_the_composer_must_not_depend_on_transcript_rendering(self):
         manifest = self.root / "crates/composer/Cargo.toml"

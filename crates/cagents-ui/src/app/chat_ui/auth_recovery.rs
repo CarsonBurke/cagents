@@ -59,7 +59,7 @@ impl Runtime {
             && self.commands.is_idle()
             && self.queued.is_none()
             && !self.snapshot.busy
-            && self.attachment_chooser_pending.is_none()
+            && !self.choosing_attachments()
     }
 }
 impl Cagents {

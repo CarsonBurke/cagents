@@ -1998,6 +1998,9 @@ fn process_admitted_request(
                         Operation::AccountsRead | Operation::AccountsRefresh => {
                             device_service::accounts(|| drop(_shared))
                         }
+                        Operation::Repository(request) => {
+                            cagents_source_control::device::execute(request)
+                        }
                         operation => device_service::execute(operation),
                     };
                     reply.map_err(|message| {
@@ -2781,7 +2784,7 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::ReadWorkspaceMetadata { query } => {
-            let metadata = super::workspace::metadata(host, query)?;
+            let metadata = super::workspace::metadata(host, Some(client_id), query)?;
             Ok((
                 ServerResponse::WorkspaceMetadata(metadata),
                 Vec::new(),

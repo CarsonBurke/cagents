@@ -31,6 +31,7 @@ mod child_text_copy;
 #[cfg(any(test, feature = "test-support"))]
 pub mod courier_tests;
 mod delivery;
+mod login_probe;
 use crate::chat::DeliveryKey;
 pub use delivery::Deliveries;
 mod execution;
@@ -983,6 +984,11 @@ impl LocalHandle {
         nonblocking(&reader)?;
         // Optional: without it a stopped command is reported at the next wake.
         let scope_wake = wake.try_clone().ok();
+        let login_probe = captured_scope
+            .as_ref()
+            .ok()
+            .filter(|scope| scope.provider == crate::agent::Provider::Antigravity)
+            .and_then(|scope| login_probe::Probe::new(&spec, scope, &wake).ok());
         let (commands, incoming) = crossbeam_channel::bounded(64);
         let state = Arc::new(Mutex::new(Snapshot {
             session_id,
@@ -1120,6 +1126,7 @@ impl LocalHandle {
                     retained: 0,
                     history_error: None,
                     login_recovery: None,
+                    login_probe,
                     dirty: false,
                     activity: ActivityState::Idle,
                     ready: false,
@@ -1992,11 +1999,8 @@ impl LocalHandle {
         &self,
         kind: crate::notifications::Kind,
     ) -> crate::notifications::Content {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notification_content(kind)
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        super::notification::notification_content(&state, kind)
     }
     /// The items changed since the last call, whole, for a reader that
     /// follows the conversation without presenting it; `again` names items
@@ -3410,6 +3414,7 @@ struct Actor {
     /// Recovery must not erase an unrelated provider/cache error.
     history_error: Option<String>,
     login_recovery: Option<String>,
+    login_probe: Option<login_probe::Probe>,
     dirty: bool,
     activity: ActivityState,
     /// Whether the provider was taking prompts when activity was last published.
@@ -3981,6 +3986,16 @@ impl Actor {
             }
             if self.output.len() > FRAME_LIMIT {
                 return Err("Provider stdout frame exceeds 32 MiB".into());
+            }
+            if !frames_ready
+                && !stdout_eof
+                && closing.is_none()
+                && let Some(event) = self
+                    .login_probe
+                    .as_mut()
+                    .and_then(login_probe::Probe::completed)
+            {
+                self.apply(event);
             }
             // A command or provider frame from the same poll can start a
             // turn or carry the very record the metadata watch discovered.
@@ -4701,6 +4716,21 @@ impl Actor {
             };
             match prepared {
                 Ok(step) => {
+                    if let Some(failure) = login_recovery.as_ref()
+                        && let Some(version) = self.adapter.antigravity_login_version()
+                    {
+                        let result = self
+                            .login_probe
+                            .as_mut()
+                            .ok_or_else(|| {
+                                "The running Antigravity account could not be verified".to_owned()
+                            })
+                            .and_then(|probe| probe.start(failure.clone(), version));
+                        if let Err(error) = result {
+                            let _ = refuse(error);
+                            continue;
+                        }
+                    }
                     if let Some(evidence) = mailbox {
                         self.store
                             .lock()
@@ -4760,7 +4790,7 @@ impl Actor {
                         // The courier delivers the messages after the turn
                         // instead; the conversation has nothing to show.
                         tracing::debug!(%message, "the provider refused a courier steer");
-                    } else if !side_question {
+                    } else if !side_question && login_recovery.is_none() {
                         self.apply(Event::Error {
                             message: message.clone(),
                             fatal: false,
@@ -5357,11 +5387,10 @@ impl Actor {
         }
     }
     fn publish_current_attention(&self, evidence: crate::notifications::Evidence) {
-        let content = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notification_content(evidence.kind);
+        let content = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            super::notification::notification_content(&state, evidence.kind)
+        };
         (self.notify)(Update::AttentionContext {
             evidence,
             content: Some(content),
@@ -5449,6 +5478,11 @@ impl Actor {
             child_changed.then(|| self.store.lock().unwrap_or_else(|p| p.into_inner()));
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         recover_login_error(&mut state.error, &mut self.login_recovery, &event);
+        if self.login_recovery.is_none()
+            && let Some(probe) = self.login_probe.as_mut()
+        {
+            probe.cancel();
+        }
         recover_history_error(&mut state.error, &mut self.history_error, &event);
         let name_changed = match &event {
             Event::OpeningTitle(title) => state.opening_title.as_ref() != Some(title),
@@ -5556,7 +5590,7 @@ impl Actor {
         let activity = state.activity();
         let generation = state.generation;
         let waiting_fingerprint = if activity.waits_on_user() {
-            state.waiting_fingerprint()
+            super::notification::waiting_fingerprint(&state.requests)
         } else {
             None
         };
@@ -5733,7 +5767,11 @@ fn recover_login_error(error: &mut Option<String>, pending: &mut Option<String>,
     match event {
         Event::LoginVerificationFailed { failure, detail } => {
             if pending.as_ref() == Some(failure) && error.as_ref() == Some(failure) {
-                *error = Some(super::sign_in_verification_failure(failure, detail));
+                // Antigravity keeps the original sign-in advice on an
+                // inconclusive check. Codex can describe its specific mismatch.
+                if !detail.is_empty() {
+                    *error = Some(super::sign_in_verification_failure(failure, detail));
+                }
                 *pending = None;
             }
         }

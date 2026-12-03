@@ -210,7 +210,7 @@ impl Diff {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let content = crate::device_service::answer_repository(
+                    let content = cagents_source_control::answer_repository(
                         RepositoryRequest::Diff(request.clone()),
                         &CancellationToken::default(),
                     )

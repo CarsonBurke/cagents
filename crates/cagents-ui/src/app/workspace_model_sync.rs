@@ -15,14 +15,17 @@ use crate::workspace_model::{
     project_order_after,
 };
 
-/// The window's mirror, with a revision distinct from the registry's sequence.
+/// The window's mirror, with a revision for the canonical view inputs.
 /// A delayed receipt can install a newer view at the same registry watermark.
-#[derive(Debug, Default)]
-pub(super) struct WindowModel(crate::revision::Revisioned<WorkspaceModel>);
+#[derive(Debug)]
+pub(super) struct WindowModel {
+    model: WorkspaceModel,
+    views_revision: u64,
+}
 
 impl WindowModel {
-    pub(super) fn revision(&self) -> u64 {
-        crate::revision::Revisioned::revision(&self.0)
+    pub(super) fn views_revision(&self) -> u64 {
+        self.views_revision
     }
 
     fn observes_registry(&self, identity: uuid::Uuid) -> bool {
@@ -31,13 +34,22 @@ impl WindowModel {
 
     #[cfg(test)]
     pub(super) fn into_model(self) -> WorkspaceModel {
-        self.0.into_inner()
+        self.model
+    }
+}
+
+impl Default for WindowModel {
+    fn default() -> Self {
+        WorkspaceModel::default().into()
     }
 }
 
 impl From<WorkspaceModel> for WindowModel {
     fn from(model: WorkspaceModel) -> Self {
-        Self(model.into())
+        Self {
+            model,
+            views_revision: crate::revision::next_revision(),
+        }
     }
 }
 
@@ -45,13 +57,16 @@ impl std::ops::Deref for WindowModel {
     type Target = WorkspaceModel;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.model
     }
 }
 
 impl std::ops::DerefMut for WindowModel {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        // A general mutable borrow can replace any view. The edge installer
+        // narrows this to the canonical rows it actually changed.
+        self.views_revision = crate::revision::next_revision();
+        &mut self.model
     }
 }
 
@@ -1191,7 +1206,25 @@ impl Cagents {
     /// Keep complete view/agent snapshots ordered independently of observed
     /// metadata edges. A title/rank/project edge has no replacement pane data.
     pub(super) fn install_workspace_model_snapshot(&mut self, mut model: WorkspaceModel) -> bool {
+        fn open_panes(model: &WorkspaceModel) -> HashSet<CardId> {
+            model
+                .views
+                .iter()
+                .flat_map(|view| view.panes.iter().map(|pane| pane.id))
+                .collect()
+        }
+
+        fn closed_panes(model: &WorkspaceModel) -> impl Iterator<Item = CardId> + '_ {
+            let open = open_panes(model);
+            model
+                .views
+                .iter()
+                .flat_map(|view| view.retired.iter().copied())
+                .filter(move |id| !open.contains(id))
+        }
+
         let snapshot_sequence = model.sequence;
+        let mut snapshot_closed = None;
         if model.identity != self.workspace_model.identity {
             self.browser_agents.forget_registry();
             self.shared_views.snapshot_sequence = 0;
@@ -1222,6 +1255,10 @@ impl Cagents {
             // scoped read taken ahead of the last processed model edge. Keep
             // each newer row while still installing unrelated changes this
             // complete read recovered during the lost connection.
+            // Only the incoming snapshot can distinguish a transfer's source
+            // tombstone from a closed pane. The newer reads may have removed
+            // the source before the matching destination arrived.
+            snapshot_closed = Some(closed_panes(&model).collect::<Vec<_>>());
             let sequence = model.sequence;
             let (protected_channels, protected_projects) = self.newer_live_ancestors(sequence);
             let newer = |key: &MetadataKey| {
@@ -1362,18 +1399,16 @@ impl Cagents {
                 observations.shrink_to_fit();
             }
         }
-        let open: HashSet<_> = model
-            .views
-            .iter()
-            .flat_map(|view| view.panes.iter().map(|pane| pane.id))
-            .collect();
-        self.shared_views.closed.extend(
-            model
-                .views
-                .iter()
-                .flat_map(|view| view.retired.iter().copied())
-                .filter(|id| !open.contains(id)),
-        );
+        if let Some(closed) = snapshot_closed {
+            if !closed.is_empty() {
+                let open = open_panes(&model);
+                self.shared_views
+                    .closed
+                    .extend(closed.into_iter().filter(|id| !open.contains(id)));
+            }
+        } else {
+            self.shared_views.closed.extend(closed_panes(&model));
+        }
         // Fence what this snapshot fences before anything publishes against
         // it. Only projection lifts a fence, with the aliases it recomputes.
         let display_index = crate::workspace_model::views::ManagedDisplayIndex::new(&model);
@@ -2431,7 +2466,9 @@ impl Cagents {
                 true
             }
         };
-        let model = &mut self.workspace_model;
+        // View changes are installed separately, above. Updating the rows
+        // and sequence below does not invalidate a view publication.
+        let model = &mut self.workspace_model.model;
         let effects = changes.effects;
         let mut closed_projects = Vec::new();
         let mut removed_channels = Vec::new();
@@ -2624,7 +2661,7 @@ impl Cagents {
     /// edge or its own scoped read taken after the complete snapshot.
     fn install_edge_views(&mut self, changes: ViewChanges, current: bool) -> bool {
         let floor = self.shared_views.snapshot_sequence;
-        let views = &mut self.workspace_model.views;
+        let views = &mut self.workspace_model.model.views;
         let mut changed = false;
         for view in changes.views {
             let read = changes.observed.get(&view.scope).copied();
@@ -2718,6 +2755,9 @@ impl Cagents {
             views.retain(|view| view.scope != scope);
             changed |= count != views.len();
             self.shared_views.view_sequences.insert(scope, sequence);
+        }
+        if changed {
+            self.workspace_model.views_revision = crate::revision::next_revision();
         }
         changed
     }

@@ -521,5 +521,5 @@ impl Drop for PathWatcher {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests;

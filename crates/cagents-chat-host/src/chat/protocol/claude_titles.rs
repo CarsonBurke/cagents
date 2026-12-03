@@ -42,22 +42,7 @@ impl ClaudeTitles {
         if !recipe.working_directory.is_absolute() {
             return None;
         }
-        let value = |key: &str| {
-            (!recipe.unset_environment.contains(key))
-                .then(|| recipe.environment.get(key))
-                .flatten()
-                .filter(|value| !value.is_empty())
-        };
-        let config = match value("CLAUDE_CONFIG_DIR") {
-            Some(config) => recipe.working_directory.join(config),
-            None => {
-                let home = std::path::Path::new(value("HOME")?);
-                if !home.is_absolute() {
-                    return None;
-                }
-                home.join(".claude")
-            }
-        };
+        let config = super::claude::config_dir(launch, &recipe.working_directory)?;
         Some(Self {
             config,
             cwd: recipe.working_directory.clone(),
@@ -259,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn configured_titles_use_exact_supported_roots_and_refuse_ambiguous_home() {
+    fn configured_titles_resolve_explicit_and_default_homes_from_launch_directory() {
         let directory = crate::test_fixture::tempdir().unwrap();
         let cwd = directory.path().join("work");
         std::fs::create_dir(&cwd).unwrap();
@@ -319,9 +304,17 @@ mod tests {
             Some("Configured title")
         );
         launch.recipe.environment.remove("CLAUDE_CONFIG_DIR");
-        assert!(
-            ClaudeTitles::new(&launch).is_none(),
-            "relative fallback HOME has no coherent history/title origin"
+        assert_eq!(
+            ClaudeTitles::new(&launch).unwrap().update(id).as_deref(),
+            Some("Home title")
+        );
+        launch
+            .recipe
+            .environment
+            .insert("CLAUDE_CONFIG_DIR".into(), String::new());
+        assert_eq!(
+            ClaudeTitles::new(&launch).unwrap().update(id).as_deref(),
+            Some("Home title")
         );
         launch
             .recipe

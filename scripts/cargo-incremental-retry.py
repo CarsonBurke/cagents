@@ -26,6 +26,13 @@ SHADOW_JOURNAL = "metadata-shadow.jsonl"
 SHADOW_JOURNAL_BYTES = 1024 * 1024
 SHADOW_READ_BYTES = 128 * 1024 * 1024
 SHADOW_DEP_INFO_BYTES = 64 * 1024
+LEASE_PHASES = os.environ.get("CAGENTS_BUILD_LEASE_PHASES")
+lease_timing = None
+if LEASE_PHASES:
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    with contextlib.suppress(ImportError):
+        import cargo_lease_timing as lease_timing
 
 
 def flag(arguments, name):
@@ -151,10 +158,17 @@ def follow_parent(parent):
         os.kill(os.getpid(), signal.SIGTERM)
 
 
+@contextlib.contextmanager
 def compiler(arguments):
     parent = os.getpid()
-    return subprocess.Popen(arguments, stderr=subprocess.PIPE, close_fds=False,
-                            preexec_fn=lambda: follow_parent(parent))
+    started = time.monotonic_ns() if lease_timing is not None else None
+    with subprocess.Popen(arguments, stderr=subprocess.PIPE, close_fds=False,
+                          preexec_fn=lambda: follow_parent(parent)) as rustc:
+        if lease_timing is None:
+            yield rustc
+        else:
+            with lease_timing.compiler_unit(LEASE_PHASES, rustc, arguments, started):
+                yield rustc
 
 
 def metadata_shadow(arguments, target):

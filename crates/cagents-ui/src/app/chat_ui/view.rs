@@ -2,15 +2,35 @@ use super::coordination::Coordinated;
 use super::*;
 
 #[derive(Clone, Copy)]
-enum ViewTransition {
+enum ViewTransition<'a> {
     Idle,
     FirstStart,
     /// A new provider is starting on the conversation of one that stopped.
     Resuming,
+    /// The conversation is moving to another account, named where known.
+    MovingAccount {
+        account: Option<&'a str>,
+        /// The message in the composer that asked for the move, which is
+        /// sent once it is done.
+        send: Option<PendingSend>,
+    },
+    /// Attaching to the conversation again.
+    Connecting,
+    /// The conversation is going back to its terminal.
+    Returning,
+    Closing,
     SessionChange,
 }
 
-impl From<Option<&Phase>> for ViewTransition {
+/// A message waiting for its conversation to move to another account.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingSend {
+    Waiting,
+    /// The person cancelled it; the move may still answer that it went ahead.
+    Cancelling,
+}
+
+impl From<Option<&Phase>> for ViewTransition<'_> {
     fn from(phase: Option<&Phase>) -> Self {
         match phase {
             None => Self::Idle,
@@ -18,12 +38,36 @@ impl From<Option<&Phase>> for ViewTransition {
             Some(Phase::Starting(attempt)) if attempt.intent == chat::Intent::Resume => {
                 Self::Resuming
             }
-            Some(_) => Self::SessionChange,
+            Some(Phase::Starting(attempt)) if attempt.recovery.is_some() => Self::MovingAccount {
+                account: None,
+                send: attempt
+                    .recovery
+                    .as_ref()
+                    .and_then(|recovery| recovery.submit.as_ref())
+                    .map(|send| {
+                        if send.cancelled.is_some() {
+                            PendingSend::Cancelling
+                        } else {
+                            PendingSend::Waiting
+                        }
+                    }),
+            },
+            Some(Phase::Starting(attempt))
+                if matches!(
+                    attempt.intent,
+                    chat::Intent::Start | chat::Intent::RetryStart
+                ) =>
+            {
+                Self::FirstStart
+            }
+            Some(Phase::Starting(_)) => Self::Connecting,
+            Some(Phase::Returning { .. }) => Self::Returning,
+            Some(Phase::Closing { .. }) => Self::Closing,
         }
     }
 }
 
-impl From<bool> for ViewTransition {
+impl From<bool> for ViewTransition<'_> {
     fn from(transitioning: bool) -> Self {
         if transitioning {
             Self::SessionChange
@@ -31,6 +75,56 @@ impl From<bool> for ViewTransition {
             Self::Idle
         }
     }
+}
+
+/// What a pane in the middle of `transition` says it is doing. A message
+/// waiting for its conversation to move to another account can be taken
+/// back until the move is done.
+fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'static, Message> {
+    let text = match transition {
+        ViewTransition::FirstStart => "Starting this conversation…".into(),
+        ViewTransition::MovingAccount {
+            send: Some(PendingSend::Cancelling),
+            ..
+        } => "Cancelling…".into(),
+        ViewTransition::MovingAccount { account, send } => format!(
+            "Moving this conversation to {}{}…",
+            account.unwrap_or("another account"),
+            if send.is_some() {
+                " before sending your message"
+            } else {
+                ""
+            },
+        ),
+        ViewTransition::Connecting => "Connecting to this conversation…".into(),
+        ViewTransition::Returning => "Returning this conversation to its terminal…".into(),
+        ViewTransition::Closing => "Closing this conversation…".into(),
+        _ => "Updating this conversation…".into(),
+    };
+    let ViewTransition::MovingAccount {
+        send: Some(send), ..
+    } = transition
+    else {
+        return body(text);
+    };
+    let mut row = widget::row::with_capacity(3)
+        .push(crate::ui_controls::activity_spinner(
+            f32::from(design::ROW_ICON_SIZE),
+            design::accent_color,
+        ))
+        .push(
+            design::body(text)
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill),
+        );
+    // Once cancelled, the move's answer is all that is left to wait for.
+    if send == PendingSend::Waiting {
+        row = row.push(
+            crate::ui_controls::button::secondary("Cancel")
+                .on_press(action(Action::CancelAutomaticSend(card))),
+        );
+    }
+    row.spacing(step::GAP_S).align_y(Alignment::Center).into()
 }
 
 /// Bind a link to the surface that rendered it, before another pane, project,
@@ -1550,6 +1644,15 @@ pub(super) enum Unseen {
     After(f32),
 }
 
+/// How many items stand for the history after the loaded window. A window
+/// can end inside a message too long for one window, the conversation's
+/// newest included, and the rest of that message is still to load: it
+/// stands for one item, so the space for later history, which reaching
+/// loads it, is there whenever any is.
+pub(super) fn later_history(snapshot: &chat::Snapshot) -> u64 {
+    snapshot.history.after.max(u64::from(snapshot.has_later))
+}
+
 impl Scroll {
     pub(super) fn new(from_top: f32, content: f32, window: f32) -> Self {
         Self {
@@ -1652,9 +1755,13 @@ impl Scroll {
     }
 
     /// Whether the next newer page should be fetched now, the mirror of
-    /// [`Self::prefetch_earlier`].
+    /// [`Self::prefetch_earlier`]. A reader whose viewport has passed the
+    /// loaded window's end into the space for what follows it asks too:
+    /// they are reading on, as at the end of a window that ends inside a
+    /// message too long for one, where that space stands for the rest of it.
     pub(super) fn prefetch_later(self) -> bool {
         (self.unloaded.after <= 0.0 && self.at_bottom())
+            || (self.unloaded.after > 0.0 && self.short_of_loaded_end() <= 0.0)
             || self.kept.is_some_and(|kept| {
                 self.short_of_loaded_end() <= self.prefetch_reach()
                     && self.from_top >= kept.newer_start
@@ -1971,6 +2078,25 @@ fn model_hits<'a>(models: &'a [chat::Model], query: &str) -> Vec<&'a chat::Model
 }
 
 impl Cagents {
+    /// What `card`'s pane says it is in the middle of, naming the account
+    /// a conversation is moving to.
+    fn chat_view_transition(&self, card: CardId) -> ViewTransition<'_> {
+        let phase = self.chat_ui.phases.get(&card);
+        match ViewTransition::from(phase) {
+            ViewTransition::MovingAccount { send, .. } => ViewTransition::MovingAccount {
+                account: match phase {
+                    Some(Phase::Starting(attempt)) => self.chat_account_name(
+                        attempt.session.launch.provider,
+                        &attempt.session.launch.recipe,
+                    ),
+                    _ => None,
+                },
+                send,
+            },
+            transition => transition,
+        }
+    }
+
     /// The branch the conversation works on; its channel and project are
     /// already named in the tabs and sidebar.
     fn chat_place(&self, directory: &Path) -> Place {
@@ -2034,7 +2160,7 @@ impl Cagents {
                 };
                 let view = runtime.view_with_resets(
                     self.chat_auth_recovery(runtime),
-                    self.chat_ui.phases.get(&card),
+                    self.chat_view_transition(card),
                     self.settings.chat_enter_sends,
                     self.settings.context_usage_display,
                     &self.settings.keyboard_shortcuts,
@@ -2327,7 +2453,9 @@ pub(super) fn agent_mark(
         return (None, Some(unloaded.into()));
     }
     let mark = match agent.status {
-        chat::ToolStatus::Running if agent.waiting => Mark::Attention,
+        chat::ToolStatus::Running if agent.waiting => {
+            Mark::Waiting(crate::sidebar::AttentionState::Waiting)
+        }
         chat::ToolStatus::Running => Mark::Working,
         chat::ToolStatus::Waiting => {
             return (
@@ -2484,7 +2612,7 @@ impl Runtime {
     /// from when it is opened.
     pub(super) fn unloaded_history(&self) -> Unloaded {
         let history = self.snapshot.history;
-        let (before, after) = (history.earlier(), history.after);
+        let (before, after) = (history.earlier(), later_history(&self.snapshot));
         if before == 0 && after == 0 {
             return Unloaded::default();
         }
@@ -2512,15 +2640,17 @@ impl Runtime {
         if scroll.unloaded.before > 0.0 && history.earlier() > 0 && scroll.at_top() {
             return Some(Sought::Start);
         }
-        if scroll.unloaded.after > 0.0 && history.after > 0 && scroll.at_bottom() {
+        let after = later_history(&self.snapshot);
+        if scroll.unloaded.after > 0.0 && after > 0 && scroll.at_bottom() {
             return Some(Sought::Latest);
         }
         let unseen = scroll.unseen()?;
+        let window_items = self.window_items().count();
         let (first, count, fraction) = match unseen {
             Unseen::Before(fraction) => (0, history.earlier(), fraction),
             Unseen::After(fraction) => (
-                unfetched + history.before + self.window_items().count() as u64,
-                history.after,
+                unfetched + history.before + window_items as u64,
+                after,
                 fraction,
             ),
         };
@@ -2533,6 +2663,11 @@ impl Runtime {
         let Some(index) = (first + offset).checked_sub(unfetched) else {
             return Some(Sought::Unfetched);
         };
+        // Past the newest cached item is the rest of the newest message,
+        // which the window ends inside of, and which the newest window shows.
+        if index >= history.total(window_items) {
+            return Some(Sought::Latest);
+        }
         let within = (position - offset as f64) as f32 * self.history_estimate.get().per_item();
         Some(Sought::Cached {
             index,
@@ -2855,7 +2990,7 @@ impl Runtime {
                 .commands
                 .outgoing()
                 .any(|outgoing| outgoing.in_transcript())
-            || self.attachment_chooser_pending.is_some()
+            || self.choosing_attachments()
             || self.disconnected
             || self.provider_stopped()
         {
@@ -3729,7 +3864,7 @@ impl Runtime {
     fn view<'a>(
         &'a self,
         recovery: Option<auth_recovery::Recovery>,
-        transition: impl Into<ViewTransition>,
+        transition: impl Into<ViewTransition<'a>>,
         enter_sends: bool,
         shortcuts: &crate::settings::KeyboardShortcuts,
         content_width: f32,
@@ -3765,7 +3900,7 @@ impl Runtime {
     fn view_with_resets<'a>(
         &'a self,
         recovery: Option<auth_recovery::Recovery>,
-        transition: impl Into<ViewTransition>,
+        transition: impl Into<ViewTransition<'a>>,
         enter_sends: bool,
         context_display: crate::settings::AccountUsageDisplay,
         shortcuts: &crate::settings::KeyboardShortcuts,
@@ -4048,9 +4183,8 @@ impl Runtime {
                     move || super::unloaded::space(height),
                 );
             } else if snapshot.has_earlier {
-                transcript.push(paging_view(
+                transcript.push(earlier_history_view(
                     target,
-                    Page::Earlier,
                     self.paging() == Some(Page::Earlier),
                     self.disconnected || self.paging().is_some(),
                 ));
@@ -4141,13 +4275,6 @@ impl Runtime {
                     0.0,
                     move || super::unloaded::space(height),
                 );
-            } else if snapshot.has_later {
-                transcript.push(paging_view(
-                    target,
-                    Page::Newer,
-                    self.paging() == Some(Page::Newer),
-                    self.disconnected || self.paging().is_some(),
-                ));
             }
             if let Some(queued) = &self.queued {
                 transcript.push(self.queued_view(queued));
@@ -4499,10 +4626,7 @@ impl Runtime {
         // A resume says so on its own control, beside what it is resuming.
         if transitioning && self.queued.is_none() && !matches!(transition, ViewTransition::Resuming)
         {
-            content.push(body(match transition {
-                ViewTransition::FirstStart => "Starting this conversation… Editing and session controls are disabled. You can still read and copy the conversation.",
-                _ => "Switching or closing this session… Editing and session controls are disabled. You can still read and copy the conversation.",
-            }));
+            content.push(transition_status(transition, target.card));
         }
         if let Some(refusal) = self.close_refusal_view() {
             content.push(refusal);
@@ -4512,7 +4636,7 @@ impl Runtime {
         } else if self.view_refused.is_some() {
             let enabled = !transitioning
                 && self.commands.is_idle()
-                && self.attachment_chooser_pending.is_none()
+                && !self.choosing_attachments()
                 && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty());
             content.push(
                 crate::ui_controls::button::primary("Retry")
@@ -4522,7 +4646,7 @@ impl Runtime {
         } else if self.capacity_refused() {
             let enabled = !transitioning
                 && self.commands.is_idle()
-                && self.attachment_chooser_pending.is_none()
+                && !self.choosing_attachments()
                 && (!self.is_draft()
                     || !self.composer.text().trim().is_empty()
                     || !self.attachments.is_empty());
@@ -4843,15 +4967,39 @@ impl Runtime {
             .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
                 composer_editor_style,
             )));
-        let editor: Element<'_, Message> = if read_only {
+        let editor: Element<'_, Message> = if read_only && self.composer.is_empty() {
+            // An empty box that takes no typing has nothing to select or
+            // copy, so it takes no focus either: a caret there would invite
+            // typing that goes nowhere (#3478).
+            editor.read_only().into()
+        } else if read_only {
             // While the conversation changes hands the draft stays in place
             // and can still be scrolled, selected and copied, but not edited.
             // It is the same editor rather than a text copy of the draft,
             // which would shape all of a long draft at once on the UI thread
             // (#2973).
+            // Escape takes back a message waiting for its conversation to
+            // move to another account, as the Cancel beside that wait does.
+            let cancels_send = matches!(
+                transition,
+                ViewTransition::MovingAccount {
+                    send: Some(PendingSend::Waiting),
+                    ..
+                }
+            );
             editor
                 .read_only()
                 .on_action(move |event| action(Action::ReadComposer(target, event)))
+                .key_binding(move |press| {
+                    if cancels_send
+                        && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::CancelAutomaticSend(target.card),
+                        )));
+                    }
+                    text_editor::Binding::from_key_press(press)
+                })
                 .into()
         } else {
             // Up first asks the native editor to resolve its rendered rows.
@@ -5903,7 +6051,11 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                "Attach files or images…".into(),
+                                if crate::device::is_remote() {
+                                    "Attach images…".into()
+                                } else {
+                                    "Attach files or images…".into()
+                                },
                                 "Add to this draft".into(),
                                 None,
                             ),
@@ -8906,6 +9058,8 @@ impl Runtime {
         TEXT_VIEWS.with(|built| built.set(built.get() + 1));
         let target = self.target;
         if slot == turn::Slot::Commentary {
+            // Notes written between steps recede, so the answer the turn
+            // ends with is what stands out.
             return widget::container(message_actions(
                 prose::view(cached, settings, self.target, self.find.as_deref()),
                 self.message_copy(item),
@@ -8914,6 +9068,12 @@ impl Runtime {
             ))
             .max_width(design::READABLE_MEASURE)
             .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(|theme| {
+                widget::container::Style {
+                    text_color: Some(design::narration_color(theme)),
+                    ..Default::default()
+                }
+            }))
             .into();
         }
         if slot == turn::Slot::Thinking {
@@ -9108,18 +9268,13 @@ fn generic_permission_mode_label(mode: &str) -> &str {
     }
 }
 
-/// What sits at the end of the loaded window while the conversation
-/// carries on past it.
+/// What sits at the start of the loaded window while the provider still
+/// holds earlier history and cannot say how much.
 ///
-/// Gestures toward this edge request a page. Its control also gives fitting
+/// Gestures toward this edge request a page. The control also gives fitting
 /// transcripts and failed requests an explicit way to navigate. The loading
 /// state stays at the edge where the requested rows will appear.
-fn paging_view(
-    target: Target,
-    page: Page,
-    loading: bool,
-    blocked: bool,
-) -> Element<'static, Message> {
+fn earlier_history_view(target: Target, loading: bool, blocked: bool) -> Element<'static, Message> {
     let row = vec![
         widget::container(if loading {
             crate::ui_controls::activity_spinner(
@@ -9131,13 +9286,9 @@ fn paging_view(
         })
         .center(Length::Fixed(f32::from(design::COMPACT_ICON_SIZE)))
         .into(),
-        design::caption(match page {
-            Page::Earlier => "Load earlier history",
-            Page::Newer => "Load newer history",
-            Page::Latest => "Loading recent history…",
-        })
-        .class(cosmic::theme::Text::Custom(design::muted_text))
-        .into(),
+        design::caption("Load earlier history")
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .into(),
     ];
     widget::container(
         widget::button::custom(
@@ -9146,13 +9297,7 @@ fn paging_view(
                 .align_y(Alignment::Center),
         )
         .class(crate::ui_controls::control_style(false, None))
-        .on_press_maybe((!blocked).then(|| {
-            action(match page {
-                Page::Earlier => Action::Command(target, Command::LoadEarlier),
-                Page::Newer => Action::Command(target, Command::LoadLater),
-                Page::Latest => Action::Latest(target),
-            })
-        })),
+        .on_press_maybe((!blocked).then(|| action(Action::Command(target, Command::LoadEarlier)))),
     )
     .center_x(Length::Fill)
     .padding(step::GAP_S)

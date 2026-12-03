@@ -1276,9 +1276,21 @@ fn a_closing_chat_keeps_its_draft_in_the_read_only_composer() {
         target,
         text_editor::Action::Edit(text_editor::Edit::Delete),
     )));
-    let composer = &chat_runtime(&app, card).composer;
-    assert_eq!(composer.text(), draft);
-    assert_eq!(composer.selection().as_deref(), Some(draft.as_str()));
+    let composer_text = &chat_runtime(&app, card).composer;
+    assert_eq!(composer_text.text(), draft);
+    assert_eq!(composer_text.selection().as_deref(), Some(draft.as_str()));
+
+    // An empty one has nothing to select or copy, so it takes no focus and
+    // shows no caret that would invite typing (#3478).
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::new());
+    let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
+    assert!(
+        composer(&tree).iter().all(|&(_, disabled)| disabled),
+        "{:?}",
+        composer(&tree)
+    );
 }
 
 fn startup(state: &str) -> Result<crate::terminal::ipc::StartupState, String> {
@@ -1351,14 +1363,42 @@ fn a_conversation_refused_by_the_update_restore_says_which_and_reopens_after_it(
             assert!(app.chat_retry_blocked(card), "{case}");
             assert!(!app.chat_offers_fresh_conversation(card), "{case}");
             let labels = pane_labels(&mut app, card);
-            assert!(
-                labels.iter().any(|l| l == UPDATE_HEADLINE),
-                "{case}: {labels:?}"
-            );
-            assert!(
-                labels.iter().any(|l| l == wait.guidance(false)),
-                "{case}: {labels:?}"
-            );
+            if wait == UpdateWait::Restoring {
+                // A restore under way is no failure, and says so once: the
+                // line above the box, which says why it takes no message.
+                assert!(
+                    labels.iter().any(|l| l == update_recovery::RESTORING_TITLE),
+                    "{case}: {labels:?}"
+                );
+                assert!(
+                    !labels.iter().any(|l| l == UPDATE_HEADLINE),
+                    "{case}: {labels:?}"
+                );
+                assert!(
+                    !labels.iter().any(|l| l.contains("still reopening")),
+                    "{case}: {labels:?}"
+                );
+                // Its status says the same, not that it lost its connection.
+                if runtime {
+                    assert_eq!(
+                        chat_runtime(&app, card).conversation_status(false),
+                        (
+                            Some(Icon::AgentWorking),
+                            update_recovery::RESTORING_TITLE.to_owned()
+                        ),
+                        "{case}"
+                    );
+                }
+            } else {
+                assert!(
+                    labels.iter().any(|l| l == UPDATE_HEADLINE),
+                    "{case}: {labels:?}"
+                );
+                assert!(
+                    labels.iter().any(|l| l == wait.guidance(false)),
+                    "{case}: {labels:?}"
+                );
+            }
             let buttons = buttons(&app, card);
             assert!(
                 buttons.iter().all(|(label, _)| !label.starts_with("Retry")
@@ -1457,10 +1497,12 @@ fn a_first_message_refused_by_the_update_restore_waits_for_it() {
     ] {
         drop(app.update_recovery_answered(startup(state)));
         let labels = pane_labels(&mut app, card);
-        assert!(
-            labels.iter().any(|l| l == UPDATE_DRAFT_HEADLINE),
-            "{state}: {labels:?}"
-        );
+        let headline = if wait == UpdateWait::Restoring {
+            update_recovery::RESTORING_TITLE
+        } else {
+            UPDATE_DRAFT_HEADLINE
+        };
+        assert!(labels.iter().any(|l| l == headline), "{state}: {labels:?}");
         assert!(
             labels.iter().any(|l| l == wait.guidance(true)),
             "{state}: {labels:?}"

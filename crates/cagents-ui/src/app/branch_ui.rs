@@ -188,7 +188,7 @@ impl Cagents {
             let worktree = identity.key.canonical_path.clone();
             let base_ref = identity.base_ref.clone();
             let result = tokio::task::spawn_blocking(move || {
-                crate::device_service::answer_repository(
+                cagents_source_control::answer_repository(
                     RepositoryRequest::BranchComparison { worktree, base_ref },
                     &cancellation,
                 )?

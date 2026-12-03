@@ -15,9 +15,11 @@ use cagents::*;
 pub mod chat {
     pub use cagents::chat::*;
 
+    mod activity;
     pub(crate) mod claude_metadata;
     mod json_size;
     pub mod native_holder;
+    pub mod notification;
     pub mod protocol;
     pub mod runtime;
 }

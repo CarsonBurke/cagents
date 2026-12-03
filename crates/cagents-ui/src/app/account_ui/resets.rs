@@ -69,7 +69,7 @@ struct Attempt {
     key: String,
     total_count: u64,
     identity: Option<Identity>,
-    usage_generation: Option<u64>,
+    usage_generation: Option<cagents_ui_accounts::probe::InventoryRevision>,
 }
 
 impl Attempt {
@@ -938,14 +938,15 @@ impl Cagents {
         name: impl FnOnce() -> String,
         conflict_free: impl FnOnce() -> bool,
     ) -> Option<Controls> {
-        let snapshot = state.snapshot.as_ref()?;
+        let snapshot = state.usage().snapshot.as_ref()?;
         let checking = state.queued == Some(Trigger::Limit)
-            || state
-                .pending_probe
-                .as_ref()
-                .is_some_and(|ticket| ticket.limit_identity.is_some());
+            || state.probe.pending_trigger() == Some(Trigger::Limit);
         let mut reset_state = state.reset.clone();
-        reset_state.reconcile(snapshot, state.identity.as_ref(), self.account_ui.now_ms);
+        reset_state.reconcile(
+            snapshot,
+            state.usage().identity.as_ref(),
+            self.account_ui.now_ms,
+        );
         if snapshot
             .resets
             .iter()
@@ -959,7 +960,7 @@ impl Cagents {
         {
             return None;
         }
-        let recoverable = state.present
+        let recoverable = state.usage().present
             && !state.reset.in_flight()
             && conflict_free()
             && !self.account_sign_in_running(&state.account);
@@ -969,7 +970,7 @@ impl Cagents {
             addresses: self.account_ui.address_display,
             snapshot: snapshot.clone(),
             state: reset_state,
-            identity: state.identity.clone(),
+            identity: state.usage().identity.clone(),
             checking,
             limit_context: false,
             surface: "accounts".into(),
@@ -977,7 +978,7 @@ impl Cagents {
             recovery_enabled: recoverable,
             enabled: recoverable
                 && !checking
-                && state.failure.is_none()
+                && state.usage().failure.is_none()
                 && !is_stale(snapshot, self.account_ui.now_ms),
         })
     }
@@ -1005,11 +1006,9 @@ impl Cagents {
         let now = now_ms();
         self.account_ui.now_ms = now;
         if let Some(state) = self.account_ui.account_mut(&id)
-            && let Some(snapshot) = &state.snapshot
+            && let Some(snapshot) = state.probe.snapshot()
         {
-            state
-                .reset
-                .reconcile(snapshot, state.identity.as_ref(), now);
+            state.reset.reconcile(snapshot, state.probe.identity(), now);
         }
         let reset = self.account_ui.account(&id).and_then(|state| {
             let controls = self.usage_reset_controls(state)?;
@@ -1024,13 +1023,13 @@ impl Cagents {
                 &state.reset,
                 reset,
                 now,
-                state.identity.as_ref(),
+                state.usage().identity.as_ref(),
             )
             .then(|| {
                 (
                     reset.clone(),
                     scope_count(&controls.snapshot, reset, controls.now),
-                    state.identity.clone(),
+                    state.usage().identity.clone(),
                 )
             })
         });
@@ -1043,8 +1042,9 @@ impl Cagents {
                 // Native buttons participate in Tab traversal; arrow movement
                 // stays within the scope list and Enter only selects a scope.
                 let several = choose_scope
-                    && state.snapshot.as_ref().is_some_and(|snapshot| {
-                        scope_choices(snapshot, &state.reset, now, state.identity.as_ref()).len()
+                    && state.usage().snapshot.as_ref().is_some_and(|snapshot| {
+                        scope_choices(snapshot, &state.reset, now, state.usage().identity.as_ref())
+                            .len()
                             > 1
                     });
                 // A choice of scope comes first, so the person decides what
@@ -1111,16 +1111,15 @@ impl Cagents {
             }
         }
         let state = self.account_ui.account_mut(&id).expect("account checked");
-        let Some(mut attempt) = state.reset.submit(&reset, count, state.identity.as_ref()) else {
+        let Some(mut attempt) = state.reset.submit(&reset, count, state.probe.identity()) else {
             return Task::none();
         };
         attempt.incidents = incidents;
-        attempt.usage_generation = Some(state.usage_generation);
+        attempt.usage_generation = Some(state.probe.inventory_revision());
         state.reset.pending = Some(attempt.clone());
         let owner = state.owner;
         // A pre-consume probe must not overwrite the refreshed result.
-        state.pending_probe = None;
-        state.schedule.abandon();
+        state.probe.abandon();
         submit_attempt(id, owner, attempt)
     }
 
@@ -1134,13 +1133,12 @@ impl Cagents {
             return Task::none();
         }
         let state = self.account_ui.account_mut(&id).expect("account checked");
-        let Some(mut attempt) = state.reset.recover(&key, state.identity.as_ref()) else {
+        let Some(mut attempt) = state.reset.recover(&key, state.probe.identity()) else {
             return Task::none();
         };
-        attempt.usage_generation = Some(state.usage_generation);
+        attempt.usage_generation = Some(state.probe.inventory_revision());
         state.reset.pending = Some(attempt.clone());
-        state.pending_probe = None;
-        state.schedule.abandon();
+        state.probe.abandon();
         submit_attempt(id, state.owner, attempt)
     }
 
@@ -1183,24 +1181,24 @@ impl Cagents {
             return Task::none();
         }
         if submitted.as_ref().is_some_and(|attempt| {
-            state.identity != attempt.identity && !attempt.belongs_to(state.identity.as_ref())
+            state.usage().identity != attempt.identity
+                && !attempt.belongs_to(state.usage().identity.as_ref())
         }) {
             // The original request can settle without replacing the current
             // login's usage with a reading verified for the previous one.
             let provider = state.account.provider;
             return self.probe_queued(provider);
         }
-        if let Some(mut snapshot) = snapshot {
+        if let Some(snapshot) = snapshot {
             let now = now_ms();
-            let same_generation = state.usage_generation;
+            let same_generation = state.probe.inventory_revision();
             let compatible_attempt = submitted.as_ref().filter(|attempt| {
                 attempt.usage_generation == Some(same_generation)
-                    && attempt.belongs_to(state.identity.as_ref())
+                    && attempt.belongs_to(state.usage().identity.as_ref())
             });
             let retain_window = |window: &UsageWindow| {
                 compatible_attempt.is_some_and(|attempt| !attempt.reset.clears(window))
             };
-            let mut merged_inventory = false;
             if status == ConsumeStatus::Reset
                 && let Some(attempt) = &submitted
             {
@@ -1218,30 +1216,7 @@ impl Cagents {
                     },
                 );
             }
-            state.schedule.observe(snapshot.observed_at);
-            let inventory_current = state.inventory_observed_at.is_none_or(|known| {
-                snapshot.observed_at >= known || known > now.saturating_add(schedule::CLOCK_SLACK)
-            });
-            if inventory_current {
-                state.inventory_observed_at = Some(snapshot.observed_at);
-                if let Some(current) = state.snapshot.as_mut()
-                    && current.observed_at > snapshot.observed_at
-                {
-                    merge_complete_inventory(current, &snapshot, now, retain_window);
-                    merged_inventory = true;
-                }
-            }
-            match state.snapshot.as_ref() {
-                Some(current) if current.observed_at > snapshot.observed_at => {}
-                current => {
-                    if inventory_current && let Some(current) = current {
-                        merged_inventory =
-                            snapshot.retain_newer_scoped_reset_usage(current, now, retain_window);
-                    }
-                    state.snapshot = Some(snapshot);
-                }
-            }
-            state.failure = None;
+            let merged_inventory = state.probe.reset_observed(snapshot, now, retain_window);
             let provider = state.account.provider;
             self.account_ui.now_ms = now;
             let publish = if merged_inventory {
@@ -1251,7 +1226,7 @@ impl Cagents {
             };
             Task::batch([publish, self.probe_queued(provider)])
         } else {
-            state.schedule.invalidate();
+            state.probe.refresh_after_reset();
             self.update_account_ui(Action::Refresh(id))
         }
     }
@@ -1420,8 +1395,8 @@ pub(in crate::app) mod tests {
         // one is contradicted compares against.
         app.account_ui.add_managed_fixture(Provider::Claude, 108);
         let account = app.account_ui.account_mut(&id).unwrap();
-        account.present = true;
-        account.snapshot = Some(snapshot);
+        account.usage_for_test().present = true;
+        account.usage_for_test().snapshot = Some(snapshot);
         let recipe = LaunchRecipe {
             unset_environment: Default::default(),
             program: "claude".into(),
@@ -1463,8 +1438,8 @@ pub(in crate::app) mod tests {
         snapshot.resets = vec![session.clone()];
         let id = Account::system(Provider::Claude).id();
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.present = true;
-        state.snapshot = Some(snapshot);
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot = Some(snapshot);
         app.account_ui.installed.insert(Provider::Claude, true);
         Message::AccountUi(Action::ResetStart(id, session.id, "accounts".into(), false))
     }
@@ -1579,9 +1554,9 @@ pub(in crate::app) mod tests {
             snapshot.windows = vec![window(account::WindowKind::Session, "codex:primary", 1.0)];
             snapshot.resets = vec![grant.clone()];
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.present = true;
-            state.identity = Some(identity.clone());
-            state.snapshot = Some(snapshot.clone());
+            state.usage_for_test().present = true;
+            state.usage_for_test().identity = Some(identity.clone());
+            state.usage_for_test().snapshot = Some(snapshot.clone());
 
             drop(app.update(Message::AccountUi(Action::ResetStart(
                 id.clone(),
@@ -1622,26 +1597,26 @@ pub(in crate::app) mod tests {
                     .contains_key(&key)
             );
 
-            let (owner, ticket) =
-                app.account_ui
-                    .begin_probe_for_test(&id, Trigger::Focus, now_ms());
+            let ticket = app
+                .account_ui
+                .begin_probe_for_test(&id, Trigger::Focus, now_ms());
             let refreshed = Identity {
                 plan: Some("pro".into()),
                 ..identity.clone()
             };
             snapshot.observed_at = now_ms();
-            drop(app.update(Message::AccountUi(Action::Probed {
-                id: id.clone(),
-                owner,
-                ticket,
-                outcome: Outcome::Answered {
-                    identity: Some(refreshed.clone()),
-                    snapshot: Box::new(snapshot),
-                    catalog: None,
-                },
-            })));
+            drop(
+                app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                    Outcome::Answered {
+                        identity: Some(refreshed.clone()),
+                        snapshot: Box::new(snapshot),
+                        catalog: None,
+                    },
+                    false,
+                )))),
+            );
             let state = app.account_ui.account(&id).unwrap();
-            assert_eq!(state.identity.as_ref(), Some(&refreshed));
+            assert_eq!(state.usage().identity.as_ref(), Some(&refreshed));
             let controls = app.usage_reset_controls(state).unwrap();
             assert!(controls.recovery_enabled);
             assert!(
@@ -1741,9 +1716,9 @@ pub(in crate::app) mod tests {
         snapshot.windows = vec![window(account::WindowKind::Session, "codex:primary", 1.0)];
         snapshot.resets = vec![grant.clone(), in_flight.clone()];
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.present = true;
-        state.identity = Some(original.clone());
-        state.snapshot = Some(snapshot.clone());
+        state.usage_for_test().present = true;
+        state.usage_for_test().identity = Some(original.clone());
+        state.usage_for_test().snapshot = Some(snapshot.clone());
         state
             .reset
             .prepare(grant.clone(), 2, Some(original.clone()), "accounts".into());
@@ -1789,22 +1764,22 @@ pub(in crate::app) mod tests {
         );
 
         // The same login signs back in, now on another plan.
-        let (owner, ticket) = app
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Focus, now_ms());
-        drop(app.update(Message::AccountUi(Action::Probed {
-            id: id.clone(),
-            owner,
-            ticket,
-            outcome: Outcome::Answered {
-                identity: Some(Identity {
-                    plan: Some("pro".into()),
-                    ..original.clone()
-                }),
-                snapshot: Box::new(snapshot),
-                catalog: None,
-            },
-        })));
+        drop(
+            app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                Outcome::Answered {
+                    identity: Some(Identity {
+                        plan: Some("pro".into()),
+                        ..original.clone()
+                    }),
+                    snapshot: Box::new(snapshot),
+                    catalog: None,
+                },
+                false,
+            )))),
+        );
         let retry = app.update(Message::AccountUi(Action::ResetRecover(
             id.clone(),
             uncertain.key.clone(),
@@ -1934,9 +1909,9 @@ pub(in crate::app) mod tests {
         snapshot.windows = vec![window(account::WindowKind::Session, "codex:primary", 1.0)];
         snapshot.resets = vec![grant.clone()];
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.present = true;
-        state.identity = Some(identity.clone());
-        state.snapshot = Some(snapshot.clone());
+        state.usage_for_test().present = true;
+        state.usage_for_test().identity = Some(identity.clone());
+        state.usage_for_test().snapshot = Some(snapshot.clone());
         state
             .reset
             .prepare(grant.clone(), 2, Some(identity.clone()), "accounts".into());
@@ -1950,19 +1925,19 @@ pub(in crate::app) mod tests {
             email: Some("other@example.com".into()),
             ..identity.clone()
         };
-        let (owner, ticket) = app
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Focus, now);
-        drop(app.update(Message::AccountUi(Action::Probed {
-            id: id.clone(),
-            owner,
-            ticket,
-            outcome: Outcome::Answered {
-                identity: Some(replacement.clone()),
-                snapshot: Box::new(snapshot),
-                catalog: None,
-            },
-        })));
+        drop(
+            app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                Outcome::Answered {
+                    identity: Some(replacement.clone()),
+                    snapshot: Box::new(snapshot),
+                    catalog: None,
+                },
+                false,
+            )))),
+        );
         let controls = app
             .usage_reset_controls(app.account_ui.account(&id).unwrap())
             .unwrap();
@@ -2190,7 +2165,7 @@ pub(in crate::app) mod tests {
             let grant = reset(ResetScope::AccountWeekly);
             let original = reset_identity();
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.identity = Some(original.clone());
+            state.usage_for_test().identity = Some(original.clone());
             state
                 .reset
                 .prepare(grant.clone(), 2, Some(original.clone()), "accounts".into());
@@ -2198,11 +2173,11 @@ pub(in crate::app) mod tests {
             let owner = state.owner;
             let mut before = UsageSnapshot::state(UsageStatus::Limited, "before", now_ms());
             before.resets.push(grant);
-            state.snapshot = Some(before.clone());
+            state.usage_for_test().snapshot = Some(before.clone());
             if owner_changed {
                 state.owner = owner.wrapping_add(1);
             } else {
-                state.identity = Some(Identity {
+                state.usage_for_test().identity = Some(Identity {
                     email: Some("replacement@example.test".into()),
                     ..original
                 });
@@ -2218,7 +2193,7 @@ pub(in crate::app) mod tests {
                 }),
             ));
             let state = app.account_ui.account(&id).unwrap();
-            assert_eq!(state.snapshot.as_ref(), Some(&before));
+            assert_eq!(state.usage().snapshot.as_ref(), Some(&before));
             assert_eq!(state.reset.in_flight(), owner_changed);
             assert!(state.reset.confirmed.is_empty());
         }
@@ -2253,8 +2228,8 @@ pub(in crate::app) mod tests {
             .unwrap();
             assert!(LiveReport::Claude(live).apply(&mut current, now - 1_000, now));
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.identity = Some(reset_identity());
-            state.snapshot = Some(current);
+            state.usage_for_test().identity = Some(reset_identity());
+            state.usage_for_test().snapshot = Some(current);
             let grant = reset(scope);
             state
                 .reset
@@ -2263,10 +2238,10 @@ pub(in crate::app) mod tests {
                 .reset
                 .submit(&grant, 2, Some(&reset_identity()))
                 .unwrap();
-            attempt.usage_generation = Some(state.usage_generation);
+            attempt.usage_generation = Some(state.probe.inventory_revision());
             state.reset.pending = Some(attempt.clone());
             if !same_generation {
-                state.invalidate_usage();
+                state.probe.invalidate_inventory();
             }
             let owner = state.owner;
             drop(app.finish_usage_reset(
@@ -2280,7 +2255,7 @@ pub(in crate::app) mod tests {
                 }),
             ));
             let state = app.account_ui.account(&id).unwrap();
-            let snapshot = state.snapshot.as_ref().unwrap();
+            let snapshot = state.usage().snapshot.as_ref().unwrap();
             assert_eq!(snapshot.observed_at, now - 2_000);
             assert_eq!(snapshot.windows[0].used, if expected { 0.98 } else { 0.0 });
             assert_eq!(snapshot.resets[0].is_available(unix_seconds(now)), expected);
@@ -2928,8 +2903,8 @@ pub(in crate::app) mod tests {
         let mut app = context_inspector_test_app(false);
         let id = Account::system(Provider::Claude).id();
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.present = true;
-        state.snapshot = Some(snapshot);
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot = Some(snapshot);
         app.account_ui.installed.insert(Provider::Claude, true);
         drop(app.update(Message::AccountUi(Action::ResetStart(
             id.clone(),
@@ -3320,8 +3295,8 @@ pub(in crate::app) mod tests {
         snapshot.resets = vec![session, fable.clone()];
         let mut app = context_inspector_test_app(false);
         let account = app.account_ui.account_mut(&id).unwrap();
-        account.present = true;
-        account.snapshot = Some(snapshot);
+        account.usage_for_test().present = true;
+        account.usage_for_test().snapshot = Some(snapshot);
         let controls = app
             .usage_reset_controls(app.account_ui.account(&id).unwrap())
             .unwrap();
@@ -3482,9 +3457,9 @@ pub(in crate::app) mod tests {
             ];
             snapshot.resets = vec![grant.clone()];
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.present = true;
-            state.identity = Some(reset_identity());
-            state.snapshot = Some(snapshot.clone());
+            state.usage_for_test().present = true;
+            state.usage_for_test().identity = Some(reset_identity());
+            state.usage_for_test().snapshot = Some(snapshot.clone());
             state
                 .reset
                 .prepare(grant.clone(), 2, Some(reset_identity()), "accounts".into());
@@ -3609,9 +3584,9 @@ pub(in crate::app) mod tests {
             ];
             snapshot.resets = vec![grant.clone()];
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.present = true;
-            state.identity = Some(reset_identity());
-            state.snapshot = Some(snapshot.clone());
+            state.usage_for_test().present = true;
+            state.usage_for_test().identity = Some(reset_identity());
+            state.usage_for_test().snapshot = Some(snapshot.clone());
             state
                 .reset
                 .prepare(grant.clone(), 2, Some(reset_identity()), "accounts".into());
@@ -3793,14 +3768,14 @@ pub(in crate::app) mod tests {
             app.account_ui.registry_ready = true;
             app.refresh_ui.focused = true;
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.present = true;
+            state.usage_for_test().present = true;
             let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "cached", now);
             snapshot.windows = vec![window(account::WindowKind::Session, "codex:primary", 0.0)];
-            state.snapshot = Some(snapshot.clone());
-            state.schedule.observe(now);
+            state.usage_for_test().snapshot = Some(snapshot.clone());
+            state.schedule_for_test().observe(now);
             drop(app.account_limit_reported(Provider::Codex, &recipe));
             let ticket = app.account_ui.pending_probe_for_test(&id).unwrap();
-            assert!(ticket.force);
+            assert!(ticket.force());
             let checking = app
                 .usage_reset_controls(app.account_ui.account(&id).unwrap())
                 .unwrap();
@@ -3822,19 +3797,19 @@ pub(in crate::app) mod tests {
             grant.available_count = available;
             snapshot.resets = vec![grant];
             snapshot.observed_at = now + 1;
-            let owner = app.account_ui.account(&id).unwrap().owner;
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                ticket,
+            drop(app.account_probed(ticket.answered(
                 Outcome::Answered {
                     snapshot: Box::new(snapshot),
                     identity: Some(reset_identity()),
                     catalog: None,
                 },
-            ));
+                false,
+            )));
             let state = app.account_ui.account(&id).unwrap();
-            assert_eq!(state.snapshot.as_ref().unwrap().windows[0].used, 1.0);
+            assert_eq!(
+                state.usage().snapshot.as_ref().unwrap().windows[0].used,
+                1.0
+            );
             let controls = app.usage_reset_controls(state);
             if available == 1 {
                 let controls = controls.unwrap();
@@ -3933,19 +3908,18 @@ pub(in crate::app) mod tests {
             app.account_ui.registry_ready = true;
             app.refresh_ui.focused = true;
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.present = true;
-            state.identity = Some(current.clone());
+            state.usage_for_test().present = true;
+            state.usage_for_test().identity = Some(current.clone());
             let mut live =
                 UsageSnapshot::state(UsageStatus::Limited, "newer live windows", now + 2);
             live.windows = vec![window(account::WindowKind::Session, "codex:primary", 1.0)];
             live.ordinary_usage_allowed = Some(false);
             live.plan = current.plan.clone();
             live.resets = vec![reset(ResetScope::Account)];
-            state.snapshot = Some(live.clone());
-            state.schedule.observe(now + 2);
+            state.usage_for_test().snapshot = Some(live.clone());
+            state.schedule_for_test().observe(now + 2);
             drop(app.account_limit_reported(Provider::Codex, &recipe));
             let ticket = app.account_ui.pending_probe_for_test(&id).unwrap();
-            let owner = app.account_ui.account(&id).unwrap().owner;
             let mut complete =
                 UsageSnapshot::state(UsageStatus::Ok, "full response before live frame", now + 1);
             complete.windows = vec![window(account::WindowKind::Session, "codex:primary", 0.0)];
@@ -3953,30 +3927,39 @@ pub(in crate::app) mod tests {
             let mut grant = reset(ResetScope::Account);
             grant.available_count = count;
             complete.resets = vec![grant];
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                ticket,
+            drop(app.account_probed(ticket.answered(
                 Outcome::Answered {
                     identity: Some(previous),
                     snapshot: Box::new(complete),
                     catalog: None,
                 },
-            ));
+                false,
+            )));
             let state = app.account_ui.account(&id).unwrap();
-            assert_eq!(state.snapshot.as_ref().unwrap().windows, live.windows);
-            assert_eq!(state.snapshot.as_ref().unwrap().plan, live.plan);
-            assert_eq!(state.identity.as_ref(), Some(&current));
-            assert_eq!(state.snapshot.as_ref().unwrap().observed_at, now + 2);
             assert_eq!(
-                state.snapshot.as_ref().unwrap().ordinary_usage_allowed,
+                state.usage().snapshot.as_ref().unwrap().windows,
+                live.windows
+            );
+            assert_eq!(state.usage().snapshot.as_ref().unwrap().plan, live.plan);
+            assert_eq!(state.usage().identity.as_ref(), Some(&current));
+            assert_eq!(
+                state.usage().snapshot.as_ref().unwrap().observed_at,
+                now + 2
+            );
+            assert_eq!(
+                state
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .ordinary_usage_allowed,
                 Some(false)
             );
             assert_eq!(
-                state.snapshot.as_ref().unwrap().resets[0].available_count,
+                state.usage().snapshot.as_ref().unwrap().resets[0].available_count,
                 count
             );
-            assert_eq!(state.inventory_observed_at, Some(now + 1));
+            assert_eq!(state.probe.inventory_observed_at(), Some(now + 1));
             let entries = app.account_ui.take_live_entries();
             assert_eq!(
                 entries.len(),
@@ -3989,36 +3972,41 @@ pub(in crate::app) mod tests {
             // A consume/recovery can publish even newer full inventory while
             // another forced response is in transit. That inventory wins too.
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.inventory_observed_at = Some(now + 3);
-            state.snapshot.as_mut().unwrap().observed_at = now + 4;
-            state.snapshot.as_mut().unwrap().resets[0].available_count = 0;
+            state.probe.set_inventory_time_for_test(now + 3);
+            state
+                .usage_for_test()
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .observed_at = now + 4;
+            state.usage_for_test().snapshot.as_mut().unwrap().resets[0].available_count = 0;
             let late = state.start_probe(Trigger::Limit, now);
             let mut old = UsageSnapshot::state(UsageStatus::Ok, "older inventory", now + 1);
             old.resets = vec![reset(ResetScope::Account)];
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                late,
+            drop(app.account_probed(late.answered(
                 Outcome::Answered {
                     identity: Some(current),
                     snapshot: Box::new(old),
                     catalog: None,
                 },
-            ));
+                false,
+            )));
             let state = app.account_ui.account(&id).unwrap();
-            assert_eq!(state.inventory_observed_at, Some(now + 3));
+            assert_eq!(state.probe.inventory_observed_at(), Some(now + 3));
             assert_eq!(
-                state.snapshot.as_ref().unwrap().resets[0].available_count,
+                state.usage().snapshot.as_ref().unwrap().resets[0].available_count,
                 0
             );
             // Continued live traffic updates quota age, not inventory age.
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.inventory_observed_at = Some(now - schedule::REFRESH_INTERVAL);
-            state.schedule.observe(now);
             state
-                .schedule
+                .probe
+                .set_inventory_time_for_test(now - schedule::REFRESH_INTERVAL);
+            state.schedule_for_test().observe(now);
+            state
+                .schedule_for_test()
                 .start(Trigger::Limit, now - schedule::LIMIT_DEBOUNCE);
-            state.schedule.succeed(now);
+            state.schedule_for_test().succeed(now);
             drop(app.probe_account(&id, Trigger::Tick, now));
             assert!(app.account_ui.pending_probe_is_forced_for_test(&id));
         }
@@ -4035,31 +4023,29 @@ pub(in crate::app) mod tests {
         ] {
             let mut app = context_inspector_test_app(false);
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.identity = Some(identity.clone());
+            state.usage_for_test().identity = Some(identity.clone());
             let mut partial = UsageSnapshot::state(UsageStatus::Ok, "newer partial", now + 2);
             partial.ordinary_usage_allowed = partial_allowed;
             partial.windows = vec![window(account::WindowKind::Session, "codex:primary", 0.0)];
-            state.snapshot = Some(partial);
-            let owner = state.owner;
+            state.usage_for_test().snapshot = Some(partial);
             let ticket = state.start_probe(Trigger::Limit, now);
             let mut full = UsageSnapshot::state(UsageStatus::Limited, "complete", now + 1);
             full.ordinary_usage_allowed = Some(full_allowed);
             full.plan = Some("Fixture plan".into());
             full.windows = vec![window(account::WindowKind::Session, "codex:primary", 1.0)];
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                ticket,
+            drop(app.account_probed(ticket.answered(
                 Outcome::Answered {
                     identity: Some(identity.clone()),
                     snapshot: Box::new(full),
                     catalog: None,
                 },
-            ));
+                false,
+            )));
             let current = app
                 .account_ui
                 .account(&id)
                 .unwrap()
+                .usage()
                 .snapshot
                 .as_ref()
                 .unwrap();
@@ -4104,11 +4090,11 @@ pub(in crate::app) mod tests {
         let id = Account::system(Provider::Codex).id();
         let grant = reset(ResetScope::Account);
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.present = true;
+        state.usage_for_test().present = true;
         let mut partial = UsageSnapshot::state(UsageStatus::Limited, "newer live usage", now + 2);
         partial.windows = vec![window(account::WindowKind::Session, "codex:primary", 1.0)];
         partial.resets = vec![grant.clone()];
-        state.snapshot = Some(partial.clone());
+        state.usage_for_test().snapshot = Some(partial.clone());
         state
             .reset
             .prepare(grant.clone(), 2, None, "accounts".into());

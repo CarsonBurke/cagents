@@ -34,6 +34,7 @@ regex = "1.13"
 unicode-casefold = "0.2"
 unicode-linebreak = "0.1"
 unicode-segmentation = "1.13.3"
+unicode-width = "0.2.2"
 async-channel = "2.5"
 async-lsp = { version = "0.2.4", default-features = false, features = ["omni-trait", "tracing"] }
 blake3 = "1.8"
@@ -88,7 +89,9 @@ libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c255
 ashpd = { version = "0.12.3", default-features = false, features = ["tokio", "wayland"] }
 
 [dev-dependencies]
+cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
+crossbeam-channel = "0.5"
 tokio = { version = "1.47", features = ["test-util"] }

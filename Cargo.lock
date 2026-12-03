@@ -1258,6 +1258,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
  "cagents-mobile-api",
+ "cagents-source-control",
  "clap",
  "clap_complete",
  "croner",
@@ -1302,7 +1303,6 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "tungstenite",
- "unicode-segmentation",
  "unicode-width",
  "url",
  "uuid",
@@ -1443,6 +1443,7 @@ dependencies = [
  "cagents-chat-host",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-source-control",
  "cagents-terminal-host",
  "cagents-window-store",
  "clap",
@@ -1498,6 +1499,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-source-control"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "libc",
+ "postcard",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cagents-terminal-host"
 version = "0.0.0"
 dependencies = [
@@ -1537,6 +1549,8 @@ dependencies = [
  "cagents-dictate",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-source-control",
+ "cagents-ui-accounts",
  "cagents-ui-composer",
  "cagents-ui-kit",
  "cagents-ui-settings",
@@ -1595,6 +1609,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-ui-accounts"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+]
+
+[[package]]
 name = "cagents-ui-composer"
 version = "0.0.0"
 dependencies = [
@@ -1613,7 +1634,9 @@ dependencies = [
  "blake3",
  "cagents",
  "cagents-dictate",
+ "cagents-source-control",
  "cagents-window-store",
+ "crossbeam-channel",
  "directories",
  "foldhash 0.2.0",
  "glob",
@@ -1645,6 +1668,7 @@ dependencies = [
  "unicode-casefold",
  "unicode-linebreak",
  "unicode-segmentation",
+ "unicode-width",
  "url",
  "uuid",
  "yaml-rust",
@@ -1778,6 +1802,7 @@ name = "ceditor"
 version = "0.2.7"
 dependencies = [
  "cagents",
+ "cagents-source-control",
  "cagents-ui-kit",
  "cagents-window-store",
  "clap",

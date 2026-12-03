@@ -3960,9 +3960,26 @@ fn finish_handoff(
             }
             return report_recovery_failure(state, job, invalid(error.to_string()));
         }
-        let mut command = Command::new(installation.prefix.join("current/bin/cagents"));
+        let cli = installation.prefix.join("current/bin/cagents");
+        #[cfg(target_os = "linux")]
+        let starting_candidate =
+            installed::selected_candidate(&installation.prefix, &target).is_ok();
+        #[cfg(target_os = "linux")]
+        let cli = if starting_candidate {
+            target.join("bin/cagents")
+        } else {
+            cli
+        };
+        let mut command = Command::new(&cli);
         command.args(["daemon", "start"]);
         crate::install_guard::sanitize_child_environment(&mut command);
+        #[cfg(target_os = "linux")]
+        if starting_candidate && supports_workspace_candidate(&cli) {
+            command.env(
+                crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV,
+                target.join("bin/cagentsd"),
+            );
+        }
         unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
         guard.inherit_for_install(&mut command)?;
         let started = crate::install_guard::wait_daemon_start(
@@ -4126,6 +4143,38 @@ fn preflight_recovery_shell(shell: &Path) -> Result<(), UpdateError> {
             "The update needs /bin/bash to preserve recovery ownership: {error}. The source daemon and panes are still running; nothing was changed in the installation"
         ))
     })
+}
+
+#[cfg(target_os = "linux")]
+fn supports_workspace_candidate(cli: &Path) -> bool {
+    let mut probe = Command::new(cli);
+    probe.args(["daemon", "start", "--help"]);
+    crate::install_guard::sanitize_child_environment(&mut probe);
+    // SAFETY: the probe takes no authority from this worker.
+    unsafe { probe.pre_exec(crate::daemon::seal_inherited_descriptors) };
+    let help = bounded_command(
+        &mut probe,
+        "Checking managed daemon startup support",
+        SMALL_ASSET_LIMIT,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .and_then(|mut output| {
+        let mut help = String::new();
+        output.read_to_string(&mut help)?;
+        Ok(help)
+    });
+    match help {
+        Ok(help) => help
+            .lines()
+            .any(|line| line.trim() == crate::install_guard::INSTALL_CANDIDATE_DAEMON_HELP),
+        Err(error) => {
+            eprintln!(
+                "Starting without the optional workspace marker because the capability check failed. {error}"
+            );
+            false
+        }
+    }
 }
 
 fn preflight_candidate_preparation(installer: &File) -> Result<(), UpdateError> {
@@ -6862,6 +6911,8 @@ finally:
                 "reopened-window-starts-daemon",
                 "absent-source-with-prepared-checkpoint",
                 "successor-mismatch",
+                #[cfg(target_os = "linux")]
+                "selected-candidate-probe-timeout",
             ] {
                 // A retained Prepared checkpoint belongs to this one case;
                 // later cases must not consume or remove another case's state.
@@ -6883,9 +6934,18 @@ finally:
                     .env("XDG_STATE_HOME", isolated.path().join("state"))
                     .env("XDG_CACHE_HOME", isolated.path().join("cache"))
                     .env("HOME", isolated.path())
+                    .env(
+                        crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV,
+                        "/stale/cagentsd",
+                    )
                     .output()
                     .unwrap();
                 assert!(output.status.success(), "{failure}: {output:?}");
+                if failure == "selected-candidate-probe-timeout" {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert!(stderr.contains("the capability check failed"), "{stderr}");
+                    assert!(stderr.contains("timed out"), "{stderr}");
+                }
             }
             return;
         }
@@ -6984,6 +7044,13 @@ finally:
                             complete: true,
                         },
                         ClientRequest::ChatList => ServerResponse::ChatListed { sessions: vec![] },
+                        ClientRequest::ReadWorkspaceMetadata {
+                            query: crate::workspace_model::metadata::Query::Identity,
+                        } => ServerResponse::WorkspaceMetadata(
+                            crate::workspace_model::metadata::Reply::Identity(
+                                uuid::Uuid::from_u128(1),
+                            ),
+                        ),
                         _ => panic!("unexpected verification request"),
                     };
                     if write_frame(
@@ -7024,14 +7091,36 @@ finally:
             prefix: root.path().into(),
             version: "old".into(),
         };
-        let bin = root.path().join("versions/old/bin");
+        let selected = if failure == "selected-candidate-probe-timeout" {
+            "versions/new"
+        } else {
+            "versions/old"
+        };
+        let bin = root.path().join(selected).join("bin");
         fs::create_dir_all(&bin).unwrap();
         // Model the installer's restored pointer after a pre-start failure.
         // There are no UI windows to start a daemon on the worker's behalf.
-        std::os::unix::fs::symlink("versions/old", root.path().join("current")).unwrap();
+        std::os::unix::fs::symlink(selected, root.path().join("current")).unwrap();
         let script = r#"#!/usr/bin/python3
 import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path(__file__).resolve().parents[3]
+if sys.argv[1:4] == ['--no-start', 'daemon', 'verify-update-census']:
+    _, _, _, _, census_flag, census, outcome_flag, outcome = sys.argv
+    assert (census_flag, outcome_flag) == ('--census', '--outcome')
+    os.environ['CAGENTS_TEST_HEADLESS_RECOVERY']='target-verifier'
+    os.environ['CAGENTS_TEST_HEADLESS_ROOT']=str(root)
+    os.environ['CAGENTS_TEST_VERIFIER_CENSUS']=census
+    os.environ['CAGENTS_TEST_VERIFIER_OUTCOME']=outcome
+    executable=os.environ['CAGENTS_TEST_HEADLESS_EXEC']
+    os.execv(executable, [executable, '--exact',
+        'update::tests::transferred_lease_skips_source_prepare_and_survives_installer_start_failure',
+        '--nocapture', '--test-threads=1'])
+if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='selected-candidate-probe-timeout':
+    assert 'CAGENTS_INSTALL_CANDIDATE_DAEMON' not in os.environ
+    if sys.argv[1:] == ['daemon', 'start', '--help']:
+        with (root/'probe-attempts').open('a') as f: f.write('probe\n')
+        time.sleep(60)
+        sys.exit(1)
 assert sys.argv[1:] == ['daemon','start']  # No second source prepare.
 with (root/'start-attempts').open('a') as f: f.write('attempt\n')
 if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-exit-zero-without-service': sys.exit(0)
@@ -7220,19 +7309,7 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
                 // the daemon's authenticated, generation-bracketed census.
                 let target = root.path().join("versions/new/bin/cagents");
                 fs::create_dir_all(target.parent().unwrap()).unwrap();
-                fs::write(&target, r#"#!/usr/bin/python3
-import os, pathlib, sys
-_, no_start, daemon, verify, census_flag, census, outcome_flag, outcome = sys.argv
-assert (no_start, daemon, verify, census_flag, outcome_flag) == ('--no-start', 'daemon', 'verify-update-census', '--census', '--outcome')
-os.environ['CAGENTS_TEST_HEADLESS_RECOVERY']='target-verifier'
-os.environ['CAGENTS_TEST_HEADLESS_ROOT']=str(pathlib.Path(__file__).resolve().parents[3])
-os.environ['CAGENTS_TEST_VERIFIER_CENSUS']=census
-os.environ['CAGENTS_TEST_VERIFIER_OUTCOME']=outcome
-executable=os.environ['CAGENTS_TEST_HEADLESS_EXEC']
-os.execv(executable, [executable, '--exact',
-    'update::tests::transferred_lease_skips_source_prepare_and_survives_installer_start_failure',
-    '--nocapture', '--test-threads=1'])
-"#).unwrap();
+                fs::write(&target, script).unwrap();
                 fs::set_permissions(target, fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
@@ -7520,6 +7597,12 @@ os.execv(executable, [executable, '--exact',
             fs::read_to_string(root.path().join("start-attempts")).unwrap(),
             "attempt\n"
         );
+        if failure == "selected-candidate-probe-timeout" {
+            assert_eq!(
+                fs::read_to_string(root.path().join("probe-attempts")).unwrap(),
+                "probe\n"
+            );
+        }
         if expected_failure {
             // The cause leads; recovery text follows it rather than replacing it.
             assert!(

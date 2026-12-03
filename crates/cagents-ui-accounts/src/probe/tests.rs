@@ -1,0 +1,455 @@
+use cagents::account::{
+    AccountHome, LiveReport, UsageStatus,
+    claude::LiveUpdate,
+    codex::LoginUpdate,
+    observations::{Catalog, CatalogObservation},
+};
+
+use super::*;
+
+const NOW: Millis = 1_800_000_000_000;
+
+fn request(owner: &mut ProbeOwner, trigger: Trigger, now: Millis) -> Request {
+    let Admission::Read(request) = owner.admit(trigger, now, true, false) else {
+        panic!("expected an admitted read")
+    };
+    request
+}
+
+fn answer(request: Request, snapshot: UsageSnapshot, identity: Option<Identity>) -> Reply {
+    request.answered(
+        Outcome::Answered {
+            identity,
+            snapshot: Box::new(snapshot),
+            catalog: None,
+        },
+        false,
+    )
+}
+
+fn ok(at: Millis) -> UsageSnapshot {
+    UsageSnapshot::state(UsageStatus::Ok, "", at)
+}
+
+fn applied(owner: &mut ProbeOwner, reply: Reply, now: Millis) -> Effects {
+    let Some(Completion::Applied(effects)) =
+        owner.complete(reply, Some(true), LoginWatch::NoTerminal, now)
+    else {
+        panic!("expected the current reply to settle")
+    };
+    effects
+}
+
+#[test]
+fn a_reply_is_bound_to_the_account_and_home_that_admitted_it() {
+    let on_device = |path: &str| Account {
+        provider: Provider::Codex,
+        home: AccountHome::SystemAt { path: path.into() },
+    };
+    let mut original = ProbeOwner::new(on_device("/fixture/old"));
+    let mut replacement = ProbeOwner::new(on_device("/fixture/new"));
+    let mut other = ProbeOwner::new(Account::system(Provider::Claude));
+    let old = request(&mut original, Trigger::Manual, NOW);
+    assert_eq!(old.account(), original.account());
+    let reply = answer(old, ok(NOW), None);
+    assert_eq!(reply.account_id(), replacement.account_id());
+    assert_ne!(reply.account_id(), other.account_id());
+
+    let fresh = request(&mut replacement, Trigger::Manual, NOW);
+    let other_request = request(&mut other, Trigger::Manual, NOW);
+    assert!(
+        replacement
+            .complete(reply.clone(), Some(true), LoginWatch::NoTerminal, NOW)
+            .is_none()
+    );
+    assert!(
+        other
+            .complete(reply, Some(true), LoginWatch::NoTerminal, NOW)
+            .is_none()
+    );
+    assert!(replacement.snapshot().is_none());
+    assert!(other.snapshot().is_none());
+
+    applied(&mut replacement, answer(fresh, ok(NOW), None), NOW);
+    applied(&mut other, answer(other_request, ok(NOW), None), NOW);
+}
+
+#[test]
+fn a_blocked_admission_keeps_the_receipt_and_a_duplicate_leaves_the_watch_alone() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    let due = request(&mut owner, Trigger::Manual, NOW);
+    assert!(matches!(
+        owner.admit(Trigger::Manual, NOW + 1, true, false),
+        Admission::Idle
+    ));
+    let reply = answer(due, ok(NOW), None);
+    applied(&mut owner, reply.clone(), NOW + 2);
+
+    assert!(
+        owner
+            .complete(
+                reply,
+                Some(true),
+                LoginWatch::Ended { succeeded: true },
+                NOW + 2
+            )
+            .is_none()
+    );
+    assert!(!owner.schedule().awaiting_login(NOW + 2));
+    assert!(!owner.profile_pending);
+    assert!(!owner.record_finished_login);
+}
+
+#[test]
+fn waiting_for_another_account_does_not_spend_manual_admission() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+    assert!(matches!(
+        owner.admit(Trigger::Manual, NOW, true, true),
+        Admission::Queue(Trigger::Manual)
+    ));
+    assert!(owner.schedule().started().is_none());
+    assert_eq!(
+        request(&mut owner, Trigger::Manual, NOW).trigger(),
+        Trigger::Manual
+    );
+}
+
+#[test]
+fn an_expired_reply_cannot_consume_the_read_that_replaces_it() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+    let old = request(&mut owner, Trigger::Manual, NOW)
+        .answered(Outcome::Failed("old failure".into()), false);
+    let later = NOW + schedule::IN_FLIGHT_LIMIT;
+    let fresh = request(&mut owner, Trigger::Manual, later);
+
+    assert!(
+        owner
+            .complete(old, Some(true), LoginWatch::NoTerminal, later)
+            .is_none()
+    );
+    assert_eq!(owner.schedule().started(), Some(later));
+    assert_eq!(owner.schedule().failures(), 0);
+    applied(&mut owner, answer(fresh, ok(later), None), later);
+}
+
+#[test]
+fn accepted_usage_and_failures_keep_the_schedule_and_limit_backoff() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    let due = request(&mut owner, Trigger::Manual, NOW);
+    applied(&mut owner, answer(due, ok(NOW), None), NOW);
+    assert!(matches!(
+        owner.admit(Trigger::Tick, NOW + 1, true, false),
+        Admission::Idle
+    ));
+
+    let later = NOW + schedule::MANUAL_DEBOUNCE;
+    let failed = request(&mut owner, Trigger::Manual, later)
+        .answered(Outcome::Failed("fixture".into()), false);
+    applied(&mut owner, failed, later);
+    assert_eq!(owner.failure(), Some("fixture"));
+    assert_eq!(owner.schedule().failures(), 1);
+    assert!(matches!(
+        owner.admit(Trigger::Limit, later + 1, true, false),
+        Admission::RetryLimit
+    ));
+}
+
+#[test]
+fn resetting_usage_abandons_the_pre_reset_read() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    let old = request(&mut owner, Trigger::Manual, NOW);
+    owner.abandon();
+    assert!(!owner.schedule().in_flight(NOW));
+    assert!(
+        owner
+            .complete(
+                answer(old, ok(NOW), None),
+                Some(true),
+                LoginWatch::NoTerminal,
+                NOW
+            )
+            .is_none()
+    );
+    assert!(request(&mut owner, Trigger::Manual, NOW).force());
+}
+
+#[test]
+fn finishing_a_claude_sign_in_invalidates_the_profile_on_an_in_flight_reply() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    owner.begin_sign_in(NOW);
+    let old = request(&mut owner, Trigger::Manual, NOW);
+    owner.begin_sign_in(NOW + 1);
+    let current = request(&mut owner, Trigger::Manual, NOW + 1);
+    assert!(current.refresh_profile());
+    assert!(
+        owner
+            .complete(
+                old.answered(Outcome::Busy, true),
+                Some(true),
+                LoginWatch::NoTerminal,
+                NOW
+            )
+            .is_none()
+    );
+
+    let with_plan = |plan: &str, at| UsageSnapshot {
+        plan: Some(plan.into()),
+        ..ok(at)
+    };
+    let profile_answer = |request: Request, plan: &str, at| {
+        request.answered(
+            Outcome::Answered {
+                identity: None,
+                snapshot: Box::new(with_plan(plan, at)),
+                catalog: None,
+            },
+            true,
+        )
+    };
+    let Some(Completion::Applied(effects)) = owner.complete(
+        profile_answer(current, "previous", NOW + 1),
+        Some(true),
+        LoginWatch::Ended { succeeded: true },
+        NOW + 1,
+    ) else {
+        panic!("expected the current reply to settle")
+    };
+    assert!(effects.clear_login_terminal);
+    assert!(owner.snapshot().unwrap().plan.is_none());
+    let later = NOW + schedule::MANUAL_DEBOUNCE + 1;
+    let next = request(&mut owner, Trigger::Manual, later);
+    assert!(next.refresh_profile());
+    assert!(next.record_finished_login());
+    applied(&mut owner, profile_answer(next, "current", later), later);
+    assert_eq!(owner.snapshot().unwrap().plan.as_deref(), Some("current"));
+}
+
+#[test]
+fn a_probe_started_before_a_missing_home_retains_history_without_reviving_it() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    owner.discover(true, Some(true), false);
+    let due = request(&mut owner, Trigger::Manual, NOW);
+    owner.discover(false, Some(true), false);
+    owner.restore(false, None, NOW + 1);
+    applied(&mut owner, answer(due, ok(NOW + 2), None), NOW + 2);
+    assert_eq!(owner.snapshot().unwrap().observed_at, NOW + 2);
+    assert!(!owner.present());
+
+    let later = NOW + schedule::MANUAL_DEBOUNCE;
+    let fresh = request(&mut owner, Trigger::Manual, later);
+    applied(&mut owner, answer(fresh, ok(later), None), later);
+    assert!(owner.present());
+}
+
+#[test]
+fn an_older_full_reply_preserves_live_rejection_and_its_catalog_still_arrives() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    let initial = request(&mut owner, Trigger::Manual, NOW - schedule::MANUAL_DEBOUNCE);
+    let identity = Identity {
+        email: Some("person@fixture.invalid".into()),
+        ..Identity::default()
+    };
+    applied(
+        &mut owner,
+        answer(initial, ok(NOW - 1), Some(identity.clone())),
+        NOW - 1,
+    );
+    let due = request(&mut owner, Trigger::Manual, NOW);
+    assert!(
+        owner
+            .report(
+                [(
+                    LiveReport::Claude(LiveUpdate {
+                        windows: vec![],
+                        status: Some(UsageStatus::Limited)
+                    }),
+                    NOW + 2
+                )],
+                Some(true),
+                NOW + 2
+            )
+            .save_usage
+    );
+    let catalog = CatalogObservation::from(Catalog {
+        models: vec![],
+        observed_at: NOW + 1,
+        default_model: None,
+        reasoning_defaults: Default::default(),
+    });
+    let result = due.answered(
+        Outcome::Answered {
+            identity: Some(identity),
+            snapshot: Box::new(ok(NOW + 1)),
+            catalog: Some(catalog.clone()),
+        },
+        false,
+    );
+    let effects = applied(&mut owner, result, NOW + 2);
+    assert_eq!(owner.snapshot().unwrap().status, UsageStatus::Limited);
+    assert_eq!(owner.snapshot().unwrap().observed_at, NOW + 2);
+    assert_eq!(owner.inventory_observed_at(), Some(NOW + 1));
+    assert!(effects.save_usage);
+    assert_eq!(effects.catalog, Some(catalog));
+}
+
+#[test]
+fn a_codex_plan_report_can_be_verified_by_its_in_flight_forced_read() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+    let identity = |plan: &str| Identity {
+        email: Some("person@fixture.invalid".into()),
+        plan: Some(plan.into()),
+        ..Identity::default()
+    };
+    let snapshot = |plan: &str, at| UsageSnapshot {
+        plan: Some(plan.into()),
+        codex_plan_observed_at: Some(at),
+        ..ok(at)
+    };
+    let initial = request(&mut owner, Trigger::Manual, NOW - schedule::MANUAL_DEBOUNCE);
+    applied(
+        &mut owner,
+        answer(initial, snapshot("plus", NOW - 1), Some(identity("plus"))),
+        NOW - 1,
+    );
+    let due = request(&mut owner, Trigger::Manual, NOW);
+    let plan_report = |plan: &str| {
+        LiveReport::CodexLogin(LoginUpdate {
+            chatgpt: true,
+            plan: Some(plan.into()),
+        })
+    };
+    assert!(
+        owner
+            .report(
+                [
+                    (plan_report("pro"), NOW + 1),
+                    (plan_report("team"), NOW + 2)
+                ],
+                Some(true),
+                NOW + 2
+            )
+            .refresh
+    );
+    applied(
+        &mut owner,
+        answer(due, snapshot("team", NOW + 3), Some(identity("team"))),
+        NOW + 3,
+    );
+    assert_eq!(owner.inventory_observed_at(), Some(NOW + 3));
+
+    let later = NOW + schedule::MANUAL_DEBOUNCE;
+    let interrupted = request(&mut owner, Trigger::Manual, later);
+    owner.invalidate_inventory();
+    assert!(
+        owner
+            .report([(plan_report("plus"), later + 1)], Some(true), later + 1)
+            .refresh
+    );
+    applied(
+        &mut owner,
+        answer(
+            interrupted,
+            snapshot("plus", later + 2),
+            Some(identity("plus")),
+        ),
+        later + 2,
+    );
+    assert_eq!(owner.inventory_observed_at(), None);
+}
+
+#[test]
+fn catalog_and_usage_compare_their_own_times_to_the_codex_login_change() {
+    for (catalog_at, usage_at, keeps_catalog) in
+        [(NOW + 1, NOW + 3, false), (NOW + 3, NOW + 1, true)]
+    {
+        let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+        let initial = request(&mut owner, Trigger::Focus, NOW - 1);
+        applied(&mut owner, answer(initial, ok(NOW - 1), None), NOW - 1);
+        let due = request(&mut owner, Trigger::Manual, NOW);
+        let login = |chatgpt| {
+            LiveReport::CodexLogin(LoginUpdate {
+                chatgpt,
+                plan: None,
+            })
+        };
+        let effects = owner.report(
+            [(login(true), NOW), (login(false), NOW + 2)],
+            Some(true),
+            NOW + 2,
+        );
+        assert!(effects.refresh);
+        let catalog = Catalog {
+            models: vec![],
+            observed_at: catalog_at,
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        };
+        let effects = applied(
+            &mut owner,
+            due.answered(
+                Outcome::Answered {
+                    identity: None,
+                    snapshot: Box::new(ok(usage_at)),
+                    catalog: Some(catalog.into()),
+                },
+                false,
+            ),
+            NOW + 3,
+        );
+        assert_eq!(effects.catalog.is_some(), keeps_catalog);
+        if keeps_catalog {
+            assert_eq!(owner.snapshot().unwrap().observed_at, NOW - 1);
+        }
+    }
+}
+
+#[test]
+fn antigravity_busy_releases_manual_refresh_and_signed_out_is_an_answer() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Antigravity));
+    let due = request(&mut owner, Trigger::Manual, NOW);
+    applied(&mut owner, due.answered(Outcome::Busy, false), NOW + 1);
+    let retry = request(&mut owner, Trigger::Manual, NOW + 1);
+    let signed_out = UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW + 1);
+    applied(&mut owner, answer(retry, signed_out, None), NOW + 1);
+    assert_eq!(owner.snapshot().unwrap().status, UsageStatus::NeedsLogin);
+    assert!(owner.present());
+    assert_eq!(owner.schedule().failures(), 0);
+    assert!(!owner.schedule().manual_ready(NOW + 2));
+}
+
+#[test]
+fn a_limit_reply_stays_with_the_organization_that_exhausted_its_quota() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+    let login = Identity {
+        email: Some("person@fixture.invalid".into()),
+        organization: Some("original".into()),
+        ..Identity::default()
+    };
+    owner.usage.reading.identity = Some(login.clone());
+    let due = request(&mut owner, Trigger::Limit, NOW);
+    owner.usage.reading.identity = Some(Identity {
+        organization: Some("other".into()),
+        ..login.clone()
+    });
+    let reply = answer(due, ok(NOW), Some(login.clone()));
+    assert!(
+        owner
+            .complete(reply, Some(true), LoginWatch::NoTerminal, NOW)
+            .is_none()
+    );
+    assert!(!owner.schedule().in_flight(NOW));
+
+    let later = NOW + schedule::LIMIT_DEBOUNCE;
+    owner.usage.reading.identity = Some(login.clone());
+    let due = request(&mut owner, Trigger::Limit, later);
+    let changed_plan = Identity {
+        plan: Some("pro".into()),
+        ..login
+    };
+    owner.usage.reading.identity = Some(changed_plan.clone());
+    applied(
+        &mut owner,
+        answer(due, ok(later), Some(changed_plan)),
+        later,
+    );
+}
