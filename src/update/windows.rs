@@ -971,13 +971,13 @@ mod recovery_tests {
             changed: Vec::new(),
             detail: "the workspace writer is unavailable".into(),
         };
-        let mut receipt = recovery::Receipt {
-            version: 1,
-            transaction: uuid::Uuid::new_v4().to_string(),
-            census_digest: String::new(),
-            outcome: outcome(StartupState::Ready),
-            checkpoint_before: None,
-        };
+        let mut receipt: recovery::Receipt = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "transaction": uuid::Uuid::new_v4().to_string(),
+            "census_digest": "",
+            "outcome": outcome(StartupState::Ready),
+        }))
+        .unwrap();
         assert_eq!(
             restore_policy(&receipt).unwrap(),
             (&serving, WindowRestorePolicy::ExistingOnly)
