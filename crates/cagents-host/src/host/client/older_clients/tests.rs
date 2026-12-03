@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::TerminalId;
-use crate::terminal_ipc::{ANTIGRAVITY_AND_MUSE, TerminalCloseResult};
+use crate::terminal_ipc::{ANTIGRAVITY_AND_MUSE, TerminalCloseResult, decoding_from};
 
 #[test]
 fn variant_index_is_the_declaration_position_at_every_payload_shape() {
