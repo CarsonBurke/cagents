@@ -11,6 +11,7 @@ use std::{
         fd::AsRawFd,
         unix::net::{UnixListener, UnixStream},
     },
+    sync::mpsc,
     thread::{self, JoinHandle},
 };
 
@@ -42,44 +43,60 @@ fn receive_read(peer: &mut UnixStream, receipt: Uuid) -> u64 {
     frame.request_id
 }
 
+fn bind(socket: &std::path::Path) -> UnixListener {
+    let listener = UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
+fn handshake(listener: &UnixListener) -> UnixStream {
+    let mut accept = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll borrows the live fixture listener for this call.
+    assert_eq!(unsafe { libc::poll(&mut accept, 1, 5000) }, 1);
+    assert_ne!(accept.revents & libc::POLLIN, 0);
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let hello: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+    respond(
+        &mut stream,
+        hello.request_id,
+        ServerResponse::Connected {
+            proof: proof(),
+            resumed: Vec::new(),
+        },
+    );
+    stream
+}
+
 fn serve(
     socket: &std::path::Path,
     read: impl FnOnce(&mut UnixStream) + Send + 'static,
-) -> JoinHandle<()> {
-    let listener = UnixListener::bind(socket).unwrap();
+) -> JoinHandle<UnixListener> {
+    let listener = bind(socket);
     thread::spawn(move || {
-        let mut accept = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: poll borrows the live fixture listener for this call.
-        assert_eq!(unsafe { libc::poll(&mut accept, 1, 5000) }, 1);
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let hello: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
-        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
-        respond(
-            &mut stream,
-            hello.request_id,
-            ServerResponse::Connected {
-                proof: proof(),
-                resumed: Vec::new(),
-            },
-        );
-        read(&mut stream);
-        drop(stream);
-        listener.set_nonblocking(true).unwrap();
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+        read(&mut handshake(&listener));
+        listener
     })
+}
+
+fn finished(peer: JoinHandle<UnixListener>) {
+    // Inspect the still-bound listener after the client call has returned.
+    let listener = peer.join().unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 fn read(
@@ -111,7 +128,7 @@ fn pending_reads_share_one_handshake_until_the_outcome_finishes() {
     let reader = ReceiptReader::default();
     let answers = outcomes.map(|_| read(&reader, &socket, receipt));
     assert!(reader.take().is_none());
-    peer.join().unwrap();
+    finished(peer);
     assert_eq!(
         answers,
         [
@@ -151,9 +168,53 @@ fn an_endpoint_change_releases_the_pending_connection() {
         Ok(ChatCloseOutcome::Pending)
     );
     let answer = read(&reader, &current, receipt);
-    previous_peer.join().unwrap();
-    current_peer.join().unwrap();
+    finished(previous_peer);
+    finished(current_peer);
     assert_eq!(answer, Ok(ChatCloseOutcome::Finished(Ok(()))));
+}
+
+#[test]
+fn a_closed_pending_connection_is_replaced_at_the_same_endpoint() {
+    let root = cagents::test_fixture::tempdir().unwrap();
+    let socket = root.path().join("receipt.sock");
+    let receipt = Uuid::new_v4();
+    let listener = bind(&socket);
+    let (closed, waiting) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let mut first = handshake(&listener);
+        let id = receive_read(&mut first, receipt);
+        respond(
+            &mut first,
+            id,
+            ServerResponse::ChatCloseOutcome(ChatCloseOutcome::Pending),
+        );
+        drop(first);
+        closed.send(()).unwrap();
+
+        let mut replacement = handshake(&listener);
+        let id = receive_read(&mut replacement, receipt);
+        respond(
+            &mut replacement,
+            id,
+            ServerResponse::ChatCloseOutcome(ChatCloseOutcome::Finished(Ok(()))),
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut replacement)
+                .unwrap()
+                .is_none()
+        );
+        listener
+    });
+    let reader = ReceiptReader::default();
+    assert_eq!(
+        read(&reader, &socket, receipt),
+        Ok(ChatCloseOutcome::Pending)
+    );
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let answer = read(&reader, &socket, receipt);
+    finished(peer);
+    assert_eq!(answer, Ok(ChatCloseOutcome::Finished(Ok(()))));
+    assert!(reader.take().is_none());
 }
 
 #[test]
@@ -176,7 +237,7 @@ fn a_lost_pending_read_returns_the_transport_error_without_redialing() {
         Ok(ChatCloseOutcome::Pending)
     );
     let answer = read(&reader, &socket, receipt);
-    peer.join().unwrap();
+    finished(peer);
     assert_eq!(answer, Err(ControlError::ConnectionClosed.to_string()));
     assert!(reader.take().is_none());
 }
