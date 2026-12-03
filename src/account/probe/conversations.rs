@@ -83,6 +83,7 @@ pub async fn list(
         )),
         None => program,
     };
+    let mut session = None;
     let listed = tokio::time::timeout(TIMEOUT, async {
         let mut command = if provider == Provider::Antigravity {
             if !account.is_system() {
@@ -95,14 +96,15 @@ pub async fn list(
             command_with_path(account, &program, search_path)
         };
         command.args(arguments);
-        let mut session = Session::spawn(command).await.map_err(Asked::Failed)?;
-        let listed = ask(&mut session).await;
-        // The answer is in; the agent's exit is not waited on for it.
-        tokio::spawn(session.close());
-        listed
+        ask(session.insert(Session::spawn(command).await?)).await
     })
     .await
     .unwrap_or_else(|_| Err(Asked::Failed("it did not answer in time".into())));
+    if let Some(session) = session {
+        // Reap the probe even if the caller drops its runtime after listing
+        // or the probe does not answer before the deadline.
+        session.close().await;
+    }
     listed.map_err(|asked| match asked {
         Asked::SignedOut => Unlisted::SignedOut,
         Asked::Failed(error) => {
