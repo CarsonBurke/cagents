@@ -3338,6 +3338,10 @@ pub struct AccountSnapshot {
     /// An older device leaves this empty, so its unnamed drafts ask.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub antigravity_bypass_accounts: std::collections::BTreeSet<crate::account::AccountId>,
+    /// This daemon pins the saved permission mode when reopening a native
+    /// Antigravity conversation whose launch leaves the mode unnamed.
+    #[serde(default)]
+    pub supports_antigravity_resume_policy: bool,
 }
 #[cfg(feature = "host")]
 fn antigravity_draft_bypass(account: &crate::account::Account) -> bool {
@@ -3399,6 +3403,7 @@ pub fn accounts(release_admission: impl FnOnce()) -> Result<Reply, String> {
             .unwrap_or_default(),
         installed,
         antigravity_bypass_accounts: Default::default(),
+        supports_antigravity_resume_policy: true,
     };
     release_admission();
     snapshot.antigravity_bypass_accounts = accounts

@@ -2011,6 +2011,57 @@ fn startup_request(
     receive_start(stream, codec, request_id, Some(proof))
 }
 
+/// A linked daemon can speak this wire version without enforcing a saved
+/// Antigravity policy. Check the connection that will actually start the
+/// provider, keeping the saved recipe and any confirmed mode intact.
+fn require_antigravity_resume_policy(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    next: &mut u64,
+    proof: &HostSessionProof,
+    request: &ClientRequest,
+) -> Result<(), StartFailure> {
+    use crate::{
+        agent::Provider,
+        device_service::{Operation, Reply},
+    };
+
+    let session = match request {
+        ClientRequest::ChatStart {
+            session,
+            source: None,
+            ..
+        }
+        | ClientRequest::ChatStartInPane { session, .. } => session,
+        _ => return Ok(()),
+    };
+    if session.launch.provider != Provider::Antigravity
+        || session.launch.session_id.is_none()
+        || super::antigravity_names_permissions(&session.launch.recipe)
+    {
+        return Ok(());
+    }
+    let response = startup_request(
+        stream,
+        codec,
+        next,
+        proof,
+        ClientRequest::DeviceOperation {
+            operation: Operation::AccountsRead,
+        },
+    )?;
+    if let ServerResponse::DeviceOperation {
+        reply: Reply::Accounts(accounts),
+    } = response
+        && accounts["supports_antigravity_resume_policy"].as_bool() == Some(true)
+    {
+        return Ok(());
+    }
+    Err(StartFailure::retry(
+        "This device cannot preserve the saved Antigravity permission mode. Update cagents on the device and try again.",
+    ))
+}
+
 fn read_queue_before_direct_restart(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
@@ -3064,6 +3115,15 @@ impl ClientHandle {
                 wake.as_ref(),
             )?
         };
+        if crate::device::is_remote() {
+            require_antigravity_resume_policy(
+                &mut stream,
+                &mut codec,
+                &mut attach_request,
+                &proof,
+                &request,
+            )?;
+        }
         if let ClientRequest::ChatStart { session, .. } = &request
             && resumed_from.is_some()
         {
@@ -4527,5 +4587,7 @@ pub mod fixture {
     }
 }
 
+#[cfg(test)]
+mod antigravity_resume_tests;
 #[cfg(test)]
 mod tests;
