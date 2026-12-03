@@ -1303,6 +1303,7 @@ pub(super) fn try_authorize_command(
     authorize_command_for(command, None, true)
 }
 
+#[cfg(feature = "host")]
 pub(super) fn authorize_sign_out_command(
     command: &std::process::Command,
     account: (Provider, Uuid),

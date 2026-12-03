@@ -1228,6 +1228,7 @@ struct Group {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AccountAdmission {
     Launch,
+    #[cfg(feature = "host")]
     SignOut((Provider, uuid::Uuid)),
     /// Only used under the enclosing Antigravity probe deadline.
     Probe,
@@ -1258,6 +1259,7 @@ impl Group {
                     AccountAdmission::Launch => {
                         super::registry::authorize_command(command.as_std())
                     }
+                    #[cfg(feature = "host")]
                     AccountAdmission::SignOut(account) => {
                         super::registry::authorize_sign_out_command(command.as_std(), account)
                     }
