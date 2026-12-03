@@ -134,6 +134,28 @@ class LeaseTiming(unittest.TestCase):
             self.assertEqual(timing.linker_sample(100, 1000), {(201, 2010)})
             self.assertIsNone(timing.linker_sample(100, 1001))
 
+    def test_linker_lower_bound_excludes_both_scan_durations(self):
+        now = 0
+
+        def scan(pid, start_tick):
+            nonlocal now
+            now += 20_000_000
+            return {(201, 2010)}
+
+        def wait(period):
+            nonlocal now
+            now += 100_000_000
+
+        stop = unittest.mock.Mock()
+        stop.is_set.side_effect = [False, False, True]
+        stop.wait.side_effect = wait
+        elapsed = [0]
+        with patch.object(timing, "process_state", return_value=("rustc", 1, 1000)), \
+                patch.object(timing, "linker_sample", side_effect=scan), \
+                patch.object(timing.time, "monotonic_ns", side_effect=lambda: now):
+            timing.observe_linkers(100, stop, elapsed)
+        self.assertEqual(elapsed, [100_000_000])
+
 
 if __name__ == "__main__":
     unittest.main()

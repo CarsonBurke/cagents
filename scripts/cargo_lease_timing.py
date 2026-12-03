@@ -278,17 +278,18 @@ def observe_linkers(pid, stop, elapsed):
     if root is None:
         return
     previous = set()
-    sampled_at = time.monotonic_ns()
+    previous_finished = 0
     while not stop.is_set():
+        started = time.monotonic_ns()
         found = linker_sample(pid, root[2])
-        now = time.monotonic_ns()
+        finished = time.monotonic_ns()
         if found is None:
             return
-        # Count at most one period if the same live linker survives both
-        # observations. Concurrent linkers share that portion of wall time.
+        # Count only the gap between two scans that saw the same live linker.
+        # Its observation can fall anywhere inside either scan.
         if found & previous:
-            elapsed[0] += min(POLL_NS, now - sampled_at)
-        previous, sampled_at = found, now
+            elapsed[0] += min(POLL_NS, started - previous_finished)
+        previous, previous_finished = found, finished
         stop.wait(POLL_SECONDS)
 
 
