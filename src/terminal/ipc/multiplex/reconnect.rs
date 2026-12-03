@@ -5,6 +5,9 @@
 //! budget. It never sends an application request or reopens a logical stream
 //! from a previous epoch. The owner receives newly admitted lanes and decides
 //! which operations to issue on them.
+//! A fixed lane admission is all-or-none when old chunks hold receive grants.
+//! Keeping control available under bulk pressure needs per-lane admission
+//! negotiated by both peers with the shared receive budget.
 
 use std::{collections::BTreeMap, future::Future, io, time::Duration};
 
@@ -57,8 +60,6 @@ enum Error {
     IncompleteProof,
     #[error("the daemon rejected the pinned reconnect")]
     Rejected,
-    #[error("a new multiplex binding would replace an unconsumed binding")]
-    BindingPending,
     #[error("the multiplex epoch counter is exhausted")]
     EpochExhausted,
     #[error(transparent)]
@@ -77,6 +78,8 @@ async fn no_owner(status: &watch::Sender<Status>, bindings: &mpsc::Sender<Bindin
 /// One future dials for all waiters. Dropping the last observer or the binding
 /// owner drops the attempt. Connectors must consequently own their sockets
 /// inside the dial future, without a detached blocking handshake.
+/// The binding owner drains its queue independently of status, because watch
+/// receivers can skip intermediate Ready states.
 async fn run<Attempt: Future<Output = Result<Admitted, DialFailure>>>(
     initial: Admitted,
     attempt_timeout: Duration,
@@ -93,15 +96,18 @@ async fn run<Attempt: Future<Output = Result<Admitted, DialFailure>>>(
     let mut epoch: u64 = 0;
     let mut admitted = initial;
     loop {
-        if status.is_closed() || bindings.is_closed() {
-            return Ok(());
-        }
+        // Hold at most one admitted replacement while the owner takes the
+        // last binding. The old driver has already relinquished its lanes.
+        let permit = tokio::select! {
+            biased;
+            () = no_owner(&status, &bindings) => return Ok(()),
+            permit = bindings.reserve() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return Ok(()),
+            },
+        };
         let (driver, lanes) = Driver::new(admitted.socket, budget.clone(), admitted.streams)?;
-        match bindings.try_send(Binding { epoch, lanes }) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => return Err(Error::BindingPending),
-        }
+        permit.send(Binding { epoch, lanes });
         if status.send(Status::Ready(epoch)).is_err() {
             return Ok(());
         }
@@ -153,6 +159,7 @@ fn connection_ended(error: &DriverError) -> bool {
                 | io::ErrorKind::ConnectionReset
                 | io::ErrorKind::ConnectionAborted
                 | io::ErrorKind::NotConnected
+                | io::ErrorKind::UnexpectedEof
         ),
         _ => false,
     }

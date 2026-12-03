@@ -1,6 +1,10 @@
 use std::{collections::VecDeque, num::NonZeroU32};
 
-use tokio::{io::AsyncReadExt, sync::oneshot, task::JoinHandle};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::oneshot,
+    task::JoinHandle,
+};
 
 use crate::model::{BootId, HostIncarnation, HostSessionId};
 
@@ -162,10 +166,7 @@ async fn waiters_share_retries_and_bind_once_without_replaying_an_old_request() 
         receives(peer.lanes.get_mut(&CONTROL).unwrap(), b"fresh request").await;
         drop(rebound);
         supervisor.await.unwrap().unwrap();
-        assert!(matches!(
-            peer.driver.await.unwrap(),
-            Err(DriverError::Disconnected)
-        ));
+        assert!(connection_ended(&peer.driver.await.unwrap().unwrap_err()));
     })
     .await
     .expect("waiters stalled the reconnect or duplicated a binding");
@@ -187,11 +188,12 @@ async fn a_different_incarnation_is_rejected_before_starting_the_driver() {
             initial,
             DEADLINE,
             RETRY,
-            async move |expected: &HostSessionProof| {
-                assert_eq!(expected, &proof("initial"));
-                Ok(replacement
+            move |expected| {
+                assert_eq!(expected, proof("initial"));
+                let admitted = replacement
                     .take()
-                    .expect("no retry after the proof changed"))
+                    .expect("no retry after the proof changed");
+                async move { Ok(admitted) }
             },
             bound,
             status,
@@ -253,4 +255,166 @@ async fn cancelling_every_waiter_closes_the_in_progress_reconnect_socket() {
     })
     .await
     .expect("cancelling disconnected waiters leaked the dial or rebound");
+}
+
+#[tokio::test]
+async fn a_peer_close_during_a_frame_reconnects_with_the_pinned_proof() {
+    timeout(DEADLINE, async {
+        // Two prefix bytes, then a complete prefix declaring five payload bytes
+        // with only one byte present before the peer closes.
+        for fragment in [&[0, 0][..], &[0, 0, 0, 5, 0][..]] {
+            let pin = proof("initial");
+            let (socket, mut old_peer) = UnixStream::pair().unwrap();
+            let initial = Admitted {
+                socket,
+                proof: pin.clone(),
+                streams: STREAMS.to_vec(),
+            };
+            let (replacement, mut peer) = Peer::admitted_pair(pin.clone());
+            let mut replacement = Some(replacement);
+            let (bound, mut epochs) = mpsc::channel(1);
+            let (status, mut state) = watch::channel(Status::Starting);
+            let supervisor = tokio::spawn(run(
+                initial,
+                DEADLINE,
+                RETRY,
+                move |expected| {
+                    assert_eq!(expected, pin);
+                    let admitted = replacement.take().expect("only one retry after truncation");
+                    async move { Ok(admitted) }
+                },
+                bound,
+                status,
+            ));
+
+            let first = epochs.recv().await.unwrap();
+            wait_state(&mut state, Status::Ready(0)).await;
+            old_peer.write_all(fragment).await.unwrap();
+            drop(old_peer);
+            let rebound = epochs.recv().await.unwrap();
+            assert_eq!(rebound.epoch, 1);
+            wait_state(&mut state, Status::Ready(1)).await;
+            assert!(first.lanes[&CONTROL].queue(b"stale").await.is_err());
+            rebound.lanes[&CONTROL].queue(b"fresh").await.unwrap();
+            receives(peer.lanes.get_mut(&CONTROL).unwrap(), b"fresh").await;
+
+            drop(state);
+            supervisor.await.unwrap().unwrap();
+            assert!(connection_ended(&peer.driver.await.unwrap().unwrap_err()));
+        }
+    })
+    .await
+    .expect("peer truncation stalled a pinned replacement");
+}
+
+#[tokio::test]
+async fn admission_waits_for_the_previous_binding_to_be_taken() {
+    timeout(DEADLINE, async {
+        for drain_binding in [true, false] {
+            let pin = proof("initial");
+            let (initial, old_peer) = Peer::admitted_pair(pin.clone());
+            let (replacement, mut peer) = Peer::admitted_pair(pin.clone());
+            let (admitting, admitted) = oneshot::channel();
+            let mut replacement = Some((replacement, admitting));
+            let (bound, mut epochs) = mpsc::channel(1);
+            let (status, mut state) = watch::channel(Status::Starting);
+            let supervisor = tokio::spawn(run(
+                initial,
+                DEADLINE,
+                RETRY,
+                move |expected| {
+                    assert_eq!(expected, pin);
+                    let (admitted, admitting) = replacement.take().expect("only one replacement");
+                    async move {
+                        admitting.send(()).unwrap();
+                        Ok(admitted)
+                    }
+                },
+                bound,
+                status,
+            ));
+
+            wait_state(&mut state, Status::Ready(0)).await;
+            old_peer.cut().await;
+            admitted.await.unwrap();
+            assert_eq!(*state.borrow(), Status::Reconnecting(0));
+            assert!(!supervisor.is_finished());
+
+            if drain_binding {
+                let first = epochs.recv().await.unwrap();
+                assert_eq!(first.epoch, 0);
+                assert!(first.lanes[&CONTROL].queue(b"stale").await.is_err());
+                let rebound = epochs.recv().await.unwrap();
+                assert_eq!(rebound.epoch, 1);
+                wait_state(&mut state, Status::Ready(1)).await;
+                rebound.lanes[&CONTROL].queue(b"fresh").await.unwrap();
+                receives(peer.lanes.get_mut(&CONTROL).unwrap(), b"fresh").await;
+                assert!(matches!(
+                    epochs.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+            }
+
+            drop(epochs);
+            supervisor.await.unwrap().unwrap();
+            assert!(connection_ended(&peer.driver.await.unwrap().unwrap_err()));
+        }
+    })
+    .await
+    .expect("the dead binding prevented replacement or owner cancellation");
+}
+
+#[tokio::test]
+async fn a_static_admission_that_exceeds_the_budget_closes_as_a_unit() {
+    use super::super::{BULK_WINDOW, CONTROL_RESERVE, MAX_RECEIVE_BYTES};
+
+    timeout(DEADLINE, async {
+        let pin = proof("initial");
+        let (initial, old_peer) = Peer::admitted_pair(pin.clone());
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let bulk_windows =
+            u32::try_from((MAX_RECEIVE_BYTES - CONTROL_RESERVE) / BULK_WINDOW as usize).unwrap();
+        let streams = (2..=bulk_windows + 1)
+            .map(|id| (StreamId::new(id).unwrap(), Traffic::Bulk))
+            .chain([(CONTROL, Traffic::Control)])
+            .collect();
+        let mut replacement = Some(Admitted {
+            socket,
+            proof: pin.clone(),
+            streams,
+        });
+        let (bound, mut epochs) = mpsc::channel(1);
+        let (status, mut state) = watch::channel(Status::Starting);
+        let supervisor = tokio::spawn(run(
+            initial,
+            DEADLINE,
+            RETRY,
+            move |expected| {
+                assert_eq!(expected, pin);
+                let admitted = replacement.take().expect("one fixed admission");
+                async move { Ok(admitted) }
+            },
+            bound,
+            status,
+        ));
+
+        let mut first = epochs.recv().await.unwrap();
+        wait_state(&mut state, Status::Ready(0)).await;
+        old_peer.lanes[&BULK].queue(b"held").await.unwrap();
+        let Some(LaneEvent::Data(held)) = first.lanes.get_mut(&BULK).unwrap().receive().await
+        else {
+            panic!("the original bulk lane did not receive its chunk");
+        };
+        old_peer.cut().await;
+        assert!(matches!(
+            supervisor.await.unwrap(),
+            Err(Error::Flow(FlowError::ReceiveLimit))
+        ));
+        assert_eq!(*state.borrow(), Status::Reconnecting(0));
+        assert!(epochs.recv().await.is_none());
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+        assert_eq!(held.bytes(), b"held");
+    })
+    .await
+    .expect("a fixed admission oversubscribed retained receive grants");
 }
