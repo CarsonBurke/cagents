@@ -2629,7 +2629,7 @@ fn start_publishing(
     }
     let antigravity_policy = if login_resume && session.launch.provider == Provider::Antigravity {
         Some(direct_resume
-            .and_then(|(original, _, _)| original.handle.antigravity_startup_policy())
+                .and_then(|(original, _, _)| original.handle.stopped_antigravity_policy())
             .ok_or_else(|| retryable_unavailable(
                 "The stopped Antigravity conversation's original permission policy could not be verified. Its input is kept."
             ))?)

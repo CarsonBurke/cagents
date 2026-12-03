@@ -574,6 +574,90 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
 }
 
 #[test]
+fn stopped_antigravity_recovers_a_mode_confirmed_after_readiness() {
+    if isolated("host::agent_execution::tests::acp_mode::stopped_antigravity_recovers_a_mode_confirmed_after_readiness").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let provider = install_fixture_provider(root, "agy", "agy");
+    std::fs::create_dir_all(root.join("home/.gemini/antigravity-cli")).unwrap();
+    let mut session = chat::fresh_session(
+        Provider::Antigravity,
+        TerminalId::new(),
+        root.join("project"),
+        &crate::account::Account::system(Provider::Antigravity),
+    )
+    .unwrap();
+    session.launch.recipe.arguments = vec!["--mode".into(), "auto".into()];
+    let id = session.id;
+    let request = |request| crate::host::chat::process(&host, 17, request).unwrap();
+    request(ClientRequest::ChatStart {
+        session,
+        source: None,
+        terminate_source: false,
+        execution_environment: Default::default(),
+    });
+    let old = host.lock().unwrap().chats[&id].handle.clone();
+    eventually(|| old.is_ready(), "the Auto fixture did not open");
+    assert_eq!(old.permission_mode().as_deref(), Some("auto"));
+    let command = |command| {
+        request(ClientRequest::ChatCommand {
+            chat_id: id,
+            command,
+        })
+    };
+    command(Command::SetPermissionMode {
+        mode: "plan".into(),
+    });
+    eventually(
+        || old.permission_mode().as_deref() == Some("plan"),
+        "the provider did not acknowledge Plan",
+    );
+    let signed_out = provider.join("signed-out");
+    std::fs::write(&signed_out, "").unwrap();
+    std::fs::write(provider.join("exit-after-auth-refusal"), "").unwrap();
+    command(Command::Prompt {
+        text: "A prompt refused for sign-in".into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Send,
+    });
+    eventually(
+        || old.is_completed(),
+        "the provider did not exit after the refusal",
+    );
+    assert!(
+        old.failure()
+            .is_some_and(|failure| chat::requires_sign_in(Provider::Antigravity, &failure))
+    );
+    assert_eq!(old.stopped_antigravity_policy().unwrap().mode(), "plan");
+
+    let source = host.lock().unwrap().chats[&id].current_session();
+    assert!(source.launch.session_id.is_some());
+    std::fs::remove_file(signed_out).unwrap();
+    let ServerResponse::ChatAttached { session, snapshot } =
+        request(ClientRequest::ChatResumeDirect {
+            source: source.clone(),
+            execution_environment: Default::default(),
+        })
+    else {
+        panic!("the exact stopped chat did not reopen");
+    };
+    assert_eq!(session, source);
+    assert!(snapshot.ready && !snapshot.exited);
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
+    assert_eq!(
+        frames(&provider)
+            .iter()
+            .filter(|frame| frame["method"] == "session/prompt")
+            .count(),
+        1
+    );
+    request(ClientRequest::ChatClose { chat_id: id });
+}
+
+#[test]
 fn cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
     resume_unnamed_acp_agent(
         "host::agent_execution::tests::acp_mode::cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once",

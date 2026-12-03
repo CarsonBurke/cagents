@@ -632,9 +632,14 @@ pub trait Adapter: Send {
         None
     }
 
-    /// Private permission evidence captured when a local Antigravity adapter
-    /// prepares its process, even if sign-in fails before the session opens.
+    /// The private permission configuration pinned when the actor was prepared.
     fn antigravity_startup_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
+        None
+    }
+
+    /// Private Antigravity permission evidence when the local actor stops.
+    /// The adapter can preserve a policy even if sign-in failed before open.
+    fn stopped_antigravity_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
         None
     }
 

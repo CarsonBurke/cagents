@@ -5970,6 +5970,24 @@ fn mode_choices(acp: &Acp) -> Vec<String> {
     }
 }
 
+#[test]
+fn stopped_antigravity_ignores_early_mode_reports_and_refuses_unconfirmed_live_changes() {
+    let mut acp = Acp::new(&antigravity::PROFILE);
+    acp.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
+        mode: "plan".into(),
+        pinned: None,
+    });
+    acp.config.learn(&agy_new());
+    assert_eq!(acp.config.current_mode(), Some("default"));
+    assert_eq!(acp.stopped_antigravity_policy().unwrap().mode(), "plan");
+
+    acp.config.mode_changed("plan");
+    acp.become_ready(&mut Step::default());
+    assert_eq!(acp.stopped_antigravity_policy().unwrap().mode(), "plan");
+    acp.config.mode_changed("auto");
+    assert!(acp.stopped_antigravity_policy().is_none());
+}
+
 /// Antigravity's ACP server reports `default` whether or not it was told to
 /// approve everything, so that a conversation which does is not shown, and
 /// never offered, as one that asks.

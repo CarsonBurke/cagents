@@ -552,6 +552,8 @@ struct Acp {
     last_saved_antigravity_mode: Option<String>,
     permission_settings: Option<antigravity::PermissionSettings>,
     antigravity_startup_policy: Option<antigravity::StartupPermissionPolicy>,
+    /// Set once ready, then advanced only by an acknowledged mode request.
+    antigravity_authorized_mode: Option<String>,
     /// Whether the agent approves every tool request itself, which it shows
     /// no sign of: its mode stays the one it started in.
     bypass: bool,
@@ -604,6 +606,7 @@ impl Acp {
             last_saved_antigravity_mode: None,
             permission_settings: None,
             antigravity_startup_policy: None,
+            antigravity_authorized_mode: None,
             bypass: false,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
@@ -1163,6 +1166,12 @@ impl Acp {
                 };
                 let confirmed = replied && self.config.confirms_mode(&setter, mode);
                 if confirmed
+                    && self.stage == Stage::Ready
+                    && self.antigravity_authorized_mode.is_some()
+                {
+                    self.antigravity_authorized_mode = Some(self.shown_mode(mode));
+                }
+                if confirmed
                     && (self.stage == Stage::Configuring
                         || (std::ptr::eq(self.profile, &antigravity::PROFILE)
                             && !self.first_prompt_started))
@@ -1197,6 +1206,10 @@ impl Acp {
         if self.stage == Stage::Failed {
             return;
         }
+        self.antigravity_authorized_mode = self
+            .antigravity_startup_policy
+            .as_ref()
+            .map(|policy| policy.mode().to_owned());
         step.events.push(self.capabilities());
         step.events.push(Event::Ready(true));
         step.events.push(Event::Status {
@@ -2650,6 +2663,24 @@ fn tool_item(id: String, content: ItemContent) -> Item {
 impl Adapter for Acp {
     fn antigravity_startup_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
         self.antigravity_startup_policy.clone()
+    }
+
+    fn stopped_antigravity_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
+        let mut policy = self.antigravity_startup_policy.clone()?;
+        if let Some(mode) = self.antigravity_authorized_mode.as_ref() {
+            if !self.bypass
+                && self
+                    .config
+                    .current_mode()
+                    .map(|mode| self.shown_mode(mode))
+                    .as_ref()
+                    != Some(mode)
+            {
+                return None;
+            }
+            policy.mode.clone_from(mode);
+        }
+        Some(policy)
     }
 
     fn delegation_restriction(&self) -> Option<&'static str> {

@@ -101,6 +101,8 @@ Environment switches:
 Files under FAKE_ACP_STATE switch states that last across processes:
   signed-out      every new or loaded session and every prompt is refused as
                   signed out; Muse's `logout` writes it and `login` removes it
+  exit-after-auth-refusal  close the provider cleanly after refusing a prompt
+                  for sign-in
   no-allowance    every prompt is refused as a login with no usage allowance,
                   and Muse's `usage --json` reports no allowance
   hang-probe      a session opened by a probe (`--app-data-dir`) never answers
@@ -776,7 +778,11 @@ class Agent:
         if session is None:
             return fail(id, -32002, "Unknown session")
         if AUTH == "prompt" or logged_out():
-            return signed_out(id)
+            signed_out(id)
+            if marked("exit-after-auth-refusal"):
+                # The reply is flushed. Exit without waiting on the stdin reader.
+                os._exit(0)
+            return
         if marked("no-allowance"):
             return no_allowance(id)
         self.cancelled.discard(session.id)

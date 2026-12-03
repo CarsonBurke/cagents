@@ -31,11 +31,11 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
     {
         return None;
     }
-    // Opening or applying the initial settings can fail before the provider
-    // confirms the intended mode, or while it still reports an earlier mode.
+    // The stopped adapter seals its prepared mode, or the last mode it
+    // acknowledged after readiness when its final state agrees.
     let permission_mode = if source.launch.provider == crate::agent::Provider::Antigravity {
         handle
-            .antigravity_startup_policy()
+            .stopped_antigravity_policy()
             .map(|policy| policy.mode().to_owned())
     } else {
         handle.permission_mode()
