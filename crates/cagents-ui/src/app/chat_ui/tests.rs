@@ -19491,7 +19491,7 @@ fn a_discarded_card_never_strands_a_start() {
 }
 
 #[test]
-fn codex_return_publishes_only_the_switch_from_the_original_chat() {
+fn codex_return_keeps_its_source_when_provider_settings_change() {
     use crate::workspace_model::views::{Change, same_source_kind};
 
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -19512,8 +19512,42 @@ fn codex_return_publishes_only_the_switch_from_the_original_chat() {
         host_incarnation: proof.host_incarnation.clone(),
     };
 
+    // The live provider's settings change the reader's presentation and
+    // leave the saved launch alone.
+    let (target, handle) = {
+        let runtime = chat_runtime(&app, card);
+        (runtime.target, runtime.handle().unwrap().clone())
+    };
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.selected_model = Some("provider-model".into());
+        snapshot.reasoning = Some("high".into());
+        snapshot.permission_mode = Some("readOnly".into());
+    });
+    assert_eq!(&chat_runtime(&app, card).session, session);
+    assert_eq!(app.card_state(card).unwrap().kind, original.kind);
+
     drop(app.update(Message::ChatUi(Action::Switch(card))));
     let target = app.chat_ui.phases[&card].target();
+    republish(&handle, |snapshot| {
+        snapshot.permission_mode = Some("workspaceWrite".into());
+    });
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    assert_eq!(
+        handle.snapshot().permission_mode.as_deref(),
+        Some("workspaceWrite")
+    );
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.snapshot.selected_model.as_deref(),
+        Some("provider-model")
+    );
+    assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("high"));
+    assert_eq!(
+        runtime.snapshot.permission_mode.as_deref(),
+        Some("readOnly")
+    );
+    assert_eq!(&runtime.session, session);
+    assert_eq!(app.card_state(card).unwrap().kind, original.kind);
     drop(app.update(Message::ChatUi(Action::HandoffFinished(
         target,
         Ok(cli.clone()),
@@ -19530,6 +19564,8 @@ fn codex_return_publishes_only_the_switch_from_the_original_chat() {
     };
     assert!(same_source_kind(&before.kind, &original.kind));
     assert_eq!(pane.kind, CardKind::Terminal(cli.clone()));
+    assert!(!app.chat_ui.phases.contains_key(&card));
+    assert!(!app.notices.has(NoticeKey::ChatReturn(card)));
     assert_eq!(
         app.chat_ui.parked[&card].session.terminal.as_deref(),
         Some(&cli)

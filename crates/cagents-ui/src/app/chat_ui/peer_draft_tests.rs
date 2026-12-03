@@ -2,6 +2,7 @@
 //! message has to end up attached to that conversation, not left on a draft
 //! that offers to start it again.
 use super::*;
+use crate::app::shared_views::PANE_KEPT;
 use crate::app::workspace_model_sync::{ModelUpdate, test_server};
 use crate::workspace_model::views::{Change, Pane, Scope, View};
 
@@ -1797,6 +1798,310 @@ fn a_permission_change_keeps_a_model_another_window_chose_meanwhile() {
         .acknowledge_view_edit(Scope::Channel(peer.channel), Some(operation));
     assert!(peer.app.shared_views.pending.is_empty());
     shows_both(&peer.app);
+}
+
+#[test]
+fn local_return_reports_peer_settings_changes_and_keeps_the_draft() {
+    let mut peer = peer();
+    let card = peer.card;
+    write(&mut peer.app, card, "my unsent draft");
+    let reader = draft_runtime(&peer.app, card).target;
+    Arc::make_mut(&mut peer.app.chat_runtime_mut(reader).unwrap().snapshot)
+        .capabilities
+        .permission_modes = ["default", PLAN_MODE].map(String::from).to_vec();
+    assert!(!peer.app.workspace_write_held());
+    drop(peer.app.update(Message::ChatUi(Action::Switch(card))));
+    let Some(Phase::Returning {
+        target,
+        local: Some(plan),
+        ..
+    }) = peer.app.chat_ui.phases.get(&card)
+    else {
+        panic!("expected a local terminal return in flight");
+    };
+    let target = *target;
+    assert_eq!(plan.session, peer.draft);
+
+    // A stale click in this window stays blocked. The other windows can
+    // still save their choices through the ordinary shared view.
+    drop(peer.app.update(Message::ChatUi(Action::PermissionMode(
+        reader,
+        PLAN_MODE.into(),
+    ))));
+    assert_eq!(draft_runtime(&peer.app, card).session, peer.draft);
+    assert_eq!(
+        peer.app.card_state(card).unwrap().kind,
+        CardKind::Chat(peer.draft.clone())
+    );
+
+    let mut registry = peer.app.workspace_model.views[0].clone();
+    let before = registry.panes[0].clone();
+    let mut choice = before.clone();
+    let CardKind::Chat(chosen) = &mut choice.kind else {
+        unreachable!();
+    };
+    draft_choice::set(chosen, &(Some("peer-model".into()), Some("low".into())));
+    assert!(
+        registry
+            .apply(&Change::Update {
+                before: before.clone(),
+                pane: choice,
+            })
+            .unwrap()
+    );
+
+    let mut launch = before.clone();
+    let CardKind::Chat(configured) = &mut launch.kind else {
+        unreachable!();
+    };
+    set_peer_draft_account(configured);
+    set_draft_permission_mode(&mut configured.launch.recipe, Provider::Claude, PLAN_MODE);
+    assert!(!registry.source_update_conflicts(&before, &launch));
+    assert!(
+        registry
+            .apply(&Change::Update {
+                before,
+                pane: launch
+            })
+            .unwrap()
+    );
+    let saved = registry.panes[0].kind.clone();
+    let CardKind::Chat(revised) = &saved else {
+        unreachable!();
+    };
+    assert_ne!(revised.launch.recipe, peer.draft.launch.recipe);
+    assert_eq!(
+        draft_choice::get(revised),
+        Some((Some("peer-model".into()), Some("low".into())))
+    );
+    drop(project(&mut peer.app, peer.channel, card, saved.clone()));
+    assert_eq!(peer.app.card_state(card).unwrap().kind, saved);
+    assert_eq!(draft_runtime(&peer.app, card).session, peer.draft);
+
+    drop(
+        peer.app
+            .update(Message::ChatUi(Action::ReturnedLocally(target, Ok(())))),
+    );
+
+    let notice = peer
+        .app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::ChatReturn(card)))
+        .expect("the return reports why the terminal did not open");
+    assert!(notice.notice.answers_request);
+    assert!(
+        notice
+            .notice
+            .details
+            .as_deref()
+            .is_some_and(|detail| detail.contains("settings changed"))
+    );
+    assert_eq!(peer.app.card_state(card).unwrap().kind, saved);
+    assert!(peer.app.card_state(card).unwrap().existence.is_open());
+    let runtime = draft_runtime(&peer.app, card);
+    assert_eq!(&runtime.session, revised);
+    assert_eq!(runtime.composer.text().trim_end(), "my unsent draft");
+    assert_eq!(
+        runtime.snapshot.selected_model.as_deref(),
+        Some("peer-model")
+    );
+    assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("low"));
+    assert_eq!(runtime.snapshot.permission_mode.as_deref(), Some(PLAN_MODE));
+    assert!(peer.app.chat_ui.phases.is_empty());
+    assert_eq!(peer.app.workspace.order().collect::<Vec<_>>(), [card]);
+    assert!(peer.app.chat_switch_ready(card));
+
+    drop(peer.app.update(Message::ChatUi(Action::Switch(card))));
+    let Some(Phase::Returning {
+        local: Some(plan), ..
+    }) = peer.app.chat_ui.phases.get(&card)
+    else {
+        panic!("expected a retry using the revised draft");
+    };
+    assert_eq!(&plan.session, revised);
+    assert!(
+        plan.launch
+            .arguments
+            .windows(2)
+            .any(|args| args[0] == "--permission-mode" && args[1] == PLAN_MODE)
+    );
+}
+
+fn set_peer_draft_account(draft: &mut chat::Session) {
+    let recipe = &mut draft.launch.recipe;
+    let account = Account::managed(
+        Provider::Claude,
+        uuid::Uuid::new_v4(),
+        recipe.working_directory.join("peer-account"),
+    );
+    bind_chat_account(recipe, &account).unwrap();
+}
+
+fn close_during_local_return(peer: &mut Peer) -> Target {
+    let card = peer.card;
+    drop(peer.app.update(Message::ChatUi(Action::Switch(card))));
+    drop(peer.app.update(Message::CloseCard(card)));
+    let Some(Phase::Returning {
+        target,
+        local: Some(_),
+        close_requested: true,
+    }) = peer.app.chat_ui.phases.get(&card)
+    else {
+        panic!("expected Close to wait for the local return");
+    };
+    assert!(matches!(
+        peer.app.shared_views.removals.get(&card),
+        Some(Some(_))
+    ));
+    *target
+}
+
+fn project_peer_model_choice(peer: &mut Peer) -> chat::Session {
+    let mut saved = peer.draft.clone();
+    draft_choice::set(&mut saved, &(Some("peer-model".into()), Some("low".into())));
+    drop(project(
+        &mut peer.app,
+        peer.channel,
+        peer.card,
+        CardKind::Chat(saved.clone()),
+    ));
+    saved
+}
+
+fn pending_closes(peer: &Peer) -> impl Iterator<Item = &(uuid::Uuid, Scope, Change)> {
+    peer.app
+        .shared_views
+        .pending
+        .iter()
+        .filter(move |(_, _, change)| {
+            change.pane_id() == peer.card
+                && matches!(change, Change::Remove { .. } | Change::RemoveSource { .. })
+        })
+}
+
+#[test]
+fn close_during_local_return_uses_original_capture_after_peer_model_change() {
+    let mut peer = peer();
+    let card = peer.card;
+    let before = peer.app.workspace_model.views[0].panes[0].clone();
+    let target = close_during_local_return(&mut peer);
+    let saved = project_peer_model_choice(&mut peer);
+    assert_eq!(
+        peer.app.card_state(card).unwrap().kind,
+        CardKind::Chat(saved)
+    );
+    assert_eq!(draft_runtime(&peer.app, card).session, peer.draft);
+
+    drop(
+        peer.app
+            .update(Message::ChatUi(Action::ReturnedLocally(target, Ok(())))),
+    );
+    assert!(!peer.app.chat_ui.phases.contains_key(&card));
+    assert!(!peer.app.card_state(card).unwrap().existence.is_open());
+    assert!(!peer.app.workspace.order().any(|id| id == card));
+    assert!(
+        !peer.app.durable.cards.iter().any(|state| {
+            state.existence.is_open() && matches!(state.kind, CardKind::Terminal(_))
+        })
+    );
+    peer.app.publish_view_changes();
+    let published = pending_closes(&peer).cloned().collect::<Vec<_>>();
+    let [
+        (
+            _,
+            scope,
+            Change::RemoveSource {
+                before: captured, ..
+            },
+        ),
+    ] = published.as_slice()
+    else {
+        panic!("expected one removal with captured authority, got {published:?}");
+    };
+    assert_eq!(scope, &Scope::Channel(peer.channel));
+    assert_eq!(captured, &before);
+
+    drop(
+        peer.app
+            .update(Message::ChatUi(Action::ReturnedLocally(target, Ok(())))),
+    );
+    peer.app.publish_view_changes();
+    assert!(pending_closes(&peer).eq(&published));
+}
+
+fn assert_close_keeps_peer_draft(peer: &Peer, saved: &chat::Session) {
+    let card = peer.card;
+    let state = peer.app.card_state(card).unwrap();
+    assert!(state.existence.is_open());
+    assert_eq!(state.kind, CardKind::Chat(saved.clone()));
+    assert_eq!(&draft_runtime(&peer.app, card).session, saved);
+    assert_eq!(peer.app.workspace.order().collect::<Vec<_>>(), [card]);
+    assert!(!peer.app.chat_ui.phases.contains_key(&card));
+    assert!(pending_closes(peer).next().is_none());
+    assert!(!peer.app.durable.pending_pane_closes.contains_key(&card));
+    assert!(
+        peer.app
+            .notices
+            .recent()
+            .any(|entry| entry.notice.message == PANE_KEPT)
+    );
+}
+
+#[test]
+fn close_during_local_return_keeps_a_draft_with_changed_account_or_permission() {
+    for edit_account in [true, false] {
+        let mut peer = peer();
+        let card = peer.card;
+        write(&mut peer.app, card, "my unsent draft");
+        let target = close_during_local_return(&mut peer);
+        let mut saved = peer.draft.clone();
+        if edit_account {
+            set_peer_draft_account(&mut saved);
+        } else {
+            set_draft_permission_mode(&mut saved.launch.recipe, Provider::Claude, PLAN_MODE);
+        }
+        assert_ne!(saved.launch.recipe, peer.draft.launch.recipe);
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            card,
+            CardKind::Chat(saved.clone()),
+        ));
+        assert_eq!(draft_runtime(&peer.app, card).session, peer.draft);
+
+        drop(
+            peer.app
+                .update(Message::ChatUi(Action::ReturnedLocally(target, Ok(())))),
+        );
+        peer.app.publish_view_changes();
+        assert_close_keeps_peer_draft(&peer, &saved);
+        assert_eq!(
+            draft_runtime(&peer.app, card).composer.text().trim_end(),
+            "my unsent draft"
+        );
+    }
+}
+
+#[test]
+fn close_during_local_return_does_not_replace_a_missing_capture() {
+    let mut peer = peer();
+    let target = close_during_local_return(&mut peer);
+    let saved = project_peer_model_choice(&mut peer);
+    // A receipt can outlive its close reservation. The next capture must
+    // belong to a new Close, even when the registry still has this draft.
+    assert!(matches!(
+        peer.app.shared_views.removals.remove(&peer.card),
+        Some(Some(_))
+    ));
+
+    drop(
+        peer.app
+            .update(Message::ChatUi(Action::ReturnedLocally(target, Ok(())))),
+    );
+    peer.app.publish_view_changes();
+    assert_close_keeps_peer_draft(&peer, &saved);
+    assert!(!peer.app.shared_views.removals.contains_key(&peer.card));
 }
 
 /// Sends the draft `peer` shows.
