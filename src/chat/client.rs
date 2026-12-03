@@ -3700,8 +3700,13 @@ impl ClientHandle {
                     let _=visibility_stop.try_send(());
                     let _=reader_stream.shutdown(Shutdown::Both);
                     let replies=std::mem::take(&mut *pending.lock().unwrap_or_else(|p|p.into_inner()));
-                    for (request,reply) in replies {
-                        let _=reply.reply.try_send(if Some(request)==envelope.request_id { Ok(terminal.clone()) } else { Err("Chat was explicitly closed".into()) });
+                    for (request, reply) in replies {
+                        let result = if Some(request) == envelope.request_id && reply.asking_restart.is_none() {
+                            Ok(terminal.clone())
+                        } else {
+                            Err("Chat was explicitly closed".into())
+                        };
+                        let _ = reply.reply.try_send(result);
                     }
                     for (_,reply) in std::mem::take(&mut *file_pending.lock().unwrap_or_else(|p|p.into_inner())) {let _=reply.try_send(Err("Chat was explicitly closed".into()));}
                     for (_,reply) in std::mem::take(&mut *text_copy_pending.lock().unwrap_or_else(|p|p.into_inner())) {let _=reply.try_send(Err("Chat was explicitly closed".into()));}
