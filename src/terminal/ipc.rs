@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 pub(crate) mod client_session;
+#[doc(hidden)]
+pub mod multiplex;
 
 use crate::{
     instance,
