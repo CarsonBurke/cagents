@@ -76,6 +76,8 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 const MODELS_GRACE: Duration = Duration::from_secs(3);
 /// How often `finish` looks for the CLI to have exited on its own.
 const EXIT_POLL: Duration = Duration::from_millis(20);
+/// Async Antigravity probes wait this long between unsuccessful lock attempts.
+const ANTIGRAVITY_LOCK_RETRY: Duration = Duration::from_millis(100);
 
 /// Variables that would make a probe behave unlike the user's own shell:
 /// cagents' own launch handshake. A provider session's markers, such as
@@ -1162,7 +1164,8 @@ async fn run_provider_command_with_output(
         });
     }
 
-    let mut group = Group::spawn_inner(command, false, signing_out).await?;
+    let admission = signing_out.map_or(AccountAdmission::Launch, AccountAdmission::SignOut);
+    let mut group = Group::spawn_inner(command, false, admission).await?;
     let read = tokio::time::timeout(timeout, async {
         let mut stdout = group
             .child
@@ -1222,19 +1225,27 @@ struct Group {
     temp_dir: Option<crate::daemon::codex_temp::PrivateDir>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountAdmission {
+    Launch,
+    SignOut((Provider, uuid::Uuid)),
+    /// Only used under the enclosing Antigravity probe deadline.
+    Probe,
+}
+
 impl Group {
     /// Starts `command`. An executable that is still open for writing -
     /// just installed or updated, or inherited for an instant by a process
     /// another thread is forking - is busy rather than missing, so it is
     /// tried again a few times before the start counts as failed.
     async fn spawn(command: Command) -> Result<Self, String> {
-        Self::spawn_inner(command, false, None).await
+        Self::spawn_inner(command, false, AccountAdmission::Launch).await
     }
 
     async fn spawn_inner(
         mut command: Command,
         codex_temp: bool,
-        signing_out: Option<(Provider, uuid::Uuid)>,
+        admission: AccountAdmission,
     ) -> Result<Self, String> {
         use crate::daemon::codex_temp::{PrivateDir, TEMP_ENV_KEYS};
 
@@ -1243,13 +1254,29 @@ impl Group {
             let (returned, spawned) = tokio::task::spawn_blocking(move || {
                 // The blocking attempt can outlive its caller. Create the
                 // directory here so the spawned group's owner always has it.
-                let _account = match signing_out {
-                    Some(account) => {
+                let authorized = match admission {
+                    AccountAdmission::Launch => {
+                        super::registry::authorize_command(command.as_std())
+                    }
+                    AccountAdmission::SignOut(account) => {
                         super::registry::authorize_sign_out_command(command.as_std(), account)
                     }
-                    None => super::registry::authorize_command(command.as_std()),
-                }
-                .map_err(|error| error.to_string())?;
+                    AccountAdmission::Probe => {
+                        super::registry::try_authorize_command(command.as_std())
+                    }
+                };
+                let _account = match authorized {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        let error = error.into_io();
+                        if admission == AccountAdmission::Probe
+                            && error.kind() == io::ErrorKind::WouldBlock
+                        {
+                            return Ok((command, None));
+                        }
+                        return Err(error.to_string());
+                    }
+                };
                 let mut temp_dir = if codex_temp {
                     let inherited = command
                         .as_std()
@@ -1279,11 +1306,15 @@ impl Group {
                         temp_dir,
                     }
                 });
-                Ok::<_, String>((command, spawned))
+                Ok::<_, String>((command, Some(spawned)))
             })
             .await
             .map_err(|error| error.to_string())??;
             command = returned;
+            let Some(spawned) = spawned else {
+                tokio::time::sleep(ANTIGRAVITY_LOCK_RETRY).await;
+                continue;
+            };
             match spawned {
                 Ok(group) => return Ok(group),
                 Err(error)
@@ -1394,7 +1425,17 @@ impl Session {
 
     async fn spawn_inner(mut command: Command, codex_temp: bool) -> Result<Self, String> {
         command.stdin(Stdio::piped());
-        let mut group = Group::spawn_inner(command, codex_temp, None).await?;
+        Self::from_group(Group::spawn_inner(command, codex_temp, AccountAdmission::Launch).await?)
+    }
+
+    /// Used only under the enclosing Antigravity probe deadline.
+    async fn spawn_waiting_for_account(mut command: Command) -> Result<Self, String> {
+        command.stdin(Stdio::piped());
+        let group = Group::spawn_inner(command, false, AccountAdmission::Probe).await?;
+        Self::from_group(group)
+    }
+
+    fn from_group(mut group: Group) -> Result<Self, String> {
         let stdin = group.child.stdin.take();
         let stdout = group.stdout()?;
         Ok(Self {

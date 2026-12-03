@@ -1147,6 +1147,15 @@ impl std::fmt::Display for LaunchAccountError {
 
 impl std::error::Error for LaunchAccountError {}
 
+impl LaunchAccountError {
+    pub(super) fn into_io(self) -> io::Error {
+        match self {
+            Self::Unreadable(error) if error.kind() == io::ErrorKind::WouldBlock => error,
+            error => io::Error::other(error),
+        }
+    }
+}
+
 /// Unregistered managed homes this process is asking their provider about
 /// before restoring them to the registry. While one is listed, a spawn in
 /// that home is authorized as if it were registered, so the provider's own
@@ -1263,6 +1272,7 @@ pub fn authorize_spawn(
         provider,
         None,
         agy_home,
+        false,
     )
 }
 
@@ -1283,19 +1293,27 @@ fn antigravity_home(
 pub fn authorize_command(
     command: &std::process::Command,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-    authorize_command_for(command, None)
+    authorize_command_for(command, None, false)
+}
+
+/// An async probe waits for account admission inside its own deadline.
+pub(super) fn try_authorize_command(
+    command: &std::process::Command,
+) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
+    authorize_command_for(command, None, true)
 }
 
 pub(super) fn authorize_sign_out_command(
     command: &std::process::Command,
     account: (Provider, Uuid),
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-    authorize_command_for(command, Some(account))
+    authorize_command_for(command, Some(account), false)
 }
 
 fn authorize_command_for(
     command: &std::process::Command,
     signing_out: Option<(Provider, Uuid)>,
+    nonblocking: bool,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
     let mut arguments = Vec::new();
     let provider = command
@@ -1321,6 +1339,7 @@ fn authorize_command_for(
         None,
         signing_out,
         agy_home,
+        nonblocking,
     )
 }
 
@@ -1329,11 +1348,17 @@ fn authorize_installation<'a>(
     provider: Option<Provider>,
     signing_out: Option<(Provider, Uuid)>,
     agy_home: Option<&Path>,
+    nonblocking: bool,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
     match (Store::installation(), Homes::installation()) {
-        (Some(store), Some(homes)) => {
-            store.authorize_homes(&homes, home_of, provider, signing_out, agy_home)
-        }
+        (Some(store), Some(homes)) => store.authorize_homes(
+            &homes,
+            home_of,
+            provider,
+            signing_out,
+            agy_home,
+            nonblocking,
+        ),
         _ if signing_out.is_some() => Err(sign_out_not_pending()),
         _ if agy_home.is_some() => Err(unavailable_antigravity_home()),
         _ => Ok(None),
@@ -1344,7 +1369,25 @@ fn authorize_installation<'a>(
 pub(super) fn authorize_antigravity_probe(
     home: &Path,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-    authorize_installation(|_| None, Some(Provider::Antigravity), None, Some(home))
+    authorize_installation(
+        |_| None,
+        Some(Provider::Antigravity),
+        None,
+        Some(home),
+        false,
+    )
+}
+
+pub(super) fn try_authorize_antigravity_probe(
+    home: &Path,
+) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
+    authorize_installation(
+        |_| None,
+        Some(Provider::Antigravity),
+        None,
+        Some(home),
+        true,
+    )
 }
 
 fn sign_out_not_pending() -> LaunchAccountError {
@@ -1378,6 +1421,7 @@ impl Store {
             provider,
             None,
             agy_home,
+            false,
         )
     }
 
@@ -1388,6 +1432,7 @@ impl Store {
         provider: Option<Provider>,
         signing_out: Option<(Provider, Uuid)>,
         agy_home: Option<&Path>,
+        nonblocking: bool,
     ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
         let mut selected: Vec<_> = Account::PROVIDERS
             .into_iter()
@@ -1407,10 +1452,18 @@ impl Store {
         if selected.is_empty() && agy_home.is_none() {
             return Ok(None);
         }
-        let lock = homes
-            .lifecycle_lock()
-            .map_err(LaunchAccountError::Unreadable)?;
-        let registry = self.load().map_err(LaunchAccountError::Unreadable)?;
+        let lock = if nonblocking {
+            homes.try_lifecycle_lock()
+        } else {
+            homes.lifecycle_lock()
+        }
+        .map_err(LaunchAccountError::Unreadable)?;
+        let registry = if nonblocking {
+            self.try_load()
+        } else {
+            self.load()
+        }
+        .map_err(LaunchAccountError::Unreadable)?;
         if registry.is_newer() {
             return Err(LaunchAccountError::Unreadable(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1749,7 +1802,6 @@ impl Store {
         .map_err(|error| ListHeld::Registry.flock_error(error))
     }
 
-    #[cfg(feature = "host")]
     pub fn try_load(&self) -> io::Result<Registry> {
         let _lock = self.try_lock()?;
         read(&self.path())
@@ -2223,6 +2275,7 @@ mod tests {
                 None,
                 signing_out,
                 None,
+                false,
             )
         };
         let identity = Some((provider, key));
@@ -2254,6 +2307,7 @@ mod tests {
                     None,
                     identity,
                     None,
+                    false,
                 )
                 .is_err()
         );
@@ -2290,6 +2344,71 @@ mod tests {
         assert_eq!(ListHeld::of(&error), Some(ListHeld::Lifecycle));
         drop(held);
         assert!(store.try_load().is_ok() && homes.try_lifecycle_lock().is_ok());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn antigravity_probe_admission_yields_while_either_account_lock_is_held() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let store = Store::at(root.join("registry"));
+        let homes = Homes::at(root.join("homes"));
+        let home = root.join("linked-antigravity");
+        fs::create_dir(&home).unwrap();
+        let key = Uuid::new_v4();
+        store
+            .update(|registry| {
+                registry
+                    .link(
+                        Provider::Antigravity,
+                        key,
+                        home.clone(),
+                        None,
+                        Some(&homes),
+                        0,
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+
+        let authorize = || {
+            store
+                .authorize_homes(
+                    &homes,
+                    |_| None,
+                    Some(Provider::Antigravity),
+                    None,
+                    Some(&home),
+                    true,
+                )
+                .map_err(LaunchAccountError::into_io)
+        };
+        let while_held = |held| {
+            std::thread::scope(|scope| {
+                let (send, receive) = std::sync::mpsc::sync_channel(1);
+                scope.spawn(move || {
+                    let _ = send.send(authorize().map(|lease| lease.is_some()));
+                });
+                let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+                drop(held);
+                result.expect("probe admission waited for a held account lock")
+            })
+        };
+        let lifecycle = while_held(homes.lifecycle_lock().unwrap()).unwrap_err();
+        assert_eq!(ListHeld::of(&lifecycle), Some(ListHeld::Lifecycle));
+        let registry = while_held(store.lock().unwrap()).unwrap_err();
+        assert_eq!(ListHeld::of(&registry), Some(ListHeld::Registry));
+        assert!(authorize().unwrap().is_some());
+        store.update(|registry| registry.unregister(key)).unwrap();
+        let unlinked = authorize()
+            .err()
+            .expect("the original home is no longer linked");
+        assert!(matches!(
+            unlinked
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<LaunchAccountError>()),
+            Some(LaunchAccountError::UnregisteredAntigravityHome)
+        ));
     }
 
     #[cfg(feature = "host")]
@@ -2928,6 +3047,7 @@ mod tests {
                     Some(Provider::Claude),
                     None,
                     None,
+                    false,
                 )
                 .unwrap()
                 .is_some()

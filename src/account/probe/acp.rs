@@ -223,9 +223,9 @@ async fn open_antigravity_in(
         let attempt = tokio::task::spawn_blocking(move || {
             let _account = scoped_home
                 .as_deref()
-                .map(super::super::registry::authorize_antigravity_probe)
+                .map(super::super::registry::try_authorize_antigravity_probe)
                 .transpose()
-                .map_err(std::io::Error::other)?;
+                .map_err(super::super::registry::LaunchAccountError::into_io)?;
             revalidate_launch().map_err(std::io::Error::other)?;
             crate::secure_file::prepare_private_directory(&data)?;
             let root = Root::open_local(&data)?;
@@ -241,7 +241,7 @@ async fn open_antigravity_in(
         match attempt {
             Ok(claimed) => break claimed,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::time::sleep(super::ANTIGRAVITY_LOCK_RETRY).await;
             }
             Err(_) => return Err("Antigravity's probe directory could not be prepared".to_owned()),
         }
@@ -250,7 +250,7 @@ async fn open_antigravity_in(
     // Declared before the session, so it is dropped after the session's
     // process group is killed.
     let mut claim = Claim(Some(claimed));
-    let mut session = Session::spawn(command).await?;
+    let mut session = Session::spawn_waiting_for_account(command).await?;
     let result = open(&mut session, &workspace).await;
     let result = super::after_close(result, session.close()).await;
     if let Some(claimed) = claim.0.take() {
@@ -323,12 +323,14 @@ impl AntigravitySignInLaunch {
         std::thread::Builder::new()
             .name("cagents-antigravity-login".into())
             .spawn(move || {
-                let program = launch.executable();
-                let result = program.and_then(|program| {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|_| "Antigravity's sign-in check could not start")?;
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    finished(Err("Antigravity's sign-in check could not start".into()));
+                    return;
+                };
+                let result = launch.executable().and_then(|program| {
                     runtime.block_on(async {
                         tokio::select! {
                             result = verify_antigravity_sign_in(
@@ -338,6 +340,8 @@ impl AntigravitySignInLaunch {
                         }
                     })
                 });
+                // A filesystem operation can still be finishing on a blocking
+                // thread. Report the deadline to the chat before joining it.
                 finished(result);
             })
             .map_err(|_| "Antigravity's sign-in check could not start")?;
