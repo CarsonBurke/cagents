@@ -92,7 +92,7 @@ pub(super) fn completion_wake_record(
     session
 }
 
-pub(super) fn direct_completion_actor(
+pub(in crate::host) fn direct_completion_actor(
     script: &str,
     cwd: &std::path::Path,
     notify: impl Fn(Update) + Send + Sync + 'static,
