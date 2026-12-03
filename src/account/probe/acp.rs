@@ -142,7 +142,7 @@ fn keep_sign_in_private(home: &Path) {
 /// credentials. Anything else in its place, such as a file `agy` saved over
 /// the link when it renewed the sign-in, is replaced by the link again; a
 /// directory there is left alone.
-fn share_sign_in(data: &Path) {
+fn share_sign_in(data: &Path) -> std::io::Result<()> {
     let link = data.join(super::inputs::ANTIGRAVITY_SIGN_IN);
     let target = Path::new("..").join(super::inputs::ANTIGRAVITY_SIGN_IN);
     match std::fs::symlink_metadata(&link) {
@@ -151,16 +151,12 @@ fn share_sign_in(data: &Path) {
             if metadata.is_symlink()
                 && std::fs::read_link(&link).is_ok_and(|found| found == target) =>
         {
-            return;
+            return Ok(());
         }
-        Ok(metadata) if !metadata.is_dir() => {
-            if std::fs::remove_file(&link).is_err() {
-                return;
-            }
-        }
-        _ => return,
+        Ok(_) => std::fs::remove_file(&link)?,
+        Err(error) => return Err(error),
     }
-    let _ = std::os::unix::fs::symlink(&target, &link);
+    std::os::unix::fs::symlink(&target, &link)
 }
 
 /// Probes with `command`, an `agy acp` keeping its data in `data`.
@@ -173,23 +169,54 @@ fn share_sign_in(data: &Path) {
 /// conversation.
 async fn probe_antigravity_in(
     data: PathBuf,
-    mut command: Command,
+    command: Command,
     mut usage: Command,
     deadline: Instant,
     scoped_home: Option<&Path>,
 ) -> Result<Probed, String> {
+    let workspace = data.join("workspace");
+    let result = open_antigravity_in(data, command, scoped_home, None).await;
+    let Observed {
+        value: opened,
+        observed_at,
+    } = result?;
+    if !opened.signed_in {
+        return Ok(signed_out(opened.version.as_deref(), observed_at));
+    }
+    usage.current_dir(&workspace);
+    // Keep time to return the sign-in and catalog if quota stalls, including
+    // on a forced refresh that used part of its budget waiting for admission.
+    let quota_deadline = deadline
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let quota =
+        super::antigravity_usage::read(usage, opened.version.as_deref(), quota_deadline).await;
+    Ok(probed(opened, observed_at, quota))
+}
+
+/// Shared scratch-session exchange. No prompt or quota request goes here.
+async fn open_antigravity_in(
+    data: PathBuf,
+    mut command: Command,
+    scoped_home: Option<&Path>,
+    exact_home: Option<&crate::account::scope::LaunchAccountScope>,
+) -> Result<Observed<Opened>, String> {
     let workspace = data.join("workspace");
     // Waited for without blocking a thread, so a probe abandoned by its
     // timeout stops waiting as well, whatever holds the lock.
     let lock = loop {
         let (data, workspace) = (data.clone(), workspace.clone());
         let scoped_home = scoped_home.map(Path::to_path_buf);
+        let exact_home = exact_home.cloned();
         let attempt = tokio::task::spawn_blocking(move || {
             let _account = scoped_home
                 .as_deref()
                 .map(super::super::registry::authorize_antigravity_probe)
                 .transpose()
                 .map_err(std::io::Error::other)?;
+            if let Some(scope) = exact_home {
+                scope.revalidate().map_err(std::io::Error::other)?;
+            }
             crate::secure_file::prepare_private_directory(&data)?;
             let lock =
                 crate::instance::owned_lock(&data.join(PROBE_LOCK), libc::LOCK_EX | libc::LOCK_NB)?;
@@ -197,7 +224,7 @@ async fn probe_antigravity_in(
                 crate::secure_file::reject_symlink_components(&data.join(store))?;
             }
             forget(&data);
-            share_sign_in(&data);
+            share_sign_in(&data)?;
             crate::secure_file::prepare_private_directory(&workspace)?;
             Ok::<_, std::io::Error>(lock)
         })
@@ -221,22 +248,108 @@ async fn probe_antigravity_in(
     if let Some(claimed) = claim.0.take() {
         let _ = tokio::task::spawn_blocking(move || release(claimed)).await;
     }
-    let Observed {
-        value: opened,
-        observed_at,
-    } = result?;
-    if !opened.signed_in {
-        return Ok(signed_out(opened.version.as_deref(), observed_at));
+    result
+}
+
+/// Confirms the sign-in the running actor will read, using the same account
+/// home's private probe store. A successful vendor handshake alone does not
+/// confirm sign-in. An actual session must open from that same sign-in file.
+#[cfg(feature = "host")]
+pub async fn verify_antigravity_sign_in(
+    program: &Path,
+    environment: &std::collections::BTreeMap<String, String>,
+    selected_home: Option<&Path>,
+    scope: &crate::account::scope::LaunchAccountScope,
+    running_version: &str,
+) -> Result<(), String> {
+    use crate::agent::antigravity::{
+        FILE_TOKEN_STORAGE, FILE_TOKEN_STORAGE_ON, HOME_OPTION, supports_account_home,
+        supports_file_token_storage,
+    };
+    let home = &scope.canonical_home;
+    if scope.provider != crate::agent::Provider::Antigravity
+        || environment.get(FILE_TOKEN_STORAGE).map(String::as_str) != Some(FILE_TOKEN_STORAGE_ON)
+        || crate::account::credential_overrides(scope.provider)
+            .iter()
+            .any(|name| environment.contains_key(*name))
+        || !supports_file_token_storage(running_version)
+        || (selected_home.is_some() && !supports_account_home(running_version))
+    {
+        return Err("The running Antigravity file sign-in could not be verified".into());
     }
-    usage.current_dir(&workspace);
-    // Keep time to return the sign-in and catalog if quota stalls, including
-    // on a forced refresh that used part of its budget waiting for admission.
-    let quota_deadline = deadline
-        .checked_sub(Duration::from_secs(1))
-        .unwrap_or_else(Instant::now);
-    let quota =
-        super::antigravity_usage::read(usage, opened.version.as_deref(), quota_deadline).await;
-    Ok(probed(opened, observed_at, quota))
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        // This child runs only a probe. It has no conversation authority.
+        .envs(environment.iter().filter(|(name, _)| {
+            name.as_str() != crate::agent_execution::AUTHORITY_ENV
+                && !crate::agent::is_session_variable(name)
+        }))
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    if selected_home.is_some() {
+        command.arg(HOME_OPTION).arg(home);
+    }
+    command
+        .args([
+            "acp",
+            "--disable-telemetry",
+            "--app-data-dir",
+            ANTIGRAVITY_PROBE_DATA,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .process_group(0);
+    let original_home = selected_home
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            environment
+                .get("HOME")
+                .map(Path::new)
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".gemini"))
+        })
+        .ok_or("The running Antigravity sign-in directory is unavailable")?;
+    let revalidate_home = || {
+        scope.revalidate()?;
+        if original_home
+            .canonicalize()
+            .as_ref()
+            .is_ok_and(|current| current == home)
+        {
+            Ok(())
+        } else {
+            Err("The running Antigravity sign-in directory changed".to_owned())
+        }
+    };
+    revalidate_home()?;
+    let sign_in = AntigravitySignIn::read(home)
+        .ok_or("Antigravity's account home has no file-backed sign-in")?;
+    let data = home.join(ANTIGRAVITY_PROBE_DATA);
+    let scoped_home = selected_home.map(|_| home.as_path());
+    let opened = tokio::time::timeout(
+        super::TIMEOUT,
+        open_antigravity_in(data, command, scoped_home, Some(scope)),
+    )
+    .await
+    .map_err(|_| "Antigravity did not answer the sign-in check")??
+    .value;
+    revalidate_home()?;
+    if AntigravitySignIn::read(home) != Some(sign_in) {
+        return Err("Antigravity's sign-in changed while it was being checked".into());
+    }
+    if !opened.signed_in
+        || !opened
+            .session
+            .as_deref()
+            .is_some_and(crate::chat::valid_acp_session_id)
+    {
+        return Err("Antigravity has not confirmed this sign-in yet".into());
+    }
+    if opened.version.as_deref() != Some(running_version) {
+        return Err("The sign-in check reached a different Antigravity version".into());
+    }
+    Ok(())
 }
 
 /// The lock a probe of a data directory holds there from before it starts
@@ -750,29 +863,29 @@ mod tests {
             assert_eq!(std::fs::read(&shared).unwrap(), expected);
         };
         // Before any sign-in, it is linked to where one will be.
-        share_sign_in(&data);
+        share_sign_in(&data).unwrap();
         assert!(!shared.exists());
         std::fs::write(&sign_in, b"first").unwrap();
         reads(b"first");
         // A sign-in renewed later is the one it reads.
         std::fs::write(&sign_in, b"renewed").unwrap();
-        share_sign_in(&data);
+        share_sign_in(&data).unwrap();
         reads(b"renewed");
         // One the agent saved over the link is replaced by the link again,
         // and the agents' own sign-in is left as it was.
         std::fs::remove_file(&shared).unwrap();
         std::fs::write(&shared, b"saved by the probe").unwrap();
-        share_sign_in(&data);
+        share_sign_in(&data).unwrap();
         reads(b"renewed");
         // So is a link that leads elsewhere.
         std::fs::remove_file(&shared).unwrap();
         std::os::unix::fs::symlink(home.path().join("elsewhere"), &shared).unwrap();
-        share_sign_in(&data);
+        share_sign_in(&data).unwrap();
         reads(b"renewed");
         // A directory in its place is not anyone's sign-in to remove.
         std::fs::remove_file(&shared).unwrap();
         std::fs::create_dir(&shared).unwrap();
-        share_sign_in(&data);
+        assert!(share_sign_in(&data).is_err());
         assert!(shared.is_dir());
     }
 

@@ -2677,6 +2677,11 @@ impl Adapter for Acp {
         !matches!(self.stage, Stage::Ready | Stage::Failed)
     }
 
+    fn antigravity_login_version(&self) -> Option<&str> {
+        self.profile.rereads_sign_in.then_some(())?;
+        self.agent_version.as_deref()
+    }
+
     fn first_model_pending(&self) -> bool {
         self.first_model_deadline.is_some()
     }
@@ -3019,24 +3024,31 @@ impl Adapter for Acp {
             Command::LoadFileChanges { .. } | Command::LoadFileChangePatches { .. } => {
                 Err("File changes are served by the transcript cache".into())
             }
-            // An agent that reads its sign-in again for every request uses
-            // one made since in another process for its next turn, so the
-            // failure only has to be lifted for that turn to be sent. A
-            // sign-in that still doesn't work fails that turn the same way.
             Command::ResumeAfterLogin { .. } if !self.profile.rereads_sign_in => Err(format!(
                 "Signing in again is not yet available for {label} chats."
             )),
-            Command::ResumeAfterLogin { failure, .. } => {
+            Command::ResumeAfterLogin { failure, expected } => {
                 if self.stage != Stage::Ready || self.turn.is_some() {
                     return Err("Finish the active turn before resuming".into());
                 }
                 if !failure.starts_with(SIGN_IN_PREFIX) {
                     return Err("This conversation has no recognized sign-in failure".into());
                 }
-                Ok(Step {
-                    events: vec![Event::LoginRecovered { failure }],
-                    ..Step::default()
-                })
+                if chat::sign_in_needs_update(crate::agent::Provider::Antigravity, &failure) {
+                    return Err("Update Antigravity before resuming this conversation".into());
+                }
+                if self.antigravity_login_version().is_none() {
+                    return Err("The running Antigravity version could not be verified".into());
+                }
+                if expected.is_some_and(|identity| {
+                    identity.email.is_some()
+                        || identity.organization.is_some()
+                        || identity.disputed_by.is_some()
+                }) {
+                    return Err("Antigravity does not report which login opened its session".into());
+                }
+                // The runtime checks the exact launch account before clearing the failure.
+                Ok(Step::default())
             }
             Command::StopSubagent { .. } => Err(format!("{label} cannot stop a single subagent.")),
             Command::SetFastMode { .. } => Err(format!("{label} has no fast mode.")),

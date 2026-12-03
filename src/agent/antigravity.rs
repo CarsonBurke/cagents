@@ -193,6 +193,14 @@ pub const FILE_TOKEN_STORAGE_ON: &str = "1";
 #[cfg(any(feature = "ui", feature = "host", test))]
 const FILE_TOKEN_STORAGE_SINCE: [u64; 3] = [1, 5, 18];
 
+/// Positive evidence that this release can use the file selected by cagents.
+#[cfg(feature = "host")]
+pub(crate) fn supports_file_token_storage(version: &str) -> bool {
+    let [major, minor, patch] = FILE_TOKEN_STORAGE_SINCE;
+    semver::Version::parse(version.trim().trim_start_matches('v'))
+        .is_ok_and(|version| version >= semver::Version::new(major, minor, patch))
+}
+
 /// The `major.minor.patch` of an Antigravity that, by the `version` its ACP
 /// server's `agentInfo` names, still keeps its sign-in in the desktop keyring
 /// whatever cagents asks. An unknown or unreadable version is taken for one
