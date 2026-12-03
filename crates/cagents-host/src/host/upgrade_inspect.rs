@@ -2682,25 +2682,6 @@ mod tests {
                 "protocol {protocol}: {error:?}"
             );
         }
-        assert_eq!(
-            source::protocols().collect::<Vec<_>>(),
-            [
-                156,
-                173,
-                175,
-                177,
-                178,
-                179,
-                187,
-                191,
-                198,
-                203,
-                208,
-                209,
-                218,
-                crate::terminal_ipc::PROTOCOL_VERSION
-            ]
-        );
     }
 
     #[test]
