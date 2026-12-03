@@ -56,9 +56,9 @@ pub enum ConnectError {
 }
 
 /// Offer a protocol using the ordinary Connect frame. The caller supplies a
-/// known older version with a wire-compatible Connect and proof, plus a dialer
-/// for the same endpoint and credentials on either attempt. Both attempts
-/// share the original deadline.
+/// known older version whose Connect, proof and version-refusal reply can be
+/// read by the offered protocol. The dialer uses the same endpoint and
+/// credentials for both attempts, which share the original deadline.
 ///
 /// The returned stream has completed Connect and cleared its handshake
 /// timeouts. The caller still authenticates the connection and exchanges the

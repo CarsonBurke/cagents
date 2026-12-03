@@ -1,4 +1,4 @@
-use std::{io::Write, net::Shutdown, time::Duration};
+use std::{io::Write, net::Shutdown, sync::mpsc, thread, time::Duration};
 
 use super::*;
 use crate::{
@@ -274,6 +274,53 @@ fn eof_timeout_and_invalid_frames_never_select_legacy() {
         Err(ConnectError::Dial(error)) if error.kind() == io::ErrorKind::TimedOut
     ));
     assert_eq!(dials, 1);
+}
+
+#[test]
+fn a_partial_legacy_refusal_times_out_after_one_successful_dial() {
+    let pinned = host("original");
+    let (client, mut peer) = pair();
+    let payload = postcard::to_allocvec(&refusal(
+        LEGACY,
+        &pinned,
+        ProtocolErrorCode::UnsupportedVersion,
+    ))
+    .unwrap();
+    peer.write_all(&(payload.len() as u32).to_be_bytes())
+        .unwrap();
+    peer.write_all(&payload[..payload.len() - 1]).unwrap();
+
+    thread::scope(|scope| {
+        let pin = &pinned;
+        let (finished, result) = mpsc::sync_channel(1);
+        scope.spawn(move || {
+            let mut socket = Some(client);
+            let mut dials = 0;
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let outcome = connect(OFFERED, LEGACY, pin, deadline, |_| {
+                dials += 1;
+                socket
+                    .take()
+                    .ok_or_else(|| io::Error::other("unexpected fallback"))
+            });
+            finished.send((outcome, dials)).unwrap();
+        });
+
+        // Keep the peer open so the incomplete frame reaches the read
+        // deadline. Close it if the worker fails to honor the deadline.
+        let outcome = result.recv_timeout(Duration::from_secs(5));
+        if outcome.is_err() {
+            let _ = peer.shutdown(Shutdown::Both);
+        }
+        let (outcome, dials) = outcome.expect("Connect did not settle before the outer timeout");
+        request(&mut peer, OFFERED, pin);
+        assert_eq!(dials, 1);
+        assert!(matches!(
+            outcome,
+            Err(ConnectError::Frame(FrameError::Io(error)))
+                if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+        ));
+    });
 }
 
 #[test]
