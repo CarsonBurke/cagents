@@ -632,6 +632,17 @@ pub trait Adapter: Send {
         None
     }
 
+    /// The private permission configuration pinned when the actor was prepared.
+    fn antigravity_startup_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
+        None
+    }
+
+    /// Private Antigravity permission evidence when the local actor stops.
+    /// The adapter can preserve a policy even if sign-in failed before open.
+    fn stopped_antigravity_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
+        None
+    }
+
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.
     fn prepared_launch_identity(&self) -> Option<claude::PreparedIdentity> {
@@ -877,6 +888,15 @@ pub fn create_for_antigravity_restart(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     acp::create_antigravity_for_start(launch, true)
+        .map(|created| pinned(launch, created))
+        .map_err(SetupError::Invalid)
+}
+
+pub fn create_for_antigravity_login_resume(
+    launch: &Launch,
+    policy: &acp::antigravity::StartupPermissionPolicy,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    acp::create_antigravity_with_policy(launch, false, Some(policy))
         .map(|created| pinned(launch, created))
         .map_err(SetupError::Invalid)
 }

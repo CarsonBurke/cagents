@@ -2220,11 +2220,14 @@ fn resume_direct(
 fn matches_direct_resume(source: &Session, attached: &Session, snapshot: &Snapshot) -> bool {
     source.id == attached.id
         && source.proof == attached.proof
-        && source.launch == attached.launch
+        && (source.launch == attached.launch
+            || (source.launch.provider.speaks_acp()
+                && source.launch.session_id.is_none()
+                && super::is_confirmed_identity_update(source, attached)))
         && source.terminal == attached.terminal
         && source.owned_codex_listener == attached.owned_codex_listener
         && attached.has_valid_native_continuity()
-        && snapshot.session_id == source.launch.session_id
+        && snapshot.session_id == attached.launch.session_id
 }
 
 /// A retained Claude card whose helper no daemon hosts any more, typically
@@ -3005,6 +3008,7 @@ impl ClientHandle {
             session.native_continuity,
             super::NativeContinuity::RetainedClaudeActor { .. }
         ) && session.launch.provider == crate::agent::Provider::Claude;
+        let direct_acp_resume = session.launch.provider.speaks_acp() && session.terminal.is_none();
         if intent == Intent::Resume
             && (source.is_some()
                 || terminate_source
@@ -3016,8 +3020,9 @@ impl ClientHandle {
                         session.launch.provider,
                         crate::agent::Provider::Claude
                             | crate::agent::Provider::Codex
+                            | crate::agent::Provider::Antigravity
                             | crate::agent::Provider::Muse
-                    ) || session.launch.session_id.is_none()
+                    ) || (!direct_acp_resume && session.launch.session_id.is_none())
                         || session.proof.is_none()
                         || (session.terminal.is_some()
                             && session.launch.provider != crate::agent::Provider::Muse))))

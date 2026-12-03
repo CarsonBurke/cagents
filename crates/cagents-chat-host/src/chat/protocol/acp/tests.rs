@@ -3049,9 +3049,11 @@ fn muse_reads_the_saved_title_and_prefers_later_title_notifications() {
         [titled("Saved conversation")]
     );
     let sent = prompt(&mut acp, "Continue the investigation");
+    assert!(!acp.expendable_write(&sent));
     let ended = acp
         .receive(reply(&sent, json!({"stopReason": "end_turn"})))
         .unwrap();
+    assert!(acp.expendable_write(only_write(&ended)));
     let notification = |session: &str, title: &str| {
         update(
             session,
@@ -5966,6 +5968,24 @@ fn mode_choices(acp: &Acp) -> Vec<String> {
     }
 }
 
+#[test]
+fn stopped_antigravity_ignores_early_mode_reports_and_refuses_unconfirmed_live_changes() {
+    let mut acp = Acp::new(&antigravity::PROFILE);
+    acp.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
+        mode: "plan".into(),
+        pinned: None,
+    });
+    acp.config.learn(&agy_new());
+    assert_eq!(acp.config.current_mode(), Some("default"));
+    assert_eq!(acp.stopped_antigravity_policy().unwrap().mode(), "plan");
+
+    acp.config.mode_changed("plan");
+    acp.become_ready(&mut Step::default());
+    assert_eq!(acp.stopped_antigravity_policy().unwrap().mode(), "plan");
+    acp.config.mode_changed("auto");
+    assert!(acp.stopped_antigravity_policy().is_none());
+}
+
 /// Antigravity's ACP server reports `default` whether or not it was told to
 /// approve everything, so that a conversation which does is not shown, and
 /// never offered, as one that asks.
@@ -6122,6 +6142,9 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
         resume(&saved, &records, true),
         (false, Some("default".into()))
     );
+
+    assert!(records.save_permission_mode(&session, "plan").unwrap());
+    assert_eq!(resume(&saved, &records, true), (false, Some("plan".into())));
 
     assert!(records.save_permission_mode(&session, BYPASS).unwrap());
     assert_eq!(resume(&saved, &records, true), (false, Some("auto".into())));

@@ -225,15 +225,46 @@ pub(super) fn create_antigravity_for_start(
     launch: &Launch,
     restore_confirmed: bool,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    create_antigravity_with_policy(launch, restore_confirmed, None)
+}
+
+pub(super) fn create_antigravity_with_policy(
+    launch: &Launch,
+    restore_confirmed: bool,
+    previous: Option<&antigravity::StartupPermissionPolicy>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     let records = antigravity_records::Records::for_launch(&launch.recipe);
     let startup = antigravity::startup_for_chat(launch, records.as_ref(), restore_confirmed)?;
+    let mode = if startup.bypass {
+        BYPASS
+    } else {
+        let own =
+            startup.settings.mode.as_deref().ok_or(
+                "Antigravity did not prepare a permission mode for this native conversation",
+            )?;
+        antigravity::PROFILE.mode_meaning(own)
+    }
+    .to_owned();
+    if previous.is_some_and(|previous| previous.mode() != mode) {
+        return Err(
+            "Antigravity's prepared mode differs from the stopped conversation's policy".into(),
+        );
+    }
     let (mut spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
     if !adapter.bypass {
         adapter.permission_settings = Some(antigravity::pin_permission_settings(
             launch,
             &mut spec.arguments,
+            previous.and_then(|policy| policy.pinned.as_deref()),
         )?);
     }
+    adapter.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
+        mode,
+        pinned: adapter
+            .permission_settings
+            .as_ref()
+            .map(|settings| settings.document.clone()),
+    });
     Ok((spec, Box::new(adapter)))
 }
 
@@ -520,6 +551,9 @@ struct Acp {
     antigravity_records: Option<antigravity_records::Records>,
     last_saved_antigravity_mode: Option<String>,
     permission_settings: Option<antigravity::PermissionSettings>,
+    antigravity_startup_policy: Option<antigravity::StartupPermissionPolicy>,
+    /// Set once ready, then advanced only by an acknowledged mode request.
+    antigravity_authorized_mode: Option<String>,
     /// Whether the agent approves every tool request itself, which it shows
     /// no sign of: its mode stays the one it started in.
     bypass: bool,
@@ -571,6 +605,8 @@ impl Acp {
             antigravity_records: None,
             last_saved_antigravity_mode: None,
             permission_settings: None,
+            antigravity_startup_policy: None,
+            antigravity_authorized_mode: None,
             bypass: false,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
@@ -1130,6 +1166,12 @@ impl Acp {
                 };
                 let confirmed = replied && self.config.confirms_mode(&setter, mode);
                 if confirmed
+                    && self.stage == Stage::Ready
+                    && self.antigravity_authorized_mode.is_some()
+                {
+                    self.antigravity_authorized_mode = Some(self.shown_mode(mode));
+                }
+                if confirmed
                     && (self.stage == Stage::Configuring
                         || (std::ptr::eq(self.profile, &antigravity::PROFILE)
                             && !self.first_prompt_started))
@@ -1164,6 +1206,10 @@ impl Acp {
         if self.stage == Stage::Failed {
             return;
         }
+        self.antigravity_authorized_mode = self
+            .antigravity_startup_policy
+            .as_ref()
+            .map(|policy| policy.mode().to_owned());
         step.events.push(self.capabilities());
         step.events.push(Event::Ready(true));
         step.events.push(Event::Status {
@@ -2615,6 +2661,36 @@ fn tool_item(id: String, content: ItemContent) -> Item {
 }
 
 impl Adapter for Acp {
+    fn expendable_write(&self, frame: &Value) -> bool {
+        frame["method"] == "session/list"
+            && frame["id"]
+                .as_u64()
+                .and_then(|id| self.pending.get(&id))
+                .is_some_and(|request| matches!(request, Pending::ListTitle { .. }))
+    }
+
+    fn antigravity_startup_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
+        self.antigravity_startup_policy.clone()
+    }
+
+    fn stopped_antigravity_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
+        let mut policy = self.antigravity_startup_policy.clone()?;
+        if let Some(mode) = self.antigravity_authorized_mode.as_ref() {
+            if !self.bypass
+                && self
+                    .config
+                    .current_mode()
+                    .map(|mode| self.shown_mode(mode))
+                    .as_ref()
+                    != Some(mode)
+            {
+                return None;
+            }
+            policy.mode.clone_from(mode);
+        }
+        Some(policy)
+    }
+
     fn delegation_restriction(&self) -> Option<&'static str> {
         self.permission_settings
             .as_ref()

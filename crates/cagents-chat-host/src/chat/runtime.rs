@@ -633,6 +633,9 @@ struct Inner {
     history_only: bool,
     provider_process: Arc<Mutex<Option<crate::daemon::holder_registry::Process>>>,
     delegation_restriction: Option<&'static str>,
+    antigravity_startup_policy: Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
+    stopped_antigravity_policy:
+        Arc<Mutex<Option<super::protocol::acp::antigravity::StartupPermissionPolicy>>>,
     /// Milliseconds a launched server spent blocked behind another process's
     /// file lock before accepting. See [`Handle::startup_lock_wait`].
     startup_lock_wait: Arc<AtomicU64>,
@@ -1002,6 +1005,7 @@ impl LocalHandle {
         let exited_recovery_queue = Arc::new(Mutex::new(None));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
+        let stopped_antigravity_policy = Arc::new(Mutex::new(None));
         let cache_reader = store.reader();
         let store = Arc::new(Mutex::new(store));
         let agent_addresses = AgentAddresses::default();
@@ -1060,6 +1064,8 @@ impl LocalHandle {
             history_only: matches!(spec.transport, TransportSpec::History),
             provider_process: provider_process.clone(),
             delegation_restriction: adapter.delegation_restriction(),
+            antigravity_startup_policy: adapter.antigravity_startup_policy(),
+            stopped_antigravity_policy: stopped_antigravity_policy.clone(),
             startup_lock_wait: startup_lock_wait.clone(),
             launch_account_scope: captured_scope,
             #[cfg(any(test, feature = "test-support"))]
@@ -1436,6 +1442,8 @@ impl LocalHandle {
                     (actor.notify)(Update::Execution { run, update });
                 }
                 actor.publish_activity();
+                *stopped_antigravity_policy.lock().unwrap_or_else(|p| p.into_inner()) =
+                    actor.adapter.stopped_antigravity_policy();
                 completed.store(native_closed && direct_closed, Ordering::Release);
                 if native_closed && direct_closed {
                     // Completion can leave a detached daemon with no other

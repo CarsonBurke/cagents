@@ -15,6 +15,7 @@ use std::{
     fs::OpenOptions,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 pub static PROFILE: Profile = Profile {
@@ -178,9 +179,31 @@ fn within_original_mode(mode: &str, startup: &Startup) -> bool {
     tier(mode) <= tier(original)
 }
 
+pub(super) type SettingsDocument = serde_json::Map<String, serde_json::Value>;
+
+/// The policy actually prepared for this actor, before the provider answers.
+/// A private settings snapshot keeps the original tool rules and sandbox as
+/// well as the mode. None means the bypass launch used live account settings.
+#[derive(Clone)]
+pub struct StartupPermissionPolicy {
+    pub(super) mode: String,
+    pub(super) pinned: Option<Arc<SettingsDocument>>,
+}
+
+impl StartupPermissionPolicy {
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    pub fn preserves_tool_rules(&self) -> bool {
+        self.pinned.is_some()
+    }
+}
+
 pub(super) struct PermissionSettings {
     _directory: tempfile::TempDir,
     pub delegation_restriction: Option<&'static str>,
+    pub(super) document: Arc<SettingsDocument>,
 }
 
 /// ACP's Default mode can still follow a looser `toolPermission` from the
@@ -191,6 +214,7 @@ pub(super) struct PermissionSettings {
 pub(super) fn pin_permission_settings(
     launch: &Launch,
     arguments: &mut Vec<String>,
+    previous: Option<&SettingsDocument>,
 ) -> Result<PermissionSettings, String> {
     let root = Provider::Antigravity
         .session_root(&launch.recipe)
@@ -198,44 +222,51 @@ pub(super) fn pin_permission_settings(
         .ok_or(
             "Antigravity needs an absolute account directory to keep the chosen permission mode.",
         )?;
-    let mut settings = read_settings(&root.join("settings.json"))
-        .map_err(|error| {
-            format!("Antigravity's account settings could not be read safely: {error}. The conversation was not started.")
-        })?
-        .unwrap_or_default();
-    let carries_strict = terminal_settings_options(&launch.recipe.arguments)
-        .last()
-        .is_some_and(|(_, value)| value == Some(TERMINAL_STRICT_SETTINGS));
-    let permission = if carries_strict
-        || ToolPermission::from_settings(&settings) == Some(ToolPermission::Strict)
-    {
-        "strict"
-    } else {
-        "request-review"
+    let settings = match previous {
+        Some(previous) => previous.clone(),
+        None => {
+            let mut settings = read_settings(&root.join("settings.json"))
+                .map_err(|error| {
+                    format!("Antigravity's account settings could not be read safely: {error}. The conversation was not started.")
+                })?
+                .unwrap_or_default();
+            let carries_strict = terminal_settings_options(&launch.recipe.arguments)
+                .last()
+                .is_some_and(|(_, value)| value == Some(TERMINAL_STRICT_SETTINGS));
+            let permission = if carries_strict
+                || ToolPermission::from_settings(&settings) == Some(ToolPermission::Strict)
+            {
+                "strict"
+            } else {
+                "request-review"
+            };
+            settings.insert("toolPermission".into(), permission.into());
+            settings.insert("agentMode".into(), "".into());
+            settings
+        }
     };
-    settings.insert("toolPermission".into(), permission.into());
-    settings.insert("agentMode".into(), "".into());
-    let delegation_restriction = if permission == "strict" {
-        Some("with strict review")
-    } else if crate::agent::antigravity::names_sandbox(arguments)
-        || settings
-            .get("enableTerminalSandbox")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-    {
-        Some("inside a sandbox")
-    } else if let Some(rules) = settings.get("permissions")
-        && ["ask", "deny"].into_iter().any(|kind| {
-            rules
-                .get(kind)
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|rules| !rules.is_empty())
-        })
-    {
-        Some("with additional permission restrictions")
-    } else {
-        None
-    };
+    let delegation_restriction =
+        if ToolPermission::from_settings(&settings) == Some(ToolPermission::Strict) {
+            Some("with strict review")
+        } else if crate::agent::antigravity::names_sandbox(arguments)
+            || settings
+                .get("enableTerminalSandbox")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            Some("inside a sandbox")
+        } else if let Some(rules) = settings.get("permissions")
+            && ["ask", "deny"].into_iter().any(|kind| {
+                rules
+                    .get(kind)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|rules| !rules.is_empty())
+            })
+        {
+            Some("with additional permission restrictions")
+        } else {
+            None
+        };
 
     let create_overlay = || -> std::io::Result<_> {
         let mut builder = tempfile::Builder::new();
@@ -267,6 +298,7 @@ pub(super) fn pin_permission_settings(
     Ok(PermissionSettings {
         _directory: directory,
         delegation_restriction,
+        document: Arc::new(settings),
     })
 }
 
@@ -466,7 +498,8 @@ mod tests {
             let PermissionSettings {
                 _directory: keeper,
                 delegation_restriction,
-            } = pin_permission_settings(&launch, &mut arguments).unwrap();
+                ..
+            } = pin_permission_settings(&launch, &mut arguments, None).unwrap();
             assert_eq!(
                 delegation_restriction,
                 Some(if ambient == "strict" {
@@ -505,9 +538,39 @@ mod tests {
         }
         std::fs::write(source, b"{").unwrap();
         let mut arguments = vec!["acp".into()];
-        assert!(pin_permission_settings(&launch, &mut arguments).is_err());
+        assert!(pin_permission_settings(&launch, &mut arguments, None).is_err());
         assert_eq!(arguments, ["acp"]);
         assert!(super::launch(&launch_of(&["--cli_dir_name", "other"], None)).is_err());
+    }
+
+    #[test]
+    fn login_recovery_keeps_the_pinned_rules_when_account_settings_change() {
+        let home = tempfile::tempdir().unwrap();
+        let path = crate::agent::antigravity::settings_path(None, home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"toolPermission":"strict","permissions":{"deny":["command(example)"]}}"#,
+        )
+        .unwrap();
+        let mut launch = launch_of(&["--mode", "plan"], None);
+        launch
+            .recipe
+            .environment
+            .insert("HOME".into(), home.path().to_str().unwrap().into());
+        let original = pin_permission_settings(&launch, &mut Vec::new(), None).unwrap();
+        std::fs::write(&path, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        let recovered =
+            pin_permission_settings(&launch, &mut Vec::new(), Some(original.document.as_ref()))
+                .unwrap();
+        assert_eq!(recovered.document, original.document);
+        assert_eq!(recovered.delegation_restriction, Some("with strict review"));
+        assert_eq!(
+            read_settings(&recovered._directory.path().join("settings.json"))
+                .unwrap()
+                .as_ref(),
+            Some(original.document.as_ref())
+        );
     }
 
     #[test]
