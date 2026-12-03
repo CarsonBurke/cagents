@@ -569,7 +569,7 @@ fn to_agent(
         );
     let accepted = match handoff {
         Ok(MessageHandoff::Accepted(accepted)) => *accepted,
-        Ok(MessageHandoff::Settled) => return Ok((None, false)),
+        Ok(MessageHandoff::Unavailable) => return Ok((None, false)),
         Ok(MessageHandoff::Behind) => {
             return Ok((Some(Handoff::Behind { agent: agent.id }), false));
         }
