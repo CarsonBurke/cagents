@@ -276,6 +276,10 @@ struct MoveListFocus {
     index: usize,
     active: Option<usize>,
     bounds: Rectangle,
+    /// When the key moved focus to another row, if it did. The list takes
+    /// the key, so the tooltips in it are told: they never see it, and the
+    /// row it reached would not count the focus as a key's.
+    keyed: Option<Instant>,
 }
 
 impl Operation for MoveListFocus {
@@ -286,6 +290,10 @@ impl Operation for MoveListFocus {
         if state.is::<ListRowMarker>() {
             self.active = Some(self.index);
             self.index += 1;
+        } else if let Some(at) = self.keyed
+            && let Some(tip) = state.downcast_mut::<State>()
+        {
+            tip.focus.key_at = Some(at);
         }
     }
     fn focusable(
@@ -2741,6 +2749,22 @@ const FOCUS_TIP_DELAY: Duration = Duration::from_millis(600);
 /// pointer entering the window reports where it already was.
 const POINTER_TAKEOVER: f32 = 4.0;
 
+/// How many tips the pointer, and keyboard focus, have opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TipsOpened {
+    pointer: u64,
+    focus: u64,
+}
+
+thread_local! {
+    /// The tips opened on this thread, which draws every tooltip a window
+    /// has. One tip shows at a time: a tip that the pointer opened steps
+    /// aside for one keyboard focus opens after it, and the other way round,
+    /// since the newer is what the reader just asked for.
+    static TIPS_OPENED: std::cell::Cell<TipsOpened> =
+        const { std::cell::Cell::new(TipsOpened { pointer: 0, focus: 0 }) };
+}
+
 /// Whether a tip follows keyboard focus on its control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusTip {
@@ -2896,6 +2920,14 @@ impl FocusTracker {
         takes_over
     }
 
+    /// A tip the pointer opened after this one takes its place: this one
+    /// stays away until focus leaves the control.
+    fn step_aside(&mut self) {
+        if matches!(self.tip, FocusTip::Since(_)) {
+            self.tip = FocusTip::Dismissed;
+        }
+    }
+
     /// The window regained focus: a following tip waits its delay again,
     /// as one the pointer opened does.
     fn window_focused(&mut self, now: Instant) {
@@ -2926,7 +2958,15 @@ struct State {
     tip_suppressed: Option<PressSuppression>,
     /// Keyboard focus on the control, and the tip that follows it.
     focus: FocusTracker,
+    /// The tips opened when this one last opened: see [`TIPS_OPENED`].
+    tips_seen: TipsOpened,
+    /// Where the pointer rested when this tip stepped aside for one that
+    /// keyboard focus opened. It stays away until the pointer moves on.
+    tip_yielded: Option<Point>,
     inspect_control: bool,
+    /// Whether `disabled` is yet to be read for a tip that focus opens: the
+    /// control changes only when the view is rebuilt.
+    inspect_focus: bool,
     disabled: bool,
     focused: bool,
     now: Instant,
@@ -2943,7 +2983,10 @@ impl Default for State {
             tip_pointer: None,
             tip_suppressed: None,
             focus: FocusTracker::default(),
+            tips_seen: TipsOpened::default(),
+            tip_yielded: None,
             inspect_control: true,
+            inspect_focus: true,
             disabled: false,
             focused: true,
             now: Instant::now(),
@@ -3040,6 +3083,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         let changed_control = identity.as_ref() != control_identity(&tree.children[0]);
         let state = tree.state.downcast_mut::<State>();
         state.inspect_control = true;
+        state.inspect_focus = true;
         if changed_control {
             *state = State::default();
         }
@@ -3104,6 +3148,13 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 &mut ListRowMarker {
                     entry: matches!(self.kind, Kind::ListEntry),
                 },
+            );
+        }
+        if matches!(self.kind, Kind::Tooltip) {
+            operation.custom(
+                None,
+                layout.bounds() - layout.virtual_offset(),
+                tree.state.downcast_mut::<State>(),
             );
         }
         self.content.as_widget_mut().operate(
@@ -3193,6 +3244,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     index: 0,
                     active: None,
                     bounds: focus.rows[target],
+                    keyed: (target != current).then(Instant::now),
                 };
                 self.content.as_widget_mut().operate(
                     &mut tree.children[0],
@@ -3507,19 +3559,22 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         }
         let explains_disabled = self.tip.as_ref().is_some_and(|tip| tip.explains_disabled);
         if matches!(self.kind, Kind::Tooltip)
-            && inside
-            && state.inspect_control
             && !explains_disabled
+            && ((inside && state.inspect_control)
+                || (state.inspect_focus && state.focus.opens_at().is_some()))
         {
             // The Widget API has no enabled query. COSMIC buttons expose this
             // through their root a11y node. Inspect on entry/rebuild, not every
             // animation frame; noninteractive explanatory tooltips still work.
+            // Focus aimed at a disabled control by id still lands on it, and
+            // a focused control that becomes disabled keeps focus.
             let nodes = self
                 .content
                 .as_widget()
                 .a11y_nodes(layout, &tree.children[0], cursor);
             state.disabled = nodes.root().len() == 1 && nodes.root()[0].node().is_disabled();
             state.inspect_control = false;
+            state.inspect_focus = false;
         }
         inside &= explains_disabled || !state.disabled;
         // A press acts, so the tip steps aside. A press on a control that is
@@ -3552,34 +3607,67 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         match self.kind {
             Kind::Hover { .. } if state.hover.is_animating(now) => shell.request_redraw(),
             Kind::Tooltip => {
-                let mut pointed = false;
-                if let Some(entered) = state
-                    .entered
-                    .filter(|_| inside && state.tip_suppressed.is_none())
+                // A tip that stepped aside for one focus opened comes back
+                // once the pointer moves on, as the pointer takes over. It
+                // comes back at once, deliberately: the reader already waited
+                // its delay, and moving the pointer asks for it again.
+                if let Some(rested) = state.tip_yielded
+                    && (!inside
+                        || cursor
+                            .position()
+                            .is_some_and(|at| at.distance(rested) > POINTER_TAKEOVER))
                 {
+                    state.tip_yielded = None;
+                }
+                let mut pointed = false;
+                if let Some(entered) = state.entered.filter(|_| {
+                    inside && state.tip_suppressed.is_none() && state.tip_yielded.is_none()
+                }) {
                     let deadline = entered + TOOLTIP_DELAY;
                     pointed = now >= deadline;
                     if !pointed {
                         shell.request_redraw_at(deadline);
                     }
                 }
-                // Focus a key brings is on an enabled control, or on a
-                // disabled one kept a Tab stop, whose tip says why. A tip
-                // whose control scrolled out of view waits until it is back.
+                // A disabled control's tip opens only to say why it is
+                // disabled, whatever brought focus there. A tip whose
+                // control scrolled out of view waits until it is back.
                 let mut focused = false;
-                if let Some(deadline) = state
-                    .focus
-                    .opens_at()
-                    .filter(|_| state.focused && layout.bounds().intersects(viewport))
-                {
+                if let Some(deadline) = state.focus.opens_at().filter(|_| {
+                    state.focused
+                        && layout.bounds().intersects(viewport)
+                        && (explains_disabled || !state.disabled)
+                }) {
                     focused = now >= deadline;
                     if !focused {
                         shell.request_redraw_at(deadline);
                     }
                 }
+                // One tip at a time: a tip opened the other way since this
+                // one opened takes its place.
+                if state.tooltip.value() {
+                    let opened = TIPS_OPENED.get();
+                    if pointed && !focused && opened.focus != state.tips_seen.focus {
+                        state.tip_yielded = cursor.position();
+                        pointed = false;
+                    } else if focused && !pointed && opened.pointer != state.tips_seen.pointer {
+                        state.focus.step_aside();
+                        focused = false;
+                    }
+                }
                 let visible = pointed || focused;
                 if state.tooltip.value() != visible {
                     state.tooltip.go_mut(visible, now);
+                    if visible {
+                        let mut opened = TIPS_OPENED.get();
+                        if pointed {
+                            opened.pointer += 1;
+                        } else {
+                            opened.focus += 1;
+                        }
+                        TIPS_OPENED.set(opened);
+                        state.tips_seen = opened;
+                    }
                     if visible && !state.tip_open {
                         state.tip_open = true;
                         // A tip focus opened sits beside the control, not
@@ -4461,13 +4549,20 @@ mod tests {
 
     /// Whether a settings button's tip is open after `steps`.
     fn focus_tip(steps: &[Step]) -> bool {
+        focus_tip_on(
+            tooltip(
+                cosmic::widget::button::text("Settings").on_press(1u8),
+                "Open settings",
+            ),
+            steps,
+        )
+    }
+
+    /// Whether `element`'s tip is open after `steps`.
+    fn focus_tip_on(mut element: Element<'_, u8>, steps: &[Step]) -> bool {
         use cosmic::iced::advanced::clipboard;
         use cosmic::iced::keyboard::{self, Key, Location, Modifiers};
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut element: Element<'_, u8> = tooltip(
-            cosmic::widget::button::text("Settings").on_press(1u8),
-            "Open settings",
-        );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -4690,6 +4785,329 @@ mod tests {
             ]),
             "focus returning by key shows the tip again"
         );
+    }
+
+    /// Focus on a disabled control opens its tip only when the tip says
+    /// why it is disabled: its ordinary tip offers what it can't do. Focus
+    /// aimed at one by id lands on it, as Tab passes it over (#5845).
+    #[test]
+    fn a_focused_disabled_control_shows_only_why() {
+        use Step::{Focus, Frame, Key};
+        use cosmic::iced::keyboard::key::Named;
+        let steps = [
+            Key(Named::Tab),
+            Focus(true),
+            Frame(Duration::ZERO),
+            Frame(2 * FOCUS_TIP_DELAY),
+        ];
+        let disabled = || cosmic::widget::button::text("Settings");
+        assert!(
+            !focus_tip_on(tooltip(disabled(), "Open settings"), &steps),
+            "a disabled control's name stays away"
+        );
+        assert!(
+            focus_tip_on(disabled_tooltip(disabled(), "Sign in first"), &steps),
+            "why it is disabled shows"
+        );
+        assert!(focus_tip(&steps), "an enabled control's tip shows");
+    }
+
+    /// Whether each tooltip an operation reaches shows its tip, in order.
+    struct TipsShown(Vec<bool>);
+
+    impl Operation for TipsShown {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+            if let Some(state) = state.downcast_ref::<State>() {
+                self.0.push(state.tooltip.value());
+            }
+        }
+    }
+
+    /// Puts the time the pointer entered a tooltip, if an event since
+    /// `since` set it, at `at`.
+    struct Entered {
+        since: Instant,
+        at: Instant,
+    }
+
+    impl Operation for Entered {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+            if let Some(state) = state.downcast_mut::<State>()
+                && state.entered.is_some_and(|entered| entered >= self.since)
+            {
+                state.entered = Some(self.at);
+            }
+        }
+    }
+
+    /// Several tooltips laid out in a 600 by 200 window, taking events.
+    /// Frames name their time and wait for it, so the time any other event
+    /// reads is on the same clock; the pointer enters at the last frame's
+    /// time, however long the step took.
+    struct Tips<'a> {
+        element: Element<'a, u8>,
+        tree: Tree,
+        node: layout::Node,
+        renderer: Renderer,
+        start: Instant,
+        /// The last frame's time.
+        now: Duration,
+        cursor: mouse::Cursor,
+    }
+
+    impl<'a> Tips<'a> {
+        fn new(element: impl Into<Element<'a, u8>>) -> Self {
+            let mut element = element.into();
+            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(600.0, 200.0)),
+            );
+            Self {
+                element,
+                tree,
+                node,
+                renderer,
+                start: Instant::now(),
+                now: Duration::ZERO,
+                cursor: mouse::Cursor::Unavailable,
+            }
+        }
+
+        /// The view is built again as `element`.
+        fn rebuild(&mut self, element: impl Into<Element<'a, u8>>) {
+            self.element = element.into();
+            self.tree.diff(self.element.as_widget_mut());
+            self.node = self.element.as_widget_mut().layout(
+                &mut self.tree,
+                &self.renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(600.0, 200.0)),
+            );
+        }
+
+        fn send(&mut self, event: Event) {
+            use cosmic::iced::advanced::clipboard;
+            let mut messages = Vec::new();
+            self.element.as_widget_mut().update(
+                &mut self.tree,
+                &event,
+                Layout::new(&self.node),
+                self.cursor,
+                &self.renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &Rectangle::with_size(Size::new(600.0, 200.0)),
+            );
+        }
+
+        fn operate(&mut self, operation: &mut dyn Operation) {
+            self.element.as_widget_mut().operate(
+                &mut self.tree,
+                Layout::new(&self.node),
+                &self.renderer,
+                operation,
+            );
+        }
+
+        /// The pointer moves to `at`, at the last frame's time.
+        fn point(&mut self, at: Point) {
+            let since = Instant::now();
+            self.cursor = mouse::Cursor::Available(at);
+            self.send(Event::Mouse(mouse::Event::CursorMoved { position: at }));
+            self.operate(&mut Entered {
+                since,
+                at: self.start + self.now,
+            });
+        }
+
+        /// `named` is pressed and released.
+        fn key(&mut self, named: cosmic::iced::keyboard::key::Named) {
+            use cosmic::iced::keyboard::{self, Key, Location, Modifiers};
+            let key = Key::Named(named);
+            let physical =
+                keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+            self.send(Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key.clone(),
+                physical_key: physical,
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }));
+            self.send(Event::Keyboard(keyboard::Event::KeyReleased {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: physical,
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+            }));
+        }
+
+        /// Keyboard focus moves to the control `id`, as a task does.
+        fn focus(&mut self, id: &'static str) {
+            let mut focus = operation::focusable::focus::<()>(Id::new(id));
+            self.operate(&mut focus);
+        }
+
+        /// A frame this long after the harness started.
+        fn frame(&mut self, after: Duration) {
+            self.now = after;
+            std::thread::sleep((self.start + after).saturating_duration_since(Instant::now()));
+            self.send(Event::Window(window::Event::RedrawRequested(
+                self.start + after,
+            )));
+        }
+
+        fn shown(&mut self) -> Vec<bool> {
+            let mut shown = TipsShown(Vec::new());
+            self.operate(&mut shown);
+            shown.0
+        }
+    }
+
+    /// An arrow in a keyboard list moves focus itself and takes the key, so
+    /// the tooltips in the list never see it. The row it reaches still opens
+    /// its tip, as Tab onto it would (#5845).
+    #[test]
+    fn an_arrow_in_a_keyboard_list_shows_the_reached_rows_tip() {
+        use cosmic::iced::keyboard::key::Named;
+        let row = |name: &'static str| {
+            keyboard_list_row(tooltip(
+                cosmic::widget::button::text(name)
+                    .id(Id::new(name))
+                    .on_press(1u8),
+                name,
+            ))
+        };
+        let mut tips = Tips::new(keyboard_list(
+            widget::column::with_children(vec![row("first"), row("second")]),
+            true,
+        ));
+        tips.focus("first");
+        tips.key(Named::ArrowDown);
+        tips.frame(Duration::ZERO);
+        tips.frame(2 * FOCUS_TIP_DELAY);
+        assert_eq!(tips.shown(), [false, true]);
+
+        // At the end of the list, the arrow moves nothing, and the tip stays.
+        tips.key(Named::ArrowDown);
+        tips.frame(2 * FOCUS_TIP_DELAY + HOVER_DURATION);
+        tips.frame(4 * FOCUS_TIP_DELAY);
+        assert_eq!(tips.shown(), [false, true], "at the end of the list");
+
+        tips.key(Named::ArrowUp);
+        tips.frame(4 * FOCUS_TIP_DELAY + HOVER_DURATION);
+        tips.frame(6 * FOCUS_TIP_DELAY);
+        assert_eq!(tips.shown(), [true, false], "back up the list");
+    }
+
+    /// With the pointer resting on one control and its tip open, Tab to
+    /// another opens that one's tip in its place; the pointer moving on
+    /// takes over again (#5845).
+    #[test]
+    fn one_tip_shows_at_a_time() {
+        use cosmic::iced::keyboard::key::Named;
+        let control = |name: &'static str| {
+            tooltip(
+                cosmic::widget::button::text(name)
+                    .id(Id::new(name))
+                    .on_press(1u8)
+                    .width(Length::Fixed(200.0)),
+                name,
+            )
+        };
+        let mut tips = Tips::new(widget::row::with_children(vec![
+            control("pointed"),
+            control("tabbed"),
+        ]));
+        let pointed = tips.node.children()[0].bounds().center();
+        tips.point(pointed);
+        // libcosmic moves focus in a task after both of Tab's events. The
+        // pointer's tip opens sooner than focus's.
+        tips.key(Named::Tab);
+        tips.focus("tabbed");
+        tips.frame(Duration::ZERO);
+        tips.frame(TOOLTIP_DELAY * 3 / 2);
+        assert_eq!(tips.shown(), [true, false], "the resting pointer's tip");
+
+        tips.frame(2 * FOCUS_TIP_DELAY);
+        tips.frame(2 * FOCUS_TIP_DELAY + HOVER_DURATION);
+        assert_eq!(tips.shown(), [false, true], "Tab's tip takes its place");
+
+        tips.point(pointed + Vector::new(20.0, 0.0));
+        tips.frame(4 * FOCUS_TIP_DELAY);
+        assert_eq!(tips.shown(), [true, false], "the pointer takes over");
+    }
+
+    /// With focus's tip open, a pointer that comes to rest on another
+    /// control without moving far, as when it arrives in the window, opens
+    /// that control's tip in its place. Focus's tip stays away after, until
+    /// focus moves on (#5845).
+    #[test]
+    fn a_pointer_tip_takes_the_place_of_an_open_focus_tip() {
+        use cosmic::iced::keyboard::key::Named;
+        let control = |name: &'static str| {
+            tooltip(
+                cosmic::widget::button::text(name)
+                    .id(Id::new(name))
+                    .on_press(1u8)
+                    .width(Length::Fixed(200.0)),
+                name,
+            )
+        };
+        let mut tips = Tips::new(widget::row::with_children(vec![
+            control("pointed"),
+            control("tabbed"),
+        ]));
+        tips.key(Named::Tab);
+        tips.focus("tabbed");
+        tips.frame(Duration::ZERO);
+        tips.frame(2 * FOCUS_TIP_DELAY);
+        assert_eq!(tips.shown(), [false, true], "focus's tip");
+
+        let pointed = tips.node.children()[0].bounds().center();
+        tips.point(pointed);
+        tips.frame(2 * FOCUS_TIP_DELAY + TOOLTIP_DELAY * 3 / 2);
+        assert_eq!(tips.shown(), [true, false], "the pointer's tip");
+
+        tips.point(Point::new(900.0, 900.0));
+        tips.frame(4 * FOCUS_TIP_DELAY);
+        tips.frame(6 * FOCUS_TIP_DELAY);
+        assert_eq!(tips.shown(), [false, false], "focus's tip stays away");
+    }
+
+    /// A focused control that a rebuilt view disables keeps focus, and puts
+    /// its tip away: it offers what the control can't do now (#5845).
+    #[test]
+    fn a_focused_control_disabled_by_a_rebuild_puts_its_tip_away() {
+        use cosmic::iced::keyboard::key::Named;
+        let settings = |enabled: bool| {
+            tooltip(
+                cosmic::widget::button::text("Settings")
+                    .id(Id::new("settings"))
+                    .on_press_maybe(enabled.then_some(1u8)),
+                "Open settings",
+            )
+        };
+        let mut tips = Tips::new(settings(true));
+        tips.key(Named::Tab);
+        tips.focus("settings");
+        tips.frame(Duration::ZERO);
+        tips.frame(2 * FOCUS_TIP_DELAY);
+        assert_eq!(tips.shown(), [true], "while enabled");
+
+        tips.rebuild(settings(false));
+        tips.frame(2 * FOCUS_TIP_DELAY + HOVER_DURATION);
+        assert_eq!(tips.shown(), [false], "once disabled");
     }
 
     /// Whether `element`'s tip opens for a pointer resting on it, pressing
