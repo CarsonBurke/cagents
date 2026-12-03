@@ -15,14 +15,17 @@ use crate::workspace_model::{
     project_order_after,
 };
 
-/// The window's mirror, with a revision distinct from the registry's sequence.
+/// The window's mirror, with a revision for the canonical view inputs.
 /// A delayed receipt can install a newer view at the same registry watermark.
-#[derive(Debug, Default)]
-pub(super) struct WindowModel(crate::revision::Revisioned<WorkspaceModel>);
+#[derive(Debug)]
+pub(super) struct WindowModel {
+    model: WorkspaceModel,
+    views_revision: u64,
+}
 
 impl WindowModel {
-    pub(super) fn revision(&self) -> u64 {
-        crate::revision::Revisioned::revision(&self.0)
+    pub(super) fn views_revision(&self) -> u64 {
+        self.views_revision
     }
 
     fn observes_registry(&self, identity: uuid::Uuid) -> bool {
@@ -31,13 +34,22 @@ impl WindowModel {
 
     #[cfg(test)]
     pub(super) fn into_model(self) -> WorkspaceModel {
-        self.0.into_inner()
+        self.model
+    }
+}
+
+impl Default for WindowModel {
+    fn default() -> Self {
+        WorkspaceModel::default().into()
     }
 }
 
 impl From<WorkspaceModel> for WindowModel {
     fn from(model: WorkspaceModel) -> Self {
-        Self(model.into())
+        Self {
+            model,
+            views_revision: crate::revision::next_revision(),
+        }
     }
 }
 
@@ -45,13 +57,16 @@ impl std::ops::Deref for WindowModel {
     type Target = WorkspaceModel;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.model
     }
 }
 
 impl std::ops::DerefMut for WindowModel {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        // A general mutable borrow can replace any view. The edge installer
+        // narrows this to the canonical rows it actually changed.
+        self.views_revision = crate::revision::next_revision();
+        &mut self.model
     }
 }
 
@@ -2431,7 +2446,9 @@ impl Cagents {
                 true
             }
         };
-        let model = &mut self.workspace_model;
+        // View changes are installed separately, above. Updating the rows
+        // and sequence below does not invalidate a view publication.
+        let model = &mut self.workspace_model.model;
         let effects = changes.effects;
         let mut closed_projects = Vec::new();
         let mut removed_channels = Vec::new();
@@ -2624,7 +2641,7 @@ impl Cagents {
     /// edge or its own scoped read taken after the complete snapshot.
     fn install_edge_views(&mut self, changes: ViewChanges, current: bool) -> bool {
         let floor = self.shared_views.snapshot_sequence;
-        let views = &mut self.workspace_model.views;
+        let views = &mut self.workspace_model.model.views;
         let mut changed = false;
         for view in changes.views {
             let read = changes.observed.get(&view.scope).copied();
@@ -2718,6 +2735,9 @@ impl Cagents {
             views.retain(|view| view.scope != scope);
             changed |= count != views.len();
             self.shared_views.view_sequences.insert(scope, sequence);
+        }
+        if changed {
+            self.workspace_model.views_revision = crate::revision::next_revision();
         }
         changed
     }

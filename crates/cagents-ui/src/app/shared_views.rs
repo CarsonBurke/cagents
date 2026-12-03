@@ -1140,8 +1140,12 @@ impl Cagents {
     }
 
     pub(super) fn retain_local_pane(&mut self, id: CardId) {
-        self.shared_views.retained.insert(id);
-        Arc::make_mut(&mut self.durable).local_only_cards.insert(id);
+        if !self.shared_views.retained.contains(&id) {
+            self.shared_views.retained.insert(id);
+        }
+        if !self.durable.local_only_cards.contains(&id) {
+            Arc::make_mut(&mut self.durable).local_only_cards.insert(id);
+        }
     }
 
     pub(super) fn reserve_terminal_creation(&mut self, id: CardId) {
@@ -2639,7 +2643,8 @@ impl Cagents {
         projected: LocalViews,
         projection: ViewProjection<'_>,
         projected_scopes: Vec<Scope>,
-    ) {
+    ) -> bool {
+        let mut phase = WorkspaceProjectionTiming::new(matches!(projection, ViewProjection::All));
         for scope in projected_scopes {
             // Its baseline already lists exactly its panes, none of them yet
             // to be published.
@@ -2653,7 +2658,8 @@ impl Cagents {
             panes.retain(|pane| !self.unpublished_pane(pane.id));
             self.shared_views.baseline.insert(scope, panes);
         }
-        self.publish_projected_view_changes(projected, projection);
+        phase.mark("save_rebase_baselines");
+        self.publish_projected_view_changes(projected, projection)
     }
 
     fn publish_projected_view_changes(
@@ -3923,6 +3929,13 @@ impl Cagents {
         // Held reported titles stay held: publishing them on every view
         // acknowledgment would publish each title again as its own echo.
         self.save_projected_workspace(presentation, |app| {
+            let revision =
+                matches!(projection, ViewProjection::All).then(|| app.view_topology_revision());
+            if revision.is_some_and(|revision| app.reconciled_publication_still_holds(revision)) {
+                tracing::debug!(target: "cagents::workspace_pipeline", stage = "publish_reconciled_unchanged",
+                    "Reused a settled reconciled shared-view publication");
+                return;
+            }
             // A complete pass discovers through what the last pass kept and
             // settles the scopes whose panes it left unchanged, rather than
             // copying and comparing every scope's panes again.
@@ -3933,7 +3946,12 @@ impl Cagents {
                 }
                 _ => app.local_views_for(projection),
             };
-            app.publish_reconciled_views(projected, projection, projected_scopes);
+            let settled = app.publish_reconciled_views(projected, projection, projected_scopes);
+            if let Some(revision) = revision {
+                app.shared_views.settled_publication = (settled
+                    && app.can_reuse_reconciled_publication())
+                .then(|| settled_publication::Inputs::capture(app, revision).reconciled());
+            }
         });
         phase.mark(stage("selected_save", "shared_save"));
         tasks.push(self.run_deferred_default_pane());
@@ -4533,7 +4551,9 @@ impl Cagents {
                 if projected.scope.as_ref() != Some(path) {
                     projected.to_mut().scope = Some(path.clone());
                 }
-                self.worktree_owners.insert(projected.id, path.clone());
+                if self.worktree_owners.get(&projected.id) != Some(path) {
+                    self.worktree_owners.insert(projected.id, path.clone());
+                }
                 self.remove_shared_channel_member(projected.id);
             }
 
@@ -4582,7 +4602,11 @@ impl Cagents {
             let pane: &Pane = &projected;
             let accepted_default = listed.contains(&pane.id);
             if accepted_default {
-                let automatic = self.shared_views.defaults.remove(&pane.id);
+                let automatic = if self.shared_views.defaults.contains_key(&pane.id) {
+                    self.shared_views.defaults.remove(&pane.id)
+                } else {
+                    None
+                };
                 self.shared_views.default_requests.remove(&pane.id);
                 self.shared_views.sent_creations.remove(&pane.id);
                 let explicit = self.durable.pending_terminal_creations.contains(&pane.id)
@@ -4601,7 +4625,9 @@ impl Cagents {
             // is opened as a project. Shared, it may only attach, so it leaves
             // the saved presentation, which no longer owns it, and hydrates on
             // the attach-only path instead of loading with nothing to start it.
-            self.shared_views.attached.insert(pane.id);
+            if !self.shared_views.attached.contains(&pane.id) {
+                self.shared_views.attached.insert(pane.id);
+            }
             let leaves_saved = matches!(pane.kind, CardKind::Terminal(_))
                 && self.saved_terminals.entries.remove(&pane.id).is_some();
             if self.shared_upgrade_target_changed(pane) {
@@ -4617,17 +4643,22 @@ impl Cagents {
             }
             let keep_live = self.observe_terminal_save(pane);
             if !keep_live {
-                user_titles_changed |=
+                let title_changed =
                     self.chrome_ui.user_titles.get(&pane.id) != pane.user_title.as_ref();
-                match &pane.user_title {
-                    Some(title) => {
-                        // A user's name takes precedence over a reported title,
-                        // which must not be published back with it.
-                        self.reported_title_save.cards.remove(&pane.id);
-                        self.chrome_ui.user_titles.insert(pane.id, title.clone());
-                    }
-                    None => {
-                        self.chrome_ui.user_titles.remove(&pane.id);
+                user_titles_changed |= title_changed;
+                // A user's name takes precedence over a reported title,
+                // which must not be published back with it.
+                if pane.user_title.is_some() {
+                    self.reported_title_save.cards.remove(&pane.id);
+                }
+                if title_changed {
+                    match &pane.user_title {
+                        Some(title) => {
+                            self.chrome_ui.user_titles.insert(pane.id, title.clone());
+                        }
+                        None => {
+                            self.chrome_ui.user_titles.remove(&pane.id);
+                        }
                     }
                 }
             }
