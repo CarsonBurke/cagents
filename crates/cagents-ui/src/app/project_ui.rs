@@ -5801,13 +5801,23 @@ pub(in crate::app) mod tests {
                 .contains(&open),
             "cycling workspaces lands on the worktree being deleted"
         );
-        let sidebar = app.sidebar_state.clone();
+        let sidebar_view = serde_json::to_value(app.sidebar_state.saved_view()).unwrap();
+        let panel_worktree = app.sidebar_state.active_worktree().cloned();
         let _ = app.update(Message::Sidebar(open));
         assert_eq!(app.active_workspace.as_ref(), Some(&repository));
         assert_eq!(
-            app.sidebar_state, sidebar,
+            app.sidebar_state.selected_checkout(),
+            Some((project, primary.id)),
             "the refused open still selected the row"
         );
+        assert_eq!(app.sidebar_state.active_worktree(), panel_worktree.as_ref());
+        // Processing the refusal can populate derived sidebar caches. The
+        // saved view also checks the underlying selection behind focus.
+        assert_eq!(
+            serde_json::to_value(app.sidebar_state.saved_view()).unwrap(),
+            sidebar_view,
+        );
+        assert!(!app.sidebar_state.has_row_selection());
         assert_eq!(
             app.status.as_ref().map(|notice| notice.message.as_str()),
             Some("That worktree is being deleted.")
