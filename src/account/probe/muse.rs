@@ -148,15 +148,16 @@ fn catalog(data: &Path, observed_at: u64) -> Option<CatalogObservation> {
         .rev()
         .enumerate()
         .find_map(|(index, (modified, path))| Some((index, modified, read_catalog(&path)?)))?;
-    // A fallback must not supersede a newer catalog observed in an ACP chat.
+    // A fallback keeps its file's age. An unknown stamp or one ahead of the
+    // probe's clock can seed an empty cache without replacing a live reading.
     let catalog_at = if index == 0 {
         observed_at
     } else {
         modified
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+            .filter(|at| *at <= observed_at)
             .unwrap_or_default()
-            .min(observed_at)
     };
     observe_catalog(&cache.rows, catalog_at)
 }
@@ -226,6 +227,15 @@ fn observe_catalog(rows: &[Value], observed_at: u64) -> Option<CatalogObservatio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs::FileTimes, time::Duration};
+
+    fn save_catalog(path: &Path, seconds: u64, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+            .unwrap();
+    }
 
     #[test]
     fn a_login_without_allowance_is_limited_and_a_missing_one_needs_signing_in() {
@@ -278,19 +288,11 @@ mod tests {
 
     #[test]
     fn unreadable_catalogs_fall_back_to_the_latest_compatible_cache_at_its_file_age() {
-        use std::{fs::FileTimes, time::Duration};
-
         let data = tempfile::tempdir().unwrap();
         let directory = data.path().join("model-catalog");
         fs::create_dir(&directory).unwrap();
-        let save = |name, seconds, bytes: &[u8]| {
-            let path = directory.join(name);
-            fs::write(&path, bytes).unwrap();
-            fs::File::open(path)
-                .unwrap()
-                .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
-                .unwrap();
-        };
+        let save =
+            |name, seconds, bytes: &[u8]| save_catalog(&directory.join(name), seconds, bytes);
         save(
             "spark.json",
             1,
@@ -311,6 +313,36 @@ mod tests {
         // not resurrect models from a file it replaced.
         save("empty.json", 5, br#"{"schema_version":3,"rows":[]}"#);
         assert!(catalog(data.path(), 6_000).is_none());
+    }
+
+    #[test]
+    fn a_fallback_dated_before_a_clock_rollback_cannot_replace_live_models() {
+        let data = tempfile::tempdir().unwrap();
+        let directory = data.path().join("model-catalog");
+        fs::create_dir(&directory).unwrap();
+        save_catalog(
+            &directory.join("before-rollback.json"),
+            6,
+            br#"{"schema_version":3,"rows":[{"model_id":"muse-spark-1.2","visibility":"visible"}]}"#,
+        );
+        save_catalog(&directory.join("truncated.json"), 8, b"{");
+
+        let now = 5_000;
+        let fallback = catalog(data.path(), now).unwrap();
+        assert_eq!(fallback.observed_at, 0);
+        let live = observe_catalog(
+            &[serde_json::json!({"model_id":"muse-wonder-1.0","visibility":"visible"})],
+            4_000,
+        )
+        .unwrap();
+        let mut catalogs = [(Provider::Muse, live)].into();
+        assert!(!CatalogObservation::record(
+            &mut catalogs,
+            Provider::Muse,
+            fallback,
+            now,
+        ));
+        assert_eq!(catalogs[&Provider::Muse].models[0].id, "muse-wonder-1.0");
     }
 
     #[test]
