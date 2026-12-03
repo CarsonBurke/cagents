@@ -28,6 +28,9 @@ struct PaddingFade<'a> {
 struct EditorState {
     identity: State,
     lines: RefCell<Vec<Id>>,
+    /// The focus this editor let go when it became disabled, which it takes
+    /// back once it is enabled again unless the person has moved on since.
+    lent_focus: Cell<bool>,
 }
 impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
     pub fn new(name: impl Into<Cow<'a, str>>, content: &'a text_editor::Content<Renderer>) -> Self {
@@ -262,6 +265,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         tree::State::new(EditorState {
             identity: State::new(self.id.clone(), &self.name),
             lines: RefCell::default(),
+            lent_focus: Cell::default(),
         })
     }
     fn children(&self) -> Vec<Tree> {
@@ -546,8 +550,34 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         // An editor that became disabled while focused, such as a message
         // box whose conversation stopped taking messages, lets the focus go:
         // the native editor would go on drawing a caret where typing does
-        // nothing.
+        // nothing. It takes the focus back when it is enabled again, unless
+        // the person clicked or tabbed elsewhere in the meantime.
         if self.drop_focus_if_disabled(tree) {
+            shell.request_redraw();
+        }
+        let lent = &tree.state.downcast_ref::<EditorState>().lent_focus;
+        if self.on_action.is_none() {
+            let moved_on = match event {
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. }) => {
+                    !cursor.is_over(layout.bounds())
+                }
+                Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { key, .. }) => {
+                    *key == cosmic::iced::keyboard::Key::Named(
+                        cosmic::iced::keyboard::key::Named::Tab,
+                    )
+                }
+                _ => false,
+            };
+            if moved_on {
+                lent.set(false);
+            }
+        } else if lent.replace(false) {
+            use cosmic::iced::advanced::widget::operation::Focusable;
+            tree.children[0]
+                .state
+                .downcast_mut::<text_editor::State<PlainText>>()
+                .focus();
             shell.request_redraw();
         }
         self.inner.update(
@@ -565,7 +595,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
 
 impl<Message> TextEditor<'_, Message> {
     /// Clears the native editor's focus when nothing can be done with it,
-    /// returning whether it held any.
+    /// remembering it was lent, and returns whether it held any.
     fn drop_focus_if_disabled(&self, tree: &mut Tree) -> bool {
         if self.on_action.is_some() {
             return false;
@@ -576,6 +606,10 @@ impl<Message> TextEditor<'_, Message> {
         let focused = state.is_focused();
         if focused {
             state.clear_focus();
+            tree.state
+                .downcast_ref::<EditorState>()
+                .lent_focus
+                .set(true);
         }
         focused
     }
@@ -1026,9 +1060,54 @@ mod tests {
             &mut tree,
             Layout::new(&node),
             &renderer,
-            &mut focusable::focus(id),
+            &mut focusable::focus(id.clone()),
         );
         assert!(!focused(&tree));
         assert!(messages.is_empty(), "{messages:?}");
+
+        // Enabled again, it takes the focus back with its next event, so a
+        // message box that was waiting is ready to type into.
+        let redraw = Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        ));
+        let mut step = |editor: &mut TextEditor<'_, Message>, tree: &mut Tree, event: &Event| {
+            editor.diff(tree);
+            editor.update(
+                tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(cosmic::iced::Point::new(600.0, 600.0)),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &Layout::new(&node).bounds(),
+            );
+        };
+        let mut enabled = TextEditor::new("Message", &content)
+            .id(id.clone())
+            .on_action(Message::Edit);
+        step(&mut enabled, &mut tree, &redraw);
+        assert!(focused(&tree), "focus comes back once it can be used");
+
+        // A person who clicked elsewhere while it waited has moved on: the
+        // editor does not take the focus back from them.
+        let mut disabled = TextEditor::new("Message", &content)
+            .id(id.clone())
+            .read_only();
+        step(&mut disabled, &mut tree, &redraw);
+        assert!(!focused(&tree));
+        step(
+            &mut disabled,
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        );
+        let mut enabled = TextEditor::new("Message", &content)
+            .id(id.clone())
+            .on_action(Message::Edit);
+        step(&mut enabled, &mut tree, &redraw);
+        assert!(
+            !focused(&tree),
+            "a click elsewhere keeps the focus where it went"
+        );
     }
 }
