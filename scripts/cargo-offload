@@ -2166,6 +2166,7 @@ if command == "lease":
             announced = True
             fcntl.flock(queue, fcntl.LOCK_EX)
         return queue
+    queue_started = time.monotonic_ns()
     queue = join_queue()
     def owner(index):
         try:
@@ -2305,6 +2306,7 @@ if command == "lease":
             except BlockingIOError:
                 lock.close()
                 continue
+            queue_ms = (time.monotonic_ns() - queue_started) // 1_000_000
             taken = True
             break
         if not taken:
@@ -2329,11 +2331,12 @@ if command == "lease":
     near = distance(index) if built(index) else None
     if own_wait is not None:
         own_waited = time.time() - own_wait[0]
-    granted = {"time": time.time(), "slot": index, "key": key, "own": own, "kind": kind}
+    granted = {"time": time.time(), "slot": index, "key": key, "own": own,
+               "kind": kind, "queue_ms": queue_ms}
     record_line(os.path.join(base, "leases.log"),
                 {"time": round(granted["time"]), "slot": index, "own": own,
                  "previous": owner(index), "key": key, "waited": round(own_waited or 0, 1),
-                 "distance": near})
+                 "distance": near, "queue_ms": granted["queue_ms"]})
     # What this build is, at once, so that a request for the same build
     # waits for it rather than build it again elsewhere.
     with open(os.path.join(slot, "claim.new"), "w") as file:
