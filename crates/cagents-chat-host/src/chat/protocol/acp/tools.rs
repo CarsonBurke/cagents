@@ -66,6 +66,11 @@ impl Calls {
     pub fn waiting(&mut self, id: &str, open: bool) {
         if open {
             self.requests.insert(id.to_owned());
+            // This call needs a new start observation after the request.
+            // An earlier run of it cannot prove execution after release.
+            if let Some(call) = self.calls.get_mut(id) {
+                call.started = false;
+            }
         } else {
             self.requests.remove(id);
         }
@@ -82,6 +87,17 @@ impl Calls {
         &mut self,
         update: &Value,
         questions: Option<(&super::question_records::Records, &str)>,
+    ) -> Option<(String, ItemContent)> {
+        self.merge_with_activity(update, questions, true)
+    }
+
+    /// Historic child frames and approval cards supply transcript content
+    /// without establishing that a tool is executing now.
+    pub fn merge_with_activity(
+        &mut self,
+        update: &Value,
+        questions: Option<(&super::question_records::Records, &str)>,
+        observe_start: bool,
     ) -> Option<(String, ItemContent)> {
         let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
         let new = !self.contains(id);
@@ -106,7 +122,7 @@ impl Calls {
             call.kind = kind.to_owned();
         }
         if let Some(reported) = update["status"].as_str() {
-            call.started |= reported == "in_progress";
+            call.started |= observe_start && reported == "in_progress";
             // A finished call stays finished: a revision delivered out of
             // order, or a late copy of the original call, says less.
             if let Some(status) = status(reported)
@@ -211,6 +227,17 @@ impl Calls {
         }
     }
 
+    /// A live start notification, neither a pending tool nor the card that
+    /// asks permission to run it, establishes current work.
+    pub fn has_confirmed_work(&self) -> bool {
+        self.calls.iter().any(|(id, call)| {
+            call.started
+                && call.status == Some(ToolStatus::Running)
+                && !call.declined
+                && !self.requests.contains(id)
+        })
+    }
+
     /// Whether something is still running and all of it runs in the
     /// background. A call the reader refused is not running, though an
     /// agent may never say that it ended.
@@ -248,12 +275,17 @@ impl Calls {
     /// Ends every call still running, as a turn's end does: whatever it was
     /// doing stopped with the turn.
     pub fn stop_running(&mut self) -> Vec<(String, ItemContent)> {
+        self.settle_running(ToolStatus::Stopped)
+    }
+
+    /// Settle retained steps when the adapter can no longer observe them.
+    pub fn settle_running(&mut self, status: ToolStatus) -> Vec<(String, ItemContent)> {
         let mut stopped = Vec::new();
         for id in &self.order {
             let Some(call) = self.calls.get_mut(id) else {
                 continue;
             };
-            if let Some(content) = call.settle(ToolStatus::Stopped) {
+            if let Some(content) = call.settle(status) {
                 stopped.push((format!("tool:{id}"), content));
             }
         }

@@ -1567,7 +1567,7 @@ impl Acp {
         let live = self.turn.is_some() && self.replay.is_none();
         let session = self.session.as_deref().filter(|_| self.replay.is_none());
         let child = if self.profile.subagents {
-            self.subagents.step(call, live, session, None)
+            self.subagents.step(call, live, session, None, false)
         } else {
             None
         };
@@ -1742,6 +1742,7 @@ impl Acp {
                         self.turn.is_some(),
                         self.session.as_deref(),
                         questions,
+                        false,
                     )
                     .into_iter()
                     .flatten(),
@@ -1924,7 +1925,7 @@ impl Acp {
                 .values()
                 .any(|open| open.subagent.as_ref() == Some(&subagent))
             {
-                events.push(subagents::waiting(subagent, false, background));
+                events.push(self.subagents.request_released(subagent, background));
             }
         }
     }
@@ -2038,7 +2039,11 @@ impl Acp {
                 // turn is at work on it.
                 let child = if self.profile.subagents {
                     let session = self.session.as_deref().filter(|_| self.replay.is_none());
-                    self.subagents.step(update, live, session, questions)
+                    let observe_start = session.is_some()
+                        && self.stage == Stage::Ready
+                        && !self.turn.as_ref().is_some_and(|turn| turn.cancelling);
+                    self.subagents
+                        .step(update, live, session, questions, observe_start)
                 } else {
                     None
                 };

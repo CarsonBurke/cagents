@@ -1,6 +1,8 @@
 use super::*;
 use crate::chat::{ChangeKind, CommandAction, Phase, ToolStatus};
 
+mod detached_children;
+
 /// Antigravity 1.5.12's `initialize` reply, as captured.
 fn agy_initialize() -> Value {
     json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true, "load_session": true,
@@ -5233,14 +5235,14 @@ fn subagents_beyond_the_bounds_forget_the_oldest() {
     for n in 0..=MAX_CHILDREN {
         acp.receive(update(
             &session,
-            child_command(&child(n), "step", "make all", "in_progress"),
+            child_command(&child(n), "step", "make all", "completed"),
         ))
         .unwrap();
     }
     let step = acp
         .receive(update(
             &session,
-            child_command(&child(0), "again", "make again", "in_progress"),
+            child_command(&child(0), "again", "make again", "completed"),
         ))
         .unwrap();
     assert!(listed(&step).is_empty());
