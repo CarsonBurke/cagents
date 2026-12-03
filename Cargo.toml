@@ -80,7 +80,6 @@ ui = [
     "dep:tokio",
     "dep:tracing-subscriber",
     "dep:yaml-rust",
-    "dep:unicode-segmentation",
 ]
 # The UI crate adds the embedded browser itself; this selects the product
 # identity and browser-only paths in the shared code.
@@ -99,7 +98,6 @@ required-features = ["ui"]
 cagents-mobile-api = { path = "crates/mobile-api" }
 yaml-rust = { version = "0.4.5", optional = true }
 unicode-width = "0.2.2"
-unicode-segmentation = { version = "1.13.3", optional = true }
 arc-swap = "1.7"
 async-channel = { version = "2.5", optional = true }
 base64 = "0.22"
