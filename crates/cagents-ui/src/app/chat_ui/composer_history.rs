@@ -312,6 +312,11 @@ mod alias_tests {
             let pane = Pane::from_card(&saved_alias, None).unwrap();
             let alias = CardId::new();
             saved_alias.id = alias;
+            let CardKind::Chat(alias_source) = &mut saved_alias.kind else {
+                panic!("the retained copy holds the same chat");
+            };
+            alias_source.proof.as_mut().unwrap().host_incarnation = "older-fixture-daemon".into();
+            let alias_source = alias_source.clone();
             let channel = ChannelId::new();
             let durable = Arc::make_mut(&mut app.durable);
             durable.channels.push(ProjectChannel {
@@ -357,6 +362,14 @@ mod alias_tests {
                     .draft_attachments
                     .insert(alias, attachments.clone());
             }
+            // An older window kept this draft locally when the daemon
+            // reissued its conversation proof. The copy cannot publish a new
+            // pane before this pass compares its source with the canonical one.
+            app.retain_local_pane(alias);
+            app.await_shared_chat_admission(alias, alias_source);
+            assert!(app.is_retained_chat_copy(alias));
+            assert!(app.shared_chat_has_local_work(alias));
+            assert!(!app.chat_alias_busy(alias));
 
             let runtime = chat_tests::chat_runtime_mut(&mut app, card);
             let target = runtime.target;
