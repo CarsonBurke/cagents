@@ -1,0 +1,369 @@
+use std::sync::Arc;
+
+use cagents::{
+    agent::Provider,
+    chat::{self, Attachment, ItemContent},
+};
+
+/// Sent prompts and the one unsent draft set aside during recall.
+pub struct History<Editor> {
+    entries: Vec<Prompt>,
+    browse: Option<Browse<Editor>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+}
+
+/// The app supplies the editor and its undo state as one owned value.
+pub struct Draft<Editor> {
+    pub editor: Editor,
+    pub attachments: Vec<Attachment>,
+}
+
+struct Browse<Editor> {
+    index: usize,
+    draft: Draft<Editor>,
+}
+
+pub enum Step<'a, Editor> {
+    Unchanged,
+    Recall {
+        text: &'a str,
+        attachments: Vec<Attachment>,
+    },
+    Restore(Draft<Editor>),
+}
+
+impl<Editor> Default for History<Editor> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            browse: None,
+        }
+    }
+}
+
+impl<Editor> History<Editor> {
+    pub fn is_browsing(&self) -> bool {
+        self.browse.is_some()
+    }
+
+    pub fn release_if_idle(&mut self) {
+        if !self.is_browsing() {
+            self.entries = Vec::new();
+        }
+    }
+
+    pub fn navigation(&self, on_first_line: bool) -> (bool, bool) {
+        let browsing = self.is_browsing();
+        (
+            !self.entries.is_empty() && (browsing || on_first_line),
+            browsing,
+        )
+    }
+
+    pub fn draft(&self) -> Option<&Draft<Editor>> {
+        self.browse.as_ref().map(|browse| &browse.draft)
+    }
+
+    pub fn take_draft(&mut self) -> Option<Draft<Editor>> {
+        self.browse.take().map(|browse| browse.draft)
+    }
+
+    pub fn take_draft_attachments(&mut self) -> Option<Vec<Attachment>> {
+        self.take_draft().map(|draft| draft.attachments)
+    }
+
+    /// Consecutive sends of the same text and files form one history entry.
+    pub fn remember(&mut self, text: String, attachments: Vec<Attachment>) {
+        let prompt = Prompt { text, attachments };
+        if self.entries.last() != Some(&prompt) {
+            self.entries.push(prompt);
+        }
+    }
+
+    /// Files submitted with a recalled prompt are consumed from the draft.
+    /// Its inline images still belong to its own text.
+    pub fn finish_send(&mut self, sent: &[Attachment]) -> Option<Draft<Editor>> {
+        let mut draft = self.take_draft()?;
+        draft.attachments.retain(|attachment| {
+            attachment.reference.is_some()
+                || !sent
+                    .iter()
+                    .any(|gone| gone.reference.is_none() && gone.path == attachment.path)
+        });
+        Some(draft)
+    }
+
+    /// Capture the live draft only when entering history and return it
+    /// intact on the next step beyond the newest prompt.
+    pub fn step(
+        &mut self,
+        older: bool,
+        capture: impl FnOnce() -> Draft<Editor>,
+    ) -> Step<'_, Editor> {
+        match (&mut self.browse, older) {
+            (None, true) => {
+                let Some(index) = self.entries.len().checked_sub(1) else {
+                    return Step::Unchanged;
+                };
+                self.browse = Some(Browse {
+                    index,
+                    draft: capture(),
+                });
+            }
+            (None, false) => return Step::Unchanged,
+            (Some(browse), true) if browse.index > 0 => browse.index -= 1,
+            (Some(_), true) => return Step::Unchanged,
+            (Some(browse), false) if browse.index + 1 < self.entries.len() => browse.index += 1,
+            (Some(_), false) => {
+                return Step::Restore(self.take_draft().expect("active history walk"));
+            }
+        }
+        let browse = self.browse.as_ref().expect("active history walk");
+        let prompt = &self.entries[browse.index];
+        Step::Recall {
+            text: prompt.text.trim_end_matches('\n'),
+            attachments: browse
+                .draft
+                .attachments
+                .iter()
+                .filter(|attachment| attachment.reference.is_none())
+                .chain(&prompt.attachments)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn entries(&self) -> &[Prompt] {
+        &self.entries
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn texts(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_texts(&mut self, texts: &[&str]) {
+        self.entries = texts
+            .iter()
+            .map(|&text| Prompt {
+                text: text.to_owned(),
+                attachments: Vec::new(),
+            })
+            .collect();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn index(&self) -> Option<usize> {
+        self.browse.as_ref().map(|browse| browse.index)
+    }
+
+    /// Reuse existing prompt storage when a refresh keeps the same text.
+    fn reuse_entry(&mut self, index: usize, text: &str) {
+        if let Some(record) = self.entries.get_mut(index) {
+            if record.text != text {
+                record.text.clear();
+                record.text.push_str(text);
+            }
+            record.attachments.clear();
+        } else {
+            self.entries.push(Prompt {
+                text: text.to_owned(),
+                attachments: Vec::new(),
+            });
+        }
+    }
+
+    /// Restored and paged conversations carry their own prompt history.
+    /// Preserve a recalled index while the reader is walking it.
+    pub fn refresh(&mut self, provider: Provider, items: &[Arc<chat::Item>]) {
+        if self.is_browsing() {
+            return;
+        }
+        let mut prompt_count = 0;
+        let mut prompt = None;
+        for item in items {
+            match (&item.role, &item.content) {
+                (chat::Role::User, ItemContent::Text { text, .. }) => {
+                    // A blank original user block still starts a fresh
+                    // image-only prompt instead of borrowing older prose.
+                    let index = prompt_count;
+                    prompt_count += 1;
+                    self.reuse_entry(index, text);
+                    let key = message_key(provider, &item.id).unwrap_or(&item.id);
+                    prompt = Some((key, index, text.trim().is_empty()));
+                }
+                (
+                    chat::Role::User,
+                    ItemContent::Image {
+                        path,
+                        reference: Some(reference),
+                        ..
+                    },
+                ) if reference.validate().is_ok() => {
+                    let key = message_key(provider, &item.id).unwrap_or(&item.id);
+                    let (index, image_only) = match prompt {
+                        Some((current, index, image_only)) if current == key => (index, image_only),
+                        _ => {
+                            let index = prompt_count;
+                            prompt_count += 1;
+                            self.reuse_entry(index, "");
+                            prompt = Some((key, index, true));
+                            (index, true)
+                        }
+                    };
+                    let record = &mut self.entries[index];
+                    if image_only {
+                        if !record.text.is_empty() {
+                            record.text.push(' ');
+                        }
+                        record.text.push_str(&reference.token());
+                    }
+                    // Snapshot paths belong to the producing backend. Replay
+                    // resolves the immutable receipt on that backend.
+                    record.attachments.push(Attachment {
+                        path: path.into(),
+                        reference: Some(reference.clone()),
+                    });
+                }
+                (chat::Role::User, _) => {}
+                _ => prompt = None,
+            }
+        }
+        self.entries.truncate(prompt_count);
+        self.entries
+            .retain(|record| !record.text.trim().is_empty() || !record.attachments.is_empty());
+    }
+}
+
+/// IDs below are constructed by cagents' provider decoders, not image labels
+/// or model prose. Strip only the final canonical block suffix, retaining any
+/// delimiters inside the provider's opaque message identity. This groups
+/// adjacent image-only user messages without borrowing another turn's text.
+pub fn message_key(provider: Provider, item_id: &str) -> Option<&str> {
+    let (message, index) = match provider {
+        Provider::Codex => item_id.rsplit_once("/input/")?,
+        Provider::Claude | Provider::Omp => item_id.rsplit_once(':')?,
+        // No native chat decodes their messages yet.
+        Provider::Antigravity | Provider::Muse => return None,
+    };
+    if message.is_empty()
+        || index.is_empty()
+        || !index.bytes().all(|b| b.is_ascii_digit())
+        || (index.len() > 1 && index.starts_with('0'))
+        || index.parse::<usize>().is_err()
+    {
+        return None;
+    }
+    Some(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recalling_a_prompt_borrows_files_and_restores_the_exact_editor() {
+        chat::attachment_assets::with_test_image(|draft_image| {
+            let sent_image = chat::attachment_assets::test_image("history.png");
+            let sent_file = Attachment::file("/fixture/carry.txt");
+            let kept_file = Attachment::file("/fixture/keep.txt");
+            let editor = String::from("text that was never sent");
+            let mut history = History::default();
+            assert!(matches!(
+                history.step(true, || unreachable!()),
+                Step::Unchanged
+            ));
+
+            history.remember("first prompt".into(), Vec::new());
+            history.remember("last prompt".into(), vec![sent_image.clone()]);
+            let capture = || Draft {
+                editor: editor.clone(),
+                attachments: vec![sent_file.clone(), draft_image.clone(), kept_file.clone()],
+            };
+
+            let Step::Recall { text, attachments } = history.step(true, capture) else {
+                panic!("newest prompt should be recalled")
+            };
+            assert_eq!(text, "last prompt");
+            assert_eq!(
+                attachments,
+                [sent_file.clone(), kept_file.clone(), sent_image]
+            );
+
+            // The reader can still walk this exact history after a refresh.
+            history.refresh(Provider::Codex, &[]);
+            let Step::Recall { text, .. } = history.step(true, || unreachable!()) else {
+                panic!("previous prompt should be recalled")
+            };
+            assert_eq!(text, "first prompt");
+            assert!(matches!(
+                history.step(true, || unreachable!()),
+                Step::Unchanged
+            ));
+            assert!(matches!(
+                history.step(false, || unreachable!()),
+                Step::Recall { .. }
+            ));
+            let Step::Restore(draft) = history.step(false, || unreachable!()) else {
+                panic!("moving past the newest prompt should restore the draft")
+            };
+            assert_eq!(draft.editor, editor);
+            assert_eq!(
+                draft.attachments,
+                [sent_file.clone(), draft_image.clone(), kept_file.clone()]
+            );
+
+            assert!(matches!(history.step(true, capture), Step::Recall { .. }));
+            let draft = history
+                .finish_send(&[sent_file, draft_image.clone()])
+                .unwrap();
+            assert_eq!(draft.editor, editor);
+            assert_eq!(draft.attachments, [draft_image, kept_file]);
+            assert!(!history.is_browsing());
+        });
+    }
+
+    #[test]
+    fn native_message_keys_strip_only_canonical_final_provider_block_suffixes() {
+        for (provider, text, image, expected) in [
+            (
+                Provider::Codex,
+                "raw/input/nested/input/0",
+                "raw/input/nested/input/2",
+                "raw/input/nested",
+            ),
+            (Provider::Claude, "raw:uuid:0", "raw:uuid:2", "raw:uuid"),
+            (
+                Provider::Omp,
+                r#"user:"2026-10-22T00:00:00Z":0"#,
+                r#"user:"2026-10-22T00:00:00Z":2"#,
+                r#"user:"2026-10-22T00:00:00Z""#,
+            ),
+        ] {
+            assert_eq!(message_key(provider, text), Some(expected));
+            assert_eq!(message_key(provider, image), Some(expected));
+        }
+        for provider in [Provider::Codex, Provider::Claude, Provider::Omp] {
+            for bad in [
+                "unknown",
+                ":",
+                "/input/",
+                "raw/input/01",
+                "raw:01",
+                "raw:184467440737095516160",
+            ] {
+                assert!(message_key(provider, bad).is_none());
+            }
+        }
+    }
+}

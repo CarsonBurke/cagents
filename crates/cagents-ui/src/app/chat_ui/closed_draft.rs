@@ -97,6 +97,7 @@ impl Cagents {
         }) else {
             return Task::none();
         };
+        runtime.restore_unsent_after_recall();
         runtime.replace_edited_draft(text_editor::Content::new());
         self.chat_ui.drafts.remove(&target.card);
         self.persist();
@@ -410,6 +411,43 @@ mod tests {
         ));
         drop(app.reconcile_shared_views());
         assert!(app.card_state(target.card).unwrap().existence.is_open());
+    }
+
+    #[test]
+    fn discarding_closed_draft_text_during_recall_keeps_the_unsent_image() {
+        chat::attachment_assets::with_test_image(|image| {
+            let draft = format!("Unsent note {}", image.reference.as_ref().unwrap().token());
+            let (mut app, target, channel, _) = fixture(&draft);
+            let recalled = Attachment::file("/fixture/recalled-note.txt");
+            let composer = app.chat_runtime_mut(target).unwrap();
+            composer
+                .remember_with_attachments("Earlier sent prompt".into(), vec![recalled.clone()]);
+            composer.replace_attachments(vec![image.clone()]);
+
+            drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+            let state = runtime(&app, target);
+            assert_eq!(state.composer.text(), "Earlier sent prompt");
+            assert_eq!(state.attachments, [recalled.clone()]);
+            assert_eq!(state.unsent_attachments(), std::slice::from_ref(&image));
+
+            retire(&mut app, channel, target.card);
+            let state = runtime(&app, target);
+            assert!(state.closed_elsewhere && state.history.is_browsing());
+            let revision = state.revision;
+            assert_eq!(state.attachments, [recalled]);
+            assert_eq!(state.unsent_attachments(), std::slice::from_ref(&image));
+            drop(app.update(Message::ChatUi(Action::DiscardClosedDraft(
+                target, revision,
+            ))));
+
+            let state = runtime(&app, target);
+            assert!(state.unsent_text().is_empty());
+            assert!(!state.history.is_browsing());
+            assert_eq!(state.attachments.as_slice(), std::slice::from_ref(&image));
+            let saved = app.persistent_workspace();
+            assert!(!saved.chat_drafts.contains_key(&target.card));
+            assert_eq!(saved.chat_draft_attachments[&target.card], [image]);
+        });
     }
 
     #[test]
