@@ -18572,7 +18572,7 @@ impl Cagents {
                         return Task::none();
                     }
                     // The daemon closes the conversation before moving it, and
-                    // a conversation that looks finished can still hold a
+                    // a conversation whose turn has ended can still hold a
                     // subagent, perhaps indefinitely. Say which, and keep the
                     // message, rather than send it on the account that needs
                     // replacing or attempt a switch the daemon refuses.
