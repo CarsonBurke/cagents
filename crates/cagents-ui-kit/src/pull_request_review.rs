@@ -630,6 +630,8 @@ pub struct State {
     /// Why the latest viewed mark failed, for the summary of the operation
     /// it belonged to.
     effects: Vec<Effect>,
+    /// What the discussion's code is highlighted in.
+    syntax_theme: crate::settings::EditorSyntaxTheme,
 }
 
 impl std::fmt::Debug for State {
@@ -658,6 +660,13 @@ impl State {
     pub fn with_cache(mut self, cache: Option<Arc<dyn cache::Store>>) -> Self {
         self.cache = cache;
         self
+    }
+
+    /// Highlights the code in comments and in the comment being written in
+    /// `theme` from now on.
+    pub fn set_syntax_theme(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+        self.syntax_theme = theme;
+        self.discussion.restyle(theme);
     }
 
     fn adopt_cache(&mut self, snapshot: cache::Snapshot) {
@@ -844,6 +853,7 @@ impl State {
             notice: None,
             notice_survives_load: None,
             effects: Vec::new(),
+            syntax_theme: crate::settings::EditorSyntaxTheme::default(),
         }
     }
 
@@ -1653,6 +1663,7 @@ impl State {
                 && saved.pull_request.number == number
         }) {
             self.discussion = self.parked_discussions.swap_remove(index).1;
+            self.discussion.restyle(self.syntax_theme);
         }
         self.target = Some(target);
         self.load = LoadState::Loading;

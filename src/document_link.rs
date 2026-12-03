@@ -199,13 +199,6 @@ pub(crate) fn scroll_to_heading_anchored<T: Send + 'static>(
     })
 }
 
-pub struct PreviewViewer;
-impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> for PreviewViewer {
-    fn on_link_click(uri: markdown::Uri) -> markdown::Uri {
-        uri
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

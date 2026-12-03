@@ -6712,15 +6712,18 @@ impl Cagents {
         );
         runtime.set_syntax_theme(self.settings.editor_syntax_theme);
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
-        PullRequestPane {
-            repository: view.repository.clone(),
-            review: pull_request_review::State::new(
+        let mut review =
+            pull_request_review::State::new(
                 Arc::new(GitHubService::system("gh")),
                 RepositoryService::system("git"),
             )
             .with_cache(self.session.as_ref().map(|session| {
                 session.operation_store() as Arc<dyn pull_request_review::cache::Store>
-            })),
+            }));
+        review.set_syntax_theme(self.settings.editor_syntax_theme);
+        PullRequestPane {
+            repository: view.repository.clone(),
+            review,
             runtime,
             pending_number: view.selected_number,
             file_panel_width: view
@@ -15933,7 +15936,10 @@ impl Cagents {
             for (&card, runtime) in self.cards.iter_mut() {
                 let runtime = match runtime {
                     CardRuntime::Repository(runtime) => runtime,
-                    CardRuntime::PullRequests(pane) => &mut pane.runtime,
+                    CardRuntime::PullRequests(pane) => {
+                        pane.review.set_syntax_theme(syntax_theme);
+                        &mut pane.runtime
+                    }
                     CardRuntime::Chat(runtime) => {
                         tasks.push(runtime.change_syntax_theme(syntax_theme));
                         continue;

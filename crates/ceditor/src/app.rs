@@ -1714,6 +1714,7 @@ impl Editor {
         .with_cache(Some(Arc::new(pull_request_review::cache::JsonStore::new(
             self.settings_path.with_file_name("review.json"),
         ))));
+        review.set_syntax_theme(self.settings.editor_syntax_theme);
         let review_task = review
             .set_source(review_source(&descriptor_root, opened.snapshot.as_deref()))
             .map(move |action| Message::PullRequestReview(id, action))
@@ -4728,6 +4729,8 @@ impl Application for Editor {
                             .set_line_height(self.settings.terminal_line_height);
                         tab.runtime
                             .set_syntax_theme(self.settings.editor_syntax_theme);
+                        tab.review
+                            .set_syntax_theme(self.settings.editor_syntax_theme);
                     }
                     let options = self.settings.editor_find_options;
                     let preserve = self.settings.editor_replace_preserve_case;
@@ -4924,6 +4927,7 @@ impl Application for Editor {
                         .iter_mut()
                         .map(|tab| {
                             tab.runtime.set_syntax_theme(theme);
+                            tab.review.set_syntax_theme(theme);
                             repository_task(tab.runtime.refresh_diff_presentation(tab.id))
                         })
                         .collect::<Vec<_>>();
