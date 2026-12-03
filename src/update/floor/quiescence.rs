@@ -260,7 +260,11 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
         )
         .map_err(invalid)?;
         if let Err(error) = resume_census.save(state, &job.id) {
-            tracing::warn!(%error, "could not retain optional update resume data");
+            tracing::warn!(
+                target: "cagents::update::floor",
+                %error,
+                "could not retain optional update resume data"
+            );
         }
         self.resume_census = resume_census;
         Ok(())
@@ -808,7 +812,11 @@ fn quiesce_source(
         && census.has_confirmed_exit()
         && let Err(error) = census.save(state, &job.id)
     {
-        tracing::warn!(%error, "could not retain optional final update resume data");
+        tracing::warn!(
+            target: "cagents::update::floor",
+            %error,
+            "could not retain optional final update resume data"
+        );
     }
     result.map_err(|error| completed_error(error, &completed, service_stopped, background_tasks))
 }

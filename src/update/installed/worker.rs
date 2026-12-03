@@ -336,7 +336,11 @@ pub(in crate::update) fn perform(
                             receipt.can_retry_continuously(standby.pid()) == Ok(true)
                         }) =>
                 {
-                    tracing::warn!(%error, "retrying the exact installed successor before restoration began");
+                    tracing::warn!(
+                        target: "cagents::update::installed",
+                        %error,
+                        "retrying the exact installed successor before restoration began"
+                    );
                     standby
                         .retry_exited(
                             &daemon,
