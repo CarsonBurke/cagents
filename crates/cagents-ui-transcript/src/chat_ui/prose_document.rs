@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// A shorter fence can be shaped as one paragraph.
+pub const INLINE_CODE_BYTES: usize = 2048;
+
 /// Aggregate layout inputs are prepared with the immutable graph, never
 /// discovered by recursively materializing short UI paragraphs.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -81,6 +84,7 @@ struct Metadata {
     stats: Stats,
     outline: std::ops::Range<usize>,
     children: Vec<Metadata>,
+    code_lines: Option<virtualized::LineRanges>,
 }
 struct Leaf {
     path: Box<[u32]>,
@@ -111,6 +115,7 @@ impl Metadata {
             stats,
             outline: start..outline.len(),
             children,
+            code_lines: None,
         }
     }
     fn text(bytes: usize, path: &[u32], outline: &mut Vec<Leaf>) -> Self {
@@ -131,6 +136,7 @@ impl Metadata {
             },
             outline: start..outline.len(),
             children: vec![],
+            code_lines: None,
         }
     }
     fn item(item: &markdown::Item, path: &mut Vec<u32>, outline: &mut Vec<Leaf>) -> Self {
@@ -138,16 +144,18 @@ impl Metadata {
         let start = outline.len();
         match item {
             Item::Paragraph(text) | Item::Heading(_, text) => Self::text(text.len(), path, outline),
-            Item::CodeBlock { code, .. } => {
+            Item::CodeBlock { code, source, .. } => {
                 let mut metadata = Self::text(code.len(), path, outline);
                 metadata.stats.prose_bytes = 0;
                 metadata.stats.prose_rows = 0;
-                metadata.stats.code_rows = code
-                    .bytes()
-                    .filter(|byte| *byte == b'\n')
-                    .count()
-                    .saturating_add(usize::from(!code.ends_with('\n')))
-                    .max(1);
+                metadata.stats.code_rows = if source.len() > INLINE_CODE_BYTES {
+                    let lines = virtualized::LineRanges::new(source);
+                    let count = lines.len();
+                    metadata.code_lines = Some(lines);
+                    count
+                } else {
+                    source.split_inclusive('\n').count().max(1)
+                };
                 metadata
             }
             Item::Quote(items) => Self::items(items, path, outline),
@@ -171,6 +179,7 @@ impl Metadata {
                     stats,
                     outline: start..outline.len(),
                     children,
+                    code_lines: None,
                 }
             }
             Item::Table { columns, rows } => {
@@ -206,6 +215,7 @@ impl Metadata {
                             stats: row_stats,
                             outline: row_start..outline.len(),
                             children: cells,
+                            code_lines: None,
                         }
                     })
                     .collect();
@@ -214,6 +224,7 @@ impl Metadata {
                     stats,
                     outline: start..outline.len(),
                     children,
+                    code_lines: None,
                 }
             }
             Item::Image {
@@ -245,6 +256,7 @@ impl Metadata {
                     stats,
                     outline: start..outline.len(),
                     children,
+                    code_lines: None,
                 }
             }
             Item::Rule => Self {
@@ -256,6 +268,7 @@ impl Metadata {
                 },
                 outline: start..start,
                 children: vec![],
+                code_lines: None,
             },
         }
     }
@@ -378,6 +391,9 @@ impl Document {
     pub fn stats(&self, path: &[u32]) -> Stats {
         self.metadata(path)
             .map_or_else(Stats::default, |metadata| metadata.stats)
+    }
+    pub fn code_lines(&self, path: &[u32]) -> Option<virtualized::LineRanges> {
+        self.metadata(path)?.code_lines.clone()
     }
     /// Logical identities depend on the caller's item/root prefix. Bind the
     /// worker's flat outline once per immutable document and namespace; future
